@@ -174,3 +174,41 @@ fn another_modules_or_packages_test_of_the_same_name_is_not_this_one(cx: &mut Te
     record(&mut this, &[Outcome::Passed]);
     assert_eq!(items(&mut this.0).len(), HISTORY + 1);
 }
+
+#[gpui::test]
+fn a_target_added_to_cargo_toml_is_read_without_a_root_change(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    cx.update(|cx| set_history_dir(cx, state.path().to_owned()));
+    // The file is a module of the library until a target roots there.
+    let mut project = project(cx, "src/more.rs", LIB, true);
+    let root = project.workbench.read_with(project.cx, |workbench, _| {
+        workbench.root().unwrap().to_owned()
+    });
+    let mut history = History::load(state.path(), &root);
+    history
+        .record(&[(TestId::new("p::more", "tests::adds"), Outcome::Passed)])
+        .unwrap();
+    project.cx.update(|_, cx| cx.set_global(HistorySaved(1)));
+    assert_eq!(items(&mut project), [run_test(), debug()]);
+
+    // The manifest gets the target; the root is the same.
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"p\"\n\n[[test]]\nname = \"more\"\npath = \"src/more.rs\"\n",
+    )
+    .unwrap();
+    project.workbench.update(project.cx, |_, cx| cx.notify());
+    // The read is off the main thread: wait for its result.
+    for _ in 0..200 {
+        project.cx.executor().run_until_parked();
+        if project
+            .lenses()
+            .get(1)
+            .is_some_and(|lens| lens.items.len() == HISTORY + 1)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(items(&mut project)[HISTORY].0, "passed in the last run");
+}

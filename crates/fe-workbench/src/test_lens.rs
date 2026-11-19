@@ -323,6 +323,7 @@ impl State {
             loaded: Rc::default(),
             reads: Rc::default(),
             targets: Rc::default(),
+            manifests: Rc::default(),
         }
     }
 }
@@ -342,6 +343,34 @@ struct State {
     reads: Rc<std::cell::Cell<u64>>,
     /// The root's test targets.
     targets: Rc<RefCell<Targets>>,
+    /// The manifests the targets were read at.
+    manifests: Rc<RefCell<Vec<Stamp>>>,
+}
+
+/// A manifest's path and, if it can be read, when it changed and its size.
+type Stamp = (PathBuf, Option<(std::time::SystemTime, u64)>);
+
+/// The stamps of the root's `Cargo.toml` and of the manifests of the
+/// packages `targets` are of (the workspace's members), so an edit to
+/// either shows.
+fn manifest_stamps(root: &Path, targets: &[TestTarget]) -> Vec<Stamp> {
+    let mut paths = vec![root.join(verbatim!("Cargo.toml"))];
+    for target in targets {
+        let manifest = (target.root.ancestors().skip(1))
+            .map(|dir| dir.join(verbatim!("Cargo.toml")))
+            .find(|manifest| manifest.is_file());
+        paths.extend(manifest);
+    }
+    paths.sort();
+    paths.dedup();
+    (paths.into_iter())
+        .map(|path| {
+            let stamp = std::fs::metadata(&path)
+                .and_then(|meta| Ok((meta.modified()?, meta.len())))
+                .ok();
+            (path, stamp)
+        })
+        .collect()
 }
 
 pub(crate) fn init(cx: &mut App) {
@@ -371,7 +400,13 @@ fn sync(workbench: &mut Workbench, again: &State, cx: &mut Context<Workbench>) {
     let root = workbench.root().map(std::path::Path::to_owned);
     if *again.loaded.borrow() != root {
         load_history(workbench, again, cx);
-        load_targets(workbench, again, cx);
+        load_targets(workbench, again, true, cx);
+    } else if let Some(root) = &root {
+        // A manifest changed: members or targets were added or removed.
+        let now = manifest_stamps(root, &again.targets.borrow().list);
+        if now != *again.manifests.borrow() {
+            load_targets(workbench, again, false, cx);
+        }
     }
     let on = workbench.lsp.code_lens_on.get() && workbench.root_trusted();
     let editors = match (&root, on) {
@@ -433,13 +468,26 @@ fn sync(workbench: &mut Workbench, again: &State, cx: &mut Context<Workbench>) {
 
 /// Reads the root's test targets off the main thread, then has the editors
 /// work out their tests' identities from them.
-fn load_targets(workbench: &mut Workbench, state: &State, cx: &mut Context<Workbench>) {
+fn load_targets(
+    workbench: &mut Workbench,
+    state: &State,
+    new_root: bool,
+    cx: &mut Context<Workbench>,
+) {
     let root = workbench.root().map(Path::to_owned);
     let asked = {
         let mut targets = state.targets.borrow_mut();
-        targets.list.clear();
+        // Another root's targets are no use; a manifest's change keeps
+        // the old ones until the new are read.
+        if new_root {
+            targets.list.clear();
+        }
         targets.generation += 1;
         targets.generation
+    };
+    *state.manifests.borrow_mut() = match &root {
+        Some(root) => manifest_stamps(root, &state.targets.borrow().list),
+        None => Vec::new(),
     };
     let Some(root) = root else {
         return;
@@ -465,6 +513,9 @@ fn load_targets(workbench: &mut Workbench, state: &State, cx: &mut Context<Workb
                     targets.list = listed;
                     targets.generation += 1;
                 }
+                // The members' manifests are known now.
+                *state.manifests.borrow_mut() =
+                    manifest_stamps(&root, &state.targets.borrow().list);
                 cx.notify();
             })
             .ok();
