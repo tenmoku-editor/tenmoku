@@ -28,6 +28,10 @@ pub enum ShortcutSource {
     Default,
     /// Any later layer: the user's keymap.
     User,
+    /// A layer a host set on behalf of someone else, a plugin's keys among
+    /// them ([`Binding::host`]): which owner is the host's to say, since
+    /// only it knows their name, so this variant names none.
+    Plugin,
 }
 
 /// Why a binding doesn't simply run its command when its keys are pressed.
@@ -183,9 +187,13 @@ impl ShortcutsModel {
                 label: label(&binding.keys, os),
                 when: binding.context.as_ref().map(ToString::to_string),
                 args: (!binding.args.is_null()).then(|| binding.args.to_string()),
-                source: match binding.layer {
-                    0 => ShortcutSource::Default,
-                    _ => ShortcutSource::User,
+                // A host's layer goes in with the defaults, so its
+                // bindings are told apart by `Binding::host` and not by
+                // where the layer sits (T2107).
+                source: match (binding.host, binding.layer) {
+                    (true, _) => ShortcutSource::Plugin,
+                    (false, 0) => ShortcutSource::Default,
+                    (false, _) => ShortcutSource::User,
                 },
                 location: binding.location.clone(),
                 issues,
@@ -320,9 +328,9 @@ impl ShortcutsModel {
     ///   `"ctrl-k ctrl-0"`, match only by keys: bindings that start with
     ///   them, or equal them if `exact` or quoted. Keys that don't parse are
     ///   matched as words.
-    /// - `@source:user` or `@source:default` keeps only bindings from
-    ///   there; `@command:<id>` only that command. Either may be anywhere
-    ///   in the query, after `@keybinding:` too.
+    /// - `@source:user`, `@source:default` or `@source:plugin` keeps only
+    ///   bindings from there; `@command:<id>` only that command. Either may
+    ///   be anywhere in the query, after `@keybinding:` too.
     ///
     /// Keys are written as in a keymap file, as on this model's platform,
     /// or as the labels print them, as in `Ctrl+Shift+K`, `Super+K` or
@@ -399,6 +407,7 @@ impl Query {
                 match source.to_ascii_lowercase().as_str() {
                     "user" => parsed.source = Some(ShortcutSource::User),
                     "default" => parsed.source = Some(ShortcutSource::Default),
+                    "plugin" => parsed.source = Some(ShortcutSource::Plugin),
                     _ => unfiltered.push(word),
                 }
             } else if let Some(id) = word.strip_prefix("@command:") {

@@ -174,6 +174,18 @@ binding there is. It runs only where nothing else wants those keys:
 Your bindings go away when the plugin is disabled, stopped after a failed call,
 revoked or uninstalled, and come back when it loads or reloads.
 
+**The user can see and change them.** While your plugin is loaded, its commands
+are listed in Keyboard Shortcuts (`secondary-k secondary-s`) and in Search
+Keymaps, titled as you registered them, with the Source column reading
+`Plugin: <your name>` — the `name` from your `extension.toml`, so give it one a
+user will recognise. From there they can remove a binding of yours, which
+writes an unbind (`command = ""`) to their own `keymap.toml`, or bind your
+command to keys of their choosing, which writes an ordinary user binding. Both
+outrank anything your manifest asks for, and neither changes your manifest:
+a user's `keymap.toml` is theirs, and a reload of your plugin will not undo
+their choice. Use `@source:plugin` in the Keyboard Shortcuts search to list
+only the bindings plugins asked for.
+
 ## Trust
 
 For the preview, trust is a local, unsigned install plus the grant prompt. The

@@ -151,6 +151,7 @@ workbench-setup-shortcuts-column-source = Source
 # Where a binding comes from: a keymap the app ships, or the user's keymap.toml.
 workbench-setup-shortcuts-source-default = Default
 workbench-setup-shortcuts-source-user = User
+workbench-setup-shortcuts-source-plugin = Plugin: { $name }
 # A line's menu.
 workbench-setup-shortcuts-copy-command-id = Copy Command ID
 workbench-setup-shortcuts-add = Add Keybinding

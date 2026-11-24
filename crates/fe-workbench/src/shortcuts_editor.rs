@@ -79,7 +79,7 @@ use kiln_shell::{PaneItem, PaneView as _};
 
 use self::recorder::Recorder;
 use crate::{
-    ListedCommands, Workbench,
+    ListedCommands, Workbench, plugin_host,
     picker::{self, PaletteOp},
     workbench::toast::{self, Toast},
 };
@@ -320,6 +320,10 @@ impl ShortcutsEditor {
                     source = Some(ShortcutSource::Default);
                     false
                 }
+                Some(name) if name.eq_ignore_ascii_case("plugin") => {
+                    source = Some(ShortcutSource::Plugin);
+                    false
+                }
                 _ => true,
             })
             .collect();
@@ -437,14 +441,40 @@ impl ShortcutsEditor {
         })
     }
 
-    /// Where `binding` comes from: the user's `keymap.toml`, or else a
-    /// keymap the app ships. Not [`ShortcutBinding::source`], which takes
-    /// only the first layer for the defaults, where the app's keymap may
-    /// lie over kiln's and its modules'.
+    /// Where `binding` comes from: a plugin, the user's `keymap.toml`, or
+    /// else a keymap the app ships. Only the last two are decided here -
+    /// a plugin's layer goes in with the defaults and is told apart by
+    /// [`ShortcutBinding::source`], which the model sets from
+    /// `Binding::host` (T2107). The Default/User split is not taken from
+    /// there, since that takes only the first layer for the defaults,
+    /// where the app's keymap may lie over kiln's and its modules'.
     pub(crate) fn source(&self, binding: &ShortcutBinding) -> ShortcutSource {
+        if binding.source == ShortcutSource::Plugin {
+            return ShortcutSource::Plugin;
+        }
         match &self.user_keymap {
             Some(user) if binding.location.file == *user => ShortcutSource::User,
             _ => ShortcutSource::Default,
+        }
+    }
+
+    /// What the Source column reads for `row`'s `binding`: the plugin's
+    /// display name for one a plugin asked for, else Default or User.
+    /// Empty for a row with no binding.
+    pub(crate) fn source_label(
+        &self,
+        row: &ShortcutRow,
+        binding: Option<&ShortcutBinding>,
+        cx: &App,
+    ) -> SharedString {
+        match binding.map(|binding| self.source(binding)) {
+            Some(ShortcutSource::Default) => tr!("workbench-setup-shortcuts-source-default"),
+            Some(ShortcutSource::User) => tr!("workbench-setup-shortcuts-source-user"),
+            Some(ShortcutSource::Plugin) => {
+                let name = plugin_name(&row.command, cx);
+                tr!("workbench-setup-shortcuts-source-plugin", name = name)
+            }
+            None => SharedString::default(),
         }
     }
 
@@ -843,11 +873,7 @@ impl ShortcutsEditor {
         let when = binding
             .and_then(|binding| binding.when.clone())
             .unwrap_or_default();
-        let source = match binding.map(|binding| self.source(binding)) {
-            Some(ShortcutSource::Default) => tr!("workbench-setup-shortcuts-source-default"),
-            Some(ShortcutSource::User) => tr!("workbench-setup-shortcuts-source-user"),
-            None => SharedString::default(),
-        };
+        let source = self.source_label(row, binding, cx);
         let cell = || {
             div()
                 .flex_none()
@@ -1412,8 +1438,24 @@ fn commands(keymap: &Keymap, cx: &App) -> Vec<CommandInfo> {
             title: meta.label().into(),
             context: meta.context.map(|context| context.to_string()),
         });
+    // A loaded plugin's commands, so its bindings get a titled row and
+    // one it bound to nothing gets a row to Add a binding on (T2107).
+    let plugins = (plugin_host::plugin_commands(cx).into_iter()).map(|row| CommandInfo {
+        id: row.meta.id.as_str().to_owned(),
+        title: row.meta.label().into(),
+        context: row.meta.context.as_ref().map(ToString::to_string),
+    });
     // The model keeps the first of an ID.
-    typed.chain(metas).collect()
+    typed.chain(metas).chain(plugins).collect()
+}
+
+/// The display name of the plugin whose command `command` is, or `command`
+/// itself if no loaded plugin has it: a plugin can stop between a resolve
+/// and a draw, and its id reads better there than nothing.
+fn plugin_name(command: &str, cx: &App) -> String {
+    (plugin_host::plugin_commands(cx).into_iter())
+        .find(|row| row.meta.id.as_str() == command)
+        .map_or_else(|| command.to_owned(), |row| row.plugin)
 }
 
 /// What a clashing binding's warning says: the other commands bound to

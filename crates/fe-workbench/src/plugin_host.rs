@@ -643,6 +643,39 @@ pub(crate) fn key_context(cx: &App) -> Option<KeyContext> {
     Some(context)
 }
 
+/// A command a loaded plugin registered, as the Keyboard Shortcuts editor
+/// and Search Keymaps list it (T2107).
+pub(crate) struct PluginCommandRow {
+    /// Its id, title and the context the plugin declared it for - not the
+    /// palette's copy, whose context carries the load's flag as well.
+    pub(crate) meta: CommandMeta,
+    /// The plugin's display name, which the Source column shows: a user
+    /// knows a plugin by its name, not by the id its commands are under.
+    pub(crate) plugin: String,
+}
+
+/// Every loaded plugin's commands, each with the plugin it belongs to.
+///
+/// One definition with two readers, so a command cannot be titled one way
+/// in the Keyboard Shortcuts editor and another in Search Keymaps. The
+/// commands a plugin registered but bound to nothing are here too: a row
+/// without a binding is where Add Keybinding starts.
+pub(crate) fn plugin_commands(cx: &App) -> Vec<PluginCommandRow> {
+    let Some(host) = cx.try_global::<PluginHost>() else {
+        return Vec::new();
+    };
+    (host.slots.values())
+        .filter_map(|slot| slot.loaded.as_ref())
+        .flat_map(|loaded| {
+            let plugin = loaded.artifact.manifest.name.clone();
+            (loaded.commands.iter()).map(move |command| PluginCommandRow {
+                meta: command.meta().clone(),
+                plugin: plugin.clone(),
+            })
+        })
+        .collect()
+}
+
 /// The trusted roots of the open windows changed, maybe: those of plugins
 /// with an `fs` grant reload if so.
 pub(crate) fn workspace_changed(cx: &mut App) {
@@ -4067,6 +4100,10 @@ mod plugin_host_tests;
 #[cfg(test)]
 #[path = "plugin_bindings_tests.rs"]
 mod plugin_bindings_tests;
+
+#[cfg(test)]
+#[path = "plugin_bindings_ui_tests.rs"]
+mod plugin_bindings_ui_tests;
 
 #[cfg(test)]
 mod programs_tests {

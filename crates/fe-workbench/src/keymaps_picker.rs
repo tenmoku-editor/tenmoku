@@ -60,6 +60,10 @@ struct Row {
     title: String,
     /// Where it applies, as its predicate prints; empty for everywhere.
     context: String,
+    /// Who asked for it, where that is not the app or the user: the
+    /// plugin's name, as the Keyboard Shortcuts editor's Source column
+    /// shows it. Empty for everything else (T2107).
+    source: String,
     /// What the query matches: the keys, then the title.
     matched: String,
     action: Action,
@@ -72,9 +76,21 @@ impl Row {
             keys,
             title,
             context,
+            source: String::new(),
             matched,
             action,
         }
+    }
+
+    /// The same row, attributed to the plugin named `plugin`: a binding
+    /// from one of `host_keys`' layers. The text is the editor's Source
+    /// message, so one plugin reads the same in both places.
+    ///
+    /// Not `from_plugin`: a `from_*` method that takes `self` is
+    /// `clippy::wrong_self_convention`.
+    fn attributed_to(mut self, plugin: &str) -> Self {
+        self.source = tr!("workbench-setup-shortcuts-source-plugin", name = plugin).to_string();
+        self
     }
 }
 
@@ -94,14 +110,30 @@ fn titles(cx: &App) -> HashMap<String, String> {
         .into_iter()
         .chain(listed.iter().cloned())
         .map(|meta| (meta.id.as_str().to_owned(), meta.label().into()));
-    for (id, title) in typed.chain(metas) {
+    let plugins = (crate::plugin_host::plugin_commands(cx).into_iter())
+        .map(|row| (row.meta.id.as_str().to_owned(), row.meta.label().into()));
+    for (id, title) in typed.chain(metas).chain(plugins) {
         titles.entry(id).or_insert(title);
     }
     titles
 }
 
-/// The keymap's bindings that can run, by title, then keys.
-fn binding_rows(keymap: &Keymap, titles: &HashMap<String, String>) -> Vec<Row> {
+/// The display name of the plugin each loaded plugin's commands belong to,
+/// by command id: what attributes a binding from one of `host_keys`'
+/// layers to the plugin that asked for it.
+fn plugin_names(cx: &App) -> HashMap<String, String> {
+    (crate::plugin_host::plugin_commands(cx).into_iter())
+        .map(|row| (row.meta.id.as_str().to_owned(), row.plugin))
+        .collect()
+}
+
+/// The keymap's bindings that can run, by title, then keys. A binding a
+/// host set per owner carries that owner's name ([`plugin_names`]).
+fn binding_rows(
+    keymap: &Keymap,
+    titles: &HashMap<String, String>,
+    plugins: &HashMap<String, String>,
+) -> Vec<Row> {
     let bindings = keymap.bindings();
     let mut rows: Vec<Row> = (bindings.iter().enumerate())
         .filter(|(ix, binding)| {
@@ -115,7 +147,11 @@ fn binding_rows(keymap: &Keymap, titles: &HashMap<String, String>) -> Vec<Row> {
             let context = (binding.context.as_ref()).map_or_else(String::new, ToString::to_string);
             let keys = fe_keymap::shortcut_label(&binding.keys);
             let action = Action::Command(binding.command.clone(), binding.args.clone());
-            Row::new(keys, title, context, action)
+            let row = Row::new(keys, title, context, action);
+            match binding.host.then(|| plugins.get(id)).flatten() {
+                Some(plugin) => row.attributed_to(plugin),
+                None => row,
+            }
         })
         .collect();
     rows.sort_by_cached_key(|row| (row.title.to_lowercase(), row.keys.clone()));
@@ -258,6 +294,21 @@ impl KeymapsPicker {
 
 #[cfg(test)]
 impl KeymapsPicker {
+    /// The matches: each one's keys, title, context and attribution.
+    pub(crate) fn sourced(&self) -> Vec<(String, String, String, String)> {
+        (self.rows.matches().iter())
+            .map(|(row, _)| {
+                let row = &self.rows.rows()[*row];
+                (
+                    row.keys.clone(),
+                    row.title.clone(),
+                    row.context.clone(),
+                    row.source.clone(),
+                )
+            })
+            .collect()
+    }
+
     /// The matches: each one's keys, title and context.
     pub(crate) fn labels(&self) -> Vec<(String, String, String)> {
         (self.rows.matches().iter())
@@ -325,6 +376,14 @@ impl PickerDelegate for KeymapsPicker {
             .child(
                 div()
                     .ml_auto()
+                    .flex_none()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(ui.muted_text)
+                    .child(row.source.clone()),
+            )
+            .child(
+                div()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
@@ -334,10 +393,10 @@ impl PickerDelegate for KeymapsPicker {
             .into_any_element()
     }
 
-    /// The entry's keys, then its title and context.
+    /// The entry's keys, then its title, its attribution and its context.
     fn match_label(&self, ix: usize, _: &App) -> SharedString {
         let row = self.rows.row(ix);
-        let parts = [&row.keys, &row.title, &row.context];
+        let parts = [&row.keys, &row.title, &row.source, &row.context];
         let parts: Vec<&str> = (parts.into_iter())
             .map(String::as_str)
             .filter(|part| !part.is_empty())
@@ -432,7 +491,8 @@ impl Workbench {
         let previous = window.focused(cx);
         let stack = keys::context_stack(&window.context_stack(), cx);
         let titles = titles(cx);
-        let mut rows = binding_rows(&fe_gpui::current_keymap(cx), &titles);
+        let plugins = plugin_names(cx);
+        let mut rows = binding_rows(&fe_gpui::current_keymap(cx), &titles, &plugins);
         let editor = self.active_editor(cx).cloned();
         let vim = editor.as_ref().and_then(|editor| {
             let state = editor.read(cx).vim_state()?;
