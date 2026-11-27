@@ -5,7 +5,9 @@
 //! Client and server are always one build (§ 2.5), so a body type may change
 //! in any release with no compatibility rule. On top of the frames, [`Mux`]
 //! multiplexes requests and streams over a [`Link`] with per-channel
-//! credit, cancel, a heartbeat and the strict handshake.
+//! credit, cancel, a heartbeat and the strict handshake. A [`Relay`]
+//! splices a dynamic channel's stream to a TCP connection, for forwarded
+//! ports (§ 8).
 
 pub mod clock;
 mod control;
@@ -15,6 +17,7 @@ pub mod heartbeat;
 mod link;
 mod mux;
 mod path;
+pub mod relay;
 mod search;
 #[cfg(feature = "test-support")]
 pub mod testing;
@@ -34,8 +37,11 @@ pub use fs::{
     ListingLost, Placed, Stat, Time, TrashRecord, WriteExpect,
 };
 pub use link::Link;
-pub use mux::{Accept, Config, Event, HandshakeError, Incoming, Lost, Mux, MuxError, Stream};
+pub use mux::{
+    Accept, Config, Event, HandshakeError, Incoming, Lost, Mux, MuxError, StopSignal, Stream,
+};
 pub use path::PathBytes;
+pub use relay::{Relay, relay};
 pub use search::{
     FILES_BATCH, FileMatches, LineMatch, PathFilter, SearchData, SearchFailure, SearchOp,
     SearchOptions, SearchQuery, SearchSummary,

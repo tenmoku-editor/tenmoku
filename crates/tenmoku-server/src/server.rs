@@ -8,6 +8,7 @@
 
 use crate::Config;
 use crate::clock::Clock;
+use crate::forward;
 use crate::services::Services;
 use fe_remote_proto::{
     Accept, ControlOp, HandshakeError, Hello, Incoming, IoError, IoKind, Link, Mux, OpenTarget,
@@ -194,9 +195,12 @@ impl Shared {
         };
         let token = made.expect("an accepted handshake made a session");
         let services = Services::new((self.config.hosts)());
+        // Shared with the threads that answer `Open`.
+        let mux = Arc::new(mux);
+        let channels = Arc::new(forward::Channels::new());
         while let Some(incoming) = mux.accept() {
             if incoming.header.chan == chan::CONTROL {
-                answer(incoming);
+                answer(&mux, &channels, incoming);
             } else {
                 services.serve(incoming);
             }
@@ -569,14 +573,13 @@ fn signal_group(leader: &Child, signal: libc::c_int) {
     }
 }
 
-/// Answers a request on the control channel. Only `Open` is one, and
-/// nothing can be opened yet.
-fn answer(incoming: Incoming) {
+/// Answers a request on the control channel. Only `Open` is one, and only
+/// a TCP connection to a loopback port can be opened (D § 8).
+fn answer(mux: &Arc<Mux>, channels: &Arc<forward::Channels>, incoming: Incoming) {
     let status = match incoming.op::<ControlOp>() {
-        Ok(ControlOp::Open(OpenTarget::Tcp { host, port })) => Status::Error(IoError {
-            kind: IoKind::Unsupported,
-            message: format!("this tenmoku-server can't open a connection to {host}:{port} yet"),
-        }),
+        Ok(ControlOp::Open(OpenTarget::Tcp { host, port })) => {
+            return forward::open(mux, channels, incoming, host, port);
+        }
         Err(e) => Status::Error(IoError {
             kind: IoKind::InvalidData,
             message: e.to_string(),

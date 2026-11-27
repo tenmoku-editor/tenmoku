@@ -5,7 +5,7 @@
 use crate::Connection;
 use fe_remote_proto::{Lost, Mux};
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 /// How often work that waits on the link looks whether it is still
@@ -23,7 +23,13 @@ pub struct Conn(Arc<Slot>);
 struct Slot {
     state: Mutex<Current>,
     changed: Condvar,
+    /// Told after each [`Conn::reconnected`] and [`Conn::disconnected`],
+    /// with no lock held: a window's port forwards.
+    watchers: Mutex<Vec<Weak<Watcher>>>,
 }
+
+/// What [`Conn::watch`] calls.
+pub(crate) type Watcher = dyn Fn() + Send + Sync;
 
 struct Current {
     connection: Option<Arc<Connection>>,
@@ -32,6 +38,18 @@ struct Current {
     generation: u64,
     /// No next connection is coming.
     disconnected: bool,
+    /// Counts the disconnects, so a watcher told late still sees one that
+    /// a reconnect has followed.
+    disconnects: u64,
+}
+
+/// Where a [`Conn`] is: which connection, and how many disconnects it has
+/// been through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Epoch {
+    pub(crate) generation: u64,
+    pub(crate) disconnects: u64,
+    pub(crate) disconnected: bool,
 }
 
 /// Why a remote call failed for the link rather than for the host: the
@@ -117,8 +135,10 @@ impl Conn {
                 connection: Some(Arc::new(connection)),
                 generation: 0,
                 disconnected: false,
+                disconnects: 0,
             }),
             changed: Condvar::new(),
+            watchers: Mutex::new(Vec::new()),
         }))
     }
 
@@ -139,6 +159,8 @@ impl Conn {
         st.generation += 1;
         st.disconnected = false;
         self.0.changed.notify_all();
+        drop(st);
+        self.tell_watchers();
     }
 
     /// No next connection is coming (the grace ended, say, or the window
@@ -149,7 +171,42 @@ impl Conn {
         let mut st = self.lock();
         st.connection = None;
         st.disconnected = true;
+        st.disconnects += 1;
         self.0.changed.notify_all();
+        drop(st);
+        self.tell_watchers();
+    }
+
+    /// The connection's generation, the disconnects so far, and whether
+    /// it's disconnected now, read together.
+    pub(crate) fn epoch(&self) -> Epoch {
+        let st = self.lock();
+        Epoch {
+            generation: st.generation,
+            disconnects: st.disconnects,
+            disconnected: st.disconnected,
+        }
+    }
+
+    /// Calls `watcher` after each [`Conn::reconnected`] and
+    /// [`Conn::disconnected`], until it's dropped. It's called with no lock
+    /// held, and may be called for two changes at once, or late: it should
+    /// read the [`Conn::epoch`], not count calls.
+    pub(crate) fn watch(&self, watcher: &Arc<Watcher>) {
+        let mut watchers = self.0.watchers.lock().unwrap_or_else(|e| e.into_inner());
+        watchers.retain(|w| w.strong_count() > 0);
+        watchers.push(Arc::downgrade(watcher));
+    }
+
+    fn tell_watchers(&self) {
+        let watchers: Vec<Arc<Watcher>> = {
+            let mut watchers = self.0.watchers.lock().unwrap_or_else(|e| e.into_inner());
+            watchers.retain(|w| w.strong_count() > 0);
+            watchers.iter().filter_map(Weak::upgrade).collect()
+        };
+        for watcher in watchers {
+            watcher();
+        }
     }
 
     /// The connection now.

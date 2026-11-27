@@ -7,6 +7,7 @@ use crate::window::MAX_DATA;
 use crate::{FrameError, HEADER, Header, IoError, IoKind, Kind, Status, frame};
 use serde::{Deserialize, Serialize};
 use std::future::poll_fn;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar};
 use std::task::{Context, Poll};
 
@@ -355,5 +356,80 @@ impl Drop for Stream {
         }
         self.shared.consumed(st, self.key.0, leftover, true);
         self.shared.retire_if_done(st, self.key);
+        // The stream is gone: its stop signals' waits end.
+        self.cv.notify_all();
+    }
+}
+
+impl Stream {
+    /// A handle another thread can wait on until this stream must stop
+    /// sending ([`StopSignal::wait`]), without holding the stream: what
+    /// relays its bytes to a socket watches it, so a cancel or a lost link
+    /// reaches a socket whose reads and writes are blocked.
+    pub fn stop_signal(&self) -> StopSignal {
+        StopSignal {
+            shared: self.shared.clone(),
+            key: self.key,
+            cv: self.cv.clone(),
+            released: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// See [`Stream::stop_signal`]. Clones share one release.
+#[derive(Clone)]
+pub struct StopSignal {
+    shared: Arc<Shared>,
+    key: Key,
+    cv: Arc<Condvar>,
+    released: Arc<AtomicBool>,
+}
+
+impl StopSignal {
+    /// Waits until the stream's sender must stop: the peer cancelled, or
+    /// the link is lost, or the [`Stream`] has been dropped. True then;
+    /// false if [`StopSignal::release`] came first.
+    pub fn wait(&self) -> bool {
+        let mut st = self.shared.lock();
+        loop {
+            if self.released.load(Ordering::SeqCst) {
+                return false;
+            }
+            if self.stopped(&st) {
+                return true;
+            }
+            st.wait(&self.cv);
+        }
+    }
+
+    /// Whether the stream's sender must stop now.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped(&self.shared.lock())
+    }
+
+    fn stopped(&self, st: &super::state::State) -> bool {
+        st.lost.is_some()
+            || (st.routes.get(&self.key)).is_none_or(|r| r.stopped || r.holder == Holder::Dropped)
+    }
+
+    /// Ends every [`StopSignal::wait`], now and later, with false.
+    pub fn release(&self) {
+        // Under the lock, so a waiter between its look and its wait sees
+        // the notify.
+        let _st = self.shared.lock();
+        self.released.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+#[path = "stop_signal_tests.rs"]
+mod stop_signal_tests;
+
+impl std::fmt::Debug for StopSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StopSignal")
+            .field("chan", &self.key.0)
+            .finish_non_exhaustive()
     }
 }

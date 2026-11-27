@@ -11,7 +11,7 @@
 mod state;
 mod stream;
 
-pub use stream::Stream;
+pub use stream::{StopSignal, Stream};
 
 use crate::clock::Clock;
 use crate::frame::{self, check_body};

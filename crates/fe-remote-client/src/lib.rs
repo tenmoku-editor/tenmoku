@@ -19,7 +19,8 @@
 //! `FsHost`, `WatchHost` and `SearchHost` (D § 5), over a [`Conn`]: the
 //! connection now, which whoever reconnects the window replaces. A read
 //! whose link drops runs once more on the next connection, and a write
-//! fails with [`LinkError::Lost`] (D § 7).
+//! fails with [`LinkError::Lost`] (D § 7). Its [`Forwards`] forward ports
+//! through the protocol to `127.0.0.1` here (D § 8).
 
 pub mod bootstrap;
 mod connect;
@@ -37,7 +38,9 @@ pub use connect::{
     Answer, ConnectError, Connection, Connector, Failed, SignIn, State, server_build,
 };
 #[cfg(unix)]
-pub use remote::{Conn, LinkError, RemoteHost};
+pub use remote::{
+    BadPortSpec, Conn, Forward, ForwardSource, Forwards, LinkError, PortSpec, RemoteHost, Unbound,
+};
 pub use source::{Archive, DevServer, Payload, Release, ServerSource, is_dev_build, pack};
 #[cfg(unix)]
 pub use ssh::{OPTIONS, SshTransport, remote_word};

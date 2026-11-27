@@ -10,14 +10,19 @@
 //! watches again on each next connection, and a search or file list that
 //! has delivered nothing yet runs again once. Dropping a watch's
 //! subscription or a search's stream cancels its request.
+//!
+//! [`Forwards`] are the window's forwarded ports over the same [`Conn`]
+//! (D § 8): a loopback listener each, relayed over `Open{Tcp}` channels.
 
 mod conn;
+mod forward;
 mod fs;
 mod search;
 mod watch;
 mod wire;
 
 pub use conn::{Conn, LinkError};
+pub use forward::{BadPortSpec, Forward, ForwardSource, Forwards, PortSpec, Unbound};
 
 use fe_host::HostSet;
 use std::sync::atomic::{AtomicBool, Ordering};

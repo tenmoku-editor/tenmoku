@@ -12,10 +12,11 @@
 //! [`serve`] runs one session over any link, so a client's tests can run a
 //! server in-process without the binary.
 //!
-//! Pings are answered on the control channel, and `Open` ends with an
-//! `Unsupported` status. The fixed service channels serve fe-host's
-//! `FsHost`, `WatchHost` and `SearchHost` from the session's [`Hosts`]
-//! (D § 2.2, § 5).
+//! Pings are answered on the control channel, and `Open{Tcp}` connects to
+//! one of the host's loopback ports and relays it over a bulk channel of
+//! its own, for the client's port forwards (D § 8). The fixed service
+//! channels serve fe-host's `FsHost`, `WatchHost` and `SearchHost` from the
+//! session's [`Hosts`] (D § 2.2, § 5).
 
 #![cfg(unix)]
 
@@ -28,6 +29,7 @@ macro_rules! log {
 pub mod clock;
 mod convert;
 mod daemon;
+mod forward;
 mod paths;
 mod server;
 mod services;
