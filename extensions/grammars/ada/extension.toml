@@ -1,0 +1,16 @@
+id = "tenmoku.grammar_ada"
+name = "Ada syntax"
+version = "1.0.0"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "ada"
+wasm = "tree-sitter-ada.wasm"
+extensions = ["adb", "ads", "ada"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+line_comment = "--"
+earlier_patterns_win = false
