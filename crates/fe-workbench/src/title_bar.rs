@@ -4,7 +4,8 @@
 //!
 //! - **Left**, after the traffic lights: back and forward (`nav.back`,
 //!   `nav.forward`), each off while the navigation history has nowhere to
-//!   go; then the project widget, the root folder's name and a chevron,
+//!   go; then the project widget, the root folder's name (a remote one's
+//!   with its host, `app — neon`, as Open Recent shows it) and a chevron,
 //!   which opens Open Recent (`workbench.open_recent`); and beside it, no
 //!   slash between them, the branch widget, HEAD's branch (its short id
 //!   when detached), its marks and ahead/behind counts (`git_branch`) and a
@@ -26,6 +27,7 @@
 use std::{collections::HashMap, path::Path, rc::Rc};
 
 use fe_command::Source;
+use fe_host::ProjectLocation;
 use fe_ui::{Button, Icon, IconButton, Tooltip};
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Empty, Global, InteractiveElement as _,
@@ -38,6 +40,7 @@ use kiln_shell::{TitleBarItems, TitleBarSlot};
 use crate::{
     Workbench,
     pane_toolbar::{self, NavButtons},
+    workbench::recent_picker::remote_label,
 };
 
 // The unified title bar's metrics and window options are kiln's.
@@ -133,12 +136,27 @@ pub(crate) fn branch_anchor(window: &Window, cx: &App) -> Option<Bounds<Pixels>>
     anchors.get(&window.window_handle().window_id()).copied()
 }
 
-/// The root folder's name, or Tenmoku with no root.
+/// The local root folder's name, or Tenmoku with no root: see
+/// [`location_name`].
 pub(crate) fn name(root: Option<&Path>) -> SharedString {
-    root.and_then(Path::file_name).map_or_else(
-        || SharedString::from(NO_ROOT),
-        |name| SharedString::from(name.to_string_lossy().into_owned()),
+    location_name(
+        root.map(|root| ProjectLocation::Local(root.to_owned()))
+            .as_ref(),
     )
+}
+
+/// The name of the root folder at `location`, which titles its window: a
+/// local one's last component, or a remote one's and its host's
+/// destination, `app — neon` ([`remote_label`]); Tenmoku with no root.
+pub(crate) fn location_name(location: Option<&ProjectLocation>) -> SharedString {
+    match location {
+        Some(ProjectLocation::Local(root)) => root.file_name().map_or_else(
+            || SharedString::from(NO_ROOT),
+            |name| SharedString::from(name.to_string_lossy().into_owned()),
+        ),
+        Some(remote) => remote_label(remote).unwrap_or_default().into(),
+        None => SharedString::from(NO_ROOT),
+    }
 }
 
 /// The bar's items for `workbench`, which read its state each time the bar

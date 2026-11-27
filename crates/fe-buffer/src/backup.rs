@@ -15,6 +15,13 @@
 //! neither, from any process, removes the half-written pair or the
 //! temporary file of a write in progress.
 //!
+//! A window's backups are its root's: [`BackupStore::at`] keeps them in
+//! `<state_dir>/backups/<key>`, keyed as the root's saved layouts are, by
+//! the hash of its location's text form. A local root's key is its
+//! canonical path's, as before there were locations, and a remote root's
+//! is its `ssh://` URI's. The backups themselves stay on this machine, so
+//! a remote window's unsaved edits outlive a lost link.
+//!
 //! Backups may hold anything the user typed, so the directory is mode 0700
 //! and the files 0600. The meta is a small TOML document written and read
 //! here, without a TOML dependency.
@@ -30,6 +37,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use fe_host::ProjectLocation;
 use fe_text::{Encoding, FileEncoding, LineEnding, Text};
 
 use crate::{Buffer, DiskStamp};
@@ -147,6 +155,8 @@ const TEXT_EXT: &str = "txt";
 const META_EXT: &str = "toml";
 const TEMP_EXT: &str = "tmp";
 const LOCK_NAME: &str = ".lock";
+/// The directory under the state directory that holds each root's store.
+const BACKUPS_DIR: &str = "backups";
 
 /// Where [`BackupStore::write_with`] pauses, for tests of what runs
 /// meanwhile.
@@ -190,6 +200,21 @@ impl BackupStore {
     /// A store in `dir`, which is created, mode 0700, on the first write.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
+    }
+
+    /// The store of the windows on the folder at `root`, in `state_dir`:
+    /// `<state_dir>/backups/<key>`, `<key>` [`key`](Self::key)'s. The
+    /// windows with no root have the store of the empty local path.
+    pub fn at(state_dir: &Path, root: &ProjectLocation) -> Self {
+        Self::new(state_dir.join(BACKUPS_DIR).join(Self::key(root)))
+    }
+
+    /// What the store of the windows on the folder at `root` is named:
+    /// the FNV-1a 64 of its location's text form, in hex, which is its
+    /// saved layouts' key too. `root` is taken as it is, so a local one
+    /// should be canonical, as a window's root is.
+    pub fn key(root: &ProjectLocation) -> String {
+        crate::undo_store::key_of(root.text().as_encoded_bytes())
     }
 
     pub fn dir(&self) -> &Path {

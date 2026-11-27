@@ -11,8 +11,14 @@
 //! `workbench.untrust_folder` change the root's decision: they're typed,
 //! `#[kiln::command]` methods of the workbench (`workbench_commands.rs`)
 //! that record it ([`Workbench::set_root_trust`]).
+//!
+//! The decisions are keyed by a folder's location's text form
+//! ([`location_key`]): a local folder's canonical path, as ever, and a
+//! remote one's `ssh://` URI.
 
+use fe_host::ProjectLocation;
 use gpui::{App, Context, Window};
+use kiln::core::layout::LocationKey;
 use kiln_l10n::{text, tr};
 #[cfg(test)]
 pub(crate) use kiln_shell::trust::decide;
@@ -20,6 +26,20 @@ use kiln_shell::trust::{RootTrust, TrustHost, TrustPrompt};
 pub use kiln_shell::trust::{TrustChanged, set_trust_file};
 
 use crate::Workbench;
+
+/// The key the folder at `location` is kept under, in the trust file and
+/// the layouts (and so its backups): a local folder's path, which should
+/// be canonical, or a remote one's URI.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "remote windows (remote 5) key their state by it")
+)]
+pub(crate) fn location_key(location: &ProjectLocation) -> LocationKey {
+    match location {
+        ProjectLocation::Local(path) => LocationKey::Local(path.clone()),
+        remote => LocationKey::Remote(remote.to_string()),
+    }
+}
 
 /// What the workbench asks the first time a folder is opened as one.
 pub(crate) fn prompt() -> TrustPrompt {

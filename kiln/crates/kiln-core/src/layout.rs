@@ -2,7 +2,9 @@
 
 //! Saved window layouts, one file per root folder: `<state>/layouts/<key>.json`
 //! (see [`AppPaths::layouts_dir`](crate::AppPaths::layouts_dir)), where
-//! `<key>` is [`layout_key`] of the canonical root. The file is
+//! `<key>` is the [`LocationKey::digest`] of the root's location: for a
+//! local root, [`layout_key`] of the canonical root, as before there were
+//! locations, and for a remote one, the hash of its URI. The file is
 //! `{"version": 1, "root": "<root>", "windows": [entry, …]}`, an entry per
 //! window, each a JSON object the app's shell writes, with its window's `id`
 //! and when it was `saved` (milliseconds since the Unix epoch). A file of
@@ -49,6 +51,7 @@
 
 use std::{
     collections::hash_map::RandomState,
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     hash::{BuildHasher as _, Hash as _, Hasher as _},
     io,
@@ -73,12 +76,70 @@ pub const VERSION: u64 = 1;
 /// A stable key for the canonical root folder `root`: the FNV-1a 64 hash
 /// of its bytes, in hex, so roots that aren't UTF-8 have one too.
 pub fn layout_key(root: &Path) -> String {
+    digest(root.as_os_str().as_encoded_bytes())
+}
+
+/// The FNV-1a 64 hash of `bytes`, as 16 hex digits.
+fn digest(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in root.as_os_str().as_encoded_bytes() {
+    for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// Where a project is, as what's kept per project (its layouts, its trust,
+/// an app's backups and undo history) is keyed by: its text form. kiln
+/// knows no locations of its own; the app fills this from its own.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LocationKey {
+    /// A folder on this machine, by its canonical path: its bytes are the
+    /// key, as they were before there were locations, so the files kept
+    /// for it read as they did.
+    Local(PathBuf),
+    /// A folder on another machine, by its URI, `scheme://…`
+    /// (`ssh://neon/home/me/src/app`), which is never a local path: a
+    /// local one is absolute, and no absolute path starts with a scheme.
+    /// It's compared, and hashed, as exact text.
+    Remote(String),
+}
+
+impl LocationKey {
+    /// The text form: the local path, or the URI.
+    pub fn text(&self) -> &OsStr {
+        match self {
+            LocationKey::Local(path) => path.as_os_str(),
+            LocationKey::Remote(uri) => OsStr::new(uri),
+        }
+    }
+
+    /// The text form's bytes, which the key is.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.text().as_encoded_bytes()
+    }
+
+    /// The FNV-1a 64 hash of [`as_bytes`](Self::as_bytes), in hex: what a
+    /// file name is made of. A local root's is its [`layout_key`].
+    pub fn digest(&self) -> String {
+        digest(self.as_bytes())
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self, LocationKey::Remote(_))
+    }
+}
+
+impl From<&Path> for LocationKey {
+    fn from(path: &Path) -> Self {
+        LocationKey::Local(path.to_owned())
+    }
+}
+
+impl From<PathBuf> for LocationKey {
+    fn from(path: PathBuf) -> Self {
+        LocationKey::Local(path)
+    }
 }
 
 /// A fresh window id: random, and never twice in a process.
@@ -169,7 +230,19 @@ impl LayoutStore {
         }
     }
 
-    /// The root folder the layouts are of.
+    /// The layouts of the folder at `location`, in `dir`: for a local one,
+    /// [`new`](Self::new)'s; for a remote one, under the hash of its URI,
+    /// which the file records as its root.
+    pub fn at(dir: impl Into<PathBuf>, location: &LocationKey) -> Self {
+        Self {
+            dir: dir.into(),
+            key: location.digest(),
+            root: PathBuf::from(location.text()),
+        }
+    }
+
+    /// The root folder the layouts are of, in its text form: a remote
+    /// one's is its URI.
     pub fn root(&self) -> &Path {
         &self.root
     }

@@ -10,6 +10,17 @@
 //! is that of the nearest of it and its ancestors with a decision. A file
 //! that can't be read, or isn't one this store writes, loads as empty, so
 //! every folder is undecided, and is never overwritten.
+//!
+//! Folders are keyed by their location's text form ([`LocationKey`]): a
+//! local folder by its canonical path, as before there were locations, so
+//! a file written then loads unchanged, and a remote one by its URI, as
+//! exact text: a URI isn't a path, so two that differ at all (by a `.`
+//! segment, a doubled or trailing slash) are two folders. The file keeps
+//! both in `[folders]`; a key written as a URI, `scheme://…`, is a remote
+//! folder's, which no canonical local path is (it's absolute). A remote
+//! folder has only its own decision for now: it never inherits from a
+//! local folder, nor from another URI, an ancestor on its own host
+//! included (which is the per-host ancestor rule's to add).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,6 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kiln_l10n::{tr, verbatim};
 
+use crate::layout::LocationKey;
 use crate::platform::fs::{create_private_dir, private};
 
 /// Whether a folder is trusted to start language servers in.
@@ -33,7 +45,10 @@ pub enum Trust {
 /// The trust decisions, by canonical folder, and the file they're kept in.
 #[derive(Clone, Debug, Default)]
 pub struct TrustStore {
+    /// Local folders' decisions, by canonical path, compared by components.
     folders: BTreeMap<PathBuf, bool>,
+    /// Remote folders' decisions, by URI, compared as exact text.
+    remote: BTreeMap<String, bool>,
     /// The file decisions are written to; `None` keeps them in memory.
     path: Option<PathBuf>,
     /// The file was there but couldn't be read or understood: it's never
@@ -54,7 +69,7 @@ impl TrustStore {
     /// undecided, and is left as it is.
     pub fn load(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let folders = match fs::read_to_string(&path) {
+        let decisions = match fs::read_to_string(&path) {
             Ok(text) => parse(&text).or_else(|| {
                 log::error!(
                     "{} isn't a trust file: every folder is untrusted \
@@ -63,7 +78,7 @@ impl TrustStore {
                 );
                 None
             }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(BTreeMap::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Decisions::default()),
             Err(error) => {
                 log::error!(
                     "can't read {}: {error}; every folder is untrusted",
@@ -72,10 +87,13 @@ impl TrustStore {
                 None
             }
         };
+        let bad = decisions.is_none();
+        let (folders, remote) = decisions.unwrap_or_default();
         Self {
-            bad: folders.is_none(),
-            folders: folders.unwrap_or_default(),
+            folders,
+            remote,
             path: Some(path),
+            bad,
         }
     }
 
@@ -102,16 +120,18 @@ impl TrustStore {
     /// of it and its ancestors that has one, by components (so `/ab` isn't
     /// under `/a`). No I/O.
     pub fn trust_of(&self, folder: &Path) -> Trust {
-        folder
-            .ancestors()
-            .find_map(|ancestor| self.folders.get(ancestor))
-            .map_or(Trust::Undecided, |&trusted| {
-                if trusted {
-                    Trust::Trusted
-                } else {
-                    Trust::Untrusted
-                }
-            })
+        let decision = (folder.ancestors()).find_map(|ancestor| self.folders.get(ancestor));
+        trust(decision.copied())
+    }
+
+    /// The trust of the folder at `location`: a local one's as
+    /// [`trust_of`](Self::trust_of) has it, and a remote one's own
+    /// decision (see the module docs). No I/O.
+    pub fn trust_of_location(&self, location: &LocationKey) -> Trust {
+        match location {
+            LocationKey::Local(folder) => self.trust_of(folder),
+            LocationKey::Remote(_) => trust(self.decided_location(location)),
+        }
     }
 
     /// Records whether canonical folder `folder` is trusted, in memory
@@ -121,19 +141,53 @@ impl TrustStore {
         self.folders.insert(folder.to_owned(), trusted);
     }
 
+    /// Records whether the folder at `location` is trusted, in memory
+    /// only, as [`decide`](Self::decide) does.
+    pub fn decide_location(&mut self, location: &LocationKey, trusted: bool) {
+        match location {
+            LocationKey::Local(folder) => self.decide(folder, trusted),
+            LocationKey::Remote(uri) => {
+                self.remote.insert(uri.clone(), trusted);
+            }
+        }
+    }
+
     /// The decision made for canonical folder `folder` itself, not
     /// inherited from an ancestor, if there is one. No I/O.
     pub fn decided(&self, folder: &Path) -> Option<bool> {
         self.folders.get(folder).copied()
     }
 
+    /// The decision made for the folder at `location` itself, if there is
+    /// one. No I/O.
+    pub fn decided_location(&self, location: &LocationKey) -> Option<bool> {
+        match location {
+            LocationKey::Local(folder) => self.decided(folder),
+            LocationKey::Remote(uri) => self.remote.get(uri).copied(),
+        }
+    }
+
     /// [`decide`](Self::decide)s, then [`save`](Self::save)s.
     ///
     /// Errs, with the decision still made in memory, if `folder` isn't
-    /// UTF-8 (it can't be a TOML key: the file is left as it was), or if
-    /// saving does.
+    /// UTF-8 (it can't be a TOML key: the file is left as it was), or is
+    /// written as a URI (which no canonical folder is), or if saving does.
     pub fn set(&mut self, folder: &Path, trusted: bool) -> io::Result<()> {
-        self.decide(folder, trusted);
+        self.set_location(&LocationKey::Local(folder.to_owned()), trusted)
+    }
+
+    /// [`decide_location`](Self::decide_location)s, then
+    /// [`save`](Self::save)s, erring as [`set`](Self::set) does, and with
+    /// `InvalidInput` for a remote key that isn't written as a URI or a
+    /// local one that is: either would read back as the other kind, so
+    /// the file is left as it was.
+    pub fn set_location(&mut self, location: &LocationKey, trusted: bool) -> io::Result<()> {
+        self.decide_location(location, trusted);
+        let folder = Path::new(location.text());
+        let uri = folder.to_str().is_some_and(is_uri);
+        if self.path.is_some() && uri != location.is_remote() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         if self.path.is_some() && folder.to_str().is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -147,8 +201,9 @@ impl TrustStore {
         self.save()
     }
 
-    /// Rewrites the file, if there is one, with every decision whose
-    /// folder is UTF-8: through a temporary file in the same directory
+    /// Rewrites the file, if there is one, with every local decision whose
+    /// folder is UTF-8 and not written as a URI, and every remote one
+    /// whose key is a URI: through a temporary file in the same directory
     /// renamed over it, creating the directory (mode 0700) and the file
     /// (mode 0600) if need be. Errs, leaving the file as it was, if it
     /// loaded bad or the write fails.
@@ -170,14 +225,16 @@ impl TrustStore {
 
     /// The file's text: the header (`kiln-core-trust-file-header`, comment
     /// lines above the `[folders]` table) and a blank line, then each
-    /// decision whose folder is UTF-8.
+    /// decision [`save`](Self::save) keeps.
     fn text(&self) -> String {
-        let folders: toml::Table = self
-            .folders
-            .iter()
-            .filter_map(|(folder, &trusted)| {
-                Some((folder.to_str()?.to_owned(), toml::Value::Boolean(trusted)))
-            })
+        let local = (self.folders.iter())
+            .filter_map(|(folder, &trusted)| Some((folder.to_str()?, trusted)))
+            .filter(|(folder, _)| !is_uri(folder));
+        let remote = (self.remote.iter())
+            .map(|(uri, &trusted)| (uri.as_str(), trusted))
+            .filter(|(uri, _)| is_uri(uri));
+        let folders: toml::Table = (local.chain(remote))
+            .map(|(folder, trusted)| (folder.to_owned(), toml::Value::Boolean(trusted)))
             .collect();
         let mut table = toml::Table::new();
         table.insert("folders".into(), toml::Value::Table(folders));
@@ -187,24 +244,55 @@ impl TrustStore {
     }
 }
 
+fn trust(decision: Option<bool>) -> Trust {
+    match decision {
+        Some(true) => Trust::Trusted,
+        Some(false) => Trust::Untrusted,
+        None => Trust::Undecided,
+    }
+}
+
 /// `path`'s canonical form ([`fs::canonicalize`]), or `path` as given if
 /// it has none (it's missing, say).
 pub fn canonical(path: &Path) -> PathBuf {
     crate::platform::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
+/// Whether `text` is written as a URI, `scheme://…`: a scheme of a letter
+/// then letters, digits, `+`, `-` and `.`, two at least (one would be a
+/// Windows drive). A canonical local path never is.
+fn is_uri(text: &str) -> bool {
+    let Some((scheme, _)) = text.split_once("://") else {
+        return false;
+    };
+    scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && (scheme.bytes()).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// A file's decisions: the local folders', and the remote ones'.
+type Decisions = (BTreeMap<PathBuf, bool>, BTreeMap<String, bool>);
+
 /// The decisions in `text`, or `None` if it isn't TOML or `[folders]`
-/// holds anything but bools.
-fn parse(text: &str) -> Option<BTreeMap<PathBuf, bool>> {
+/// holds anything but bools. A key written as a URI is a remote folder's.
+fn parse(text: &str) -> Option<Decisions> {
     let table: toml::Table = toml::from_str(text).ok()?;
+    let mut decisions = Decisions::default();
     match table.get("folders") {
-        None => Some(BTreeMap::new()),
-        Some(toml::Value::Table(folders)) => folders
-            .iter()
-            .map(|(folder, trusted)| Some((PathBuf::from(folder), trusted.as_bool()?)))
-            .collect(),
-        Some(_) => None,
+        None => {}
+        Some(toml::Value::Table(folders)) => {
+            for (folder, trusted) in folders {
+                let trusted = trusted.as_bool()?;
+                if is_uri(folder) {
+                    decisions.1.insert(folder.clone(), trusted);
+                } else {
+                    decisions.0.insert(PathBuf::from(folder), trusted);
+                }
+            }
+        }
+        Some(_) => return None,
     }
+    Some(decisions)
 }
 
 /// Runs `f` holding an exclusive lock on `<path>.lock` (created, mode

@@ -15,8 +15,11 @@
 //! ```
 //!
 //! `<key>` is the FNV-1a 64 of the file's absolute path's bytes as 16 hex
-//! digits, as [`LocalHistory`](crate::LocalHistory) keys its files. The record
-//! holds the path too, so a file whose key another file's record holds reads
+//! digits, as [`LocalHistory`](crate::LocalHistory) keys its files. That's
+//! a local file's location's text form; a file on a remote host is keyed by
+//! its location's `ssh://` URI instead ([`key_of_location`]), so it never
+//! takes the record of the local file at the same path. The record holds
+//! the path (or URI) too, so a file whose key another file's record holds reads
 //! as having none, and its write replaces that record. A record appears by
 //! renaming a finished temporary file over it, so it's always whole; writers
 //! in other windows and processes each use their own temporary file, and the
@@ -46,6 +49,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use fe_host::ProjectLocation;
 use fe_text::Text;
 
 /// The most entries a record keeps; older ones drop first.
@@ -212,7 +216,13 @@ impl UndoStore {
 
     /// Where `path`'s record is kept.
     pub fn file_of(&self, path: &Path) -> io::Result<PathBuf> {
-        let key = key_of(&absolute_bytes(path)?);
+        self.file_of_location(&local(path))
+    }
+
+    /// Where the record of the file at `location` is kept: a local file's
+    /// as [`file_of`](Self::file_of) has it.
+    pub fn file_of_location(&self, location: &ProjectLocation) -> io::Result<PathBuf> {
+        let key = key_of(&owner_bytes(location)?);
         Ok(self.dir.join(format!("{key}.{EXTENSION}")))
     }
 
@@ -222,7 +232,13 @@ impl UndoStore {
     /// under the store's lock, and only if it's still the bytes that didn't
     /// read, so a record written meanwhile stays.
     pub fn read(&self, path: &Path) -> io::Result<Option<UndoRecord>> {
-        let owner = absolute_bytes(path)?;
+        self.read_location(&local(path))
+    }
+
+    /// The record of the file at `location`, as [`read`](Self::read) has
+    /// it.
+    pub fn read_location(&self, location: &ProjectLocation) -> io::Result<Option<UndoRecord>> {
+        let owner = owner_bytes(location)?;
         let file = self.dir.join(format!("{}.{EXTENSION}", key_of(&owner)));
         let Some(bytes) = read_record_file(&file)? else {
             return Ok(None);
@@ -244,7 +260,17 @@ impl UndoStore {
     /// temporary file is written unlocked; the rename takes the store's
     /// lock, so no removal decided under it can take the new record.
     pub fn write(&self, path: &Path, record: &UndoRecord) -> io::Result<()> {
-        let owner = absolute_bytes(path)?;
+        self.write_location(&local(path), record)
+    }
+
+    /// Writes `record` as the file at `location`'s, as
+    /// [`write`](Self::write) does.
+    pub fn write_location(
+        &self,
+        location: &ProjectLocation,
+        record: &UndoRecord,
+    ) -> io::Result<()> {
+        let owner = owner_bytes(location)?;
         let key = key_of(&owner);
         create_private_dir(&self.dir)?;
         let bytes = encode(&owner, record);
@@ -268,7 +294,13 @@ impl UndoStore {
     /// one of another file whose key is the same, or of a format version
     /// this build doesn't know, stays. Under the store's lock.
     pub fn remove(&self, path: &Path) -> io::Result<()> {
-        let owner = absolute_bytes(path)?;
+        self.remove_location(&local(path))
+    }
+
+    /// Removes the record of the file at `location`, as
+    /// [`remove`](Self::remove) does.
+    pub fn remove_location(&self, location: &ProjectLocation) -> io::Result<()> {
+        let owner = owner_bytes(location)?;
         let file = self.dir.join(format!("{}.{EXTENSION}", key_of(&owner)));
         if !file.exists() {
             return Ok(());
@@ -511,7 +543,29 @@ fn absolute_bytes(path: &Path) -> io::Result<Vec<u8>> {
         .into_encoded_bytes())
 }
 
-fn key_of(path: &[u8]) -> String {
+fn local(path: &Path) -> ProjectLocation {
+    ProjectLocation::Local(path.to_owned())
+}
+
+/// The bytes the record of the file at `location` is keyed by, and holds:
+/// a local file's absolute path's, and a remote one's `ssh://` URI's, its
+/// location's text form.
+fn owner_bytes(location: &ProjectLocation) -> io::Result<Vec<u8>> {
+    match location {
+        ProjectLocation::Local(path) => absolute_bytes(path),
+        remote => Ok(remote.text().into_encoded_bytes()),
+    }
+}
+
+/// The key the record of the file at `location` is kept under, the `<key>`
+/// of `<key>.undo`: see the [module docs](self).
+pub fn key_of_location(location: &ProjectLocation) -> io::Result<String> {
+    Ok(key_of(&owner_bytes(location)?))
+}
+
+/// The FNV-1a 64 of `path`, as 16 hex digits: the key of the location
+/// whose text form's bytes it is.
+pub(crate) fn key_of(path: &[u8]) -> String {
     let hash = path.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });
