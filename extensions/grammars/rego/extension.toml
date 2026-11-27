@@ -1,0 +1,16 @@
+id = "tenmoku.grammar_rego"
+name = "Rego syntax"
+version = "1.0.0"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "rego"
+wasm = "tree-sitter-rego.wasm"
+extensions = ["rego"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+line_comment = "#"
+earlier_patterns_win = true
