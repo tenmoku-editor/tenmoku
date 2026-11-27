@@ -23,6 +23,16 @@
 #    stdin as for the grammars). Without --sign a stale index.json.sig is
 #    removed, since it no longer matches.
 #
+# Signing is part of the commit: a --sign that fails puts the previous index,
+# signature and artifacts back, so the output is the old signed one or the new
+# signed one, never a new index with a signature for other bytes. What counts
+# as a change is the index's PLUGINS SECTION, not its bytes: an unchanged plugin
+# set leaves index.json exactly as it was, including an index another writer
+# formatted differently, and leaves its signature valid; a changed set is
+# re-signed (or, without --sign, leaves no signature behind). Deciding on the
+# raw bytes instead would throw away a valid signature over a formatting
+# difference alone.
+#
 # --dry-run builds nothing: the module is the one already at the manifest's
 # `wasm` path in the plugin directory (a fixture, for the tests). A missing or
 # empty --plugins-dir adds nothing and succeeds. The index's url_template and
@@ -74,11 +84,17 @@ command -v python3 >/dev/null || die "python3 is required"
 root=$(cd "$(dirname "$0")/.." && pwd)
 registry_toml=${REGISTRY_TOML:-$root/extensions/grammars/registry.toml}
 
-DRY_RUN=$dry_run python3 -I - "$plugins_dir" "$out" <<'PY'
-import gzip, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tomllib
+DRY_RUN=$dry_run SIGN=$sign ROOT=$root REGISTRY_TOML=$registry_toml \
+  python3 -I - "$plugins_dir" "$out" 3<&0 <<'PY'
+import gzip, hashlib, io, json, os, re, shlex, shutil, subprocess, sys, tarfile, tomllib
 
 plugins_dir, out = sys.argv[1], sys.argv[2]
 dry = bool(os.environ.get("DRY_RUN"))
+sign = bool(os.environ.get("SIGN"))
+root = os.environ.get("ROOT") or os.getcwd()
+registry_toml = os.environ.get("REGISTRY_TOML", "")
+# The private key is on fd 3: this program is on stdin.
+KEY_FD = 3
 
 
 def die(message):
@@ -274,34 +290,60 @@ for name in dirs:
 with open(index_path, "rb") as f:
     old_index = f.read()
 index = json.loads(old_index)
-before = json.dumps(index.get("plugins", {}), sort_keys=True)
 if entries:
     index["plugins"] = dict(sorted(entries.items()))
 else:
     index.pop("plugins", None)
+new_index = (json.dumps(index, indent=2) + "\n").encode()
+# Whether this script's own part of the index, the plugins, changed. If it
+# didn't, index.json is left exactly as it is: not rewritten in this script's
+# formatting, which would change the bytes under a signature that is over
+# them. The index is written by `grammar-registry finalize` too, whose
+# formatting differs, so rewriting an unchanged index is what broke the
+# signature before. Nothing else here touches the index's other keys.
+before = json.dumps(json.loads(old_index).get("plugins", {}), sort_keys=True)
 changed = json.dumps(index.get("plugins", {}), sort_keys=True) != before
 # The commit: the new index is written beside the old (always: it is the
 # marker of a commit in progress), the old artifacts and signature are moved
 # aside, the new ones put in place, and index.json replaced, which removes the
 # marker. If a step fails everything moved is put back, so the output is the
 # old one or the new one; a rollback that fails keeps the copies and exits
-# non-zero. PLUGIN_REGISTRY_FAIL_AT=<step> makes a step fail, for the tests.
+# non-zero. Signing is the commit's last step, so a signer that fails rolls
+# back with everything else. PLUGIN_REGISTRY_FAIL_AT=<step> makes a step fail,
+# for the tests: moving-old, installing-artifacts, writing-index, signing or
+# rollback.
 try:
-    with open(temp, "w") as f:
-        json.dump(index, f, indent=2)
-        f.write("\n")
+    with open(temp, "wb") as f:
+        f.write(new_index)
     step("moving-old")
     if os.path.exists(plugins):
         os.rename(plugins, backup)
     else:
         open(none_marker, "w").close()
-    if changed and os.path.exists(sig):
+    # Moved aside whenever this run may replace it: because the bytes change,
+    # or because --sign will write a new one over it.
+    if (changed or sign) and os.path.exists(sig):
         os.rename(sig, sig_backup)
     step("installing-artifacts")
     if entries:
         os.rename(stage, plugins)
     step("writing-index")
-    os.replace(temp, index_path)
+    if changed:
+        os.replace(temp, index_path)
+    else:
+        rmtree(temp)  # the same bytes: index.json is left as it is
+    if sign:
+        step("signing")
+        command = shlex.split(
+            os.environ.get("GRAMMAR_REGISTRY")
+            or "cargo run --quiet --locked -p fe-registry --bin grammar-registry --"
+        )
+        subprocess.run(
+            command + ["sign", "--index", index_path, "--registry-toml", registry_toml],
+            cwd=root,
+            stdin=KEY_FD,
+            check=True,
+        )
 except BaseException as error:
     restore(old_index)
     die(f"the output was left as it was: {error}")
@@ -310,8 +352,3 @@ rmtree(sig_backup)
 rmtree(none_marker)
 rmtree(stage)
 PY
-
-if [ -n "$sign" ]; then
-  read -r -a registry <<<"${GRAMMAR_REGISTRY:-cargo run --quiet --locked -p fe-registry --bin grammar-registry --}"
-  (cd "$root" && "${registry[@]}" sign --index "$out/index.json" --registry-toml "$registry_toml")
-fi
