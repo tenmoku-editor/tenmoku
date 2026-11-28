@@ -5,7 +5,10 @@ use std::{process::ExitCode, sync::Arc};
 use fe_config::themes::{DEFAULT_DARK, DEFAULT_LIGHT};
 use fe_gpui::{EditorPalette, EditorSettings, EditorTheme};
 use fe_markdown_view::{MarkdownStyle, MarkdownView};
-use gpui::{AppContext as _, Pixels, Size, VisualTestAppContext, px, size};
+use gpui::{
+    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels, Render, Size,
+    Styled as _, VisualTestAppContext, Window, div, px, size,
+};
 use kiln_platform::screenshots::{Goldens, Result, RgbaImage, Settle, exit_code};
 use kiln_ui::{Theme, ThemeData, UiTheme};
 
@@ -16,6 +19,11 @@ const SCENE_SIZE: Size<Pixels> = size(px(800.), px(820.));
 /// The Mermaid scenes': as tall as their fixture, the broken fence's note
 /// and the paragraph under it included.
 const MERMAID_SCENE_SIZE: Size<Pixels> = size(px(800.), px(960.));
+/// The other diagram types': four columns, since nine diagrams one above
+/// another are taller than a window can be.
+const MERMAID_TYPES_SCENE_SIZE: Size<Pixels> = size(px(1440.), px(960.));
+/// Where a fixture's next column starts.
+const COLUMN_BREAK: &str = "<!-- column -->\n";
 
 /// Pinned so goldens don't depend on which fonts are installed (TESTING.md):
 /// the bundled code family, which [`main`] registers.
@@ -88,6 +96,102 @@ flowchart TD
 After the diagrams.
 "#;
 
+/// A Mermaid fence of each type drawn besides flowcharts and sequence
+/// diagrams.
+const MERMAID_TYPES_FIXTURE: &str = r#"```mermaid
+journey
+    title A change
+    section Write
+      Edit: 5: Me, Agent
+    section Ship
+      Review: 2: Lead
+      Release: 4: Me, Lead
+```
+
+```mermaid
+gantt
+    title Release plan
+    dateFormat YYYY-MM-DD
+    axisFormat %d
+    section Build
+    Parser       :done, parser, 2026-01-05, 4d
+    Preview      :active, preview, after parser, 5d
+    section Ship
+    Review       :crit, review, after preview, 3d
+    Release      :release, after review, 2d
+```
+
+<!-- column -->
+```mermaid
+timeline
+    title Releases
+    2025 : Agents : Plugins
+    2026 : Preview : Diagrams
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Loading
+    Loading --> Drawn: parsed
+    Loading --> Code: failed
+    Drawn --> [*]
+```
+
+<!-- column -->
+```mermaid
+pie showData title Where the time goes
+    "Parse" : 15
+    "Layout" : 40
+    "Draw" : 25
+    "Highlight" : 12
+    "Idle" : 8
+```
+
+```mermaid
+gitGraph
+    commit
+    branch preview
+    commit
+    commit type: HIGHLIGHT
+    checkout main
+    commit
+    merge preview tag: "v0.4"
+```
+
+<!-- column -->
+```mermaid
+mindmap
+    root((Tenmoku))
+        Editor
+            Vim keys
+            Folding
+        Preview
+            Diagrams
+        Agents
+```
+
+```mermaid
+classDiagram
+    direction LR
+    class Document {
+        +String path
+        +parse() Blocks
+    }
+    Document <|-- Readme
+```
+
+```mermaid
+erDiagram
+    direction LR
+    PROJECT ||--o{ FILE : contains
+    FILE {
+        string path
+        int size
+    }
+```
+"#;
+
 /// A small picture for the fixture's local image.
 const PICTURE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="40" viewBox="0 0 64 40"><rect width="64" height="40" rx="6" fill="#4f7cc8"/><circle cx="20" cy="20" r="10" fill="#f0c674"/></svg>"##;
 
@@ -136,7 +240,34 @@ fn scenes() -> Vec<Scene> {
             palette: EditorPalette::fastedit_light(),
             ui: ui_of(DEFAULT_LIGHT),
         },
+        Scene {
+            name: "markdown_mermaid_types_dark",
+            fixture: MERMAID_TYPES_FIXTURE,
+            size: MERMAID_TYPES_SCENE_SIZE,
+            palette: EditorPalette::fastedit_dark(),
+            ui: ui_of(DEFAULT_DARK),
+        },
+        Scene {
+            name: "markdown_mermaid_types_light",
+            fixture: MERMAID_TYPES_FIXTURE,
+            size: MERMAID_TYPES_SCENE_SIZE,
+            palette: EditorPalette::fastedit_light(),
+            ui: ui_of(DEFAULT_LIGHT),
+        },
     ]
+}
+
+/// A preview of each of a fixture's columns, side by side.
+struct Columns(Vec<Entity<MarkdownView>>);
+
+impl Render for Columns {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().flex().children(
+            self.0
+                .iter()
+                .map(|view| div().flex_1().min_w_0().h_full().child(view.clone())),
+        )
+    }
 }
 
 /// Renders `scene`'s fixture in its colours, off screen, once its images,
@@ -145,7 +276,6 @@ fn capture(cx: &mut VisualTestAppContext, scene: &Scene) -> Result<RgbaImage> {
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join("picture.svg"), PICTURE)?;
     let doc_path = dir.path().join("README.md");
-    let document = Arc::new(fe_markdown::parse(scene.fixture));
     let window = cx.open_offscreen_window(scene.size, |_, cx| {
         let editor = EditorTheme {
             font_family: FONT_FAMILY.into(),
@@ -153,13 +283,23 @@ fn capture(cx: &mut VisualTestAppContext, scene: &Scene) -> Result<RgbaImage> {
         };
         let style = MarkdownStyle::new(&editor, &scene.ui);
         let root = Some(dir.path().to_owned());
-        cx.new(|cx| MarkdownView::new(document, doc_path, root, style, cx))
+        let columns = (scene.fixture.split(COLUMN_BREAK))
+            .map(|markdown| {
+                let document = Arc::new(fe_markdown::parse(markdown));
+                let (doc_path, root, style) = (doc_path.clone(), root.clone(), style.clone());
+                cx.new(|cx| MarkdownView::new(document, doc_path, root, style, cx))
+            })
+            .collect();
+        cx.new(|_| Columns(columns))
     })?;
-    let view = cx.update_window(window.into(), |view, _, _| {
-        view.downcast::<MarkdownView>().expect("a preview")
+    let views = cx.update_window(window.into(), |view, _, cx| {
+        let columns = view.downcast::<Columns>().expect("the columns");
+        columns.read(cx).0.clone()
     })?;
     let mut settle = Settle::new();
-    settle.observe(&view, cx);
+    for view in &views {
+        settle.observe(view, cx);
+    }
     Ok(settle.capture(cx, window.into())?.0)
 }
 

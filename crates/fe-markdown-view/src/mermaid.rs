@@ -78,9 +78,9 @@ mod engine {
 
     use gpui::{
         App, Asset, Hsla, ObjectFit, ParentElement as _, RenderImage, SMOOTH_SVG_SCALE_FACTOR,
-        SharedString, Styled as _, StyledImage as _, div, img, px,
+        SharedString, Styled as _, StyledImage as _, div, hsla, img, px,
     };
-    use kiln_l10n::tr;
+    use kiln_l10n::{tr, verbatim};
     use merman::{
         MermaidEngine, OperationControl, RenderError, RenderOutput, RenderRequest, Renderer,
         SourcePresentationConfig, SvgEnvironment, SvgRequest,
@@ -100,6 +100,15 @@ mod engine {
     /// reads system fonts and its asset source's, not the fonts the app hands
     /// its text system, so the bundled UI family isn't among them.
     const FONT_FAMILY: &str = "sans-serif";
+    /// The series' hues, in degrees round from the accent's: pie slices,
+    /// branches, sections and actors take them in turn, so neighbours are far
+    /// apart. Mermaid has twelve of the first and eight of the second.
+    const SERIES_HUES: [f32; 12] = [
+        0., 150., 270., 60., 210., 330., 30., 180., 300., 90., 240., 120.,
+    ];
+    /// How much of a series colour is in its wash over the background: enough
+    /// to tell washes apart, little enough for the text on one to read.
+    const WASH: f32 = 0.4;
 
     /// Why a Mermaid diagram isn't drawn.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,11 +154,29 @@ mod engine {
         /// Behind nodes, actors and notes.
         fill: String,
         accent: String,
+        /// A colour for each [`SERIES_HUES`]: lines, dots and branches.
+        series: [String; SERIES_HUES.len()],
+        /// `series` washed over the background, for text to read on.
+        washes: [String; SERIES_HUES.len()],
+        /// Critical tasks and the today line: red, and its wash.
+        alert: String,
+        alert_wash: String,
     }
 
     impl DiagramColours {
         fn new(style: &MarkdownStyle) -> Self {
             let on = |colour: Hsla| hex(colour, style.background);
+            // Light on a dark theme and dark on a light one, as saturated as
+            // the accent within what stays legible.
+            let lightness = if is_dark(&on(style.background)) {
+                0.7
+            } else {
+                0.35
+            };
+            let saturation = style.link.s.clamp(0.4, 0.65);
+            let at = |turn: f32| hsla(turn.rem_euclid(1.), saturation, lightness, 1.);
+            let series = SERIES_HUES.map(|degrees| at(style.link.h + degrees / 360.));
+            let alert = at(0.);
             DiagramColours {
                 background: on(style.background),
                 foreground: on(style.foreground),
@@ -157,6 +184,10 @@ mod engine {
                 outline: on(style.muted),
                 fill: on(style.code_background),
                 accent: on(style.link),
+                series: series.map(on),
+                washes: series.map(|colour| on(colour.opacity(WASH))),
+                alert: on(alert),
+                alert_wash: on(alert.opacity(WASH)),
             }
         }
 
@@ -170,8 +201,9 @@ mod engine {
                 outline,
                 fill,
                 accent,
+                ..
             } = self;
-            serde_json::json!({
+            let mut config = serde_json::json!({
                 "theme": "base",
                 "fontFamily": FONT_FAMILY,
                 "themeVariables": {
@@ -213,7 +245,108 @@ mod engine {
                     "activationBorderColor": border,
                     "sequenceNumberColor": background,
                 },
-            })
+            });
+            if let Some(variables) = config["themeVariables"].as_object_mut() {
+                variables.extend(self.type_variables());
+            }
+            config
+        }
+
+        /// The `themeVariables` that only some diagram types read, whose
+        /// `base` theme defaults are fixed colours or shades of the fill, which
+        /// don't tell slices, sections or branches apart.
+        fn type_variables(&self) -> serde_json::Map<String, serde_json::Value> {
+            let DiagramColours {
+                background,
+                foreground,
+                border,
+                outline,
+                fill,
+                accent,
+                series,
+                washes,
+                alert,
+                alert_wash,
+            } = self;
+            let mut variables = serde_json::Map::new();
+            let mut set = |name: &str, value: &str| {
+                variables.insert(name.to_owned(), value.into());
+            };
+            // `name` numbered, as Mermaid names a series' variables.
+            let nth = |name: &str, n: usize| [name, &n.to_string()].concat();
+            for (n, (strong, wash)) in series.iter().zip(washes).enumerate() {
+                // Pie slices, counted from one.
+                set(&nth("pie", n + 1), wash);
+                // Mind map and timeline sections.
+                set(&nth("cScale", n), wash);
+                set(&nth("cScaleLabel", n), foreground);
+                set(&nth("cScaleInv", n), strong);
+                set(&nth("cScalePeer", n), strong);
+            }
+            for (n, (strong, wash)) in series.iter().zip(washes).take(8).enumerate() {
+                // Git branches, with their names on them. The mind map's root
+                // is drawn as the first.
+                set(&nth("git", n), strong);
+                set(&nth("gitBranchLabel", n), background);
+                set(&nth("gitInv", n), foreground);
+                // Journey tasks and sections.
+                set(&nth("fillType", n), wash);
+            }
+            // Journey actors, of which Mermaid colours six.
+            for (n, strong) in series.iter().take(6).enumerate() {
+                set(&nth("actor", n), strong);
+            }
+            // A journey's faces have dark grey features.
+            let face = if is_dark(background) {
+                foreground
+            } else {
+                background
+            };
+            for (name, value) in [
+                // Pie.
+                ("pieTitleTextColor", foreground.as_str()),
+                ("pieSectionTextColor", foreground),
+                ("pieLegendTextColor", foreground),
+                ("pieStrokeColor", background),
+                ("pieOuterStrokeColor", border),
+                ("pieOpacity", "1"),
+                // Gantt. The section bands are drawn faintly over the
+                // background.
+                ("sectionBkgColor", &series[0]),
+                ("altSectionBkgColor", background),
+                ("sectionBkgColor2", &series[1]),
+                ("excludeBkgColor", fill),
+                ("gridColor", border),
+                ("todayLineColor", alert),
+                ("vertLineColor", accent),
+                ("taskBkgColor", &washes[0]),
+                ("taskBorderColor", &series[0]),
+                ("activeTaskBkgColor", &washes[1]),
+                ("activeTaskBorderColor", &series[1]),
+                ("doneTaskBkgColor", fill),
+                ("doneTaskBorderColor", outline),
+                ("critBkgColor", alert_wash),
+                ("critBorderColor", alert),
+                ("taskTextColor", foreground),
+                ("taskTextLightColor", foreground),
+                ("taskTextDarkColor", foreground),
+                ("taskTextOutsideColor", foreground),
+                ("taskTextClickableColor", accent),
+                // Git commits and tags.
+                ("commitLabelColor", foreground),
+                ("commitLabelBackground", fill),
+                ("tagLabelColor", foreground),
+                ("tagLabelBackground", fill),
+                ("tagLabelBorder", outline),
+                // Journey.
+                ("faceColor", face),
+                // Entity attributes, in alternate rows.
+                ("rowOdd", fill),
+                ("rowEven", background),
+            ] {
+                set(name, value);
+            }
+            variables
         }
     }
 
@@ -240,9 +373,10 @@ mod engine {
     }
 
     /// Mermaid `code` as SVG in `style`'s colours: plain `<text>`, never a
-    /// `<foreignObject>`, which GPUI's SVG renderer can't draw. Only
-    /// flowcharts and sequence diagrams are drawn; merman gets two seconds and
-    /// 4 MiB of SVG, and a source over 64 KiB isn't read.
+    /// `<foreignObject>`, which GPUI's SVG renderer can't draw. Flowcharts and
+    /// sequence, class, state, entity relationship, pie, Gantt, mind map, Git
+    /// graph, journey and timeline diagrams are drawn; merman gets two seconds
+    /// and 4 MiB of SVG, and a source over 64 KiB isn't read.
     pub fn mermaid_svg(code: &str, style: &MarkdownStyle) -> Result<String, DiagramError> {
         render_svg(code, &DiagramColours::new(style))
     }
@@ -269,12 +403,45 @@ mod engine {
         };
         let control = OperationControl::new().with_deadline(DEADLINE);
         match renderer.render(RenderRequest::svg(code, control, request)) {
-            Ok(RenderOutput::Svg(Some(svg))) => Ok(svg.svg().to_owned()),
+            Ok(RenderOutput::Svg(Some(svg))) => Ok(repair(svg.svg())),
             Ok(_) => Err(DiagramError::Failed(first_line(
                 &RenderError::NoDiagram.to_string(),
             ))),
             Err(err) => Err(classify(&err)),
         }
+    }
+
+    /// merman's SVG with what GPUI's SVG renderer would draw wrongly put
+    /// right:
+    ///
+    /// - Where merman replaces an HTML label with text, it puts the text in a
+    ///   viewport as wide as its own estimate of it, which is short of the
+    ///   font GPUI draws it in, so class, state and entity labels would lose
+    ///   their first and last letters. The viewports no longer clip.
+    /// - Mermaid gives deep mind map branches a negative stroke width, which
+    ///   a browser ignores and GPUI draws as no line. Those rules are
+    ///   emptied, leaving the width every branch has.
+    /// - A Gantt chart's grid lines ask for the current colour, which is
+    ///   black. Without that they take the grid's.
+    fn repair(svg: &str) -> String {
+        const VIEWPORT: &str = verbatim!(r#"preserveAspectRatio="none" style="overflow:"#);
+        const NEGATIVE: &str = "{stroke-width:-";
+        const GRID_LINE: &str = verbatim!(r#"<line stroke="currentColor""#);
+        let svg = svg
+            .replace(
+                &[VIEWPORT, "hidden;"].concat(),
+                &[VIEWPORT, "visible;"].concat(),
+            )
+            .replace(GRID_LINE, "<line");
+        let mut rules = svg.split(NEGATIVE);
+        let mut repaired = rules.next().unwrap_or_default().to_owned();
+        for rest in rules {
+            match rest.split_once('}') {
+                Some((_, after)) => repaired.extend(["{}", after]),
+                None => repaired.extend([NEGATIVE, rest]),
+            }
+        }
+        repaired
     }
 
     /// What a merman error means for the note.
