@@ -28,6 +28,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
 };
 
@@ -440,8 +441,8 @@ fn a_missing_module_fails_naming_the_script() {
     );
 }
 
-/// What every extension directory holds, besides `LICENSE-*`, a `NOTICE` and
-/// `test/`.
+/// What every extension directory holds, besides `LICENSE-*`, a `NOTICE`,
+/// the patches its `grammar-source.toml` lists and `test/`.
 const REQUIRED: [&str; 5] = [
     "LICENSE",
     "extension.toml",
@@ -450,7 +451,8 @@ const REQUIRED: [&str; 5] = [
     "injections.scm",
 ];
 
-/// The keys of each form of `grammar-source.toml`, besides `parity_needs`.
+/// The keys of each form of `grammar-source.toml`, besides `parity_needs` and
+/// `patches`.
 const CARGO_LOCK_KEYS: [&str; 4] = ["crate", "version", "src", "grammar"];
 const GIT_KEYS: [&str; 4] = ["git", "rev", "src", "grammar"];
 const CRATES_IO_KEYS: [&str; 6] = ["registry", "crate", "version", "sha256", "src", "grammar"];
@@ -472,6 +474,11 @@ fn is_github_repository(url: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     parts.len() == 2
         && (parts.iter()).all(|part| is_name(part, "_.-") && *part != "." && *part != "..")
+}
+
+/// A patch's file name, as the script takes one from `patches`.
+fn is_patch_name(name: &str) -> bool {
+    name.ends_with(".patch") && !name.starts_with(['.', '-']) && is_name(name, "_.-")
 }
 
 /// A relative path that stays inside the directory it's relative to.
@@ -609,8 +616,11 @@ fn injected_languages(query: &str) -> BTreeSet<&str> {
 }
 
 /// The files a directory has: what [`REQUIRED`] names, a licence's other
-/// texts, and its samples with their golden files; never a module.
+/// texts, the patches it lists, and its samples with their golden files;
+/// never a module.
 fn check_files(dir: &Path, native: bool, say: &mut dyn FnMut(String)) {
+    let patches = value_in(&dir.join("grammar-source.toml"), "", "patches").unwrap_or_default();
+    let patches = strings(&patches).unwrap_or_default();
     let Ok(entries) = fs::read_dir(dir) else {
         say("can't be read".to_owned());
         return;
@@ -629,7 +639,8 @@ fn check_files(dir: &Path, native: bool, say: &mut dyn FnMut(String)) {
         } else if is_dir
             || !(REQUIRED.contains(&name.as_str())
                 || name.starts_with("LICENSE-")
-                || name == "NOTICE")
+                || name == "NOTICE"
+                || patches.contains(&name.as_str()))
         {
             say(format!(
                 "{name} isn't one of an extension's files (extensions/grammars/README.md)"
@@ -673,7 +684,7 @@ fn check_test_dir(test: &Path, say: &mut dyn FnMut(String)) {
 
 /// `grammar-source.toml` is exactly one of its forms, its values valid; its
 /// `grammar`, if it has one, and its source: the form's keys but `grammar`,
-/// as `key=value` lines.
+/// as `key=value` lines, then each of its patches with a hash of its text.
 fn check_source(
     dir: &Path,
     language: &str,
@@ -707,7 +718,9 @@ fn check_source(
         ("Cargo.lock", &CARGO_LOCK_KEYS)
     };
     for key in values.keys() {
-        if key != "parity_needs" && !form_keys.contains(&key.as_str()) {
+        if !["parity_needs", "patches"].contains(&key.as_str())
+            && !form_keys.contains(&key.as_str())
+        {
             say(format!(
                 "grammar-source.toml: {key} isn't a key of its {form} form (keys {})",
                 form_keys.join(", ")
@@ -776,9 +789,35 @@ fn check_source(
             }
         }
     }
+    let mut patched = Vec::new();
+    if let Some(patches) = values.get("patches") {
+        match strings(patches).filter(|names| !names.is_empty()) {
+            None => say("grammar-source.toml: patches isn't a one-line list of patch files".into()),
+            Some(names) => {
+                for name in names {
+                    if !is_patch_name(name) {
+                        say(format!(
+                            "grammar-source.toml: patches names {name:?}, which isn't a .patch \
+                             file's name"
+                        ));
+                    } else if let Ok(text) = fs::read(dir.join(name)) {
+                        let mut hasher = DefaultHasher::new();
+                        text.hash(&mut hasher);
+                        patched.push(format!("patch={name}:{:016x}", hasher.finish()));
+                    } else {
+                        say(format!(
+                            "grammar-source.toml: patches names {name:?}, which isn't a file \
+                             in the directory"
+                        ));
+                    }
+                }
+            }
+        }
+    }
     let source = (strings_of.iter())
         .filter(|(key, _)| **key != "grammar")
         .map(|(key, value)| format!("{key}={value}"))
+        .chain(patched)
         .collect::<Vec<_>>()
         .join(" ");
     strings_of
@@ -876,8 +915,8 @@ fn check_manifest(
 /// What's wrong with the extension directories under `root`, each a line
 /// naming its directory: nothing, for what a language card may commit.
 ///
-/// Each holds [`REQUIRED`], perhaps `LICENSE-*`, a `NOTICE` and `test/`'s
-/// samples, and no module; a language with no built-in holds a sample and
+/// Each holds [`REQUIRED`], perhaps `LICENSE-*`, a `NOTICE`, the patches it
+/// lists and `test/`'s samples, and no module; a language with no built-in holds a sample and
 /// its golden file. Its `grammar-source.toml` is one form, Cargo.lock's
 /// crate, a GitHub commit or a crates.io archive, with valid values, and
 /// its `parity_needs` are other directories. Its `extension.toml` is its
@@ -1182,6 +1221,37 @@ fn a_new_languages_directory_can_be_well_formed() {
     fs::write(dir.join("LICENSE-APACHE"), "").unwrap();
     fs::write(dir.join("NOTICE"), "").unwrap();
     assert_eq!(root.problems(), Vec::<String>::new());
+}
+
+#[test]
+fn a_directorys_patches_are_the_ones_its_source_lists() {
+    let root = Root::new("patches");
+    let dir = root.add("zzlang", GIT_SOURCE);
+    let source = dir.join("grammar-source.toml");
+    fs::write(dir.join("fix.patch"), "").unwrap();
+    root.assert_problem("fix.patch isn't one of an extension's files");
+    edit(
+        &source,
+        "grammar = ",
+        "patches = [\"fix.patch\"]\ngrammar = ",
+    );
+    assert_eq!(root.problems(), Vec::<String>::new());
+    fs::remove_file(dir.join("fix.patch")).unwrap();
+    root.assert_problem("patches names \"fix.patch\", which isn't a file in the directory");
+    edit(&source, "[\"fix.patch\"]", "[\"../fix.patch\"]");
+    root.assert_problem("patches names \"../fix.patch\", which isn't a .patch file's name");
+    edit(&source, "[\"../fix.patch\"]", "[\"NOTICE\"]");
+    fs::write(dir.join("NOTICE"), "").unwrap();
+    root.assert_problem("patches names \"NOTICE\", which isn't a .patch file's name");
+    for unlisted in ["[]", "\"fix.patch\""] {
+        fs::write(&source, GIT_SOURCE.replace("<grammar>", "zzlang")).unwrap();
+        edit(
+            &source,
+            "grammar = ",
+            &format!("patches = {unlisted}\ngrammar = "),
+        );
+        root.assert_problem("patches isn't a one-line list of patch files");
+    }
 }
 
 #[test]
@@ -1895,5 +1965,22 @@ fn directories_sharing_an_export_must_share_a_source() {
         "0123456789abcdef0123456789abcdef01234567",
         "1123456789abcdef0123456789abcdef01234567",
     );
+    root.assert_problem("zzone and zztwo both export tree_sitter_zzshared");
+}
+
+#[test]
+fn directories_sharing_an_export_must_share_its_patches() {
+    let root = Root::new("shared-patches");
+    let source = GIT_SOURCE.replace("<grammar>", "zzshared");
+    let patched = format!("{source}patches = [\"fix.patch\"]\n");
+    let one = add_sharing(&root, "zzone", "zzshared", &patched);
+    let two = add_sharing(&root, "zztwo", "zzshared", &patched);
+    fs::write(one.join("fix.patch"), "one\n").unwrap();
+    fs::write(two.join("fix.patch"), "one\n").unwrap();
+    assert_eq!(root.problems(), Vec::<String>::new());
+    fs::write(two.join("fix.patch"), "two\n").unwrap();
+    root.assert_problem("zzone and zztwo both export tree_sitter_zzshared");
+    fs::remove_file(two.join("fix.patch")).unwrap();
+    fs::write(two.join("grammar-source.toml"), source).unwrap();
     root.assert_problem("zzone and zztwo both export tree_sitter_zzshared");
 }

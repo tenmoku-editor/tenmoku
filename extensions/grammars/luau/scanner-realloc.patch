@@ -1,0 +1,25 @@
+process_name drops ts_realloc's result, so once a name outgrows the buffer
+the scanner writes to and frees the old allocation, which realloc may have
+moved. Keep the result, and give up on the name (never a keyword at that
+length) if there is none. See docs/decisions/luau-scanner-realloc.md.
+
+diff --git a/src/scanner.c b/src/scanner.c
+index 5906634..f6e35a5 100644
+--- a/src/scanner.c
++++ b/src/scanner.c
+@@ -433,7 +433,14 @@ static bool process_name(struct ScannerState *state, TSLexer *lexer,
+          !is_invalid_luau_name_character(lexer->lookahead)) {
+     if (name_size + 1 == name_capacity) {
+       name_capacity = name_capacity << 1;
+-      ts_realloc(name, name_capacity * sizeof(char));
++      char *old = name;
++      name = ts_realloc(old, name_capacity * sizeof(char));
++      if (!name) {
++        // No keyword is this long, so answer as for any other name.
++        ts_free(old);
++        RELEASE_STATE_GENERIC(state);
++        return false;
++      }
+       memset(name + name_size, 0, name_size * sizeof(char));
+     }
+     name[name_size++] = (char)lexer->lookahead;

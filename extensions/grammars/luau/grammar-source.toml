@@ -7,3 +7,6 @@ rev = "71b03e66b2c8dd04e0133c9b998a54a58f239ca4"
 src = "src"
 # The export tree_sitter_<grammar>.
 grammar = "luau"
+# The scanner drops ts_realloc's result for a name over 255 bytes
+# (docs/decisions/luau-scanner-realloc.md). Drop this once `rev` has the fix.
+patches = ["scanner-realloc.patch"]

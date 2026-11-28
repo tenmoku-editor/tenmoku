@@ -29,6 +29,8 @@
 #     vendored crate Cargo.toml points at, so the wasm is that source too.
 #   Its parity_needs, other first-party languages its sample injects, are
 #   built too.
+#   Its patches, .patch files beside it, are applied to a copy of that source
+#   before it's compiled; the build fails if one doesn't apply.
 # - The flags are those of `tree-sitter build --wasm` (tree-sitter-loader 0.27),
 #   with wasi-sdk's clang: WASI_SDK, else ~/.cache/tree-sitter/wasi-sdk, where
 #   the tree-sitter CLI keeps it. With neither, this downloads the pinned
@@ -102,6 +104,23 @@ field() {
 strings() {
   sed -n "s/^$2 *= *\[\(.*\)\]\$/\1/p" "$1" | tr ',' '\n' | sed 's/^ *"//; s/" *$//' |
     grep -v '^ *$' || true
+}
+
+# The paths of the files `language`'s grammar-source.toml lists as patches,
+# one per line; none if it hasn't the key. A key written so that it lists
+# nothing fails, rather than building the source unpatched.
+patches() {
+  local source=$grammars/$1/grammar-source.toml names name
+  grep -q '^[[:space:]]*patches[[:space:]]*=' "$source" || return 0
+  names=$(strings "$source" patches)
+  [ -n "$names" ] || die "$source's patches isn't a one-line list of patch files"
+  while IFS= read -r name; do
+    [[ $name =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*\.patch$ ]] ||
+      die "$source's patch $name isn't the name of a .patch file"
+    [ -f "$grammars/$1/$name" ] ||
+      die "$source lists the patch $name, which isn't in $grammars/$1/"
+    echo "$grammars/$1/$name"
+  done <<<"$names"
 }
 
 # The versions Cargo.lock has of the crate, one per line.
@@ -256,12 +275,43 @@ source_dir() {
   fi
 }
 
+# Applies `language`'s patches, the lines of `list`, in order to a copy of its
+# source tree `root` made in the empty directory `copy`: what was fetched (or
+# cargo's, or vendor/'s) is shared and reused, so it's never patched itself.
+patch_source() {
+  local language=$1 root=$2 from=$3 list=$4 copy=$5 patch
+  cp -R "$root/." "$copy" || die "$language: couldn't copy $root"
+  # The copy is a repository of its own: inside this one, git apply would skip,
+  # without failing, every file the patch names from the copy's root.
+  rm -rf "$copy/.git"
+  (
+    unset GIT_DIR GIT_WORK_TREE
+    git -C "$copy" init -q
+  ) || die "$language: couldn't make $copy a git repository"
+  while IFS= read -r patch; do
+    (
+      unset GIT_DIR GIT_WORK_TREE
+      git -C "$copy" -c core.autocrlf=false apply --whitespace=nowarn -
+    ) <"$patch" || die "$language: the patch $patch doesn't apply to the source ($from)"
+  done <<<"$list"
+}
+
 # Compiles one language from `dir`, writing the module only once it's whole,
 # and beside it `<wasm>.abi`: parser.c's LANGUAGE_VERSION, the tree-sitter ABI
 # the module reports, which scripts/build-grammar-registry.sh puts in the index.
 build() {
-  local language=$1 dir=$2 from=$3 grammar wasm temp abi
+  local language=$1 dir=$2 from=$3 grammar wasm temp abi list src
   grammar=$(field "$grammars/$language/grammar-source.toml" grammar)
+  list=$(patches "$language") || return 1
+  if [ -n "$list" ]; then
+    src=$(field "$grammars/$language/grammar-source.toml" src)
+    # Not local: the trap reads it as this build's own subshell exits.
+    patched=$(mktemp -d "$PWD/$out/.$language-source.XXXXXX")
+    trap 'rm -rf "$patched"' EXIT
+    patch_source "$language" "${dir%/"$src"}" "$from" "$list" "$patched"
+    dir=$patched/$src
+    from="$from, patched"
+  fi
   [ -f "$dir/parser.c" ] || die "$language: no parser.c in $dir"
   [ ! -f "$dir/scanner.cc" ] || die "$language: $dir has a C++ scanner.cc, which isn't supported"
   abi=$(sed -n 's/^#define[[:space:]]\{1,\}LANGUAGE_VERSION[[:space:]]\{1,\}\([0-9]\{1,\}\)[[:space:]]*$/\1/p' \

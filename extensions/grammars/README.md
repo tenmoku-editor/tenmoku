@@ -36,6 +36,7 @@ built-in language's), holding:
 | `injections.scm` | The injection query; comments only if it has none. |
 | `LICENSE` | The grammar's licence text. |
 | `LICENSE-*`, `NOTICE` | Optional: another licence's text, such as a query's (Kotlin's `LICENSE-APACHE`). |
+| `*.patch` | Optional: fixes to the grammar's source, each listed in `grammar-source.toml`'s `patches` ([below](#patching-a-grammars-source)). |
 | `test/sample.<extension>` | A sample file, which should use most of the language. |
 | `test/sample.<extension>.golden` | Its highlights, which the script writes. |
 
@@ -122,9 +123,41 @@ Each form may add `parity_needs = ["sql"]`: other directories' languages
 the sample injects. The script builds them too, and the test registers them
 under their names, so that the injections resolve (PHP's heredoc `<<<SQL`).
 
+Each form may also add `patches` ([below](#patching-a-grammars-source)).
+
 The module is `tree-sitter-<grammar>.wasm`, with `-` for `_`: the loader
 finds the export by the file's name. Only `parser.c` and a C `scanner.c` are
 compiled; a grammar with a C++ `scanner.cc` isn't supported.
+
+### Patching a grammar's source
+
+For a bug in the pinned source that no upstream commit has fixed, such as a
+scanner's memory error, keep a small patch in the language's directory and
+list it:
+
+`patches = ["scanner-realloc.patch"]`
+
+- Each entry is the name of a `.patch` file beside `grammar-source.toml`
+  (letters, digits, `_`, `.` and `-`, not starting with `.` or `-`), on that
+  one line. A directory's `.patch` files are exactly the ones it lists.
+- A patch is a `git diff` whose paths are from the source's root, the
+  directory `src` is relative to (`a/src/scanner.c`, `b/src/scanner.c`). Text
+  above its first `diff --git` line is ignored: say there what it fixes.
+- The script copies the whole source, applies the patches to the copy with
+  `git apply`, in the order listed, and compiles that. The fetched source,
+  cargo's and `vendor/`'s are never changed. A language with no `patches` is
+  compiled where its source is.
+- A patch that doesn't apply fails the build, naming the patch and the source,
+  as does `patches` written any other way or naming a file that isn't there.
+  After moving the pin, drop each patch upstream now has, and redo the rest
+  against the new source.
+- Directories sharing a grammar must list the same patches, with the same
+  contents.
+- Record the bug in `docs/decisions/`, ready to report upstream (Luau's
+  `luau-scanner-realloc.md`).
+
+Don't patch a language fe-syntax also builds in this way: its native grammar
+would differ from its wasm. Patch its crate under `vendor/` instead.
 
 ### extension.toml
 
