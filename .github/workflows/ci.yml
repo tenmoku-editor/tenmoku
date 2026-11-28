@@ -30,11 +30,13 @@ jobs:
           # are symlinks to the selected bundle, which must stay.
           selected=$(cd "$(xcode-select -p)/../.." && pwd -P)
           echo "Keeping $selected"
+          # In parallel: one at a time, the bundles take about 9 minutes.
           for app in /Applications/Xcode_*.app; do
             if [ "$(cd "$app" 2>/dev/null && pwd -P)" != "$selected" ]; then
-              sudo rm -rf "$app" || true
+              sudo rm -rf "$app" &
             fi
           done
+          wait
           df -h /
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
