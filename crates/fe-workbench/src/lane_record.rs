@@ -69,7 +69,7 @@ use kiln_l10n::tr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Workbench,
+    RootClosed, Workbench,
     lane_worktree::{LEDGER, Ledger, WorktreeRefs},
     workbench::RootChanged,
 };
@@ -1215,6 +1215,11 @@ pub(crate) fn init(cx: &mut App) {
             .update(cx, |store, _| store.set_window(handle));
         let this = cx.entity();
         cx.subscribe(&this, |workbench, _, _: &RootChanged, cx| {
+            workbench.claim_lanes(cx)
+        })
+        .detach();
+        // Close Folder leaves no root: its lock and record go with it.
+        cx.subscribe(&this, |workbench, _, _: &RootClosed, cx| {
             workbench.claim_lanes(cx)
         })
         .detach();

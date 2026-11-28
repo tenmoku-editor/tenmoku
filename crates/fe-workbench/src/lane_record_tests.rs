@@ -710,6 +710,43 @@ fn leaving_a_root_writes_its_record_and_starts_the_next_ones_lanes_afresh(cx: &m
 }
 
 #[gpui::test]
+fn close_folder_gives_back_the_roots_lock_and_another_window_restores_its_lanes(
+    cx: &mut TestAppContext,
+) {
+    let state = tempfile::tempdir().unwrap();
+    let root = project();
+    let dir = record_dir(state.path(), root.path());
+    setup(cx, state.path(), root.path());
+    let mut b_app = cx.clone();
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+    let opened = open_lane(&a, "s1", a_cx).unwrap();
+    draw(a_cx);
+    assert!(lock_held(&dir));
+
+    // Close Folder: the owner's claim, lock and store go, its last save
+    // written first.
+    a_cx.update(|window, cx| a.update(cx, |workbench, cx| workbench.close_root(window, cx)));
+    draw(a_cx);
+    let owners = a_cx.update(|_, cx| LaneOwners::of(cx));
+    assert_eq!(owners.owner(root.path()), None);
+    assert!(!lock_held(&dir));
+    assert_eq!(on_disk(&dir).lanes.len(), 2);
+
+    // Another window takes the folder's lanes and restores them.
+    let (b, b_cx) = open_root(&mut b_app, root.path());
+    draw(b_cx);
+    assert!(!store(&b, b_cx, LaneStore::is_local));
+    assert!(lock_held(&dir));
+    assert!(store(&b, b_cx, |store| store.lane(opened).is_some()));
+
+    // The closed window's later saves leave the record alone.
+    open_lane(&a, "s2", a_cx).unwrap();
+    draw(a_cx);
+    assert_eq!(on_disk(&dir).lanes.len(), 2);
+}
+
+#[gpui::test]
 fn a_save_queued_when_the_owner_closes_runs_before_the_lock_is_given_back(cx: &mut TestAppContext) {
     let state = tempfile::tempdir().unwrap();
     let root = project();
