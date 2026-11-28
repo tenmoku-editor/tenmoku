@@ -392,9 +392,12 @@ fn forwarding_a_port_forwarded_already_keeps_the_forward() {
 fn remote_ports_are_forwarded_on_every_connect() {
     let s = served();
     let conn = Conn::new(s.connection);
+    // The local port first: macOS hands out ports in order, and `same`
+    // can't listen on its own port here (the host app holds it), so it
+    // takes the next free one, which a later `free_port` would be.
+    let local = free_port();
     let (same_app, same) = host_app();
     let (mapped_app, mapped) = host_app();
-    let local = free_port();
     let settings = vec![
         same.to_string().parse().unwrap(),
         format!("{mapped}:{local}").parse().unwrap(),
