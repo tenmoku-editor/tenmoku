@@ -16,14 +16,27 @@ jobs:
       - uses: actions/checkout@v7
       # The debug test build plus the screenshots examples fill the runner's
       # disk (ld: write() failed, errno=28). Remove preinstalled things this
-      # job never uses; df before and after shows the margin gained.
+      # job never uses: the Android SDK, the tool cache (no setup-* actions
+      # here; python3 is Homebrew's), .NET, simulators and every Xcode but
+      # the selected one. df before and after shows the margin gained.
       - name: Free runner disk
         run: |
           df -h /
-          rm -rf ~/Library/Android || true
-          sudo rm -rf /Users/runner/hostedtoolcache/CodeQL || true
+          rm -rf ~/Library/Android ~/.dotnet || true
+          sudo rm -rf /Users/runner/hostedtoolcache/* || true
           sudo rm -rf /Users/runner/Library/Android || true
           xcrun simctl delete all || true
+          # Compare resolved paths: xcode-select and some Xcode_*.app names
+          # are symlinks to the selected bundle, which must stay.
+          selected=$(cd "$(xcode-select -p)/../.." && pwd -P)
+          echo "Keeping $selected"
+          # In parallel: one at a time, the bundles take about 9 minutes.
+          for app in /Applications/Xcode_*.app; do
+            if [ "$(cd "$app" 2>/dev/null && pwd -P)" != "$selected" ]; then
+              sudo rm -rf "$app" &
+            fi
+          done
+          wait
           df -h /
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
@@ -40,6 +53,18 @@ jobs:
       # doesn't give. The workspace has no doctests, which nextest skips.
       - name: Test
         run: cargo nextest run --workspace --profile ci
+      # Test has passed: its test executables and incremental dirs are dead
+      # weight, and the builds below need the room. Rlibs, build scripts and
+      # proc-macros (all with extensions or under build/) stay for them and
+      # the rust-cache save.
+      - name: Free the workspace's test binaries
+        run: |
+          df -h /
+          du -sh target/debug/incremental target/debug/deps 2>/dev/null || true
+          rm -rf target/debug/incremental
+          find target/debug/deps -maxdepth 1 -type f -perm -u+x ! -name '*.*' -delete
+          du -sh target/debug/deps 2>/dev/null || true
+          df -h /
       - name: Core crates stay GPUI-free
         run: scripts/check-no-gpui.sh
       - name: fe-syntax builds with no languages and with each alone
