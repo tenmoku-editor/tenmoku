@@ -139,11 +139,11 @@ pub(crate) struct CargoTarget {
 }
 
 /// What a `cargo test` run's output said of its test binaries: which binary
-/// each result ran in, and the target each was built from. Cargo names a
-/// binary by its file without its hash, so a library and a binary of one
-/// name, or two packages' integration tests of one name, are one there:
-/// these keep them apart, and give their results' [`TestId`]s the names
-/// nextest gives them ([`CargoTarget::id`]).
+/// each result ran in, and the target each was built from. A binary's file
+/// name without cargo's hash is one for a library and a binary of one name,
+/// or two packages' integration tests of one name: these keep them apart,
+/// and give their results' [`TestId`]s the names nextest gives them
+/// ([`CargoTarget::id`]).
 #[derive(Debug, Default)]
 pub(crate) struct CargoBinaries {
     /// The binary each result ran in, by the result's index: its
@@ -305,29 +305,6 @@ fn plain(line: &str) -> std::borrow::Cow<'_, str> {
     plain.into()
 }
 
-/// The executable a `cargo test` `Running` line says it runs: its file
-/// name, cargo's hash kept. The line is cargo's only when its status word
-/// is right-aligned in cargo's 12 columns, as [`LibtestParser`] reads it:
-/// a test's output that says `Running` isn't. None for any other line.
-fn running_executable(line: &str) -> Option<String> {
-    let rest = line.trim_start_matches(' ');
-    let word = verbatim!("Running");
-    if line.len() - rest.len() != 12 - word.len() {
-        return None;
-    }
-    let rest = rest.strip_prefix(word)?.strip_prefix(' ')?.trim_end();
-    // `unittests src/lib.rs (target/debug/deps/p-0123456789abcdef)`; older
-    // cargo wrote the path alone.
-    let path = match rest
-        .strip_suffix(')')
-        .and_then(|rest| rest.rsplit_once(" ("))
-    {
-        Some((_, path)) => path,
-        None => rest,
-    };
-    Some(executable_name(path))
-}
-
 /// The tests counted so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counts {
@@ -366,10 +343,6 @@ struct TestSink {
     results: Results,
     /// Under `cargo test`, what its output said of its binaries.
     binaries: Option<Binaries>,
-    /// The executables cargo's `Running` lines named so far, the latest of
-    /// each name, by their names without cargo's hash: the parser's name
-    /// for a result's binary.
-    running: HashMap<String, String>,
     counts: Counts,
     /// Whether the counts changed in this batch.
     changed: bool,
@@ -389,7 +362,6 @@ impl TestSink {
             parser,
             results,
             binaries: (!nextest).then_some(binaries),
-            running: HashMap::new(),
             counts: Counts::default(),
             changed: false,
             partial: String::new(),
@@ -427,19 +399,19 @@ impl TestSink {
             self.changed = true;
             let mut id = event.id;
             if let Some(binaries) = &self.binaries {
-                // The executable the parser's binary is: the latest of its
-                // name; a doc test's, its `Doc-tests` name.
-                let executable = match id.binary.starts_with("Doc-tests ") {
-                    true => Some(id.binary.clone()),
-                    false => self.running.get(&id.binary).cloned(),
-                };
+                // The parser's binary is the executable's file name, or a
+                // doc test's `Doc-tests` name; empty before cargo named one.
+                let executable = (!id.binary.is_empty()).then(|| id.binary.clone());
                 let mut binaries = lock(binaries);
                 let target = executable
                     .as_deref()
                     .and_then(|e| binaries.executables.get(e));
-                if let Some(named) = target.and_then(|target| target.id.clone()) {
-                    id.binary = named;
-                }
+                id.binary = match target.and_then(|target| target.id.clone()) {
+                    Some(named) => named,
+                    // Cargo didn't describe it: its file without the hash,
+                    // which stays the same from one build to the next.
+                    None => unhashed(&id.binary).to_owned(),
+                };
                 binaries.of_result.push(executable);
             }
             results.push(TestResult {
@@ -468,19 +440,10 @@ impl TestSink {
                 joined.as_str()
             }
         };
-        // A `Running` line ends the binary before it: what the parser
-        // gives for it is that binary's.
         let events = self.parser.feed_line(line);
         self.take(events);
         if let Some(binaries) = &self.binaries {
-            let line = plain(line);
-            match running_executable(&line) {
-                Some(executable) => {
-                    let name = unhashed(&executable).to_owned();
-                    self.running.insert(name, executable);
-                }
-                None => lock(binaries).read_artifact(&line),
-            }
+            lock(binaries).read_artifact(&plain(line));
         }
     }
 

@@ -117,3 +117,113 @@ fn a_non_assertion_panic_is_none() {
     assert_eq!(Assertion::parse("Error: \"no such file\"\n"), None);
     assert_eq!(Assertion::parse(""), None);
 }
+
+/// The values and message read from `output`.
+fn read(output: &str) -> (String, String, Option<String>) {
+    let assertion = Assertion::parse(output).expect("an assertion");
+    (assertion.left, assertion.right, assertion.message)
+}
+
+fn parts(left: &str, right: &str, message: Option<&str>) -> (String, String, Option<String>) {
+    (
+        left.to_owned(),
+        right.to_owned(),
+        message.map(str::to_owned),
+    )
+}
+
+#[test]
+fn the_next_panic_ends_the_right_value() {
+    // As Rust 1.98 writes it once an earlier panic has taken the backtrace
+    // note: none follows.
+    let current = "\nthread 'two_panics' (3294360) panicked at crates/fe-runlog/tests/sample.rs:28:41:\n\
+                   assertion `left == right` failed\n  left: 1\n right: 2\n\n\
+                   thread 'two_panics' (3294360) panicked at crates/fe-runlog/tests/sample.rs:29:5:\n\
+                   again\n";
+    assert_eq!(read(current), parts("1", "2", None));
+
+    // With a message, and a second assertion after it: the first is read.
+    // Rust 1.73 to 1.90 leave the thread's id out.
+    let two = "thread 't' panicked at src/lib.rs:1:1:\n\
+               assertion `left == right` failed: first\n  left: 1\n right: 2\n\
+               thread '<unnamed>' panicked at src/lib.rs:2:2:\n\
+               assertion `left == right` failed: second\n  left: 3\n right: 4\n";
+    assert_eq!(read(two), parts("1", "2", Some("first")));
+
+    // The legacy form's location ends it; without one, the next panic does.
+    let legacy = "thread 't' panicked at 'assertion failed: `(left == right)`\n  \
+                  left: `1`,\n right: `2`\n\
+                  thread 't' panicked at src/lib.rs:2:2:\nagain\n";
+    assert_eq!(read(legacy), parts("1", "2", None));
+
+    // A panic a message quotes, a child process's, doesn't end it.
+    let quoted = "thread 't' panicked at src/lib.rs:1:1:\n\
+                  assertion `left == right` failed: the child said:\n\
+                  thread 'main' panicked at src/main.rs:2:2:\nboom\n\
+                  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n  \
+                  left: 101\n right: 0\n";
+    assert_eq!(
+        read(quoted),
+        parts(
+            "101",
+            "0",
+            Some(
+                "the child said:\nthread 'main' panicked at src/main.rs:2:2:\nboom\n\
+                 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+            )
+        )
+    );
+}
+
+#[test]
+fn a_message_can_hold_the_labels() {
+    let output = "thread 't' panicked at src/lib.rs:1:1:\n\
+                  assertion `left == right` failed: diagnostic\n  left: annotation\n  \
+                  left: 1\n right: 2\n";
+    assert_eq!(
+        read(output),
+        parts("1", "2", Some("diagnostic\n  left: annotation"))
+    );
+
+    let both = "thread 't' panicked at src/lib.rs:1:1:\n\
+                assertion `left != right` failed: was\n  left: a\n right: b\n  \
+                left: 1\n right: 1\n\
+                thread 't' panicked at src/lib.rs:2:2:\nagain\n";
+    assert_eq!(
+        read(both),
+        parts("1", "1", Some("was\n  left: a\n right: b"))
+    );
+}
+
+/// A legacy `assert_eq!` panic with `right` as its right value.
+fn legacy(right: &str, message: Option<&str>) -> String {
+    let message = message.map(|m| format!(": {m}")).unwrap_or_default();
+    format!(
+        "thread 't' panicked at 'assertion failed: `(left == right)`\n  \
+         left: `1`,\n right: `{right}`{message}', src/lib.rs:3:9\n"
+    )
+}
+
+#[test]
+fn a_legacy_right_value_can_hold_the_message_delimiter() {
+    for right in [
+        r#""a`: b""#,
+        r#""\"`: \\""#,
+        r#"('"', "a`: b")"#,
+        r#"['\'', '\\', '\u{1b}', '"', '`']"#,
+        r#"Name { it's: "`: " }"#,
+    ] {
+        for message in [None, Some("why"), Some(r#"said "no`: never"#)] {
+            assert_eq!(
+                read(&legacy(right, message)),
+                parts("1", right, message),
+                "{right} {message:?}"
+            );
+        }
+    }
+    // A hand-written `Debug` with a quote of its own: the first delimiter.
+    assert_eq!(
+        read(&legacy(r#"6" pipe"#, Some("why"))),
+        parts("1", r#"6" pipe"#, Some("why"))
+    );
+}

@@ -32,9 +32,14 @@ pub use nextest::NextestParser;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TestId {
     /// The test binary: nextest's binary id (`fe-runlog::libtest`), or for
-    /// `cargo test` the artifact named in its `Running` line, without the
-    /// hash (`fe_runlog`, `libtest`), or `Doc-tests <crate>`. Empty when the
-    /// output never said.
+    /// `cargo test` the file name of the artifact its `Running` line names,
+    /// cargo's hash kept (`libtest-7689c8cf0503661c`), or `Doc-tests
+    /// <crate>`. Empty when the output never said.
+    ///
+    /// The hash is what tells two packages' `tests/common.rs` apart. It
+    /// changes when cargo's does (another toolchain, version or set of
+    /// features), so a caller that keeps results from one build to the next
+    /// maps it to a name of its own, from what cargo says of its artifacts.
     pub binary: String,
     /// The test's name within its binary (`a::b`), or for a doc test what
     /// rustdoc calls it (`src/lib.rs - parse (line 5)`).
@@ -85,7 +90,7 @@ pub enum TestEventKind {
     /// included ([`Assertion::parse`] reads it); it can be empty when the
     /// runner showed none.
     Failed {
-        /// The test's captured output.
+        /// What the test printed.
         output: String,
     },
     /// The test was ignored and didn't run.
