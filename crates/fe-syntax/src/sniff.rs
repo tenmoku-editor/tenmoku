@@ -38,7 +38,7 @@ pub(crate) fn language_name_by_content(text_start: &str) -> Option<&'static str>
 /// starts with a MATLAB marker: `function` declaring one (`function f`,
 /// `function y = f(x)`, `function [a, b] = f`, `function[y] = f`),
 /// `classdef`, a `%` comment, `clc`, `clear`, `close all`, `format long` or
-/// `short`, an `end` closing an `if`, `for`, `while`, `switch` or `function`
+/// `short` (`clear` also with an option, `clear -all`), an `end` closing an `if`, `for`, `while`, `switch` or `function`
 /// opened before it, or `disp(` or `fprintf(` with a `%` format.
 pub(crate) fn language_name_for_m_file(text_start: &str) -> Option<&'static str> {
     let head = head(text_start).trim_start_matches('\u{feff}');
@@ -112,16 +112,26 @@ pub(crate) fn language_name_for_m_file(text_start: &str) -> Option<&'static str>
 /// Whether `code`, a line's text, leaves a `/*` comment open at its end: one
 /// outside a string, quoted by `"` or `'` with `\` escapes, before any `//`
 /// and any MATLAB `%` comment: any `%` when `percent_comments`, else one
-/// after a `;` or `,`, where C's `%` can't be, or with no `;` after it before
-/// the `/*`, which C's `a % b;` has.
+/// that isn't C's modulo, which is after an operand in a C-looking statement
+/// ([`is_c_statement`]).
 fn c_comment_left_open(code: &str, percent_comments: bool) -> bool {
+    let modulo_possible = !percent_comments && is_c_statement(code);
     let mut chars = code.chars().peekable();
     let mut quote = None;
-    // The last character outside a string and whitespace.
+    // The last character outside a string and whitespace, whether it ends
+    // an operand (`a`, `)`, a string, `a++`), and whether the one before it
+    // did, for `++` and `--`.
     let mut last = None;
+    let mut operand = false;
+    let mut before_last = false;
     while let Some(c) = chars.next() {
-        let before = last;
+        let before = (last, operand, before_last);
         if quote.is_none() && !c.is_whitespace() {
+            let ends = c.is_alphanumeric()
+                || matches!(c, '_' | ')' | ']' | '"' | '\'')
+                || (matches!(c, '+' | '-') && last == Some(c) && before_last);
+            before_last = operand;
+            operand = ends;
             last = Some(c);
         }
         match (quote, c) {
@@ -131,21 +141,15 @@ fn c_comment_left_open(code: &str, percent_comments: bool) -> bool {
             (Some(open), c) if c == open => quote = None,
             (Some(_), _) => {}
             (None, '"' | '\'') => quote = Some(c),
-            // C's `%` is between operands, a `;` after them before a `/*`.
-            (None, '%')
-                if percent_comments
-                    || matches!(before, Some(';' | ','))
-                    || !(chars.clone().collect::<String>())
-                        .split("/*")
-                        .next()
-                        .is_some_and(|operands| operands.contains(';')) =>
-            {
+            (None, '%') if !(modulo_possible && before.1) => {
                 return false;
             }
             (None, '/') => match chars.peek() {
                 Some('/') => return false,
                 Some('*') => {
                     chars.next();
+                    // A comment between operands is no operand.
+                    (last, operand, before_last) = before;
                     // To the comment's `*/`, if it's on this line.
                     let mut star = false;
                     loop {
@@ -162,6 +166,84 @@ fn c_comment_left_open(code: &str, percent_comments: bool) -> bool {
         }
     }
     false
+}
+
+/// The words that start a C declaration or statement, which MATLAB's
+/// statements don't.
+const C_STATEMENT_WORDS: &[&str] = &[
+    "int",
+    "long",
+    "short",
+    "char",
+    "float",
+    "double",
+    "unsigned",
+    "signed",
+    "void",
+    "const",
+    "static",
+    "extern",
+    "volatile",
+    "register",
+    "bool",
+    "BOOL",
+    "id",
+    "NSInteger",
+    "NSUInteger",
+    "CGFloat",
+    "size_t",
+    "struct",
+    "enum",
+    "return",
+];
+
+/// MATLAB statements and commands that can be followed by a name.
+const MATLAB_WORDS: &[&str] = &[
+    "function",
+    "classdef",
+    "clear",
+    "close",
+    "format",
+    "hold",
+    "global",
+    "persistent",
+    "end",
+    "if",
+    "for",
+    "while",
+    "switch",
+    "case",
+    "else",
+    "elseif",
+    "disp",
+    "fprintf",
+    "clc",
+];
+
+/// Whether `code` looks like a C statement, not a MATLAB one: it starts with
+/// a C type or keyword ([`C_STATEMENT_WORDS`], or a `_t` type), or declares
+/// a name, `Type name =`, `Type name[`, `Type *name`.
+fn is_c_statement(code: &str) -> bool {
+    let code = code.trim_start();
+    let word = leading_word(code);
+    if C_STATEMENT_WORDS.contains(&word) || (word.len() > 2 && word.ends_with("_t")) {
+        // Not a MATLAB assignment to a variable of that name.
+        let after = code[word.len()..].trim_start();
+        // `return (a) % b` is C; `id(1) = 1` and `id{2} = 1` are not.
+        return word == "return"
+            || !(after.starts_with(['.', '(', '{'])
+                || (after.starts_with('=') && !after.starts_with("==")));
+    }
+    if word.is_empty() || MATLAB_WORDS.contains(&word) {
+        return false;
+    }
+    let rest = &code[word.len()..];
+    let name = rest.trim_start_matches([' ', '\t', '*']);
+    if name.len() == rest.len() || !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+        return false;
+    }
+    let after = name[leading_word(name).len()..].trim_start();
+    rest.trim_start().starts_with('*') || after.starts_with(['=', '['])
 }
 
 /// The `@` keywords that start an Objective-C line.
@@ -214,7 +296,11 @@ fn is_matlab_line(text: &str, word: &str, rest: &str, opened: bool) -> bool {
         "classdef" => rest.starts_with([' ', '\t', '(']),
         "clc" => ends_statement(),
         // `clear`, `clear all`, `clear x y`; not a call or an assignment.
-        "clear" => ends_statement() || (rest.starts_with([' ', '\t']) && !next_word().is_empty()),
+        "clear" => {
+            ends_statement()
+                || (rest.starts_with([' ', '\t'])
+                    && (!next_word().is_empty() || is_clear_option(rest.trim_start())))
+        }
         "close" => rest.starts_with([' ', '\t']) && next_word() == "all",
         "format" => rest.starts_with([' ', '\t']) && matches!(next_word(), "long" | "short"),
         "end" => opened && ends_statement(),
@@ -226,6 +312,12 @@ fn is_matlab_line(text: &str, word: &str, rest: &str, opened: bool) -> bool {
             .is_some_and(|args| has_percent_format(args, true)),
         _ => false,
     }
+}
+
+/// Whether `text` starts with a `clear` option, `-` and a letter.
+fn is_clear_option(text: &str) -> bool {
+    text.strip_prefix('-')
+        .is_some_and(|option| option.starts_with(|c: char| c.is_ascii_alphabetic()))
 }
 
 /// A MATLAB format in the arguments `args` of `disp(` or `fprintf(`: a
@@ -248,24 +340,45 @@ fn has_percent_format(args: &str, c_char_literals: bool) -> bool {
     }
     let mut depth = 0usize;
     let mut first_argument = true;
-    let mut chars = args.chars().peekable();
-    while let Some(c) = chars.next() {
+    // Where the first argument starts, as an offset in `args`.
+    let first_at = args.len() - first.len();
+    let mut chars = args.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
         match c {
             '"' => {
-                while let Some(c) = chars.next() {
+                while let Some((_, c)) = chars.next() {
                     match c {
                         '\\' => {
                             chars.next();
                         }
-                        '"' if chars.next_if_eq(&'"').is_none() => break,
+                        '"' if chars.next_if(|&(_, c)| c == '"').is_none() => break,
                         _ => {}
                     }
                 }
             }
             '\'' => {
+                // C's `'\''`: an escape and a closing quote.
+                let mut ahead = chars.clone().map(|(_, c)| c);
+                if c_char_literals
+                    && !first_argument
+                    && ahead.next() == Some('\\')
+                    && ahead.next().is_some()
+                    && ahead.next() == Some('\'')
+                    // Not the start of a longer MATLAB string, `'\'' %d'`:
+                    // the argument ends there, or no `'` closes one.
+                    && {
+                        let rest: String = ahead.collect();
+                        rest.trim_start().is_empty()
+                            || rest.trim_start().starts_with([',', ')'])
+                            || !rest.contains('\'')
+                    }
+                {
+                    chars.nth(2);
+                    continue;
+                }
                 let mut string = String::new();
-                while let Some(c) = chars.next() {
-                    if c == '\'' && chars.next_if_eq(&'\'').is_none() {
+                while let Some((_, c)) = chars.next() {
+                    if c == '\'' && chars.next_if(|&(_, c)| c == '\'').is_none() {
                         break;
                     }
                     string.push(c);
@@ -274,7 +387,16 @@ fn has_percent_format(args: &str, c_char_literals: bool) -> bool {
                 let char_literal = c_char_literals
                     && !first_argument
                     && (len == 1 || (len == 2 && string.starts_with('\\')));
-                if string.contains('%') && !char_literal {
+                // C's first argument is a stream: a format there is the
+                // whole of it.
+                let whole = at == first_at
+                    && chars
+                        .clone()
+                        .map(|(_, c)| c)
+                        .find(|c| !c.is_whitespace())
+                        .is_none_or(|c| matches!(c, ',' | ')'));
+                let stream = c_char_literals && first_argument && !whole;
+                if string.contains('%') && !char_literal && !stream {
                     return true;
                 }
             }
@@ -285,7 +407,7 @@ fn has_percent_format(args: &str, c_char_literals: bool) -> bool {
                 None => return false,
             },
             '%' => return false,
-            '/' if matches!(chars.peek(), Some('/' | '*')) => return false,
+            '/' if matches!(chars.peek(), Some((_, '/' | '*'))) => return false,
             _ => {}
         }
     }
