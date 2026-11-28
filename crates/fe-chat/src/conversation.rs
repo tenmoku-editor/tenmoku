@@ -1123,10 +1123,13 @@ impl Turn {
                 self.kept_tool_uses()
                     .last()
                     .is_some_and(|kept| kept.index == last.index)
-                    && last.block.as_ref().is_some_and(|block| {
-                        let _ = block;
-                        last.input_status == Some(InputStatus::Unparsed)
-                    })
+                    && last
+                        .block
+                        .as_ref()
+                        .is_some_and(|block| match last.input_status {
+                            Some(status) => status == InputStatus::Unparsed,
+                            None => block["input"].is_string(),
+                        })
             })
     }
 

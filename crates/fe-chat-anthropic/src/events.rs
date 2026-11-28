@@ -352,3 +352,81 @@ fn index(data: &Value) -> Option<usize> {
 fn string(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The events a `tool_use` block's stop gives, after its input streamed
+    /// as `partial_json`.
+    fn stop_of_call(partial_json: &str) -> Vec<ChatEvent> {
+        let mut decoder = EventDecoder::new();
+        let mut decode = |name: &str, data: Value| {
+            decoder.decode(&SseEvent {
+                event: name.to_owned(),
+                data: data.to_string(),
+            })
+        };
+        decode(
+            "content_block_start",
+            json!({"index": 0, "content_block":
+                {"type": "tool_use", "id": "toolu_x", "name": "read_file", "input": {}}}),
+        );
+        decode(
+            "content_block_delta",
+            json!({"index": 0, "delta":
+                {"type": "input_json_delta", "partial_json": partial_json}}),
+        );
+        decode("content_block_stop", json!({"index": 0}))
+    }
+
+    fn finished_call(input: Value) -> ChatEvent {
+        ChatEvent::BlockFinished {
+            index: 0,
+            block: json!({"type": "tool_use", "id": "toolu_x", "name": "read_file",
+                "input": input}),
+        }
+    }
+
+    #[test]
+    fn a_parsed_non_object_input_is_non_object_before_its_finish() {
+        for input in [json!("a.rs"), json!(["a.rs"]), json!(1), Value::Null] {
+            assert_eq!(
+                stop_of_call(&input.to_string()),
+                [
+                    ChatEvent::ToolInputParsed {
+                        index: 0,
+                        status: InputStatus::NonObject,
+                    },
+                    finished_call(input),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn an_input_that_is_not_json_is_unparsed_before_its_finish() {
+        for raw in ["{\"path\": \"a.r", ""] {
+            assert_eq!(
+                stop_of_call(raw),
+                [
+                    ChatEvent::ToolInputParsed {
+                        index: 0,
+                        status: InputStatus::Unparsed,
+                    },
+                    finished_call(json!(raw)),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn an_object_input_sends_no_status() {
+        assert_eq!(
+            stop_of_call("{\"path\": \"a.rs\"}"),
+            [finished_call(json!({"path": "a.rs"}))]
+        );
+    }
+}
