@@ -1,0 +1,4 @@
+git = "https://github.com/eonpatapon/tree-sitter-cue"
+rev = "eefee1c1ee76ccf0d7880814155b67c1738d5f89"
+src = "src"
+grammar = "cue"

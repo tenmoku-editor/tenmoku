@@ -1,0 +1,16 @@
+id = "tenmoku.grammar_cue"
+name = "CUE syntax"
+version = "1.0.0"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "cue"
+wasm = "tree-sitter-cue.wasm"
+extensions = ["cue"]
+line_comment = "//"
+highlights = "highlights.scm"
+injections = "injections.scm"
+earlier_patterns_win = false
