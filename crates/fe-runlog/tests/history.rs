@@ -158,6 +158,56 @@ fn an_oversized_or_inconsistent_file_loads_empty() {
     assert!(History::load(&state, root).is_empty());
 }
 
+#[test]
+fn an_exhausted_sequence_is_renumbered_in_order() {
+    let state = dir("exhausted");
+    let root = Path::new("/r");
+    History::load(&state, root)
+        .record(&[(t("a"), Passed)])
+        .unwrap();
+    let file = only_file(&state);
+    // A full history one run short of the end: `old` ran before the rest, and
+    // `same` ran after them in the other binary. `old` sorts after the
+    // fillers, so only its run number makes it the first to go.
+    let entry = |binary: &str, name: &str, seq: u64| {
+        format!(r#"{{"binary":"{binary}","name":"{name}","results":"F","seq":{seq}}}"#)
+    };
+    let max = u64::MAX;
+    let mut tests = vec![
+        entry("bin", "old", max - 4),
+        entry("bin", "same", max - 3),
+        entry("other", "same", max - 2),
+    ];
+    tests.extend((tests.len()..20_000).map(|i| entry("bin", &format!("f{i:05}"), max - 3)));
+    std::fs::write(
+        &file,
+        format!(r#"{{"seq":{},"tests":[{}]}}"#, max - 1, tests.join(",")),
+    )
+    .unwrap();
+
+    let binaries = ["bin".to_string(), "other".to_string()];
+    let mut h = History::load(&state, root);
+    assert_eq!(h.len(), 20_000);
+    h.record(&[(t("new"), Passed)]).unwrap();
+    assert!(h.last8(&t("old")).is_empty(), "the oldest run goes first");
+    assert_eq!(h.last8(&t("same")), vec![Failed]);
+    assert_eq!(
+        h.find("same", &binaries),
+        Some(&TestId::new("other", "same"))
+    );
+    let mut again = History::load(&state, root);
+    assert_eq!(again.len(), 20_000);
+    again.record(&[(t("same"), Passed)]).unwrap();
+    again.record(&[(t("newer"), Passed)]).unwrap();
+
+    let last = History::load(&state, root);
+    assert_eq!(last.len(), 20_000);
+    assert_eq!(last.last8(&t("new")), vec![Passed]);
+    assert_eq!(last.last8(&t("newer")), vec![Passed]);
+    assert_eq!(last.last8(&t("same")), vec![Failed, Passed]);
+    assert_eq!(last.find("same", &binaries), Some(&t("same")));
+}
+
 #[cfg(unix)]
 #[test]
 fn non_utf8_roots_have_their_own_files() {

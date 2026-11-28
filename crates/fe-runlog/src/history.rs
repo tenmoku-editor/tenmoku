@@ -96,6 +96,10 @@ impl History {
             last.insert(id, *outcome);
         }
         if !last.is_empty() {
+            // The loader rejects `u64::MAX`, so renumber before reaching it.
+            if self.seq >= u64::MAX - 1 {
+                self.rebase();
+            }
             self.seq += 1;
         }
         for (id, outcome) in last {
@@ -159,6 +163,18 @@ impl History {
     /// Whether no test is kept.
     pub fn is_empty(&self) -> bool {
         self.tests.is_empty()
+    }
+
+    /// Renumbers the kept runs from 1. Their order, and which tests share a
+    /// run, stay as they were.
+    fn rebase(&mut self) {
+        let mut runs: Vec<u64> = self.tests.values().map(|e| e.seq).collect();
+        runs.sort_unstable();
+        runs.dedup();
+        for entry in self.tests.values_mut() {
+            entry.seq = runs.partition_point(|&run| run < entry.seq) as u64 + 1;
+        }
+        self.seq = runs.len() as u64;
     }
 
     fn save(&self) -> std::io::Result<()> {
