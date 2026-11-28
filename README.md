@@ -74,13 +74,20 @@ run without bundling, use `cargo run --release -p fastedit -- path/to/project`.
   a file of one opens. The [language pack](docs/release/language-pack.md)
   tarballs are the same files for machines that can't reach GitHub.
 - **Language servers**: rust-analyzer, pyright, typescript-language-server (or
-  typescript-go), gopls, the CSS server, jdtls, kotlin-lsp and csharp-ls,
+  typescript-go), gopls, the CSS server, jdtls, kotlin-lsp, csharp-ls and the
+  Lean 4 server (`lake serve`),
   found on your `PATH`, with diagnostics, hover, completion, go to definition,
   references, rename, code actions, inlay hints, code lenses, semantic
   highlighting and format on save. For C#, run
   `dotnet tool install --global csharp-ls` (needs the .NET 10 SDK) and put
   `~/.dotnet/tools` on your `PATH`; Razor (`.cshtml`, `.razor`) gets no server
-  ([decision](docs/decisions/2pj9dv7s78-csharp-server.md)).
+  ([decision](docs/decisions/2pj9dv7s78-csharp-server.md)). For Lean, install
+  elan with `curl https://elan.lean-lang.org/elan-init.sh -sSf | sh`; open the
+  Lake project's own folder (a project in a subfolder of the opened folder
+  loses its imports), build or fetch its dependencies first (opening a file
+  builds out-of-date imports), expect a slow first start to hit the 30 s
+  initialize timeout, and there is no goal view yet
+  ([decision](docs/decisions/0gv784tycy-lean-server.md)).
 - **Navigation**: peek definition and references, symbol picker, workspace
   symbols, project tree, find and replace, project-wide search.
 - **Editing**: multiple cursors, soft wrap, sticky scroll, minimap.

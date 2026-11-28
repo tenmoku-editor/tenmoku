@@ -673,6 +673,7 @@ impl Server {
                 refresh: refresh.clone(),
                 log: self.log.clone(),
                 warned: Cell::new(0),
+                ignored: RefCell::default(),
                 diagnostics: diagnostics.clone(),
                 edits: edits.clone(),
                 session: self.session.clone(),

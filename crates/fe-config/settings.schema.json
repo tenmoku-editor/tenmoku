@@ -1263,7 +1263,7 @@
             "$ref": "#/$defs/LspServerSettings"
           },
           "default": {},
-          "description": "Servers by name: changes to the built-in rust-analyzer, pyrefly, ty,\npyright, ruff, typescript-language-server, typescript-go, gopls,\nvscode-css-language-server, jdtls, kotlin-lsp and csharp-ls, or servers of your own, which\nneed a `command`.",
+          "description": "Servers by name: changes to the built-in rust-analyzer, pyrefly, ty,\npyright, ruff, typescript-language-server, typescript-go, gopls,\nvscode-css-language-server, jdtls, kotlin-lsp, csharp-ls and lean (`lake serve`), or servers of your own, which\nneed a `command`.",
           "type": "object"
         },
         "timeouts": {

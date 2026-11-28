@@ -141,6 +141,18 @@ pub(crate) fn builtin_specs() -> Vec<ServerSpec> {
             root_markers: markers(&["*.sln", "*.slnx", "*.csproj", ".git"]),
             ..spec("csharp-ls", "csharp-ls", &[], &["csharp"])
         },
+        // `lake serve` loads the Lake workspace in its folder and execs
+        // `lean --server`; with no loadable workspace it falls back to plain
+        // `lean --server`, so one command serves a package and a loose file.
+        // elan's proxies pick the toolchain from the nearest `lean-toolchain`,
+        // which every package has at its root, so it comes before the
+        // lakefiles and server and toolchain root at the same folder
+        // (docs/decisions/0gv784tycy-lean-server.md).
+        ServerSpec {
+            root_markers: markers(&["lean-toolchain", "lakefile.lean", "lakefile.toml"]),
+            install: Some("curl https://elan.lean-lang.org/elan-init.sh -sSf | sh".into()),
+            ..spec("lean", "lake", &["serve"], &["lean"])
+        },
     ]
 }
 

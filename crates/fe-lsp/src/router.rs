@@ -13,6 +13,7 @@
 //! logged and ignored too.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::future::ready;
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -123,6 +124,8 @@ pub(crate) struct ClientState {
     pub(crate) log: SharedLog,
     /// How many `window/logMessage` errors went to the app log.
     pub(crate) warned: Cell<usize>,
+    /// The `$/` methods already logged as ignored, each logged once.
+    pub(crate) ignored: RefCell<HashSet<String>>,
     /// Where publications wait for the actor to decode them.
     pub(crate) diagnostics: Rc<Inbox>,
     /// Where `workspace/applyEdit`s wait for the actor to decode them.
@@ -258,6 +261,18 @@ impl ClientState {
             }
             #[cfg(test)]
             Panic::METHOD => panic!("{}: a test asked the session to panic", self.name),
+            // A client may ignore `$/` notifications (LSP spec); Lean sends
+            // a `$/lean/fileProgress` per elaborated command, so log each
+            // method once.
+            _ if method.starts_with("$/") => {
+                if self.ignored.borrow_mut().insert(method.to_owned()) {
+                    log::info!(
+                        "{}: ignored notification {method} (further ones aren't logged)",
+                        self.name
+                    );
+                }
+                Ok(())
+            }
             _ => {
                 log::info!("{}: ignored notification {method}", self.name);
                 Ok(())

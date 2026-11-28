@@ -42,6 +42,7 @@ mod css;
 mod gopls;
 mod java;
 mod language_ids;
+mod lean;
 mod outside_root;
 mod root_markers;
 mod routed_save;
@@ -218,6 +219,14 @@ fn builtin_specs() {
                 ReadinessMode::Progress,
                 vec![],
             ),
+            (
+                "lean",
+                "lake",
+                strings(&["serve"]),
+                strings(&["lean"]),
+                ReadinessMode::Progress,
+                vec![],
+            ),
         ]
     );
 
@@ -239,7 +248,8 @@ fn builtin_specs() {
             "vscode-css-language-server",
             "jdtls",
             "kotlin-lsp",
-            "csharp-ls"
+            "csharp-ls",
+            "lean"
         ]
     );
     let chosen =

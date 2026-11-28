@@ -1708,7 +1708,7 @@ pub struct LspSettings {
     pub timeouts: LspTimeouts,
     /// Servers by name: changes to the built-in rust-analyzer, pyrefly, ty,
     /// pyright, ruff, typescript-language-server, typescript-go, gopls,
-    /// vscode-css-language-server, jdtls, kotlin-lsp and csharp-ls, or servers of your own, which
+    /// vscode-css-language-server, jdtls, kotlin-lsp, csharp-ls and lean (`lake serve`), or servers of your own, which
     /// need a `command`.
     pub servers: BTreeMap<String, LspServerSettings>,
 }

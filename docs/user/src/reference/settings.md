@@ -1047,7 +1047,7 @@ Which built-in server TypeScript and JavaScript files get.
 
 ## `lsp.servers.<name>`
 
-Servers by name: changes to the built-in rust-analyzer, pyrefly, ty, pyright, ruff, typescript-language-server, typescript-go, gopls, vscode-css-language-server, jdtls, kotlin-lsp and csharp-ls, or servers of your own, which need a `command`.
+Servers by name: changes to the built-in rust-analyzer, pyrefly, ty, pyright, ruff, typescript-language-server, typescript-go, gopls, vscode-css-language-server, jdtls, kotlin-lsp, csharp-ls and lean (`lake serve`), or servers of your own, which need a `command`.
 
 A table of these tables, `[lsp.servers.<name>]`.
 
