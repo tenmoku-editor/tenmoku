@@ -22,7 +22,9 @@
 #    Each plugin's archive likewise, as the release <id>-<the first 16 hex
 #    digits of its SHA-256>: a changed archive is a new release. The tag holds
 #    only part of the digest, so an existing release's archive is also
-#    downloaded and must have the entry's whole SHA-256.
+#    downloaded and must have the entry's whole SHA-256. A plugin the
+#    published index lists at the same version with another SHA-256 is
+#    published all the same, with a ::warning annotation.
 # 3. Then the fixed release `index`, created once: the pack tarballs and
 #    their .sha256 files, then index.json.sig, then index.json, each replacing
 #    the last (--clobber). index.json goes last, so a reader never sees an
@@ -174,9 +176,10 @@ release_view() {
   fi
 }
 
-# Each plugin of the index as `<id>\t<version>\t<file>\t<size>\t<sha256>\t<name>`.
-# grammar-registry has no command for them; it has verified and parsed the
-# index by the time this reads it.
+# Each plugin of the index $1 as
+# `<id>\t<version>\t<file>\t<size>\t<sha256>\t<name>`. grammar-registry has no
+# command for them; it has parsed (and, for this run's, verified) the index by
+# the time this reads it.
 plugin_entries() {
   python3 -I - "$1" <<'PY'
 import json, sys
@@ -244,6 +247,7 @@ check_fresh() {
   fi
   echo "the $1 is serial $2; this one is $serial"
 }
+published_plugins=
 if [ "$index_state" = published ]; then
   body=$(gh release view index --repo "$repo" --json body --jq .body </dev/null) ||
     die "couldn't read the index release's notes: publishing nothing"
@@ -262,6 +266,9 @@ if [ "$index_state" = published ]; then
     published_serial=$("${registry[@]}" serial --index "$published/index.json") ||
       die "the published index.json doesn't parse, so its serial is unknown: publishing nothing"
     published_sha=$(sha256 "$published/index.json")
+    # Only for the same-version warning below, so it never stops a publish.
+    published_plugins=$(plugin_entries "$published/index.json") ||
+      echo "couldn't read the published index's plugins: not checking for same-version rebuilds" >&2
     rm -rf "$published"
     check_fresh "published index" "$published_serial" "$published_sha"
     known=1
@@ -312,6 +319,13 @@ while IFS=$'\t' read -r id version file file_size file_sha name; do
   [[ $tag != *..* ]] || die "the plugin $id $version: $tag isn't a valid git tag"
   dir=$dist/plugins/$id/$version
   check_file "$dir/$file" "$file_size" "$file_sha"
+  # New bytes under a version users already hold: they're never told. The
+  # fields compare as strings: awk would take 1.0 and 1.00 for one number.
+  old_sha=$(awk -F'\t' -v id="$id" -v version="$version" \
+    '$1 "" == id "" && $2 "" == version "" { print $5 }' <<<"$published_plugins")
+  if [ -n "$old_sha" ] && [ "$old_sha" != "$file_sha" ]; then
+    echo "::warning title=Plugin rebuilt under the same version::$id $version: $old_sha -> $file_sha; raise its version if users should get it"
+  fi
   [ "$(find "$dir" -mindepth 1 | wc -l | tr -d ' ')" = 1 ] ||
     die "$dir holds files its index entry doesn't list"
   release_view "$tag"

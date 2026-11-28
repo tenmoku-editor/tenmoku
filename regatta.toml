@@ -40,6 +40,9 @@ no_gpui = 'scripts/ci-env.sh scripts/check-no-gpui.sh'
 syntax_features = 'scripts/ci-env.sh scripts/check-syntax-features.sh'
 # Licenses, bans and sources only: advisories need the network and run in CI.
 deny = 'scripts/ci-env.sh cargo deny check licenses bans sources'
+# Builds every listed plugin for wasm32-wasip2 and requires a version raise for a change to its
+# published files: a plugin that doesn't build would stop the grammar publish after merge.
+plugins = 'scripts/ci-env.sh scripts/check-plugin-registry.sh'
 
 # Runs everything, slow set included, in post_merge only (stage test_all). A second component, because
 # the rust-cargo stack registers a JUnit report only for the verbs test and test_one, so a verb named
@@ -53,7 +56,7 @@ test = 'scripts/ci-env.sh cargo nextest run --workspace --profile ci --ignore-de
 test_one = 'scripts/ci-env.sh cargo nextest run --workspace --profile ci --ignore-default-filter -E "test(={test})"'
 
 [pipeline]
-gate = ["fmt", "vet", "test", "no_gpui", "syntax_features", "deny"]
+gate = ["fmt", "vet", "test", "no_gpui", "syntax_features", "deny", "plugins"]
 fast = ["fmt", "vet", "test"]
 post_merge = ["build", "test_all"]
 # Each lane has its own target/; ci-env.sh caps cargo at 6 jobs apiece. 1 stage at a time since 2026-10-10
@@ -99,6 +102,11 @@ when = { paths = ["crates/fe-syntax/**", "Cargo.lock", "scripts/check-syntax-fea
 name = "deny"
 run = "deny"
 when = { paths = ["**/Cargo.toml", "Cargo.lock", "deny.toml"] }
+
+[[pipeline.stages]]
+name = "plugins"
+run = "plugins"
+when = { paths = ["extensions/plugins/**", "kiln/crates/kiln-plugin/wit/**", "crates/fe-plugin/wit/**", "rust-toolchain.toml", "scripts/build-plugin-registry.sh", "scripts/check-plugin-registry.sh"] }
 
 [merge]
 strategy = "squash"

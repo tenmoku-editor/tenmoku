@@ -122,14 +122,45 @@ archive and checks its whole SHA-256.
 Raise `version` in the plugin's `extension.toml` and merge. The old release
 stays; the new index lists only the new archive.
 
-The publish doesn't require the raise: any change to the archive's bytes makes
-a new tag, and so a new release. Besides the plugin's own files, the bytes can
-change with the WIT files it generates bindings from
+**The gate checks this before the merge.** Its `plugins` stage runs
+`scripts/check-plugin-registry.sh` when a change touches
+`extensions/plugins/**`, either WIT directory below, `rust-toolchain.toml`,
+`scripts/build-plugin-registry.sh` or the check itself. It refuses:
+
+- **A listed plugin that doesn't build**, or whose manifest the build script
+  refuses. The check runs `scripts/build-plugin-registry.sh` on every listed
+  plugin against a stub index (the publish's own wasm build and checks), since
+  one failure in the publish stops every grammar and plugin.
+- **A change to a plugin's published files without a version raise.** If a
+  listed plugin's directory differs from the base, `version` must be higher
+  than the base's by semver precedence (build metadata doesn't count).
+  Changes to `tests/**`, `registry.toml`, `.gitignore`, `build.*` at the
+  plugin's root and the checked-in module the manifest's `wasm` names aren't
+  published, so they need no raise. A new plugin needs none either. The base is
+  `--base <rev>`, else `REGATTA_BASE_SHA`, else the merge-base with `main`;
+  with none, this part is skipped.
+
+```sh
+scripts/check-plugin-registry.sh            # the gate's check
+scripts/test-check-plugin-registry.sh       # its test, no cargo build
+```
+
+The publish itself doesn't require the raise: any change to the archive's bytes
+makes a new tag, and so a new release. Besides the plugin's own files, the
+bytes can change with the WIT files it generates bindings from
 (`kiln/crates/kiln-plugin/wit`, `crates/fe-plugin/wit`), the Rust toolchain
-(`rust-toolchain.toml`) and possibly the build runner's Python or zlib. Those
-don't start the workflow, so such a change is published, under the same
-version, by the next run that something else starts. Raise the version whenever
-users should see a change as one.
+(`rust-toolchain.toml`) and possibly the build runner's Python or zlib. The
+gate builds the plugins after a WIT or toolchain change but asks for no raise,
+and those don't start the workflow, so such a change is published, under the
+same version, by the next run that something else starts. When the published
+index lists the same id and version with another SHA-256, that run prints a
+warning annotation and publishes all the same:
+
+```text
+::warning title=Plugin rebuilt under the same version::<id> <version>: <old sha> -> <new sha>; raise its version if users should get it
+```
+
+Raise the version whenever users should see a change as one.
 
 Removing a plugin's `registry.toml` takes it out of the next index. Its
 releases stay.

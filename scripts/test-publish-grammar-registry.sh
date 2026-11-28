@@ -255,6 +255,7 @@ grep -q "^download index" "$t/log" || fail "the second publish didn't read the p
 grep -q "kotlin: $kotlin is published" "$t/out" || fail "kotlin wasn't reported as published"
 grep -q "^download $plugin_tag" "$t/log" || fail "the published plugin archive wasn't checked"
 grep -q "acme.demo 0.2.0: $plugin_tag is published" "$t/out" || fail "the plugin wasn't reported as published"
+grep -q "^::warning" "$t/out" && fail "an unchanged plugin was warned about"
 [ "$(tail -n 2 "$t/log")" = "upload index index.json.sig
 upload index index.json" ] || fail "the second publish didn't end with the sig, then the index"
 ok "an existing matching release is skipped"
@@ -504,9 +505,28 @@ $(log)"
 cmp -s "$t/state/$plugin_tag/$plugin_file" "$t/archive.good" || fail "the old archive's release was changed"
 ok "a changed plugin archive gets its own release, and the old one stays"
 
+# The published index listed 0.2.0 with the old bytes: the run says so, and
+# still creates the new release and uploads the index.
+digest() {
+  python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["plugins"]["acme.demo"]["sha256"])' "$1/index.json"
+}
+warning="::warning title=Plugin rebuilt under the same version::acme.demo 0.2.0: $(digest "$dist_a") -> $(digest "$t/dist-d"); raise its version if users should get it"
+grep -qxF -- "$warning" "$t/out" || fail "no same-version warning: $warning"
+[ "$(tail -n 1 "$t/log")" = "upload index index.json" ] || fail "the warned publish didn't upload the index"
+cmp -s "$t/state/index/index.json" "$t/dist-d/index.json" || fail "the warned publish didn't replace the index"
+ok "new bytes under a published version warn, and still publish"
+# The same change with the version raised is no rebuild.
+sed -i.bak 's/^version = .*/version = "0.2.1"/' "$plugins/demo/extension.toml" && rm "$plugins/demo/extension.toml.bak"
+build_dist "$t/dist-f" 10
+dist=$t/dist-f
+run || fail "a raised version's publish failed"
+dist=$dist_a
+grep -q "^::warning" "$t/out" && fail "a raised version was warned about"
+ok "a raised version doesn't warn"
+
 # 14. A version that can't name a release publishes nothing.
 sed -i.bak 's/^version = .*/version = "0.3.0+build"/' "$plugins/demo/extension.toml" && rm "$plugins/demo/extension.toml.bak"
-build_dist "$t/dist-e" 10
+build_dist "$t/dist-e" 11
 reset
 dist=$t/dist-e
 run && fail "a version with a + was published"
