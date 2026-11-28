@@ -22,6 +22,7 @@ use fe_chat_view::{
     PermissionAnswer, PermissionChoices, PermissionPrompt, PlanEntry, PlanStatus, SendMessage,
     StopReply, ToolEvent, ToolKind, ToolLocation, ToolRow, ToolStatus, ToolTitle,
 };
+use fe_editor::text_diff::MAX_DIFF_BYTES;
 use gpui::{
     Bounds, DevicePixels, Entity, Focusable as _, Modifiers, NoopTextSystem, PlatformTextSystem,
     Size, TestAppContext, TestDispatcher, VisualTestContext, size,
@@ -282,6 +283,16 @@ impl Chat<'_> {
     }
 }
 
+/// A finished edit, for diffs to preview under.
+fn edit_row() -> ToolRow {
+    ToolRow::new(
+        "call_1",
+        ToolKind::Edit,
+        ToolTitle::Titled("Edit files".to_owned()),
+        ToolStatus::Done,
+    )
+}
+
 fn run_row(status: ToolStatus, outcome: Option<CommandOutcome>) -> ToolRow {
     let title = ToolTitle::RunCommand {
         command: "cargo test".to_owned(),
@@ -536,12 +547,7 @@ fn locations_are_links_to_files() {
 fn diffs_preview_compactly_under_their_row() {
     with_app("diffs", |cx, lines| {
         let mut chat = open(cx, lines);
-        let mut row = ToolRow::new(
-            "call_1",
-            ToolKind::Edit,
-            ToolTitle::Titled("Edit files".to_owned()),
-            ToolStatus::Done,
-        );
+        let mut row = edit_row();
         let many: String = (0..PREVIEW_ROWS + 10)
             .map(|n| format!("row {n}\n"))
             .collect();
@@ -594,6 +600,131 @@ fn diffs_preview_compactly_under_their_row() {
         assert_eq!(chat.diff_rows(0, 2, "added"), PREVIEW_ROWS);
         assert!(chat.drawn("chat-tool-diff-more-0-0-2"));
         assert!(chat.laid_out("… 10 more rows"));
+    });
+}
+
+#[test]
+fn large_new_and_emptied_files_preview_their_first_rows() {
+    with_app("diffs-large", |cx, lines| {
+        let mut chat = open(cx, lines);
+        // Newline-heavy, under the diff limit: counted, not all kept.
+        let rows = 500_000;
+        let large = "y\n".repeat(rows);
+        let mut row = edit_row();
+        row.diffs = vec![
+            DiffPreview {
+                path: "added.txt".to_owned(),
+                old_text: None,
+                new_text: large.clone(),
+            },
+            DiffPreview {
+                path: "emptied.txt".to_owned(),
+                old_text: Some(large),
+                new_text: String::new(),
+            },
+        ];
+        chat.forget_lines();
+        chat.set_row(0, row);
+        assert_eq!(chat.diff_rows(0, 0, "added"), PREVIEW_ROWS);
+        assert_eq!(chat.diff_rows(0, 0, "removed"), 0);
+        assert_eq!(chat.diff_rows(0, 1, "removed"), PREVIEW_ROWS);
+        assert_eq!(chat.diff_rows(0, 1, "added"), 0);
+        assert!(chat.drawn("chat-tool-diff-more-0-0-0"));
+        assert!(chat.drawn("chat-tool-diff-more-0-0-1"));
+        let more = format!("… {} more rows", rows - PREVIEW_ROWS);
+        assert!(chat.laid_out(&more));
+    });
+}
+
+#[test]
+fn new_and_emptied_files_over_the_diff_limit_are_not_previewed() {
+    with_app("diffs-over-limit", |cx, lines| {
+        let mut chat = open(cx, lines);
+        let over = "y\n".repeat(MAX_DIFF_BYTES / 2 + 1);
+        let mut row = edit_row();
+        row.diffs = vec![
+            DiffPreview {
+                path: "added.txt".to_owned(),
+                old_text: None,
+                new_text: over.clone(),
+            },
+            DiffPreview {
+                path: "emptied.txt".to_owned(),
+                old_text: Some(over),
+                new_text: String::new(),
+            },
+        ];
+        chat.forget_lines();
+        chat.set_row(0, row);
+        for d in 0..2 {
+            assert!(chat.drawn(&format!("chat-tool-diff-0-0-{d}")));
+            assert_eq!(chat.diff_rows(0, d, "added"), 0);
+            assert_eq!(chat.diff_rows(0, d, "removed"), 0);
+            assert!(!chat.drawn(&format!("chat-tool-diff-more-0-0-{d}")));
+        }
+        assert!(chat.laid_out("added.txt"));
+        assert!(chat.laid_out("emptied.txt"));
+        assert!(chat.laid_out("Too large to preview"));
+    });
+}
+
+#[test]
+fn an_empty_file_previews_its_path_and_no_rows() {
+    with_app("diffs-empty", |cx, lines| {
+        let mut chat = open(cx, lines);
+        let mut row = edit_row();
+        row.diffs = vec![
+            // Created empty.
+            DiffPreview {
+                path: "created.txt".to_owned(),
+                old_text: None,
+                new_text: String::new(),
+            },
+            // Empty before and after.
+            DiffPreview {
+                path: "unchanged.txt".to_owned(),
+                old_text: Some(String::new()),
+                new_text: String::new(),
+            },
+        ];
+        chat.forget_lines();
+        chat.set_row(0, row);
+        for d in 0..2 {
+            assert!(chat.drawn(&format!("chat-tool-diff-0-0-{d}")));
+            assert_eq!(chat.diff_rows(0, d, "added"), 0);
+            assert_eq!(chat.diff_rows(0, d, "removed"), 0);
+            assert!(!chat.drawn(&format!("chat-tool-diff-more-0-0-{d}")));
+        }
+        assert!(chat.laid_out("created.txt"));
+        assert!(chat.laid_out("unchanged.txt"));
+    });
+}
+
+#[test]
+fn a_new_file_splits_rows_at_every_line_ending() {
+    with_app("diffs-endings", |cx, lines| {
+        let mut chat = open(cx, lines);
+        let new_file = |path: &str, text: &str| DiffPreview {
+            path: path.to_owned(),
+            old_text: None,
+            new_text: text.to_owned(),
+        };
+        let mut row = edit_row();
+        row.diffs = vec![
+            new_file("mixed.txt", "crlf\r\ncr\rlf\nlast"),
+            // One last line break ends the last row; a second is a row.
+            new_file("crlf.txt", "a\r\n\r\n"),
+            new_file("cr.txt", "b\r"),
+            new_file("blank.txt", "\n"),
+        ];
+        chat.forget_lines();
+        chat.set_row(0, row);
+        for (d, rows) in [4, 2, 1, 1].into_iter().enumerate() {
+            assert_eq!(chat.diff_rows(0, d, "added"), rows, "diff {d}");
+        }
+        for line in ["crlf", "cr", "lf", "last"] {
+            assert!(chat.laid_out(line), "{line}");
+        }
     });
 }
 

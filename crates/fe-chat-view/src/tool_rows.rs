@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use fe_chat::permissions::Class;
-use fe_editor::TextDiff;
+use fe_editor::{TextDiff, text_diff::MAX_DIFF_BYTES};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, relative,
@@ -1060,37 +1060,41 @@ fn render_diff(
 
 /// A preview's rows, at most [`PREVIEW_ROWS`] of them not counting gaps,
 /// and how many more there are; `None` when a side is too large to diff.
+/// A new or emptied file isn't diffed, but the same limit holds for it.
 fn preview_rows(preview: &DiffPreview) -> Option<Preview> {
     let old = preview.old_text.as_deref().unwrap_or_default();
     let new = preview.new_text.as_str();
-    let mut all: Vec<(DiffKind, &str)> = Vec::new();
-    if old.is_empty() || new.is_empty() {
-        // All one side: a new file, or one emptied.
-        let (kind, text) = if old.is_empty() {
-            (DiffKind::Added, new)
-        } else {
-            (DiffKind::Removed, old)
-        };
-        all.extend(text_rows(text).into_iter().map(|row| (kind, row)));
-    } else {
-        let diff = TextDiff::new(old, new);
-        if diff.too_large() {
-            return None;
-        }
-        let (left, right) = (all_rows(old), all_rows(new));
-        for (h, hunk) in diff.hunks().iter().enumerate() {
-            if h > 0 {
-                all.push((DiffKind::Gap, ""));
-            }
-            let removed = (hunk.left.start as usize..hunk.left.end as usize)
-                .filter_map(|row| left.get(row))
-                .map(|row| (DiffKind::Removed, *row));
-            let added = (hunk.right.start as usize..hunk.right.end as usize)
-                .filter_map(|row| right.get(row))
-                .map(|row| (DiffKind::Added, *row));
-            all.extend(removed.chain(added));
-        }
+    if old.len().max(new.len()) > MAX_DIFF_BYTES {
+        return None;
     }
+    // All one side: a new file, or one emptied.
+    let one_side = |kind, text| cut_rows(text_rows(text).map(move |row| (kind, row)));
+    Some(match (old.is_empty(), new.is_empty()) {
+        // No text, so no rows: not one empty row added.
+        (true, true) => (Vec::new(), 0),
+        (true, false) => one_side(DiffKind::Added, new),
+        (false, true) => one_side(DiffKind::Removed, old),
+        (false, false) => {
+            let diff = TextDiff::new(old, new);
+            let left: Vec<&str> = all_rows(old).collect();
+            let right: Vec<&str> = all_rows(new).collect();
+            cut_rows(diff.hunks().iter().enumerate().flat_map(|(h, hunk)| {
+                let gap = (h > 0).then_some((DiffKind::Gap, ""));
+                let removed = (hunk.left.start as usize..hunk.left.end as usize)
+                    .filter_map(|row| left.get(row))
+                    .map(|row| (DiffKind::Removed, *row));
+                let added = (hunk.right.start as usize..hunk.right.end as usize)
+                    .filter_map(|row| right.get(row))
+                    .map(|row| (DiffKind::Added, *row));
+                gap.into_iter().chain(removed).chain(added)
+            }))
+        }
+    })
+}
+
+/// The first [`PREVIEW_ROWS`] of `all`, not counting gaps, and how many rows
+/// follow them, which are counted without being kept.
+fn cut_rows<'a>(all: impl Iterator<Item = (DiffKind, &'a str)>) -> Preview {
     let mut rows = Vec::new();
     let mut shown = 0;
     let mut more = 0;
@@ -1106,42 +1110,29 @@ fn preview_rows(preview: &DiffPreview) -> Option<Preview> {
     if rows.last().is_some_and(|(kind, _)| *kind == DiffKind::Gap) {
         rows.pop();
     }
-    Some((rows, more))
+    (rows, more)
 }
 
 /// `text`'s rows as [`TextDiff`] splits them: `\r\n`, `\r` and `\n` each
 /// end one, so a text ending in a line break has an empty last row.
-fn all_rows(text: &str) -> Vec<&str> {
-    let bytes = text.as_bytes();
-    let (mut rows, mut start, mut at) = (Vec::new(), 0, 0);
-    while at < bytes.len() {
-        match bytes[at] {
-            b'\n' => {
-                rows.push(&text[start..at]);
-                at += 1;
-                start = at;
-            }
-            b'\r' => {
-                rows.push(&text[start..at]);
-                at += if bytes.get(at + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    1
-                };
-                start = at;
-            }
-            _ => at += 1,
-        }
-    }
-    rows.push(&text[start..]);
-    rows
+fn all_rows(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let Some(at) = text.find(['\r', '\n']) else {
+            rest = None;
+            return Some(text);
+        };
+        let end = if text[at..].starts_with("\r\n") { 2 } else { 1 };
+        rest = Some(&text[at + end..]);
+        Some(&text[..at])
+    })
 }
 
 /// `text`'s rows, without the empty one after a last line break.
-fn text_rows(text: &str) -> Vec<&str> {
-    let mut rows = all_rows(text);
-    if rows.len() > 1 && rows.last() == Some(&"") {
-        rows.pop();
-    }
-    rows
+fn text_rows(text: &str) -> impl Iterator<Item = &str> {
+    let last = (text.strip_suffix("\r\n"))
+        .or_else(|| text.strip_suffix(['\r', '\n']))
+        .unwrap_or(text);
+    all_rows(last)
 }
