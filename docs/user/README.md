@@ -15,9 +15,22 @@ mdbook serve docs/user --open
 entry has a file and every file is listed, that relative links resolve, that
 each page has an H1, and that each page has a status line (generated `reference/` pages are exempt).
 
-Link `#fragments` are not checked: only the file part of a relative link must exist.
+A `#fragment` on a relative link (or a bare `#fragment`, for the same page) must name a heading anchor mdBook (0.5) generates for that page: lowercase, punctuation dropped, spaces to `-`, repeated headings numbered `-1`, `-2`. Fragments are compared literally (no percent-encoding), and an empty one (`#`, `page.md#`) fails.
 
-The checker reads only inline links with the destination on one line, not wrapped in `<...>`; reference-style definitions, `<...>` destinations and unclosed links and destinations containing `(` fail it, as do SUMMARY list lines other than `- [Title](path)`, and fenced code is skipped (indented code blocks are not recognised). Known limit: links in SUMMARY.md outside chapter entries are not resolved (tracked as T721).
+### Supported heading subset
+
+The checker never guesses an anchor. A fragment that targets a page with anything outside this subset fails with "unsupported heading for the fragment check", even if it names a different heading. Pages that no fragment points at are not restricted.
+
+Headings are `#` to `######` at the start of a line, made of:
+
+- ASCII letters and digits, and spaces;
+- the accented and other letters of Latin-1 and Latin Extended-A (not `İ`), modern Greek (not capital `Σ`) and Cyrillic U+0400 to U+045F;
+- the punctuation `. , : ; ! ? ' " ( ) / + = * # % $ @ ^ | ~ >`, a single `-`, and `– — ‘ ’ “ ” …`;
+- `_` inside a word.
+
+So these are unsupported: entities (`&amp;`), backslash escapes, code spans, links, `{#id}`, HTML, `--`, `_emphasis_`, other letters and symbols, an empty heading or anchor, and numbered duplicates that collide. Also unsupported anywhere in the page: a heading in a block quote or list or an indented one, a setext (underlined) heading, a line starting with `<`, a definition list, a fence that is indented or inside a quote or list, and CR line endings or a byte order mark.
+
+The checker reads only inline links with the destination on one line, not wrapped in `<...>`; reference-style definitions, `<...>` destinations and unclosed links and destinations containing `(` fail it, as do SUMMARY list lines other than `- [Title](path)`, and fenced code is skipped (indented code blocks are not recognised).  Every relative link in SUMMARY.md, not only chapter entries, must resolve.
 
 ## Stub convention
 
