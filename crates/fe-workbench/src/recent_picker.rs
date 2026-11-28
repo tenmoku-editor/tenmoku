@@ -38,11 +38,11 @@ use gpui::{
     Styled as _, Task, WeakEntity, Window, div, px,
 };
 use kiln_l10n::tr;
+use kiln_shell::FilteredRows;
 
 use crate::{
     Workbench, open,
     picker::{Picker, PickerDelegate},
-    toolbar_picker::subsequence,
     workbench::toast::{self, Toast},
 };
 
@@ -225,10 +225,9 @@ struct Row {
 }
 
 pub(crate) struct RecentPicker {
-    /// The folders, then the files, most recent first.
-    rows: Vec<Row>,
-    /// The rows matching the query, each with its label's matched ranges.
-    matches: Vec<(usize, Vec<std::ops::Range<usize>>)>,
+    /// The folders, then the files, most recent first, those matching the
+    /// query each with the chars of its label matched.
+    rows: FilteredRows<Row>,
     query: String,
     /// The window it shows in.
     workbench: WeakEntity<Workbench>,
@@ -245,8 +244,7 @@ pub(crate) struct RecentPicker {
 impl RecentPicker {
     pub(crate) fn new(workbench: WeakEntity<Workbench>) -> Self {
         Self {
-            rows: Vec::new(),
-            matches: Vec::new(),
+            rows: FilteredRows::default(),
             query: String::new(),
             workbench,
             previous_focus: None,
@@ -266,8 +264,7 @@ impl RecentPicker {
     ) {
         self.previous_focus = previous_focus.or(self.previous_focus.take());
         self.picker = Some(cx.weak_entity());
-        self.rows.clear();
-        self.matches.clear();
+        self.rows.set_rows(Vec::new());
         self.loaded = false;
         let list = load(cx);
         self._load = Some(cx.spawn(async move |picker, cx| {
@@ -295,7 +292,7 @@ impl RecentPicker {
         };
         let folders = list.folders.into_iter().map(|location| row(location, true));
         let files = (list.files.into_iter()).map(|path| row(ProjectLocation::Local(path), false));
-        self.rows = folders.chain(files).collect();
+        self.rows.set_rows(folders.chain(files).collect());
     }
 
     /// Empties the rows, the list having been cleared: a read still under
@@ -303,28 +300,18 @@ impl RecentPicker {
     pub(crate) fn cleared(&mut self, cx: &mut Context<Picker<Self>>) {
         self._load = None;
         self.loaded = true;
-        self.rows.clear();
+        self.rows.set_rows(Vec::new());
         self.refilter(cx);
     }
 
     /// Matches the rows against the query, selecting the first.
     fn refilter(&mut self, cx: &mut Context<Picker<Self>>) {
-        let query: Vec<char> = self.query.chars().flat_map(char::to_lowercase).collect();
-        self.matches = (self.rows.iter().enumerate())
-            .filter_map(|(ix, row)| {
-                let indices = subsequence(&query, &row.label)?;
-                Some((ix, char_ranges(&row.label, &indices)))
-            })
-            .collect();
-        cx.notify();
-        let picker = cx.entity();
-        // `Picker::matches_updated` borrows the picker, which is being
-        // updated now.
-        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
+        self.rows.refilter(&self.query, |row| &row.label);
+        Picker::defer_matches_updated(cx, true);
     }
 
     fn row(&self, ix: usize) -> &Row {
-        &self.rows[self.matches[ix].0]
+        self.rows.row(ix)
     }
 
     /// Opens match `ix` in a new window if it's a folder, through the
@@ -337,10 +324,9 @@ impl RecentPicker {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        let Some(&(row, _)) = self.matches.get(ix) else {
+        let Some(row) = self.rows.get(ix) else {
             return;
         };
-        let row = &self.rows[row];
         if row.folder {
             match &row.location {
                 ProjectLocation::Local(path) => open::open_window(Some(path.clone()), cx),
@@ -365,7 +351,7 @@ impl RecentPicker {
 impl RecentPicker {
     /// The matches' labels, each with whether it's a folder.
     pub(crate) fn labels(&self) -> Vec<(String, bool)> {
-        (0..self.matches.len())
+        (0..self.rows.matches().len())
             .map(|ix| (self.row(ix).label.clone(), self.row(ix).folder))
             .collect()
     }
@@ -383,7 +369,7 @@ impl PickerDelegate for RecentPicker {
     }
 
     fn match_count(&self) -> usize {
-        self.matches.len()
+        self.rows.matches().len()
     }
 
     /// The row's kind and path, or a remote folder's URI.
@@ -412,7 +398,7 @@ impl PickerDelegate for RecentPicker {
             .flex_none()
             .debug_selector(|| format!("recent-icon:{name}:{path}"))
             .child(icon.element(px(14.), ui.icon));
-        let highlights = self.matches[ix].1.clone();
+        let highlights = char_ranges(&row.label, &self.rows.matches()[ix].1);
         let label = HighlightedLabel::new(row.label.clone(), highlights, &ui);
         let new_window = (row.folder).then(|| {
             let picker = self.picker.clone();
@@ -497,7 +483,8 @@ impl PickerDelegate for RecentPicker {
     }
 
     fn status(&self) -> Option<SharedString> {
-        (self.loaded && self.rows.is_empty()).then(|| tr!("workbench-navigation-recent-none"))
+        (self.loaded && self.rows.rows().is_empty())
+            .then(|| tr!("workbench-navigation-recent-none"))
     }
 }
 

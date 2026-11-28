@@ -27,13 +27,12 @@ use gpui::{
     ParentElement as _, SharedString, Styled as _, Task, WeakEntity, Window, div,
 };
 use kiln_l10n::{text, tr};
-use kiln_shell::ModalId;
+use kiln_shell::{FilteredRows, ModalId};
 
 use crate::{
     Workbench, persist,
     picker::{Picker, PickerDelegate},
     spell,
-    toolbar_picker::subsequence,
     workbench::toast::{self, Toast},
 };
 
@@ -110,9 +109,9 @@ pub(crate) struct SpellPicker {
     since: Version,
     /// What was focused when it opened.
     previous_focus: Option<FocusHandle>,
-    suggestions: Vec<String>,
-    /// The suggestions matching the query, with the ranges it matched.
-    matches: Vec<(usize, Vec<Range<usize>>)>,
+    /// The suggestions, those matching the query each with the chars it
+    /// matched.
+    suggestions: FilteredRows<String>,
     query: String,
     /// Whether the speller has answered.
     loaded: bool,
@@ -126,7 +125,7 @@ impl SpellPicker {
         self._asking = Some(cx.spawn(async move |picker, cx| {
             let suggestions = asking.await;
             let shown = picker.update(cx, |picker, cx| {
-                picker.delegate.suggestions = suggestions;
+                picker.delegate.suggestions.set_rows(suggestions);
                 picker.delegate.loaded = true;
                 picker.delegate.refilter(cx);
             });
@@ -136,18 +135,8 @@ impl SpellPicker {
 
     /// Matches the suggestions against the query, selecting the first.
     fn refilter(&mut self, cx: &mut Context<Picker<Self>>) {
-        let query: Vec<char> = self.query.chars().flat_map(char::to_lowercase).collect();
-        self.matches = (self.suggestions.iter().enumerate())
-            .filter_map(|(ix, suggestion)| {
-                let indices = subsequence(&query, suggestion)?;
-                Some((ix, char_ranges(suggestion, &indices)))
-            })
-            .collect();
-        cx.notify();
-        let picker = cx.entity();
-        // `Picker::matches_updated` borrows the picker, which is being
-        // updated now.
-        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
+        self.suggestions.refilter(&self.query, String::as_str);
+        Picker::defer_matches_updated(cx, true);
     }
 
     /// Focuses what was focused before it opened.
@@ -162,8 +151,8 @@ impl SpellPicker {
 impl SpellPicker {
     /// The suggestions matching the query.
     pub(crate) fn shown(&self) -> Vec<String> {
-        (self.matches.iter())
-            .map(|(ix, _)| self.suggestions[*ix].clone())
+        (0..self.suggestions.matches().len())
+            .map(|ix| self.suggestions.row(ix).clone())
             .collect()
     }
 }
@@ -175,37 +164,37 @@ impl PickerDelegate for SpellPicker {
     }
 
     fn match_count(&self) -> usize {
-        self.matches.len()
+        self.suggestions.matches().len()
     }
 
     /// The suggestion's place in the list, which is asked for once per picker.
     fn match_id(&self, ix: usize) -> SharedString {
-        format!("spell-row-{}", self.matches[ix].0).into()
+        format!("spell-row-{}", self.suggestions.matches()[ix].0).into()
     }
 
     fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
-        let (suggestion, highlights) = &self.matches[ix];
-        let suggestion = self.suggestions[*suggestion].clone();
+        let suggestion = self.suggestions.row(ix).clone();
+        let highlights = char_ranges(&suggestion, &self.suggestions.matches()[ix].1);
         div()
             .flex()
             .flex_1()
             .min_w_0()
             .overflow_hidden()
             .whitespace_nowrap()
-            .child(HighlightedLabel::new(suggestion, highlights.clone(), &ui))
+            .child(HighlightedLabel::new(suggestion, highlights, &ui))
             .into_any_element()
     }
 
     /// The suggestion, as the row shows it.
     fn match_label(&self, ix: usize, _: &App) -> SharedString {
-        self.suggestions[self.matches[ix].0].clone().into()
+        self.suggestions.row(ix).clone().into()
     }
 
     /// Replaces the word, as one edit, focus going back to where it was first.
     /// If the word isn't where it was any more, nothing is replaced, and it says so.
     fn confirm(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
-        let replacement = self.suggestions[self.matches[ix].0].clone();
+        let replacement = self.suggestions.row(ix).clone();
         self.restore_focus(window, cx);
         let Some(editor) = self.editor.upgrade() else {
             return true;
@@ -255,7 +244,7 @@ impl PickerDelegate for SpellPicker {
         if !self.loaded {
             // Until the speller has answered.
             Some(tr!("workbench-spell-asking"))
-        } else if self.suggestions.is_empty() {
+        } else if self.suggestions.rows().is_empty() {
             // The speller has nothing to offer.
             Some(tr!("workbench-spell-no-suggestions"))
         } else {
@@ -322,8 +311,7 @@ impl Workbench {
             at,
             since: snapshot.version(),
             previous_focus: window.focused(cx),
-            suggestions: Vec::new(),
-            matches: Vec::new(),
+            suggestions: FilteredRows::default(),
             query: String::new(),
             loaded: false,
             _asking: None,

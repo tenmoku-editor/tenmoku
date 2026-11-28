@@ -28,7 +28,9 @@ use gpui::{
 };
 
 use kiln_l10n::tr;
-use kiln_shell::PaneView as _;
+use kiln_shell::{FilteredRows, PaneView as _};
+// The rows' matching is kiln-shell's; the other pickers import it from here.
+pub(crate) use kiln_shell::fuzzy::subsequence;
 
 use crate::{
     Pane, PaneEvent, Workbench,
@@ -118,6 +120,22 @@ enum List {
     Tabs(Vec<TabRow>),
 }
 
+impl List {
+    /// The rows' labels, in order: none while a directory is read, or if
+    /// it couldn't be.
+    fn labels(&self) -> Vec<SharedString> {
+        match self {
+            List::Entries {
+                entries: Some(Ok(entries)),
+                ..
+            } => (entries.iter()).map(|entry| entry.label.clone()).collect(),
+            List::Entries { .. } => Vec::new(),
+            List::Commands(rows) => rows.iter().map(|row| row.1.clone()).collect(),
+            List::Tabs(rows) => rows.iter().map(|row| row.title.clone()).collect(),
+        }
+    }
+}
+
 pub(crate) struct ToolbarPicker {
     pane: WeakEntity<Pane>,
     /// Records the caret before a pick jumps.
@@ -127,8 +145,9 @@ pub(crate) struct ToolbarPicker {
     /// The row to select once the list is in, for an empty query.
     select: Option<usize>,
     query: String,
-    /// The rows matching the query, with the byte ranges matched.
-    matches: Vec<(usize, Vec<Range<usize>>)>,
+    /// The list's labels, row for row, those matching the query each with
+    /// the chars it matched.
+    labels: FilteredRows<SharedString>,
     /// Moves on with each list, so a row pressed in one can't pick from
     /// the next.
     listing: u64,
@@ -152,7 +171,7 @@ impl ToolbarPicker {
             list: List::Commands(Vec::new()),
             select: None,
             query: String::new(),
-            matches: Vec::new(),
+            labels: FilteredRows::default(),
             listing: 0,
             read: None,
             previous_focus: None,
@@ -241,7 +260,7 @@ impl ToolbarPicker {
         self.select = select;
         self.listing += 1;
         self.read = None;
-        self.matches.clear();
+        self.labels.set_rows(self.list.labels());
     }
 
     /// Lists `dir`'s entries once read in the background, `select`ing the
@@ -286,6 +305,7 @@ impl ToolbarPicker {
                         found.iter().position(|entry| entry.name == select)
                     });
                     *entries = Some(read);
+                    this.labels.set_rows(this.list.labels());
                     this.read = None;
                     this.refilter(true, cx);
                 })
@@ -293,55 +313,28 @@ impl ToolbarPicker {
         }));
     }
 
-    fn row_count(&self) -> usize {
-        match &self.list {
-            List::Entries {
-                entries: Some(Ok(entries)),
-                ..
-            } => entries.len(),
-            List::Entries { .. } => 0,
-            List::Commands(rows) => rows.len(),
-            List::Tabs(rows) => rows.len(),
-        }
+    fn label(&self, row: usize) -> &str {
+        &self.labels.rows()[row]
     }
 
-    fn label(&self, row: usize) -> &str {
-        match &self.list {
-            List::Entries {
-                entries: Some(Ok(entries)),
-                ..
-            } => &entries[row].label,
-            List::Entries { .. } => "",
-            List::Commands(rows) => &rows[row].1,
-            List::Tabs(rows) => &rows[row].title,
-        }
+    /// Match `ix`'s row and the byte ranges of its label matched.
+    fn matched(&self, ix: usize) -> (usize, Vec<Range<usize>>) {
+        let (row, chars) = &self.labels.matches()[ix];
+        (*row, char_ranges(self.label(*row), chars))
     }
 
     /// Matches the rows against the query, then selects the first match,
     /// or for an empty query the row to select.
     fn refilter(&mut self, new_query: bool, cx: &mut Context<Picker<Self>>) {
-        let query: Vec<char> = self.query.chars().flat_map(char::to_lowercase).collect();
-        self.matches = (0..self.row_count())
-            .filter_map(|row| {
-                let label = self.label(row);
-                let indices = subsequence(&query, label)?;
-                Some((row, char_ranges(label, &indices)))
-            })
-            .collect();
+        self.labels.refilter(&self.query, |label| label);
         let select = self
             .select
             .filter(|_| self.query.is_empty())
-            .and_then(|select| self.matches.iter().position(|(row, _)| *row == select));
-        cx.notify();
-        let picker = cx.entity();
-        // The picker is being updated now.
-        cx.defer(move |cx| {
-            picker.update(cx, |picker, cx| {
-                picker.matches_updated(new_query, cx);
-                if let Some(select) = select {
-                    picker.select(select, cx);
-                }
-            })
+            .and_then(|select| (self.labels.matches().iter()).position(|(row, _)| *row == select));
+        Picker::defer_matches_updated_then(cx, new_query, move |picker, cx| {
+            if let Some(select) = select {
+                picker.select(select, cx);
+            }
         });
     }
 
@@ -455,22 +448,6 @@ impl ToolbarPicker {
     }
 }
 
-/// The char indices of `text` matching `query`'s chars, lowercase, in
-/// order, ignoring case; `None` if they don't all match.
-pub(crate) fn subsequence(query: &[char], text: &str) -> Option<Vec<usize>> {
-    let mut wanted = query.iter().peekable();
-    let mut indices = Vec::new();
-    // A char can lowercase to several, as `İ` does: each may match.
-    for (ix, ch) in text.chars().enumerate() {
-        for lower in ch.to_lowercase() {
-            if wanted.next_if(|&&want| want == lower).is_some() && indices.last() != Some(&ix) {
-                indices.push(ix);
-            }
-        }
-    }
-    wanted.peek().is_none().then_some(indices)
-}
-
 /// `dir`'s entries, directories first, each sorted ignoring case.
 fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
@@ -492,7 +469,7 @@ fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
 impl ToolbarPicker {
     /// The matching rows' labels.
     pub(crate) fn labels(&self) -> Vec<String> {
-        let rows = self.matches.iter();
+        let rows = self.labels.matches().iter();
         rows.map(|(row, _)| self.label(*row).to_owned()).collect()
     }
 
@@ -501,7 +478,7 @@ impl ToolbarPicker {
         let List::Commands(rows) = &self.list else {
             return Vec::new();
         };
-        let matches = self.matches.iter();
+        let matches = self.labels.matches().iter();
         matches.map(|(row, _)| rows[*row].0).collect()
     }
 
@@ -510,13 +487,13 @@ impl ToolbarPicker {
         let List::Commands(rows) = &self.list else {
             return Vec::new();
         };
-        let matches = self.matches.iter();
+        let matches = self.labels.matches().iter();
         matches.map(|(row, _)| rows[*row].2.clone()).collect()
     }
 
     /// Match `ix`'s highlighted byte ranges.
     pub(crate) fn highlights(&self, ix: usize) -> Vec<Range<usize>> {
-        self.matches[ix].1.clone()
+        self.matched(ix).1
     }
 
     /// Directory reads, and those of them that ran off the main thread.
@@ -536,34 +513,34 @@ impl PickerDelegate for ToolbarPicker {
     }
 
     fn match_count(&self) -> usize {
-        self.matches.len()
+        self.labels.matches().len()
     }
 
     fn match_id(&self, ix: usize) -> SharedString {
-        format!("{}:{}", self.listing, self.matches[ix].0).into()
+        format!("{}:{}", self.listing, self.labels.matches()[ix].0).into()
     }
 
     fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
-        let (row, highlights) = &self.matches[ix];
-        let label = HighlightedLabel::new(self.label(*row).to_owned(), highlights.clone(), &ui);
+        let (row, highlights) = self.matched(ix);
+        let label = HighlightedLabel::new(self.label(row).to_owned(), highlights, &ui);
         let icon = match &self.list {
             List::Entries {
                 entries: Some(Ok(entries)),
                 ..
-            } => Some(match &entries[*row] {
+            } => Some(match &entries[row] {
                 entry if entry.dir => (&entry.label, folder_icon_ref(false)),
                 entry => (&entry.label, file_icon_ref(&entry.label)),
             }),
-            List::Tabs(rows) => (rows[*row].icon.clone()).map(|icon| (&rows[*row].title, icon)),
+            List::Tabs(rows) => (rows[row].icon.clone()).map(|icon| (&rows[row].title, icon)),
             _ => None,
         };
         let description = match &self.list {
-            List::Tabs(rows) => rows[*row].description.clone(),
+            List::Tabs(rows) => rows[row].description.clone(),
             _ => None,
         };
         let shortcut = match &self.list {
-            List::Commands(rows) => rows[*row].2.clone(),
+            List::Commands(rows) => rows[row].2.clone(),
             _ => None,
         };
         let icon = icon.map(|(name, icon)| {
@@ -597,7 +574,7 @@ impl PickerDelegate for ToolbarPicker {
 
     /// The row's label, then a tab's description, as the row shows them.
     fn match_label(&self, ix: usize, _: &App) -> SharedString {
-        let row = self.matches[ix].0;
+        let row = self.labels.matches()[ix].0;
         let label = self.label(row);
         match &self.list {
             List::Tabs(rows) if let Some(description) = &rows[row].description => {
@@ -608,7 +585,7 @@ impl PickerDelegate for ToolbarPicker {
     }
 
     fn confirm(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
-        let Some(&(row, _)) = self.matches.get(ix) else {
+        let Some(&(row, _)) = self.labels.matches().get(ix) else {
             return false;
         };
         match self.list {

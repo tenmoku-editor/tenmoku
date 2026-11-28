@@ -19,11 +19,11 @@ use gpui::{
     px,
 };
 use kiln_l10n::{text, tr};
+use kiln_shell::FilteredRows;
 
 use crate::{
     Workbench,
     picker::{Picker, PickerDelegate},
-    toolbar_picker::subsequence,
     workbench::Palette,
 };
 
@@ -126,11 +126,10 @@ pub(crate) struct ConfigFilesPicker {
     dir: Option<PathBuf>,
     /// Whether the walk has landed.
     listed: bool,
-    rows: Vec<Row>,
+    /// The rows, those matching the query each with the chars of its
+    /// label it matched.
+    rows: FilteredRows<Row>,
     query: String,
-    /// The rows matching the query, each with the chars of its label it
-    /// matched.
-    matches: Vec<(usize, Vec<usize>)>,
     /// Focused before it opened, and again once it's dismissed.
     previous_focus: Option<FocusHandle>,
     _list: Option<Task<()>>,
@@ -146,9 +145,8 @@ impl ConfigFilesPicker {
             workbench,
             listed: dir.is_none(),
             dir,
-            rows: Vec::new(),
+            rows: FilteredRows::default(),
             query: String::new(),
-            matches: Vec::new(),
             previous_focus,
             _list: None,
         }
@@ -176,7 +174,7 @@ impl ConfigFilesPicker {
                 .await;
             picker
                 .update(cx, |picker, cx| {
-                    picker.delegate.rows = rows;
+                    picker.delegate.rows.set_rows(rows);
                     picker.delegate.listed = true;
                     picker.delegate.refilter(cx);
                 })
@@ -186,19 +184,12 @@ impl ConfigFilesPicker {
 
     /// Matches the rows against the query, selecting the first.
     fn refilter(&mut self, cx: &mut Context<Picker<Self>>) {
-        let query: Vec<char> = self.query.chars().flat_map(char::to_lowercase).collect();
-        self.matches = (self.rows.iter().enumerate())
-            .filter_map(|(ix, row)| Some((ix, subsequence(&query, &row.label)?)))
-            .collect();
-        cx.notify();
-        let picker = cx.entity();
-        // `Picker::matches_updated` borrows the picker, which is being
-        // updated now.
-        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
+        self.rows.refilter(&self.query, |row| &row.label);
+        Picker::defer_matches_updated(cx, true);
     }
 
     fn row(&self, ix: usize) -> &Row {
-        &self.rows[self.matches[ix].0]
+        self.rows.row(ix)
     }
 }
 
@@ -206,7 +197,7 @@ impl ConfigFilesPicker {
 impl ConfigFilesPicker {
     /// The matches' labels.
     pub(crate) fn labels(&self) -> Vec<String> {
-        (0..self.matches.len())
+        (0..self.rows.matches().len())
             .map(|ix| self.row(ix).label.clone())
             .collect()
     }
@@ -224,7 +215,7 @@ impl PickerDelegate for ConfigFilesPicker {
     }
 
     fn match_count(&self) -> usize {
-        self.matches.len()
+        self.rows.matches().len()
     }
 
     fn match_id(&self, ix: usize) -> SharedString {
@@ -234,7 +225,7 @@ impl PickerDelegate for ConfigFilesPicker {
     fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
         let row = self.row(ix);
-        let highlights = char_ranges(&row.label, &self.matches[ix].1);
+        let highlights = char_ranges(&row.label, &self.rows.matches()[ix].1);
         let name = row.path.file_name().unwrap_or_default().to_string_lossy();
         let icon = file_icon_ref(&name);
         let path = icon.path();
@@ -281,9 +272,9 @@ impl PickerDelegate for ConfigFilesPicker {
             Some(tr!("workbench-navigation-config-files-no-folder"))
         } else if !self.listed {
             Some(tr!("workbench-navigation-config-files-listing"))
-        } else if self.rows.is_empty() {
+        } else if self.rows.rows().is_empty() {
             Some(tr!("workbench-navigation-config-files-none"))
-        } else if self.matches.is_empty() {
+        } else if self.rows.matches().is_empty() {
             Some(tr!("workbench-navigation-config-files-no-matches"))
         } else {
             None

@@ -175,8 +175,8 @@ fn lists_the_outline_and_filters_fuzzily(cx: &mut TestAppContext) {
     // Each row says what it is and where it is.
     picker.read_with(cx, |picker, _| {
         let delegate = &picker.delegate;
-        assert_eq!(delegate.chain(&delegate.items[0]), "");
-        assert_eq!(delegate.chain(&delegate.items[2]), "outer");
+        assert_eq!(delegate.chain(&delegate.items.rows()[0]), "");
+        assert_eq!(delegate.chain(&delegate.items.rows()[2]), "outer");
     });
     let icon = format!(
         "symbol-picker-icon:inner:{}",
@@ -188,7 +188,7 @@ fn lists_the_outline_and_filters_fuzzily(cx: &mut TestAppContext) {
     cx.simulate_input("NR");
     draw(cx);
     assert_eq!(rows(&picker, cx), ["inner"]);
-    let highlights = picker.read_with(cx, |picker, _| picker.delegate.matches[0].1.clone());
+    let highlights = picker.read_with(cx, |picker, _| picker.delegate.highlights(0));
     assert_eq!(
         highlights,
         [1..2, 4..5],

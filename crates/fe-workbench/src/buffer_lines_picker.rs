@@ -31,11 +31,11 @@ use gpui::{
     Window, div,
 };
 use kiln_l10n::{text, tr};
+use kiln_shell::FilteredRows;
 
 use crate::{
     Workbench,
     picker::{Picker, PickerDelegate},
-    toolbar_picker::subsequence,
     workbench::Palette,
 };
 
@@ -213,12 +213,12 @@ pub(crate) struct BufferLinesPicker {
     /// Records the caret before a pick jumps.
     workbench: WeakEntity<Workbench>,
     preview: RowPreview,
-    lines: Vec<Line>,
+    /// The lines, those matching the query each with the chars of its
+    /// text it matched.
+    lines: FilteredRows<Line>,
     /// The buffer has more rows than are listed.
     capped: bool,
     query: String,
-    /// The lines matching the query, with the byte ranges matched.
-    matches: Vec<(usize, Vec<Range<usize>>)>,
     /// Focused before it opened, and again once it's dismissed.
     previous_focus: Option<FocusHandle>,
     _follows: Option<Subscription>,
@@ -239,14 +239,12 @@ impl BufferLinesPicker {
         let (lines, capped) = listed.unwrap_or_default();
         let mut preview = RowPreview::new(editor);
         preview.opened_at(lines.first().map(|line| line.row));
-        let matches = (0..lines.len()).map(|ix| (ix, Vec::new())).collect();
         Self {
             workbench,
             preview,
-            lines,
+            lines: FilteredRows::all(lines),
             capped,
             query: String::new(),
-            matches,
             previous_focus,
             _follows: None,
             _released: None,
@@ -265,24 +263,22 @@ impl BufferLinesPicker {
         // notifies; the delegate has no hook for it.
         self._follows = Some(cx.observe_self(|picker, cx| {
             let selected = picker.selected();
-            if let Some(&(line, _)) = picker.delegate.matches.get(selected) {
-                let row = picker.delegate.lines[line].row;
+            if let Some(line) = picker.delegate.lines.get(selected) {
+                let row = line.row;
                 picker.delegate.preview.show(row, cx);
             }
         }));
     }
 
     fn refilter(&mut self, cx: &mut Context<Picker<Self>>) {
-        let query: Vec<char> = self.query.chars().flat_map(char::to_lowercase).collect();
-        self.matches = (self.lines.iter().enumerate())
-            .filter_map(|(ix, line)| {
-                let indices = subsequence(&query, &line.text)?;
-                Some((ix, char_ranges(&line.text, &indices)))
-            })
-            .collect();
-        let picker = cx.entity();
-        // The picker is being updated now.
-        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
+        self.lines.refilter(&self.query, |line| &line.text);
+        Picker::defer_matches_updated(cx, true);
+    }
+
+    /// Match `ix`'s line and the byte ranges of its text matched.
+    fn matched(&self, ix: usize) -> (&Line, Vec<Range<usize>>) {
+        let line = self.lines.row(ix);
+        (line, char_ranges(&line.text, &self.lines.matches()[ix].1))
     }
 }
 
@@ -291,10 +287,10 @@ impl BufferLinesPicker {
     /// The matches: each one-based row, its text and the byte ranges of it
     /// highlighted.
     pub(crate) fn rows(&self) -> Vec<(u32, String, Vec<Range<usize>>)> {
-        (self.matches.iter())
-            .map(|(line, ranges)| {
-                let line = &self.lines[*line];
-                (line.row + 1, line.text.clone(), ranges.clone())
+        (0..self.lines.matches().len())
+            .map(|ix| {
+                let (line, ranges) = self.matched(ix);
+                (line.row + 1, line.text.clone(), ranges)
             })
             .collect()
     }
@@ -307,11 +303,11 @@ impl PickerDelegate for BufferLinesPicker {
     }
 
     fn match_count(&self) -> usize {
-        self.matches.len()
+        self.lines.matches().len()
     }
 
     fn match_id(&self, ix: usize) -> SharedString {
-        self.lines[self.matches[ix].0].row.to_string().into()
+        self.lines.row(ix).row.to_string().into()
     }
 
     fn rows_fill_width(&self) -> bool {
@@ -320,9 +316,8 @@ impl PickerDelegate for BufferLinesPicker {
 
     fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
-        let (line, highlights) = &self.matches[ix];
-        let line = &self.lines[*line];
-        let (text, highlights) = excerpt(&line.text, highlights);
+        let (line, highlights) = self.matched(ix);
+        let (text, highlights) = excerpt(&line.text, &highlights);
         let label = HighlightedLabel::new(text, highlights, &ui);
         div()
             .flex()
@@ -349,9 +344,8 @@ impl PickerDelegate for BufferLinesPicker {
 
     /// The line's text as the row shows it, then its number.
     fn match_label(&self, ix: usize, _: &App) -> SharedString {
-        let (line, highlights) = &self.matches[ix];
-        let line = &self.lines[*line];
-        let (text, _) = excerpt(&line.text, highlights);
+        let (line, highlights) = self.matched(ix);
+        let (text, _) = excerpt(&line.text, &highlights);
         let number = line.row + 1;
         joined_label([text.trim(), number.to_string().as_str()])
     }
@@ -359,14 +353,13 @@ impl PickerDelegate for BufferLinesPicker {
     /// Puts the caret at the row's first char that isn't whitespace and
     /// focuses the editor.
     fn confirm(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
-        let Some(&(line, _)) = self.matches.get(ix) else {
+        let Some(line) = self.lines.get(ix) else {
             return false;
         };
         // Its editor closed meanwhile: nothing to go to.
         let Some(editor) = self.preview.editor() else {
             return true;
         };
-        let line = &self.lines[line];
         if let Some(workbench) = self.workbench.upgrade() {
             workbench.update(cx, |workbench, cx| {
                 workbench.nav_state.goto.next();
@@ -401,9 +394,9 @@ impl PickerDelegate for BufferLinesPicker {
     fn status(&self) -> Option<SharedString> {
         if self.preview.editor.is_none() {
             Some(tr!("workbench-navigation-buffer-lines-no-editor"))
-        } else if self.lines.is_empty() {
+        } else if self.lines.rows().is_empty() {
             Some(tr!("workbench-navigation-buffer-lines-none"))
-        } else if self.matches.is_empty() {
+        } else if self.lines.matches().is_empty() {
             Some(tr!("workbench-navigation-buffer-lines-no-matches"))
         } else if self.capped {
             Some(tr!(

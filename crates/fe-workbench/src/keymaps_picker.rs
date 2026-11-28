@@ -32,11 +32,11 @@ use gpui::{
 };
 use kiln::platform::{command_actions::dispatch_invocation, keys};
 use kiln_l10n::{text, tr, verbatim};
+use kiln_shell::FilteredRows;
 
 use crate::{
     ListedCommands, Workbench,
     picker::{Picker, PickerDelegate},
-    toolbar_picker::subsequence,
     workbench::Palette,
 };
 
@@ -221,11 +221,10 @@ fn keystroke(key: VimKey) -> Keystroke {
 }
 
 pub(crate) struct KeymapsPicker {
-    rows: Vec<Row>,
+    /// The rows, those matching the query each with the chars of
+    /// `matched` it matched.
+    rows: FilteredRows<Row>,
     query: String,
-    /// The rows matching the query, each with the chars of `matched` it
-    /// matched.
-    matches: Vec<(usize, Vec<usize>)>,
     /// Where focus was, which a pick gives it back to.
     previous_focus: Option<FocusHandle>,
     /// The context stack focus was in.
@@ -243,8 +242,7 @@ impl KeymapsPicker {
         editor: Option<WeakEntity<EditorView>>,
     ) -> Self {
         Self {
-            matches: (0..rows.len()).map(|ix| (ix, Vec::new())).collect(),
-            rows,
+            rows: FilteredRows::all(rows),
             query: String::new(),
             previous_focus,
             stack,
@@ -253,13 +251,8 @@ impl KeymapsPicker {
     }
 
     fn refilter(&mut self, cx: &mut Context<Picker<Self>>) {
-        let query: Vec<char> = self.query.chars().flat_map(char::to_lowercase).collect();
-        self.matches = (self.rows.iter().enumerate())
-            .filter_map(|(ix, row)| Some((ix, subsequence(&query, &row.matched)?)))
-            .collect();
-        let picker = cx.entity();
-        // The picker is being updated now.
-        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
+        self.rows.refilter(&self.query, |row| &row.matched);
+        Picker::defer_matches_updated(cx, true);
     }
 }
 
@@ -267,9 +260,9 @@ impl KeymapsPicker {
 impl KeymapsPicker {
     /// The matches: each one's keys, title and context.
     pub(crate) fn labels(&self) -> Vec<(String, String, String)> {
-        (self.matches.iter())
+        (self.rows.matches().iter())
             .map(|(row, _)| {
-                let row = &self.rows[*row];
+                let row = &self.rows.rows()[*row];
                 (row.keys.clone(), row.title.clone(), row.context.clone())
             })
             .collect()
@@ -283,11 +276,11 @@ impl PickerDelegate for KeymapsPicker {
     }
 
     fn match_count(&self) -> usize {
-        self.matches.len()
+        self.rows.matches().len()
     }
 
     fn match_id(&self, ix: usize) -> SharedString {
-        self.matches[ix].0.to_string().into()
+        self.rows.matches()[ix].0.to_string().into()
     }
 
     fn rows_fill_width(&self) -> bool {
@@ -296,8 +289,8 @@ impl PickerDelegate for KeymapsPicker {
 
     fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
-        let (row, matched) = &self.matches[ix];
-        let row = &self.rows[*row];
+        let (row, matched) = &self.rows.matches()[ix];
+        let row = &self.rows.rows()[*row];
         // `matched` is the keys, a space, then the title.
         let keys_len = row.keys.chars().count();
         let in_keys: Vec<usize> = (matched.iter().copied())
@@ -343,7 +336,7 @@ impl PickerDelegate for KeymapsPicker {
 
     /// The entry's keys, then its title and context.
     fn match_label(&self, ix: usize, _: &App) -> SharedString {
-        let row = &self.rows[self.matches[ix].0];
+        let row = self.rows.row(ix);
         let parts = [&row.keys, &row.title, &row.context];
         let parts: Vec<&str> = (parts.into_iter())
             .map(String::as_str)
@@ -360,10 +353,10 @@ impl PickerDelegate for KeymapsPicker {
     /// it or the map changed since the picker opened, it does nothing: the
     /// keys would go in as text, or run something else.
     fn confirm(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
-        let Some(&(row, _)) = self.matches.get(ix) else {
+        let Some(row) = self.rows.get(ix) else {
             return false;
         };
-        let action = self.rows[row].action.clone();
+        let action = row.action.clone();
         let stack = self.stack.clone();
         let previous = self.previous_focus.take();
         let action = match action {
@@ -414,9 +407,9 @@ impl PickerDelegate for KeymapsPicker {
     }
 
     fn status(&self) -> Option<SharedString> {
-        if self.rows.is_empty() {
+        if self.rows.rows().is_empty() {
             Some(tr!("workbench-keymaps-none"))
-        } else if self.matches.is_empty() {
+        } else if self.rows.matches().is_empty() {
             Some(tr!("workbench-keymaps-no-matches"))
         } else {
             None

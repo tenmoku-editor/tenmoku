@@ -27,11 +27,11 @@ use gpui::{
     px,
 };
 use kiln_l10n::{text, tr};
+use kiln_shell::FilteredRows;
 
 use crate::{
     Workbench,
     picker::{Picker, PickerDelegate},
-    toolbar_picker::subsequence,
     workbench::Palette,
 };
 
@@ -41,7 +41,7 @@ type Key = (Option<String>, Option<SystemTime>);
 
 /// The last list for each root.
 #[derive(Default)]
-struct Kept(HashMap<PathBuf, (Key, Arc<Vec<Row>>)>);
+struct Kept(HashMap<PathBuf, (Key, Arc<[Row]>)>);
 
 impl Global for Kept {}
 
@@ -71,11 +71,10 @@ pub(crate) struct GitFilesPicker {
     workbench: WeakEntity<Workbench>,
     root: Option<PathBuf>,
     listing: Listing,
-    rows: Arc<Vec<Row>>,
+    /// The rows, those matching the query each with the chars of its
+    /// label it matched.
+    rows: FilteredRows<Row, Arc<[Row]>>,
     query: String,
-    /// The rows matching the query, each with the chars of its label it
-    /// matched.
-    matches: Vec<(usize, Vec<usize>)>,
     /// Focused before it opened, and again once it's dismissed.
     previous_focus: Option<FocusHandle>,
     _list: Option<Task<()>>,
@@ -133,9 +132,8 @@ impl GitFilesPicker {
                 None => Listing::NoRoot,
             },
             root,
-            rows: Arc::default(),
+            rows: FilteredRows::default(),
             query: String::new(),
-            matches: Vec::new(),
             previous_focus,
             _list: None,
         }
@@ -167,7 +165,7 @@ impl GitFilesPicker {
                 .await;
             match listed {
                 Ok(rows) => {
-                    let rows = Arc::new(rows);
+                    let rows: Arc<[Row]> = Arc::from(rows);
                     cx.update(|cx| {
                         (cx.default_global::<Kept>().0).insert(root, (key, rows.clone()))
                     });
@@ -183,16 +181,16 @@ impl GitFilesPicker {
     fn land(
         &mut self,
         listing: Listing,
-        rows: Option<Arc<Vec<Row>>>,
+        rows: Option<Arc<[Row]>>,
         selected: Option<PathBuf>,
         cx: &mut Context<Picker<Self>>,
     ) {
         self.listing = listing;
         match rows {
             // The same rows as shown: the selection stays.
-            Some(rows) if rows == self.rows => return cx.notify(),
-            Some(rows) => self.rows = rows,
-            None => self.rows = Arc::default(),
+            Some(rows) if rows == *self.rows.rows() => return cx.notify(),
+            Some(rows) => self.rows.set_rows(rows),
+            None => self.rows.set_rows(Arc::default()),
         }
         self.refilter(false, selected, cx);
     }
@@ -206,33 +204,25 @@ impl GitFilesPicker {
         selected: Option<PathBuf>,
         cx: &mut Context<Picker<Self>>,
     ) {
-        let query: Vec<char> = self.query.chars().flat_map(char::to_lowercase).collect();
-        self.matches = (self.rows.iter().enumerate())
-            .filter_map(|(ix, row)| Some((ix, subsequence(&query, &row.label)?)))
-            .collect();
+        self.rows.refilter(&self.query, |row| &row.label);
         let kept = selected.and_then(|selected| {
-            (self.matches.iter()).position(|(row, _)| self.rows[*row].path == selected)
+            (0..self.rows.matches().len()).position(|ix| self.rows.row(ix).path == selected)
         });
-        cx.notify();
-        let picker = cx.entity();
-        // `Picker::matches_updated` borrows the picker, which is being
-        // updated now.
-        cx.defer(move |cx| {
-            picker.update(cx, |picker, cx| match kept {
-                Some(ix) => picker.select(ix, cx),
-                None => picker.matches_updated(new_query, cx),
-            })
+        Picker::defer_matches_updated_then(cx, new_query, move |picker, cx| {
+            if let Some(ix) = kept {
+                picker.select(ix, cx);
+            }
         });
     }
 
     /// The file the picker's selection is on, if any.
     fn selected_path(picker: &Picker<Self>) -> Option<PathBuf> {
-        let (row, _) = picker.delegate.matches.get(picker.selected())?;
-        Some(picker.delegate.rows[*row].path.clone())
+        let row = picker.delegate.rows.get(picker.selected())?;
+        Some(row.path.clone())
     }
 
     fn row(&self, ix: usize) -> &Row {
-        &self.rows[self.matches[ix].0]
+        self.rows.row(ix)
     }
 }
 
@@ -240,7 +230,7 @@ impl GitFilesPicker {
 fn landed(
     picker: &WeakEntity<Picker<GitFilesPicker>>,
     listing: Listing,
-    rows: Option<Arc<Vec<Row>>>,
+    rows: Option<Arc<[Row]>>,
     cx: &mut gpui::AsyncApp,
 ) {
     picker
@@ -255,7 +245,7 @@ fn landed(
 impl GitFilesPicker {
     /// The matches' labels.
     pub(crate) fn labels(&self) -> Vec<String> {
-        (0..self.matches.len())
+        (0..self.rows.matches().len())
             .map(|ix| self.row(ix).label.clone())
             .collect()
     }
@@ -276,7 +266,7 @@ impl PickerDelegate for GitFilesPicker {
     }
 
     fn match_count(&self) -> usize {
-        self.matches.len()
+        self.rows.matches().len()
     }
 
     fn match_id(&self, ix: usize) -> SharedString {
@@ -286,7 +276,7 @@ impl PickerDelegate for GitFilesPicker {
     fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
         let row = self.row(ix);
-        let highlights: Vec<Range<usize>> = char_ranges(&row.label, &self.matches[ix].1);
+        let highlights: Vec<Range<usize>> = char_ranges(&row.label, &self.rows.matches()[ix].1);
         let name = row.path.file_name().unwrap_or_default().to_string_lossy();
         let icon = file_icon_ref(&name);
         let path = icon.path();
@@ -334,11 +324,16 @@ impl PickerDelegate for GitFilesPicker {
             Listing::NoRoot => tr!("workbench-git-files-no-folder"),
             Listing::NotRepo => tr!("workbench-git-files-not-repo"),
             Listing::Failed(error) => error.clone().into(),
-            Listing::Listed { .. } if self.rows.is_empty() => tr!("workbench-git-files-none"),
-            Listing::Listed { .. } if self.matches.is_empty() => {
+            Listing::Listed { .. } if self.rows.rows().is_empty() => {
+                tr!("workbench-git-files-none")
+            }
+            Listing::Listed { .. } if self.rows.matches().is_empty() => {
                 tr!("workbench-git-files-no-match")
             }
-            Listing::Listed { .. } => tr!("workbench-git-files-count", count = self.matches.len()),
+            Listing::Listed { .. } => tr!(
+                "workbench-git-files-count",
+                count = self.rows.matches().len()
+            ),
         })
     }
 }

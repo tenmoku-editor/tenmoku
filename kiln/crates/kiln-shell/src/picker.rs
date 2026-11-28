@@ -57,7 +57,7 @@
 //! kept hidden after dismissal, whose matches still arrive, says nothing,
 //! and one shown again says its selection afresh.
 
-use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, marker::PhantomData, ops::Range, rc::Rc};
 
 use gpui::Bounds;
 use gpui::{
@@ -144,6 +144,94 @@ pub fn joined_label<S: AsRef<str>>(parts: impl IntoIterator<Item = S>) -> Shared
         .filter(|part| !part.is_empty())
         .collect();
     parts.join(", ").into()
+}
+
+/// A delegate's rows, `S` holding them, and those matching its query
+/// ([`crate::fuzzy::matching`]): each as its row and the char indices of
+/// its label matched, in row order. Rows set anew match nothing until
+/// refiltered.
+pub struct FilteredRows<R, S = Vec<R>> {
+    rows: S,
+    matches: Vec<(usize, Vec<usize>)>,
+    _row: PhantomData<fn() -> R>,
+}
+
+impl<R, S: Default> Default for FilteredRows<R, S> {
+    fn default() -> Self {
+        Self::new(S::default())
+    }
+}
+
+impl<R, S> FilteredRows<R, S> {
+    /// `rows`, none of them matched yet.
+    pub fn new(rows: S) -> Self {
+        Self {
+            rows,
+            matches: Vec::new(),
+            _row: PhantomData,
+        }
+    }
+
+    /// Replaces the rows, which match nothing until refiltered.
+    pub fn set_rows(&mut self, rows: S) {
+        self.rows = rows;
+        self.matches.clear();
+    }
+
+    /// The rows, matching or not.
+    pub fn rows(&self) -> &S {
+        &self.rows
+    }
+
+    /// The matching rows, each with the chars of its label matched.
+    pub fn matches(&self) -> &[(usize, Vec<usize>)] {
+        &self.matches
+    }
+}
+
+impl<R, S: AsRef<[R]>> FilteredRows<R, S> {
+    /// `rows`, every one matching, as for an empty query.
+    pub fn all(rows: S) -> Self {
+        let matches = (0..rows.as_ref().len())
+            .map(|ix| (ix, Vec::new()))
+            .collect();
+        Self {
+            rows,
+            matches,
+            _row: PhantomData,
+        }
+    }
+
+    /// Matches the rows against `query`, each by its label, `key`.
+    pub fn refilter(&mut self, query: &str, key: impl Fn(&R) -> &str) {
+        self.refilter_where(query, |_| true, key);
+    }
+
+    /// Matches the rows that `keep` keeps against `query`, each by its
+    /// label, `key`.
+    pub fn refilter_where(
+        &mut self,
+        query: &str,
+        keep: impl Fn(&R) -> bool,
+        key: impl Fn(&R) -> &str,
+    ) {
+        let rows = self.rows.as_ref().iter().enumerate();
+        let labels = rows
+            .filter(|(_, row)| keep(row))
+            .map(|(ix, row)| (ix, key(row)));
+        self.matches = crate::fuzzy::matching(query, labels);
+    }
+
+    /// Match `ix`'s row.
+    pub fn row(&self, ix: usize) -> &R {
+        &self.rows.as_ref()[self.matches[ix].0]
+    }
+
+    /// Match `ix`'s row, if there's a match `ix`.
+    pub fn get(&self, ix: usize) -> Option<&R> {
+        let &(row, _) = self.matches.get(ix)?;
+        self.rows.as_ref().get(row)
+    }
 }
 
 /// A picker's vim mode: see the module docs.
@@ -296,6 +384,32 @@ impl<D: PickerDelegate> Picker<D> {
     pub fn matches_updated(&mut self, new_query: bool, cx: &mut Context<Self>) {
         let ix = if new_query { 0 } else { self.selected };
         self.select(ix, cx);
+    }
+
+    /// For a delegate whose matches changed while its picker is being
+    /// updated, as in [`PickerDelegate::update_matches`]: calls
+    /// [`Picker::matches_updated`] once this update is done, since it
+    /// borrows the picker. That draws the picker again; it isn't drawn
+    /// before, so an observer of the picker never sees the selection on
+    /// another row of the new matches.
+    pub fn defer_matches_updated(cx: &mut Context<Self>, new_query: bool) {
+        Self::defer_matches_updated_then(cx, new_query, |_, _| {});
+    }
+
+    /// As [`Picker::defer_matches_updated`], then runs `then`, such as a
+    /// delegate's own [`Picker::select`] of a row other than the first.
+    pub fn defer_matches_updated_then(
+        cx: &mut Context<Self>,
+        new_query: bool,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let picker = cx.entity();
+        cx.defer(move |cx| {
+            picker.update(cx, |picker, cx| {
+                picker.matches_updated(new_query, cx);
+                then(picker, cx);
+            })
+        });
     }
 
     /// Selects row `ix`, clamped to the rows, and scrolls it into view.

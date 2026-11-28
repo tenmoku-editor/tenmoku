@@ -58,6 +58,7 @@ use gpui::{
     WeakEntity, Window, div,
 };
 use kiln_l10n::{text, tr};
+use kiln_shell::FilteredRows;
 
 use super::{
     buffer_lines_picker::RowPreview,
@@ -67,7 +68,6 @@ use crate::{
     Workbench,
     picker::{Picker, PickerDelegate},
     todo_comments::Kind,
-    toolbar_picker::subsequence,
     workbench::Palette,
 };
 
@@ -413,14 +413,13 @@ pub(crate) struct TodoPicker {
     preview: RowPreview,
     /// The active editor's file as it opened, the one previews show in.
     previewed_path: Option<PathBuf>,
-    rows: Vec<Row>,
+    /// The rows, those matching the query each with the chars of
+    /// `matched` it matched.
+    rows: FilteredRows<Row>,
     /// The search stopped at [`MAX_ROWS`].
     capped: bool,
     colors: Colors,
     query: String,
-    /// The rows matching the query, each with the chars of `matched` it
-    /// matched.
-    matches: Vec<(usize, Vec<usize>)>,
     /// Focused before it opened, and again once it's dismissed.
     previous_focus: Option<FocusHandle>,
     _follows: Option<Subscription>,
@@ -453,11 +452,10 @@ impl TodoPicker {
             search: None,
             preview: RowPreview::new(editor.map(Entity::downgrade)),
             previewed_path,
-            rows: Vec::new(),
+            rows: FilteredRows::default(),
             capped: false,
             colors,
             query: String::new(),
-            matches: Vec::new(),
             previous_focus,
             _follows: None,
         }
@@ -499,21 +497,20 @@ impl TodoPicker {
         if let Some(workbench) = self.workbench.upgrade() {
             rows = confirm_with_parses(rows, workbench.read(cx), cx);
         }
-        self.rows = rows;
+        self.rows.set_rows(rows);
         self.capped = capped;
         self.refilter(cx);
         // The first row of the list that just landed isn't one moved to.
-        let first = self.matches.first().map(|&(row, _)| &self.rows[row]);
+        let first = self.rows.get(0);
         let here = first.filter(|row| Some(&row.path) == self.previewed_path.as_ref());
         self.preview.opened_at(here.map(|row| row.row));
     }
 
     /// Previews match `ix`, if it's in the previewed editor's file.
     fn preview(&mut self, ix: usize, cx: &mut App) {
-        let Some(&(row, _)) = self.matches.get(ix) else {
+        let Some(row) = self.rows.get(ix) else {
             return;
         };
-        let row = &self.rows[row];
         if Some(&row.path) != self.previewed_path.as_ref() {
             return;
         }
@@ -522,14 +519,9 @@ impl TodoPicker {
 
     fn refilter(&mut self, cx: &mut Context<Picker<Self>>) {
         let (kind, rest) = leading_kind(&self.query);
-        let query: Vec<char> = rest.chars().flat_map(char::to_lowercase).collect();
-        self.matches = (self.rows.iter().enumerate())
-            .filter(|(_, row)| kind.is_none_or(|kind| row.kind == kind))
-            .filter_map(|(ix, row)| Some((ix, subsequence(&query, &row.matched)?)))
-            .collect();
-        let picker = cx.entity();
-        // The picker is being updated now.
-        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
+        let keep = |row: &Row| kind.is_none_or(|kind| row.kind == kind);
+        self.rows.refilter_where(rest, keep, |row| &row.matched);
+        Picker::defer_matches_updated(cx, true);
     }
 }
 
@@ -537,9 +529,9 @@ impl TodoPicker {
 impl TodoPicker {
     /// The matches: each kind, keyword, text and `file:row`.
     pub(crate) fn labels(&self) -> Vec<(Kind, String, String, String)> {
-        (self.matches.iter())
+        (self.rows.matches().iter())
             .map(|(row, _)| {
-                let row = &self.rows[*row];
+                let row = &self.rows.rows()[*row];
                 let at = format!("{}:{}", row.file, row.row + 1);
                 (row.kind, row.keyword.clone(), row.text.clone(), at)
             })
@@ -559,11 +551,11 @@ impl PickerDelegate for TodoPicker {
     }
 
     fn match_count(&self) -> usize {
-        self.matches.len()
+        self.rows.matches().len()
     }
 
     fn match_id(&self, ix: usize) -> SharedString {
-        self.matches[ix].0.to_string().into()
+        self.rows.matches()[ix].0.to_string().into()
     }
 
     fn rows_fill_width(&self) -> bool {
@@ -572,8 +564,8 @@ impl PickerDelegate for TodoPicker {
 
     fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
-        let (row, matched) = &self.matches[ix];
-        let row = &self.rows[*row];
+        let (row, matched) = &self.rows.matches()[ix];
+        let row = &self.rows.rows()[*row];
         // The chars matched in the text: those before the file.
         let length = row.text.chars().count();
         let in_text: Vec<usize> = (matched.iter().copied())
@@ -620,7 +612,7 @@ impl PickerDelegate for TodoPicker {
 
     /// The keyword, the text after it and where it is, as the row shows them.
     fn match_label(&self, ix: usize, _: &App) -> SharedString {
-        let row = &self.rows[self.matches[ix].0];
+        let row = self.rows.row(ix);
         format!(
             "{}, {}, {}:{}",
             row.keyword,
@@ -633,13 +625,13 @@ impl PickerDelegate for TodoPicker {
 
     /// Opens the row's file at the keyword.
     fn confirm(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
-        let Some(&(row, _)) = self.matches.get(ix) else {
+        let Some(&(row, _)) = self.rows.matches().get(ix) else {
             return false;
         };
         let Some(workbench) = self.workbench.upgrade() else {
             return true;
         };
-        let row = self.rows[row].clone();
+        let row = self.rows.rows()[row].clone();
         match Some(&row.path) == self.previewed_path.as_ref() {
             true => {
                 if let Some(editor) = self.preview.editor() {
@@ -678,12 +670,12 @@ impl PickerDelegate for TodoPicker {
             Some(tr!("workbench-workbench-todo-no-folder"))
         } else if self.search.is_some() {
             Some(tr!("workbench-workbench-todo-searching"))
-        } else if self.rows.is_empty() {
+        } else if self.rows.rows().is_empty() {
             Some(match self.capped {
                 true => tr!("workbench-workbench-todo-none-capped", rows = rows()),
                 false => tr!("workbench-workbench-todo-none"),
             })
-        } else if self.matches.is_empty() {
+        } else if self.rows.matches().is_empty() {
             Some(match self.capped {
                 true => tr!("workbench-workbench-todo-no-match-capped", rows = rows()),
                 false => tr!("workbench-workbench-todo-no-match"),

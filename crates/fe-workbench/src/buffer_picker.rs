@@ -28,13 +28,12 @@ use gpui::{
     IntoElement as _, ParentElement as _, SharedString, Styled as _, WeakEntity, Window, div, px,
 };
 use kiln_l10n::{text, tr};
-use kiln_shell::PaneView as _;
+use kiln_shell::{FilteredRows, PaneView as _};
 
 use crate::{
     Pane, Workbench,
     pane::TabId,
     picker::{Picker, PickerDelegate},
-    toolbar_picker::subsequence,
     workbench::Palette,
 };
 
@@ -60,11 +59,10 @@ struct Row {
 
 pub(crate) struct BufferPicker {
     workbench: WeakEntity<Workbench>,
-    rows: Vec<Row>,
+    /// The rows, those matching the query each with the chars of
+    /// `matched` it matched.
+    rows: FilteredRows<Row>,
     query: String,
-    /// The rows matching the query, each with the chars of `matched` it
-    /// matched.
-    matches: Vec<(usize, Vec<usize>)>,
     /// Focused before it opened, and again once it's dismissed.
     previous_focus: Option<FocusHandle>,
 }
@@ -77,9 +75,8 @@ impl BufferPicker {
     ) -> Self {
         Self {
             workbench,
-            rows,
+            rows: FilteredRows::new(rows),
             query: String::new(),
-            matches: Vec::new(),
             previous_focus,
         }
     }
@@ -88,28 +85,18 @@ impl BufferPicker {
     /// match, but for the empty query, which selects the buffer before the
     /// current one.
     fn refilter(&mut self, cx: &mut Context<Picker<Self>>) {
-        let query: Vec<char> = self.query.chars().flat_map(char::to_lowercase).collect();
-        self.matches = (self.rows.iter().enumerate())
-            .filter_map(|(ix, row)| Some((ix, subsequence(&query, &row.matched)?)))
-            .collect();
+        self.rows.refilter(&self.query, |row| &row.matched);
         let previous =
-            query.is_empty() && self.matches.len() > 1 && self.rows[self.matches[0].0].current;
-        cx.notify();
-        let picker = cx.entity();
-        // `Picker::matches_updated` borrows the picker, which is being
-        // updated now.
-        cx.defer(move |cx| {
-            picker.update(cx, |picker, cx| {
-                picker.matches_updated(true, cx);
-                if previous {
-                    picker.select(1, cx);
-                }
-            })
+            self.query.is_empty() && self.rows.matches().len() > 1 && self.rows.row(0).current;
+        Picker::defer_matches_updated_then(cx, true, move |picker, cx| {
+            if previous {
+                picker.select(1, cx);
+            }
         });
     }
 
     fn row(&self, ix: usize) -> &Row {
-        &self.rows[self.matches[ix].0]
+        self.rows.row(ix)
     }
 }
 
@@ -118,7 +105,7 @@ impl BufferPicker {
     /// The matches: each name, folder, whether it's modified and whether
     /// it's current.
     pub(crate) fn labels(&self) -> Vec<(String, String, bool, bool)> {
-        (0..self.matches.len())
+        (0..self.rows.matches().len())
             .map(|ix| {
                 let row = self.row(ix);
                 (
@@ -210,7 +197,7 @@ impl PickerDelegate for BufferPicker {
     }
 
     fn match_count(&self) -> usize {
-        self.matches.len()
+        self.rows.matches().len()
     }
 
     /// The row's pane and tab.
@@ -226,7 +213,7 @@ impl PickerDelegate for BufferPicker {
     fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
         let row = self.row(ix);
-        let matched = &self.matches[ix].1;
+        let matched = &self.rows.matches()[ix].1;
         // The chars matched in the name, counted from its start.
         let in_name: Vec<usize> = (matched.iter())
             .filter_map(|&ix| ix.checked_sub(row.name_start))
@@ -319,9 +306,9 @@ impl PickerDelegate for BufferPicker {
     }
 
     fn status(&self) -> Option<SharedString> {
-        if self.rows.is_empty() {
+        if self.rows.rows().is_empty() {
             Some(tr!("workbench-navigation-buffers-none"))
-        } else if self.matches.is_empty() {
+        } else if self.rows.matches().is_empty() {
             Some(tr!("workbench-navigation-buffers-no-matches"))
         } else {
             None

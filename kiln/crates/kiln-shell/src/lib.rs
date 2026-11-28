@@ -30,7 +30,7 @@
 //!
 //! The shell's leaf modules, which a host can use before it adopts the
 //! rest: the status bar's items ([`status`]), a picker palette over a
-//! delegate ([`picker`]), a background writer for saved state
+//! delegate ([`picker`]), its rows matched by subsequence ([`fuzzy`]), a background writer for saved state
 //! ([`persist`]), and the key that runs a command, for its tooltip or
 //! button ([`KeyHints`]).
 
@@ -38,6 +38,7 @@ pub mod close;
 pub mod command_palette;
 pub mod crumbs;
 pub mod dock;
+pub mod fuzzy;
 pub mod item;
 pub mod key_hints;
 pub mod l10n;
@@ -75,7 +76,7 @@ pub use menu_bar::MenuBarView;
 pub use modal::{ModalEvent, ModalId, ModalLayer, ModalView};
 pub use pane::{ItemPane, PaneEvent, PaneState, PaneView};
 pub use pane_group::{Axis, Destination, Direction, Member, Members, PaneGroup};
-pub use picker::{Picker, PickerDelegate};
+pub use picker::{FilteredRows, Picker, PickerDelegate};
 pub use root::Root;
 pub use shell::Shell;
 pub use status::{StatusItem, StatusItems, StatusSide};

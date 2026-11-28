@@ -29,13 +29,13 @@ use gpui::{
     Window, div, px, svg,
 };
 use kiln_l10n::{text, tr};
+use kiln_shell::FilteredRows;
 
 use super::buffer_lines_picker::RowPreview;
 use crate::{
     Workbench,
     dock::problems_panel::ListedProblem,
     picker::{Picker, PickerDelegate},
-    toolbar_picker::subsequence,
     workbench::Palette,
 };
 
@@ -66,11 +66,10 @@ pub(crate) struct DiagnosticsPicker {
     preview: RowPreview,
     /// The active editor's file as it opened, the one previews show in.
     previewed_path: Option<PathBuf>,
-    rows: Vec<Row>,
+    /// The rows, those matching the query each with the chars of
+    /// `matched` it matched.
+    rows: FilteredRows<Row>,
     query: String,
-    /// The rows matching the query, each with the chars of `matched` it
-    /// matched.
-    matches: Vec<(usize, Vec<usize>)>,
     /// Focused before it opened, and again once it's dismissed.
     previous_focus: Option<FocusHandle>,
     _follows: Option<Subscription>,
@@ -142,8 +141,7 @@ impl DiagnosticsPicker {
             scope,
             preview,
             previewed_path,
-            matches: (0..rows.len()).map(|ix| (ix, Vec::new())).collect(),
-            rows,
+            rows: FilteredRows::all(rows),
             query: String::new(),
             previous_focus,
             _follows: None,
@@ -162,10 +160,10 @@ impl DiagnosticsPicker {
 
     /// Previews match `ix`, if it's in the previewed editor's file.
     fn preview(&mut self, ix: usize, cx: &mut App) {
-        let Some(&(row, _)) = self.matches.get(ix) else {
+        let Some(row) = self.rows.get(ix) else {
             return;
         };
-        let listed = &self.rows[row].listed;
+        let listed = &row.listed;
         if Some(&listed.path) != self.previewed_path.as_ref() {
             return;
         }
@@ -173,13 +171,8 @@ impl DiagnosticsPicker {
     }
 
     fn refilter(&mut self, cx: &mut Context<Picker<Self>>) {
-        let query: Vec<char> = self.query.chars().flat_map(char::to_lowercase).collect();
-        self.matches = (self.rows.iter().enumerate())
-            .filter_map(|(ix, row)| Some((ix, subsequence(&query, &row.matched)?)))
-            .collect();
-        let picker = cx.entity();
-        // The picker is being updated now.
-        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
+        self.rows.refilter(&self.query, |row| &row.matched);
+        Picker::defer_matches_updated(cx, true);
     }
 }
 
@@ -187,9 +180,9 @@ impl DiagnosticsPicker {
 impl DiagnosticsPicker {
     /// The matches: each severity, message and `file:row`.
     pub(crate) fn labels(&self) -> Vec<(Severity, String, String)> {
-        (self.matches.iter())
+        (self.rows.matches().iter())
             .map(|(row, _)| {
-                let row = &self.rows[*row];
+                let row = &self.rows.rows()[*row];
                 let at = format!("{}:{}", row.file, row.listed.problem.row + 1);
                 (row.listed.problem.severity, row.message.clone(), at)
             })
@@ -204,11 +197,11 @@ impl PickerDelegate for DiagnosticsPicker {
     }
 
     fn match_count(&self) -> usize {
-        self.matches.len()
+        self.rows.matches().len()
     }
 
     fn match_id(&self, ix: usize) -> SharedString {
-        self.matches[ix].0.to_string().into()
+        self.rows.matches()[ix].0.to_string().into()
     }
 
     fn rows_fill_width(&self) -> bool {
@@ -217,8 +210,8 @@ impl PickerDelegate for DiagnosticsPicker {
 
     fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
-        let (row, matched) = &self.matches[ix];
-        let row = &self.rows[*row];
+        let (row, matched) = &self.rows.matches()[ix];
+        let row = &self.rows.rows()[*row];
         // The chars matched in the message: those before the file.
         let length = row.message.chars().count();
         let in_message: Vec<usize> = (matched.iter().copied())
@@ -267,7 +260,7 @@ impl PickerDelegate for DiagnosticsPicker {
 
     /// The problem's message, then its file and line.
     fn match_label(&self, ix: usize, _: &App) -> SharedString {
-        let row = &self.rows[self.matches[ix].0];
+        let row = self.rows.row(ix);
         format!(
             "{}, {}:{}",
             row.message,
@@ -279,7 +272,7 @@ impl PickerDelegate for DiagnosticsPicker {
 
     /// Opens the problem as the Problems panel does.
     fn confirm(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
-        let Some(&(row, _)) = self.matches.get(ix) else {
+        let Some(&(row, _)) = self.rows.matches().get(ix) else {
             return false;
         };
         let Some(workbench) = self.workbench.upgrade() else {
@@ -290,7 +283,7 @@ impl PickerDelegate for DiagnosticsPicker {
         }
         self.preview.keep();
         self.previous_focus = None;
-        let listed = self.rows[row].listed.clone();
+        let listed = self.rows.rows()[row].listed.clone();
         workbench.update(cx, |workbench, cx| {
             workbench.open_listed_problem(&listed, window, cx)
         });
@@ -307,12 +300,12 @@ impl PickerDelegate for DiagnosticsPicker {
     fn status(&self) -> Option<SharedString> {
         if self.scope == Scope::Document && self.previewed_path.is_none() {
             Some(tr!("workbench-lsp-diagnostics-no-file"))
-        } else if self.rows.is_empty() {
+        } else if self.rows.rows().is_empty() {
             Some(match self.scope {
                 Scope::Document => tr!("workbench-lsp-diagnostics-none-in-file"),
                 Scope::Workspace => tr!("workbench-lsp-diagnostics-none"),
             })
-        } else if self.matches.is_empty() {
+        } else if self.rows.matches().is_empty() {
             Some(tr!("workbench-lsp-diagnostics-no-match"))
         } else {
             None

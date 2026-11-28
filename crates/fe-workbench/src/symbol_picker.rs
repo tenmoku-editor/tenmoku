@@ -17,7 +17,7 @@
 //! moved symbol. A list with no row to pick has no pick to refuse, so it's
 //! made again as soon as another outline shows.
 
-use std::ops::{Range, RangeInclusive};
+use std::ops::RangeInclusive;
 
 use fe_buffer::{ResolvedSelection, Version};
 use fe_gpui::EditorView;
@@ -29,12 +29,12 @@ use gpui::{
     Subscription, WeakEntity, Window, div, px, svg,
 };
 use kiln_l10n::{text, tr};
+use kiln_shell::FilteredRows;
 
 use crate::{
     OutlinePanel, Workbench,
     outline_panel::{symbol_icon, symbol_tint},
     picker::{Picker, PickerDelegate},
-    toolbar_picker::subsequence,
     workbench::Palette,
 };
 
@@ -63,10 +63,10 @@ pub(crate) struct SymbolPicker {
     parsing: bool,
     /// The outline stopped at its cap.
     truncated: bool,
-    items: Vec<OutlineItem>,
+    /// The items, those matching the query each with the chars of its
+    /// name matched.
+    items: FilteredRows<OutlineItem>,
     query: String,
-    /// The items matching the query, with the byte ranges matched.
-    matches: Vec<(usize, Vec<Range<usize>>)>,
     /// Moves on with each list, so a row pressed in one can't pick from the
     /// next.
     listing: u64,
@@ -96,9 +96,8 @@ impl SymbolPicker {
             generation: None,
             parsing: false,
             truncated: false,
-            items: Vec::new(),
+            items: FilteredRows::default(),
             query: String::new(),
-            matches: Vec::new(),
             listing: 0,
             previewed: None,
             scroll_before: None,
@@ -126,12 +125,11 @@ impl SymbolPicker {
     /// Makes the list from the outline now shown for the editor.
     fn list(&mut self, cx: &App) {
         self.listing += 1;
-        self.matches.clear();
         self.previewed = self.query.is_empty().then_some(0);
         self.generation = None;
         self.parsing = false;
         self.truncated = false;
-        self.items.clear();
+        self.items.set_rows(Vec::new());
         let id = self.editor.as_ref().map(|editor| editor.entity_id());
         let outline = self.outline.upgrade();
         let followed = outline
@@ -142,7 +140,7 @@ impl SymbolPicker {
             Some(Some((outline, generation))) => {
                 self.generation = Some(generation);
                 self.truncated = outline.truncated;
-                self.items.clone_from(&outline.items);
+                self.items.set_rows(outline.items.clone());
             }
             Some(None) => self.parsing = true,
             None => {}
@@ -161,7 +159,7 @@ impl SymbolPicker {
     /// find it stale. One without is made again.
     fn outline_changed(&mut self, cx: &mut Context<Picker<Self>>) {
         if self.generation.is_some()
-            && (!self.matches.is_empty() || self.shown_generation(cx) == self.generation)
+            && (!self.items.matches().is_empty() || self.shown_generation(cx) == self.generation)
         {
             return;
         }
@@ -181,30 +179,27 @@ impl SymbolPicker {
     /// these matches, which mustn't be previewed.
     fn refilter(&mut self, cx: &mut Context<Picker<Self>>) {
         self.filter();
-        if self.matches.is_empty() && self.shown_generation(cx) != self.generation {
+        if self.items.matches().is_empty() && self.shown_generation(cx) != self.generation {
             self.list(cx);
             self.filter();
         }
-        let picker = cx.entity();
-        // The picker is being updated now.
-        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
+        Picker::defer_matches_updated(cx, true);
+    }
+
+    /// Match `ix`'s highlighted byte ranges, of its name.
+    pub(crate) fn highlights(&self, ix: usize) -> Vec<std::ops::Range<usize>> {
+        char_ranges(&self.items.row(ix).name, &self.items.matches()[ix].1)
     }
 
     fn filter(&mut self) {
-        let query: Vec<char> = self.query.chars().flat_map(char::to_lowercase).collect();
-        self.matches = (self.items.iter().enumerate())
-            .filter_map(|(ix, item)| {
-                let indices = subsequence(&query, &item.name)?;
-                Some((ix, char_ranges(&item.name, &indices)))
-            })
-            .collect();
+        self.items.refilter(&self.query, |item| &item.name);
     }
 
     /// Scrolls the editor to the symbol of match `ix` if it hasn't been yet,
     /// a third of the way down the view, opening a fold that hides it and
     /// closing what the last preview opened. The caret stays where it is.
     fn preview(&mut self, ix: usize, cx: &mut App) {
-        let Some(&(item, _)) = self.matches.get(ix) else {
+        let Some(&(item, _)) = self.items.matches().get(ix) else {
             return;
         };
         if self.previewed.replace(item) == Some(item) {
@@ -213,7 +208,7 @@ impl SymbolPicker {
         let Some(editor) = self.editor.as_ref().and_then(WeakEntity::upgrade) else {
             return;
         };
-        let row = self.items[item].row;
+        let row = self.items.rows()[item].row;
         editor.update(cx, |editor, cx| {
             // No frame yet: nothing to scroll from.
             let Some((_, rows)) = editor.viewport_rows() else {
@@ -255,12 +250,12 @@ impl SymbolPicker {
     /// The names of `item`'s parents, from the top level.
     fn chain(&self, item: &OutlineItem) -> String {
         let parents = std::iter::successors(item.parent, |&parent| {
-            self.items.get(parent as usize)?.parent
+            self.items.rows().get(parent as usize)?.parent
         });
         let mut names: Vec<&str> = parents
             // Its depth bounds the walk, whatever a server's outline says.
             .take(item.depth as usize)
-            .filter_map(|parent| Some(self.items.get(parent as usize)?.name.as_str()))
+            .filter_map(|parent| Some(self.items.rows().get(parent as usize)?.name.as_str()))
             .collect();
         names.reverse();
         names.join(CHAIN_SEPARATOR)
@@ -283,8 +278,8 @@ impl SymbolPicker {
 impl SymbolPicker {
     /// The matching rows' names.
     pub(crate) fn row_names(&self) -> Vec<String> {
-        let rows = self.matches.iter();
-        rows.map(|(item, _)| self.items[*item].name.clone())
+        let rows = self.items.matches().iter();
+        rows.map(|(item, _)| self.items.rows()[*item].name.clone())
             .collect()
     }
 }
@@ -296,11 +291,11 @@ impl PickerDelegate for SymbolPicker {
     }
 
     fn match_count(&self) -> usize {
-        self.matches.len()
+        self.items.matches().len()
     }
 
     fn match_id(&self, ix: usize) -> SharedString {
-        format!("{}:{}", self.listing, self.matches[ix].0).into()
+        format!("{}:{}", self.listing, self.items.matches()[ix].0).into()
     }
 
     fn rows_fill_width(&self) -> bool {
@@ -309,9 +304,8 @@ impl PickerDelegate for SymbolPicker {
 
     fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
-        let (item, highlights) = &self.matches[ix];
-        let item = &self.items[*item];
-        let label = HighlightedLabel::new(item.name.clone(), highlights.clone(), &ui);
+        let item = self.items.row(ix);
+        let label = HighlightedLabel::new(item.name.clone(), self.highlights(ix), &ui);
         let path = symbol_icon(item.kind).path();
         // The kind's syntax colour, selected or not.
         let tint = symbol_tint(item.kind, &fe_gpui::editor_palette(cx)).unwrap_or(ui.icon);
@@ -345,7 +339,7 @@ impl PickerDelegate for SymbolPicker {
 
     /// The symbol's name, then its detail and what holds it, as shown.
     fn match_label(&self, ix: usize, _: &App) -> SharedString {
-        let item = &self.items[self.matches[ix].0];
+        let item = self.items.row(ix);
         let chain = self.chain(item);
         let parts = [item.name.as_str(), item.detail.as_str(), chain.as_str()];
         let parts: Vec<&str> = (parts.into_iter())
@@ -359,7 +353,7 @@ impl PickerDelegate for SymbolPicker {
     /// since, its outline still to land): then it's listed again and the pick
     /// refused.
     fn confirm(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
-        let Some(&(item, _)) = self.matches.get(ix) else {
+        let Some(&(item, _)) = self.items.matches().get(ix) else {
             return false;
         };
         // Its editor closed meanwhile: nothing to select in.
@@ -378,7 +372,7 @@ impl PickerDelegate for SymbolPicker {
             self.refilter(cx);
             return false;
         }
-        let name = self.items[item].name_range.clone();
+        let name = self.items.rows()[item].name_range.clone();
         self.push_history(cx);
         editor.update(cx, |editor, cx| {
             // Selecting it opens the folds around it, and no others.
@@ -410,9 +404,9 @@ impl PickerDelegate for SymbolPicker {
     fn status(&self) -> Option<SharedString> {
         if self.parsing {
             Some(tr!("workbench-navigation-symbols-parsing"))
-        } else if self.items.is_empty() {
+        } else if self.items.rows().is_empty() {
             Some(tr!("workbench-navigation-symbols-none"))
-        } else if self.matches.is_empty() && !self.query.is_empty() {
+        } else if self.items.matches().is_empty() && !self.query.is_empty() {
             Some(tr!("workbench-navigation-symbols-no-matches"))
         } else if self.truncated {
             Some(tr!(
