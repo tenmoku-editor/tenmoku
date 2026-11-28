@@ -26,14 +26,22 @@
 //! stopped ends it ([`Workbench::lane_turn`]). A proposal leaves
 //! `LaneWork` once its last hunk is decided, an older turn once its
 //! changeset is.
+//!
+//! The store is its root's lanes' owner or the window's own
+//! (`lane_record.rs`, § Where the state lives). The owner's lanes and
+//! their undecided work are written to the lane record after each change
+//! ([`Workbench::save_lanes`]) and restored from it, work no buffer holds
+//! yet kept detached ([`LaneWork`]'s `detached`) and counted. Another
+//! window on the root has lane 1 only, never written, shown as `lane 1
+//! (this window)`, and is refused new lanes ([`LaneStore::open_lane`]).
 
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use fe_buffer::{BufferId, HunkStatus, Origin, ProposedChange};
@@ -42,12 +50,18 @@ use fe_editor::{
     lane::{Backing, Hunks, Lane, LaneCounts, LaneEvent, LaneId, LaneKind, LaneState, Lanes},
 };
 use fe_gpui::{EditorView, ProposalEvent};
-use gpui::{Context, Entity, EntityId, Focusable as _, Subscription, Window};
+use gpui::{AnyWindowHandle, Context, Entity, EntityId, Focusable as _, Subscription, Window};
+use kiln_l10n::tr;
 
 use crate::{
     Workbench,
     ai_changes_buffers::{Made, with_editors},
     ai_changes_panel::{AiChanges, Returned},
+    lane_record::{
+        Claim, ClaimFor, FileNow, LaneOwners, LanePatch, LaneRecord, Loaded, OwnedBy, OwnerGuard,
+        PatchChange, PatchFile, RecordError, RecordToken, RecordWorker, Refused, Take, Taken,
+        open_texts,
+    },
 };
 
 /// Lane 1's name.
@@ -88,11 +102,15 @@ pub(crate) struct LaneWork {
     files: Vec<(PathBuf, Counts)>,
     /// Stale hunks not yet rejected, as last counted.
     conflicts: usize,
+    /// Work restored from the lane record that no buffer holds yet: a
+    /// file's hunks with their base, and whole-file operations with their
+    /// preconditions checked again. Counted, and written back as it is.
+    detached: Vec<PatchFile>,
 }
 
 impl LaneWork {
     fn is_empty(&self) -> bool {
-        self.turns.is_empty() && self.loose.is_empty()
+        self.turns.is_empty() && self.loose.is_empty() && self.detached.is_empty()
     }
 }
 
@@ -209,12 +227,99 @@ fn proposal_counts(proposal: &ProposedChange, buffer: Option<&mut fe_buffer::Buf
     }
 }
 
+/// `record` with lane 1 the chat: a record without it, or with another
+/// lane numbered 1, gets the chat there.
+fn normalized(record: Vec<Lane>) -> Vec<Lane> {
+    let chat = chat_lane();
+    let mut record: Vec<Lane> = (record.into_iter())
+        .filter(|lane| lane.id != chat || lane.kind == LaneKind::Chat)
+        .collect();
+    if record.iter().all(|lane| lane.id != chat) {
+        record.insert(0, LaneStore::chat(SystemTime::now()));
+    }
+    record
+}
+
+/// Whether `a` and `b` are one lane: the same number, agent and start, to
+/// the record's millisecond.
+fn same_lane(a: &Lane, b: &Lane) -> bool {
+    let millis = |lane: &Lane| {
+        (lane.started.duration_since(UNIX_EPOCH)).map_or(0, |since| since.as_millis())
+    };
+    a.id == b.id && a.agent == b.agent && millis(a) == millis(b)
+}
+
 /// The window's lanes and their work.
 pub(crate) struct LaneStore {
     lanes: Lanes,
     work: BTreeMap<LaneId, LaneWork>,
     /// The open editors whose proposal events count the lanes again.
     followed: HashMap<EntityId, Subscription>,
+    /// Whose the root's lanes are.
+    owner: Ownership,
+    /// Whether the root's record has been read (or found missing) and taken
+    /// in: it is read once per root.
+    adopted: bool,
+    /// The window it is in, as a refusal in another names it.
+    window: Option<AnyWindowHandle>,
+    /// Requests to take the lock, so a reply to an older one is dropped.
+    loads: u64,
+}
+
+/// Whether a store holds its root's lanes (§ Where the state lives).
+enum Ownership {
+    /// No root claimed: a window with no folder, or one not yet claimed.
+    /// Its lanes are kept in memory and nothing is refused.
+    Unclaimed,
+    /// This window's in this process: its claim, and the record it reads
+    /// and writes while the folder is trusted and it holds the lock.
+    Owner {
+        guard: OwnerGuard,
+        trusted: bool,
+        record: Record,
+    },
+    /// Another window's or process's (`by`, when claimed): this store is
+    /// the window's own, memory-only, and opens no lanes.
+    Local {
+        root: PathBuf,
+        by: OwnedBy,
+        owners: LaneOwners,
+    },
+}
+
+/// The owner's record.
+enum Record {
+    /// Memory-only: the folder isn't trusted, or there is no state
+    /// directory.
+    Off,
+    /// The lock (and the record, unless taken in already) asked for as
+    /// load `load`: nothing is written until it comes.
+    Taking {
+        dir: PathBuf,
+        worker: Arc<RecordWorker>,
+        load: u64,
+    },
+    /// The lock held and the record taken in: written after each change.
+    Held {
+        dir: PathBuf,
+        worker: Arc<RecordWorker>,
+    },
+    /// The lock held, but the record couldn't be read: nothing is written
+    /// over it, and it is read again at the next change.
+    Failed {
+        dir: PathBuf,
+        worker: Arc<RecordWorker>,
+    },
+    /// The lock couldn't be made or taken: no ownership is confirmed, so no
+    /// lane opens; it is asked for again at the next change.
+    Unlocked {
+        dir: PathBuf,
+        worker: Arc<RecordWorker>,
+    },
+    /// The lock was given back when trust went: another process may have
+    /// owned the root since, so nothing is written for it again, nor any
+    /// lane opened while it is trusted, until the window opens it again.
+    Forfeited,
 }
 
 impl Default for LaneStore {
@@ -230,17 +335,11 @@ impl LaneStore {
     }
 
     /// The store of a saved record and its next number (`None`: every
-    /// number spent), every lane reconciled before anything reads it. Lane 1 is always the chat: a record without it, or with
-    /// another lane numbered 1, gets the chat there, and no other lane ever
-    /// takes 1.
+    /// number spent), every lane reconciled before anything reads it. Lane
+    /// 1 is always the chat: a record without it, or with another lane
+    /// numbered 1, gets the chat there, and no other lane ever takes 1.
     pub(crate) fn restore(record: Vec<Lane>, next: Option<u32>) -> Self {
-        let chat = chat_lane();
-        let mut record: Vec<Lane> = (record.into_iter())
-            .filter(|lane| lane.id != chat || lane.kind == LaneKind::Chat)
-            .collect();
-        if record.iter().all(|lane| lane.id != chat) {
-            record.insert(0, Self::chat(SystemTime::now()));
-        }
+        let record = normalized(record);
         // Nothing is pending until the lanes' work is counted; a lane saved
         // as Accepted had one accepted.
         let lanes = Lanes::restore(record, next, |lane| {
@@ -254,7 +353,153 @@ impl LaneStore {
             lanes,
             work: BTreeMap::new(),
             followed: HashMap::new(),
+            owner: Ownership::Unclaimed,
+            adopted: false,
+            window: None,
+            loads: 0,
         }
+    }
+
+    /// The store of `record` (a lane record read back), every lane
+    /// reconciled with its undecided work as pending, that work detached.
+    #[cfg(test)]
+    pub(crate) fn from_record(record: LaneRecord) -> Self {
+        let mut store = Self::new();
+        assert!(store.adopt_record(record));
+        store
+    }
+
+    /// Takes in `record`, read back for this store's root: its lanes,
+    /// reconciled, their undecided work detached, and whether each had
+    /// accepted anything. The lanes already here keep their numbers, state
+    /// and work (lane 1 too once it has been used): lanes opened while the
+    /// folder wasn't trusted, or this window's own lanes when the record is
+    /// read again after the lock was given back. A saved lane that is one
+    /// of those (the same number, agent and start) is taken as it is here;
+    /// another whose number one took is numbered after both. False, with
+    /// nothing changed, if there aren't numbers enough for that: the record
+    /// is then kept as it is.
+    pub(crate) fn adopt_record(&mut self, record: LaneRecord) -> bool {
+        let chat = chat_lane();
+        let LaneRecord {
+            lanes: saved,
+            next,
+            patches,
+            accepted,
+        } = record;
+        let saved = normalized(saved);
+        let ours =
+            |lane: &Lane| (self.lanes.get(lane.id)).is_some_and(|held| same_lane(held, lane));
+        let chat_used = (self.lanes.get(chat)).is_some_and(|lane| {
+            !lane.sessions.is_empty()
+                || lane.state != LaneState::Accepted
+                || self.work.get(&chat).is_some_and(|work| !work.is_empty())
+                || saved
+                    .iter()
+                    .any(|saved| saved.id == chat && same_lane(lane, saved))
+        });
+        let live: Vec<Lane> = (self.lanes.iter())
+            .filter(|lane| lane.id != chat || chat_used)
+            .cloned()
+            .collect();
+        let held: BTreeSet<LaneId> = live.iter().map(|lane| lane.id).collect();
+        // Past every number either side gave.
+        let past = |next: Option<u32>, lanes: &[Lane]| {
+            let top = lanes.iter().map(|lane| lane.id.get()).max().unwrap_or(0);
+            next.map(|next| next.max(top.saturating_add(1)))
+        };
+        let mut next = match (past(next, &saved), past(self.lanes.next_number(), &live)) {
+            (Some(saved), Some(live)) => Some(saved.max(live)),
+            _ => None,
+        };
+        let moving = (saved.iter())
+            .filter(|lane| lane.id != chat && held.contains(&lane.id) && !ours(lane))
+            .count();
+        let room = next.map_or(0, |next| u64::from(u32::MAX - next) + 1);
+        if moving as u64 > room {
+            log::warn!("lanes: no numbers left for {moving} saved lanes");
+            return false;
+        }
+        // Each saved lane's number in the store; a lane here's own aren't.
+        let mut numbered: BTreeMap<LaneId, LaneId> = BTreeMap::new();
+        let mut lanes = live.clone();
+        for mut lane in saved {
+            if ours(&lane) && (lane.id != chat || chat_used) {
+                continue;
+            }
+            if lane.id == chat {
+                // The record's work for lane 1 stays lane 1's either way.
+                numbered.insert(chat, chat);
+                if !chat_used {
+                    lanes.insert(0, lane);
+                }
+                continue;
+            }
+            let id = if held.contains(&lane.id) {
+                let id = next.and_then(LaneId::from_number).expect("counted above");
+                next = id.get().checked_add(1);
+                id
+            } else {
+                lane.id
+            };
+            // A session a lane here holds is that lane's.
+            lane.sessions.retain(|session| {
+                (live.iter())
+                    .all(|held| held.agent != lane.agent || !held.sessions.contains(session))
+            });
+            numbered.insert(lane.id, id);
+            lane.id = id;
+            lanes.push(lane);
+        }
+        let pending: HashMap<LaneId, usize> = (patches.iter())
+            .filter_map(|(id, patch)| Some((*numbered.get(id)?, patch.undecided())))
+            .collect();
+        let was_accepted: BTreeSet<LaneId> = (accepted.iter())
+            .filter_map(|id| numbered.get(id).copied())
+            .collect();
+        let mut restored = Lanes::restore(lanes, next, |lane| {
+            let hunks = Hunks {
+                pending: pending.get(&lane.id).copied().unwrap_or(0),
+                any_accepted: lane.state == LaneState::Accepted || was_accepted.contains(&lane.id),
+            };
+            (hunks, None)
+        });
+        // The lanes here as they were: a restart's reconciliation isn't
+        // theirs.
+        for lane in &live {
+            if let Some(restored) = restored.get_mut(lane.id) {
+                restored.state = lane.state;
+                restored.pending = lane.pending;
+            }
+        }
+        self.work.retain(|id, _| held.contains(id));
+        for (id, patch) in patches {
+            if let Some(id) = numbered.get(&id) {
+                let work = self.work.entry(*id).or_default();
+                work.detached.extend(patch.files);
+            }
+        }
+        for id in was_accepted {
+            self.work.entry(id).or_default().settled = true;
+        }
+        self.lanes = restored;
+        true
+    }
+
+    /// Keeps lane 1 alone, with its work, as the window's own store does:
+    /// another window or process holds the root's lanes.
+    fn keep_chat_only(&mut self) {
+        let chat = chat_lane();
+        let lane = self.lanes.get(chat).cloned();
+        let mut lanes = Lanes::restore(lane.iter().cloned().collect(), Some(2), |_| {
+            (Hunks::default(), None)
+        });
+        // As it was, not reconciled as a restart's.
+        if let (Some(lane), Some(kept)) = (lane, lanes.get_mut(chat)) {
+            *kept = lane;
+        }
+        self.lanes = lanes;
+        self.work.retain(|id, _| *id == chat);
     }
 
     /// Lane 1 as made: Accepted, nothing pending, until the first send.
@@ -446,6 +691,316 @@ impl LaneStore {
             }
         }
         written
+    }
+}
+
+/// Ownership and the record.
+impl LaneStore {
+    /// Notes the window the store is in.
+    pub(crate) fn set_window(&mut self, window: Option<AnyWindowHandle>) {
+        self.window = window;
+    }
+
+    /// The root whose lanes it holds, or holds its own store on.
+    pub(crate) fn claimed_root(&self) -> Option<&Path> {
+        match &self.owner {
+            Ownership::Unclaimed => None,
+            Ownership::Owner { guard, .. } => Some(guard.root()),
+            Ownership::Local { root, .. } => Some(root),
+        }
+    }
+
+    /// Claims the lanes of `claim`'s root, or follows a change of its trust.
+    /// A store already holding that root's lanes, or the window's own store
+    /// on it, keeps them. A new root gives the old one's claim back (the
+    /// lock once its saves have run) and starts with lane 1 alone; a window
+    /// that had no folder keeps what it had. When the lock is to be taken:
+    /// the request, for [`LaneStore::taken`].
+    pub(crate) fn claim_root(
+        &mut self,
+        claim: ClaimFor,
+        owners: &LaneOwners,
+        worker: &Arc<RecordWorker>,
+    ) -> Option<Take> {
+        let ClaimFor { root, trusted, dir } = claim;
+        if self.claimed_root() != root.as_deref() {
+            let leaving = !matches!(self.owner, Ownership::Unclaimed);
+            self.owner = Ownership::Unclaimed;
+            if leaving {
+                // Its requests' numbers go on, so a reply for the old root
+                // is never taken for one for the new.
+                let (window, loads) = (self.window, self.loads);
+                *self = Self::new();
+                (self.window, self.loads) = (window, loads);
+            }
+            let root = root?;
+            match owners.claim(&root, self.window) {
+                Claim::Local(by) => {
+                    self.owner = Ownership::Local {
+                        root,
+                        by,
+                        owners: owners.clone(),
+                    };
+                    self.keep_chat_only();
+                    return None;
+                }
+                Claim::Owner(guard) => {
+                    self.owner = Ownership::Owner {
+                        guard,
+                        trusted,
+                        record: Record::Off,
+                    };
+                }
+            }
+            return self.take(dir?, worker);
+        }
+        let Ownership::Owner {
+            guard,
+            trusted: was,
+            record,
+        } = &mut self.owner
+        else {
+            return None;
+        };
+        *was = trusted;
+        match (dir, &record) {
+            // Trusted now: the lock, then the record.
+            (Some(dir), Record::Off) => self.take(dir, worker),
+            // No longer: what was asked for it is refused, the lock goes
+            // after it, and nothing more is written for this root: another
+            // process may own it before trust comes back.
+            (None, Record::Taking { dir, worker, .. })
+            | (None, Record::Held { dir, worker })
+            | (None, Record::Failed { dir, worker })
+            | (None, Record::Unlocked { dir, worker }) => {
+                worker.set_trusted(dir, guard.root(), false);
+                guard.let_go();
+                *record = Record::Forfeited;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Asks the worker to take the lock in `dir` for the owner's claim,
+    /// and to read the record unless it has been taken in.
+    fn take(&mut self, dir: PathBuf, worker: &Arc<RecordWorker>) -> Option<Take> {
+        self.loads += 1;
+        let load = self.loads;
+        let read = !self.adopted;
+        let Ownership::Owner { guard, record, .. } = &mut self.owner else {
+            return None;
+        };
+        worker.set_trusted(&dir, guard.root(), true);
+        let claim = guard.claim();
+        let token = worker.token(&dir, claim)?;
+        guard.hold(worker, &dir);
+        *record = Record::Taking {
+            dir,
+            worker: worker.clone(),
+            load,
+        };
+        Some(Take {
+            token,
+            load,
+            claim,
+            read,
+        })
+    }
+
+    /// The record that couldn't be read, asked for again.
+    pub(crate) fn retry(&mut self) -> Option<Take> {
+        let Ownership::Owner {
+            record: Record::Failed { dir, worker } | Record::Unlocked { dir, worker },
+            ..
+        } = &self.owner
+        else {
+            return None;
+        };
+        let (dir, worker) = (dir.clone(), worker.clone());
+        self.take(dir, &worker)
+    }
+
+    /// Load `load` came back as `taken`, each whole-file operation's file
+    /// read from `open` (the open buffers' texts) else as the disk had it.
+    /// Whether the owner now holds the lock with its record taken in, so
+    /// the record is to be written. Another process holding the lock makes
+    /// this the window's own store.
+    pub(crate) fn taken(
+        &mut self,
+        load: u64,
+        claim: u64,
+        taken: Result<Taken, RecordError>,
+        open: &HashMap<PathBuf, String>,
+    ) -> bool {
+        let Ownership::Owner { guard, record, .. } = &mut self.owner else {
+            return false;
+        };
+        if guard.claim() != claim {
+            return false;
+        }
+        let Record::Taking {
+            dir,
+            worker,
+            load: asked,
+        } = record
+        else {
+            return false;
+        };
+        if *asked != load {
+            return false;
+        }
+        let (dir, worker) = (dir.clone(), worker.clone());
+        match taken {
+            Ok(Taken::Busy) => {
+                let root = guard.root().to_owned();
+                let owners = guard.owners().clone();
+                // The claim goes, so another window here finds no owner.
+                self.owner = Ownership::Local {
+                    root,
+                    by: OwnedBy::Process,
+                    owners,
+                };
+                self.keep_chat_only();
+                false
+            }
+            Ok(Taken::Held(loaded)) => {
+                let read = loaded.is_some();
+                if let Some(Loaded {
+                    record: Some(mut saved),
+                    disk,
+                }) = loaded
+                {
+                    for patch in saved.patches.values_mut() {
+                        patch.recheck(|path| match open.get(path) {
+                            Some(text) => FileNow::Text(text.clone()),
+                            None => disk.get(path).cloned().unwrap_or(FileNow::Unknown),
+                        });
+                    }
+                    if !self.adopt_record(saved) {
+                        // Kept as it is, never written over.
+                        self.set_record(Record::Failed { dir, worker });
+                        return false;
+                    }
+                }
+                if read {
+                    self.adopted = true;
+                }
+                self.set_record(Record::Held { dir, worker });
+                true
+            }
+            Err(RecordError::Io(_)) => {
+                *record = Record::Failed { dir, worker };
+                false
+            }
+            Err(RecordError::Lock(_)) => {
+                *record = Record::Unlocked { dir, worker };
+                false
+            }
+            // Trust changed meanwhile: its claim follows that.
+            Err(RecordError::Stale | RecordError::Closed) => {
+                *record = Record::Forfeited;
+                guard.let_go();
+                false
+            }
+        }
+    }
+
+    fn set_record(&mut self, new: Record) {
+        if let Ownership::Owner { record, .. } = &mut self.owner {
+            *record = new;
+        }
+    }
+
+    /// A token to write the record under: only an owner's, of a trusted
+    /// folder, holding the lock with its record taken in.
+    pub(crate) fn record_token(&self) -> Option<RecordToken> {
+        match &self.owner {
+            Ownership::Owner {
+                guard,
+                record: Record::Held { dir, worker },
+                ..
+            } => worker.token(dir, guard.claim()),
+            _ => None,
+        }
+    }
+
+    /// The lanes that have accepted a hunk since their turn last started
+    /// with nothing pending.
+    fn accepted(&self) -> BTreeSet<LaneId> {
+        (self.work.iter())
+            .filter(|(_, work)| {
+                work.settled || work.files.iter().any(|(_, counts)| counts.accepted > 0)
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Whether this is the window's own store, its root's lanes another's.
+    #[allow(dead_code)] // The Agents panel (card 10) reads it.
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self.owner, Ownership::Local { .. })
+    }
+
+    /// Lane `id` as it is shown: `lane 2`, or in a window's own store
+    /// `lane 1 (this window)`, numbered apart from the record's.
+    #[allow(dead_code)] // The Agents panel and lane marks (cards 10, 11) show it.
+    pub(crate) fn label(&self, id: LaneId) -> String {
+        let number = id.get();
+        if self.is_local() {
+            tr!("workbench-lane-this-window", number = number).to_string()
+        } else {
+            tr!("workbench-lane-label", number = number).to_string()
+        }
+    }
+
+    /// Opens a lane in `Working`, as `lane.open` and New agent terminal
+    /// do: refused in a window whose root's lanes are another's, for a
+    /// worktree in a folder not trusted, for a session another lane of the
+    /// agent holds, and once every number is spent.
+    pub(crate) fn open_lane(
+        &mut self,
+        name: Arc<str>,
+        agent: Arc<str>,
+        session: Option<Arc<str>>,
+        kind: LaneKind,
+        backing: Backing,
+        started: SystemTime,
+    ) -> Result<LaneId, Refused> {
+        let trusted = match &self.owner {
+            Ownership::Local { root, by, owners } => {
+                return Err(Refused::NotOwner(owners.owned_by(root, *by)));
+            }
+            // Not until the lock is held: another process may hold it.
+            Ownership::Owner {
+                record: Record::Taking { .. } | Record::Unlocked { .. },
+                ..
+            } => return Err(Refused::Pending),
+            Ownership::Owner {
+                record: Record::Forfeited,
+                trusted: true,
+                ..
+            } => return Err(Refused::Reopen),
+            Ownership::Owner { trusted, .. } => *trusted,
+            Ownership::Unclaimed => false,
+        };
+        if backing == Backing::Worktree && !trusted {
+            return Err(Refused::Untrusted);
+        }
+        if (session.as_deref())
+            .is_some_and(|session| self.lanes.lane_for(&agent, session).is_some())
+        {
+            return Err(Refused::SessionTaken);
+        }
+        (self.lanes)
+            .open(name, agent, session, kind, backing, started)
+            .ok_or(Refused::Exhausted)
+    }
+
+    /// Lane `id`'s work restored from the record that no buffer holds yet.
+    #[allow(dead_code)] // One buffer per path (card 8) restores it onto buffers.
+    pub(crate) fn detached(&self, id: LaneId) -> &[PatchFile] {
+        self.work.get(&id).map_or(&[], |work| &work.detached)
     }
 }
 
@@ -693,6 +1248,82 @@ impl Workbench {
         });
     }
 
+    /// Opens a lane as [`LaneStore::open_lane`] does; the record is written
+    /// as the store notifies.
+    #[allow(dead_code)] // `lane.open` and New agent terminal (cards 19, 20) call it.
+    pub(crate) fn open_lane(
+        &mut self,
+        name: Arc<str>,
+        agent: Arc<str>,
+        session: Option<Arc<str>>,
+        kind: LaneKind,
+        backing: Backing,
+        cx: &mut Context<Self>,
+    ) -> Result<LaneId, Refused> {
+        let started = SystemTime::now();
+        (self.lanes).update(cx, |store, cx| {
+            let opened = store.open_lane(name, agent, session, kind, backing, started);
+            if opened.is_ok() {
+                cx.notify();
+            }
+            opened
+        })
+    }
+
+    /// The record as this window's lanes stand: each lane, the next number,
+    /// and each lane's undecided work, its hunks detached with their
+    /// buffer's text as base. Work on a buffer no longer at hand isn't in it.
+    pub(crate) fn lane_record(&mut self, cx: &mut Context<Self>) -> LaneRecord {
+        let editors = self.open_editors(cx);
+        let mut patches: BTreeMap<LaneId, LanePatch> = BTreeMap::new();
+        self.lanes.update(cx, |store, cx| {
+            for (id, work) in &mut store.work {
+                let files = &mut patches.entry(*id).or_default().files;
+                for turn in &mut work.turns {
+                    let changeset = &mut turn.changeset;
+                    with_editors(&editors, &mut turn.made, cx, |set| {
+                        files.extend(detach_turn(changeset, set));
+                    });
+                }
+                let mut made = Made::default();
+                with_editors(&editors, &mut made, cx, |set| {
+                    for loose in &work.loose {
+                        let Some(buffer) = set.buffer_mut(loose.buffer) else {
+                            continue;
+                        };
+                        let Some(path) = &loose.path else {
+                            continue;
+                        };
+                        let change =
+                            PatchChange::detach(&loose.proposal.borrow(), buffer.current());
+                        files.extend(change.map(|change| PatchFile {
+                            path: path.clone(),
+                            change,
+                        }));
+                    }
+                });
+                files.extend(work.detached.iter().cloned());
+            }
+        });
+        if let Some(state) = self.ai_changes.as_mut()
+            && let Some(id) = state.lane
+        {
+            let changeset = &mut state.changeset;
+            let files = with_editors(&editors, &mut state.made, cx, |set| {
+                detach_turn(changeset, set)
+            });
+            patches.entry(id).or_default().files.extend(files);
+        }
+        patches.retain(|_, patch| !patch.is_empty());
+        let store = self.lanes.read(cx);
+        LaneRecord {
+            lanes: store.lanes.iter().cloned().collect(),
+            next: store.lanes.next_number(),
+            patches,
+            accepted: store.accepted(),
+        }
+    }
+
     /// Runs `change` on the lane store for lane `id`; a lane it moves into
     /// `PendingReview` says so in a toast, but for the chat's.
     fn update_lane<R>(
@@ -797,6 +1428,19 @@ impl Workbench {
             let Some(work) = store.work.get_mut(&id) else {
                 return;
             };
+            // A whole-file operation's file open in an editor is checked
+            // against its buffer, unsaved edits and all, as it is counted.
+            let ops: HashSet<PathBuf> = (work.detached.iter())
+                .filter(|file| !matches!(file.change, PatchChange::Hunks { .. }))
+                .map(|file| file.path.clone())
+                .collect();
+            let open = open_texts(editors, &ops, cx);
+            for file in &mut work.detached {
+                if let Some(text) = open.get(&file.path) {
+                    file.change = (file.change.clone()).rechecked(&FileNow::Text(text.clone()));
+                }
+                tally.add(Some(&file.path), file.change.counts());
+            }
             let mut made = Made::default();
             with_editors(editors, &mut made, cx, |set| {
                 work.loose.retain(|loose| {
@@ -813,6 +1457,32 @@ impl Workbench {
         });
         tally
     }
+}
+
+/// `changeset`'s undecided files as the record keeps them: a new file
+/// with its text, an existing one's hunks detached from its buffer. A file
+/// whose buffer is gone isn't kept.
+fn detach_turn(changeset: &mut Changeset, set: &mut impl BufferSet) -> Vec<PatchFile> {
+    let entries = changeset.files(set);
+    (entries.into_iter())
+        .filter(|entry| entry.counts.pending + entry.counts.stale > 0)
+        .filter_map(|entry| {
+            let change = if entry.is_new {
+                PatchChange::New {
+                    text: changeset.new_file_text(&entry.path)?.to_owned(),
+                    stale: entry.counts.stale > 0,
+                }
+            } else {
+                let (buffer, proposal) = changeset.proposal(&entry.path)?;
+                let buffer = set.buffer_mut(buffer)?;
+                PatchChange::detach(&proposal.borrow(), buffer.current())?
+            };
+            Some(PatchFile {
+                path: entry.path,
+                change,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

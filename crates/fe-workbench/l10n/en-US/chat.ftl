@@ -174,3 +174,22 @@ workbench-chat-ask-untrusted = The draft is in the chat: this folder isn't trust
 # tools' results not yet sent.
 workbench-chat-continue-note = Stopped at the turn's limit.
 workbench-chat-continue = Continue
+
+## Agent lanes (lanes.rs, lane_record.rs)
+
+# A lane as shown, such as lane 2.
+workbench-lane-label = lane { $number }
+# Lane 1 of a window that doesn't hold its folder's lanes: its own chat,
+# kept apart from the lanes another window holds.
+workbench-lane-this-window = lane { $number } (this window)
+# A new agent lane refused because another window holds the folder's
+# lanes; $file names the file that window shows, as its title does.
+workbench-lane-refused-window = Another window holds this folder's agent lanes: the one showing { $file }
+workbench-lane-refused-other-window = Another window holds this folder's agent lanes
+# Another Tenmoku process holds them.
+workbench-lane-refused-process = Another Tenmoku window holds this folder's agent lanes
+workbench-lane-refused-untrusted = This folder isn't trusted, so an agent can't have a worktree in it
+workbench-lane-refused-session = That agent session already has a lane
+workbench-lane-refused-exhausted = No lane numbers are left for this folder
+workbench-lane-refused-pending = This folder's agent lanes are still being opened: try again in a moment
+workbench-lane-refused-reopen = This folder's trust changed: open it again to have agent lanes here

@@ -70,6 +70,7 @@ mod inline_edit;
 pub mod l10n;
 mod lane_diff;
 mod lane_marks;
+mod lane_record;
 mod lanes;
 mod language_picker;
 pub mod launch_defs;
@@ -300,6 +301,8 @@ pub fn init(cx: &mut App) {
     // The AI chat's view's commands, and `chat.open` from anywhere.
     fe_chat_view::init(cx);
     chat_panel::init(cx);
+    // Each window's claim on its root's lanes, and their record.
+    lane_record::init(cx);
     // Instrument Sans, Spline Sans Mono and Instrument Serif (fe-fonts).
     if let Err(e) = cx.text_system().add_fonts(fe_fonts::all()) {
         log::error!("the bundled fonts weren't registered: {e:#}");
