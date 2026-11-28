@@ -10,13 +10,18 @@
 //!   aside meanwhile, neither joined nor closed. A file open in two windows
 //!   (two buffers) gets it in both, and counts once.
 //! - **Files not open.** Read off the main thread as [`loader::read`]
-//!   reads them (through [`Buffer::from_file`], detecting the encoding), so
-//!   their encoding, BOM and line endings are kept; edited as one
-//!   transaction on a headless [`EditorModel`]; and written off the main
-//!   thread as a save writes ([`write_beneath`]: a new file beside it,
-//!   synced, given its permissions, renamed over it), refusing a file
-//!   changed since it was read. Known limit: nothing holds that model's
-//!   history, so this change can't be undone from the UI.
+//!   reads them (decoded as [`Buffer::from_bytes`] decodes a file,
+//!   detecting the encoding), so their encoding, BOM and line endings are
+//!   kept; edited as one transaction on a headless [`EditorModel`]; and
+//!   written off the main thread as a save writes ([`write_beneath`]: a new
+//!   file beside it, synced, given its permissions, renamed over it),
+//!   refusing a file changed since it was read. Known limit: nothing holds
+//!   that model's history, so this change can't be undone from the UI.
+//! - **Through the window's host.** Those reads and writes, and the
+//!   checks below, are the host's ([`FsHost::beneath`] and the calls after
+//!   it), so a remote window's go to its machine; their local impl is this
+//!   module's code, which [`LocalProjectFs`] gives the workbench's local
+//!   hosts ([`crate::local_hosts`]).
 //! - **Within the project.** The project folder is the one the search
 //!   searched ([`Boundary`]: its resolved path, device and inode then), and
 //!   every file is opened beneath it a component at a time, following no
@@ -49,7 +54,7 @@
 //!   made one replacement of their expansions in order, open file or not.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::File,
     io,
     ops::Range,
@@ -61,6 +66,10 @@ use std::{
 use fe_buffer::{Buffer, BufferId, DiskStamp, Origin, ProposedChange, SaveSnapshot};
 use fe_editor::EditorModel;
 use fe_gpui::EditorView;
+use fe_host::{
+    Beneath, BeneathRefused, Created, DirEntry, FsHost, ListReply, ListRequest, OpenRead, Placed,
+    ReadAt, Stat, TrashRecord, WriteError, WriteExpect,
+};
 use fe_project::Replacer;
 use gpui::{App, AppContext as _, AsyncApp, Entity};
 use kiln_l10n::tr;
@@ -99,43 +108,237 @@ pub(crate) struct Target {
     pub(crate) rel: String,
 }
 
-/// The project folder a search searched: the path it was given, that path
-/// resolved, and the folder's device and inode, as they were.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The project folder a search searched, on the host it's on: the path it
+/// was given, that path resolved, and the folder's device and inode, as
+/// they were ([`FsHost::beneath`]). The files not open are read and written
+/// through that host.
+#[derive(Clone)]
 pub(crate) struct Boundary {
-    root: PathBuf,
-    resolved: PathBuf,
-    id: (u64, u64),
+    beneath: Beneath,
+    fs: Arc<dyn FsHost>,
 }
 
 impl Boundary {
-    /// `root`'s now, or why it can't be had.
-    #[cfg(unix)]
+    /// `root`'s now, on this machine, or why it can't be had.
+    #[cfg(test)]
     pub(crate) fn of(root: &Path) -> io::Result<Boundary> {
-        use std::os::unix::fs::MetadataExt as _;
-        let resolved = dunce::canonicalize(root)?;
-        let metadata = std::fs::metadata(&resolved)?;
-        Ok(Boundary {
-            root: root.to_owned(),
-            resolved,
-            id: (metadata.dev(), metadata.ino()),
-        })
+        Boundary::on(crate::local_hosts().fs, root)
     }
 
-    #[cfg(windows)]
-    pub(crate) fn of(root: &Path) -> io::Result<Boundary> {
-        let resolved = dunce::canonicalize(root)?;
-        let folder = fe_project::beneath::open_folder(&resolved)?;
+    /// `root`'s now, on `fs`, or why it can't be had.
+    pub(crate) fn on(fs: Arc<dyn FsHost>, root: &Path) -> io::Result<Boundary> {
         Ok(Boundary {
-            root: root.to_owned(),
-            id: fe_project::beneath::identity(&folder)?,
-            resolved,
+            beneath: fs.beneath(root)?,
+            fs,
         })
     }
+}
 
-    #[cfg(not(any(unix, windows)))]
-    pub(crate) fn of(_: &Path) -> io::Result<Boundary> {
-        Err(io::ErrorKind::Unsupported.into())
+impl std::fmt::Debug for Boundary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Boundary")
+            .field("beneath", &self.beneath)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `root`'s folder now, on this machine ([`FsHost::beneath`]'s local impl).
+#[cfg(unix)]
+fn beneath_of(root: &Path) -> io::Result<Beneath> {
+    use std::os::unix::fs::MetadataExt as _;
+    let resolved = dunce::canonicalize(root)?;
+    let metadata = std::fs::metadata(&resolved)?;
+    Ok(Beneath {
+        root: root.to_owned(),
+        resolved,
+        id: (metadata.dev(), metadata.ino()),
+    })
+}
+
+#[cfg(windows)]
+fn beneath_of(root: &Path) -> io::Result<Beneath> {
+    let resolved = dunce::canonicalize(root)?;
+    let folder = fe_project::beneath::open_folder(&resolved)?;
+    Ok(Beneath {
+        root: root.to_owned(),
+        id: fe_project::beneath::identity(&folder)?,
+        resolved,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn beneath_of(_: &Path) -> io::Result<Beneath> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// What's said of a file `refused` left as it was.
+fn why_of(refused: BeneathRefused) -> String {
+    match refused {
+        BeneathRefused::Outside => why!("workbench-search-why-outside"),
+        BeneathRefused::Moved => why!("workbench-search-why-moved"),
+        BeneathRefused::Gone => why!("workbench-search-why-gone"),
+        BeneathRefused::LeftProject => why!("workbench-search-why-left-project"),
+        BeneathRefused::NotRegular => why!("workbench-search-why-not-regular"),
+        BeneathRefused::Changed => why!("workbench-search-why-changed"),
+        BeneathRefused::Unreadable(error) => {
+            why!("workbench-search-why-unreadable", error = error.to_string())
+        }
+        BeneathRefused::NotSaved(error) => {
+            why!("workbench-search-why-not-saved", error = error.to_string())
+        }
+        BeneathRefused::Unsupported => why!("workbench-search-why-unsupported"),
+    }
+}
+
+/// This machine's files as a window's hosts have them: `inner`'s
+/// (fe-project's), with a project replace's reads and writes beneath the
+/// folder it searched, which are this module's code, and the rereads of a
+/// search's matching lines, as the search panel, `:vimgrep` and the TODO
+/// picker opened their files ([`FsHost::open_read`]).
+pub(crate) struct LocalProjectFs {
+    inner: Arc<dyn FsHost>,
+}
+
+impl LocalProjectFs {
+    pub(crate) fn new(inner: Arc<dyn FsHost>) -> Self {
+        Self { inner }
+    }
+}
+
+impl FsHost for LocalProjectFs {
+    fn read(&self, path: &Path) -> io::Result<(Vec<u8>, DiskStamp)> {
+        self.inner.read(path)
+    }
+
+    fn write_atomic(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        expect: WriteExpect,
+    ) -> Result<DiskStamp, WriteError> {
+        self.inner.write_atomic(path, bytes, expect)
+    }
+
+    fn stat(&self, path: &Path) -> io::Result<Option<Stat>> {
+        self.inner.stat(path)
+    }
+
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        self.inner.list_dir(path)
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        self.inner.canonicalize(path)
+    }
+
+    fn open_read(&self, path: &Path, how: &OpenRead) -> io::Result<Box<dyn ReadAt>> {
+        let file = match how {
+            OpenRead::Follow => File::open(path)?,
+            OpenRead::NoFollow => super::open_regular(path)?,
+            OpenRead::Beneath(root) => crate::quickfix_fill::open_regular_match(root, path)?,
+        };
+        Ok(Box::new(super::LocalReadAt(file)))
+    }
+
+    fn list_tree(&self, request: &ListRequest) -> ListReply {
+        self.inner.list_tree(request)
+    }
+
+    fn create_recorded(
+        &self,
+        root: &Path,
+        dir: &Path,
+        name: &str,
+        contents: &[u8],
+        folder: bool,
+    ) -> io::Result<Created> {
+        self.inner
+            .create_recorded(root, dir, name, contents, folder)
+    }
+
+    fn rename(&self, root: &Path, from: &Path, new_name: &str) -> io::Result<PathBuf> {
+        self.inner.rename(root, from, new_name)
+    }
+
+    fn duplicate_recorded(&self, root: &Path, path: &Path) -> io::Result<Placed> {
+        self.inner.duplicate_recorded(root, path)
+    }
+
+    fn copy_into_recorded(&self, root: &Path, path: &Path, dir: &Path) -> io::Result<Placed> {
+        self.inner.copy_into_recorded(root, path, dir)
+    }
+
+    fn paste_name(
+        &self,
+        root: &Path,
+        path: &Path,
+        dir: &Path,
+        planned: &[OsString],
+    ) -> io::Result<OsString> {
+        self.inner.paste_name(root, path, dir, planned)
+    }
+
+    fn move_into(&self, root: &Path, from: &Path, dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
+        self.inner.move_into(root, from, dir, name)
+    }
+
+    fn trash_recorded(&self, root: &Path, paths: &[PathBuf]) -> io::Result<Vec<TrashRecord>> {
+        self.inner.trash_recorded(root, paths)
+    }
+
+    fn restores_from_trash(&self) -> bool {
+        self.inner.restores_from_trash()
+    }
+
+    fn restore(&self, root: &Path, trashed: &mut TrashRecord) -> io::Result<PathBuf> {
+        self.inner.restore(root, trashed)
+    }
+
+    fn in_trash(&self, trashed: &TrashRecord) -> io::Result<bool> {
+        self.inner.in_trash(trashed)
+    }
+
+    fn exists(&self, root: &Path, path: &Path) -> io::Result<bool> {
+        self.inner.exists(root, path)
+    }
+
+    fn truncate(&self, root: &Path, path: &Path) -> io::Result<()> {
+        self.inner.truncate(root, path)
+    }
+
+    fn beneath(&self, root: &Path) -> io::Result<Beneath> {
+        beneath_of(root)
+    }
+
+    fn check_beneath(&self, beneath: &Beneath, rel: &Path) -> Result<(), BeneathRefused> {
+        open_beneath(beneath, rel).map(drop)
+    }
+
+    fn read_beneath(
+        &self,
+        beneath: &Beneath,
+        rel: &Path,
+    ) -> Result<(Vec<u8>, DiskStamp), BeneathRefused> {
+        use std::io::Read as _;
+        let mut file = open_beneath(beneath, rel)?;
+        let read = (|| {
+            let metadata = file.metadata()?;
+            let stamp = DiskStamp::from_metadata(&metadata)?;
+            let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+            file.read_to_end(&mut bytes)?;
+            Ok((bytes, stamp))
+        })();
+        read.map_err(BeneathRefused::Unreadable)
+    }
+
+    fn write_beneath(
+        &self,
+        beneath: &Beneath,
+        rel: &Path,
+        bytes: &[u8],
+        read: DiskStamp,
+    ) -> Result<DiskStamp, BeneathRefused> {
+        write_beneath(beneath, rel, bytes, read)
     }
 }
 
@@ -274,7 +477,7 @@ pub(crate) async fn replace<R: MakeEdits + ?Sized>(
         tests::gate(&target.rel).await;
         let saved = cx.background_spawn({
             let boundary = boundary.clone();
-            async move { write_beneath(&boundary, &rel, &snapshot, read_stamp) }
+            async move { write_closed(&boundary, &rel, &snapshot, read_stamp) }
         });
         let saved_stamp = match saved.await {
             Ok(stamp) => stamp,
@@ -332,28 +535,28 @@ pub(crate) async fn replace<R: MakeEdits + ?Sized>(
 /// resolved, if it's still a regular file beneath it; else why it's
 /// skipped.
 fn locate(boundary: &Boundary, path: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let rel = (path.strip_prefix(&boundary.root))
+    let rel = (path.strip_prefix(&boundary.beneath.root))
         .map_err(|_| why!("workbench-search-why-outside"))?
         .to_owned();
-    open_beneath(boundary, &rel)?;
-    let resolved = boundary.resolved.join(&rel);
+    (boundary.fs)
+        .check_beneath(&boundary.beneath, &rel)
+        .map_err(why_of)?;
+    let resolved = boundary.beneath.resolved.join(&rel);
     Ok((rel, resolved))
 }
 
-/// The file at `rel` beneath `boundary`'s folder, if that's still the folder
+/// The file at `rel` beneath `beneath`'s folder, if that's still the folder
 /// the search searched, every folder on the way is one (not a symlink),
 /// and the file is a regular file; opened a component at a time, following
 /// no symlink and waiting on no FIFO. Else why it's skipped.
-fn open_beneath(boundary: &Boundary, rel: &Path) -> Result<File, String> {
+fn open_beneath(beneath: &Beneath, rel: &Path) -> Result<File, BeneathRefused> {
     let (folder, name) = split(rel)?;
-    open_in(&open_folder_beneath(boundary, folder)?, name)
+    open_in(&open_folder_beneath(beneath, folder)?, name)
 }
 
 /// `rel`'s folder, relative too, and its name.
-fn split(rel: &Path) -> Result<(&Path, &OsStr), String> {
-    let name = rel
-        .file_name()
-        .ok_or_else(|| why!("workbench-search-why-outside"))?;
+fn split(rel: &Path) -> Result<(&Path, &OsStr), BeneathRefused> {
+    let name = rel.file_name().ok_or(BeneathRefused::Outside)?;
     Ok((rel.parent().unwrap_or(Path::new("")), name))
 }
 
@@ -362,14 +565,14 @@ fn split(rel: &Path) -> Result<(&Path, &OsStr), String> {
 /// component at a time following no symlink; else why the file in it is
 /// skipped.
 #[cfg(unix)]
-fn open_folder_beneath(boundary: &Boundary, rel: &Path) -> Result<File, String> {
+fn open_folder_beneath(beneath: &Beneath, rel: &Path) -> Result<File, BeneathRefused> {
     use std::{
         os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
         path::Component,
     };
 
-    fn moved() -> String {
-        why!("workbench-search-why-moved")
+    fn moved() -> BeneathRefused {
+        BeneathRefused::Moved
     }
     let flags = SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // The folder itself, from the file system's root a component at a time
@@ -380,7 +583,7 @@ fn open_folder_beneath(boundary: &Boundary, rel: &Path) -> Result<File, String> 
         .custom_flags(SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open("/")
         .map_err(|_| moved())?;
-    for name in boundary.resolved.components() {
+    for name in beneath.resolved.components() {
         match name {
             Component::RootDir => {}
             Component::Normal(name) => {
@@ -390,18 +593,18 @@ fn open_folder_beneath(boundary: &Boundary, rel: &Path) -> Result<File, String> 
         }
     }
     let metadata = root.metadata().map_err(|_| moved())?;
-    if (metadata.dev(), metadata.ino()) != boundary.id {
+    if (metadata.dev(), metadata.ino()) != beneath.id {
         return Err(moved());
     }
     let mut at = root;
     for name in rel.components() {
         let Component::Normal(name) = name else {
-            return Err(why!("workbench-search-why-outside"));
+            return Err(BeneathRefused::Outside);
         };
         at = open_at(&at, name, flags, 0).map_err(|error| match error.raw_os_error() {
-            Some(libc::ENOENT) => why!("workbench-search-why-gone"),
-            Some(libc::ELOOP | libc::ENOTDIR) => why!("workbench-search-why-left-project"),
-            _ => why!("workbench-search-why-unreadable", error = error.to_string()),
+            Some(libc::ENOENT) => BeneathRefused::Gone,
+            Some(libc::ELOOP | libc::ENOTDIR) => BeneathRefused::LeftProject,
+            _ => BeneathRefused::Unreadable(error),
         })?;
     }
     Ok(at)
@@ -411,29 +614,29 @@ fn open_folder_beneath(boundary: &Boundary, rel: &Path) -> Result<File, String> 
 /// component at a time, then each folder on the way, following no symlink
 /// or junction (fe-project's `beneath`).
 #[cfg(windows)]
-fn open_folder_beneath(boundary: &Boundary, rel: &Path) -> Result<File, String> {
+fn open_folder_beneath(folder: &Beneath, rel: &Path) -> Result<File, BeneathRefused> {
     use fe_project::beneath;
     use std::path::Component;
 
-    fn moved() -> String {
-        why!("workbench-search-why-moved")
+    fn moved() -> BeneathRefused {
+        BeneathRefused::Moved
     }
-    let root = beneath::open_folder(&boundary.resolved).map_err(|_| moved())?;
-    if beneath::identity(&root).ok() != Some(boundary.id) {
+    let root = beneath::open_folder(&folder.resolved).map_err(|_| moved())?;
+    if beneath::identity(&root).ok() != Some(folder.id) {
         return Err(moved());
     }
     let mut at = root;
     for name in rel.components() {
         let Component::Normal(name) = name else {
-            return Err(why!("workbench-search-why-outside"));
+            return Err(BeneathRefused::Outside);
         };
         at = beneath::open_folder_in(&at, name).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
-                why!("workbench-search-why-gone")
+                BeneathRefused::Gone
             } else if beneath::is_link_or_not_folder(&error) {
-                why!("workbench-search-why-left-project")
+                BeneathRefused::LeftProject
             } else {
-                why!("workbench-search-why-unreadable", error = error.to_string())
+                BeneathRefused::Unreadable(error)
             }
         })?;
     }
@@ -441,8 +644,8 @@ fn open_folder_beneath(boundary: &Boundary, rel: &Path) -> Result<File, String> 
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_folder_beneath(_: &Boundary, _: &Path) -> Result<File, String> {
-    Err(why!("workbench-search-why-unsupported"))
+fn open_folder_beneath(_: &Beneath, _: &Path) -> Result<File, BeneathRefused> {
+    Err(BeneathRefused::Unsupported)
 }
 
 /// How folders are opened on the way to a file: only to look up what's in
@@ -463,48 +666,42 @@ const SEARCH: libc::c_int = libc::O_RDONLY;
 /// The regular file `name` in `folder`, opened following no symlink and
 /// waiting on no FIFO; else why it's skipped.
 #[cfg(unix)]
-fn open_in(folder: &File, name: &OsStr) -> Result<File, String> {
+fn open_in(folder: &File, name: &OsStr) -> Result<File, BeneathRefused> {
     let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let file = open_at(folder, name, flags, 0).map_err(|error| match error.raw_os_error() {
-        Some(libc::ENOENT) => why!("workbench-search-why-gone"),
-        Some(libc::ELOOP | libc::ENOTDIR) => why!("workbench-search-why-not-regular"),
-        _ => why!("workbench-search-why-unreadable", error = error.to_string()),
+        Some(libc::ENOENT) => BeneathRefused::Gone,
+        Some(libc::ELOOP | libc::ENOTDIR) => BeneathRefused::NotRegular,
+        _ => BeneathRefused::Unreadable(error),
     })?;
     match file.metadata() {
         Ok(metadata) if metadata.is_file() => Ok(file),
-        Ok(_) => Err(why!("workbench-search-why-not-regular")),
-        Err(error) => Err(why!(
-            "workbench-search-why-unreadable",
-            error = error.to_string()
-        )),
+        Ok(_) => Err(BeneathRefused::NotRegular),
+        Err(error) => Err(BeneathRefused::Unreadable(error)),
     }
 }
 
 #[cfg(windows)]
-fn open_in(folder: &File, name: &OsStr) -> Result<File, String> {
+fn open_in(folder: &File, name: &OsStr) -> Result<File, BeneathRefused> {
     use fe_project::beneath;
     let file = beneath::open_file_in(folder, name).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            why!("workbench-search-why-gone")
+            BeneathRefused::Gone
         } else if beneath::is_link_or_not_folder(&error) {
-            why!("workbench-search-why-not-regular")
+            BeneathRefused::NotRegular
         } else {
-            why!("workbench-search-why-unreadable", error = error.to_string())
+            BeneathRefused::Unreadable(error)
         }
     })?;
     match file.metadata() {
         Ok(metadata) if metadata.is_file() => Ok(file),
-        Ok(_) => Err(why!("workbench-search-why-not-regular")),
-        Err(error) => Err(why!(
-            "workbench-search-why-unreadable",
-            error = error.to_string()
-        )),
+        Ok(_) => Err(BeneathRefused::NotRegular),
+        Err(error) => Err(BeneathRefused::Unreadable(error)),
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_in(_: &File, _: &OsStr) -> Result<File, String> {
-    Err(why!("workbench-search-why-unsupported"))
+fn open_in(_: &File, _: &OsStr) -> Result<File, BeneathRefused> {
+    Err(BeneathRefused::Unsupported)
 }
 
 /// `openat(2)` of `name` in `folder`.
@@ -533,21 +730,40 @@ fn open_at(
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-/// Writes `snapshot` over the file at `rel` beneath `boundary`'s folder, as
-/// a save does (a new file beside it, written, synced and given its
-/// permissions, then renamed over it), but through the folder opened beneath
-/// the project, never by its path: so it writes there or nowhere. The file
-/// must still be the one read, with `read_stamp`, and right before the
-/// rename the folder must still be the one beneath the project at that path
-/// and the file still the one read; else nothing is written and why is
-/// returned. Returns the stamp of the file written.
-#[cfg(unix)]
-fn write_beneath(
+/// Writes `snapshot` over the file at `rel` beneath `boundary`'s folder,
+/// through its host ([`FsHost::write_beneath`]): nothing is written, and
+/// why is returned, if it's not the file read, with `read_stamp`.
+fn write_closed(
     boundary: &Boundary,
     rel: &Path,
     snapshot: &SaveSnapshot,
     read_stamp: DiskStamp,
 ) -> Result<DiskStamp, String> {
+    let mut bytes = Vec::new();
+    snapshot
+        .write_to(&mut bytes)
+        .map_err(|error| why!("workbench-search-why-not-saved", error = error.to_string()))?;
+    (boundary.fs)
+        .write_beneath(&boundary.beneath, rel, &bytes, read_stamp)
+        .map_err(why_of)
+}
+
+/// Writes `bytes` over the file at `rel` beneath `beneath`'s folder, as a
+/// save does (a new file beside it, written, synced and given its
+/// permissions, then renamed over it), but through the folder opened beneath
+/// the project, never by its path: so it writes there or nowhere. The file
+/// must still be the one read, with `read_stamp`, and right before the
+/// rename the folder must still be the one beneath the project at that path
+/// and the file still the one read; else nothing is written and why is
+/// returned. Returns the stamp of the file written ([`FsHost::write_beneath`]'s
+/// local impl).
+#[cfg(unix)]
+fn write_beneath(
+    beneath: &Beneath,
+    rel: &Path,
+    bytes: &[u8],
+    read_stamp: DiskStamp,
+) -> Result<DiskStamp, BeneathRefused> {
     use std::{
         ffi::OsString,
         io::Write as _,
@@ -561,14 +777,14 @@ fn write_beneath(
 
     static TEMPS: AtomicU64 = AtomicU64::new(0);
     let (folder_rel, name) = split(rel)?;
-    let folder = open_folder_beneath(boundary, folder_rel)?;
-    let as_read = |folder: &File| -> Result<std::fs::Metadata, String> {
-        let metadata = open_in(folder, name)?
+    let folder = open_folder_beneath(beneath, folder_rel)?;
+    let as_read = |folder: &File| -> Result<std::fs::Metadata, BeneathRefused> {
+        let metadata = (open_in(folder, name)?)
             .metadata()
-            .map_err(|error| why!("workbench-search-why-unreadable", error = error.to_string()))?;
+            .map_err(BeneathRefused::Unreadable)?;
         match DiskStamp::from_metadata(&metadata) {
             Ok(stamp) if stamp == read_stamp => Ok(metadata),
-            _ => Err(why!("workbench-search-why-changed")),
+            _ => Err(BeneathRefused::Changed),
         }
     };
     let mode = as_read(&folder)?.permissions().mode() & 0o7777;
@@ -581,9 +797,8 @@ fn write_beneath(
         TEMPS.fetch_add(1, Ordering::Relaxed)
     ));
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let temp = open_at(&folder, &temp_name, flags, 0o600)
-        .map_err(|error| why!("workbench-search-why-not-saved", error = error.to_string()))?;
-    let remove_temp = |why: String| {
+    let temp = open_at(&folder, &temp_name, flags, 0o600).map_err(BeneathRefused::NotSaved)?;
+    let remove_temp = |why: BeneathRefused| {
         if let Ok(name) = std::ffi::CString::new(temp_name.as_bytes()) {
             // SAFETY: `folder` is an open folder and `name` NUL-terminated.
             unsafe { libc::unlinkat(folder.as_raw_fd(), name.as_ptr(), 0) };
@@ -617,31 +832,26 @@ fn write_beneath(
     }
     let written = (|| {
         let mut out = io::BufWriter::new(&temp);
-        snapshot.write_to(&mut out)?;
+        out.write_all(bytes)?;
         out.flush()?;
         drop(out);
         temp.set_permissions(std::fs::Permissions::from_mode(mode))?;
         temp.sync_all()?;
         DiskStamp::from_metadata(&temp.metadata()?)
     })()
-    .map_err(|error| {
-        remove_temp(why!(
-            "workbench-search-why-not-saved",
-            error = error.to_string()
-        ))
-    })?;
+    .map_err(|error| remove_temp(BeneathRefused::NotSaved(error)))?;
 
     #[cfg(test)]
     tests::write_hook(tests::WriteStage::BeforeRename, rel);
     // Right before the rename: still the folder beneath the project, and
     // still the file read.
-    let again = open_folder_beneath(boundary, folder_rel).map_err(remove_temp)?;
+    let again = open_folder_beneath(beneath, folder_rel).map_err(remove_temp)?;
     let (folder_id, again_id) = (
         folder.metadata().map(|m| (m.dev(), m.ino())),
         again.metadata().map(|m| (m.dev(), m.ino())),
     );
     if folder_id.is_err() || folder_id.ok() != again_id.ok() {
-        return Err(remove_temp(why!("workbench-search-why-left-project")));
+        return Err(remove_temp(BeneathRefused::LeftProject));
     }
     as_read(&folder).map_err(remove_temp)?;
     let (from, to) = (
@@ -649,16 +859,13 @@ fn write_beneath(
         std::ffi::CString::new(name.as_bytes()),
     );
     let (Ok(from), Ok(to)) = (from, to) else {
-        return Err(remove_temp(why!("workbench-search-why-outside")));
+        return Err(remove_temp(BeneathRefused::Outside));
     };
     let fd = folder.as_raw_fd();
     // SAFETY: `fd` is an open folder and both names NUL-terminated.
     if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
         let error = io::Error::last_os_error();
-        return Err(remove_temp(why!(
-            "workbench-search-why-not-saved",
-            error = error.to_string()
-        )));
+        return Err(remove_temp(BeneathRefused::NotSaved(error)));
     }
     // The rename on disk too, as far as the folder can be synced: its
     // handle is only for lookups, so it's opened to read for it.
@@ -676,11 +883,11 @@ fn write_beneath(
 /// (Windows has no mode to copy; a read-only file stays unwritten).
 #[cfg(windows)]
 fn write_beneath(
-    boundary: &Boundary,
+    folder_beneath: &Beneath,
     rel: &Path,
-    snapshot: &SaveSnapshot,
+    bytes: &[u8],
     read_stamp: DiskStamp,
-) -> Result<DiskStamp, String> {
+) -> Result<DiskStamp, BeneathRefused> {
     use fe_project::beneath;
     use std::{
         ffi::OsString,
@@ -690,14 +897,14 @@ fn write_beneath(
 
     static TEMPS: AtomicU64 = AtomicU64::new(0);
     let (folder_rel, name) = split(rel)?;
-    let folder = open_folder_beneath(boundary, folder_rel)?;
-    let as_read = |folder: &File| -> Result<(), String> {
-        let metadata = open_in(folder, name)?
+    let folder = open_folder_beneath(folder_beneath, folder_rel)?;
+    let as_read = |folder: &File| -> Result<(), BeneathRefused> {
+        let metadata = (open_in(folder, name)?)
             .metadata()
-            .map_err(|error| why!("workbench-search-why-unreadable", error = error.to_string()))?;
+            .map_err(BeneathRefused::Unreadable)?;
         match DiskStamp::from_metadata(&metadata) {
             Ok(stamp) if stamp == read_stamp => Ok(()),
-            _ => Err(why!("workbench-search-why-changed")),
+            _ => Err(BeneathRefused::Changed),
         }
     };
     as_read(&folder)?;
@@ -709,44 +916,34 @@ fn write_beneath(
         std::process::id(),
         TEMPS.fetch_add(1, Ordering::Relaxed)
     ));
-    let temp = beneath::create_new_in(&folder, &temp_name)
-        .map_err(|error| why!("workbench-search-why-not-saved", error = error.to_string()))?;
-    let remove_temp = |why: String| {
+    let temp = beneath::create_new_in(&folder, &temp_name).map_err(BeneathRefused::NotSaved)?;
+    let remove_temp = |why: BeneathRefused| {
         beneath::remove_file_in(&folder, &temp_name).ok();
         why
     };
     let written = (|| {
         let mut out = io::BufWriter::new(&temp);
-        snapshot.write_to(&mut out)?;
+        out.write_all(bytes)?;
         out.flush()?;
         drop(out);
         temp.sync_all()?;
         DiskStamp::from_metadata(&temp.metadata()?)
     })()
-    .map_err(|error| {
-        remove_temp(why!(
-            "workbench-search-why-not-saved",
-            error = error.to_string()
-        ))
-    })?;
+    .map_err(|error| remove_temp(BeneathRefused::NotSaved(error)))?;
     drop(temp);
 
     #[cfg(test)]
     tests::write_hook(tests::WriteStage::BeforeRename, rel);
     // Right before the rename: still the folder beneath the project, and
     // still the file read.
-    let again = open_folder_beneath(boundary, folder_rel).map_err(remove_temp)?;
+    let again = open_folder_beneath(folder_beneath, folder_rel).map_err(remove_temp)?;
     let folder_id = beneath::identity(&folder).ok();
     if folder_id.is_none() || folder_id != beneath::identity(&again).ok() {
-        return Err(remove_temp(why!("workbench-search-why-left-project")));
+        return Err(remove_temp(BeneathRefused::LeftProject));
     }
     as_read(&folder).map_err(remove_temp)?;
-    beneath::rename_replacing_in(&folder, &temp_name, name).map_err(|error| {
-        remove_temp(why!(
-            "workbench-search-why-not-saved",
-            error = error.to_string()
-        ))
-    })?;
+    beneath::rename_replacing_in(&folder, &temp_name, name)
+        .map_err(|error| remove_temp(BeneathRefused::NotSaved(error)))?;
     #[cfg(test)]
     tests::write_hook(tests::WriteStage::AfterRename, rel);
     Ok(written)
@@ -754,12 +951,12 @@ fn write_beneath(
 
 #[cfg(not(any(unix, windows)))]
 fn write_beneath(
-    _: &Boundary,
+    _: &Beneath,
     _: &Path,
-    _: &SaveSnapshot,
+    _: &[u8],
     _: DiskStamp,
-) -> Result<DiskStamp, String> {
-    Err(why!("workbench-search-why-unsupported"))
+) -> Result<DiskStamp, BeneathRefused> {
+    Err(BeneathRefused::Unsupported)
 }
 
 /// The editors of every window's workbench showing the file at `path`,
@@ -900,8 +1097,10 @@ fn read_closed(
     rel: &Path,
     replacer: &(impl MakeEdits + ?Sized),
 ) -> Result<(Buffer, Edits), String> {
-    let file = open_beneath(boundary, rel)?;
-    let buffer = Buffer::from_file(file)
+    let (bytes, stamp) = (boundary.fs)
+        .read_beneath(&boundary.beneath, rel)
+        .map_err(why_of)?;
+    let buffer = Buffer::from_bytes(&bytes, stamp)
         .map_err(|error| why!("workbench-search-why-unreadable", error = error.to_string()))?;
     let text = buffer.text().to_string();
     if text.contains('\0') {

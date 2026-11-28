@@ -18,6 +18,7 @@ use ignore::gitignore::Gitignore;
 
 use super::Trashed;
 use crate::listing::{self, Listing};
+use crate::{LocalSearch, LocalWatch};
 
 /// This machine's files, the project tree's operations included: what a
 /// local window's [`HostSet`] holds ([`local_hosts`]).
@@ -34,10 +35,13 @@ impl LocalTreeFs {
     }
 }
 
-/// This machine's hosts, with [`LocalTreeFs`] for its files.
+/// This machine's hosts: [`LocalTreeFs`] for its files, [`LocalWatch`] for
+/// watching them and [`LocalSearch`] for searching and listing them.
 pub fn local_hosts() -> HostSet {
     HostSet {
         fs: Arc::new(LocalTreeFs::new()),
+        watch: Arc::new(LocalWatch),
+        search: Arc::new(LocalSearch),
     }
 }
 

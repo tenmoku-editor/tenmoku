@@ -48,7 +48,9 @@ impl Target {
     /// local path.
     pub(crate) fn remote_error(&self) -> Option<String> {
         match self.remote()? {
-            Ok(location) => location.hosts().err().map(|error| error.to_string()),
+            Ok(location) => fe_workbench::hosts_for(&location)
+                .err()
+                .map(|error| error.to_string()),
             Err(error) => Some(error.to_string()),
         }
     }

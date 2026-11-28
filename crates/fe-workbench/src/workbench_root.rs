@@ -10,15 +10,17 @@ use std::{
     time::Duration,
 };
 
-use fe_config::{FilesSettings, settings::IconTheme};
+use fe_config::{FilesSettings, recent::ProjectLocation, settings::IconTheme};
 use fe_gpui::{DiffView, EditorView, SettingsEvent};
+use fe_host::HostSet;
 use fe_syntax::FileAssociations;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Focusable, Subscription, Window};
 
 use super::workbench_chrome::terminal_dir;
 use super::{Launch, Palette, RootChanged, RootClosed, Workbench, git_blame, recent_picker};
 use crate::{
-    GitPanel, GitPanelEvent, ProjectPanel, git::GitState, project_panel::PanelEvent, title_bar,
+    GitPanel, GitPanelEvent, Picker, ProjectPanel, QuickOpen, git::GitState,
+    project_panel::PanelEvent, title_bar,
 };
 
 /// The `workbench.icon_theme` installed last, as a GPUI global; there once
@@ -40,10 +42,28 @@ impl Workbench {
         git
     }
 
+    /// Has `picker` list the root's files through `hosts`.
+    pub(super) fn host_quick_open(
+        picker: &Entity<Picker<QuickOpen>>,
+        hosts: &HostSet,
+        cx: &mut App,
+    ) {
+        let search = hosts.search.clone();
+        picker.update(cx, |picker, _| picker.delegate.set_host(search));
+    }
+
+    /// Where the workbench's root is, if it has one.
+    pub fn location(&self) -> Option<&ProjectLocation> {
+        self.location.as_ref()
+    }
+
     /// Has kiln's config service watch `root`'s `.tenmoku/settings.toml`,
     /// with no root nothing, so a Settings tab on it re-reads an edit
     /// ([`kiln::platform::config::ChangedFiles`]) though the service loads
-    /// only the launch root's.
+    /// only the launch root's. The service reads and watches it on this
+    /// machine, not through the window's hosts (D § 10 has a remote
+    /// project's settings read through `FsHost`): kiln can't depend on
+    /// fe-host.
     pub(super) fn watch_root_settings(
         root: Option<&Path>,
         cx: &mut App,
@@ -197,9 +217,11 @@ impl Workbench {
         let changes_focused =
             (self.dock.read(cx).changes().focus_handle(cx)).contains_focused(window, cx);
         let show_ignored = self.panel.read(cx).lists_ignored();
-        let panel = cx.new(|cx| ProjectPanel::new(root.clone(), show_ignored, cx));
+        let hosts = self.hosts.clone();
+        let panel = cx.new(|cx| ProjectPanel::with_hosts(root.clone(), show_ignored, hosts, cx));
         let changes = cx.new(|cx| GitPanel::new(root.clone(), cx));
         let quick_open = Self::new_quick_open(root.clone(), self.active.downgrade(), cx);
+        Self::host_quick_open(&quick_open, &self.hosts, cx);
         // The next session starts in the new root, or with none at home;
         // one running stays.
         let cwd = terminal_dir(&Launch {
@@ -230,6 +252,8 @@ impl Workbench {
         }
         // So the new tree reveals the active file, if it's under the root.
         self.revealed = None;
+        // On this machine, as the hosts kept are.
+        self.location = root.clone().map(ProjectLocation::Local);
         self.root = root.clone();
         // Its saved layout names the new root, or none, for the next launch.
         *self.layout_keys.root.borrow_mut() = root.clone();

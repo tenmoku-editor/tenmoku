@@ -1,8 +1,9 @@
 //! Quick open (Cmd-P): a [`Picker`] over the project's [`FinderIndex`].
 //!
 //! The index is built the first time the palette opens with a root, so it
-//! costs startup nothing: [`FinderIndex::walk`] runs in the background and
-//! queries see what it has indexed so far. It's kept for the workbench's
+//! costs startup nothing: the window's [`SearchHost`] lists the files in the
+//! background ([`SearchHost::files`], [`FinderIndex::walk`] on this machine)
+//! and queries see what it has indexed so far. It's kept for the workbench's
 //! life and kept current with the project panel's watcher batches.
 //!
 //! The index sits behind a mutex, and every query, walk batch and watcher
@@ -21,14 +22,15 @@
 use std::{
     fmt::Write as _,
     mem,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use fe_project::{FinderIndex, FinderMatch, FsChange};
+use fe_host::{FilesSummary, SearchFilter, SearchHost};
+use fe_project::{FinderIndex, FinderMatch, FsChange, LocalSearch};
 use fe_ui::{HighlightedLabel, char_ranges};
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Context, FocusHandle, IntoElement as _,
@@ -64,6 +66,8 @@ enum Build {
 pub struct QuickOpen {
     root: Option<PathBuf>,
     pane: WeakEntity<Pane>,
+    /// Lists the root's files for the index.
+    host: Arc<dyn SearchHost>,
     index: SharedIndex,
     build: Build,
     /// Files indexed so far, from the walk's batches.
@@ -83,7 +87,7 @@ pub struct QuickOpen {
     /// Focused before the palette opened, and again once it's dismissed.
     previous_focus: Option<FocusHandle>,
     /// Stops the walk when the workbench goes.
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<WalkCancel>,
     /// Takes the file picked, if set, in place of opening it.
     pick: Option<Pick>,
     /// Takes an `@` query, if set, and the window it's shown in.
@@ -95,11 +99,13 @@ pub struct QuickOpen {
 }
 
 impl QuickOpen {
-    /// Opens paths under `root` in `pane`. Touches nothing until opened.
+    /// Opens paths under `root`, on this machine, in `pane`. Touches nothing
+    /// until opened.
     pub fn new(root: Option<PathBuf>, pane: WeakEntity<Pane>) -> Self {
         Self {
             root,
             pane,
+            host: Arc::new(LocalSearch),
             index: SharedIndex::default(),
             build: Build::NotStarted,
             indexed: 0,
@@ -147,6 +153,12 @@ impl QuickOpen {
         self.symbols = Some((workbench, window));
     }
 
+    /// Lists the root's files through `host`, the window's: the next walk
+    /// does, so set it before the palette first opens.
+    pub(crate) fn set_host(&mut self, host: Arc<dyn SearchHost>) {
+        self.host = host;
+    }
+
     /// Opens paths in `pane` from now on: the active one, as it changes.
     pub(crate) fn set_pane(&mut self, pane: WeakEntity<Pane>) {
         self.pane = pane;
@@ -190,16 +202,23 @@ impl QuickOpen {
         }
         let index = self.index.clone();
         let cancel = self.cancel.clone();
+        let host = self.host.clone();
         let (sender, batches) = async_channel::unbounded();
         let walk = cx.background_spawn(async move {
             *lock(&index) = Some(FinderIndex::new(&root));
-            FinderIndex::walk(&root, cancel, |batch| {
+            let complete = walk_files(&*host, &root, &cancel, |batch| {
                 let mut index = lock(&index);
                 let index = index.as_mut().expect("created above");
                 index.extend(batch);
                 sender.send_blocking(index.progress().0).ok();
             });
-            lock(&index).as_mut().expect("created above").finish();
+            let mut index = lock(&index);
+            match complete {
+                true => drop(index.as_mut().expect("created above").finish()),
+                // Walked again the next time the palette opens.
+                false => *index = None,
+            }
+            complete
         });
         let walked = cx.spawn(async move |picker, cx| {
             // The channel closes once the walk is done.
@@ -212,12 +231,19 @@ impl QuickOpen {
                     return;
                 }
             }
-            walk.await;
+            let complete = walk.await;
             picker
                 .update(cx, |picker, cx| {
                     let quick_open = &mut picker.delegate;
-                    quick_open.build = Build::Done;
-                    quick_open.apply_held(cx);
+                    if complete {
+                        quick_open.build = Build::Done;
+                        quick_open.apply_held(cx);
+                    } else {
+                        // The next walk sees the disk as it is then.
+                        quick_open.build = Build::NotStarted;
+                        quick_open.held.clear();
+                        quick_open.indexed = 0;
+                    }
                     quick_open.requery(cx);
                 })
                 .ok();
@@ -438,7 +464,67 @@ impl PickerDelegate for QuickOpen {
 
 impl Drop for QuickOpen {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
+    }
+}
+
+/// Stops a walk: its own flag, and its file list's stream's once there is
+/// one, which cancelling sets too, so a host stops even while the walk
+/// waits on it for a batch.
+#[derive(Default)]
+pub(crate) struct WalkCancel {
+    /// Whether it's cancelled, and the stream's flag once it has started.
+    state: Mutex<(bool, Option<Arc<AtomicBool>>)>,
+}
+
+impl WalkCancel {
+    pub(crate) fn cancel(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0 = true;
+        if let Some(stream) = &state.1 {
+            stream.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Ties the stream whose cancel flag is `stream` to this: one
+    /// cancelled already is cancelled now.
+    fn attach(&self, stream: Arc<AtomicBool>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.0 {
+            stream.store(true, Ordering::Relaxed);
+        }
+        state.1 = Some(stream);
+    }
+}
+
+/// Lists `root`'s files through `host`, handing each batch to `batch`,
+/// until `cancel` stops it: whether the list ran to its end. One the host
+/// failed, ended without saying how, or cut short isn't, and the failure
+/// is logged.
+pub(crate) fn walk_files(
+    host: &dyn SearchHost,
+    root: &Path,
+    cancel: &WalkCancel,
+    mut batch: impl FnMut(Vec<PathBuf>),
+) -> bool {
+    let files = host.files(root, &SearchFilter::default());
+    cancel.attach(files.cancel_flag());
+    while let Some(files) = files.recv() {
+        batch(files);
+    }
+    match files.finish() {
+        Some(Ok(FilesSummary { complete })) => complete,
+        Some(Err(error)) => {
+            log::warn!(
+                "{} couldn't be listed for Quick Open: {error}",
+                root.display()
+            );
+            false
+        }
+        None => {
+            log::warn!("{}'s list for Quick Open ended unfinished", root.display());
+            false
+        }
     }
 }
 

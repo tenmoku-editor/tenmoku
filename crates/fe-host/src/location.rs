@@ -248,12 +248,13 @@ impl ProjectLocation {
         matches!(self, ProjectLocation::Remote { .. })
     }
 
-    /// The hosts a window on this location works through: this machine's
-    /// for a local one. There's no remote host yet, so a remote location
-    /// can't be opened.
-    pub fn hosts(&self) -> Result<HostSet, RemoteUnsupported> {
+    /// The hosts a window on this location works through: this machine's,
+    /// as `local` makes them (fe-project's `local_hosts`, which this crate
+    /// can't call), for a local one. There's no remote host yet, so a
+    /// remote location can't be opened.
+    pub fn hosts(&self, local: impl FnOnce() -> HostSet) -> Result<HostSet, RemoteUnsupported> {
         match self {
-            ProjectLocation::Local(_) => Ok(HostSet::local()),
+            ProjectLocation::Local(_) => Ok(local()),
             ProjectLocation::Remote { .. } => Err(RemoteUnsupported),
         }
     }

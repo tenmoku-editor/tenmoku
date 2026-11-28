@@ -50,6 +50,8 @@ impl RemoteHost {
     pub fn host_set(&self) -> HostSet {
         HostSet {
             fs: Arc::new(self.clone()),
+            watch: Arc::new(self.clone()),
+            search: Arc::new(self.clone()),
         }
     }
 }

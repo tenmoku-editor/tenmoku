@@ -25,8 +25,11 @@
 //! its type's template ([`super::templates`]) as its text, if the name
 //! still ends in that extension.
 //!
-//! Every operation goes through `fe_project`'s `fs_ops`, under the tree's
-//! (canonical) root. Creating, duplicating and trashing run off the main
+//! Every operation goes through the window's [`FsHost`](fe_host::FsHost)
+//! (on this machine, `fe_project`'s `fs_ops`), under the tree's
+//! (canonical) root. What is at a path, and what it is (its kind, its
+//! [`entry_identity`]), is still asked of this machine: the host has no
+//! call for either yet. Creating, duplicating and trashing run off the main
 //! thread. A rename runs on it, refused while a buffer it would move is
 //! being saved: so no save can start between the rename and the editors
 //! taking the new path, which [`PanelEvent::Renamed`] has them do in the
@@ -62,6 +65,7 @@ use std::{
 };
 
 use fe_gpui::commands::RunCommand;
+use fe_host::TrashRecord;
 use fe_lsp::FileEdits;
 use fe_project::{FileTree, FsChange, NameError, NodeId, fs_ops};
 use fe_ui::{
@@ -468,12 +472,13 @@ impl ProjectPanel {
         edit.error = None;
         // All it makes: the folders the name names, and the entry.
         let running = Running::start(target.join(name.trim_end_matches('/')));
+        let host = self.hosts.fs.clone();
         let job = {
             let running = running.clone();
             cx.background_spawn(async move {
                 let _running = running;
                 let folder = kind == EditKind::NewFolder;
-                fs_ops::create_recorded_with(&root, &target, &name, contents.as_bytes(), folder)
+                host.create_recorded(&root, &target, &name, contents.as_bytes(), folder)
             })
         };
         cx.spawn_in(window, async move |panel, cx| {
@@ -658,7 +663,7 @@ impl ProjectPanel {
         // Planned while every spelling of the old path still resolves.
         let moves = (self.renaming_paths(&naming))
             .map(|(from, to)| (Workbench::plan_rename(&from, &to, window, cx), from, to));
-        let renamed = fs_ops::rename(&naming.root, &naming.target, &naming.name);
+        let renamed = (self.hosts.fs).rename(&naming.root, &naming.target, &naming.name);
         if let (Ok(_), Some((moves, from, to))) = (&renamed, moves) {
             cx.emit(PanelEvent::Renamed { from, to, moves });
         }
@@ -795,6 +800,7 @@ impl ProjectPanel {
         let question = tr!("workbench-project-trash-question", name = &name);
         let answer = window.prompt(PromptLevel::Warning, &question, None, &trash_buttons(), cx);
         let moved = tr!("workbench-project-trash-moved-since");
+        let host = self.hosts.fs.clone();
         cx.spawn_in(window, async move |panel, cx| {
             if answer.await != Ok(MOVE_TO_TRASH) {
                 return;
@@ -811,7 +817,7 @@ impl ProjectPanel {
                             let moved = moved.to_string();
                             return Err(io::Error::new(io::ErrorKind::NotFound, moved));
                         }
-                        fs_ops::trash_recorded(&root, &[path])
+                        host.trash_recorded(&root, &[path])
                     }
                 })
                 .await;
@@ -860,6 +866,7 @@ impl ProjectPanel {
         let question = tr!("workbench-project-trash-question-many", count = count);
         let answer = window.prompt(PromptLevel::Warning, &question, None, &trash_buttons(), cx);
         let moved = tr!("workbench-project-trash-moved-since").to_string();
+        let host = self.hosts.fs.clone();
         cx.spawn_in(window, async move |panel, cx| {
             if answer.await != Ok(MOVE_TO_TRASH) {
                 return;
@@ -882,7 +889,7 @@ impl ProjectPanel {
                                     let moved = moved.clone();
                                     return Err(io::Error::new(io::ErrorKind::NotFound, moved));
                                 }
-                                fs_ops::trash_recorded(&root, &[path])
+                                host.trash_recorded(&root, &[path])
                             })
                             .collect::<Vec<_>>()
                     }
@@ -937,12 +944,13 @@ impl ProjectPanel {
         };
         // The copy goes beside it, named once it's made.
         let running = Running::start(path.parent().unwrap_or(&path).to_owned());
+        let host = self.hosts.fs.clone();
         let job = cx.background_spawn({
             let running = running.clone();
             let root = root.clone();
             async move {
                 let _running = running;
-                fs_ops::duplicate_recorded(&root, &path)
+                host.duplicate_recorded(&root, &path)
             }
         });
         cx.spawn_in(window, async move |panel, cx| {
@@ -986,13 +994,14 @@ impl ProjectPanel {
             .map(|(path, _)| Running::start(path.parent().unwrap_or(path).to_owned()))
             .collect();
         let paths: Vec<PathBuf> = entries.iter().map(|(path, _)| path.clone()).collect();
+        let host = self.hosts.fs.clone();
         let job = cx.background_spawn({
             let running = running.clone();
             let root = root.clone();
             async move {
                 let _running = running;
                 (paths.iter())
-                    .map(|path| fs_ops::duplicate_recorded(&root, path))
+                    .map(|path| host.duplicate_recorded(&root, path))
                     .collect::<Vec<_>>()
             }
         });
@@ -1330,9 +1339,9 @@ fn failure(error: &io::Error, name: &str) -> FieldError {
 }
 
 /// Those of `trashed` that can be put back, which an undo offers.
-fn restorable(trashed: Vec<fs_ops::Trashed>) -> Vec<fs_ops::Trashed> {
+fn restorable(trashed: Vec<TrashRecord>) -> Vec<TrashRecord> {
     (trashed.into_iter())
-        .filter(|trashed| trashed.location().is_some())
+        .filter(|trashed| trashed.at.is_some())
         .collect()
 }
 

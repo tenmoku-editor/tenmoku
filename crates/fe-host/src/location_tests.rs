@@ -1,4 +1,7 @@
-use std::{ffi::OsStr, path::PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 use super::*;
 
@@ -161,11 +164,53 @@ fn a_remote_path_has_a_name_and_a_parent() {
     assert!(RemotePath::new(b"/a\0b".to_vec()).is_none());
 }
 
+/// A watch and search that refuse everything: this crate's stand-in for
+/// fe-project's local ones, which it can't depend on.
+struct Nowhere;
+
+impl crate::WatchHost for Nowhere {
+    fn watch(&self, _: &Path) -> std::io::Result<crate::Subscription<Vec<crate::FsChange>>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl crate::SearchHost for Nowhere {
+    fn search(
+        &self,
+        _: &Path,
+        _: &crate::SearchQuery,
+        _: &crate::SearchOptions,
+        _: &crate::SearchFilter,
+    ) -> crate::SearchStream {
+        crate::Stream::ended_with(Err(
+            std::io::Error::from(std::io::ErrorKind::Unsupported).into()
+        ))
+    }
+
+    fn files(&self, _: &Path, _: &crate::SearchFilter) -> crate::FilesStream {
+        crate::Stream::ended_with(Err(
+            std::io::Error::from(std::io::ErrorKind::Unsupported).into()
+        ))
+    }
+}
+
+fn local_hosts() -> HostSet {
+    HostSet {
+        fs: std::sync::Arc::new(crate::LocalFs),
+        watch: std::sync::Arc::new(Nowhere),
+        search: std::sync::Arc::new(Nowhere),
+    }
+}
+
 #[test]
 fn a_remote_location_has_no_hosts_yet() {
     let (host, path) = remote("ssh://neon/x");
     let location = ProjectLocation::Remote { host, path };
-    let error = location.hosts().unwrap_err();
+    let error = location.hosts(local_hosts).unwrap_err();
     assert_eq!(error.to_string(), "remote folders aren't supported yet");
-    assert!(ProjectLocation::Local(PathBuf::from("/x")).hosts().is_ok());
+    assert!(
+        ProjectLocation::Local(PathBuf::from("/x"))
+            .hosts(local_hosts)
+            .is_ok()
+    );
 }

@@ -50,7 +50,8 @@ use std::{
 };
 
 use fe_gpui::{EditorTheme, EditorView};
-use fe_project::{FileMatches, LineMatch, PathFilter, SearchOptions, SearchQuery};
+use fe_host::{FsHost, HostSet, OpenRead, ReadAt, SearchFilter, SearchHost, SearchStream};
+use fe_project::{FileMatches, LineMatch, SearchOptions, SearchQuery};
 use fe_ui::{HighlightedLabel, char_ranges};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Hsla, InteractiveElement as _,
@@ -67,6 +68,7 @@ use super::{
 use crate::{
     Workbench,
     picker::{Picker, PickerDelegate},
+    search_panel::RunCancel,
     todo_comments::Kind,
     workbench::Palette,
 };
@@ -118,8 +120,8 @@ struct Row {
 /// it was cancelled.
 type Found = Option<(Vec<Row>, bool)>;
 
-/// Searches `root` for [`PATTERN`]: a row per match.
-fn search(root: &Path, cancel: Arc<AtomicBool>) -> Found {
+/// Starts searching `root` through `host` for [`PATTERN`].
+fn start_search(host: &dyn SearchHost, root: &Path) -> SearchStream {
     let query = SearchQuery {
         pattern: PATTERN.to_owned(),
         regex: true,
@@ -130,15 +132,14 @@ fn search(root: &Path, cancel: Arc<AtomicBool>) -> Found {
         max_matches: MAX_ROWS,
         ..SearchOptions::default()
     };
+    host.search(root, &query, &options, &SearchFilter::default())
+}
+
+/// What `stream`, [`start_search`]'s, finds, cancelled by `cancel`: a row
+/// per match, lines the preview cut read again on `fs`.
+fn search(fs: &dyn FsHost, stream: SearchStream, cancel: Arc<AtomicBool>) -> Found {
     let mut files: Vec<FileMatches> = Vec::new();
-    let summary = fe_project::search_filtered(
-        root,
-        &query,
-        &options,
-        &PathFilter::default(),
-        cancel.clone(),
-        |batch| files.extend(batch),
-    );
+    let summary = crate::search_panel::drain(stream, |batch| files.extend(batch));
     // The pattern is a constant one: a search fails only if it's invalid.
     let summary = summary.ok()?;
     if summary.cancelled || cancel.load(Ordering::Relaxed) {
@@ -147,7 +148,7 @@ fn search(root: &Path, cancel: Arc<AtomicBool>) -> Found {
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
     let mut rows = Vec::new();
     for file in &files {
-        let mut reader = LineReader::new(&file.path);
+        let mut reader = LineReader::new(fs, &file.path);
         for line in &file.lines {
             // Read at most once, and only for a line the preview cuts.
             let mut full: Option<Option<Vec<u8>>> = None;
@@ -226,37 +227,42 @@ const MAX_TEXT_CHARS: usize = 500;
 /// The bytes of a line read again at most: a longer one isn't.
 const MAX_LINE_BYTES: usize = 1 << 20;
 
-/// Reads lines of a file the search cut, opening it once.
+/// Reads lines of a file the search cut, opening it once, on `fs`.
 struct LineReader<'a> {
+    fs: &'a dyn FsHost,
     path: &'a Path,
     /// The file, once opened: `None` inside if it couldn't be, or is UTF-16,
     /// which the search reads transcoded, so its offsets aren't the file's.
-    file: Option<Option<std::fs::File>>,
+    file: Option<Option<Box<dyn ReadAt>>>,
 }
 
 impl<'a> LineReader<'a> {
-    fn new(path: &'a Path) -> Self {
-        Self { path, file: None }
+    fn new(fs: &'a dyn FsHost, path: &'a Path) -> Self {
+        Self {
+            fs,
+            path,
+            file: None,
+        }
     }
 
     /// The line at byte `offset`, without its line break: None if it can't
     /// be read, or is over [`MAX_LINE_BYTES`].
     fn line_at(&mut self, offset: u64) -> Option<Vec<u8>> {
-        use std::io::{Read as _, Seek as _, SeekFrom};
-        let path = self.path;
+        let (fs, path) = (self.fs, self.path);
         let file = self.file.get_or_insert_with(|| {
-            let file = std::fs::File::open(path).ok()?;
+            let file = fs.open_read(path, &OpenRead::Follow).ok()?;
             let mut bom = [0; 2];
-            let utf16 =
-                (&file).read_exact(&mut bom).is_ok() && matches!(bom, [0xFF, 0xFE] | [0xFE, 0xFF]);
+            let utf16 = crate::search_panel::read_exact_at(&*file, &mut bom, 0).is_ok()
+                && matches!(bom, [0xFF, 0xFE] | [0xFE, 0xFF]);
             (!utf16).then_some(file)
         });
-        let mut file = file.as_ref()?;
-        file.seek(SeekFrom::Start(offset)).ok()?;
+        let file = file.as_deref()?;
+        let mut at = offset;
         let mut line = Vec::new();
         let mut chunk = [0; 8192];
         loop {
-            let read = file.read(&mut chunk).ok()?;
+            let read = file.read_at(&mut chunk, at).ok()?;
+            at += read as u64;
             let chunk = &chunk[..read];
             if let Some(end) = chunk.iter().position(|&byte| byte == b'\n') {
                 line.extend_from_slice(&chunk[..end]);
@@ -360,13 +366,13 @@ fn keep_in_comments(view: &EditorView, rows: &mut Vec<Row>) {
 
 /// A running search. Dropping it cancels it.
 struct Search {
-    cancel: Arc<AtomicBool>,
+    cancel: RunCancel,
     _task: Task<()>,
 }
 
 impl Drop for Search {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
     }
 }
 
@@ -461,9 +467,10 @@ impl TodoPicker {
         }
     }
 
-    /// Starts the search of `root`, or says there's no folder, and previews
-    /// the selected row from now on as the selection moves.
-    fn start(&mut self, root: Option<PathBuf>, cx: &mut Context<Picker<Self>>) {
+    /// Starts the search of `root` through `hosts`, or says there's no
+    /// folder, and previews the selected row from now on as the selection
+    /// moves.
+    fn start(&mut self, root: Option<PathBuf>, hosts: &HostSet, cx: &mut Context<Picker<Self>>) {
         // `Picker::select` is the only way the selection moves, and it
         // notifies; the delegate has no hook for it.
         self._follows = Some(cx.observe_self(|picker, cx| {
@@ -474,9 +481,11 @@ impl TodoPicker {
             self.no_root = true;
             return;
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = cancel.clone();
-        let searching = cx.background_spawn(async move { search(&root, flag) });
+        let stream = start_search(&*hosts.search, &root);
+        let cancel = RunCancel::of(&stream);
+        let flag = cancel.flag();
+        let fs = hosts.fs.clone();
+        let searching = cx.background_spawn(async move { search(&*fs, stream, flag) });
         let task = cx.spawn(async move |picker, cx| {
             let found = searching.await;
             let landed = picker.update(cx, |picker, cx| picker.delegate.landed(found, cx));
@@ -723,6 +732,7 @@ impl Workbench {
             cx,
         );
         let root = self.root().map(Path::to_owned);
+        let hosts = self.hosts.clone();
         let picker = cx.new(|cx| {
             Picker::new(
                 delegate,
@@ -732,7 +742,7 @@ impl Workbench {
             )
         });
         picker.update(cx, |picker, cx| {
-            picker.delegate.start(root, cx);
+            picker.delegate.start(root, &hosts, cx);
             picker.show(window, cx);
         });
         self.show_palette(Palette::Todos, picker, window, cx);

@@ -51,9 +51,9 @@ use std::{
 use fe_command::{Actor, CommandTarget, ContextPredicate, Dispatched, Effect, Registry};
 use fe_git::ChangeKind;
 use fe_gpui::commands::RunCommand;
+use fe_host::HostSet;
 use fe_project::{
-    EntryKind, FileTree, FsChange, Listed, MarkerCache, MarkerProbe, Markers, NodeId,
-    ProjectWatcher, TreeOptions,
+    EntryKind, FileTree, FsChange, Listed, MarkerCache, MarkerProbe, Markers, NodeId, TreeOptions,
 };
 use fe_ui::{
     ActiveTheme as _, BuildFiles, FolderContext, Icon, IconRef, ROW_HEIGHT, Role, TreeRow, UI_BODY,
@@ -297,6 +297,9 @@ pub struct ProjectPanel {
     /// The root as the workbench was given it. Paths the panel hands out are
     /// under it, so they match the launch file's path.
     root: Option<PathBuf>,
+    /// The window's hosts: the tree is listed, watched and changed through
+    /// them.
+    hosts: HostSet,
     state: State,
     /// Directories the panel shows expanded, to list again when the tree
     /// says a listing may have missed something.
@@ -419,11 +422,46 @@ pub struct ProjectPanel {
 
 impl EventEmitter<PanelEvent> for ProjectPanel {}
 
+/// Hands `watch`'s batches to `sender` from a thread of its own, until
+/// either goes: the watch's source, returned, keeps it running while held.
+/// `None`, stopping the watch, if the thread can't be started.
+pub(crate) fn forward(
+    watch: fe_host::Subscription<Vec<FsChange>>,
+    sender: async_channel::Sender<Vec<FsChange>>,
+) -> Option<Box<dyn Send>> {
+    let (batches, source) = watch.into_parts();
+    std::thread::Builder::new()
+        .name("project-watch".into())
+        .spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                if sender.send_blocking(batch).is_err() {
+                    break;
+                }
+            }
+        })
+        .inspect_err(|error| log::warn!("couldn't follow the project's changes: {error}"))
+        .ok()?;
+    Some(source)
+}
+
 impl ProjectPanel {
-    /// A panel for `root`, or saying no folder is open. The root is opened,
-    /// listed and watched in the background; nothing touches the file system
-    /// on this thread.
+    /// A panel for `root`, on this machine, or saying no folder is open. The
+    /// root is opened, listed and watched in the background; nothing touches
+    /// the file system on this thread.
     pub fn new(root: Option<PathBuf>, show_ignored: bool, cx: &mut Context<Self>) -> Self {
+        Self::with_hosts(root, show_ignored, crate::local_hosts(), cx)
+    }
+
+    /// [`Self::new`], with the tree listed, watched and changed through
+    /// `hosts`, the window's. Opening the tree itself, and bringing it up
+    /// to date with a watcher batch, are still fe-project's
+    /// ([`FileTree::open`], [`FileTree::apply`]), on this machine.
+    pub fn with_hosts(
+        root: Option<PathBuf>,
+        show_ignored: bool,
+        hosts: HostSet,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut panel = Self {
             state: if root.is_some() {
                 State::Opening
@@ -431,6 +469,7 @@ impl ProjectPanel {
                 State::NoFolder
             },
             root,
+            hosts,
             expanded: HashSet::new(),
             expanding: HashSet::new(),
             listing: HashMap::new(),
@@ -496,6 +535,7 @@ impl ProjectPanel {
         let options = TreeOptions { show_ignored };
         // `cx.is_test()` also covers other crates' tests, where `cfg!(test)` is off.
         let in_tests = cfg!(test) || cx.is_test();
+        let host = self.hosts.watch.clone();
         let watch = self.root.clone().map(|root| {
             let (sender, batches) = async_channel::unbounded::<Vec<FsChange>>();
             let opened = cx.background_spawn(async move {
@@ -507,13 +547,12 @@ impl ProjectPanel {
                     drop(sender);
                     None
                 } else {
-                    ProjectWatcher::new(&root, move |batch| {
-                        sender.send_blocking(batch).ok();
-                    })
-                    .inspect_err(|error| {
-                        log::warn!("{} won't update on changes: {error}", root.display())
-                    })
-                    .ok()
+                    (host.watch(&root))
+                        .inspect_err(|error| {
+                            log::warn!("{} won't update on changes: {error}", root.display())
+                        })
+                        .ok()
+                        .and_then(|watch| forward(watch, sender))
                 };
                 (FileTree::open(&root, options), watcher)
             });
@@ -1112,7 +1151,8 @@ impl ProjectPanel {
                 continue;
             }
             self.listing.insert(dir, self.epoch);
-            let listed = cx.background_spawn(async move { listing.run() });
+            let host = self.hosts.fs.clone();
+            let listed = cx.background_spawn(async move { listing.run_on(&*host) });
             let generation = self.generation;
             cx.spawn(async move |this, cx| {
                 let listed = listed.await;

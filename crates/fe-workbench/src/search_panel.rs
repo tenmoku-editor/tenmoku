@@ -4,7 +4,9 @@
 //! Enter runs the query (`text_input.submit`, as typing never searches);
 //! flipping an option reruns it. Each run has a generation and a cancel
 //! flag: starting one sets the previous run's flag, and batches of another
-//! generation than the current are dropped. `fe_project::search` runs in
+//! generation than the current are dropped. The window's
+//! [`SearchHost`](fe_host::SearchHost) searches (on this machine,
+//! `fe_project::search`), cancelled with the run ([`RunCancel`]), read in
 //! the background, its batches coming over a channel to a foreground task
 //! that appends them, in arrival order, so rows never move while results
 //! stream in. Dropping the panel cancels the run.
@@ -70,6 +72,7 @@ use std::{
 use fe_buffer::FileEncoding;
 use fe_command::{Actor, CommandTarget, ContextPredicate, Dispatched, Effect, Registry};
 use fe_gpui::commands::RunCommand;
+use fe_host::{FsHost, HostSet, OpenRead, ReadAt, SearchFailed, SearchFilter, SearchStream};
 use fe_project::{
     FileMatches, LineMatch, PathFilter, Replacer, SearchError, SearchOptions, SearchQuery,
     SearchSummary,
@@ -142,6 +145,8 @@ enum Status {
     Failed(SearchError),
     /// A glob in the include or exclude field doesn't parse.
     BadGlob(String),
+    /// The host couldn't run the search: why, in its words.
+    Unavailable(String),
 }
 
 /// What a folder or file row's Replace or dismiss button does.
@@ -185,6 +190,8 @@ enum Kept {
 
 pub struct SearchPanel {
     root: Option<PathBuf>,
+    /// The window's hosts: searched through, and replaced in through.
+    hosts: HostSet,
     pane: WeakEntity<Pane>,
     /// The panel's focus: the query's, or either filter's within it.
     focus: FocusHandle,
@@ -219,7 +226,7 @@ pub struct SearchPanel {
     /// a row pressed before isn't clicked as the row now in its place.
     layout: u64,
     /// The current run's: set when another starts, or the panel goes.
-    cancel: Arc<AtomicBool>,
+    cancel: RunCancel,
     running: Option<Task<()>>,
     status: Status,
     /// In arrival order.
@@ -259,9 +266,14 @@ pub struct SearchPanel {
 }
 
 impl SearchPanel {
-    /// Searches under `root`, opening matches in `pane`. Touches nothing
-    /// until a query runs.
-    pub fn new(root: Option<PathBuf>, pane: WeakEntity<Pane>, cx: &mut Context<Self>) -> Self {
+    /// Searches under `root` through `hosts`, the window's, opening matches
+    /// in `pane`. Touches nothing until a query runs.
+    pub fn new(
+        root: Option<PathBuf>,
+        hosts: HostSet,
+        pane: WeakEntity<Pane>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let ui = fe_ui::ui_theme(cx);
         let input = cx.new(|cx| TextInput::new(text!("workbench-search-placeholder"), &ui, cx));
         let include =
@@ -286,6 +298,7 @@ impl SearchPanel {
         });
         Self {
             root,
+            hosts,
             pane,
             focus: cx.focus_handle(),
             input,
@@ -305,7 +318,7 @@ impl SearchPanel {
             searched: None,
             boundary: None,
             layout: 0,
-            cancel: Arc::default(),
+            cancel: RunCancel::default(),
             running: None,
             status: Status::Idle,
             files: Vec::new(),
@@ -364,8 +377,9 @@ impl SearchPanel {
         }
     }
 
-    /// The path filter the include and exclude fields make.
-    fn filter(&self, root: &Path, cx: &gpui::App) -> Result<PathFilter, fe_project::GlobError> {
+    /// The path filter the include and exclude fields make, as the host
+    /// takes it, once it's checked here to parse as a [`PathFilter`].
+    fn filter(&self, root: &Path, cx: &gpui::App) -> Result<SearchFilter, fe_project::GlobError> {
         let globs = |input: &Entity<TextInput>| -> Vec<String> {
             input
                 .read(cx)
@@ -379,7 +393,8 @@ impl SearchPanel {
         let (include, exclude) = (globs(&self.include), globs(&self.exclude));
         let include: Vec<&str> = include.iter().map(String::as_str).collect();
         let exclude: Vec<&str> = exclude.iter().map(String::as_str).collect();
-        PathFilter::new(root, &include, &exclude)
+        PathFilter::new(root, &include, &exclude)?;
+        Ok(SearchFilter::globs(&include, &exclude))
     }
 
     /// Cancels the running search and starts a new one for the query,
@@ -399,28 +414,22 @@ impl SearchPanel {
         let filter = match self.filter(&root, cx) {
             Ok(filter) => filter,
             Err(error) => {
-                self.status = Status::BadGlob(
-                    tr!(
-                        "workbench-search-bad-glob",
-                        glob = error.glob.to_string(),
-                        message = error.message.to_string()
-                    )
-                    .to_string(),
-                );
+                self.status = Status::BadGlob(bad_glob(&error.glob, &error.message));
                 return;
             }
         };
         self.status = Status::Searching;
         self.searched = Some(query.clone());
-        self.boundary = Boundary::of(&root).ok();
-        let options = self.options.clone();
-        let cancel = self.cancel.clone();
+        self.boundary = Boundary::on(self.hosts.fs.clone(), &root).ok();
+        let stream = (self.hosts.search).search(&root, &query, &self.options, &filter);
+        self.cancel = RunCancel::of(&stream);
+        let cancel = self.cancel.flag();
+        let fs = self.hosts.fs.clone();
         let (sender, batches) = async_channel::unbounded();
         let search = cx.background_spawn(async move {
-            let flag = cancel.clone();
-            let cancelled = move || flag.load(Ordering::Relaxed);
-            fe_project::search_filtered(&root, &query, &options, &filter, cancel, |batch| {
-                publish(batch, &cancelled, |batch| {
+            let cancelled = move || cancel.load(Ordering::Relaxed);
+            drain(stream, |batch| {
+                publish_on(&*fs, batch, &cancelled, |batch| {
                     sender.send_blocking((generation, batch)).ok();
                 });
             })
@@ -443,8 +452,8 @@ impl SearchPanel {
     /// Cancels the running search and clears its results, for a new
     /// generation, which it returns.
     fn restart(&mut self, cx: &mut Context<Self>) -> u64 {
-        self.cancel.store(true, Ordering::Relaxed);
-        self.cancel = Arc::default();
+        self.cancel.cancel();
+        self.cancel = RunCancel::default();
         self.generation += 1;
         self.running = None;
         self.searched = None;
@@ -715,7 +724,7 @@ impl SearchPanel {
     fn finished(
         &mut self,
         generation: u64,
-        result: Result<SearchSummary, SearchError>,
+        result: Result<SearchSummary, SearchFailed>,
         cx: &mut Context<Self>,
     ) {
         if generation != self.generation {
@@ -735,7 +744,15 @@ impl SearchPanel {
                 self.collapsed_folders.clear();
                 self.selected = None;
                 self.rebuild_rows();
-                Status::Failed(error)
+                match error {
+                    SearchFailed::InvalidPattern(message) => {
+                        Status::Failed(SearchError::InvalidPattern(message))
+                    }
+                    SearchFailed::InvalidGlob { glob, message } => {
+                        Status::BadGlob(bad_glob(&glob, &message))
+                    }
+                    SearchFailed::Io(error) => Status::Unavailable(error.to_string()),
+                }
             }
         };
         cx.notify();
@@ -771,7 +788,9 @@ impl SearchPanel {
             Status::NoFolder => tr!("workbench-search-no-folder"),
             Status::Searching => tr!("workbench-search-searching"),
             Status::Failed(error) => return Some((error.to_string().into(), true)),
-            Status::BadGlob(message) => return Some((message.clone().into(), true)),
+            Status::BadGlob(message) | Status::Unavailable(message) => {
+                return Some((message.clone().into(), true));
+            }
             Status::Done(summary) if summary.truncated => {
                 tr!("workbench-search-truncated", max = self.options.max_matches)
             }
@@ -1671,34 +1690,55 @@ fn check(cancelled: &dyn Fn() -> bool) -> Result<(), Cancelled> {
     if cancelled() { Err(Cancelled) } else { Ok(()) }
 }
 
-/// Decodes `batch`'s offsets, then passes it to `send`, unless `cancelled`
-/// is true at a check while decoding or just before sending: an obsolete
-/// batch is neither decoded further nor published. One whose flag is set
-/// after that last check is still dropped by [`SearchPanel::append`], as
-/// another generation's.
-pub(crate) fn publish(
+/// Decodes `batch`'s offsets, its files read again on `fs`, then passes it
+/// to `send`, unless `cancelled` is true at a check while decoding or just
+/// before sending: an obsolete batch is neither decoded further nor
+/// published. One whose flag is set after that last check is still dropped
+/// by [`SearchPanel::append`], as another generation's.
+pub(crate) fn publish_on(
+    fs: &dyn FsHost,
     mut batch: Vec<FileMatches>,
     cancelled: &dyn Fn() -> bool,
     send: impl FnOnce(Vec<FileMatches>),
 ) {
-    if decode_batch(&mut batch, cancelled).is_ok() && check(cancelled).is_ok() {
+    if decode_batch_on(fs, &mut batch, cancelled).is_ok() && check(cancelled).is_ok() {
         send(batch);
     }
 }
 
-/// Runs [`decode_offsets`] on each of `batch`'s files, checking `cancelled`
-/// before each file, and stops at the first check that's true. A line is
-/// rewritten whole or not at all, so the files and lines after the one it
-/// stopped in keep their offsets from the search.
-pub(crate) fn decode_batch(
+/// [`publish_on`] this machine's files.
+#[cfg(test)]
+pub(crate) fn publish(
+    batch: Vec<FileMatches>,
+    cancelled: &dyn Fn() -> bool,
+    send: impl FnOnce(Vec<FileMatches>),
+) {
+    publish_on(&*crate::local_hosts().fs, batch, cancelled, send)
+}
+
+/// Runs [`decode_offsets`] on each of `batch`'s files, read again on `fs`,
+/// checking `cancelled` before each file, and stops at the first check
+/// that's true. A line is rewritten whole or not at all, so the files and
+/// lines after the one it stopped in keep their offsets from the search.
+pub(crate) fn decode_batch_on(
+    fs: &dyn FsHost,
     batch: &mut [FileMatches],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), Cancelled> {
     for file in batch {
         check(cancelled)?;
-        decode_offsets(file, cancelled)?;
+        decode_offsets(fs, file, cancelled)?;
     }
     Ok(())
+}
+
+/// [`decode_batch_on`] this machine's files.
+#[cfg(test)]
+pub(crate) fn decode_batch(
+    batch: &mut [FileMatches],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), Cancelled> {
+    decode_batch_on(&*crate::local_hosts().fs, batch, cancelled)
 }
 
 /// Rewrites the ranges and preview starts of `file`'s lines from byte
@@ -1717,10 +1757,15 @@ pub(crate) fn decode_batch(
 /// offsets are in the UTF-8 it was searched as.
 ///
 /// That's one more read of each such line, up to its last match, from a file
-/// just searched, on the search's thread. `cancelled` is checked before each
+/// just searched, opened on `fs` as it was before there was a host
+/// ([`OpenRead::NoFollow`]), on the search's thread. `cancelled` is checked before each
 /// line and every [`CHECK_BYTES`] bytes read or decoded in one, so a rerun
 /// or a dropped panel stops it within that much work.
-fn decode_offsets(file: &mut FileMatches, cancelled: &dyn Fn() -> bool) -> Result<(), Cancelled> {
+fn decode_offsets(
+    fs: &dyn FsHost,
+    file: &mut FileMatches,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), Cancelled> {
     let mut lines = file
         .lines
         .iter_mut()
@@ -1729,10 +1774,10 @@ fn decode_offsets(file: &mut FileMatches, cancelled: &dyn Fn() -> bool) -> Resul
     if lines.peek().is_none() {
         return Ok(());
     }
-    let Ok(source) = open_regular(&file.path) else {
+    let Ok(source) = fs.open_read(&file.path, &OpenRead::NoFollow) else {
         return Ok(());
     };
-    let Ok(file_encoding) = FileEncoding::detect(&source) else {
+    let Ok(file_encoding) = FileEncoding::detect(FromStart::new(&*source)) else {
         return Ok(());
     };
     let encoding = file_encoding;
@@ -1752,7 +1797,7 @@ fn decode_offsets(file: &mut FileMatches, cancelled: &dyn Fn() -> bool) -> Resul
         // bytes end by `preview_end`; and 3 more bytes settle the unit at
         // the end, as no unit is longer than 4.
         let len = end.max(preview_end) + 3;
-        if let Ok((bytes, terminated)) = read_line(&source, line.line_offset, len, cancelled)? {
+        if let Ok((bytes, terminated)) = read_line(&*source, line.line_offset, len, cancelled)? {
             if legacy {
                 let ends = if terminated {
                     LineEnd::Newline
@@ -1789,10 +1834,61 @@ fn may_differ_legacy(line: &LineMatch) -> bool {
     !line.preview.is_ascii() || line.preview.contains('\u{1B}')
 }
 
+/// `file` read from its start, as a reader.
+struct FromStart<'a> {
+    file: &'a dyn ReadAt,
+    at: u64,
+}
+
+impl<'a> FromStart<'a> {
+    fn new(file: &'a dyn ReadAt) -> Self {
+        FromStart { file, at: 0 }
+    }
+}
+
+impl io::Read for FromStart<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.file.read_at(buf, self.at)?;
+        self.at += read as u64;
+        Ok(read)
+    }
+}
+
+/// Fills `buf` from byte `offset` of `file`, as `Read::read_exact` does.
+pub(crate) fn read_exact_at(
+    file: &dyn ReadAt,
+    mut buf: &mut [u8],
+    mut offset: u64,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        match file.read_at(buf, offset) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// This machine's file, open for reads at offsets: what its
+/// [`FsHost::open_read`] hands back.
+pub(crate) struct LocalReadAt(pub(crate) File);
+
+impl ReadAt for LocalReadAt {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        read_at(&self.0, buf, offset)
+    }
+}
+
 /// Opens the regular file at `path` for reading, without following a link
-/// or waiting on a FIFO that has taken its place since it was searched.
+/// or waiting on a FIFO that has taken its place since it was searched
+/// ([`OpenRead::NoFollow`]'s local impl).
 #[cfg(unix)]
-fn open_regular(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = fs::OpenOptions::new()
         .read(true)
@@ -1808,7 +1904,7 @@ fn open_regular(path: &Path) -> io::Result<File> {
 /// junction (opened as itself, which is then refused) that has taken its
 /// place since it was searched.
 #[cfg(windows)]
-fn open_regular(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     // `FILE_FLAG_OPEN_REPARSE_POINT` and `FILE_ATTRIBUTE_REPARSE_POINT`.
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -1826,7 +1922,7 @@ fn open_regular(path: &Path) -> io::Result<File> {
 
 /// Elsewhere nothing: the offsets stay as the search gave them.
 #[cfg(not(any(unix, windows)))]
-fn open_regular(_: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(_: &Path) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -1843,7 +1939,7 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
 /// `\n`, read [`CHECK_BYTES`] at a time with `cancelled` checked before
 /// each, and whether they stopped at a `\n`.
 fn read_line(
-    source: &File,
+    source: &dyn ReadAt,
     offset: u64,
     len: usize,
     cancelled: &dyn Fn() -> bool,
@@ -1857,7 +1953,7 @@ fn read_line(
         bytes.resize(end, 0);
         let mut read = start;
         while read < end {
-            match read_at(source, &mut bytes[read..end], offset + read as u64) {
+            match source.read_at(&mut bytes[read..end], offset + read as u64) {
                 Ok(0) => break,
                 Ok(n) => read += n,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -2113,9 +2209,65 @@ fn decode_checked(
     Ok(decoded)
 }
 
+/// What the status line says of an include or exclude `glob` that doesn't
+/// parse.
+fn bad_glob(glob: &str, message: &str) -> String {
+    tr!(
+        "workbench-search-bad-glob",
+        glob = glob.to_owned(),
+        message = message.to_owned()
+    )
+    .to_string()
+}
+
+/// A search run's cancel flag, and its host stream's. Cancelling sets both,
+/// so the host stops; only the run's says the run was cancelled, as the
+/// stream's is set too once the stream, read to its end, is dropped.
+#[derive(Clone, Default)]
+pub(crate) struct RunCancel {
+    run: Arc<AtomicBool>,
+    stream: Option<Arc<AtomicBool>>,
+}
+
+impl RunCancel {
+    /// A run of `stream`, not cancelled.
+    pub(crate) fn of(stream: &SearchStream) -> Self {
+        RunCancel {
+            run: Arc::default(),
+            stream: Some(stream.cancel_flag()),
+        }
+    }
+
+    /// The run's flag: set once it's cancelled.
+    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+        self.run.clone()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.run.store(true, Ordering::Relaxed);
+        if let Some(stream) = &self.stream {
+            stream.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Hands `stream`'s batches to `sink` on this thread, in order, then says
+/// how it ended: a search through a window's host, run as
+/// `fe_project::search_filtered` runs one. A producer that ended with no
+/// end value (it panicked) is a search that couldn't run.
+pub(crate) fn drain(
+    stream: SearchStream,
+    mut sink: impl FnMut(Vec<FileMatches>),
+) -> Result<SearchSummary, SearchFailed> {
+    while let Some(batch) = stream.recv() {
+        sink(batch);
+    }
+    (stream.finish()).unwrap_or_else(|| Err(SearchFailed::Io(io::ErrorKind::Interrupted.into())))
+}
+
 impl Drop for SearchPanel {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
     }
 }
 
@@ -2612,6 +2764,11 @@ pub(crate) enum ShownRow {
 
 #[cfg(test)]
 impl SearchPanel {
+    /// The results, as decoded.
+    pub(crate) fn results(&self) -> &[FileMatches] {
+        &self.files
+    }
+
     /// Starts a generation whose results are `files` at once, as a search
     /// that finishes before the next frame would.
     pub(crate) fn rerun_with(&mut self, files: Vec<FileMatches>, cx: &mut Context<Self>) {
@@ -2627,7 +2784,7 @@ impl SearchPanel {
 
     /// The current run's cancel flag.
     pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
-        self.cancel.clone()
+        self.cancel.flag()
     }
 
     pub(crate) fn shown_rows(&self) -> Vec<ShownRow> {
@@ -2721,7 +2878,7 @@ impl SearchPanel {
 }
 
 #[path = "search_replace.rs"]
-mod search_replace;
+pub(crate) mod search_replace;
 
 #[cfg(test)]
 #[path = "search_panel_filter_tests.rs"]

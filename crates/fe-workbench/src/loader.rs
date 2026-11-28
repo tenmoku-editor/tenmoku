@@ -23,7 +23,7 @@ use std::{
 use fe_buffer::{Buffer, BufferId, DecodedFile, DiskStamp, Encoding, FileEncoding};
 use fe_config::editorconfig::Charset;
 use fe_fileview::{FileView, LineIndex};
-use fe_host::{FsHost as _, LocalFs};
+use fe_host::{FsHost, LocalFs};
 use kiln_l10n::verbatim;
 
 /// Files this large or larger open read-only in a viewer, unread.
@@ -273,8 +273,14 @@ use test_support::{build_index, threshold};
 /// A `.editorconfig` `charset` decides the encoding of a file whose bytes
 /// don't say otherwise (see `read_in_charset`).
 pub fn read(path: PathBuf) -> io::Result<Option<Buffer>> {
-    // The workbench holds no `HostSet` yet: this machine's files.
-    let (bytes, stamp) = match LocalFs.read(&path) {
+    // This machine's files: tabs don't open through the window's hosts yet.
+    read_on(&LocalFs, path)
+}
+
+/// [`read`], with the file read through `fs`, the window's host. The
+/// `.editorconfig` that names a `charset` is still this machine's.
+pub fn read_on(fs: &dyn FsHost, path: PathBuf) -> io::Result<Option<Buffer>> {
+    let (bytes, stamp) = match fs.read(&path) {
         Ok(read) => read,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -375,7 +381,16 @@ fn replaced_on_read(buffer: &Buffer) -> bool {
 /// taken before reading. A missing file is an error: there's nothing to
 /// reopen.
 pub fn read_with(path: &Path, encoding: FileEncoding) -> io::Result<(DecodedFile, DiskStamp)> {
-    let (bytes, stamp) = LocalFs.read(path)?;
+    read_with_on(&LocalFs, path, encoding)
+}
+
+/// [`read_with`], with the file read through `fs`, the window's host.
+pub fn read_with_on(
+    fs: &dyn FsHost,
+    path: &Path,
+    encoding: FileEncoding,
+) -> io::Result<(DecodedFile, DiskStamp)> {
+    let (bytes, stamp) = fs.read(path)?;
     Ok((Buffer::read_bytes_with(&bytes, encoding)?, stamp))
 }
 

@@ -11,12 +11,14 @@ use std::{
 };
 
 use fe_command::Value;
+use fe_config::recent::{ProjectLocation, RemoteUnsupported};
 use fe_editor::EditorModel;
 use fe_git::ChangeKind;
 use fe_gpui::{
     DiffView, EditorSettings, EditorTheme, EditorView,
     commands::{EditorViewEvent, RunCommand},
 };
+use fe_host::HostSet;
 use fe_ui::{ROW_HEIGHT, UI_BODY};
 use gpui::{
     App, AppContext as _, Context, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle,
@@ -95,6 +97,26 @@ pub fn resolve_launch(arg: Option<PathBuf>) -> Launch {
         root: path.parent().map(Path::to_owned),
         file: Some((path, None)),
     }
+}
+
+/// The hosts a window on `location` works through (D § 5,
+/// docs/decisions/j8wvgszah0-remote-development.md): this machine's for a
+/// local location ([`local_hosts`]). There's no remote host yet, so a
+/// remote location has none.
+pub fn hosts_for(location: &ProjectLocation) -> Result<HostSet, RemoteUnsupported> {
+    location.hosts(local_hosts)
+}
+
+/// This machine's hosts, as a local window works through them:
+/// fe-project's ([`fe_project::local_hosts`]), with a project replace's
+/// reads and writes beneath the folder it searched, which are the
+/// workbench's own code ([`crate::search_panel::search_replace`]).
+pub fn local_hosts() -> HostSet {
+    let mut hosts = fe_project::local_hosts();
+    hosts.fs = std::sync::Arc::new(crate::search_panel::search_replace::LocalProjectFs::new(
+        hosts.fs,
+    ));
+    hosts
 }
 
 /// The saved layouts, in `dir` (`<state>/layouts`), of the windows on the
@@ -238,6 +260,13 @@ pub struct Workbench {
     pub(crate) overlay_text_style: std::rc::Rc<std::cell::RefCell<Option<gpui::TextStyle>>>,
     /// The folder the workbench is rooted at, if any.
     pub(crate) root: Option<PathBuf>,
+    /// Where the root is: `root` as a location, on the machine `hosts` are
+    /// for.
+    pub(crate) location: Option<ProjectLocation>,
+    /// The hosts the window's files are read, written, listed, watched and
+    /// searched through, chosen from its location ([`hosts_for`]) when it
+    /// opens. A new root on the same machine keeps them.
+    pub(crate) hosts: HostSet,
     /// The editor whose file the project panel last revealed.
     revealed: Option<EntityId>,
     /// The launch file the host is reading, and the pane it opens in, until
@@ -448,9 +477,24 @@ impl Workbench {
     /// Opens `launch`. `settings` configure the editors it opens (tab size,
     /// soft wrap); `window` is where file rows open their tabs. Nothing
     /// touches the file system on this thread: the project panel lists
-    /// in the background.
+    /// in the background. Its files are this machine's ([`hosts_for`] a
+    /// local location).
     pub fn new(
         launch: Launch,
+        theme: EditorTheme,
+        settings: EditorSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_hosts(launch, local_hosts(), theme, settings, window, cx)
+    }
+
+    /// [`Self::new`], with its files read, written, listed, watched and
+    /// searched through `hosts`, which must be the hosts of the launch
+    /// root's machine.
+    pub fn with_hosts(
+        launch: Launch,
+        hosts: HostSet,
         theme: EditorTheme,
         settings: EditorSettings,
         window: &mut Window,
@@ -534,8 +578,10 @@ impl Workbench {
                 }
             })
         });
-        let panel =
-            cx.new(|cx| ProjectPanel::new(launch.root, project_panel::show_ignored(cx), cx));
+        let panel = cx.new(|cx| {
+            let show_ignored = project_panel::show_ignored(cx);
+            ProjectPanel::with_hosts(launch.root, show_ignored, hosts.clone(), cx)
+        });
         let owner = cx.entity_id();
         let pane = cx.new(|cx| {
             let mut pane = Pane::new(theme, settings, cx);
@@ -570,7 +616,8 @@ impl Workbench {
         let workbench = cx.weak_entity();
         let agents = cx.new(|cx| crate::agents_panel::AgentsPanel::new(&lanes, workbench, cx));
         let dock = cx.new(|cx| {
-            let search = cx.new(|cx| SearchPanel::new(root.clone(), pane.downgrade(), cx));
+            let search =
+                cx.new(|cx| SearchPanel::new(root.clone(), hosts.clone(), pane.downgrade(), cx));
             Dock::new(
                 sidebar,
                 panel.clone(),
@@ -589,6 +636,7 @@ impl Workbench {
         // buttons following the bottom dock (`follow_terminal`).
         let git = Self::new_git(root.clone(), &changes, cx);
         let quick_open = Self::new_quick_open(root, pane.downgrade(), cx);
+        Self::host_quick_open(&quick_open, &hosts, cx);
         // A rail click runs the op its panel's key would, or hides the dock;
         // a foot button's, its tool window's command, or hides the bottom
         // dock showing it.
@@ -828,7 +876,9 @@ impl Workbench {
             content_text_style: Default::default(),
             #[cfg(test)]
             overlay_text_style: Default::default(),
+            location: launch_root.clone().map(ProjectLocation::Local),
             root: launch_root.clone(),
+            hosts,
             revealed: None,
             launch_read: launch_read.map(|path| (path, pane.downgrade())),
             prompting: false,

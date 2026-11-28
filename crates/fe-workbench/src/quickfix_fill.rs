@@ -27,7 +27,8 @@
 //! Vim's**: `\<foo\>`, `\v` and `\(a\|b\)` don't translate, and neither
 //! does the last search's pattern for `//`. That's the known divergence.
 //!
-//! A search runs off the main thread with a cancel flag and the search
+//! A search runs through the window's [`SearchHost`](fe_host::SearchHost),
+//! read off the main thread, with its stream's cancel flag and the search
 //! panel's cap ([`SearchOptions::default`]'s matches); a new one in the
 //! window cancels the one running, and so does closing the window or
 //! switching folders (its list is dropped). When
@@ -56,7 +57,7 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::{self, Read as _, Seek as _, SeekFrom},
+    io,
     path::Path,
     sync::{
         Arc,
@@ -65,9 +66,8 @@ use std::{
 };
 
 use fe_gpui::EditorView;
-use fe_project::{
-    FileMatches, LineMatch, PathFilter, SearchError, SearchOptions, SearchQuery, open_file_under,
-};
+use fe_host::{FsHost, OpenRead, SearchFailed, SearchFilter, SearchStream};
+use fe_project::{FileMatches, LineMatch, PathFilter, SearchOptions, SearchQuery, open_file_under};
 use fe_vim::{ExError, QuickfixAction};
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, WeakEntity, Window};
 use kiln_l10n::{tr, verbatim};
@@ -77,6 +77,7 @@ use crate::{
     RootChanged, Workbench,
     quickfix::{QuickfixItem, QuickfixKind, QuickfixList},
     quickfix_commands::{say, say_error},
+    search_panel::RunCancel,
     task_commands::{default_build, nothing_to_run, read_tasks},
     task_defs::Group,
     task_problems,
@@ -97,13 +98,13 @@ impl Global for Searches {}
 
 /// A search filling a list. Dropping it cancels it.
 struct Search {
-    cancel: Arc<AtomicBool>,
+    cancel: RunCancel,
     _task: gpui::Task<()>,
 }
 
 impl Drop for Search {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
     }
 }
 
@@ -123,7 +124,7 @@ struct Grep {
 
 /// What a search found: its items in path, row and column order, and
 /// whether the cap cut it short. None if it was cancelled.
-type Found = Result<Option<(Vec<QuickfixItem>, bool)>, SearchError>;
+type Found = Result<Option<(Vec<QuickfixItem>, bool)>, SearchFailed>;
 
 impl Workbench {
     /// `:grep {args}`, or with `location` `:lgrep`: see the module docs.
@@ -213,7 +214,7 @@ impl Workbench {
         };
         let globs: Vec<&str> = grep.globs.iter().map(String::as_str).collect();
         let filter = match PathFilter::new(&root, &globs, &[]) {
-            Ok(filter) => filter,
+            Ok(_) => SearchFilter::globs(&globs, &[]),
             Err(error) => {
                 let text = tr!(
                     "workbench-lsp-quickfix-invalid-glob",
@@ -231,11 +232,13 @@ impl Workbench {
         };
         let pane = location.then(|| self.pane().entity_id());
         let editor = editor.map(Entity::downgrade);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = cancel.clone();
+        let stream = (self.hosts.search).search(&root, &query, &SearchOptions::default(), &filter);
+        let cancel = RunCancel::of(&stream);
+        let flag = cancel.flag();
         let every = grep.every;
+        let fs = self.hosts.fs.clone();
         let searching =
-            cx.background_spawn(async move { search(&root, &query, &filter, every, flag) });
+            cx.background_spawn(async move { search(&*fs, &root, stream, every, flag) });
         let task = cx.spawn_in(window, async move |workbench, cx| {
             let found = searching.await;
             let done = workbench.update_in(cx, |workbench, window, cx| {
@@ -280,7 +283,7 @@ impl Workbench {
         let (items, truncated) = match found {
             Ok(Some(found)) => found,
             Ok(None) => return,
-            Err(SearchError::InvalidPattern(reason)) => {
+            Err(SearchFailed::InvalidPattern(reason)) => {
                 let text = tr!(
                     "workbench-lsp-quickfix-e383",
                     pattern = &grep.pattern,
@@ -288,6 +291,17 @@ impl Workbench {
                 );
                 return say_error(editor, text, cx);
             }
+            // Its globs were checked as it started; a host might still
+            // refuse them.
+            Err(SearchFailed::InvalidGlob { glob, message }) => {
+                let text = tr!(
+                    "workbench-lsp-quickfix-invalid-glob",
+                    glob = glob,
+                    error = message
+                );
+                return say_error(editor, text, cx);
+            }
+            Err(SearchFailed::Io(error)) => return say_error(editor, error.to_string(), cx),
         };
         if items.is_empty() {
             let text = tr!("workbench-lsp-quickfix-e480", pattern = &grep.pattern);
@@ -407,27 +421,23 @@ fn made_item(problem: RunProblem) -> QuickfixItem {
     }
 }
 
-/// Searches `root` for `query` through `filter`: an item per matching line
-/// at its first match, or with `every` per match, in path, row and column
-/// order.
+/// The items of `stream`, a search of `root` on `fs` whose cancel flag is
+/// `cancel`: an item per matching line at its first match, or with `every`
+/// per match, in path, row and column order.
 fn search(
+    fs: &dyn FsHost,
     root: &Path,
-    query: &SearchQuery,
-    filter: &PathFilter,
+    stream: SearchStream,
     every: bool,
     cancel: Arc<AtomicBool>,
 ) -> Found {
     let mut files: Vec<FileMatches> = Vec::new();
-    let options = SearchOptions::default();
-    let summary =
-        fe_project::search_filtered(root, query, &options, filter, cancel.clone(), |batch| {
-            files.extend(batch);
-        })?;
+    let summary = crate::search_panel::drain(stream, |batch| files.extend(batch))?;
     if summary.cancelled || cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    let Some(items) = items_of(root, &files, every, &cancel) else {
+    let Some(items) = items_of(fs, root, &files, every, &cancel) else {
         return Ok(None);
     };
     Ok(Some((items, summary.truncated)))
@@ -436,6 +446,7 @@ fn search(
 /// The items of `files` (sorted), as [`search`] makes them. None if `cancel`
 /// was set at any point before it returned.
 fn items_of(
+    fs: &dyn FsHost,
     root: &Path,
     files: &[FileMatches],
     every: bool,
@@ -453,7 +464,7 @@ fn items_of(
                 return None;
             }
             let starts: Vec<usize> = ranges.iter().map(|range| range.start).collect();
-            let found = line_columns(root, &file.path, line, &starts, cancel)?;
+            let found = line_columns(fs, root, &file.path, line, &starts, cancel)?;
             for &col in &found.columns {
                 if poll.step() {
                     return None;
@@ -560,11 +571,13 @@ struct LineColumns {
 
 /// The columns, in chars, of the byte offsets `starts` (ascending) of `line`,
 /// a line of the file at `path` under `root`: counted in the preview when it
-/// starts the line and holds them all, else in the line read from disk once,
-/// without following a symlink or blocking on a FIFO. A UTF-16 file's line is
+/// starts the line and holds them all, else in the line read once from
+/// `fs` ([`OpenRead::Beneath`] the root), without following a symlink or
+/// blocking on a FIFO. A UTF-16 file's line is
 /// decoded as the search saw it, and a UTF-8 byte order mark isn't a char.
 /// None if `cancel` was set at any point before it returned.
 fn line_columns(
+    fs: &dyn FsHost,
     root: &Path,
     path: &Path,
     line: &LineMatch,
@@ -574,11 +587,12 @@ fn line_columns(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let found = columns_of(root, path, line, starts, cancel)?;
+    let found = columns_of(fs, root, path, line, starts, cancel)?;
     (!cancel.load(Ordering::Relaxed)).then_some(found)
 }
 
 fn columns_of(
+    fs: &dyn FsHost,
     root: &Path,
     path: &Path,
     line: &LineMatch,
@@ -604,7 +618,7 @@ fn columns_of(
         return Some(LineColumns { columns, reads: 0 });
     }
     let last = starts.iter().copied().max().unwrap_or(0);
-    match read_line(root, path, line, last, cancel) {
+    match read_line(fs, root, path, line, last, cancel) {
         Ok(Some(text)) => Some(LineColumns {
             columns: text.columns(starts, cancel)?,
             reads: 1,
@@ -698,20 +712,18 @@ thread_local! {
     };
 }
 
-/// Reads `line` from disk as far as byte `last` of it. None if cancelled.
+/// Reads `line` from `fs` as far as byte `last` of it. None if cancelled.
 fn read_line(
+    fs: &dyn FsHost,
     root: &Path,
     path: &Path,
     line: &LineMatch,
     last: usize,
     cancel: &AtomicBool,
 ) -> io::Result<Option<LineText>> {
-    let mut file = open_match(root, path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other(verbatim!("not a regular file")));
-    }
+    let file = fs.open_read(path, &OpenRead::Beneath(root.to_owned()))?;
     let mut mark = [0; 2];
-    let utf16 = match file.read_exact(&mut mark) {
+    let utf16 = match crate::search_panel::read_exact_at(&*file, &mut mark, 0) {
         Ok(()) => matches!(mark, [0xFF, 0xFE] | [0xFE, 0xFF]),
         Err(_) => false,
     };
@@ -722,7 +734,7 @@ fn read_line(
     } else {
         last
     };
-    file.seek(SeekFrom::Start(line.line_offset))?;
+    let mut at = line.line_offset;
     let mut bytes = Vec::new();
     let mut chunk = vec![0; 64 * 1024];
     while bytes.len() < want {
@@ -730,14 +742,27 @@ fn read_line(
             return Ok(None);
         }
         let room = chunk.len().min(want - bytes.len());
-        match file.read(&mut chunk[..room])? {
+        match file.read_at(&mut chunk[..room], at)? {
             0 => break,
-            n => bytes.extend_from_slice(&chunk[..n]),
+            n => {
+                bytes.extend_from_slice(&chunk[..n]);
+                at += n as u64;
+            }
         }
     }
     let bom = !utf16 && line.line_offset == 0 && bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
     let utf16 = utf16.then_some(mark == [0xFE, 0xFF]);
     Ok(Some(LineText { bytes, utf16, bom }))
+}
+
+/// The regular file at `path`, a file of the search of `root`, opened as
+/// the search did ([`OpenRead::Beneath`]'s local impl).
+pub(crate) fn open_regular_match(root: &Path, path: &Path) -> io::Result<File> {
+    let file = open_match(root, path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(verbatim!("not a regular file")));
+    }
+    Ok(file)
 }
 
 /// Opens `path`, a file of the search of `root`, as the search did.
@@ -876,7 +901,29 @@ fn last_line(text: &str) -> &str {
 mod tests {
     #![allow(clippy::single_range_in_vec_init)]
 
-    use super::{LineMatch, include_glob, line_columns, smart_case};
+    use super::{LineMatch, include_glob, smart_case};
+
+    /// [`super::line_columns`] on this machine's files.
+    fn line_columns(
+        root: &Path,
+        path: &Path,
+        line: &LineMatch,
+        starts: &[usize],
+        cancel: &AtomicBool,
+    ) -> Option<super::LineColumns> {
+        let fs = crate::local_hosts().fs;
+        super::line_columns(&*fs, root, path, line, starts, cancel)
+    }
+
+    /// [`super::items_of`] on this machine's files.
+    fn items_of(
+        root: &Path,
+        files: &[super::FileMatches],
+        every: bool,
+        cancel: &AtomicBool,
+    ) -> Option<Vec<super::QuickfixItem>> {
+        super::items_of(&*crate::local_hosts().fs, root, files, every, cancel)
+    }
     #[cfg(unix)]
     use std::{
         ffi::CString,
@@ -1219,7 +1266,7 @@ mod tests {
         }];
         for after in [5, 70, 300] {
             let (items, seen) = cancelled_in(super::Phase::Items, after, |cancel| {
-                super::items_of(dir.path(), &files, true, cancel)
+                items_of(dir.path(), &files, true, cancel)
             });
             assert!(items.is_none(), "cancelled at step {after}");
             assert!(seen["Items"] < after + 2, "{seen:?}");
@@ -1236,7 +1283,7 @@ mod tests {
             )],
         }];
         let (items, seen) = cancelled_in(super::Phase::Items, 100, |cancel| {
-            super::items_of(dir.path(), &many, true, cancel)
+            items_of(dir.path(), &many, true, cancel)
         });
         assert!(items.is_none());
         assert!(seen["Items"] < 200, "{seen:?}");

@@ -118,6 +118,7 @@ mod git_log_graph_width;
 mod git_sync_ui;
 mod gradle_custom_task;
 mod hex_viewer;
+mod host_set;
 mod hover_callers;
 mod icon_theme_install;
 mod language_remembered;

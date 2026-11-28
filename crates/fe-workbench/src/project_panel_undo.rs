@@ -9,14 +9,17 @@
 //! ([`ProjectPanel::move_back`]): its editors take the old path
 //! ([`PanelEvent::Renamed`]) and language servers whose `willRename`
 //! filters match are asked first. What went to the Trash is put back from
-//! where the Trash says it went ([`fs_ops::restore`]). Undone, a step goes
+//! where the Trash says it went (the window's host's
+//! [`FsHost::restore`](fe_host::FsHost::restore)). Undone, a step goes
 //! on the redo stack as what the undo did, and redo undoes that; a new
 //! operation that changed something empties the redo stack, even while an
 //! undo is under way (its redo step is then dropped).
 //!
-//! Only where the Trash says where it put an entry
-//! ([`fs_ops::restores_from_trash`]: macOS) is anything recorded, and are
-//! the commands there; elsewhere a create undone couldn't be redone.
+//! Only where the host's Trash says where it put an entry
+//! ([`FsHost::restores_from_trash`](fe_host::FsHost::restores_from_trash):
+//! macOS, here) is anything recorded, and only where this machine's does
+//! ([`fs_ops::restores_from_trash`]) are the commands there; elsewhere a
+//! create undone couldn't be redone.
 //!
 //! Each entry is recorded as what the operation made or moved (its device
 //! and inode, as the operation found it), and checked before it's
@@ -41,6 +44,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use fe_host::TrashRecord;
 use fe_project::{
     FsChange,
     fs_ops::{self, EntryId},
@@ -58,8 +62,9 @@ use crate::{Workbench, workbench::Busy};
 /// How many steps are kept to undo.
 pub(super) const DEPTH: usize = 20;
 
-/// Whether file operations are recorded to undo here: where what goes to
-/// the Trash can be put back.
+/// Whether this machine's Trash gives back what goes to it, so the panel's
+/// undo commands are registered. A panel records operations to undo where
+/// its host's Trash does ([`ProjectPanel::undoes`]).
 pub(super) const fn supported() -> bool {
     fs_ops::restores_from_trash()
 }
@@ -80,7 +85,7 @@ pub(super) enum Step {
     /// Entries renamed or moved: reverted by moving each back.
     Moved(Vec<Moved>),
     /// Entries moved to the Trash: reverted by putting each back.
-    Trashed(Vec<fs_ops::Trashed>),
+    Trashed(Vec<TrashRecord>),
 }
 
 /// An entry made, at `path` under the root, and what it is.
@@ -306,7 +311,10 @@ impl Step {
         match self {
             Step::Made(made) => made.iter().map(|made| made.path.as_path()).collect(),
             Step::Moved(moved) => moved.iter().map(|moved| moved.to.as_path()).collect(),
-            Step::Trashed(trashed) => trashed.iter().map(fs_ops::Trashed::path).collect(),
+            Step::Trashed(trashed) => trashed
+                .iter()
+                .map(|trashed| trashed.path.as_path())
+                .collect(),
         }
     }
 
@@ -328,11 +336,17 @@ impl Step {
 }
 
 impl ProjectPanel {
+    /// Whether file operations are recorded to undo: where what goes to the
+    /// host's Trash can be put back.
+    fn undoes(&self) -> bool {
+        self.hosts.fs.restores_from_trash()
+    }
+
     /// Takes in what a new operation did, `step`, under the tree's
     /// (canonical) `root`; one that `changed` something, whether or not it
     /// can be undone, leaves nothing to redo.
     pub(super) fn landed_new(&mut self, root: &Path, step: Step, changed: bool) {
-        if supported() {
+        if self.undoes() {
             self.history.landed_new(root.to_owned(), step, changed);
         }
     }
@@ -354,7 +368,7 @@ impl ProjectPanel {
     /// have to wait, a toast says why and it stays; should one have been
     /// replaced since, the panel asks first.
     pub(super) fn revert(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
-        if !supported() || self.history.reverting || self.clipboard_moving() {
+        if !self.undoes() || self.history.reverting || self.clipboard_moving() {
             return;
         }
         let Some(root) = self.tree().map(|tree| tree.root_path().to_owned()) else {
@@ -556,8 +570,8 @@ impl ProjectPanel {
                 .collect(),
             Step::Trashed(trashed) => (trashed.iter())
                 .map(|trashed| {
-                    let path = trashed.path();
-                    let member = match (trashed.in_trash(), probe(path)) {
+                    let path = trashed.path.as_path();
+                    let member = match (self.hosts.fs.in_trash(trashed), probe(path)) {
                         (Ok(false), _) => {
                             let message = tr!(
                                 "workbench-project-undo-not-in-trash",
@@ -598,6 +612,7 @@ impl ProjectPanel {
             .map(|(made, _, _)| Running::start(made.path.clone()))
             .collect();
         let jobs: Vec<Made> = entries.iter().map(|(made, _, _)| made.clone()).collect();
+        let host = self.hosts.fs.clone();
         let job = cx.background_spawn({
             let running = running.clone();
             let root = root.clone();
@@ -605,9 +620,9 @@ impl ProjectPanel {
                 let _running = running;
                 (jobs.into_iter())
                     .map(|made| match probe(&made.path) {
-                        Probe::Is(now) if now == made.identity => {
-                            fs_ops::trash_recorded(&root, &[&made.path]).map_err(Untrashed::Failed)
-                        }
+                        Probe::Is(now) if now == made.identity => (host)
+                            .trash_recorded(&root, std::slice::from_ref(&made.path))
+                            .map_err(Untrashed::Failed),
                         Probe::Missing => Err(Untrashed::Gone),
                         Probe::Is(_) | Probe::Unknown => Err(Untrashed::Changed),
                     })
@@ -628,9 +643,7 @@ impl ProjectPanel {
                             Ok(trashed) => {
                                 deleted.extend(shown.map(|shown| (shown, folder)));
                                 // Only what can be put back is offered.
-                                done.extend(
-                                    (trashed.into_iter()).filter(|t| t.location().is_some()),
-                                );
+                                done.extend((trashed.into_iter()).filter(|t| t.at.is_some()));
                             }
                             Err(Untrashed::Gone) => failures.push(Failure::said(tr!(
                                 "workbench-project-undo-changed",
@@ -679,26 +692,27 @@ impl ProjectPanel {
         &mut self,
         reverting: Reverting,
         root: PathBuf,
-        trashed: Vec<fs_ops::Trashed>,
+        trashed: Vec<TrashRecord>,
         cx: &mut Context<Self>,
     ) {
         let mut done = Vec::new();
         let mut kept = Vec::new();
         let mut shown = Vec::new();
         let mut failures = Vec::new();
+        let host = self.hosts.fs.clone();
         for mut trashed in trashed {
-            match fs_ops::restore(&root, &mut trashed) {
+            match host.restore(&root, &mut trashed) {
                 Ok(path) => {
                     shown.extend(self.shown(&path, &root));
                     done.push(Made {
                         path,
-                        identity: trashed.id(),
+                        identity: trashed.id,
                     });
                 }
                 Err(error) => {
                     // Its folder gone, say, it's still in the Trash.
-                    let in_trash = !matches!(trashed.in_trash(), Ok(false));
-                    failures.push(restore_failure(trashed.path(), &error, in_trash));
+                    let in_trash = !matches!(host.in_trash(&trashed), Ok(false));
+                    failures.push(restore_failure(&trashed.path, &error, in_trash));
                     if in_trash {
                         kept.push(trashed);
                     }

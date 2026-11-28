@@ -498,8 +498,9 @@ impl Workbench {
         }
         let running = Running::start(state.buffer, cx);
         let encoding = choice.encoding;
-        let read =
-            (cx.background_executor()).spawn(async move { loader::read_with(&path, encoding) });
+        let host = self.hosts.fs.clone();
+        let read = (cx.background_executor())
+            .spawn(async move { loader::read_with_on(&*host, &path, encoding) });
         let editor = editor.downgrade();
         cx.spawn(async move |workbench, cx| {
             let read = read.await;

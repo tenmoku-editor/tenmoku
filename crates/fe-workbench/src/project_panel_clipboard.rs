@@ -27,7 +27,7 @@
 //! one toast, with why ([`ops::report_failures`]); what was pasted shows,
 //! the first selected.
 //!
-//! A copy is made off the main thread ([`fs_ops::copy_into`]), selected and
+//! A copy is made off the main thread ([`FsHost::copy_into_recorded`]), selected and
 //! announced as a duplicate is; it can be pasted again. A cut is moved much
 //! as a rename is: on this thread, refused while something acts on its old
 //! or new path ([`Workbench::busy_under`]), with its editors taking the new
@@ -48,8 +48,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use fe_host::FsHost;
 use fe_lsp::{EditTarget, FileEdits};
-use fe_project::{EntryKind, FsChange, NodeId, fs_ops};
+use fe_project::{EntryKind, FsChange, NodeId};
 use gpui::{App, AppContext as _, Context, Window};
 
 use super::{
@@ -156,10 +157,11 @@ struct Moved {
 }
 
 impl Moved {
-    /// `edits`, language servers', made to follow this move ([`moved_edits`]).
-    fn edits(&self, edits: Vec<FileEdits>) -> Vec<FileEdits> {
+    /// `edits`, language servers', made to follow this move
+    /// ([`moved_edits`]), the new path resolved on `fs`.
+    fn edits(&self, fs: &dyn FsHost, edits: Vec<FileEdits>) -> Vec<FileEdits> {
         let from_resolved = self.from_resolved.as_deref();
-        moved_edits(edits, &self.shown_from, &self.shown_to, from_resolved)
+        moved_edits(fs, edits, &self.shown_from, &self.shown_to, from_resolved)
     }
 }
 
@@ -326,12 +328,13 @@ impl ProjectPanel {
         let name = file_name(&source);
         // A rename of either waits for the copy.
         let running = [Running::start(dir.clone()), Running::start(source.clone())];
+        let host = self.hosts.fs.clone();
         let job = cx.background_spawn({
             let running = running.clone();
             let root = root.clone();
             async move {
                 let _running = running;
-                fs_ops::copy_into_recorded(&root, &source, &dir)
+                host.copy_into_recorded(&root, &source, &dir)
             }
         });
         cx.spawn_in(window, async move |panel, cx| {
@@ -377,6 +380,7 @@ impl ProjectPanel {
         let running: Vec<_> = (std::iter::once(&dir).chain(&sources))
             .map(|path| Running::start(path.clone()))
             .collect();
+        let host = self.hosts.fs.clone();
         let job = cx.background_spawn({
             let running = running.clone();
             let root = root.clone();
@@ -384,7 +388,7 @@ impl ProjectPanel {
             async move {
                 let _running = running;
                 (sources.iter())
-                    .map(|source| fs_ops::copy_into_recorded(&root, source, &dir))
+                    .map(|source| host.copy_into_recorded(&root, source, &dir))
                     .collect::<Vec<_>>()
             }
         });
@@ -431,10 +435,12 @@ impl ProjectPanel {
         root: PathBuf,
         planned: &[OsString],
     ) -> Result<Option<Move>, ops::Failure> {
-        let name = fs_ops::paste_name_besides(&root, &source, &dir, planned).map_err(|error| {
-            let message = tr!("workbench-project-move-failed", name = file_name(&source));
-            ops::Failure::error(message, &error)
-        })?;
+        let name = (self.hosts.fs)
+            .paste_name(&root, &source, &dir, planned)
+            .map_err(|error| {
+                let message = tr!("workbench-project-move-failed", name = file_name(&source));
+                ops::Failure::error(message, &error)
+            })?;
         if of == MoveOf::Drop && Some(name.as_os_str()) != source.file_name() {
             let message = tr!(
                 "workbench-project-drop-name-taken",
@@ -614,7 +620,8 @@ impl ProjectPanel {
         }
         self.land_moves(of, &root, &moved, kept);
         if moved.len() == asked {
-            let edits = (moved.iter()).fold(edits, |edits, done| done.edits(edits));
+            let fs = self.hosts.fs.clone();
+            let edits = (moved.iter()).fold(edits, |edits, done| done.edits(&*fs, edits));
             // Once the editors have taken the new paths, which the moves'
             // events have them do.
             self.apply_edits_later(edits, window, cx);
@@ -674,7 +681,7 @@ impl ProjectPanel {
         match self.move_one(moving, window, cx) {
             Ok(moved) => {
                 self.land_moves(of, &root, std::slice::from_ref(&moved), Vec::new());
-                let edits = moved.edits(edits);
+                let edits = moved.edits(&*self.hosts.fs, edits);
                 // Once the editors have taken the new paths, which the
                 // event has them do: an open file in a moved folder is
                 // found by its new one.
@@ -765,7 +772,7 @@ impl ProjectPanel {
         // Planned while every spelling of the old path still resolves.
         let moves = Workbench::plan_rename(&moving.shown_from, &moving.shown_to, window, cx);
         // By its folder: a symlink moved is the link, not what it leads to.
-        let from_resolved = by_folder(&moving.shown_from);
+        let from_resolved = by_folder(&*self.hosts.fs, &moving.shown_from);
         let expanded = self.tree().is_some_and(|tree| {
             (tree.find(&moving.from))
                 .and_then(|id| tree.row(id))
@@ -777,9 +784,10 @@ impl ProjectPanel {
         let renamed = (moving.from.parent() == Some(moving.dir.as_path()))
             .then(|| moving.name.to_str())
             .flatten();
+        let host = &self.hosts.fs;
         let moved = match renamed {
-            Some(name) => fs_ops::rename(&moving.root, &moving.from, name),
-            None => fs_ops::move_into(&moving.root, &moving.from, &moving.dir, &moving.name),
+            Some(name) => host.rename(&moving.root, &moving.from, name),
+            None => host.move_into(&moving.root, &moving.from, &moving.dir, &moving.name),
         };
         let path = match moved {
             Ok(path) => path,
@@ -950,9 +958,10 @@ impl ProjectPanel {
             return;
         }
         let seen = self.clipboard.seen;
+        let host = self.hosts.fs.clone();
         let gone = cx.background_spawn(async move {
             (look.into_iter())
-                .filter(|rel| fs_ops::exists(&root, &root.join(rel)).is_ok_and(|exists| !exists))
+                .filter(|rel| (host.exists(&root, &root.join(rel))).is_ok_and(|exists| !exists))
                 .collect::<Vec<_>>()
         });
         cx.spawn(async move |panel, cx| {
@@ -993,12 +1002,13 @@ impl ProjectPanel {
 /// and the text edits after them still name the same files, in the same
 /// order; text edits that depend on an operation follow its entry's path.
 fn moved_edits(
+    fs: &dyn FsHost,
     mut edits: Vec<FileEdits>,
     from: &Path,
     to: &Path,
     from_resolved: Option<&Path>,
 ) -> Vec<FileEdits> {
-    let to_resolved = by_folder(to);
+    let to_resolved = by_folder(fs, to);
     let moved = |path: &mut PathBuf| {
         let under = |from: &Path, to: &Path| {
             let rest = path.strip_prefix(from).ok()?;
@@ -1025,11 +1035,12 @@ fn moved_edits(
     edits
 }
 
-/// `path` with its folder resolved and its own name kept, so a symlink is
-/// the link, never what it leads to; `None` if its folder doesn't resolve.
-fn by_folder(path: &Path) -> Option<PathBuf> {
+/// `path` with its folder resolved on `fs` and its own name kept, so a
+/// symlink is the link, never what it leads to; `None` if its folder
+/// doesn't resolve.
+fn by_folder(fs: &dyn FsHost, path: &Path) -> Option<PathBuf> {
     let (folder, name) = (path.parent()?, path.file_name()?);
-    Some(dunce::canonicalize(folder).ok()?.join(name))
+    Some(fs.canonicalize(folder).ok()?.join(name))
 }
 
 /// `path`'s last component, for messages.

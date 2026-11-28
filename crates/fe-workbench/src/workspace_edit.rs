@@ -40,8 +40,9 @@
 //!   ([`EditTarget::Depends`]) take the way it went. The first entry that
 //!   fails stops the rest, and what was applied before it stays applied,
 //!   as LSP's `abort` failure handling has it. An operation is made as the
-//!   project tree makes it, through `fe_project`'s `fs_ops` under the
-//!   project's (canonical) root, refused outside it, and while
+//!   project tree makes it, through the window's
+//!   [`FsHost`](fe_host::FsHost) under the project's (canonical) root,
+//!   refused outside it, and while
 //!   [`Workbench::busy_under`] the path, as the tree's rename is. Servers
 //!   are told, as the tree tells them (`didCreateFiles` and the rest).
 //!   - **Create** makes an empty file, with the folders above it. An
@@ -84,7 +85,6 @@ use std::{
 use fe_buffer::{BufferId, Origin, ProposedChange, TransactionId, Version};
 use fe_editor::EditorModel;
 use fe_lsp::{EditTarget, FileEdits, OperationId, decode_closed};
-use fe_project::fs_ops;
 use gpui::{App, Context, Entity};
 use kiln_l10n::tr;
 
@@ -328,8 +328,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<Made, String> {
         let display = file.path.display().to_string();
+        let host = self.hosts.fs.clone();
         let root =
-            (self.root().and_then(|root| dunce::canonicalize(root).ok())).ok_or_else(|| {
+            (self.root().and_then(|root| host.canonicalize(root).ok())).ok_or_else(|| {
                 String::from(tr!(
                     "workbench-workbench-edit-outside",
                     path = display.to_string()
@@ -397,7 +398,7 @@ impl Workbench {
                     // as the tree finds files. It isn't new, so servers
                     // aren't told it was created.
                     Some(meta) if meta.is_file() => {
-                        fs_ops::open_truncated(&root, &path).map_err(|error| {
+                        host.truncate(&root, &path).map_err(|error| {
                             String::from(tr!(
                                 "workbench-workbench-edit-cant-overwrite",
                                 path = display.to_string(),
@@ -418,21 +419,23 @@ impl Workbench {
                                 ))
                             })?;
                         if existing.is_some() {
-                            fs_ops::trash(&root, &[&path]).map_err(|error| {
+                            host.trash_recorded(&root, std::slice::from_ref(&path))
+                                .map_err(|error| {
+                                    String::from(tr!(
+                                        "workbench-workbench-edit-cant-trash",
+                                        path = display.to_string(),
+                                        error = error.to_string()
+                                    ))
+                                })?;
+                        }
+                        host.create_recorded(&root, &root, name, b"", false)
+                            .map_err(|error| {
                                 String::from(tr!(
-                                    "workbench-workbench-edit-cant-trash",
+                                    "workbench-workbench-edit-cant-create",
                                     path = display.to_string(),
                                     error = error.to_string()
                                 ))
                             })?;
-                        }
-                        fs_ops::create_file(&root, &root, name).map_err(|error| {
-                            String::from(tr!(
-                                "workbench-workbench-edit-cant-create",
-                                path = display.to_string(),
-                                error = error.to_string()
-                            ))
-                        })?;
                         self.lsp_files_created(&[(file.path.clone(), false)]);
                     }
                 }
@@ -505,19 +508,20 @@ impl Workbench {
                 self.check_idle(&file.path, others, cx)?;
                 self.check_idle(&to, others, cx)?;
                 if let Some(existing) = replaced {
-                    fs_ops::trash(&root, &[&target]).map_err(|error| {
-                        String::from(tr!(
-                            "workbench-workbench-edit-cant-trash",
-                            path = to_display.to_string(),
-                            error = error.to_string()
-                        ))
-                    })?;
+                    host.trash_recorded(&root, std::slice::from_ref(&target))
+                        .map_err(|error| {
+                            String::from(tr!(
+                                "workbench-workbench-edit-cant-trash",
+                                path = to_display.to_string(),
+                                error = error.to_string()
+                            ))
+                        })?;
                     self.lsp_files_deleted(&[(to.clone(), existing.is_dir())]);
                 }
                 // Planned while every spelling of the old path still
                 // resolves.
                 let moves = self.plan_rename_here(&file.path, &to, others, cx);
-                fs_ops::rename(&root, &from, name).map_err(|error| {
+                host.rename(&root, &from, name).map_err(|error| {
                     String::from(tr!(
                         "workbench-workbench-edit-cant-rename",
                         path = display.to_string(),
@@ -558,13 +562,14 @@ impl Workbench {
                     )));
                 }
                 self.check_idle(&file.path, others, cx)?;
-                fs_ops::trash(&root, &[&path]).map_err(|error| {
-                    String::from(tr!(
-                        "workbench-workbench-edit-cant-trash",
-                        path = display.to_string(),
-                        error = error.to_string()
-                    ))
-                })?;
+                host.trash_recorded(&root, std::slice::from_ref(&path))
+                    .map_err(|error| {
+                        String::from(tr!(
+                            "workbench-workbench-edit-cant-trash",
+                            path = display.to_string(),
+                            error = error.to_string()
+                        ))
+                    })?;
                 self.lsp_files_deleted(&[(file.path.clone(), folder)]);
             }
             _ => {
@@ -697,7 +702,7 @@ impl Workbench {
                         path = display.to_string()
                     )));
                 }
-                let buffer = match loader::read(path.clone()) {
+                let buffer = match loader::read_on(&*self.hosts.fs, path.clone()) {
                     Ok(Some(buffer)) => buffer,
                     Ok(None) => {
                         return Err(String::from(tr!(

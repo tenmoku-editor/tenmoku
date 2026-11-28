@@ -10,10 +10,12 @@
 //! write is never taken for someone else's. Each step of a check holds to
 //! the buffer's stamp as the check started: if a save or a reload moved it
 //! meanwhile, what the step found is stale, and the check starts over.
+//!
+//! Files are stat'd, read and resolved through the window's
+//! [`FsHost`], so a remote window's follow its host's disk.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs::File,
     io,
     path::{Path, PathBuf},
     rc::Rc,
@@ -22,6 +24,7 @@ use std::{
 
 use fe_buffer::{Buffer, BufferId, DecodedFile, DiskStamp, Text, local_history::Reason};
 use fe_gpui::{EditorView, pane_item::file_name};
+use fe_host::{FsHost, LocalFs};
 use fe_project::FsChange;
 use gpui::{AppContext as _, Context, Entity, EntityId, PromptLevel, Subscription, Window};
 use kiln_l10n::tr;
@@ -148,7 +151,8 @@ impl Workbench {
         if editors.is_empty() || changed.is_empty() {
             return;
         }
-        let matching = cx.background_spawn(async move { matching(editors, changed) });
+        let host = self.hosts.fs.clone();
+        let matching = cx.background_spawn(async move { matching(&*host, editors, changed) });
         cx.spawn_in(window, async move |workbench, cx| {
             let (resolved, matched) = matching.await;
             workbench
@@ -235,8 +239,10 @@ impl Workbench {
             (test.job(false, cx), test.job(true, cx))
         };
         let stat_path = path.clone();
+        let host = self.hosts.fs.clone();
+        let read_host = host.clone();
         let stat = cx.background_spawn(async move {
-            let stat = DiskStamp::of(stat_path);
+            let stat = (host.stat(&stat_path)).map(|stat| stat.map(|stat| stat.stamp));
             #[cfg(test)]
             {
                 stat_ran();
@@ -254,7 +260,8 @@ impl Workbench {
             };
             let read = cx
                 .background_spawn(async move {
-                    let read = File::open(path).and_then(Buffer::read_file);
+                    let read = (read_host.read(&path))
+                        .and_then(|(bytes, stamp)| Ok((Buffer::read_bytes(&bytes)?, stamp)));
                     #[cfg(test)]
                     {
                         read_ran();
@@ -559,10 +566,11 @@ fn same_text(a: &Text, b: &Text) -> bool {
     }
 }
 
-/// Off the main thread: resolves each editor's path, where it's not cached,
-/// and each changed path, and returns the editors resolved, with those
-/// whose files `changed` names, as given or resolved.
+/// Off the main thread: resolves each editor's path on `fs`, where it's not
+/// cached, and each changed path, and returns the editors resolved, with
+/// those whose files `changed` names, as given or resolved.
 fn matching(
+    fs: &dyn FsHost,
     editors: Vec<(EntityId, PathBuf, Option<PathBuf>)>,
     changed: Vec<PathBuf>,
 ) -> (Vec<(EntityId, PathBuf, PathBuf)>, HashSet<EntityId>) {
@@ -570,7 +578,7 @@ fn matching(
     let editors: Vec<(EntityId, PathBuf, PathBuf)> = (editors.into_iter())
         .map(|(editor, path, cached)| {
             let canonical = cached.unwrap_or_else(|| {
-                let canonical = canonicalize(&path);
+                let canonical = canonicalize_on(fs, &path);
                 resolved.push((editor, path.clone(), canonical.clone()));
                 canonical
             });
@@ -578,7 +586,7 @@ fn matching(
         })
         .collect();
     let changed: HashSet<PathBuf> = (changed.into_iter())
-        .flat_map(|path| [canonicalize(&path), path])
+        .flat_map(|path| [canonicalize_on(fs, &path), path])
         .collect();
     let matched = (editors.into_iter())
         .filter(|(_, path, canonical)| changed.contains(path) || changed.contains(canonical))
@@ -587,13 +595,19 @@ fn matching(
     (resolved, matched)
 }
 
-/// `path` with its symlinks resolved; for a missing file, its directory's.
+/// `path` with its symlinks resolved, on this machine; for a missing file,
+/// its directory's.
 pub(crate) fn canonicalize(path: &Path) -> PathBuf {
-    if let Ok(canonical) = dunce::canonicalize(path) {
+    canonicalize_on(&LocalFs, path)
+}
+
+/// [`canonicalize`], resolved on `fs`.
+fn canonicalize_on(fs: &dyn FsHost, path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs.canonicalize(path) {
         return canonical;
     }
     match (path.parent(), path.file_name()) {
-        (Some(dir), Some(name)) => match dunce::canonicalize(dir) {
+        (Some(dir), Some(name)) => match fs.canonicalize(dir) {
             Ok(dir) => dir.join(name),
             Err(_) => path.to_owned(),
         },

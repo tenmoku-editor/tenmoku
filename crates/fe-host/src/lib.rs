@@ -235,6 +235,67 @@ pub struct DirEntry {
     pub kind: FileKind,
 }
 
+/// The project folder a project-wide replace works beneath (fe-workbench's
+/// `search_replace`): the path it was given, that path resolved, and the
+/// folder's device and inode (on Windows, its volume's serial number and
+/// file index), as they were when [`FsHost::beneath`] took them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Beneath {
+    pub root: PathBuf,
+    pub resolved: PathBuf,
+    pub id: (u64, u64),
+}
+
+/// Why a file beneath a [`Beneath`] folder was left as it was, for the
+/// caller to word.
+#[derive(Debug)]
+pub enum BeneathRefused {
+    /// The path isn't a file's beneath the folder.
+    Outside,
+    /// The folder isn't the one taken: it, or a folder above it, was moved
+    /// or swapped.
+    Moved,
+    /// Nothing is at the path.
+    Gone,
+    /// A folder on the way is a symlink, or isn't a folder, or the folder
+    /// the file is in was swapped during the write.
+    LeftProject,
+    /// What's at the path isn't a regular file.
+    NotRegular,
+    /// The file isn't the one read.
+    Changed,
+    /// It couldn't be read.
+    Unreadable(io::Error),
+    /// It couldn't be written.
+    NotSaved(io::Error),
+    /// The host has no such operation.
+    Unsupported,
+}
+
+/// How [`FsHost::open_read`] finds the file it opens: as each reader of a
+/// search's matches found it before there was a host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenRead {
+    /// The path, symlinks followed.
+    Follow,
+    /// The regular file at the path itself, not one a symlink there leads
+    /// to; refused if it isn't a regular file.
+    NoFollow,
+    /// The regular file at the path, a search's of this root (absolute
+    /// under it as given, or the root itself), reached from the root
+    /// resolved without following a symlink; refused if it isn't a regular
+    /// file.
+    Beneath(PathBuf),
+}
+
+/// A file open for reads at offsets, from [`FsHost::open_read`]: each read
+/// is of the one file opened, whatever is at its path since.
+pub trait ReadAt: Send {
+    /// Reads into `buf` from byte `offset`: how many bytes were read, 0 at
+    /// the end.
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
+}
+
 /// A host's files. Every call blocks, so run it off the UI thread.
 pub trait FsHost: Send + Sync {
     /// The file at `path` and its stamp, taken from the open file before
@@ -254,6 +315,15 @@ pub trait FsHost: Send + Sync {
 
     /// What is at `path`, symlinks followed; `None` when nothing is.
     fn stat(&self, path: &Path) -> io::Result<Option<Stat>>;
+
+    /// The file at `path`, found as `how` says, open to read parts of: a
+    /// search's matching lines, read again. A host that has no such call
+    /// fails with `Unsupported`, as [`LocalFs`] does; its local impl is
+    /// the workbench's, which opened them so before.
+    fn open_read(&self, path: &Path, how: &OpenRead) -> io::Result<Box<dyn ReadAt>> {
+        let _ = (path, how);
+        Err(tree::unsupported())
+    }
 
     /// The entries of the directory at `path`, in no order.
     fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>>;
@@ -389,22 +459,68 @@ pub trait FsHost: Send + Sync {
         let _ = (root, path);
         Err(tree::unsupported())
     }
+
+    // A project-wide replace's reads and writes of files not open, beneath
+    // the folder it searched: opened from that folder a component at a
+    // time, following no symlink and waiting on no FIFO, the folder itself
+    // reached from the file system's root so and checked to be the one
+    // [`FsHost::beneath`] took. Their local impl is fe-workbench's
+    // `search_replace`, today's code, which the workbench's local hosts
+    // have; a host that has none of them fails each, as [`LocalFs`] does.
+
+    /// The folder at `root`, for the calls below: `root` resolved, and what
+    /// the folder is now.
+    fn beneath(&self, root: &Path) -> io::Result<Beneath> {
+        let _ = root;
+        Err(tree::unsupported())
+    }
+
+    /// Whether `rel`, relative to `beneath`'s folder, is still a regular
+    /// file beneath it.
+    fn check_beneath(&self, beneath: &Beneath, rel: &Path) -> Result<(), BeneathRefused> {
+        let _ = (beneath, rel);
+        Err(BeneathRefused::Unsupported)
+    }
+
+    /// The regular file at `rel` beneath `beneath`'s folder and its stamp,
+    /// taken from the open file before reading.
+    fn read_beneath(
+        &self,
+        beneath: &Beneath,
+        rel: &Path,
+    ) -> Result<(Vec<u8>, DiskStamp), BeneathRefused> {
+        let _ = (beneath, rel);
+        Err(BeneathRefused::Unsupported)
+    }
+
+    /// Replaces the file at `rel` beneath `beneath`'s folder with `bytes`,
+    /// as a save does (a new file beside it, written, synced and given its
+    /// permissions, renamed over it), through the folder opened beneath the
+    /// project, so it writes there or nowhere. The file must still be the
+    /// one with stamp `read`, and right before the rename the folder still
+    /// the one beneath the project at that path; else nothing is written.
+    /// Returns the new file's stamp.
+    fn write_beneath(
+        &self,
+        beneath: &Beneath,
+        rel: &Path,
+        bytes: &[u8],
+        read: DiskStamp,
+    ) -> Result<DiskStamp, BeneathRefused> {
+        let _ = (beneath, rel, bytes, read);
+        Err(BeneathRefused::Unsupported)
+    }
 }
 
 /// The hosts a window works through, one per trait (D § 5): today's code
-/// for a local window. Cheap to clone.
+/// for a local window, whose set is fe-project's `local_hosts`, since the
+/// tree's operations, the watch and the search are fe-project's. Cheap to
+/// clone.
 #[derive(Clone)]
 pub struct HostSet {
     pub fs: Arc<dyn FsHost>,
-}
-
-impl HostSet {
-    /// This machine's hosts.
-    pub fn local() -> Self {
-        HostSet {
-            fs: Arc::new(LocalFs),
-        }
-    }
+    pub watch: Arc<dyn WatchHost>,
+    pub search: Arc<dyn SearchHost>,
 }
 
 impl fmt::Debug for HostSet {
