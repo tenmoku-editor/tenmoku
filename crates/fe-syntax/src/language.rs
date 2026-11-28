@@ -537,6 +537,7 @@ const DEFS: &[Def] = &[
                 tree_sitter_javascript::HIGHLIGHT_QUERY,
                 tree_sitter_typescript::HIGHLIGHTS_QUERY,
                 include_str!("../queries/javascript.scm"),
+                include_str!("../queries/typescript.scm"),
             ]
         },
         earlier_patterns_win: false,
@@ -556,6 +557,7 @@ const DEFS: &[Def] = &[
                 tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
                 tree_sitter_typescript::HIGHLIGHTS_QUERY,
                 include_str!("../queries/javascript.scm"),
+                include_str!("../queries/typescript.scm"),
             ]
         },
         earlier_patterns_win: false,
@@ -741,6 +743,7 @@ const DEFS: &[Def] = &[
             &[
                 tree_sitter_c::HIGHLIGHT_QUERY,
                 tree_sitter_cpp::HIGHLIGHT_QUERY,
+                include_str!("../queries/cpp.scm"),
             ]
         },
         earlier_patterns_win: false,

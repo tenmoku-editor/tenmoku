@@ -5,3 +5,12 @@
 
 (initializer_pair
   designator: (field_designator (field_identifier) @property))
+
+; Every operator token is an `operator`: the crate's query captures only
+; some. The conditional's `?` and `:` are operators only there; other `:`,
+; `...` and `::` keep their highlights.
+[
+  "!" "%" "%=" "&=" "*=" "/" "/=" "<<" "<<=" "<=" ">=" ">>" ">>=" "^" "^="
+  "|" "|=" "~"
+] @operator
+(conditional_expression ["?" ":"] @operator)

@@ -23,3 +23,7 @@
 ; A name that labels a value is a property: a call's keyword argument. A
 ; definition's `default_parameter` keeps its parameter highlight.
 (keyword_argument name: (identifier) @property)
+
+; Every operator token is an `operator`: the crate's query lists all but
+; matrix multiplication's `@`. A decorator's `@` keeps its highlight.
+(binary_operator "@" @operator)

@@ -1776,11 +1776,14 @@ fn swift_extension_is_as_built_in() {
 #[cfg(feature = "cpp")]
 #[test]
 fn cpp_extension_is_as_built_in() {
+    // Read at run time, not `include_str!`: this file builds against pre-fix code, which has no cpp.scm.
+    let extra = read(&repository().join("crates/fe-syntax/queries/cpp.scm"));
     assert_as_built_in(
         "cpp",
         &[
             tree_sitter_c::HIGHLIGHT_QUERY,
             tree_sitter_cpp::HIGHLIGHT_QUERY,
+            &extra,
         ],
         Some(include_str!("../queries/cpp-injections.scm")),
     );

@@ -15,3 +15,11 @@
 (pair
   key: (property_identifier) @function.method
   value: [(function_expression) (arrow_function)])
+
+; Every operator token is an `operator`: the crate's query lists all but the
+; ternary's `?` and `:` and spread and rest `...`, which are operators only
+; here. TypeScript's optional `?`, `?:` and type annotation `:` are type
+; syntax and stay uncaptured.
+(ternary_expression ["?" ":"] @operator)
+(spread_element "..." @operator)
+(rest_pattern "..." @operator)

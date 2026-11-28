@@ -17,3 +17,7 @@
 
 (keyed_element
   key: (literal_element (identifier) @property))
+
+; Every operator token is an `operator`: the crate's query lists all but
+; bit clear, `&^` and `&^=`.
+["&^" "&^="] @operator
