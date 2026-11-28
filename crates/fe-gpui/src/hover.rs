@@ -179,6 +179,9 @@ struct Current {
     hovered: Hovered,
     /// Its top-left corner, in window coordinates.
     at: Point<Pixels>,
+    /// Where a frame last drew this card's top-left corner, after fitting
+    /// it to the window; `None` until one has.
+    drawn_at: Rc<Cell<Option<Point<Pixels>>>>,
     /// Whether the delay is up (at once, at the caret).
     shown: bool,
     /// The provider's answer, once it has come.
@@ -1008,6 +1011,7 @@ impl EditorView {
         self.popover.current = Some(Current {
             hovered,
             at,
+            drawn_at: Rc::default(),
             shown: shown || delay.is_none(),
             content,
             card: None,
@@ -1190,8 +1194,6 @@ impl EditorView {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        // Where the last frame drew it, for a card that mustn't move.
-        let drawn_at = self.popover.bounds.get().map(|bounds| bounds.origin);
         self.popover.bounds.set(None);
         #[cfg(test)]
         {
@@ -1219,7 +1221,7 @@ impl EditorView {
         let current = self.popover.current.as_ref()?;
         // Once it's asked for the callers it stays where it was drawn: the
         // count arriving, or not, doesn't change where the window fits it.
-        let at = match drawn_at {
+        let at = match current.drawn_at.get() {
             Some(origin) if current.callers_asked => origin,
             _ => current.at,
         };
@@ -1419,8 +1421,13 @@ impl EditorView {
             .child(content)
             .children(footer);
         let bounds = self.popover.bounds.clone();
+        let origin = current.drawn_at.clone();
         let drawn = div()
-            .on_children_prepainted(move |drawn, _, _| bounds.set(drawn.first().copied()))
+            .on_children_prepainted(move |drawn, _, _| {
+                let drawn = drawn.first().copied();
+                bounds.set(drawn);
+                origin.set(drawn.map(|bounds| bounds.origin));
+            })
             .child(popover);
         Some(
             anchored()
@@ -1977,7 +1984,9 @@ mod host_popover_tests {
     };
 
     use super::HOVER_DELAY;
-    use crate::{EditorTheme, EditorView, HoverContent, HoverFuture, HoverProvider, init};
+    use crate::{
+        CallerCountFuture, EditorTheme, EditorView, HoverContent, HoverFuture, HoverProvider, init,
+    };
 
     const TEXT: &str = "one\ntwo\nthree\n";
 
@@ -2142,5 +2151,55 @@ mod host_popover_tests {
         // The caret moving hides it.
         view.update(cx, |view, cx| view.select_and_reveal(4..4, cx));
         assert_eq!(shown(&view, cx), None);
+    }
+
+    /// A provider that answers every hover and never counts the callers.
+    struct Counting;
+
+    impl HoverProvider for Counting {
+        fn hover(&self, _: fe_buffer::BufferId, _: fe_buffer::Version, _: usize) -> HoverFuture {
+            Box::pin(async { Some(content("Hi")) })
+        }
+
+        fn caller_count(
+            &self,
+            _: fe_buffer::BufferId,
+            _: fe_buffer::Version,
+            _: usize,
+        ) -> CallerCountFuture {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// A card that has asked for its callers stays where it was drawn, but
+    /// one replacing it before any frame without a card is placed at its
+    /// own caret.
+    #[gpui::test]
+    fn a_replacing_card_is_placed_at_its_own_caret(cx: &mut TestAppContext) {
+        let (view, cx) = editor(cx);
+        view.update(cx, |view, cx| {
+            view.set_hover_provider(Some(Rc::new(Counting)));
+            view.show_hover(cx);
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("hover-popover").expect("the card");
+
+        // The next one answers within the update that opens it, so that no
+        // frame comes between the two cards.
+        let caret = view.update(cx, |view, cx| {
+            let offset = TEXT.find("three").expect("row 2");
+            view.select_and_reveal(offset..offset, cx);
+            view.show_hover(cx);
+            let current = view.popover.current.as_mut().expect("waiting");
+            current.content = Some(content("Hi"));
+            current.callers_pending = true;
+            current.callers_asked = true;
+            let layout = view.layout.as_mut().expect("drawn");
+            layout.caret_bounds(offset).expect("in the frame")
+        });
+        cx.run_until_parked();
+        let second = cx.debug_bounds("hover-popover").expect("the card");
+        assert_ne!(second.origin, first.origin);
+        assert_eq!(second.origin, point(caret.left(), caret.bottom()));
     }
 }

@@ -148,38 +148,40 @@ fn stays_put_at_the_edge(cx: &mut TestAppContext, width: f32, height: f32, none:
     let (mut s, editor) = setup(cx, true);
     s.cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
     s.draw();
-    if none {
-        // A symbol with no call hierarchy item: the count is none.
-        s.fake
-            .set_reply(PREPARE, Scripted::now(Reply::Result(json!([]))));
-    } else {
-        s.fake.set_reply(
-            INCOMING,
-            Scripted {
-                reply: Reply::Result(callers(&s, 2)),
-                delay: Duration::from_secs(1),
-            },
-        );
-    }
+    // A symbol with no call hierarchy item has no count. Either way the
+    // answer that settles it comes late.
+    let (method, reply) = match none {
+        true => (PREPARE, json!([])),
+        false => (INCOMING, callers(&s, 2)),
+    };
+    s.fake.set_reply(
+        method,
+        Scripted {
+            reply: Reply::Result(reply),
+            delay: Duration::from_secs(1),
+        },
+    );
     show(&mut s);
     s.until("the hover", |s| {
         editor
             .read_with(&s.cx, |view, _| view.popover_text())
             .is_some()
     });
-    s.draw();
+    s.until("the delayed request", |s| {
+        s.draw();
+        requests(s, method) == 1
+    });
+    // The card holds the footer's room for the count.
+    assert!(s.cx.debug_bounds("hover-card-footer").is_some());
     let before = s.cx.debug_bounds("hover-popover").expect("the card");
+    s.clock.wait_for_sleep(Duration::from_secs(1));
+    s.clock.advance(Duration::from_secs(1));
     if none {
         s.until("the footer to go", |s| {
             s.draw();
-            !footer(s, &editor)
-                .iter()
-                .any(|text| text.contains("caller"))
-                && requests(s, PREPARE) == 1
+            s.cx.debug_bounds("hover-card-footer").is_none()
         });
     } else {
-        s.clock.wait_for_sleep(Duration::from_secs(1));
-        s.clock.advance(Duration::from_secs(1));
         s.until("the count", |s| {
             footer(s, &editor).contains(&callers_text(2, "2"))
         });
