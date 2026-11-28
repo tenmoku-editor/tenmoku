@@ -5,8 +5,8 @@
 //! none and asks for none.
 //!
 //! Each buffer has one [`DecorationSet`] of `Foreground` decorations (and
-//! `SyntaxUnderline` ones for the `mutable` modifier, `Strikethrough` ones
-//! for `deprecated`), shared
+//! `SyntaxUnderline` ones for the `mutable` and `modification` modifiers,
+//! `Strikethrough` ones for `deprecated`), shared
 //! by its editors. An answer lands only for the buffer's current version; the
 //! decorations already shown follow edits until the next answer.
 
@@ -15,7 +15,7 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Duration
 use fe_buffer::{BufferId, Version};
 use fe_editor::decorations::{Decoration, DecorationKind, DecorationSet, ProviderId, Tint};
 use fe_gpui::EditorView;
-use fe_lsp::{Feature, LspError, SemanticTokens, ServerId};
+use fe_lsp::{Feature, LspError, LspManager, SemanticTokens, ServerId};
 use gpui::{App, Context, Entity, EntityId, Task};
 
 use crate::Workbench;
@@ -120,6 +120,45 @@ pub(super) fn highlight_name<M: AsRef<str>>(
     })
 }
 
+/// JetBrains' kotlin-lsp, whose `readonly` marks a `val`, not a constant.
+const KOTLIN_LSP: &str = "kotlin-lsp";
+
+/// As [`highlight_name`], for a token from the server named `server`.
+///
+/// kotlin-lsp marks every `val` `readonly` and every `var` `modification`,
+/// for locals, parameters, properties and Java fields alike
+/// (`LSKotlinSemanticTokensProvider`: `symbol.isVal -> READONLY else ->
+/// MODIFICATION`). Its `readonly` therefore says "never reassigned", not
+/// "constant": an ordinary `val` local stays a variable, and a constant is
+/// only a `static` member it doesn't also mark `modification`. The provider
+/// sends nothing that tells a `const val` from a `val`, so a non-static one
+/// stays a variable too. Every other server keeps today's mapping, where
+/// `readonly` or `static` on a variable is a constant.
+pub(super) fn highlight_name_on<M: AsRef<str>>(
+    server: Option<&str>,
+    token_type: &str,
+    modifiers: &[M],
+) -> Option<&'static str> {
+    let name = highlight_name(token_type, modifiers);
+    if server != Some(KOTLIN_LSP) || token_type != "variable" || name != Some("constant") {
+        return name;
+    }
+    let has = |want: &str| modifiers.iter().any(|m| m.as_ref() == want);
+    if has("static") && !has("modification") {
+        name
+    } else {
+        Some("variable")
+    }
+}
+
+/// The name of the server `buffer`'s tokens come from, as its spec names
+/// it: the instance `server` among the document's configured servers.
+fn provider_name(manager: &LspManager, buffer: BufferId, server: ServerId) -> Option<String> {
+    (manager.route_servers(buffer).into_iter())
+        .find(|route| route.placed == Some(server))
+        .map(|route| route.name)
+}
+
 struct Slot {
     set: Rc<RefCell<DecorationSet>>,
     /// Each editor of the buffer, with its registration of `set`.
@@ -162,8 +201,9 @@ impl Workbench {
     /// run by [`Self::sync_lsp`] after each draw.
     pub(super) fn sync_semantic_tokens(&mut self, cx: &mut Context<Self>) {
         let on = self.lsp.semantic_highlighting_on.get();
+        let manager = self.lsp.manager.clone();
         let mut wanted: HashMap<BufferId, (ServerId, Vec<Entity<EditorView>>)> = HashMap::new();
-        if on && let Some(manager) = self.lsp.manager.clone() {
+        if on && let Some(manager) = manager.clone() {
             for editor in self.open_editors(cx) {
                 let buffer = editor.read(cx).model().buffer().id();
                 // The provider (§5): one server's tokens, whose legend they're
@@ -227,7 +267,9 @@ impl Workbench {
                 slot.editors
                     .insert(editor.entity_id(), (editor.clone(), id));
             }
-            Self::check_keys(slot, cx);
+            let name = (manager.as_ref())
+                .and_then(|manager| provider_name(&super::lock(manager), buffer, slot.server));
+            Self::check_keys(slot, name.as_deref(), cx);
             let version = editors[0].read(cx).model().snapshot().version();
             if slot.seen == Some(version) {
                 continue;
@@ -308,6 +350,7 @@ impl Workbench {
         if !self.lsp.semantic_highlighting_on.get() {
             return;
         }
+        let manager = self.lsp.manager.clone();
         let Some(slot) = self.lsp.semantic_tokens.slots.get_mut(&buffer) else {
             return;
         };
@@ -350,7 +393,9 @@ impl Workbench {
             return;
         }
         slot.slow_logged = false;
-        let (items, checked) = decorations(&tokens, &slot.editors, version, cx);
+        let name = (manager.as_ref())
+            .and_then(|manager| provider_name(&super::lock(manager), buffer, slot.server));
+        let (items, checked) = decorations(&tokens, &slot.editors, version, name.as_deref(), cx);
         slot.keys_unchecked = (!checked).then(|| (version, tokens.clone()));
         slot.previous = Some(tokens);
         slot.set.borrow_mut().apply(&snapshot, version, items);
@@ -362,7 +407,7 @@ impl Workbench {
     /// Shows `slot`'s tokens again if they landed before the grammar had
     /// parsed their version and it now has, so keys leave `property`. An
     /// edit since drops them: the answer for the new version checks keys.
-    fn check_keys(slot: &mut Slot, cx: &mut Context<Self>) {
+    fn check_keys(slot: &mut Slot, server: Option<&str>, cx: &mut Context<Self>) {
         let Some((version, tokens)) = &slot.keys_unchecked else {
             return;
         };
@@ -375,7 +420,7 @@ impl Workbench {
             slot.keys_unchecked = None;
             return;
         }
-        let (items, checked) = decorations(tokens, &slot.editors, version, cx);
+        let (items, checked) = decorations(tokens, &slot.editors, version, server, cx);
         if !checked {
             return;
         }
@@ -399,6 +444,7 @@ fn decorations(
     tokens: &SemanticTokens,
     editors: &HashMap<EntityId, (Entity<EditorView>, ProviderId)>,
     version: Version,
+    server: Option<&str>,
     cx: &App,
 ) -> (Vec<Decoration>, bool) {
     let views = || editors.values().map(|(editor, _)| editor.read(cx));
@@ -412,7 +458,7 @@ fn decorations(
     let mut checked = true;
     let mut items: Vec<Decoration> = Vec::new();
     for token in &tokens.tokens {
-        let name = highlight_name(&token.token_type, &token.modifiers);
+        let name = highlight_name_on(server, &token.token_type, &token.modifiers);
         let property = name == Some("property");
         checked &= !property || ready;
         let key =
@@ -434,14 +480,21 @@ fn decorations(
 /// `mutable`, in the token's own colour (none maps to the foreground), and a
 /// line through what a server marks `deprecated`, in the colour the text is
 /// drawn in.
+///
+/// A token that holds a value (a variable, a parameter or a property) and is
+/// marked `modification` is underlined the same way, so kotlin-lsp's `var`
+/// is drawn like a Rust `mut`: it marks every one, not only its write sites.
+/// A server that sends `modification` at write sites alone will underline
+/// those sites, which is accepted.
 pub(super) fn modifier_marks<M: AsRef<str>>(
     range: std::ops::Range<usize>,
     name: Option<&str>,
     modifiers: &[M],
 ) -> Vec<Decoration> {
     let has = |name: &str| modifiers.iter().any(|m| m.as_ref() == name);
+    let holds_value = matches!(name, Some("variable" | "variable.parameter" | "property"));
     let mut marks = Vec::new();
-    if has("mutable") {
+    if has("mutable") || (holds_value && has("modification")) {
         let kind = DecorationKind::SyntaxUnderline(Arc::from(name.unwrap_or("")));
         marks.push(Decoration::new(range.clone(), kind, Tint::Muted));
     }
