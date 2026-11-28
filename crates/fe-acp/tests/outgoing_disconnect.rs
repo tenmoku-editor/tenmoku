@@ -4,18 +4,22 @@
 //! The connection driver runs on its own thread and the caller on another,
 //! so a request or a `session/cancel` can fail on the outgoing channel
 //! before the SDK has closed its task queue or published the termination.
-//! The fake agent and transport are copied in miniature from
+//! The wait for that teardown yields, so it can share one executor with the
+//! connection and the caller's other work (T768). The fake agent and transport are copied in miniature from
 //! `tests/client.rs`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, Client};
 use fe_acp::schema::{
-    AgentCapabilities, ContentBlock, InitializeRequest, InitializeResponse, NewSessionRequest,
-    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
-    RequestPermissionRequest, StopReason, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    AgentCapabilities, ContentBlock, InitializeRequest, InitializeResponse, LoadSessionRequest,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
+    PromptResponse, RequestPermissionRequest, StopReason, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind,
 };
 use fe_acp::{AcpClient, Channel, Error, ErrorCode, Incoming, is_disconnect};
 use futures::channel::oneshot;
@@ -31,16 +35,23 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 enum Behaviour {
     /// Answers `session/new` with a JSON-RPC error.
     Refuses,
-    /// Answers `session/new` with an internal error whose data is shaped
-    /// like the SDK's own local channel failure.
+    /// Answers `session/new` and `session/load` with an internal error whose
+    /// data is shaped like the SDK's own local channel failure.
     RefusesLikeTheSdk(&'static str),
     /// Asks a permission request on every prompt and never answers it.
     Asks,
 }
 
 /// The fake agent, served until `exit` fires or its peer goes away. Ending
-/// drops its end of the transport.
-async fn fake_agent(channel: Channel, behaviour: Behaviour, exit: oneshot::Receiver<()>) {
+/// drops its end of the transport. `refused` is set once it has answered
+/// with a [`Behaviour::RefusesLikeTheSdk`] error.
+async fn fake_agent(
+    channel: Channel,
+    behaviour: Behaviour,
+    exit: oneshot::Receiver<()>,
+    refused: Arc<AtomicBool>,
+) {
+    let load_refused = refused.clone();
     let served = Agent
         .v1()
         .name("fake-agent")
@@ -56,12 +67,23 @@ async fn fake_agent(channel: Channel, behaviour: Behaviour, exit: oneshot::Recei
         .on_receive_request(
             async move |_request: NewSessionRequest, responder, _cx| {
                 if let Behaviour::RefusesLikeTheSdk(data) = behaviour {
+                    refused.store(true, Ordering::SeqCst);
                     return responder.respond_with_error(Error::internal_error().data(data));
                 }
                 if behaviour == Behaviour::Refuses {
                     return responder.respond_with_error(Error::invalid_params().data("no"));
                 }
                 responder.respond(NewSessionResponse::new(SESSION))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_request: LoadSessionRequest, responder, _cx| {
+                if let Behaviour::RefusesLikeTheSdk(data) = behaviour {
+                    load_refused.store(true, Ordering::SeqCst);
+                    return responder.respond_with_error(Error::internal_error().data(data));
+                }
+                responder.respond_with_error(Error::method_not_found())
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -126,7 +148,7 @@ fn live(behaviour: Behaviour) -> Live {
     });
     let (exit_tx, exit_rx) = oneshot::channel();
     let agent = thread::spawn(move || {
-        async_io::block_on(fake_agent(agent_end, behaviour, exit_rx));
+        async_io::block_on(fake_agent(agent_end, behaviour, exit_rx, Arc::default()));
     });
     Live {
         client,
@@ -276,5 +298,60 @@ fn a_live_agents_internal_error_shaped_like_a_channel_failure_is_not_a_disconnec
         assert_eq!(error.data, Some(json!(data)), "returned unchanged");
         assert!(!is_disconnect(&error), "{error:?}");
         live.finish();
+    }
+}
+
+/// The calls whose errors are normalized after an await.
+#[derive(Debug, Clone, Copy)]
+enum Call {
+    /// A request sent and awaited in one.
+    Request,
+    /// A request sent at once, its response awaited later.
+    Started,
+}
+
+#[test]
+fn unrelated_work_progresses_during_the_grace_period() {
+    for call in [Call::Request, Call::Started] {
+        // The connection, the agent, the caller and the other work all share
+        // this thread.
+        let (client_end, agent_end) = Channel::duplex();
+        let (client, _incoming, driver) = fe_acp::connect(client_end);
+        let refused = Arc::new(AtomicBool::new(false));
+        let (_exit_tx, exit_rx) = oneshot::channel();
+        let agent = fake_agent(
+            agent_end,
+            Behaviour::RefusesLikeTheSdk("send failed because receiver is gone"),
+            exit_rx,
+            refused.clone(),
+        );
+        let caller = async {
+            client.initialize().await.expect("initialize");
+            match call {
+                Call::Request => client.new_session("/work", None).await.map(drop),
+                Call::Started => client
+                    .start_load_session(SESSION, "/work", None, |_| {})
+                    .expect("session/load sent")
+                    .await
+                    .map(drop),
+            }
+        };
+        // Once the agent has refused, this ticks on for a while and then
+        // ends the connection: only if it runs during the grace period does
+        // the caller see the connection end.
+        let other_work = async {
+            let mut ticks = 0;
+            while ticks < 10 {
+                async_io::Timer::after(Duration::from_millis(5)).await;
+                ticks += i32::from(refused.load(Ordering::SeqCst));
+            }
+            client.shutdown();
+        };
+
+        // All four end once the connection is shut down.
+        let (result, ..) =
+            block_on_within(futures::future::join4(caller, driver, agent, other_work));
+        let error = result.expect_err("the agent refuses");
+        assert!(is_disconnect(&error), "{call:?}: {error:?}");
     }
 }

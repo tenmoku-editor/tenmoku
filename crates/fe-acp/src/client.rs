@@ -429,12 +429,15 @@ impl AcpClient {
                 let _ = response_tx.send(response);
                 future::ready(Ok(()))
             })
-            .map_err(|error| normalized(&connection, method, error))?;
+            // Only the callback's registration fails here, on a closed task
+            // queue: the connection is already ending, so there is nothing
+            // to wait for.
+            .map_err(|error| normalized_now(&connection, method, error))?;
         Ok(async move {
             match response_rx.await {
                 Ok(Ok(response)) => Ok(response),
                 // A publication failure reaches the callback too.
-                Ok(Err(error)) => Err(normalized(&connection, method, error)),
+                Ok(Err(error)) => Err(normalized(&connection, method, error).await),
                 Err(_) => Err(disconnected(method)),
             }
         })
@@ -474,7 +477,9 @@ impl AcpClient {
                 .send_notification(CancelNotification::new(session_id.clone()))
         });
         match (sent, connection) {
-            (Err(error), Ok(connection)) => Err(normalized(&connection, "session/cancel", error)),
+            (Err(error), Ok(connection)) => {
+                Err(normalized(&connection, "session/cancel", error).await)
+            }
             (sent, _) => sent,
         }
     }
@@ -524,8 +529,10 @@ impl AcpClient {
     async fn request<R: JsonRpcRequest>(&self, request: R) -> Result<R::Response> {
         let connection = self.connection().await?;
         let method = request.method().to_owned();
-        (connection.send_request(request).block_task().await)
-            .map_err(|error| normalized(&connection, &method, error))
+        match connection.send_request(request).block_task().await {
+            Ok(response) => Ok(response),
+            Err(error) => Err(normalized(&connection, &method, error).await),
+        }
     }
 }
 
@@ -554,12 +561,18 @@ fn ending(connection: &ConnectionTo<Agent>) -> bool {
 /// `error`, from sending `method` or from its response, as a disconnect
 /// when it is one or the connection is ending: the SDK's local failures
 /// while it tears down (a closed task or outgoing queue) carry no mark of
-/// their own.
-fn normalized(connection: &ConnectionTo<Agent>, method: &str, error: Error) -> Error {
-    if is_disconnect(&error)
-        || ending(connection)
-        || (is_local_channel_failure(&error) && ends_soon(connection))
-    {
+/// their own. A channel-shaped one is given [`LOCAL_FAILURE_GRACE`] for
+/// the connection to be seen ending, yielding to the executor meanwhile.
+async fn normalized(connection: &ConnectionTo<Agent>, method: &str, error: Error) -> Error {
+    if is_local_channel_failure(&error) && ends_soon(connection).await {
+        return disconnected(method);
+    }
+    normalized_now(connection, method, error)
+}
+
+/// [`normalized`] by what is known now, without waiting.
+fn normalized_now(connection: &ConnectionTo<Agent>, method: &str, error: Error) -> Error {
+    if is_disconnect(&error) || ending(connection) {
         disconnected(method)
     } else {
         error
@@ -587,7 +600,10 @@ const LOCAL_FAILURE_GRACE: Duration = Duration::from_millis(500);
 /// Whether the connection is seen ending within [`LOCAL_FAILURE_GRACE`]: a
 /// real local channel failure is followed at once by the teardown, while a
 /// peer's error that only looks like one never is.
-fn ends_soon(connection: &ConnectionTo<Agent>) -> bool {
+///
+/// It never blocks the thread: the teardown it waits for, and whatever else
+/// shares the caller's executor, runs on between the looks.
+async fn ends_soon(connection: &ConnectionTo<Agent>) -> bool {
     let deadline = Instant::now() + LOCAL_FAILURE_GRACE;
     loop {
         if ending(connection) {
@@ -596,7 +612,7 @@ fn ends_soon(connection: &ConnectionTo<Agent>) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        async_io::Timer::after(Duration::from_millis(1)).await;
     }
 }
 
