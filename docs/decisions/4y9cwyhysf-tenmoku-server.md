@@ -21,7 +21,10 @@ The choices behind `crates/tenmoku-server` that
 
 - `Paths::new(build, runtime_dir, home)`: `$XDG_RUNTIME_DIR/tenmoku/`, else
   `~/.cache/tenmoku-server/<build>/run/`. The socket, lock and log are
-  `<build>.sock`, `.lock` and `.log`, so in the shared XDG folder two builds'
+  `<build>.sock`, `.lock` and `.log` in the shared folders (XDG, `/tmp`
+  fallback), and `daemon.sock`, `.lock` and `.log` in the per-build cache
+  folder, which names the build already (so a preview build's long ID costs
+  one copy of its length in the socket path, not two). Two builds'
   daemons sit side by side (D § 3, upgrades: no cross-build attach). A
   relative or empty `XDG_RUNTIME_DIR` counts as unset, as the XDG spec says.
 - **The pattern is `crates/fastedit/src/ipc.rs`'s, copied rather than

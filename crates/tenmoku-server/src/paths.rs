@@ -1,7 +1,12 @@
 //! Where a build's daemon listens (D § 3): `$XDG_RUNTIME_DIR/tenmoku/`, else
 //! `~/.cache/tenmoku-server/<build>/run/`, in a folder only this user can
-//! enter. The socket, lock and log are named for the build, so two builds'
-//! daemons sit side by side and never meet (no cross-build attach).
+//! enter. In a shared folder (the runtime dir, or the `/tmp` fallback) the
+//! socket, lock and log are `<build>.sock|.lock|.log`, so two builds'
+//! daemons sit side by side and never meet (no cross-build attach). The
+//! per-build cache folder already names the build, so its files are
+//! `daemon.sock|.lock|.log`: the build ID appears once in the socket path,
+//! which keeps a preview build's long ID from pushing an ordinary home off
+//! the cache.
 //!
 //! The lock is the liveness test, as for the app's own socket
 //! (`crates/fastedit/src/ipc.rs`): the daemon holds it for its whole life,
@@ -18,6 +23,9 @@ use std::path::{Path, PathBuf};
 /// What a Unix socket's path may be, with room for the terminating NUL, on
 /// the platform with the shorter limit (macOS's `sun_path`).
 const SOCKET_PATH_MAX: usize = 104;
+
+/// The file stem in a per-build cache folder, which names the build already.
+const CACHE_STEM: &str = "daemon";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
@@ -42,13 +50,16 @@ impl Paths {
                 format!("{build:?} can't name the daemon's files"),
             ));
         }
+        let mut stem = build;
         let dir = match (runtime_dir, home) {
             (Some(run), _) => run.join("tenmoku"),
-            (None, Some(home)) => home
-                .join(".cache")
-                .join("tenmoku-server")
-                .join(build)
-                .join("run"),
+            (None, Some(home)) => {
+                stem = CACHE_STEM;
+                home.join(".cache")
+                    .join("tenmoku-server")
+                    .join(build)
+                    .join("run")
+            }
             (None, None) => {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -56,7 +67,7 @@ impl Paths {
                 ));
             }
         };
-        let paths = Paths::in_dir(dir, build);
+        let paths = Paths::in_dir(dir, stem);
         if paths.socket.as_os_str().len() < SOCKET_PATH_MAX {
             return Ok(paths);
         }
@@ -83,8 +94,8 @@ impl Paths {
         )
     }
 
-    fn in_dir(dir: PathBuf, build: &str) -> Paths {
-        let file = |ext: &str| dir.join(format!("{build}.{ext}"));
+    fn in_dir(dir: PathBuf, stem: &str) -> Paths {
+        let file = |ext: &str| dir.join(format!("{stem}.{ext}"));
         Paths {
             socket: file("sock"),
             lock: file("lock"),

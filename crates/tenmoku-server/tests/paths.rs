@@ -63,3 +63,29 @@ fn a_build_that_cant_name_a_file_is_refused() {
 fn neither_a_runtime_dir_nor_a_home_is_an_error() {
     assert!(Paths::new(BUILD, None, None).is_err());
 }
+
+#[test]
+fn a_preview_build_in_a_34_byte_home_listens_under_the_cache() {
+    let home = format!("/home/{}", "m".repeat(28));
+    assert_eq!(home.len(), 34);
+    let paths = Paths::new("0.3.1-preview.1+ab12cd34ef56", None, Some(Path::new(&home))).unwrap();
+    assert!(
+        paths
+            .dir
+            .starts_with(Path::new(&home).join(".cache/tenmoku-server"))
+    );
+    assert!(paths.socket.as_os_str().len() < 104);
+}
+
+#[test]
+fn two_builds_under_one_home_never_share_a_file() {
+    let home = Path::new("/home/me");
+    let runtime = Path::new("/run/user/1000");
+    for runtime_dir in [None, Some(runtime)] {
+        let a = Paths::new("0.3.0+ab12cd34ef56", runtime_dir, Some(home)).unwrap();
+        let b = Paths::new("0.3.1-preview.1+ab12cd34ef56", runtime_dir, Some(home)).unwrap();
+        assert_ne!(a.socket, b.socket);
+        assert_ne!(a.lock, b.lock);
+        assert_ne!(a.log, b.log);
+    }
+}

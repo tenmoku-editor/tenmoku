@@ -38,7 +38,7 @@ if [ "$P" = missing ] || [ "$F" = 1 ]; then
     [ -n "$i" ] || continue
     l=0
     r=${XDG_RUNTIME_DIR:-/nonexistent}/tenmoku
-    for f in "$r/$i.lock" "$HOME/.cache/tenmoku-server/$i/run/$i.lock" /tmp/tenmoku-server-*/"$i.lock"; do
+    for f in "$r/$i.lock" "$HOME/.cache/tenmoku-server/$i/run/daemon.lock" "$HOME/.cache/tenmoku-server/$i/run/$i.lock" /tmp/tenmoku-server-*/"$i.lock"; do
       [ -f "$f" ] && l=1
     done
     [ "$l" = 1 ] || rm -rf "$d"

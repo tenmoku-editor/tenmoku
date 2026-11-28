@@ -303,6 +303,27 @@ fn pruning_keeps_a_build_whose_lock_file_is_left() {
 }
 
 #[test]
+fn pruning_keeps_a_build_whose_lock_is_at_the_older_cache_name() {
+    let host = Host::new();
+    earlier_builds(&host, &["old-1", "old-2", "old-3", "old-4"]);
+    // An older server named the lock for the build, inside the build's folder.
+    let build = host.unique("old-1");
+    let run = host
+        .home()
+        .join(".cache/tenmoku-server")
+        .join(&build)
+        .join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(
+        run.join(format!("{build}.lock")),
+        format!("{}\n", dead_pid()),
+    )
+    .unwrap();
+    install(&host, "new", &[]);
+    assert_eq!(installs(&host), ["new", "old-1", "old-3", "old-4"]);
+}
+
+#[test]
 fn pruning_removes_a_build_once_its_runtime_dir_is_cleared() {
     let host = Host::new();
     earlier_builds(&host, &["old-1", "old-2", "old-3", "old-4"]);
