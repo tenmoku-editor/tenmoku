@@ -5,7 +5,7 @@
 //! has nvim clear it first (`oracle_keys`).
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use support::{check, load};
 

@@ -5,7 +5,7 @@
 //! what only the swap leaves, so they're dropped from nvim's side.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use support::{check, load};
 

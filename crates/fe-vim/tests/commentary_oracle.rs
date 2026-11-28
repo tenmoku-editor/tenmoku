@@ -7,7 +7,7 @@
 //! out.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use fe_editor::CommentTokens;
 use fe_vim::HeadlessVim;

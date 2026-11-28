@@ -5,7 +5,7 @@
 //! search did.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use fe_vim::{HeadlessVim, search};
 use support::{check, load};

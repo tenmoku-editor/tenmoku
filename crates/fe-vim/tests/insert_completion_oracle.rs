@@ -6,7 +6,7 @@
 //! every test here holds `LIMIT`.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};

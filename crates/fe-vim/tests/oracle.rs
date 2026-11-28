@@ -1,7 +1,7 @@
 //! fe-vim against recorded Neovim. The gate needs no nvim: it compares with
 //! `tests/corpus/*.expected.json`, which only the ignored recorder writes.
 
-mod support;
+use crate::support;
 
 use std::{path::Path, process::Command};
 
@@ -189,7 +189,7 @@ fn corpus_loader_rejects_bad_cases() {
 
 /// Rewrites every `tests/corpus/*.expected.json` from nvim, one process per
 /// corpus file:
-/// `cargo nextest run -p fe-vim --run-ignored only -E 'test(=record_corpus_with_neovim)'`.
+/// `cargo nextest run -p fe-vim --run-ignored only -E 'test(=oracle::record_corpus_with_neovim)'`.
 #[test]
 #[ignore = "needs nvim 0.12.4; rewrites tests/corpus/*.expected.json"]
 fn record_corpus_with_neovim() {
@@ -218,7 +218,7 @@ fn record_corpus_with_neovim() {
 
 /// Rewrites `src/chars.txt`, nvim's `charclass()` and `strdisplaywidth()`
 /// for every code point, which word motions and goal columns read:
-/// `cargo nextest run -p fe-vim --run-ignored only -E 'test(=record_char_table_with_neovim)'`.
+/// `cargo nextest run -p fe-vim --run-ignored only -E 'test(=oracle::record_char_table_with_neovim)'`.
 #[test]
 #[ignore = "needs nvim 0.12.4; rewrites src/chars.txt"]
 fn record_char_table_with_neovim() {
@@ -237,7 +237,7 @@ fn record_char_table_with_neovim() {
 
 /// Rewrites `src/case.txt`, what nvim's `~` makes of every code point it
 /// changes, which `vim.toggle_case` reads:
-/// `cargo nextest run -p fe-vim --run-ignored only -E 'test(=record_case_table_with_neovim)'`.
+/// `cargo nextest run -p fe-vim --run-ignored only -E 'test(=oracle::record_case_table_with_neovim)'`.
 #[test]
 #[ignore = "needs nvim 0.12.4; rewrites src/case.txt"]
 fn record_case_table_with_neovim() {

@@ -4,7 +4,7 @@
 //! refuses.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use fe_vim::HeadlessVim;
 use support::{check, load};

@@ -5,7 +5,7 @@
 //! into the buffer; a yank, delete or change naming one fails.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use fe_vim::{HeadlessVim, Register, Registers};
 use support::{check, load};

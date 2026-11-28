@@ -3,7 +3,7 @@
 //! recorder in `tests/oracle.rs` writes.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use std::process::Command;
 
@@ -29,7 +29,7 @@ fn visual_matches_neovim() {
 /// Rewrites `src/lower.txt` and `src/upper.txt`, what nvim's visual `u` and
 /// `U` make of every code point they change, which fe-vim's `u` and `U` over
 /// a selection read:
-/// `cargo nextest run -p fe-vim --run-ignored only -E 'test(=record_lower_upper_tables_with_neovim)'`.
+/// `cargo nextest run -p fe-vim --run-ignored only -E 'test(=visual_oracle::record_lower_upper_tables_with_neovim)'`.
 #[test]
 #[ignore = "needs nvim 0.12.4; rewrites src/lower.txt and src/upper.txt"]
 fn record_lower_upper_tables_with_neovim() {

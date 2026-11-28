@@ -4,7 +4,7 @@
 //! and [`Registers`]' histories themselves.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use fe_vim::{CommandLineKind, HISTORY_MAX, HeadlessVim, HistoryRecall, Registers};
 use support::{check, load};

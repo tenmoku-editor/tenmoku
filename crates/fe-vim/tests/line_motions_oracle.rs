@@ -5,7 +5,7 @@
 //! as they do over unwrapped rows.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use support::{check, load};
 

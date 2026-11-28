@@ -4,7 +4,7 @@
 //! vimrc parser, here (docs/decisions/vim-remaps.md §8).
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use support::{check, load};
 

@@ -5,7 +5,7 @@
 //! with its prefix.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use support::{Recorded, check, load};
 

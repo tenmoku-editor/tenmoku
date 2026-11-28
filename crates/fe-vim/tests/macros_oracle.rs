@@ -4,7 +4,7 @@
 //! every register is, its text and kind.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use support::{check, load};
 

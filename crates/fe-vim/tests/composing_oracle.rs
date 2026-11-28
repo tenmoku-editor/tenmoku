@@ -4,7 +4,7 @@
 //! recorder in `tests/oracle.rs` writes.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use fe_text::Text;
 use fe_vim::HeadlessVim;

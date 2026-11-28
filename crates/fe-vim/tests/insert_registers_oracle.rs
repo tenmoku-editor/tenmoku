@@ -5,7 +5,7 @@
 //! [`HeadlessVim`] alone: they type nothing.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use fe_command::Invocation;
 use fe_vim::HeadlessVim;

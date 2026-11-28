@@ -3,7 +3,7 @@
 //! recorder in `tests/oracle.rs` writes.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use fe_vim::Ex;
 use support::{check, load};

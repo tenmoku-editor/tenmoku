@@ -3,7 +3,7 @@
 //! writes.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use fe_buffer::Buffer;
 use fe_command::Invocation;

@@ -3,7 +3,7 @@
 //! expectations, which the ignored recorder in `tests/oracle.rs` writes.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use support::{check, load};
 

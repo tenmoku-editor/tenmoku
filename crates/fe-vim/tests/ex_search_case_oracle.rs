@@ -5,7 +5,7 @@
 //! before its keys.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use support::{check, load};
 

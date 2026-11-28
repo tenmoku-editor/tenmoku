@@ -3,7 +3,7 @@
 //! ignored recorder in `tests/oracle.rs` writes.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use fe_vim::{CommandLineKind, HeadlessVim};
 use support::{check, load};

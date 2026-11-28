@@ -70,18 +70,28 @@ locally first.
 
 **Integration tests, one binary per crate.** Cargo links each `tests/*.rs`
 into an executable of its own, a copy of GPUI in each (100–375 MB apiece),
-and every lane, gate and regression build holds them all. `kiln-shell`
-builds its integration tests as one, `tests/it.rs`: its `build.rs`
+and every lane, gate and regression build holds them all (fe-vim's 171,
+without GPUI, came to 8.4 GiB). `kiln-shell` and `fe-vim` build their
+integration tests as one, `tests/it.rs`: the crate's `build.rs`
 (`kiln/scripts/it_mods.rs`) lists `tests/*.rs` into a module each, so a new
 test is a new file in `tests/`, with no list to edit, and its ID is
-`<file>::<test>` (`cargo nextest run -p kiln-shell -E 'test(=close::a_tab_closes_as_its_item_answers)'`).
+`<file>::<test>` (`cargo nextest run -p kiln-shell -E 'test(=close::a_tab_closes_as_its_item_answers)'`,
+or fe-vim's recorder, `cargo nextest run -p fe-vim --run-ignored only -E 'test(=oracle::record_corpus_with_neovim)'`).
 `it_lists_every_test_file` fails if the binary was built before a file was
 added. Directories such as `tests/support/` aren't listed: `tests/it.rs`
 declares `support` once and files `use crate::support;`, since GPUI
 registers an action once per binary. Adding or editing a test file reruns
 the build script, and cargo then rebuilds the crate's library too.
 Under nextest each test still runs in its own process; `cargo test -p
-kiln-shell --test it` runs them in one, which they also pass.
+kiln-shell --test it` runs them in one, which they also pass. fe-vim's
+`tests/alone/pattern_build_memory.rs` is a binary of its own
+(`[[test]] pattern_build_memory`): its counting `#[global_allocator]` would
+be every test's allocator in `it`. nextest is fe-vim's runner, not `cargo
+test`: `fe_vim::search::set_time_limit` is process-wide, and files that set
+it to zero or 1 ms would cut other files' searches short in one process.
+Under `cargo fmt` the modules aren't reached (they come in through
+`include!`); check them with `rustfmt --check --edition 2024
+crates/fe-vim/tests/*.rs`.
 
 ```zsh
 scripts/soak.sh                   # 50k cases per property, release (a few minutes);

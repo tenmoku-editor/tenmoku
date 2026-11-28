@@ -4,7 +4,7 @@
 //! not nvim's: `tests/line_edits.rs` checks them.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use support::{check, load};
 

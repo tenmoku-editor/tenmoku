@@ -4,7 +4,7 @@
 //! nvim and, read by fe-vim's vimrc parser, here.
 
 #[allow(dead_code)]
-mod support;
+use crate::support;
 
 use support::{check, load};
 
