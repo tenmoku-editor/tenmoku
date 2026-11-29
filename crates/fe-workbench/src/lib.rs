@@ -133,6 +133,7 @@ mod quick_open;
 mod quickfix;
 mod quickfix_commands;
 mod quickfix_fill;
+mod reassigned_underline;
 mod references_panel;
 mod remote_pill;
 mod remote_window;
@@ -296,6 +297,7 @@ pub fn init(cx: &mut App) {
     test_lens::init(cx);
     lane_diff::init(cx);
     lane_marks::init(cx);
+    reassigned_underline::init(cx);
     debug_breakpoints::init(cx);
     debug_session::init(cx);
     run_consent::init(cx);

@@ -28,6 +28,9 @@
 //!   ([`language_name_for_modeline`]), its path, or how it starts;
 //!   [`detect_language_associated`] with the language
 //!   [`FileAssociations`] (`files.associations`) give its path too.
+//! - [`reassigned`] finds the variables and parameters a JavaScript,
+//!   TypeScript or Python file assigns again, for an underline;
+//!   [`reassigned_job`] runs it on another thread.
 //! - [`suggest_indent`] suggests a row's indentation and [`closer_outdents`]
 //!   the row a `}` lines up with, from per-language indent queries.
 //!
@@ -50,6 +53,7 @@ mod modeline;
 mod outline;
 mod parse_limit;
 mod parse_str;
+mod reassigned;
 mod runtime;
 mod select;
 mod sniff;
@@ -87,6 +91,9 @@ pub use outline::{
 };
 pub use parse_limit::TREE_BUDGET_BYTES;
 pub use parse_str::parse_str;
+pub use reassigned::{
+    NoReassigned, Reassigned, ReassignedJob, reassigned, reassigned_job, reassigned_supported,
+};
 pub use runtime::{
     Clash, GrammarDeadlines, GrammarError, GrammarSpec, MAX_GRAMMAR_BYTES, WasmStats,
     register_language, set_grammar_deadlines, unregister_language, wasm_stats,
