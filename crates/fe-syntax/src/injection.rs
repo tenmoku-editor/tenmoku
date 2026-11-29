@@ -19,8 +19,10 @@
 //! `//!!` is a `//!` one), leaves the prefix out of the layer, and
 //! combines the node with the run of such siblings of its kind on the rows
 //! straight before and after it, so a `<summary>` over three lines is one
-//! layer. Another node between them, or a blank row, ends the run, so a
-//! plain `//` comment or the next member's doc comment never joins.
+//! layer. The layer keeps the line breaks between them, so a tag's name and
+//! an attribute on the next line stay two words. Another node between them,
+//! or a blank row, ends the run, so a plain `//` comment or the next
+//! member's doc comment never joins.
 //! `injection.line-prefix "*"`, ours too, leaves out a decorative prefix
 //! starting the lines of the content, as a `/** */` comment's ` * ` lines
 //! have, the blanks before it too: only when every line after the first has
@@ -944,10 +946,10 @@ impl DocRun<'_> {
 
     /// Adds the bytes after the prefix of the run of doc lines holding
     /// `node`: its siblings of its kind that are doc lines, each on the row
-    /// after the last, with no other node between. Nothing if `node` isn't a
-    /// doc line, or `combined` holds it, as an earlier match's run took it;
-    /// the run's lines go in `combined`. The parent's children are walked
-    /// from the first to the run's end, checking the deadline at each.
+    /// after the last, with no other node between. Each line but the run's
+    /// last keeps its line break, so a layer's words don't join across
+    /// lines. Nothing if `node` isn't a doc line, or `combined` holds it, as
+    /// an earlier match's run took it; the run's lines go in `combined`.
     fn add(
         &self,
         node: Node,
@@ -957,37 +959,15 @@ impl DocRun<'_> {
         if combined.contains(&(self.pattern_ix, node.id())) || !self.is_line(node) {
             return Collected::All;
         }
-        let mut run = Vec::new();
-        match node.parent() {
-            None => run.push(node),
-            Some(parent) => {
-                let mut found = false;
-                let mut cursor = parent.walk();
-                for sibling in parent.children(&mut cursor) {
-                    if out_of_time(self.deadline) {
-                        return Collected::OutOfTime;
-                    }
-                    let line = sibling.kind_id() == node.kind_id() && self.is_line(sibling);
-                    let next_row = run.last().is_some_and(|last: &Node| {
-                        last_row(*last) + 1 == sibling.start_position().row
-                    });
-                    if !(line && next_row) {
-                        if found {
-                            break;
-                        }
-                        run.clear();
-                    }
-                    if line {
-                        run.push(sibling);
-                        found |= sibling.id() == node.id();
-                    }
-                }
-                if !found {
-                    return Collected::All;
-                }
-            }
-        }
-        for line in run {
+        let run = match node.parent() {
+            None => vec![node],
+            Some(parent) => match self.run_in(parent, node) {
+                Some(run) => run,
+                None => return Collected::OutOfTime,
+            },
+        };
+        let mut lines = run.into_iter().peekable();
+        while let Some(line) = lines.next() {
             combined.insert((self.pattern_ix, line.id()));
             let collected = content_ranges_after(
                 line,
@@ -999,8 +979,80 @@ impl DocRun<'_> {
             if collected != Collected::All {
                 return collected;
             }
+            let Some(next) = lines.peek() else {
+                break;
+            };
+            // From the line's end to the start of the next one's row: none if
+            // the line's node takes its break itself, as Rust's does.
+            let row_start = next
+                .start_byte()
+                .saturating_sub(next.start_position().column);
+            if line.end_byte() < row_start && !push(ranges, line.end_byte()..row_start) {
+                return Collected::TooMany;
+            }
         }
         Collected::All
+    }
+
+    /// The run of doc lines among `parent`'s children that holds `node`, in
+    /// order, or none if `node` isn't one of them. `None` if the deadline
+    /// passes first: it's checked at each child visited.
+    ///
+    /// The children are walked forward from a few rows before `node`, twice
+    /// as many each time the run turns out to start further back, so the work
+    /// grows with the run's length, not with how many children come before
+    /// it. Not by [`Node::prev_sibling`], which looks for the node from its
+    /// parent's start on every call.
+    fn run_in<'tree>(&self, parent: Node<'tree>, node: Node<'tree>) -> Option<Vec<Node<'tree>>> {
+        let row = node.start_position().row;
+        let mut cursor = parent.walk();
+        let mut back = 1;
+        'wider: loop {
+            let from_row = row.saturating_sub(back);
+            let from = self
+                .text
+                .point_to_offset(fe_buffer::Point::new(from_row as u32, 0));
+            let mut run: Vec<Node> = Vec::new();
+            let mut found = false;
+            cursor.reset(parent);
+            let mut more = cursor.goto_first_child_for_byte(from).is_some();
+            while more {
+                if out_of_time(self.deadline) {
+                    return None;
+                }
+                #[cfg(test)]
+                RUN_SIBLINGS.set(RUN_SIBLINGS.get() + 1);
+                let sibling = cursor.node();
+                let line = sibling.kind_id() == node.kind_id() && self.is_line(sibling);
+                let next_row = run
+                    .last()
+                    .is_some_and(|last| last_row(*last) + 1 == sibling.start_position().row);
+                if !(line && next_row) {
+                    if found {
+                        break;
+                    }
+                    run.clear();
+                }
+                if line {
+                    run.push(sibling);
+                    if sibling.id() == node.id() {
+                        found = true;
+                        // A run first seen below `from_row` starts there: a
+                        // line on the row before would end after `from`, and
+                        // have been walked. Else it may start further back.
+                        if from_row > 0 && run[0].start_position().row <= from_row {
+                            back *= 2;
+                            continue 'wider;
+                        }
+                    }
+                }
+                more = cursor.goto_next_sibling();
+            }
+            if !found {
+                run.clear();
+            }
+            return Some(run);
+        }
     }
 }
 
@@ -1285,6 +1337,8 @@ fn intersect(
 thread_local! {
     /// How many query roots [`Painter::find`] has queried on this thread.
     static QUERIED_ROOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many children `DocRun::run_in` has visited on this thread.
+    static RUN_SIBLINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(all(test, feature = "csharp", feature = "xml"))]

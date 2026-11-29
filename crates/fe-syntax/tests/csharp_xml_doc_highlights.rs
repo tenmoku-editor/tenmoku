@@ -128,3 +128,16 @@ fn self_closing_see_cref() {
     assert_eq!(has(&found, "cref", "attribute"), 1, "{found:?}");
     assert_eq!(has(&found, "Foo", "string"), 1, "{found:?}");
 }
+
+/// A tag going on to the next line, with no blank after that line's `///`,
+/// keeps its name and the attribute apart.
+#[test]
+fn a_tag_continued_on_the_next_line_is_highlighted() {
+    let text =
+        "class C\n{\n    ///<summary><see\n    ///cref=\"Foo\"/></summary>\n    void F() { }\n}\n";
+    let found = csharp(text);
+    assert_eq!(has(&found, "summary", "tag"), 2, "{found:?}");
+    assert_eq!(has(&found, "see", "tag"), 1, "{found:?}");
+    assert_eq!(has(&found, "cref", "attribute"), 1, "{found:?}");
+    assert_eq!(has(&found, "Foo", "string"), 1, "{found:?}");
+}

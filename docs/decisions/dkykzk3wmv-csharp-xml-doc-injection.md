@@ -22,8 +22,17 @@ One property of our own, `injection.doc-prefix "<prefix>"`, documented in
 - the node is combined with the **run** of such siblings of its kind on
   consecutive rows, with no other node between: one layer per doc block.
 
-The run is found by one forward walk over the parent's children up to the
-run's end, checking the deadline at each; the run's lines go into the
+Each line of a run but its last keeps its line break in the layer (T777):
+without it `<see` and the next line's `cref="…"` read as `<seecref="…"`.
+Rust's `///` nodes already take their breaks.
+
+The run is found from the matched line (T777): the parent's children are
+walked forward from a few rows before it, twice as many each time the run
+turns out to start further back, up to the run's end, checking the deadline at
+each child. The work grows with the run's length, not with the members before
+it. Walking from the first child, as T649 did, was quadratic over a class's
+doc blocks; `Node::prev_sibling` looks for the node from its parent's start on
+every call, and a tree cursor's step back can too. The run's lines go into the
 per-call `combined` set so later matches in it are skipped. The prefix sits
 in a `doc_prefixes` vector beside `Pattern` rather than in it, so
 `injection/tests.rs` (held by other cards), which builds `Pattern` literally

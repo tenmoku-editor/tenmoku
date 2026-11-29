@@ -88,9 +88,9 @@
 ; ///, which keeps the comment colour, as does the text between tags. Through
 ; `injection.doc-prefix`, our own property: the grammar makes each line one
 ; comment node, /// included, and the property cuts the prefix and combines
-; the lines on consecutive rows, so <summary> and </summary> on lines of
-; their own pair up. A blank line or any code between /// lines starts a new
-; layer.
+; the lines on consecutive rows, line breaks kept, so <summary> and </summary>
+; on lines of their own pair up and a tag can go on over lines. A blank line or
+; any code between /// lines starts a new layer.
 ; Limits: /** */ doc comments are not injected, nor //// lines. A doc block
 ; is a run of elements with no one root, which tree-sitter-xml parses with
 ; error recovery; tags and attributes still colour. An unclosed or misnested
