@@ -13,7 +13,7 @@ use fe_config::SettingsStore;
 use fe_gpui::{EditorSettings, EditorTheme, commands::RunCommand};
 use fe_ui::{Role, nodes};
 use fe_workbench::{
-    Launch, Workbench,
+    ConfigDirOverride, Launch, Workbench,
     update_check::{Fetched, UpdateSource},
 };
 use futures::FutureExt as _;
@@ -50,6 +50,10 @@ fn window<'a>(channel: &str, cx: &'a mut TestAppContext) -> (Settings, &'a mut V
     cx.update(|cx| {
         fe_gpui::init(cx);
         fe_workbench::init(cx);
+        // No config directory on any platform: Windows would still find one
+        // under `USERPROFILE`, and the workbench would watch the user's
+        // settings file from a thread of its own.
+        cx.set_global(ConfigDirOverride(None));
         let store = SettingsStore::load(Some(user.clone()), None);
         let service = ConfigService::new()
             .settings(store.into_inner())
