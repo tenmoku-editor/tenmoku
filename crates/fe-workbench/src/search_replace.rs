@@ -826,7 +826,7 @@ fn write_beneath(
             }
         }
         Err(error) => log::warn!(
-            "{}: its extended attributes weren't kept: {error}",
+            "{}: its extended attributes weren't kept: {error:?}",
             rel.display()
         ),
     }
