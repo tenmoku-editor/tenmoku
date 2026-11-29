@@ -120,7 +120,8 @@ pub(crate) struct Boundary {
 
 impl Boundary {
     /// `root`'s now, on this machine, or why it can't be had.
-    #[cfg(test)]
+    // Only the unix-only permission tests use it.
+    #[cfg(all(test, unix))]
     pub(crate) fn of(root: &Path) -> io::Result<Boundary> {
         Boundary::on(crate::local_hosts().fs, root)
     }
