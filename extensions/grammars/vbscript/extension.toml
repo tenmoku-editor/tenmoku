@@ -1,0 +1,16 @@
+id = "tenmoku.grammar_vbscript"
+name = "VBScript syntax"
+version = "1.0.0"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "vbscript"
+wasm = "tree-sitter-vbscript.wasm"
+extensions = ["vbs", "vbe"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+line_comment = "'"
+earlier_patterns_win = false
