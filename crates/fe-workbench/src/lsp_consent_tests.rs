@@ -397,7 +397,11 @@ fn a_later_session_runs_the_granted_only_while_its_script_is_as_granted(
     fs::write(extension.join("server.js"), "require('child_process')\n").unwrap();
     consenting(last, dir.path());
     set(last, vec![granted.clone()]);
-    assert_eq!(self::handed(last), std::slice::from_ref(&granted.spec));
+    let as_granted = ServerSpec {
+        command: rooted(&granted.spec.command),
+        ..granted.spec.clone()
+    };
+    assert_eq!(self::handed(last), [as_granted]);
     assert_eq!(pending(last)[0].previous.as_ref(), Some(&asked.invocation));
 }
 
