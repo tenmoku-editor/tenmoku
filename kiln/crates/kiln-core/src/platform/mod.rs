@@ -16,9 +16,9 @@ pub use env::{
 };
 
 pub use fs::{
-    Owner, canonicalize, create_private_dir, execute_bits, file_identity, is_executable,
-    modified_parts, open_dir, open_for_reading, owned_and_unshared, path_identity, private,
-    program_candidates, replace_file, sync_dir,
+    Owner, WriteOptions, canonicalize, create_private_dir, execute_bits, file_identity,
+    is_executable, modified_parts, open_dir, open_for_reading, owned_and_unshared, path_identity,
+    private, program_candidates, replace_file, sync_dir, write_atomic,
 };
 pub(crate) mod keychain;
 mod memory;

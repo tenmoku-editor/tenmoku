@@ -7,21 +7,15 @@
 //! writes the marker atomically. Whether the machine is new, which a missing
 //! marker alone doesn't say, is the caller's to know.
 
-use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{fs, io, path::Path};
+
+use kiln_core::platform::{WriteOptions, write_atomic};
 
 /// The marker's file name, in the state directory.
 pub const MARKER_FILE: &str = "whats_new.toml";
 
 /// The marker's one key: the version whose notes were seen.
 const SEEN_KEY: &str = "seen";
-
-/// The extension of the temporary file [`record`] writes first.
-const TMP_EXTENSION: &str = "tmp";
 
 /// What to do about the What's New tab at launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,33 +130,15 @@ pub fn parse_release_version(text: &str) -> Option<ReleaseVersion> {
 /// Writes the marker, `seen = "<version>"`, creating the state directory;
 /// a later call replaces it.
 pub fn record(state_dir: &Path, version: &str) -> io::Result<()> {
-    fs::create_dir_all(state_dir)?;
     let mut table = toml::Table::new();
     table.insert(SEEN_KEY.to_owned(), version.into());
     let text = toml::to_string(&table).map_err(io::Error::other)?;
-    // A unique name made exclusively (`create_new` does not follow a planted
-    // symlink), so concurrent records never share a temp file.
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let (tmp, mut file) = loop {
-        let tmp = state_dir.join(format!(
-            "{MARKER_FILE}.{}.{}.{TMP_EXTENSION}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(file) => break (tmp, file),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    };
-    let written = (|| {
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, state_dir.join(MARKER_FILE))
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
+    write_atomic(
+        &state_dir.join(MARKER_FILE),
+        text.as_bytes(),
+        WriteOptions {
+            create_dirs: true,
+            ..WriteOptions::default()
+        },
+    )
 }

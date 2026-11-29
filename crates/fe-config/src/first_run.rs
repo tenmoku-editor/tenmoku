@@ -10,14 +10,12 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Mutex,
 };
+
+use kiln_core::platform::{WriteOptions, write_atomic};
 
 use kiln_core::KEYMAP_FILE;
 
@@ -199,35 +197,17 @@ fn state_has_user_files(state: &Path) -> bool {
 /// Writes the marker, creating the state directory; a later call replaces
 /// the outcome (shown, then completed or skipped).
 pub fn record(state_dir: &Path, outcome: Outcome) -> io::Result<()> {
-    fs::create_dir_all(state_dir)?;
     let text = format!(
         "outcome = \"{}\"\nversion = \"{}\"\n",
         outcome.as_str(),
         env!("CARGO_PKG_VERSION")
     );
-    // A unique name made exclusively (`create_new` does not follow a planted
-    // symlink), so concurrent records never share a temp file.
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let (tmp, mut file) = loop {
-        let tmp = state_dir.join(format!(
-            "{MARKER_FILE}.{}.{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(file) => break (tmp, file),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    };
-    let written = (|| {
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, state_dir.join(MARKER_FILE))
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
+    write_atomic(
+        &state_dir.join(MARKER_FILE),
+        text.as_bytes(),
+        WriteOptions {
+            create_dirs: true,
+            ..WriteOptions::default()
+        },
+    )
 }

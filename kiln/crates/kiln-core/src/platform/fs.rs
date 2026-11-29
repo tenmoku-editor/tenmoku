@@ -8,8 +8,9 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io,
-    path::Path,
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Opens `path` for reading without blocking: a FIFO put in place of a
@@ -137,6 +138,78 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
             }
         }
     }
+}
+
+/// What [`write_atomic`] does beyond writing the bytes. Every option is off by default, so
+/// `WriteOptions::default()` is the plain atomic replace a caller that rolled its own loop did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteOptions {
+    /// The new file is readable and writable by its owner alone ([`private`]). The file `path`
+    /// ends up being is then the owner's, whatever the mode of the one it replaced.
+    pub private: bool,
+    /// The directory's entries are flushed after the rename ([`sync_dir`]), so the replacement
+    /// survives a crash and not only a clean shutdown.
+    pub sync_dir: bool,
+    /// `path`'s missing parent directories are created first, as `create_dir_all` does.
+    pub create_dirs: bool,
+}
+
+/// Writes `bytes` to `path`, whole or not at all: into a new file beside it, then renamed over
+/// it with [`replace_file`], so a reader sees the previous contents or the new ones and never
+/// half of either, and a failed write never truncates what was there.
+///
+/// The new file gets a unique name beside the target, `<path>.<pid>.<n>.tmp`, and is created
+/// exclusively, so it never follows a symlink planted at that name; a name already taken is
+/// skipped, with no cap on how many. On any failure the new file is removed and whatever was at
+/// `path` is left as it was.
+///
+/// `path`'s directory must exist unless [`WriteOptions::create_dirs`] says to make it. See
+/// [`WriteOptions`] for the rest; by default this is the plain temp-and-rename the callers of it
+/// each used to write by hand.
+pub fn write_atomic(path: &Path, bytes: &[u8], options: WriteOptions) -> io::Result<()> {
+    if options.create_dirs
+        && let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+    {
+        fs::create_dir_all(dir)?;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let mut name = path.as_os_str().to_owned();
+        // `verbatim!` and not an `l10n-allow.toml` entry, as `keymap.rs` does for
+        // `<host keys: `: a temp file's name is not user-facing text.
+        name.push(format!(
+            kiln_l10n::verbatim!(".{}.{}.tmp"),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = PathBuf::from(name);
+        let mut opening = OpenOptions::new();
+        opening.write(true).create_new(true);
+        if options.private {
+            private(&mut opening);
+        }
+        match opening.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&tmp, path)?;
+        match path.parent() {
+            // `sync_dir` reads an empty path as the working directory, which is where a bare
+            // relative `path` is written.
+            Some(dir) if options.sync_dir => sync_dir(dir),
+            _ => Ok(()),
+        }
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Whose a file this process creates is, learnt from one it just created ([`Owner::of`]), to

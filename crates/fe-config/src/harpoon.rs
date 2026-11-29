@@ -13,9 +13,10 @@
 //! empty list and is left as it is until the next change replaces it.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use kiln_core::platform::{WriteOptions, write_atomic};
 
 use serde::{Deserialize, Serialize};
 
@@ -145,36 +146,14 @@ impl MarkList {
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let text = toml::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::create_dir_all(dir)?;
-        }
-        // A unique name made exclusively (`create_new` does not follow a
-        // planted symlink), so concurrent saves never share a temp file.
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let (tmp, mut file) = loop {
-            let mut name = path.as_os_str().to_owned();
-            name.push(format!(
-                ".{}.{}.tmp",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let tmp = PathBuf::from(name);
-            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-                Ok(file) => break (tmp, file),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        };
-        let written = (|| {
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, path)
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        written
+        write_atomic(
+            path,
+            text.as_bytes(),
+            WriteOptions {
+                create_dirs: true,
+                ..WriteOptions::default()
+            },
+        )
     }
 }
 

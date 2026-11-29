@@ -11,29 +11,9 @@ text = "outcome = \"{}\"\nversion = \"{}\"\n"
 reason = "The first-run marker file's TOML, which only the app reads"
 
 [[literal]]
-file = "src/first_run.rs"
-text = "{MARKER_FILE}.{}.{}.tmp"
-reason = "A temporary file's name"
-
-[[literal]]
-file = "src/harpoon.rs"
-text = ".{}.{}.tmp"
-reason = "A temporary file's name"
-
-[[literal]]
 file = "src/harpoon.rs"
 text = "{}.toml"
 reason = "A marks file's name"
-
-[[literal]]
-file = "src/recent.rs"
-text = ".{}.{}.tmp"
-reason = "A temporary file's name"
-
-[[literal]]
-file = "src/language_choices.rs"
-text = ".{}.{}.tmp"
-reason = "A temporary file's name"
 
 [[literal]]
 file = "src/language_choices.rs"
