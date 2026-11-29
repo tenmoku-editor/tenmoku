@@ -540,7 +540,8 @@ impl Render for AgentsPanel {
 #[allow(dead_code)]
 struct AgentsCommands;
 
-#[kiln::command(context = "workbench")]
+// Not offered in a remote window (D § 10): hidden from its palette.
+#[kiln::command(context = "workbench && !remote")]
 #[allow(dead_code)]
 impl AgentsCommands {
     /// Show Agents

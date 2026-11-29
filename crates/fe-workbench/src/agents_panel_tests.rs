@@ -91,7 +91,12 @@ fn lanes(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Entity<La
 
 fn panel(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Entity<AgentsPanel> {
     workbench.read_with(cx, |workbench, cx| {
-        workbench.dock().read(cx).agents().clone()
+        workbench
+            .dock()
+            .read(cx)
+            .agents()
+            .cloned()
+            .expect("a local window has one")
     })
 }
 

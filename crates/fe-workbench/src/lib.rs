@@ -235,6 +235,10 @@ use workbench::git_commands::{git_history::HistoryPanel, git_log::GitLogPanel};
 /// The key context the workbench's root element sets.
 pub const KEY_CONTEXT: &str = "workbench";
 
+/// The flag a remote window's root element adds to [`KEY_CONTEXT`]: the AI's
+/// commands, which a remote window doesn't offer, apply only without it.
+pub(crate) const REMOTE_CONTEXT: &str = "remote";
+
 // The crate's typed commands (`#[kiln::command]`), which `init` registers.
 kiln::module!(pub(crate) fn module);
 

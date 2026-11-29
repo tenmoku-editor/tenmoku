@@ -491,7 +491,7 @@ impl Workbench {
 
     /// [`Self::new`], with its files read, written, listed, watched and
     /// searched through `hosts`, which must be the hosts of the launch
-    /// root's machine.
+    /// root's machine: this one's, the root a local location.
     pub fn with_hosts(
         launch: Launch,
         hosts: HostSet,
@@ -500,6 +500,27 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let location = launch.root.clone().map(ProjectLocation::Local);
+        Self::with_location(launch, location, hosts, theme, settings, window, cx)
+    }
+
+    /// [`Self::with_hosts`], its root at `location`, whose machine `hosts`
+    /// are for, the launch's root being the path there. A remote location's
+    /// window offers no AI chat or agents (D § 10,
+    /// docs/decisions/j8wvgszah0-remote-development.md): its dock has no
+    /// Agents, Chat or AI Changes panel, their commands are hidden from the
+    /// palette (the `remote` flag of its key context), and running one
+    /// shows a notice ([`Self::refuse_remote_ai`]).
+    pub fn with_location(
+        launch: Launch,
+        location: Option<ProjectLocation>,
+        hosts: HostSet,
+        theme: EditorTheme,
+        settings: EditorSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let remote = location.as_ref().is_some_and(ProjectLocation::is_remote);
         // At startup, and for a window opened after the last one closed, which
         // no reload reached. With no settings service, as in most test apps,
         // the installed set stays.
@@ -604,8 +625,6 @@ impl Workbench {
         let changes = cx.new(|cx| GitPanel::new(root.clone(), cx));
         let references = cx.weak_entity();
         let references = cx.new(|cx| ReferencesPanel::new(references, cx));
-        // Its key is read when it first draws, not now.
-        let chat = cx.new(|cx| ChatPanel::new(window, cx));
         // On the side `workbench.rail` names; the window's own settings,
         // once loaded, move it if theirs differ (`reload_settings`).
         let rail = (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
@@ -613,8 +632,15 @@ impl Workbench {
         let sidebar = crate::dock::rail_position(rail);
         // Made before anything else reads them; the Agents panel lists them.
         let lanes = cx.new(|_| crate::lanes::LaneStore::new());
-        let workbench = cx.weak_entity();
-        let agents = cx.new(|cx| crate::agents_panel::AgentsPanel::new(&lanes, workbench, cx));
+        // A local window's: the AI isn't offered in a remote one.
+        let ai = (!remote).then(|| {
+            let workbench = cx.weak_entity();
+            crate::dock::AiPanels {
+                agents: cx.new(|cx| crate::agents_panel::AgentsPanel::new(&lanes, workbench, cx)),
+                // Its key is read when it first draws, not now.
+                chat: cx.new(|cx| ChatPanel::new(window, cx)),
+            }
+        });
         let dock = cx.new(|cx| {
             let search =
                 cx.new(|cx| SearchPanel::new(root.clone(), hosts.clone(), pane.downgrade(), cx));
@@ -624,9 +650,8 @@ impl Workbench {
                 search,
                 outline.clone(),
                 changes.clone(),
-                agents,
+                ai,
                 git_log,
-                chat,
                 references,
                 problems,
                 cx,
@@ -876,7 +901,7 @@ impl Workbench {
             content_text_style: Default::default(),
             #[cfg(test)]
             overlay_text_style: Default::default(),
-            location: launch_root.clone().map(ProjectLocation::Local),
+            location,
             root: launch_root.clone(),
             hosts,
             revealed: None,
@@ -1315,14 +1340,20 @@ impl Render for Workbench {
             .map(|debugger| debugger.read(cx).key_flags())
             .unwrap_or_default();
         let plugins = crate::plugin_host::key_context(cx);
+        // And `remote` in a remote window, which the AI's commands' contexts
+        // rule out (D § 10).
+        let remote = self.is_remote(cx);
         let root = match (plugins, self.setup.is_none()) {
-            (plugins, true) if plugins.is_some() || !debug_flags.is_empty() => {
+            (plugins, true) if plugins.is_some() || !debug_flags.is_empty() || remote => {
                 let mut context = plugins.unwrap_or_else(|| {
                     let mut context = gpui::KeyContext::default();
                     context.add(KEY_CONTEXT);
                     context
                 });
                 debug_flags.iter().for_each(|flag| context.add(*flag));
+                if remote {
+                    context.add(crate::REMOTE_CONTEXT);
+                }
                 root.key_context(context)
             }
             _ => root,

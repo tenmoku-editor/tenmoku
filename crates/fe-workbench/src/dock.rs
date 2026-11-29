@@ -217,6 +217,37 @@ const _: () = {
     );
 };
 
+/// The panels of [`PANELS`] a remote window doesn't offer (D § 10,
+/// docs/decisions/j8wvgszah0-remote-development.md): the AI's, whose tools
+/// read, write and run on this machine, not the window's host.
+const LOCAL_ONLY: [DockPanel; 3] = [DockPanel::Agents, DockPanel::Chat, DockPanel::AiChanges];
+
+impl SidebarPanel {
+    /// Whether a window offers it: a local window every panel of
+    /// [`PANELS`], a remote one all but the AI's ([`LOCAL_ONLY`]), which
+    /// its rail then never has.
+    pub(crate) fn offered(&self, remote: bool) -> bool {
+        !remote || !LOCAL_ONLY.contains(&self.panel)
+    }
+}
+
+impl DockPanel {
+    /// Whether a window, remote or not, offers it
+    /// ([`SidebarPanel::offered`]); a bottom tool window always.
+    pub(crate) fn offered(self, remote: bool) -> bool {
+        (PANELS.iter())
+            .find(|sidebar| sidebar.panel == self)
+            .is_none_or(|sidebar| sidebar.offered(remote))
+    }
+}
+
+/// The AI's panels a local window's dock is built with: the Agents panel
+/// and the chat. A remote window's has neither ([`LOCAL_ONLY`]).
+pub(crate) struct AiPanels {
+    pub(crate) agents: Entity<AgentsPanel>,
+    pub(crate) chat: Entity<ChatPanel>,
+}
+
 /// The [`SidebarPanel::always_on_rail`] panels of [`PANELS`], in its order.
 const fn always_on_rail<const N: usize>() -> [DockPanel; N] {
     let mut panels = [PANELS[0].panel; N];
@@ -648,8 +679,8 @@ pub struct Dock {
     /// The git changes, its view.
     source_control: Entity<ViewContainer>,
     changes: Entity<GitPanel>,
-    /// The window's lanes.
-    agents: Entity<AgentsPanel>,
+    /// The window's lanes; none in a remote window.
+    agents: Option<Entity<AgentsPanel>>,
     references: Entity<ReferencesPanel>,
     /// The bottom dock's, kept here for the workbench's problems code.
     problems: Entity<ProblemsPanel>,
@@ -661,10 +692,13 @@ pub struct Dock {
     quickfix: Option<Entity<QuickfixPanel>>,
     /// The bottom dock's, kept here for the workbench's git code.
     git_log: Option<Entity<GitLogPanel>>,
-    /// Made the first time it's asked for.
+    /// Made with the dock in a local window; none in a remote one.
     chat: Option<Entity<ChatPanel>>,
-    /// Made the first time a changeset is shown.
+    /// Made the first time a changeset is shown, in a local window.
     ai_changes: Option<Entity<AiChangesPanel>>,
+    /// Whether the window is on a remote location, which leaves the AI's
+    /// panels off its rail ([`SidebarPanel::offered`]).
+    remote: bool,
     /// The plugins' panels, in the order they were added, the sidebar's and
     /// the bottom panel's, and where each is: where its manifest says.
     plugin_panels: Vec<Entity<PluginPanel>>,
@@ -695,7 +729,7 @@ pub struct Dock {
     /// Source Control's are too.
     _source_control_changed: Subscription,
     /// Agents' badge follows its lanes.
-    _agents_changed: Subscription,
+    _agents_changed: Option<Subscription>,
     /// Its text in a new language ([`Dock::follow_locale`]).
     _locale: Subscription,
 }
@@ -795,8 +829,9 @@ fn folders(project: &Entity<ProjectPanel>) -> ViewSpec {
 
 impl Dock {
     /// Shows the Explorer, of `project` and `outline`, first; Source
-    /// Control, of `changes`, follows search on the rail, `agents` it and
-    /// `chat` that.
+    /// Control, of `changes`, follows search on the rail, `ai`'s agents it
+    /// and its chat that. With no `ai`, a remote window's dock, the rail has
+    /// neither, nor the AI Changes panel ([`Dock::set_ai_changes`]).
     /// At `position`, the rail's side. `git_log` and `problems` are the
     /// bottom dock's, which the workbench registers them in; the dock keeps
     /// them for the workbench's code that reaches them through it.
@@ -807,9 +842,8 @@ impl Dock {
         search: Entity<SearchPanel>,
         outline: Entity<OutlinePanel>,
         changes: Entity<GitPanel>,
-        agents: Entity<AgentsPanel>,
+        ai: Option<AiPanels>,
         git_log: Entity<GitLogPanel>,
-        chat: Entity<ChatPanel>,
         references: Entity<ReferencesPanel>,
         problems: Entity<ProblemsPanel>,
         cx: &mut Context<Self>,
@@ -828,11 +862,18 @@ impl Dock {
         let source_control = source_control::container(&changes, cx);
         let source_control_changed = cx.observe(&source_control, |_, _, cx| cx.notify());
         state.add_panel(source_control.clone(), cx);
-        state.add_panel(agents.clone(), cx);
-        let agents_changed = cx.observe(&agents, |dock, _, cx| dock.follow_agents(cx));
+        let remote = ai.is_none();
+        let (agents, chat) = ai.map(|ai| (ai.agents, ai.chat)).unzip();
+        if let Some(agents) = &agents {
+            state.add_panel(agents.clone(), cx);
+        }
+        let agents_changed = (agents.as_ref())
+            .map(|agents| cx.observe(agents, |dock, _, cx| dock.follow_agents(cx)));
         // Registered here, not after the References panel, as the rail
         // lists the panels in the order they were added.
-        state.add_panel(chat.clone(), cx);
+        if let Some(chat) = &chat {
+            state.add_panel(chat.clone(), cx);
+        }
         state.add_panel(references.clone(), cx);
         let mut dock = Self {
             state,
@@ -851,8 +892,9 @@ impl Dock {
             hierarchy: None,
             quickfix: None,
             git_log: Some(git_log),
-            chat: Some(chat),
+            chat,
             ai_changes: None,
+            remote,
             plugin_panels: Vec::new(),
             plugin_places: HashMap::new(),
             changed_files: 0,
@@ -979,17 +1021,26 @@ impl Dock {
         self.set_badge(DockPanel::SourceControl, badge, cx);
     }
 
-    /// The Agents panel, of the window's lanes: the tests' to read.
+    /// The Agents panel, of the window's lanes, none in a remote window:
+    /// the tests' to read.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn agents(&self) -> &Entity<AgentsPanel> {
-        &self.agents
+    pub(crate) fn agents(&self) -> Option<&Entity<AgentsPanel>> {
+        self.agents.as_ref()
+    }
+
+    /// Whether it's a remote window's, whose rail has no AI panels.
+    pub(crate) fn is_remote(&self) -> bool {
+        self.remote
     }
 
     /// Badges Agents' rail button with the lanes Working or with hunks
     /// pending, in silver-blue ([`AgentsPanel::rail_badge`]); none at
     /// none. Run as the panel redraws, its lanes having changed.
     pub(crate) fn follow_agents(&mut self, cx: &mut Context<Self>) {
-        let badge = self.agents.read(cx).rail_badge(cx);
+        let Some(agents) = &self.agents else {
+            return;
+        };
+        let badge = agents.read(cx).rail_badge(cx);
         self.set_badge(DockPanel::Agents, badge, cx);
     }
 
@@ -1092,6 +1143,7 @@ impl Dock {
             .filter(|id| self.place_of(PanelId(id)) == Place::Bottom)
             .filter_map(tool_action);
         let moved = (PANELS.iter())
+            .filter(|sidebar| sidebar.offered(self.remote))
             .filter(|sidebar| self.place_of(sidebar.panel.id()) == Place::Bottom)
             .filter_map(|sidebar| {
                 Some(RailAction {
@@ -1154,7 +1206,7 @@ impl Dock {
             DockPanel::Explorer => DockItem::title(self.explorer.read(cx), cx),
             DockPanel::Search => DockItem::title(self.search.read(cx), cx),
             DockPanel::SourceControl => DockItem::title(self.source_control.read(cx), cx),
-            DockPanel::Agents => DockItem::title(self.agents.read(cx), cx),
+            DockPanel::Agents => DockItem::title(self.agents.as_ref()?.read(cx), cx),
             DockPanel::References => DockItem::title(self.references.read(cx), cx),
             DockPanel::History => match self.history.as_ref() {
                 Some(history) => DockItem::title(history.read(cx), cx),
@@ -1259,8 +1311,12 @@ impl Dock {
         self.ai_changes.as_ref()
     }
 
-    /// Registers `panel`, the AI Changes panel made on first use.
+    /// Registers `panel`, the AI Changes panel made on first use; not in a
+    /// remote window, which doesn't offer it ([`SidebarPanel::offered`]).
     pub(crate) fn set_ai_changes(&mut self, panel: Entity<AiChangesPanel>, cx: &mut Context<Self>) {
+        if !DockPanel::AiChanges.offered(self.remote) {
+            return;
+        }
         self.state.add_panel(panel.clone(), cx);
         self.ai_changes = Some(panel);
         self.sync_foot(cx);
@@ -1404,6 +1460,10 @@ impl Dock {
         // A panel's show op shows it: History and Chat nothing until they
         // have been made.
         if let Some(sidebar) = PANELS.iter().find(|sidebar| sidebar.show_op == op) {
+            // Nor one a remote window doesn't offer.
+            if !sidebar.offered(self.remote) {
+                return false;
+            }
             self.show(sidebar.panel, window, cx);
             match op {
                 // The tree the workbench focuses.
@@ -1586,7 +1646,7 @@ impl Dock {
             DockPanel::References => return Some(self.references.focus_handle(cx)),
             DockPanel::History => return self.history.as_ref().map(|panel| panel.focus_handle(cx)),
             DockPanel::Chat => return self.chat.as_ref().map(|panel| panel.focus_handle(cx)),
-            DockPanel::Agents => return Some(self.agents.focus_handle(cx)),
+            DockPanel::Agents => return self.agents.as_ref().map(|panel| panel.focus_handle(cx)),
             DockPanel::Quickfix => {
                 return self.quickfix.as_ref().map(|panel| panel.focus_handle(cx));
             }

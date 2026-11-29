@@ -192,6 +192,7 @@ mod rail_b3;
 mod rail_badge_placement;
 mod references_landing;
 mod references_panel;
+mod remote_no_ai;
 mod restore_lsp_clean;
 mod run_process;
 mod run_widget_b3;
@@ -249,6 +250,7 @@ use std::{cell::Cell, path::Path, rc::Rc};
 
 use fe_gpui::{EditorSettings, EditorTheme};
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+use kiln_shell::PanelId;
 
 use crate::{Launch, ProjectPanel, Workbench};
 
@@ -291,6 +293,31 @@ pub(crate) fn open_root<'a>(
     };
     let (workbench, cx, _) = open(cx, launch);
     (workbench, cx)
+}
+
+/// Lets background work land, draws a frame, then lets what it started
+/// land too.
+pub(crate) fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+}
+
+/// The ids of the sidebar rail's buttons, top to bottom, as last drawn.
+pub(crate) fn rail(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<PanelId> {
+    workbench.read_with(cx, |workbench, cx| {
+        workbench.dock().read(cx).state().drawn().rail_ids()
+    })
+}
+
+/// What the window's shown toasts say, top first.
+pub(crate) fn toasts(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<String> {
+    let layer = workbench.read_with(cx, |workbench, _| workbench.toasts().clone());
+    layer.read_with(cx, |layer, _| {
+        (layer.queue().shown().iter())
+            .map(|entry| entry.toast.message.clone())
+            .collect()
+    })
 }
 
 fn panel(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Entity<ProjectPanel> {
