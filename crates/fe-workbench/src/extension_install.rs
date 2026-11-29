@@ -4,6 +4,13 @@
 //! Installs are local and unsigned: a plugin's grant prompt is its trust
 //! gate, a language server's consent prompt its.
 //!
+//! A plugin the signed index lists installs from the registry instead
+//! ([`Workbench::install_from_registry`], plugins stage 3 §4.6): the app's
+//! [`PluginRegistry`] reads its entry from the verified cached index, the
+//! prompt shows the capabilities that entry lists, and only then is the
+//! archive downloaded, checked against the entry and unpacked
+//! ([`install_listed`]).
+//!
 //! - **Sources.** The archive or folder holds `extension.toml` at its top
 //!   level, or inside a single folder there. A folder is copied, never
 //!   linked.
@@ -35,12 +42,14 @@ use std::{
     fmt, fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
+    rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use fe_registry::plugins::PluginEntry;
 use gpui::{
     App, AppContext as _, AsyncApp, AsyncWindowContext, Context, Global, PathPromptOptions,
-    PromptLevel, SharedString, WeakEntity, Window,
+    PromptLevel, SharedString, Task, WeakEntity, Window,
 };
 use kiln::core::{
     ApiVersion, Diagnostic,
@@ -78,7 +87,6 @@ const REPLACE: usize = 0;
 pub(crate) const REGISTRY_MARKER: &str = ".registry-verified";
 
 /// The most bytes a listed archive may have; fe-registry's cap.
-#[cfg_attr(not(test), allow(dead_code))] // The registry install flow (network) calls it later.
 pub(crate) const MAX_LISTED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The staging directory's name starts with this.
@@ -134,7 +142,6 @@ pub fn install_extension(source: &Path, extensions_dir: &Path) -> Result<Install
 /// What the verified signed index lists of an archive: the install checks
 /// the archive against it before it unpacks anything.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // The registry install flow (network) calls it later.
 pub(crate) struct Listed {
     pub(crate) id: String,
     pub(crate) version: Version,
@@ -172,20 +179,17 @@ pub(crate) fn is_registry_installed(dir: &Path) -> bool {
 /// Installs the archive `source` that the signed index lists as `listed`.
 /// Its size caps are checked, then its size and SHA-256, before a byte is
 /// unpacked; the manifest must then be the listed id and version.
-/// Reads and writes files: for a background thread.
-#[cfg_attr(not(test), allow(dead_code))] // The registry install flow (network) calls it later.
+/// Reads and writes files: for a background thread. A registry download
+/// installs from the bytes it downloaded ([`Installed::from_registry`]);
+/// an archive already on disk comes here (`crate::install_listed_archive`,
+/// T2009's first-party plugins), and both go through the same checks
+/// ([`install_listed_bytes`]).
 pub(crate) fn install_listed(
     source: &Path,
     listed: &Listed,
     extensions_dir: &Path,
 ) -> Result<Installed, InstallError> {
-    let too_large = listed.size == 0
-        || listed.size > MAX_LISTED_BYTES
-        || listed.entries == 0
-        || listed.entries > MAX_ENTRIES;
-    if too_large {
-        return Err(too_big());
-    }
+    check_listed_limits(listed)?;
     if fs::metadata(source)?.is_dir() {
         return Err(InstallError::Unsupported);
     }
@@ -195,9 +199,33 @@ pub(crate) fn install_listed(
     fs::File::open(source)?
         .take(listed.size + 1)
         .read_to_end(&mut bytes)?;
+    install_listed_bytes(source, &bytes, listed, extensions_dir)
+}
+
+/// Refuses a listing past the caps on size and entries.
+fn check_listed_limits(listed: &Listed) -> Result<(), InstallError> {
+    let too_large = listed.size == 0
+        || listed.size > MAX_LISTED_BYTES
+        || listed.entries == 0
+        || listed.entries > MAX_ENTRIES;
+    if too_large {
+        return Err(too_big());
+    }
+    Ok(())
+}
+
+/// [`install_listed`] of `bytes`, an archive named as `source` is: they're
+/// what's hashed and what's unpacked.
+fn install_listed_bytes(
+    source: &Path,
+    bytes: &[u8],
+    listed: &Listed,
+    extensions_dir: &Path,
+) -> Result<Installed, InstallError> {
+    check_listed_limits(listed)?;
     let size = bytes.len() as u64;
     let found: String =
-        sha2::Digest::finalize(<sha2::Sha256 as sha2::Digest>::new_with_prefix(&bytes))
+        sha2::Digest::finalize(<sha2::Sha256 as sha2::Digest>::new_with_prefix(bytes))
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
@@ -208,11 +236,13 @@ pub(crate) fn install_listed(
             size = size.to_string()
         )));
     }
+    // Before a byte is unpacked: what its manifests ask for.
+    check_archive_manifests(source, bytes, listed)?;
     let staged = stage_as(
         source,
         extensions_dir,
         &check_api(Vec::new()),
-        Some((&bytes, listed.entries)),
+        Some((bytes, listed.entries)),
     )?;
     let installed = staged.installed();
     if installed.id != listed.id || installed.version != listed.version {
@@ -245,20 +275,268 @@ fn check_listed_capabilities(root: &Path, listed: &Listed) -> Result<(), Install
     let Some(plugin) = plugin else {
         return Ok(());
     };
-    let allowed: Vec<String> = (listed.capabilities.iter())
-        .filter_map(|text| fe_command::capability::Capability::parse(text).ok())
-        .map(|capability| capability.to_string())
-        .collect();
+    let allowed = allowed_capabilities(listed);
     if let Some(extra) = (plugin.capabilities.iter())
         .map(|capability| capability.to_string())
         .find(|capability| !allowed.contains(capability))
     {
-        return Err(refused(tr!(
-            "workbench-extensions-install-unlisted-capability",
-            capability = extra
-        )));
+        return Err(unlisted(&extra));
     }
     Ok(())
+}
+
+/// The capabilities `listed`'s signed summary has, as a manifest's print.
+fn allowed_capabilities(listed: &Listed) -> Vec<String> {
+    (listed.capabilities.iter())
+        .filter_map(|text| fe_command::capability::Capability::parse(text).ok())
+        .map(|capability| capability.to_string())
+        .collect()
+}
+
+fn unlisted(capability: &str) -> InstallError {
+    refused(tr!(
+        "workbench-extensions-install-unlisted-capability",
+        capability = capability
+    ))
+}
+
+/// Refuses `bytes`, an archive named as `source` is that `listed` lists,
+/// before anything is unpacked, if a manifest in it asks for a capability
+/// the signed summary doesn't have. A dry pass of the unpacker reads the
+/// archive as unpacking would, every limit and refusal too, writing
+/// nothing, and keeps each `extension.toml` it would write at the top level
+/// or in one folder, in any case. Each must be TOML whose
+/// `[contributes.plugin] capabilities` are all listed; [`check`] and
+/// [`check_listed_capabilities`] check the one installed again once it's
+/// unpacked.
+fn check_archive_manifests(
+    source: &Path,
+    bytes: &[u8],
+    listed: &Listed,
+) -> Result<(), InstallError> {
+    let mut dry = Unpack {
+        root: PathBuf::new(),
+        entries: 0,
+        max_entries: listed.entries.min(MAX_ENTRIES),
+        listed: true,
+        bytes: 0,
+        manifests: Some(Vec::new()),
+    };
+    match Source::of_name(source)? {
+        Source::Zip => dry.zip(io::Cursor::new(bytes))?,
+        Source::TarGz => dry.tar_gz(bytes)?,
+        Source::Folder => return Err(InstallError::Unsupported),
+    }
+    let allowed = allowed_capabilities(listed);
+    for (path, text) in dry.manifests.unwrap_or_default() {
+        let name = path.to_string_lossy().into_owned();
+        let unreadable = |error: String| {
+            refused(tr!(
+                "workbench-extensions-install-manifest-unreadable",
+                name = name.as_str(),
+                error = error
+            ))
+        };
+        let text = String::from_utf8(text).map_err(|error| unreadable(error.to_string()))?;
+        let table: toml::Table = text
+            .parse()
+            .map_err(|error: toml::de::Error| unreadable(error.message().to_owned()))?;
+        let plugin = (table.get("contributes"))
+            .and_then(|contributes| contributes.get(kiln_plugin::manifest::PLUGIN_KIND));
+        let Some(asked) = plugin.and_then(|plugin| plugin.get("capabilities")) else {
+            continue;
+        };
+        let Some(asked) = asked.as_array() else {
+            return Err(unlisted(&asked.to_string()));
+        };
+        for item in asked {
+            let text = match item.as_str() {
+                Some(text) => fe_command::capability::Capability::parse(text)
+                    .map_or_else(|_| text.to_owned(), |capability| capability.to_string()),
+                None => item.to_string(),
+            };
+            if !allowed.contains(&text) {
+                return Err(unlisted(&text));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Listed {
+    /// What `entry`, from the verified signed index, lists of its archive.
+    pub(crate) fn of(entry: &PluginEntry) -> Result<Listed, InstallError> {
+        let version = parse_version(&entry.version).ok_or_else(|| {
+            InstallError::Refused(
+                tr!(
+                    "workbench-extensions-registry-bad-version",
+                    version = entry.version.as_str()
+                )
+                .into(),
+            )
+        })?;
+        Ok(Listed {
+            id: entry.id.clone(),
+            version,
+            sha256: entry.sha256.clone(),
+            size: entry.size,
+            entries: entry.entries as usize,
+            capabilities: entry.capabilities.clone(),
+        })
+    }
+}
+
+/// `1.2.0` as `(1, 2, 0)`.
+fn parse_version(text: &str) -> Option<Version> {
+    let mut parts = text.split('.').map(|part| part.parse::<u32>().ok());
+    let version = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(version)
+}
+
+/// Why a registry install was refused, for the app to say: each is an
+/// [`InstallError::Refused`] with its text.
+impl InstallError {
+    /// No signed index is cached that verifies.
+    pub fn registry_no_index() -> Self {
+        Self::Refused(tr!("workbench-extensions-registry-no-index").into())
+    }
+
+    /// The verified index doesn't list the plugin `id`.
+    pub fn registry_not_listed(id: &str) -> Self {
+        Self::Refused(tr!("workbench-extensions-registry-not-listed", id = id).into())
+    }
+
+    /// The index, or the archive checked against it, was refused: its
+    /// signature, a rollback, the archive's size or hash; `reason` says.
+    pub fn registry_refused(reason: &str) -> Self {
+        Self::Refused(tr!("workbench-extensions-registry-refused", reason = reason).into())
+    }
+
+    /// The serial the registry's index is held to, kept at `path`, can't be
+    /// read or kept: `error` says why.
+    pub fn registry_serial_unusable(path: &str, error: &str) -> Self {
+        Self::Refused(
+            tr!(
+                "workbench-extensions-registry-serial-unusable",
+                path = path,
+                error = error
+            )
+            .into(),
+        )
+    }
+
+    /// The plugin's entry changed between the prompt and the install.
+    pub fn registry_changed() -> Self {
+        Self::Refused(tr!("workbench-extensions-registry-changed").into())
+    }
+
+    /// It needs the extension API `needs`, and the app has `has`.
+    pub fn registry_needs_api(needs: &str, has: &str) -> Self {
+        Self::Refused(
+            tr!(
+                "workbench-extensions-registry-needs-api",
+                needs = needs,
+                has = has
+            )
+            .into(),
+        )
+    }
+
+    /// The download failed, or was cut off at the listed size.
+    pub fn registry_download(reason: &str) -> Self {
+        Self::Io(tr!("workbench-extensions-registry-download", reason = reason).into())
+    }
+}
+
+impl Installed {
+    /// Installs `archive`, downloaded for `entry` and checked against the
+    /// signed index ([`fe_registry::plugins::verified_install`]), into
+    /// `extensions_dir` through [`install_listed`]: its caps, size and hash
+    /// again before anything is unpacked, then its manifest against the
+    /// entry's id, version and capabilities. Replaces one installed with its
+    /// id. Reads and writes files: for a background thread.
+    pub fn from_registry(
+        entry: &PluginEntry,
+        archive: &[u8],
+        extensions_dir: &Path,
+    ) -> Result<Installed, InstallError> {
+        let listed = Listed::of(entry)?;
+        // Only the name is read: it says which kind of archive it is.
+        install_listed_bytes(Path::new(&entry.file), archive, &listed, extensions_dir)
+    }
+}
+
+/// The plugin `id`'s entry, read from the verified cached index.
+type ListPlugin = Rc<dyn Fn(&str, &mut App) -> Task<Result<PluginEntry, InstallError>>>;
+
+/// Downloads the archive of an entry the user agreed to, checks it against
+/// the index and installs it into the extensions directory given.
+type InstallPlugin =
+    Rc<dyn Fn(&PluginEntry, PathBuf, &mut App) -> Task<Result<Installed, InstallError>>>;
+
+/// What the app supplies for installs from the signed index
+/// ([`Workbench::set_plugin_registry`]).
+#[derive(Clone)]
+struct PluginRegistry {
+    listing: ListPlugin,
+    install: InstallPlugin,
+}
+
+impl Global for PluginRegistry {}
+
+/// The registry install prompt's buttons, and the index of Install.
+fn registry_buttons() -> [SharedString; 2] {
+    [
+        tr!("workbench-extensions-install-button"),
+        tr!("workbench-extensions-cancel"),
+    ]
+}
+const INSTALL: usize = 0;
+
+/// The registry install prompt's question and detail for `entry`: who
+/// vouches for it, the installed version it replaces if `replaces`, and
+/// each capability its signed entry lists, with what it lets it do. These
+/// are the most the plugin can ask for; it asks for its grant before it
+/// runs, as any plugin does.
+pub(crate) fn registry_prompt_text(
+    entry: &PluginEntry,
+    replaces: Option<&str>,
+) -> (String, String) {
+    let question = tr!(
+        "workbench-extensions-registry-install-question",
+        name = entry.name.as_str(),
+        version = entry.version.as_str()
+    );
+    let mut lines = vec![
+        tr!(
+            "workbench-extensions-registry-install-signed",
+            id = entry.id.as_str(),
+            license = entry.license.as_str(),
+            kib = entry.size.div_ceil(1024).to_string()
+        )
+        .to_string(),
+    ];
+    if let Some(old) = replaces {
+        lines.push(tr!("workbench-extensions-registry-install-replaces", old = old).into());
+    }
+    lines.push(tr!("workbench-extensions-registry-install-asks").into());
+    if entry.capabilities.is_empty() {
+        lines.push(format!("  {}", tr!("workbench-extensions-plugin-nothing")));
+    }
+    for text in &entry.capabilities {
+        let line = match fe_command::capability::Capability::parse(text) {
+            Ok(capability) => tr!(
+                "workbench-extensions-plugin-capability",
+                capability = capability.to_string(),
+                description = kiln_plugin::warnings::describe(&capability)
+            )
+            .to_string(),
+            Err(_) => text.clone(),
+        };
+        lines.push(format!("  {}", line));
+    }
+    lines.push(tr!("workbench-extensions-install-plugin-asks").into());
+    (question.into(), lines.join("\n"))
 }
 
 /// The check an installed extension's manifest goes through: the app's id
@@ -418,10 +696,13 @@ pub(crate) fn stage_as(
         max_entries: listed_entries.unwrap_or(MAX_ENTRIES).min(MAX_ENTRIES),
         listed: listed_entries.is_some(),
         bytes: 0,
+        manifests: None,
     };
+    #[cfg(test)]
+    UNPACKS.with(|unpacks| unpacks.set(unpacks.get() + 1));
     match kind {
-        Source::Zip => unpack.zip(source)?,
-        Source::TarGz => unpack.tar_gz(source)?,
+        Source::Zip => unpack.zip(fs::File::open(source)?)?,
+        Source::TarGz => unpack.tar_gz(io::BufReader::new(fs::File::open(source)?))?,
         Source::Folder => unpack.folder(source, Path::new(""))?,
     }
     let root = extension_root(&unpacked)?;
@@ -539,7 +820,20 @@ struct Unpack {
     /// Whether the archive is one the signed index lists.
     listed: bool,
     bytes: u64,
+    /// A dry pass ([`check_archive_manifests`]): nothing is written, and the
+    /// manifests it could unpack to are kept here, by path.
+    manifests: Option<Vec<(PathBuf, Vec<u8>)>>,
 }
+
+#[cfg(test)]
+thread_local! {
+    /// How many archives were unpacked to disk on this thread, for the tests
+    /// to see a refusal came first.
+    pub(crate) static UNPACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The most bytes a manifest the dry pass keeps may have.
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// What an entry is.
 enum Kind {
@@ -551,8 +845,8 @@ enum Kind {
 }
 
 impl Unpack {
-    fn zip(&mut self, source: &Path) -> Result<(), InstallError> {
-        let mut archive = zip::ZipArchive::new(fs::File::open(source)?).map_err(zip_error)?;
+    fn zip(&mut self, source: impl Read + io::Seek) -> Result<(), InstallError> {
+        let mut archive = zip::ZipArchive::new(source).map_err(zip_error)?;
         // The archive keeps one entry a name, so a name used twice could
         // hide an entry, and the count.
         if archive.has_duplicate_names() {
@@ -584,8 +878,8 @@ impl Unpack {
     /// Reads the tar header by header, its own long names and pax headers
     /// too, so each counts as an entry and what it holds against the bytes
     /// unpacked before it's read or skipped.
-    fn tar_gz(&mut self, source: &Path) -> Result<(), InstallError> {
-        let gz = flate2::read::GzDecoder::new(io::BufReader::new(fs::File::open(source)?));
+    fn tar_gz(&mut self, source: impl Read) -> Result<(), InstallError> {
+        let gz = flate2::read::GzDecoder::new(source);
         let mut archive = tar::Archive::new(gz);
         // The next entry's name, from a GNU long-name or pax header.
         let mut long_name: Option<Vec<u8>> = None;
@@ -757,6 +1051,34 @@ impl Unpack {
             .file_name()
             .is_some_and(|name| names_marker(&name.to_string_lossy()));
         if marker && !self.listed {
+            return Ok(());
+        }
+        if let Some(manifests) = &mut self.manifests {
+            if let Kind::Dir = kind {
+                return Ok(());
+            }
+            // What could be the manifest, at the top level or in one folder,
+            // in any case, as a case-insensitive filesystem would take it.
+            let parts = relative.components().count();
+            let named = (relative.file_name())
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(MANIFEST_FILE));
+            let room = MAX_UNPACKED - self.bytes;
+            if named && parts <= 2 {
+                let mut text = Vec::new();
+                contents
+                    .take(MAX_MANIFEST_BYTES + 1)
+                    .read_to_end(&mut text)?;
+                if text.len() as u64 > MAX_MANIFEST_BYTES || text.len() as u64 > room {
+                    return Err(too_big());
+                }
+                self.bytes += text.len() as u64;
+                manifests.push((relative, text));
+                return Ok(());
+            }
+            self.bytes += io::copy(&mut contents.take(room + 1), &mut io::sink())?;
+            if self.bytes > MAX_UNPACKED {
+                return Err(too_big());
+            }
             return Ok(());
         }
         if let Kind::Dir = kind {
@@ -1197,6 +1519,114 @@ impl Workbench {
         })
         .detach();
     }
+
+    /// Has [`Workbench::install_from_registry`] read a plugin's entry from
+    /// the verified cached index with `listing`, and download, check and
+    /// install the archive of an entry the user agreed to with `install`.
+    /// Neither is called but by an install from the registry, and `install`
+    /// only once the user said Install to the prompt for what `listing` read.
+    pub fn set_plugin_registry(
+        cx: &mut App,
+        listing: impl Fn(&str, &mut App) -> Task<Result<PluginEntry, InstallError>> + 'static,
+        install: impl Fn(&PluginEntry, PathBuf, &mut App) -> Task<Result<Installed, InstallError>>
+        + 'static,
+    ) {
+        cx.set_global(PluginRegistry {
+            listing: Rc::new(listing),
+            install: Rc::new(install),
+        });
+    }
+
+    /// Installs the plugin `id` from the signed index, through what the app
+    /// set ([`Workbench::set_plugin_registry`]): its entry is read from the verified cached index,
+    /// the prompt shows the capabilities that entry lists, and only after
+    /// Install is the archive downloaded, checked and placed; the toast says
+    /// how it went. Asked again while an install runs, it does nothing.
+    pub fn install_from_registry(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.default_global::<Installs>().busy {
+            return;
+        }
+        let Some(dir) = extensions_dir(cx) else {
+            let (message, detail) = no_extensions_dir();
+            return Workbench::notify(cx, log::Level::Error, message, Some(detail));
+        };
+        let Some(registry) = cx.try_global::<PluginRegistry>().cloned() else {
+            let message = cant_install_named(id);
+            let detail = InstallError::registry_no_index().to_string();
+            return Workbench::notify(cx, log::Level::Error, message, Some(detail));
+        };
+        cx.default_global::<Installs>().busy = true;
+        let listing = (registry.listing)(id, cx);
+        let id = id.to_owned();
+        cx.spawn_in(window, async move |workbench, cx| {
+            let outcome = registry_install_asking(listing, registry, dir, workbench, cx).await;
+            AsyncApp::update(cx, |cx| {
+                cx.default_global::<Installs>().busy = false;
+                match outcome {
+                    None => {}
+                    Some((_, Ok(installed))) => {
+                        let preview = crate::plugin_host::preview_on(cx);
+                        let (message, detail) = installed_text(&installed, preview);
+                        Workbench::notify(cx, log::Level::Info, message, detail);
+                    }
+                    Some((name, Err(error))) => {
+                        let message = cant_install_named(name.as_deref().unwrap_or(&id));
+                        Workbench::notify(cx, log::Level::Error, message, Some(error.to_string()));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+/// Waits for `listing`, asks in `workbench`'s window whether to install
+/// what it lists, and installs it through `registry`: the plugin's name if
+/// it was listed and how that went, or `None` if the user cancelled.
+async fn registry_install_asking(
+    listing: Task<Result<PluginEntry, InstallError>>,
+    registry: PluginRegistry,
+    extensions_dir: PathBuf,
+    workbench: WeakEntity<Workbench>,
+    cx: &mut AsyncWindowContext,
+) -> Option<(Option<String>, Result<Installed, InstallError>)> {
+    let entry = match listing.await {
+        Ok(entry) => entry,
+        Err(error) => return Some((None, Err(error))),
+    };
+    let name = Some(entry.name.clone());
+    let replaces = {
+        let (dir, id) = (extensions_dir.clone(), entry.id.clone());
+        cx.background_spawn(async move {
+            let installed = installed_with(&dir, &id).ok()?;
+            installed.first().map(|dir| installed_version(dir))
+        })
+        .await
+    };
+    let (question, detail) = registry_prompt_text(&entry, replaces.as_deref());
+    let answer = workbench.update_in(cx, |_, window, cx| {
+        let buttons = registry_buttons();
+        window.prompt(
+            PromptLevel::Info,
+            &question,
+            Some(&detail),
+            &buttons.each_ref().map(|button| button.as_ref()),
+            cx,
+        )
+    });
+    let install = match answer {
+        Ok(answer) => answer.await == Ok(INSTALL),
+        Err(_) => false,
+    };
+    if !install {
+        return None;
+    }
+    let installing = cx.update(|_, cx| (registry.install)(&entry, extensions_dir, cx));
+    match installing {
+        Ok(installing) => Some((name, installing.await)),
+        // The window went: what was agreed to in it isn't installed.
+        Err(_) => None,
+    }
 }
 
 /// Stages `source`, asks in `workbench`'s window whether to replace the
@@ -1246,6 +1676,15 @@ pub(crate) fn no_extensions_dir() -> (String, String) {
     let message = tr!("workbench-extensions-install-cant-install");
     let detail = tr!("workbench-extensions-install-no-state-dir");
     (message.into(), detail.into())
+}
+
+/// What a registry install of the plugin `name` that failed says.
+pub(crate) fn cant_install_named(name: &str) -> String {
+    tr!(
+        "workbench-extensions-install-cant-install-from",
+        name = name
+    )
+    .into()
 }
 
 /// What an install of `source` that failed says.

@@ -23,6 +23,9 @@ mod log_file;
 #[cfg(target_os = "macos")]
 mod mac_speller;
 mod perf;
+mod plugin_registry_install;
+#[cfg(test)]
+mod plugin_registry_install_tests;
 mod reopen;
 #[cfg(unix)]
 mod shell_command;
@@ -1085,6 +1088,11 @@ fn main() {
             }
         };
         grammar_registry::start(perf, wait_launch, under_test, automatic_checks, publish, cx);
+        // Plugins the same signed index lists install from it when the user
+        // asks for one, read from its verified cache.
+        if let Some(registry) = plugin_registry_install::Registry::of_app() {
+            plugin_registry_install::set(registry, cx);
+        }
         // Commands, keys, menus, in-window prompts where there are no
         // native alerts, and the config files watched from here on: the
         // vimrc and `vim.remap` too, which give every editor its remaps.

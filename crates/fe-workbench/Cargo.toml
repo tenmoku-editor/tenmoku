@@ -19,6 +19,9 @@ fe-chat-view.workspace = true
 fe-net.workspace = true
 fe-command.workspace = true
 fe-config.workspace = true
+# A plugin's entry in the signed index, which a registry install shows and
+# is held to (extension_install.rs).
+fe-registry.workspace = true
 # Launch configurations (launch_defs.rs): the adapters an `adapter` or a
 # launch.json `type` names, through fe-dap's alias table; and the debug
 # sessions (debug_session.rs).

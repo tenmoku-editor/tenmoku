@@ -99,7 +99,23 @@ workbench-extensions-plugin-full-access = Full access
 workbench-extensions-install-not-listed = The archive isn't the one the registry lists (SHA-256 { $sha }, { $size } bytes).
 workbench-extensions-install-listed-mismatch = The archive holds { $found_id } { $found_version }, not the { $id } { $version } the registry lists.
 workbench-extensions-install-unlisted-capability = The plugin asks for { $capability }, which the registry doesn't list for it.
+workbench-extensions-install-manifest-unreadable = Its { $name } can't be read: { $error }
 workbench-extensions-plugin-unsigned = Unsigned (installed from a file)
+
+## Installing a plugin from the signed registry index (extension_install.rs)
+
+workbench-extensions-registry-install-question = Install the plugin { $name } { $version } from the registry?
+workbench-extensions-registry-install-signed = { $id }, { $license }, { $kib } KiB. The registry signed it, and lists what it may ask for.
+workbench-extensions-registry-install-replaces = It replaces the installed version { $old }.
+workbench-extensions-registry-install-asks = It may ask to:
+workbench-extensions-registry-no-index = No signed registry index is cached that checks out. Connect to the internet and try again.
+workbench-extensions-registry-not-listed = The registry doesn't list a plugin { $id }.
+workbench-extensions-registry-refused = The registry's index or archive was refused: { $reason }
+workbench-extensions-registry-serial-unusable = The serial the registry's index is held to, in { $path }, can't be read or kept: { $error }
+workbench-extensions-registry-changed = The registry's entry for it changed since you were asked. Try again.
+workbench-extensions-registry-needs-api = It needs extension API { $needs }, and this app has { $has }.
+workbench-extensions-registry-download = The download failed: { $reason }
+workbench-extensions-registry-bad-version = The registry lists its version as { $version }, which isn't major.minor.patch.
 workbench-extensions-plugin-full-access-detail = Full access: it holds net:* or process.spawn:*
 # `$capabilities` is a list of capabilities, each with what it lets the
 # plugin do, joined by "; ".

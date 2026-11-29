@@ -85,6 +85,8 @@ gpui = { workspace = true, features = ["test-support", "leak-detection"] }
 kiln = { workspace = true, features = ["test-support"] }
 kiln-l10n = { workspace = true, features = ["lint"] }
 futures.workspace = true
+# The plugin archives the fake registry of plugin_registry_install_tests.rs serves.
+zip.workspace = true
 
 [lints]
 workspace = true

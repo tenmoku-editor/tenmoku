@@ -68,6 +68,12 @@ const READ_LOCK_WAIT: Duration = Duration::from_secs(2);
 const KEPT_INDEX_FILE: &str = "index.json.kept";
 const KEPT_SIG_FILE: &str = "index.json.sig.kept";
 
+/// The highest serial a commit has written, beside the cache's directory
+/// (`<state dir>/registry.serial`) rather than in it, so that a pair put back
+/// on disk from an older signed index is still a rollback to a plugin
+/// install ([`Cache::persisted_serial`]).
+const SERIAL_EXTENSION: &str = "serial";
+
 const LOG: &str = "fastedit::grammar_registry";
 
 /// What the app compiled in from `registry.toml`.
@@ -76,6 +82,9 @@ pub(crate) struct Baked {
     pub(crate) index_url: String,
     pub(crate) url_template: String,
     pub(crate) public_key: PublicKey,
+    /// The key as `registry.toml` has it, base64, for
+    /// [`fe_registry::plugins::verified_install`].
+    pub(crate) public_key_base64: String,
 }
 
 /// [`REGISTRY_TOML`], parsed, with its key decoded.
@@ -90,6 +99,7 @@ pub(crate) fn baked() -> Result<Baked, String> {
         index_url: registry.index_url,
         url_template: registry.url_template,
         public_key,
+        public_key_base64: key,
     })
 }
 
@@ -149,6 +159,42 @@ pub(crate) fn verify_index(
     Index::parse(text).map_err(|error| IndexError::Invalid(error.to_string()))
 }
 
+/// The floor's two copies: the serial file beside the cache's directory
+/// ([`Cache::persisted_serial`]) and the text of the commit's lock file in
+/// it, the one place in the directory a floor can be kept. A cache from
+/// before the floor was kept has neither.
+///
+/// Known limit (T729 C1, outside the threat model): the floor defends
+/// against a remote or network rollback, an older signed index served or
+/// fetched. Someone who can write the state directory can remove both
+/// copies (or restore an older `registry/` with an empty lock file) and put
+/// back or let in an older, genuinely signed index, which then reads as a
+/// cache from before the floor and sets it lower. Such a writer can already
+/// replace the app's own state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeptCopies {
+    file: Option<u64>,
+    lock: Option<u64>,
+}
+
+impl KeptCopies {
+    /// The floor they keep: the higher, while the serial file is there; none
+    /// with neither; and with only the lock file's, an error: the serial
+    /// file was removed, and the cache may have been put back older with it.
+    fn floor(self) -> io::Result<Option<u64>> {
+        match (self.file, self.lock) {
+            (Some(file), lock) => Ok(Some(file.max(lock.unwrap_or(0)))),
+            (None, Some(_)) => Err(io::ErrorKind::NotFound.into()),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Whether both copies are `floor`.
+    fn both(self, floor: u64) -> bool {
+        self.file == Some(floor) && self.lock == Some(floor)
+    }
+}
+
 /// The last good index and its signature: `<state dir>/registry/index.json`
 /// and `index.json.sig`.
 #[derive(Clone, Debug)]
@@ -183,6 +229,129 @@ impl Cache {
 
     fn kept_sig_path(&self) -> PathBuf {
         self.dir.join(KEPT_SIG_FILE)
+    }
+
+    pub(crate) fn serial_path(&self) -> PathBuf {
+        self.dir.with_extension(SERIAL_EXTENSION)
+    }
+
+    /// The highest serial a commit has kept: none if there's no file yet.
+    /// One that can't be read, or isn't a number, is an error, and fails
+    /// what reads it closed: a commit, a plugin install.
+    ///
+    /// Only a plugin install is held to it as a floor
+    /// ([`crate::plugin_registry_install`]). The grammar cache isn't: a
+    /// cached pair that doesn't verify is no cache, and any verified index
+    /// may replace it, as before.
+    pub(crate) fn persisted_serial(&self) -> io::Result<Option<u64>> {
+        match fs::read_to_string(self.serial_path()) {
+            Ok(text) => (text.trim().parse())
+                .map(Some)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The floor a plugin install is held to, from its two copies
+    /// ([`KeptCopies`]): the serial file and the text of the commit's lock
+    /// file, which only a cache whose floor was kept has. A cache from before
+    /// the floor was kept has neither, and its verified index's serial is
+    /// kept as the floor from now on. None only then with no verified cache.
+    /// A copy that can't be read, a serial file gone while the lock file says
+    /// it was kept, or a floor that can't be kept is an error, never passed
+    /// over. Read and kept under the commit's lock, so a commit can't land
+    /// between reading the cache and keeping its serial.
+    pub(crate) fn floor(&self, key: &PublicKey) -> io::Result<Option<u64>> {
+        if !self.dir.is_dir() {
+            return self.persisted_serial();
+        }
+        let mut lock = self.lock_file()?;
+        lock.lock()?;
+        let copies = self.copies(&mut lock)?;
+        let floor = match copies.floor()? {
+            Some(floor) => Some(floor),
+            None => self.cached_serial(key),
+        };
+        if let Some(floor) = floor
+            && !copies.both(floor)
+        {
+            self.keep_floor(&mut lock, floor)?;
+        }
+        Ok(floor)
+    }
+
+    /// Calls `check` with the verified cached pair (the index, its bytes and
+    /// its signature's: the main pair, else the kept one) and the kept floor
+    /// ([`KeptCopies::floor`]), under a shared hold of the commit's lock
+    /// that waits as long as a commit holds it: no commit lands until
+    /// `check` returns, so what it checks stays the cache while it acts on
+    /// it. An error taking the lock or reading the floor is returned.
+    pub(crate) fn with_signed<T>(
+        &self,
+        key: &PublicKey,
+        check: impl FnOnce(Option<(Index, Vec<u8>, Vec<u8>)>, Option<u64>) -> T,
+    ) -> io::Result<T> {
+        let (_held, floor) = match self.dir.is_dir() {
+            true => {
+                let mut lock = self.lock_file()?;
+                lock.lock_shared()?;
+                let floor = self.copies(&mut lock)?.floor()?;
+                (Some(lock), floor)
+            }
+            false => (None, self.persisted_serial()?),
+        };
+        let pair = verified(&self.index_path(), &self.sig_path(), key)
+            .or_else(|| verified(&self.kept_index_path(), &self.kept_sig_path(), key));
+        Ok(check(pair, floor))
+    }
+
+    /// The floor's two copies, read through `lock`, the commit's lock file,
+    /// held.
+    fn copies(&self, lock: &mut fs::File) -> io::Result<KeptCopies> {
+        let file = self.persisted_serial()?;
+        let mut text = String::new();
+        io::Seek::seek(lock, io::SeekFrom::Start(0))?;
+        io::Read::read_to_string(lock, &mut text)?;
+        let lock = match text.trim() {
+            "" => None,
+            text => Some(
+                (text.parse())
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+            ),
+        };
+        Ok(KeptCopies { file, lock })
+    }
+
+    /// Keeps `floor` in both copies, the serial file first: a failure
+    /// between them leaves the serial file ahead, which [`KeptCopies::floor`]
+    /// takes. `lock` is the commit's lock file, held exclusively.
+    fn keep_floor(&self, lock: &mut fs::File, floor: u64) -> io::Result<()> {
+        let text = format!("{floor}\n");
+        self.write(&self.serial_path(), text.as_bytes())?;
+        lock.set_len(0)?;
+        io::Seek::seek(lock, io::SeekFrom::Start(0))?;
+        io::Write::write_all(lock, text.as_bytes())?;
+        lock.sync_all()
+    }
+
+    /// The verified cached index's serial: the main pair's, else the kept
+    /// one's. Read under the commit's lock.
+    fn cached_serial(&self, key: &PublicKey) -> Option<u64> {
+        verified(&self.index_path(), &self.sig_path(), key)
+            .or_else(|| verified(&self.kept_index_path(), &self.kept_sig_path(), key))
+            .map(|(index, ..)| index.serial)
+    }
+
+    /// The commit's lock file, opened. Its text is the floor's second copy
+    /// ([`KeptCopies`]).
+    fn lock_file(&self) -> io::Result<fs::File> {
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.dir.join(LOCK_FILE))
     }
 
     /// The cached index, verified against `key` again: one that's missing,
@@ -272,10 +441,15 @@ impl Cache {
     ///
     /// Under the cache's lock, it reads the cached serial again (another
     /// launch may have committed since this one fetched) and refuses a lower
-    /// one. It copies the cached pair aside, writes the new pair to temporary
-    /// files and renames them into place, the signature first, then removes
-    /// the copy. A reader between the renames, or after a failure or a crash
-    /// there, sees a pair that doesn't verify and takes the kept one.
+    /// one. It keeps the highest serial yet, the new one included
+    /// ([`Cache::floor`]), before anything else: a kept serial that can't be
+    /// read or written, or a serial file gone while the lock file says it was
+    /// kept, fails the commit with the cache as it was, and one kept ahead of a commit that then fails holds plugin
+    /// installs to it until a commit lands. It then copies the cached pair
+    /// aside, writes the new pair to temporary files and renames them into
+    /// place, the signature first, then removes the copy. A reader between
+    /// the renames, or after a failure or a crash there, sees a pair that
+    /// doesn't verify and takes the kept one.
     pub(crate) fn commit_with(
         &self,
         key: &PublicKey,
@@ -285,11 +459,7 @@ impl Cache {
         between: impl FnOnce() -> io::Result<()>,
     ) -> Result<(), IndexError> {
         fs::create_dir_all(&self.dir)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.dir.join(LOCK_FILE))?;
+        let mut lock = self.lock_file()?;
         // Released when `lock` is dropped.
         lock.lock()?;
         let current = verified(&self.index_path(), &self.sig_path(), key);
@@ -305,6 +475,13 @@ impl Cache {
                 found: serial,
                 cached,
             });
+        }
+        // A floor gone missing fails the commit, as an older index would
+        // otherwise set it lower.
+        let copies = self.copies(&mut lock)?;
+        let highest = (copies.floor()?).max(cached).unwrap_or(0).max(serial);
+        if !copies.both(highest) {
+            self.keep_floor(&mut lock, highest)?;
         }
         if let Some((_, current_index, current_sig)) = &current {
             self.write(&self.kept_sig_path(), current_sig)?;
@@ -918,6 +1095,219 @@ mod cache_read_tests {
         });
 
         assert_eq!(read.map(|index| index.serial), Some(5));
+        writer.unwrap().join().unwrap();
+        assert_eq!(cache.load(&public).map(|index| index.serial), Some(7));
+    }
+
+    /// Keys for a test.
+    fn keys() -> (PublicKey, PrivateKey) {
+        let (public, private) = update_signature::generate();
+        (
+            PublicKey::from_base64(&public).unwrap(),
+            PrivateKey::from_base64(&private).unwrap(),
+        )
+    }
+
+    /// Each commit keeps the highest serial beside the cache's directory,
+    /// before it writes the pair, which a cache that no longer verifies
+    /// doesn't lower: only the grammar cache takes the older index then.
+    #[test]
+    fn commits_keep_the_highest_serial_beside_the_cache() {
+        let (public, private) = keys();
+        let state = tempfile::tempdir().unwrap();
+        let cache = Cache::new(state.path());
+        assert_eq!(cache.persisted_serial().unwrap(), None);
+        assert_eq!(cache.floor(&public).unwrap(), None);
+        for serial in [5, 7] {
+            let (index, sig) = signed(serial, &private);
+            cache.commit(&public, serial, &index, &sig).unwrap();
+            assert_eq!(cache.persisted_serial().unwrap(), Some(serial));
+        }
+        assert_eq!(cache.serial_path(), state.path().join("registry.serial"));
+        // Its second copy is the lock file's text.
+        assert_eq!(
+            fs::read_to_string(cache.dir.join(LOCK_FILE)).unwrap(),
+            "7\n"
+        );
+
+        // The cached pair is edited on disk: an older index replaces it, and
+        // the serial kept stays the highest.
+        fs::write(cache.sig_path(), "not a signature\n").unwrap();
+        let (older, older_sig) = signed(3, &private);
+        cache.commit(&public, 3, &older, &older_sig).unwrap();
+        assert_eq!(cache.load(&public).map(|index| index.serial), Some(3));
+        assert_eq!(cache.persisted_serial().unwrap(), Some(7));
+        assert_eq!(cache.floor(&public).unwrap(), Some(7));
+    }
+
+    /// Makes `cache` as one written before the floor was kept: no serial
+    /// file, and an empty lock file.
+    fn from_before_the_floor(cache: &Cache) {
+        fs::remove_file(cache.serial_path()).unwrap();
+        fs::write(cache.dir.join(LOCK_FILE), "").unwrap();
+    }
+
+    /// A cache from before the serial was kept gets its verified serial as
+    /// the floor, kept from then on.
+    #[test]
+    fn a_cache_without_a_kept_serial_gets_its_own() {
+        let (public, private) = keys();
+        let state = tempfile::tempdir().unwrap();
+        let cache = Cache::new(state.path());
+        let (index, sig) = signed(6, &private);
+        cache.commit(&public, 6, &index, &sig).unwrap();
+        from_before_the_floor(&cache);
+        assert_eq!(cache.floor(&public).unwrap(), Some(6));
+        assert_eq!(fs::read_to_string(cache.serial_path()).unwrap(), "6\n");
+        assert_eq!(
+            fs::read_to_string(cache.dir.join(LOCK_FILE)).unwrap(),
+            "6\n"
+        );
+        // An older pair put back on disk afterwards doesn't lower it.
+        let (older, older_sig) = signed(4, &private);
+        fs::write(cache.index_path(), older).unwrap();
+        fs::write(cache.sig_path(), older_sig).unwrap();
+        assert_eq!(cache.floor(&public).unwrap(), Some(6));
+    }
+
+    /// A floor that was kept and whose serial file is gone isn't taken for
+    /// a cache from before it: the floor, a check and a commit all fail, so
+    /// an older pair put back, or an older index fetched, never sets it.
+    #[test]
+    fn a_kept_floor_gone_missing_fails_closed() {
+        let (public, private) = keys();
+        let state = tempfile::tempdir().unwrap();
+        let cache = Cache::new(state.path());
+        let (index, sig) = signed(7, &private);
+        cache.commit(&public, 7, &index, &sig).unwrap();
+        fs::remove_file(cache.serial_path()).unwrap();
+        let (older, older_sig) = signed(4, &private);
+        fs::write(cache.index_path(), &older).unwrap();
+        fs::write(cache.sig_path(), &older_sig).unwrap();
+        assert!(cache.floor(&public).is_err());
+        assert!(cache.with_signed(&public, |_, _| ()).is_err());
+        assert!(matches!(
+            cache.commit(&public, 4, &older, &older_sig),
+            Err(super::IndexError::Io(_))
+        ));
+        // Nor with a cached pair that no longer verifies, as a refresh of an
+        // older index would commit.
+        fs::write(cache.sig_path(), "not a signature\n").unwrap();
+        let (oldest, oldest_sig) = signed(3, &private);
+        assert!(matches!(
+            cache.commit(&public, 3, &oldest, &oldest_sig),
+            Err(super::IndexError::Io(_))
+        ));
+        assert!(!cache.serial_path().exists());
+        assert_eq!(
+            fs::read_to_string(cache.dir.join(LOCK_FILE)).unwrap(),
+            "7\n"
+        );
+        assert_eq!(fs::read(cache.index_path()).unwrap(), older);
+    }
+
+    /// A kept serial that can't be read fails closed: the floor is an error,
+    /// and a commit fails with the cache as it was.
+    #[test]
+    fn an_unreadable_kept_serial_fails_closed() {
+        let (public, private) = keys();
+        let state = tempfile::tempdir().unwrap();
+        let cache = Cache::new(state.path());
+        let (index, sig) = signed(5, &private);
+        cache.commit(&public, 5, &index, &sig).unwrap();
+        for unreadable in ["seven\n", ""] {
+            fs::write(cache.serial_path(), unreadable).unwrap();
+            assert!(cache.persisted_serial().is_err(), "{unreadable:?}");
+            assert!(cache.floor(&public).is_err(), "{unreadable:?}");
+            let (newer, newer_sig) = signed(6, &private);
+            assert!(matches!(
+                cache.commit(&public, 6, &newer, &newer_sig),
+                Err(super::IndexError::Io(_))
+            ));
+            assert_eq!(cache.load(&public).map(|index| index.serial), Some(5));
+        }
+        // A directory there can't be read either.
+        fs::remove_file(cache.serial_path()).unwrap();
+        fs::create_dir(cache.serial_path()).unwrap();
+        assert!(cache.floor(&public).is_err());
+    }
+
+    /// A serial that can't be kept fails the commit before the pair is
+    /// touched, and fails a floor a cache would get its own serial for.
+    #[cfg(unix)]
+    #[test]
+    fn a_serial_that_cannot_be_kept_fails_the_commit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (public, private) = keys();
+        let state = tempfile::tempdir().unwrap();
+        let cache = Cache::new(state.path());
+        let (index, sig) = signed(5, &private);
+        cache.commit(&public, 5, &index, &sig).unwrap();
+        from_before_the_floor(&cache);
+        // The serial goes beside the cache's directory: that's read-only now.
+        let permissions = fs::metadata(state.path()).unwrap().permissions();
+        fs::set_permissions(state.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let (newer, newer_sig) = signed(6, &private);
+        let committed = cache.commit(&public, 6, &newer, &newer_sig);
+        let floor = cache.floor(&public);
+        fs::set_permissions(state.path(), permissions).unwrap();
+        assert!(
+            matches!(committed, Err(super::IndexError::Io(_))),
+            "{committed:?}"
+        );
+        assert!(floor.is_err(), "{floor:?}");
+        assert_eq!(cache.load(&public).map(|index| index.serial), Some(5));
+        assert_eq!(cache.persisted_serial().unwrap(), None);
+    }
+
+    /// A commit interrupted between its renames has kept its serial already:
+    /// the floor is ahead of the kept pair until the next commit lands.
+    #[test]
+    fn an_interrupted_commit_leaves_the_floor_ahead() {
+        let (public, private) = keys();
+        let state = tempfile::tempdir().unwrap();
+        let cache = Cache::new(state.path());
+        let (index, sig) = signed(5, &private);
+        cache.commit(&public, 5, &index, &sig).unwrap();
+        let (newer, newer_sig) = signed(7, &private);
+        let failed = cache.commit_with(&public, 7, &newer, &newer_sig, || {
+            Err(std::io::Error::other("interrupted"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(cache.load(&public).map(|index| index.serial), Some(5));
+        assert_eq!(cache.floor(&public).unwrap(), Some(7));
+        cache.commit(&public, 7, &newer, &newer_sig).unwrap();
+        assert_eq!(cache.load(&public).map(|index| index.serial), Some(7));
+        assert_eq!(cache.floor(&public).unwrap(), Some(7));
+    }
+
+    /// A commit waits while a reader holds the cache through
+    /// [`Cache::with_signed`], so what it checks stays the cache.
+    #[test]
+    fn a_commit_waits_for_a_check_holding_the_cache() {
+        let (public, private) = keys();
+        let state = tempfile::tempdir().unwrap();
+        let cache = Cache::new(state.path());
+        let (index, sig) = signed(5, &private);
+        cache.commit(&public, 5, &index, &sig).unwrap();
+        let (newer, newer_sig) = signed(7, &private);
+        let (done, committed) = mpsc::channel();
+        let mut writer = None;
+        let seen = cache
+            .with_signed(&public, |pair, floor| {
+                let (cache, public) = (cache.clone(), public.clone());
+                writer = Some(thread::spawn(move || {
+                    cache.commit(&public, 7, &newer, &newer_sig).unwrap();
+                    done.send(()).unwrap();
+                }));
+                assert!(
+                    committed.recv_timeout(Duration::from_millis(200)).is_err(),
+                    "the commit waits"
+                );
+                (pair.map(|(index, ..)| index.serial), floor)
+            })
+            .unwrap();
+        assert_eq!(seen, (Some(5), Some(5)));
         writer.unwrap().join().unwrap();
         assert_eq!(cache.load(&public).map(|index| index.serial), Some(7));
     }

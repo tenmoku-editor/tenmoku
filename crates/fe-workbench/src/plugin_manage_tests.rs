@@ -21,7 +21,8 @@ use fe_command::{
     capability::{Capability, Grants},
 };
 use fe_gpui::commands::RunCommand;
-use gpui::{App, Entity, Focusable as _, TestAppContext, VisualTestContext};
+use fe_registry::plugins::PluginEntry;
+use gpui::{App, AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
 use kiln::{
     Config,
     core::{
@@ -1225,4 +1226,269 @@ fn a_listed_install_unpacks_the_bytes_that_were_hashed() {
     )
     .unwrap();
     assert_eq!(staged.installed().id, ID);
+}
+
+/// The index's entry for the archive at `path`, of `entries` entries,
+/// listing `capabilities`.
+fn registry_entry(path: &Path, entries: usize, capabilities: &[&str]) -> PluginEntry {
+    let listed = listed_for(path, entries);
+    PluginEntry {
+        id: listed.id,
+        name: "Tool".into(),
+        version: "1.0.0".into(),
+        api_minor: 1,
+        license: "MIT".into(),
+        file: format!("{ID}-1.0.0.zip"),
+        sha256: listed.sha256,
+        size: listed.size,
+        entries: entries as u32,
+        capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+        description: None,
+    }
+}
+
+#[test]
+fn the_registry_prompt_shows_the_listed_capabilities() {
+    use crate::extension_install::registry_prompt_text;
+    let dir = TempDir::new().unwrap();
+    let (zip, entries) = zipped(dir.path(), ID, None);
+    let entry = registry_entry(&zip, entries, &["buffer.read", "net:example.com"]);
+    let (question, detail) = registry_prompt_text(&entry, None);
+    assert_eq!(question, "Install the plugin Tool 1.0.0 from the registry?");
+    assert!(detail.contains("acme.tool, MIT"), "{detail}");
+    assert!(detail.contains("The registry signed it"), "{detail}");
+    assert!(
+        detail.contains("  buffer.read: read the text of your open files\n"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("  net:example.com: connect to example.com\n"),
+        "{detail}"
+    );
+    // Signed: never the local installs' marker.
+    assert!(!detail.contains("nsigned"), "{detail}");
+    assert!(!detail.contains("replaces"), "{detail}");
+    let (_, detail) = registry_prompt_text(&entry, Some("0.9.0"));
+    assert!(
+        detail.contains("It replaces the installed version 0.9.0."),
+        "{detail}"
+    );
+    let nothing = PluginEntry {
+        capabilities: Vec::new(),
+        ..entry
+    };
+    let (_, detail) = registry_prompt_text(&nothing, None);
+    assert!(detail.contains("It may ask to:\n  nothing"), "{detail}");
+}
+
+/// The app with the workbench's commands, installing into `extensions`, and
+/// a workbench focused in a window of its own.
+fn registry_window<'a>(
+    cx: &'a mut TestAppContext,
+    extensions: &Path,
+) -> (Entity<Workbench>, &'a mut VisualTestContext) {
+    let extensions = extensions.to_owned();
+    cx.update(|cx| {
+        fe_gpui::init(cx);
+        crate::init(cx);
+        crate::extension_install::set_extensions_dir(cx, extensions);
+    });
+    let launch = crate::Launch {
+        root: None,
+        file: None,
+    };
+    let (workbench, vcx) = cx.add_window_view(move |window, cx| {
+        let theme = fe_gpui::EditorTheme::default_dark(cx);
+        Workbench::new(
+            launch,
+            theme,
+            fe_gpui::EditorSettings::default(),
+            window,
+            cx,
+        )
+    });
+    vcx.update(|window, cx| {
+        window.activate_window();
+        window.focus(&workbench.focus_handle(cx), cx);
+    });
+    vcx.run_until_parked();
+    (workbench, vcx)
+}
+
+/// A registry install asks first, showing what the signed entry lists;
+/// Cancel downloads nothing, and Install installs it as registry-verified,
+/// not unsigned as a local install is.
+#[gpui::test]
+fn a_registry_install_asks_with_the_listed_capabilities(cx: &mut TestAppContext) {
+    use crate::{InstallError, Installed};
+    let dir = TempDir::new().unwrap();
+    let extensions = dir.path().join("extensions");
+    let (zip, entries) = zipped(dir.path(), ID, None);
+    let archive = fs::read(&zip).unwrap();
+    let entry = registry_entry(&zip, entries, &["buffer.read", "net:example.com"]);
+    let installs = Arc::new(Mutex::new(Vec::<PluginEntry>::new()));
+    let (workbench, vcx) = registry_window(cx, &extensions);
+    vcx.update(|_, cx| {
+        let listed = entry.clone();
+        let listing = move |id: &str, _: &mut App| {
+            let found = (id == listed.id)
+                .then(|| listed.clone())
+                .ok_or_else(|| InstallError::registry_not_listed(id));
+            gpui::Task::ready(found)
+        };
+        let (installs, archive) = (installs.clone(), archive.clone());
+        let install = move |entry: &PluginEntry, dir: PathBuf, cx: &mut App| {
+            installs.lock().unwrap().push(entry.clone());
+            let (entry, archive) = (entry.clone(), archive.clone());
+            cx.background_spawn(async move { Installed::from_registry(&entry, &archive, &dir) })
+        };
+        Workbench::set_plugin_registry(cx, listing, install);
+    });
+
+    // Cancel: nothing installs.
+    workbench.update_in(vcx, |workbench, window, cx| {
+        workbench.install_from_registry(ID, window, cx)
+    });
+    vcx.run_until_parked();
+    let (question, detail) = vcx.pending_prompt().expect("the install prompt");
+    assert_eq!(question, "Install the plugin Tool 1.0.0 from the registry?");
+    assert!(
+        detail.contains("net:example.com: connect to example.com"),
+        "{detail}"
+    );
+    vcx.simulate_prompt_answer("Cancel");
+    vcx.run_until_parked();
+    assert!(installs.lock().unwrap().is_empty());
+    assert!(!extensions.join(ID).exists());
+
+    // Install: what was shown is what's installed.
+    workbench.update_in(vcx, |workbench, window, cx| {
+        workbench.install_from_registry(ID, window, cx)
+    });
+    vcx.run_until_parked();
+    vcx.simulate_prompt_answer("Install");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !extensions.join(ID).exists() {
+        assert!(Instant::now() < deadline, "the install didn't land");
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    vcx.run_until_parked();
+    assert_eq!(*installs.lock().unwrap(), vec![entry]);
+    let installed = extensions.join(ID);
+    assert!(super::is_registry_installed(&installed));
+    let row = PluginRow::of(&PluginInfo {
+        dir: installed,
+        ..info(&[], PluginState::Running)
+    });
+    assert!(!row.unsigned);
+    assert!(!row.detail().iter().any(|part| part.contains("nsigned")));
+    let shown = toasts(&workbench, vcx);
+    assert!(
+        shown
+            .iter()
+            .any(|toast| toast.starts_with("Installed Tool 1.0.0")),
+        "{shown:?}"
+    );
+
+    // One the index doesn't list says so, and asks nothing.
+    workbench.update_in(vcx, |workbench, window, cx| {
+        workbench.install_from_registry("acme.other", window, cx)
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.has_pending_prompt());
+    let shown = toasts(&workbench, vcx);
+    assert!(
+        shown
+            .iter()
+            .any(|toast| toast.contains("Can't install acme.other")
+                && toast.contains("doesn't list a plugin acme.other")),
+        "{shown:?}"
+    );
+}
+
+/// An archive at `path` holding `files`, a `.zip` or a `.tar.gz` by its
+/// name: its entry count.
+fn archive_of(path: &Path, files: &[(&str, &[u8])]) -> usize {
+    use std::io::Write as _;
+    if path.to_string_lossy().ends_with(".zip") {
+        let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, contents) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(contents).unwrap();
+        }
+        zip.finish().unwrap();
+    } else {
+        let gz = flate2::write::GzEncoder::new(
+            fs::File::create(path).unwrap(),
+            flate2::Compression::default(),
+        );
+        let mut tar = tar::Builder::new(gz);
+        for (name, contents) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, name, *contents).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+    files.len()
+}
+
+/// A manifest asking for more than the signed summary lists is refused
+/// before anything is unpacked, wherever unpacking would find it: at the
+/// top level, in a single folder, named in another case, in a `.tar.gz`.
+#[test]
+fn a_listed_capability_mismatch_is_refused_before_anything_is_unpacked() {
+    use crate::extension_install::{Listed, UNPACKS, install_listed};
+    let unpacks = || UNPACKS.with(|unpacks| unpacks.get());
+    let dir = TempDir::new().unwrap();
+    let extensions = dir.path().join("extensions");
+    let (zip, entries) = zipped(dir.path(), ID, None);
+    // The fixture asks for buffer.read, which these don't list.
+    let narrow = |path: &Path, entries: usize| Listed {
+        capabilities: vec!["net:*".into()],
+        ..listed_for(path, entries)
+    };
+    let before = unpacks();
+    let refused = install_listed(&zip, &narrow(&zip, entries), &extensions).unwrap_err();
+    assert!(refused.to_string().contains("buffer.read"), "{refused}");
+    assert_eq!(unpacks(), before, "nothing was unpacked");
+
+    let manifest = fs::read(dir.path().join("src").join("extension.toml")).unwrap();
+    for (file, name) in [
+        ("nested.zip", "tool/extension.toml"),
+        ("upper.zip", "EXTENSION.TOML"),
+        ("plain.tar.gz", "extension.toml"),
+        ("nested.tar.gz", "tool/extension.toml"),
+    ] {
+        let path = dir.path().join(file);
+        let entries = archive_of(&path, &[(name, &manifest), ("plugin.wasm", b"(module)")]);
+        let refused = install_listed(&path, &narrow(&path, entries), &extensions).unwrap_err();
+        assert!(
+            refused.to_string().contains("buffer.read"),
+            "{file}: {refused}"
+        );
+        assert_eq!(unpacks(), before, "{file}: nothing was unpacked");
+    }
+    // A manifest that isn't TOML is refused before it's unpacked too.
+    let path = dir.path().join("broken.zip");
+    let entries = archive_of(&path, &[("extension.toml", b"id = ")]);
+    let refused = install_listed(&path, &narrow(&path, entries), &extensions).unwrap_err();
+    assert!(refused.to_string().contains("can't be read"), "{refused}");
+    assert_eq!(unpacks(), before);
+    assert!(fs::read_dir(&extensions).map(|r| r.count()).unwrap_or(0) == 0);
+
+    // One whose manifest asks for what's listed is unpacked, once.
+    install_listed(&zip, &listed_for(&zip, entries_of(&zip)), &extensions).unwrap();
+    assert_eq!(unpacks(), before + 1);
+}
+
+/// How many entries the zip at `path` has.
+fn entries_of(path: &Path) -> usize {
+    zip::ZipArchive::new(fs::File::open(path).unwrap())
+        .unwrap()
+        .len()
 }

@@ -102,6 +102,22 @@ impl PluginEntry {
         Ok(())
     }
 
+    /// The release the archive is in: `<id>-<first 16 hex of its SHA-256>`,
+    /// as a language's [`crate::grammars::Language::tag`] is, so that a new
+    /// archive is a new release and a published one never changes.
+    pub fn tag(&self) -> String {
+        let digest = self.sha256.get(..16).unwrap_or(&self.sha256);
+        format!("{}-{digest}", self.id)
+    }
+
+    /// The archive's URL: `url_template` with `{tag}` ([`PluginEntry::tag`])
+    /// and `{file}` replaced.
+    pub fn url(&self, url_template: &str) -> String {
+        url_template
+            .replace("{tag}", &self.tag())
+            .replace("{file}", &self.file)
+    }
+
     /// The caps on the archive: what an app checks before it downloads, so
     /// it reads at most [`PluginEntry::size`] bytes.
     pub fn check_limits(&self) -> Result<(), String> {

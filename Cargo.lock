@@ -2272,6 +2272,7 @@ dependencies = [
  "tree-sitter",
  "velopack",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
