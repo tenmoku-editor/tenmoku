@@ -29,6 +29,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "native_scanners"
+path = "fuzz_targets/native_scanners.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "buffer_edits"
 path = "fuzz_targets/buffer_edits.rs"
 test = false

@@ -1,0 +1,2 @@
+a{b{c{&:hover{d{&::e{color:red}}}}}}
+@media x{@supports y{@layer z{a{b{}}}}}

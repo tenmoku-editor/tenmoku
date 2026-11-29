@@ -5,7 +5,9 @@ reparse that never finishes and keeps allocating, which in the editor would
 pin a core and exhaust memory. Six grammars' incremental reparses disagree
 with a fresh parse. All are upstream bugs in tree-sitter or its grammars
 and get their own bugfix cards; none is fixed here. Run 2026-10-03. Source
-card T12.
+card T12. The native-scanner runs of 2026-11-28 (T2174) are under "Native
+scanners" at the end: no memory errors there either, and tree-sitter 0.27.2
+fixes the TSX hang (finding 3).
 
 ## Setup
 
@@ -356,3 +358,237 @@ extras placement are core behaviour.
   text, and with a single origin nothing was refused.
 - Fuzzing stays by hand, as the card says. An on-demand CI job like `soak`
   remains an open question for a person to decide.
+
+## Native scanners
+
+Run 2026-11-28, card T2174. `fuzz_targets/native_scanners.rs` runs hostile
+text through the eight built-in grammars with a C external scanner that
+stay native (`docs/decisions/mmtvcy52fr-native-grammars-as-wasm.md`): css,
+javascript, just, lua, rust, toml, typescript and tsx. Each input gets a
+fresh parse, up to 8 edits each with an incremental reparse, a walk of the
+whole tree and a highlight of the whole text. The highlight compiles only
+injected languages from the same eight, so no other grammar's scanner runs.
+Nothing is compared, so the only failures are sanitizer reports, aborts,
+panics, timeouts and running out of memory.
+
+Result: no memory errors, aborts, panics or out-of-memory in any grammar.
+typescript and tsx had 10 timeouts between them over both rounds of runs,
+all from one tree-sitter error-recovery loop. It has the same cause as finding 3 and is fixed in
+tree-sitter 0.27.2 (finding 7). The gate test's fixed shapes, not the
+fuzzer, found a quadratic case in just (finding 6).
+
+### Setup
+
+- The same M-series Mac with 14 cores. The runs went one at a time, each for
+  30 minutes with `-fork=4`: 4.0 hours of wall time, 16 worker-hours.
+- cargo-fuzz 0.13.2, rustc 1.99.0-nightly (2026-07-07), Apple clang 21.0.0.
+- The versions in the root `Cargo.lock`: tree-sitter 0.27.0 (vendored; its
+  patch touches only Wasm grammars), tree-sitter-css 0.25.0,
+  tree-sitter-javascript 0.25.0, tree-sitter-lua 0.5.0, tree-sitter-rust
+  0.24.2, tree-sitter-toml-ng 0.7.0, tree-sitter-typescript 0.23.2 (both
+  typescript and tsx), and the vendored tree-sitter-just at upstream
+  `5685543`.
+- `CFLAGS` as in "Setup" above, plus
+  `RUSTFLAGS="-Cllvm-args=-asan-globals=0"`. Without it the macOS link
+  fails ("initializer pointer has no target" in the fe-text, fe-buffer and
+  fe-syntax rlibs): ASan pads `inventory`'s `__mod_init_func` entries, which
+  the linker requires to be bare pointers. The flag drops redzones around
+  Rust globals only. Heap and stack checks stay, and the C code is still
+  fully instrumented through `CFLAGS`. The other targets use the same
+  crates, and fuzz/README.md sets the flag for all of them.
+- `NATIVE_SCANNER=<language>`, one run per grammar from
+  `fuzz/seeds/native_scanners/<language>/`: the grammar's golden sample and
+  2–4 hand-written edge cases (deep template and string nesting, delimiter
+  counts at 255, 256 and 257 for the scanners that keep a `uint8_t` count,
+  unterminated tokens, line endings). Options:
+  `-timeout=10 -rss_limit_mb=2048 -len_control=0 -max_len=4096 -fork=4
+  -ignore_crashes=1`.
+- Round 1, harness at 92338f188, all eight grammars. The commits after it,
+  up to 26fc57253 where the later runs started, change only docs. This
+  harness compiled every injected language its highlight asked for, so six
+  of these runs also ran grammars outside the set: rustdoc's Markdown
+  scanners from Rust doc comments, bash and python from just recipes, c
+  from lua, regex from javascript, and through JavaScript's injections
+  query, which typescript and tsx share, any language a tagged template or
+  comment names. css and toml have no injections query, so their runs
+  are unaffected.
+- Round 2, harness at fd328b749 (after review round 1), redoing those six.
+  The highlight compiles only the eight, and each input asserts that no
+  other language is loaded. Same options, each run under `nice -n 10`. The
+  Mac was busy with other lanes' gates (load average 40–130), so these
+  runs made fewer executions than round 1.
+
+### Runs
+
+| Harness | Target | Options | Time | Executions | Coverage (edges / features) | Crashes |
+|---|---|---|---|---|---|---|
+| 92338f188 | native_scanners, just | as above | 1,815 s | 1,238,922 | 17,471 / 76,888 | 0 |
+| 92338f188 | native_scanners, css | as above | 1,826 s | 1,162,096 | 9,894 / 46,051 | 0 |
+| 92338f188 | native_scanners, javascript | as above | 1,804 s | 619,390 | 12,488 / 57,946 | 0 |
+| 92338f188 | native_scanners, lua | as above | 1,801 s | 689,262 | 10,330 / 45,581 | 0 |
+| 92338f188 | native_scanners, rust | as above | 1,820 s | 536,242 | 14,185 / 67,118 | 0 |
+| 92338f188 | native_scanners, toml | as above | 1,819 s | 1,244,734 | 5,831 / 29,764 | 0 |
+| 92338f188 | native_scanners, typescript | as above | 1,811 s | 585,175 | 14,472 / 65,032 | 3 in its log, 4 timeout artifacts |
+| 92338f188 | native_scanners, tsx | as above | 1,816 s | 543,962 | 12,930 / 58,228 | 1 in its log, 4 timeout artifacts |
+| fd328b749 | native_scanners, just | as above, `nice -n 10` | 1,806 s | 968,711 | 11,093 / 39,170 | 0 |
+| fd328b749 | native_scanners, javascript | as above, `nice -n 10` | 1,822 s | 373,753 | 11,642 / 48,995 | 0 |
+| fd328b749 | native_scanners, lua | as above, `nice -n 10` | 1,804 s | 239,311 | 8,410 / 34,482 | 0 |
+| fd328b749 | native_scanners, rust | as above, `nice -n 10` | 1,828 s | 255,734 | 11,696 / 51,017 | 0 |
+| fd328b749 | native_scanners, typescript | as above, `nice -n 10` | 1,810 s | 242,668 | 11,356 / 47,286 | 0 |
+| fd328b749 | native_scanners, tsx | as above, `nice -n 10` | 1,836 s | 156,965 | 12,693 / 54,929 | 1 in its log, 2 timeout artifacts |
+
+The round 2 rows replace round 1's for those six grammars. Their coverage
+is lower mostly because the other grammars' code no longer counts: just
+loses bash and python, lua loses c, rust loses rustdoc. Coverage counts the
+Rust code too (fe-buffer, fe-syntax, the harness), so it compares between
+grammars only roughly.
+
+### Every timeout, minimized
+
+Replayed alone with the fuzz binary, each of round 1's 8 timeout artifacts ran
+for 24–95 s and ended with no sanitizer report. No single parse hung. Each
+input's parses ran to fe-syntax's caps in `ParseJob::run`: 5 s from scratch,
+or 2 s incremental and then 5 s from scratch. An input makes up to nine
+parses, so the total passes `-timeout=10`. `cargo fuzz tmin` can't shrink an
+input like that: every smaller one with fewer parses stays under the
+timeout. Instead:
+
+1. A plain release build of fe-syntax (no sanitizer) replayed each input's
+   steps, with each parse stopped at a cap, and saved the text at the first
+   parse that hit it. Parsing that text from scratch stalls too, for all 8.
+2. A delta-debugging search shrank each text, first by lines and then by
+   bytes, keeping it while a fresh parse still ran past 300 ms. Each
+   result kept below still ran past a 20–30 s cap.
+3. Each full and minimized text was replayed with tree-sitter alone, from
+   crates.io with no fastedit patch and no sanitizer. On 0.27.0 all 16
+   stall. On 0.27.2 all 16 parse in 1.4 ms or less.
+
+The four typescript inputs all shrink to the same shape, `[`, one more
+character, 20 newlines and `}`, so one is kept. The two tsx artifacts
+`0f803633…` and `86520177…` shrink to the same text.
+
+Round 2's tsx run had one timeout in its log and left two artifacts,
+`timeout-08d654c0…` and `timeout-86a35b84…`. Each stalls at an
+incremental reparse, the third and the eighth step. They went through the
+same three steps: both texts, full and minimized, stall on stock 0.27.0 and
+parse in 1.6 ms or less on 0.27.2, and in 1.7 ms or less on 0.27.0 with
+only the hunk from finding 7.
+
+| Regression | Source artifact | Bytes | Text |
+|---|---|---|---|
+| `typescript-29f06efe…` | `timeout-76256e57…`, also `43cf955a…`, `5e59e6fe…`, `6ce925df…` | 2,080 → 23 | `[t`, 20 newlines, `}` |
+| `tsx-7b8f2d12…` | `timeout-0f803633…`, also `86520177…` | 2,757 → 17 | `<>{M[m>},[t)s])w;` |
+| `tsx-6b06a6a8…` | `timeout-3f2e3306…` | 1,386 → 30 | `(y=<c<<a b={<d>>e</c>}e M''n'o` |
+| `tsx-896eadc4…` | `timeout-ec3112b7…` | 3,759 → 29 | ``return(<n c=<><';x 1}/>;`` newline ``${`}`` |
+| `tsx-1064e225…` | round 2, `timeout-08d654c0…` | 976 → 12 | `<[u>t:N~T',` and a newline |
+| `tsx-c5acc2c0…` | round 2, `timeout-86a35b84…` | 494 → 20 | `<s h="""={g=(]=('l';` |
+
+`hostile_inputs_end_in_every_native_scanner` replays each one as the
+target runs an input, walk and highlight included. Until tree-sitter takes
+the fix, each runs to the 5 s cap and ends as plain text, which the test
+allows: a parse must end within 10 s, with a tree or giving up.
+
+### 6. tree-sitter-just: unclosed interpolations on one line are quadratic
+
+The gate test's nesting shape found it, not the fuzzer. A recipe line
+`\techo ` followed by n copies of `{{(` and then n copies of `)}}`, parsed
+fresh in a release build:
+
+| n | Bytes | Parse |
+|---|---|---|
+| 1,000 | 6 KB | 25 ms |
+| 2,000 | 12 KB | 94 ms |
+| 4,000 | 24 KB | 358 ms |
+| 8,000 | 48 KB | 1.44 s |
+| 10,000 | 60 KB | 2.24 s |
+
+Each doubling costs four times as much, on stock tree-sitter 0.27.0 and
+0.27.2 alike. With a line continuation (`\` and a newline) after each `{{(`
+it's linear: 15 ms for 64 KB. The cause, from reading the scanner rather
+than stepping through it: in its `TEXT` branch (`src/scanner.c:290–307`),
+each `{{` makes the scanner read ahead to the next `}}` or the end of the
+line, so every `{{` on a long line rereads the rest of that line. In a
+debug build the 10,000-deep shape took over 7 s, so the gate test nests
+`(` inside one `{{` instead, which is linear.
+
+Impact on fastedit: low. It needs tens of KB on one line. Even at 60 KB it
+stays under the 5 s cap in release, and past the cap the file shows as
+plain text.
+
+Draft upstream issue (casey/tree-sitter-just):
+
+> **Parse time is quadratic in the number of `{{` on one line**
+>
+> tree-sitter 0.27.0 (also 0.27.2), tree-sitter-just at 5685543. Take a
+> recipe `a:` whose body line is `\techo ` followed by n copies of `{{(` and
+> then n copies of `)}}`. A fresh parse in a release build takes 25 ms at
+> n = 1,000, 94 ms at 2,000, 358 ms at 4,000 and 1.44 s at 8,000 (48 KB):
+> four times as long for each doubling. With `\` and a newline after each
+> `{{(` it's linear (15 ms for 64 KB). The external scanner's `TEXT` branch
+> reads ahead from each `{{` to the next `}}` or the end of the line
+> (`src/scanner.c` around line 297), so each `{{` on a long line rescans the
+> rest of it.
+
+Proposed card: none of our own. File the issue upstream, and re-pin the
+vendored grammar once it's fixed.
+
+### 7. tree-sitter error recovery: typescript and tsx loop forever (finding 3's cause, fixed upstream)
+
+`fuzz/regressions/native_scanners/typescript-29f06efe…` and the five
+`tsx-…` files
+
+`[t`, 20 newlines and `}` (23 bytes) never finishes parsing as typescript or
+tsx. With 19 newlines it parses in 0.1 ms. Spaces in place of the newlines,
+or `]` or `)` in place of `}`, parse at once, and so does javascript. The
+loop allocates as it goes: about 34 MB/s for typescript and 17 MB/s for tsx
+in a release build, so 90–170 MB by the time fe-syntax's 5 s cap stops
+it. A release-build parse of the full typescript text was still going at
+60 s.
+
+tree-sitter fixed this in
+[`a6c9edf`](https://github.com/tree-sitter/tree-sitter/commit/a6c9edf5387f833263c0a2c818a6cdf966fb1c3e)
+(PR [#5998](https://github.com/tree-sitter/tree-sitter/pull/5998), "check
+shifted stack versions during error recovery"), released in 0.27.2 on
+2026-11-07. During error recovery, removing a stack version shifts the
+next one into its slot, and the reduce loop skipped it, which "can allow
+the parser to continually re-enter error recovery without advancing the
+input". Stock 0.27.0 with only that three-line hunk applied parses all 16
+texts in 1.2 ms or less. Finding 3's two TSX inputs have the same cause:
+`` x""[[)}x)3,`x `` and `(\0[/(\0[/]]]]]]\u{FFFD}#` stall on 0.27.0 and parse
+in 2.2 ms and 0.3 ms on 0.27.2, and in 0.8 ms and 0.1 ms with only the hunk.
+
+Impact on fastedit: medium. Since finding 3, `ParseJob::run` caps each
+parse. A TS or TSX buffer whose text reaches one of these shapes, which
+takes only an unclosed `[`, a run of blank lines and a `}`, costs 5–7 s of
+one core and up to about 170 MB. The buffer then shows as plain text
+for good, since `needs_parse()` is false once `failed()` is set.
+
+Upstream issue: none to draft, since it's fixed upstream.
+
+Proposed card (bugfix, `vendor/tree-sitter`): "Take tree-sitter 0.27.2's
+error-recovery fix". Rebase the vendored crate onto 0.27.2, whose patch
+touches only Wasm grammars. That also brings the other 0.27.1 and 0.27.2
+fixes, among them the external scanner's column tracking and the query
+cursor's progress callback. If a rebase is too big for now, cherry-pick the
+`ts_parser__reduce` hunk as a marked `fastedit patch`. Either way, the six
+native_scanners regressions and finding 3's two then parse in milliseconds,
+and the gate test goes back to about 1.5 s (see below).
+
+### Gate test
+
+`crates/fe-syntax/tests/native_scanner_inputs.rs`:
+
+- `hostile_inputs_end_in_every_native_scanner` runs in the gate. Per
+  grammar, on its own thread: 300 fixed-seed mutations of the seeds, and
+  three shapes, 10,000-deep nesting closed and left open and a 1 MiB line.
+  Each case gets up to 8 edits. Each regression replays alongside, on a
+  thread of its own, with the target's walk and highlight. No thread is
+  joined: the test waits up to 60 s for them all and then fails, naming
+  whatever is still running, so a scanner stuck in C can't hold it up
+  (`a_stuck_job_fails_at_the_limit` checks that). It also asserts that no
+  grammar outside the eight was loaded. It took 5.14 s in the `ci` nextest
+  profile on this Mac. The regressions set that time: each runs to the 5 s
+  cap until tree-sitter takes the fix. Before they were added it took
+  1.46–1.51 s.
+- `native_scanner_inputs_long` is `#[ignore]`d: `NATIVE_SCANNER_CASES`
+  mutated cases (default 100,000), spread over the eight grammars.

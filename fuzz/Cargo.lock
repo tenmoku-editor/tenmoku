@@ -367,6 +367,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
 name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -432,9 +438,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
 name = "fe-buffer"
-version = "0.2.5"
+version = "0.3.1-preview.1"
 dependencies = [
+ "fe-host",
  "fe-text",
  "gpui-pre-sum-tree",
  "imara-diff",
@@ -444,15 +457,24 @@ dependencies = [
 
 [[package]]
 name = "fe-grammar-csv"
-version = "0.2.5"
+version = "0.3.1-preview.1"
 dependencies = [
  "cc",
  "tree-sitter-language",
 ]
 
 [[package]]
+name = "fe-host"
+version = "0.3.1-preview.1"
+dependencies = [
+ "dunce",
+ "log",
+ "tempfile",
+]
+
+[[package]]
 name = "fe-remote-proto"
-version = "0.2.5"
+version = "0.3.1-preview.1"
 dependencies = [
  "postcard",
  "serde",
@@ -462,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "fe-syntax"
-version = "0.2.5"
+version = "0.3.1-preview.1"
 dependencies = [
  "fe-buffer",
  "fe-grammar-csv",
@@ -502,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "fe-text"
-version = "0.2.5"
+version = "0.3.1-preview.1"
 dependencies = [
  "chardetng",
  "encoding_rs",
@@ -833,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-l10n"
-version = "0.2.5"
+version = "0.3.1-preview.1"
 dependencies = [
  "fluent-bundle",
  "fluent-langneg",
@@ -1300,6 +1322,19 @@ name = "target-lexicon"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom",
+ "once_cell",
+ "rustix",
+ "windows-sys",
+]
 
 [[package]]
 name = "termcolor"
