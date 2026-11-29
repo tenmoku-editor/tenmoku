@@ -185,7 +185,8 @@ impl AddOns {
     }
 
     /// Draws until `done` holds, moving the manager's clock 20 ms each
-    /// time so its capability polls wake. Panics after 60 s, naming `what`.
+    /// time so its capability polls wake. Panics after 60 s, naming `what`
+    /// and what [`arrived`](Self::arrived).
     pub(crate) fn until(&mut self, what: &str, done: impl Fn(&mut Self) -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
@@ -195,11 +196,38 @@ impl AddOns {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "timed out waiting for {what}"
+                "timed out waiting for {what}\n{}",
+                self.arrived()
             );
             self.clock.advance(Duration::from_millis(20));
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// What each server was asked and answered, and the hints and lenses
+    /// the active editor shows.
+    fn arrived(&mut self) -> String {
+        let mut report = String::new();
+        for (name, fake) in [(PRIMARY, &self.primary), (ADD_ON, &self.add_on)] {
+            let records = fake.records();
+            let counts = [HINT, LENS, LENS_RESOLVE, ACTION].map(|method| {
+                let replied = (records.iter())
+                    .filter(|r| matches!(r, Record::Replied { method: m, .. } if m == method))
+                    .count();
+                let asked = Self::asked(fake, method).len();
+                format!("{method} asked {asked}, answered {replied}")
+            });
+            report += &format!("{name}: {}\n", counts.join("; "));
+        }
+        let editor = (self.workbench).read_with(&self.cx, |w, cx| w.active_editor(cx).cloned());
+        if let Some(editor) = editor {
+            report += &format!(
+                "shown: hints {:?}, lenses {:?}",
+                hints(self, &editor),
+                lenses(self, &editor)
+            );
+        }
+        report
     }
 
     /// Moves the executor's clock, which the workbench's waits run on.
