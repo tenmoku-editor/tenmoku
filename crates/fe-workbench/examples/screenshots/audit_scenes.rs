@@ -430,28 +430,33 @@ pub(crate) fn select(text: &'static str, nth: usize) -> Step {
     })
 }
 
+/// Runs `git` in `dir` with `args`, as Ada Lovelace at `date` (author
+/// and committer), the developer's own config shut out: its output,
+/// trimmed. The scenes' repositories are all made with it.
+pub(crate) fn git(dir: &Path, args: &[&str], date: &str) -> Result<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Ada Lovelace")
+        .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+        .env("GIT_COMMITTER_NAME", "Ada Lovelace")
+        .env("GIT_COMMITTER_EMAIL", "ada@example.com")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git {args:?}: {}: {stderr}", output.status).into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
 /// Makes `root` a repository with two commits, then changes it: a modified
 /// file, a staged new one and an untracked one. Dates and names are fixed.
 fn git_history(root: &Path) -> Result<()> {
-    let git = |args: &[&str]| -> Result<()> {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Ada Lovelace")
-            .env("GIT_AUTHOR_EMAIL", "ada@example.com")
-            .env("GIT_COMMITTER_NAME", "Ada Lovelace")
-            .env("GIT_COMMITTER_EMAIL", "ada@example.com")
-            .env("GIT_AUTHOR_DATE", "2026-11-01T10:00:00Z")
-            .env("GIT_COMMITTER_DATE", "2026-11-01T10:00:00Z")
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("git {args:?}: {status}").into())
-        }
-    };
+    let git = |args: &[&str]| git(root, args, "2026-11-01T10:00:00Z").map(drop);
     git(&["init", "-q", "-b", "main"])?;
     git(&["add", "."])?;
     git(&["commit", "-q", "-m", "Count words per line"])?;

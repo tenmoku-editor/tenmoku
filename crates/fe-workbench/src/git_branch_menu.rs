@@ -3,19 +3,27 @@
 //! the top of the window with no title bar), over everything, as
 //! [`Palette::Branch`].
 //!
-//! - **Search.** Its first row, the `Search branches` field, has focus and
-//!   takes what's typed, composed or pasted, with a text field's editing
-//!   keys. Everything below keeps only what holds the
-//!   text, ignoring case: the actions by title, the branches by name.
+//! - **Search.** Its first row, the `Search branches and actions` field,
+//!   has focus and takes what's typed, composed or pasted, with a text
+//!   field's editing keys. Everything below keeps only what holds the
+//!   text, ignoring case: the actions by title, the branches by name, in
+//!   folded groups too.
 //! - **Actions.** Update Project (`git.update_project`: fetch, then
 //!   fast-forward), Commit… (the Changes panel and its message box), Push
 //!   (Publish Branch with no upstream) and Fetch; then New Branch…, which
-//!   asks for the name of a branch to make at HEAD and switch to.
+//!   asks for the name of a branch to make at HEAD and switch to. Each has
+//!   its icon, and, right-aligned, the key that runs its command in the
+//!   workbench, read from the keymap as it's drawn ([`KeyHints`]).
 //! - **Branches.** Recent, the last five local branches checked out (from
 //!   the reflog), newest first; Local, newest tip first; and Remote, under
 //!   each remote's name. Each row shows the branch's name, a check on the
 //!   one checked out, how far a local branch is from its upstream as the
-//!   title bar does (`↑2 ↓1`), its tip's summary and age, and a chevron.
+//!   title bar draws it ([`crate::git::sync_arrows`]), its tip's summary,
+//!   a local branch's upstream, its tip's age, and a chevron.
+//! - **Groups.** Recent, Local, Remote and each remote's name fold and
+//!   unfold by a click, Enter, or Left and Right on them; what's folded is
+//!   remembered for the session, a window's own ([`Folded`]). While
+//!   something's typed, every group shows what holds it.
 //! - **Branch actions.** A click on a branch, Enter or Right on it, or the
 //!   pointer resting on its chevron, opens its actions beside it: Checkout,
 //!   New Branch from 'x'… (asks for a name, then makes it at x's tip and
@@ -35,7 +43,7 @@
 //! action closes it, then runs; how it went is a toast, and git is read
 //! again after each.
 
-use std::{cell::Cell, path::Path, rc::Rc};
+use std::{cell::Cell, collections::HashSet, path::Path, rc::Rc};
 
 use fe_git::{Branch, BranchError, BranchRef, MergeError, Repo, Upstream};
 use fe_ui::{
@@ -44,13 +52,13 @@ use fe_ui::{
 };
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
+    FocusHandle, Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, Pixels, Point, PromptButton, PromptLevel, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
     anchored, canvas, deferred, div, point, prelude::FluentBuilder as _, px, svg,
 };
 use kiln_l10n::{text, tr, verbatim};
-use kiln_shell::ModalView;
+use kiln_shell::{KeyHints, ModalView};
 
 use super::{
     NameFor, Origin, Palette, RootChanged, Switch, Target, Workbench, ago, branch_ref, now,
@@ -137,11 +145,56 @@ enum Row {
 impl Row {
     /// Whether the highlight stops on it.
     fn is_item(&self) -> bool {
-        matches!(self, Row::Action(_) | Row::Branch(..))
+        matches!(
+            self,
+            Row::Action(_) | Row::Title(_) | Row::Remote(_) | Row::Branch(..)
+        )
+    }
+
+    /// The group it's the title of, which folds.
+    fn group(&self) -> Option<Group> {
+        match self {
+            Row::Title(section) => Some(Group::Section(*section)),
+            Row::Remote(remote) => Some(Group::Remote(remote.clone())),
+            _ => None,
+        }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A group of rows that folds under its title.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Group {
+    Section(Section),
+    /// A remote's branches, under Remote.
+    Remote(String),
+}
+
+/// The groups folded in each window's branches menu, by the window's
+/// workbench, for the session: a menu opens with its window's.
+#[derive(Default)]
+struct Folded(Vec<(WeakEntity<Workbench>, HashSet<Group>)>);
+
+impl Global for Folded {}
+
+impl Folded {
+    /// The groups folded in `workbench`'s window.
+    fn of(workbench: &WeakEntity<Workbench>, cx: &App) -> HashSet<Group> {
+        (cx.try_global::<Folded>())
+            .and_then(|folded| folded.0.iter().find(|(of, _)| of == workbench))
+            .map(|(_, groups)| groups.clone())
+            .unwrap_or_default()
+    }
+
+    /// Remembers `groups` as those folded in `workbench`'s window,
+    /// forgetting closed windows'.
+    fn remember(workbench: &WeakEntity<Workbench>, groups: HashSet<Group>, cx: &mut App) {
+        let folded = &mut cx.default_global::<Folded>().0;
+        folded.retain(|(of, _)| of != workbench && of.upgrade().is_some());
+        folded.push((workbench.clone(), groups));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Section {
     Recent,
     Local,
@@ -166,6 +219,37 @@ enum Action {
     Push,
     Fetch,
     NewBranch,
+}
+
+impl Action {
+    /// Its row's icon.
+    fn icon(self) -> Icon {
+        match self {
+            Action::Update => Icon::ArrowDownLeft,
+            Action::Commit => Icon::GitCommitVertical,
+            Action::Push => Icon::ArrowUpRight,
+            Action::Fetch => Icon::ArrowDownToDot,
+            Action::NewBranch => Icon::Plus,
+        }
+    }
+
+    /// The command that does what it does, whose key its row shows.
+    fn command(self) -> &'static str {
+        match self {
+            Action::Update => GitCommand::UpdateProject.id(),
+            Action::Commit => crate::dock::source_control::SIDEBAR.show_command,
+            Action::Push => GitCommand::Push.id(),
+            Action::Fetch => GitCommand::Fetch.id(),
+            Action::NewBranch => GitCommand::CreateBranch.id(),
+        }
+    }
+
+    /// The key that runs its command in the workbench, as this platform
+    /// prints it, read from the keymap now so it follows reloads.
+    fn key(self, cx: &App) -> Option<SharedString> {
+        let hints = KeyHints::in_contexts(&[crate::KEY_CONTEXT]);
+        hints.label(self.command(), cx).map(SharedString::from)
+    }
 }
 
 /// A branch's actions.
@@ -211,6 +295,8 @@ pub(crate) struct BranchMenu {
     now: i64,
     /// What's typed in the search field.
     query: String,
+    /// The groups folded, as its window's are remembered ([`Folded`]).
+    folded: HashSet<Group>,
     /// What it shows for `query`.
     rows: Vec<Row>,
     /// The rows' highlight, which Up and Down move, or the pointer does,
@@ -284,6 +370,7 @@ impl Workbench {
                 recent,
                 now: now(),
                 query: String::new(),
+                folded: Folded::of(&workbench.downgrade(), cx),
                 rows: Vec::new(),
                 list: PopupMenu::new(Vec::new()).modifiers(MenuModifiers::Shift),
                 submenu: None,
@@ -293,7 +380,7 @@ impl Workbench {
                 _input: typed,
             };
             menu.rows = menu.matching_rows();
-            menu.list.set_entries(menu.row_entries());
+            menu.list.set_entries(menu.row_entries(cx));
             menu
         });
         self.modals.update(cx, |layer, cx| {
@@ -610,8 +697,20 @@ impl BranchMenu {
         }
     }
 
+    /// Whether something's typed in the search field, which shows what
+    /// holds it in folded groups too.
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// Whether `group`'s rows show: it isn't folded, or a search is on.
+    fn is_open(&self, group: &Group) -> bool {
+        self.searching() || !self.folded.contains(group)
+    }
+
     /// The rows for the query: the actions whose title holds it, then each
-    /// section's branches whose name does, sections with none left out.
+    /// section's branches whose name does, sections with none left out,
+    /// and a folded group's title alone.
     fn matching_rows(&self) -> Vec<Row> {
         let query = self.query.trim().to_lowercase();
         let holds = |text: &str| text.to_lowercase().contains(&query);
@@ -652,20 +751,25 @@ impl BranchMenu {
                 rows.push(Row::Separator);
             }
             rows.push(Row::Title(section));
-            rows.extend(branches.into_iter().map(|ix| Row::Branch(section, ix)));
+            if self.is_open(&Group::Section(section)) {
+                rows.extend(branches.into_iter().map(|ix| Row::Branch(section, ix)));
+            }
         }
         if !remotes.is_empty() {
             if !rows.is_empty() {
                 rows.push(Row::Separator);
             }
             rows.push(Row::Title(Section::Remote));
-            for (remote, branches) in remotes {
+            let open = self.is_open(&Group::Section(Section::Remote));
+            for (remote, branches) in remotes.into_iter().filter(|_| open) {
                 rows.push(Row::Remote(remote.to_owned()));
-                rows.extend(
-                    branches
-                        .into_iter()
-                        .map(|ix| Row::Branch(Section::Remote, ix)),
-                );
+                if self.is_open(&Group::Remote(remote.to_owned())) {
+                    rows.extend(
+                        branches
+                            .into_iter()
+                            .map(|ix| Row::Branch(Section::Remote, ix)),
+                    );
+                }
             }
         }
         if rows.is_empty() {
@@ -674,27 +778,80 @@ impl BranchMenu {
         rows
     }
 
-    /// What the rows' menu holds for them: each item by its title, the
-    /// rows the highlight passes over as separators.
-    fn row_entries(&self) -> Vec<MenuEntry> {
+    /// What the rows' menu holds for them: each item by its title, an
+    /// action with its key ([`Action::key`]), the rows the highlight
+    /// passes over as separators.
+    fn row_entries(&self, cx: &App) -> Vec<MenuEntry> {
         let item = |title: SharedString| MenuEntry::Item {
             title,
             shortcut: None,
         };
         (self.rows.iter())
             .map(|row| match row {
-                Row::Action(action) => item(self.title(*action)),
+                Row::Action(action) => MenuEntry::Item {
+                    title: self.title(*action),
+                    shortcut: action.key(cx),
+                },
+                Row::Title(section) => item(section.title()),
+                Row::Remote(remote) => item(remote.clone().into()),
                 Row::Branch(_, branch) => item(self.branches[*branch].name.clone().into()),
-                _ => MenuEntry::Separator,
+                Row::Separator | Row::NoMatch => MenuEntry::Separator,
             })
             .collect()
+    }
+
+    /// The entries again, for keys the keymap has bound or unbound since,
+    /// the highlight kept.
+    fn refresh_keys(&mut self, cx: &App) {
+        let entries = self.row_entries(cx);
+        if entries.as_slice() != self.list.entries() {
+            let highlighted = self.list.highlighted();
+            self.list.set_entries(entries);
+            self.list.set_highlighted(highlighted);
+        }
+    }
+
+    /// Row `ix`'s key, as its entry holds it: an action's.
+    fn key_of(&self, ix: usize) -> Option<SharedString> {
+        match self.list.entries().get(ix)? {
+            MenuEntry::Item { shortcut, .. } => shortcut.clone(),
+            MenuEntry::Separator => None,
+        }
+    }
+
+    /// Folds the group titled on `row`, or with `fold` false unfolds it;
+    /// with `fold` `None`, either, as it isn't. Nothing while searching,
+    /// which shows every group. Its title stays highlighted.
+    fn fold(&mut self, row: usize, fold: Option<bool>, cx: &mut Context<Self>) {
+        let Some(group) = self.rows.get(row).and_then(Row::group) else {
+            return;
+        };
+        if self.searching() {
+            return;
+        }
+        let fold = fold.unwrap_or(!self.folded.contains(&group));
+        let changed = if fold {
+            self.folded.insert(group)
+        } else {
+            self.folded.remove(&group)
+        };
+        if !changed {
+            return;
+        }
+        Folded::remember(&self.workbench, self.folded.clone(), cx);
+        self.rows = self.matching_rows();
+        self.list.set_entries(self.row_entries(cx));
+        self.list.set_highlighted(Some(row));
+        self.submenu = None;
+        self.scroll_to_highlighted();
+        cx.notify();
     }
 
     /// Shows the rows for the query, the first branch highlighted, else
     /// the first action, with no branch's actions open.
     fn requery(&mut self, cx: &mut Context<Self>) {
         self.rows = self.matching_rows();
-        self.list.set_entries(self.row_entries());
+        self.list.set_entries(self.row_entries(cx));
         self.submenu = None;
         let first_branch = (self.rows.iter()).position(|row| matches!(row, Row::Branch(..)));
         let first = first_branch.or_else(|| self.rows.iter().position(Row::is_item));
@@ -720,9 +877,10 @@ impl BranchMenu {
     }
 
     /// The keys it takes: see the module docs; the open branch's actions'
-    /// menu, else the rows', take Up, Down, Enter and Escape. Others, and
-    /// any with a modifier but Shift, go on to the search field and the
-    /// bindings.
+    /// menu, else the rows', take Up, Down, Enter and Escape. Right opens
+    /// a branch's actions, Left closes them; on a group's title, they
+    /// unfold and fold it. Others, and any with a modifier but Shift, go on
+    /// to the search field and the bindings.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(submenu) = &mut self.submenu {
             if let Some(input) = submenu.menu.key(event) {
@@ -737,9 +895,13 @@ impl BranchMenu {
         if !MenuModifiers::Shift.allow(&keystroke.modifiers) {
             return;
         }
-        match keystroke.key.as_str() {
-            "right" => self.open_highlighted_submenu(cx),
-            "left" => self.close_submenu(cx),
+        let group = (self.list.highlighted())
+            .filter(|&row| self.rows.get(row).and_then(Row::group).is_some());
+        match (keystroke.key.as_str(), group) {
+            ("right", Some(row)) => self.fold(row, Some(false), cx),
+            ("right", None) => self.open_highlighted_submenu(cx),
+            ("left", Some(row)) if self.submenu.is_none() => self.fold(row, Some(true), cx),
+            ("left", _) => self.close_submenu(cx),
             // The rest is the search field's.
             _ => return,
         }
@@ -851,12 +1013,13 @@ impl BranchMenu {
         }
     }
 
-    /// Enter on row `ix`: runs its action, or opens its branch's actions,
-    /// the first highlighted.
+    /// Enter on row `ix`: runs its action, opens its branch's actions, the
+    /// first highlighted, or folds or unfolds its group.
     fn choose(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         match self.rows.get(ix) {
             Some(Row::Action(action)) => self.run_action(*action, window, cx),
             Some(Row::Branch(..)) => self.open_highlighted_submenu(cx),
+            Some(Row::Title(_) | Row::Remote(_)) => self.fold(ix, None, cx),
             _ => {}
         }
     }
@@ -939,11 +1102,13 @@ impl BranchMenu {
         cx.notify();
     }
 
-    /// A click on row `ix`: runs its action, or opens its branch's actions.
+    /// A click on row `ix`: runs its action, opens its branch's actions,
+    /// or folds or unfolds its group.
     fn click(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         match self.rows.get(ix) {
             Some(Row::Action(action)) => self.run_action(*action, window, cx),
             Some(Row::Branch(..)) => self.open_submenu(ix, None, cx),
+            Some(Row::Title(_) | Row::Remote(_)) => self.fold(ix, None, cx),
             _ => {}
         }
     }
@@ -1005,29 +1170,76 @@ impl BranchMenu {
             .child(div().flex_none().max_w(px(220.)).truncate().child(label))
     }
 
+    /// Row `ix`, the title of `group`: a chevron, down while its rows show,
+    /// then `text`.
+    fn render_group(
+        &self,
+        ix: usize,
+        group: &Group,
+        text: SharedString,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let open = self.is_open(group);
+        let chevron = if open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
+        let row = div()
+            .id(("git-branches-row", ix))
+            .debug_selector(move || format!("git-branches-row:{ix}"))
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(22.))
+            .px_2()
+            .rounded_sm()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(colors.text.muted)
+            .when(self.list.highlighted() == Some(ix), |row| {
+                row.bg(colors.list.row_selected)
+                    .text_color(colors.tab.active_text)
+            })
+            .on_mouse_move(cx.listener(move |menu, _, _, cx| menu.hover(ix, cx)))
+            .on_click(cx.listener(move |menu, _, window, cx| {
+                cx.stop_propagation();
+                menu.click(ix, window, cx)
+            }))
+            .child(
+                svg()
+                    .path(chevron.path())
+                    .size(px(14.))
+                    .flex_none()
+                    .text_color(colors.list.chevron),
+            )
+            .child(text.clone());
+        let states = States {
+            expanded: Some(open),
+            ..States::default()
+        };
+        fe_ui::node_with(row, window, cx, Role::MenuItem, text, states).into_any_element()
+    }
+
     fn render_row(&self, ix: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let muted = colors.text.muted;
-        let title = |text: SharedString| {
-            div()
-                .flex()
-                .items_center()
-                .h(px(22.))
-                .px_3()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(muted)
-                .child(text)
-                .into_any_element()
-        };
         match &self.rows[ix] {
             Row::Separator => div()
                 .my_1()
                 .h_px()
                 .bg(colors.border.default)
                 .into_any_element(),
-            Row::Title(section) => title(section.title()),
-            Row::Remote(remote) => title(SharedString::from(remote.clone())),
+            Row::Title(section) => {
+                let group = Group::Section(*section);
+                self.render_group(ix, &group, section.title(), window, cx)
+            }
+            Row::Remote(remote) => {
+                let group = Group::Remote(remote.clone());
+                self.render_group(ix, &group, remote.clone().into(), window, cx)
+            }
             Row::NoMatch => div()
                 .px_3()
                 .h(px(24.))
@@ -1036,8 +1248,27 @@ impl BranchMenu {
                 .into_any_element(),
             Row::Action(action) => {
                 let title = self.title(*action);
-                let row = self.item(ix, div(), title.clone(), cx);
-                fe_ui::node(row, window, cx, Role::MenuItem, title).into_any_element()
+                let icon = svg()
+                    .path(action.icon().path())
+                    .size(px(14.))
+                    .text_color(colors.list.icon);
+                let key = self.key_of(ix);
+                let drawn = key.clone().map(|key| {
+                    div()
+                        .debug_selector(|| "git-branches-key".into())
+                        .flex_none()
+                        .text_color(colors.text.faint)
+                        .child(key)
+                });
+                let row = (self.item(ix, div().child(icon), title.clone(), cx))
+                    .child(div().flex_1())
+                    .children(drawn);
+                // Its key, as assistive technology is told it.
+                let states = States {
+                    description: key,
+                    ..States::default()
+                };
+                fe_ui::node_with(row, window, cx, Role::MenuItem, title, states).into_any_element()
             }
             Row::Branch(section, branch) => {
                 let branch = &self.branches[*branch];
@@ -1065,6 +1296,20 @@ impl BranchMenu {
             _ => &branch.name,
         };
         let counts = branch_counts(branch);
+        let arrows = (branch_sync(branch))
+            .and_then(|(ahead, behind)| crate::git::sync_arrows(ahead, behind, cx));
+        // A local branch's upstream; it gives way only once the summary has.
+        let upstream = (branch.remote.is_none())
+            .then_some(branch.upstream.as_ref())
+            .flatten()
+            .map(|upstream| {
+                div()
+                    .debug_selector(|| "git-branches-upstream".into())
+                    .min_w_0()
+                    .truncate()
+                    .text_color(muted)
+                    .child(SharedString::from(upstream.clone()))
+            });
         let check = div().when(branch.is_current, |check| {
             check.child(
                 svg()
@@ -1087,11 +1332,7 @@ impl BranchMenu {
             );
         let row = (self.item(ix, check, SharedString::from(shown.to_owned()), cx))
             .relative()
-            .children(
-                counts
-                    .clone()
-                    .map(|counts| div().flex_none().text_color(muted).child(counts)),
-            )
+            .children(arrows)
             .child(
                 div()
                     .flex_1()
@@ -1100,6 +1341,7 @@ impl BranchMenu {
                     .text_color(muted)
                     .child(SharedString::from(branch.summary.clone())),
             )
+            .children(upstream)
             .child(
                 div()
                     .flex_none()
@@ -1160,8 +1402,16 @@ impl BranchMenu {
     }
 }
 
-/// How far a local branch is from its upstream, as the title bar says it:
-/// `↑2 ↓1`; nothing for one level with it, or with none.
+/// How many commits a local branch is ahead of its upstream and behind
+/// it; nothing with none.
+fn branch_sync(branch: &Branch) -> Option<(u32, u32)> {
+    branch.upstream.as_ref()?;
+    Some((branch.ahead?, branch.behind?))
+}
+
+/// How far a local branch is from its upstream, as the title bar says it
+/// for assistive technology: `↑2 ↓1`; nothing for one level with it, or
+/// with none.
 fn branch_counts(branch: &Branch) -> Option<String> {
     let upstream = Upstream {
         name: branch.upstream.clone()?,
@@ -1173,6 +1423,7 @@ fn branch_counts(branch: &Branch) -> Option<String> {
 
 impl Render for BranchMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_keys(cx);
         let colors = cx.theme().colors;
         let rows: Vec<AnyElement> = (0..self.rows.len())
             .map(|ix| self.render_row(ix, window, cx))
@@ -1278,6 +1529,23 @@ impl BranchMenu {
                 line
             }
         }
+    }
+
+    /// The action rows' titles, and the icons they're drawn with.
+    pub(crate) fn action_icons(&self) -> Vec<(String, Icon)> {
+        (self.rows.iter())
+            .filter_map(|row| match row {
+                Row::Action(action) => Some((self.title(*action).to_string(), action.icon())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The key in the entry of the row [`Self::lines`] has as `line`, as
+    /// assistive technology is told it.
+    pub(crate) fn shortcut(&self, line: &str) -> Option<String> {
+        let ix = (0..self.rows.len()).find(|&ix| self.line(ix) == line)?;
+        self.key_of(ix).map(String::from)
     }
 
     /// What's in the search field.

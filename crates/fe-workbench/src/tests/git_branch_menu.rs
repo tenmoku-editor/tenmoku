@@ -248,9 +248,8 @@ fn click(selector: String, cx: &mut VisualTestContext) {
 fn down_to(workbench: &Entity<Workbench>, row: usize, cx: &mut VisualTestContext) {
     assert_eq!(highlighted(workbench, cx), None);
     let lines = lines(workbench, cx);
-    let items = (lines[..=row].iter())
-        .filter(|line| *line != "-" && !line.starts_with('#'))
-        .count();
+    // Titles too, which fold their groups.
+    let items = (lines[..=row].iter()).filter(|line| *line != "-").count();
     for _ in 0..items {
         keys("down", cx);
     }
@@ -814,8 +813,8 @@ fn keyboard_navigation_and_escape(cx: &mut TestAppContext) {
     let workbench_focus = workbench.read_with(cx, |workbench, cx| workbench.focus_handle(cx));
     open_menu(&workbench, cx);
 
-    // Down and Up over the actions and branches, past separators and
-    // titles, wrapping.
+    // Down and Up over the actions, titles and branches, past separators,
+    // wrapping.
     let mut seen = Vec::new();
     for _ in 0..8 {
         keys("down", cx);
@@ -829,9 +828,9 @@ fn keyboard_navigation_and_escape(cx: &mut TestAppContext) {
             "Push",
             "Fetch",
             "New Branch…",
+            "# Recent",
             "  main *",
             "  feat-search",
-            "  feat-login",
         ]
     );
     keys("up up up", cx);
@@ -1167,3 +1166,6 @@ fn search_takes_pasted_and_composed_text(cx: &mut TestAppContext) {
         ["New Branch…", "-", "# Local", "  bugfix"]
     );
 }
+
+#[path = "git_branch_menu_look.rs"]
+mod look;

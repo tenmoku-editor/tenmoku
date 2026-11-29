@@ -151,7 +151,7 @@ workbench-git-askpass-status = { $remote } asks for this. Enter sends it to git,
 # Its accessible name.
 workbench-git-branches-menu = Git Branches
 # Its search row, before anything's typed.
-workbench-git-branches-search = Search branches
+workbench-git-branches-search = Search branches and actions
 workbench-git-branches-no-match = No branches match
 # The actions over the branches.
 workbench-git-branches-update = Update Project
