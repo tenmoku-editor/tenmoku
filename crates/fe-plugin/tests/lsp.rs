@@ -17,7 +17,22 @@ const PLUGIN: &str = "acme";
 /// What a fake server saw: (server, root, method, params).
 type Seen = Arc<Mutex<Vec<(String, String, String, String)>>>;
 
-/// Fake sessions: one per (server, root). Buffer 1 is at root `/a`, buffer 2 at `/b`.
+/// Root `name` in the host's forms, as (the guest's path, the host's): `/b` is both on unix,
+/// and elsewhere they are `/C:/b` and `C:\b`.
+fn host_root(name: &str) -> (String, String) {
+    if cfg!(unix) {
+        (format!("/{name}"), format!("/{name}"))
+    } else {
+        (format!("/C:/{name}"), format!("C:\\{name}"))
+    }
+}
+
+/// What the fake session at root `name` answers.
+fn answer_from(name: &str) -> String {
+    format!("{{\"root\":\"{}\"}}", host_root(name).1)
+}
+
+/// Fake sessions: one per (server, root). Buffer 1 is at root `a`, buffer 2 at `b`.
 struct Sessions {
     seen: Seen,
     /// Roots with a session of each server.
@@ -28,7 +43,7 @@ struct Sessions {
 
 impl Sessions {
     fn new(seen: &Seen) -> Self {
-        let both = vec!["/a".to_owned(), "/b".to_owned()];
+        let both = vec![host_root("a").1, host_root("b").1];
         Self {
             seen: seen.clone(),
             started: [
@@ -42,19 +57,19 @@ impl Sessions {
 
     fn root(&self, server: &str, call: &SessionCall<'_>) -> Result<String, Error> {
         let root = match call.target {
-            SessionTarget::Buffer(1) => "/a",
-            SessionTarget::Buffer(2) => "/b",
+            SessionTarget::Buffer(1) => host_root("a").1,
+            SessionTarget::Buffer(2) => host_root("b").1,
             SessionTarget::Buffer(id) => {
                 return Err(Error::NotFound(format!("no open buffer has id {id}")));
             }
-            SessionTarget::Root(root) => root.as_str(),
+            SessionTarget::Root(root) => root.clone(),
         };
         let started = self
             .started
             .get(server)
-            .is_some_and(|roots| roots.iter().any(|r| r == root));
+            .is_some_and(|roots| roots.contains(&root));
         if started {
-            Ok(root.to_owned())
+            Ok(root)
         } else {
             Err(Error::NotFound(format!("no {server} session at {root}")))
         }
@@ -128,7 +143,7 @@ fn lsp_custom_method_reaches_fake_server() {
             "{\"x\":1}".into(),
         )
         .unwrap();
-    assert_eq!(answer, "{\"root\":\"/a\"}");
+    assert_eq!(answer, answer_from("a"));
     state
         .notify(
             "tls".into(),
@@ -142,11 +157,16 @@ fn lsp_custom_method_reaches_fake_server() {
         [
             (
                 "tls".into(),
-                "/a".into(),
+                host_root("a").1,
                 "tls/custom".into(),
                 "{\"x\":1}".into()
             ),
-            ("tls".into(), "/a".into(), "tls/ping".into(), "null".into()),
+            (
+                "tls".into(),
+                host_root("a").1,
+                "tls/ping".into(),
+                "null".into()
+            ),
         ]
     );
     assert_eq!(requests.pending(PLUGIN), 0);
@@ -195,20 +215,20 @@ fn lsp_two_roots_same_server_reach_the_right_session() {
             "{}".into(),
         )
     };
-    assert_eq!(by_buffer(&mut state, 1).unwrap(), "{\"root\":\"/a\"}");
-    assert_eq!(by_buffer(&mut state, 2).unwrap(), "{\"root\":\"/b\"}");
+    assert_eq!(by_buffer(&mut state, 1).unwrap(), answer_from("a"));
+    assert_eq!(by_buffer(&mut state, 2).unwrap(), answer_from("b"));
     let by_root = state
         .request(
             "tls".into(),
-            Target::Root("/b".into()),
+            Target::Root(host_root("b").0),
             "tls/where".into(),
             "{}".into(),
         )
         .unwrap();
-    assert_eq!(by_root, "{\"root\":\"/b\"}");
+    assert_eq!(by_root, answer_from("b"));
     let missing = state.request(
         "tls".into(),
-        Target::Root("/c".into()),
+        Target::Root(host_root("c").0),
         "tls/where".into(),
         "{}".into(),
     );
@@ -217,7 +237,7 @@ fn lsp_two_roots_same_server_reach_the_right_session() {
     let mut no_fs = plugin(&["lsp:tls"], &["tls"], &requests, Sessions::new(&seen));
     denied(no_fs.request(
         "tls".into(),
-        Target::Root("/a".into()),
+        Target::Root(host_root("a").0),
         "tls/where".into(),
         "{}".into(),
     ));
@@ -302,7 +322,7 @@ fn lsp_builtin_server_reachable_with_its_grant() {
             "{}".into(),
         )
         .unwrap();
-    assert_eq!(answer, "{\"root\":\"/b\"}");
+    assert_eq!(answer, answer_from("b"));
     // Without its grant, no.
     let mut ungranted = plugin(&["buffer.read"], &[], &requests, Sessions::new(&seen));
     denied(ungranted.request(
