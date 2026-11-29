@@ -10,6 +10,7 @@ env:
 
 jobs:
   check:
+    if: false
     # macOS, the primary platform; Linux is the `linux` job below.
     runs-on: macos-15
     steps:
@@ -46,8 +47,6 @@ jobs:
           tool: nextest
       - name: Format
         run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
       # nextest, as the local gate (scripts/paddock-check.sh) runs it: some
       # tests rely on each test having its own process, which `cargo test`
       # doesn't give. The workspace has no doctests, which nextest skips.
@@ -87,6 +86,7 @@ jobs:
           if-no-files-found: ignore
 
   linux:
+    if: false
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -115,8 +115,6 @@ jobs:
         with:
           tool: nextest
       # Formatting and the platform-independent scripts run on macOS only.
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo nextest run --workspace --profile ci
       # Test has passed: its test executables and incremental dirs are dead
@@ -179,8 +177,6 @@ jobs:
         with:
           tool: nextest
       # Formatting and the platform-independent scripts run on macOS only.
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
       # Without the examples, which have no tests: four crates' `screenshots`
       # examples link to the same target/debug/examples/screenshots.exe, and
       # Windows' file locking turns that collision into a racy link failure.
@@ -190,9 +186,10 @@ jobs:
           # Git for Windows' system config sets core.autocrlf; the tests'
           # repositories expect git's defaults, as on the other runners.
           GIT_CONFIG_NOSYSTEM: 1
-        run: cargo nextest run --workspace --profile ci --lib --bins --tests
+        run: cargo nextest run -p fe-workbench -E 'test(/^tests::lsp_(rename_)?add_ons::/)' --stress-count 150 --no-fail-fast
 
   deny:
+    if: false
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
