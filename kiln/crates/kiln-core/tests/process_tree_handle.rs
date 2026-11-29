@@ -97,15 +97,16 @@ fn a_handle_ends_the_tree_from_another_thread() {
     line_with(&mut stdout, "held");
 
     let handle = tree.handle();
-    // The tree waits on this thread; only the handle, on another, ends it.
+    // Only the handle, on another thread, ends the tree: the grandchild's output ends before the
+    // tree itself is waited for, which would kill what is left on its own.
     let signalled = thread::spawn(move || handle.kill());
-    let status = tree.wait().unwrap();
     assert!(signalled.join().unwrap(), "the handle signalled nothing");
-    assert!(!status.success(), "{status:?}");
     assert!(
         ends(stdout),
         "the grandchild still holds stdout after the handle killed the tree"
     );
+    let status = tree.wait().unwrap();
+    assert!(!status.success(), "{status:?}");
 }
 
 #[test]
@@ -143,8 +144,10 @@ fn terminate_then_kill_through_the_handle_ends_a_term_ignoring_child() {
         thread::sleep(Duration::from_millis(300));
         assert_eq!(tree.try_wait().unwrap(), None, "SIGTERM ended the program");
     }
-    // Not reaped by the terminate, so the kill is still sent.
+    // Not reaped by the terminate, so the kill is still sent; it, not the reap, ends the
+    // grandchild.
     assert!(handle.kill(), "the kill after the terminate was not sent");
+    assert!(ends(stdout), "the grandchild still holds stdout");
     let status = tree.wait().unwrap();
     #[cfg(unix)]
     assert_eq!(
@@ -153,5 +156,4 @@ fn terminate_then_kill_through_the_handle_ends_a_term_ignoring_child() {
         "{status:?}"
     );
     assert!(!status.success(), "{status:?}");
-    assert!(ends(stdout), "the grandchild still holds stdout");
 }
