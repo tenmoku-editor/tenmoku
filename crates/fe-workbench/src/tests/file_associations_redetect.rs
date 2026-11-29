@@ -23,6 +23,8 @@ use kiln_platform::config::{self, ConfigService};
 use super::open_root;
 use crate::{GrammarOffers, Launch, Workbench, loader::Opened};
 
+mod grammar_prompt_m_file;
+
 /// A folder of `a.zz`, `b.zz` and `sub/c.zz`, text no language claims.
 fn project() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();

@@ -64,7 +64,7 @@ pub use brackets::{
 pub use comment::{CommentTokens, auto_pairs, comment_tokens};
 pub use detect::{
     detect_language, detect_language_associated, detect_language_name, language_name_for_shebang,
-    shebang_program,
+    m_file_missing_language, shebang_program,
 };
 pub use driver::{Spawner, SyntaxDriver};
 pub use fence::fence_language;

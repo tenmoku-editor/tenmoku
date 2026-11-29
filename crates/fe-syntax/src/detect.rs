@@ -218,8 +218,10 @@ pub fn detect_language_name(path: Option<&Path>, text_start: &str) -> Option<&'s
 /// `text_start` looks like, `objc` when unsure, if that one is loaded), else
 /// the shebang or other first-line marker in `text_start`, else XML or JSON by
 /// how the text starts. A path with an extension no language claims, or none,
-/// leaves it to the content, as no path does. Pass the first few hundred
-/// bytes and the last kilobyte or so, from a line start, not the whole buffer.
+/// leaves it to the content, as no path does. A `.m` file whose start surely
+/// says a language that isn't loaded ([`m_file_missing_language`]) has none:
+/// it's plain until that one is installed. Pass the first few hundred bytes
+/// and the last kilobyte or so, from a line start, not the whole buffer.
 pub fn detect_language(
     path: Option<&Path>,
     text_start: &str,
@@ -238,15 +240,18 @@ pub fn detect_language_associated(
     text_start: &str,
     text_end: &str,
 ) -> Option<&'static str> {
-    language_name_for_modeline(text_start, text_end)
-        .or(associated)
-        .or_else(|| {
-            let path = path?;
-            language_name_for_path(path).map(|by_path| m_file_language(path, by_path, text_start))
-        })
-        .or_else(|| language_name_for_shebang(text_start))
-        .or_else(|| language_name_for_first_line(text_start))
-        .or_else(|| language_name_by_content(text_start))
+    if let Some(language) = language_name_for_modeline(text_start, text_end).or(associated) {
+        return Some(language);
+    }
+    if path.is_some_and(|path| m_file_missing_language(path, text_start).is_some()) {
+        return None;
+    }
+    path.and_then(|path| {
+        language_name_for_path(path).map(|by_path| m_file_language(path, by_path, text_start))
+    })
+    .or_else(|| language_name_for_shebang(text_start))
+    .or_else(|| language_name_for_first_line(text_start))
+    .or_else(|| language_name_by_content(text_start))
 }
 
 /// The languages that both claim `.m`, which a file's content tells apart;
@@ -260,20 +265,43 @@ const M_FILE_LANGUAGES: [&str; 2] = ["objc", "matlab"];
 /// one is compiled in or registered. Else `by_path`, as for a file a compound
 /// extension ending in `.m` (`special.m`) is claimed for: its owner keeps it.
 fn m_file_language(path: &Path, by_path: &'static str, text_start: &str) -> &'static str {
-    let is_m = path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("m"));
-    if !is_m || !M_FILE_LANGUAGES.contains(&by_path) {
-        return by_path;
-    }
-    let file_name = path.file_name().and_then(|name| name.to_str());
-    if file_name.is_none_or(|name| !crate::runtime::compound_owners(name).is_empty()) {
+    if !M_FILE_LANGUAGES.contains(&by_path) || !is_bare_m_file(path) {
         return by_path;
     }
     let wanted = language_name_for_m_file(text_start).unwrap_or(M_FILE_LANGUAGES[0]);
     language_names()
         .find(|&loaded| loaded == wanted)
         .unwrap_or(by_path)
+}
+
+/// The language a `.m` file's start surely says it is, `objc` or `matlab`
+/// ([its sniff](language_name_for_m_file)), when that one isn't loaded
+/// (compiled in or registered): the grammar to offer for it, and why
+/// [`detect_language`] leaves it plain rather than give it the other.
+///
+/// None for a file whose extension isn't `m` (in any ASCII case), one a
+/// compound extension ending in `.m` is claimed for (`special.m`), one whose
+/// path a language other than those two claims, content that could be
+/// either, or a language that's loaded.
+pub fn m_file_missing_language(path: &Path, text_start: &str) -> Option<&'static str> {
+    if !is_bare_m_file(path) {
+        return None;
+    }
+    if language_name_for_path(path).is_some_and(|by_path| !M_FILE_LANGUAGES.contains(&by_path)) {
+        return None;
+    }
+    let wanted = language_name_for_m_file(text_start)?;
+    (!language_names().any(|loaded| loaded == wanted)).then_some(wanted)
+}
+
+/// Whether `path` has the extension `m`, in any ASCII case, and no compound
+/// extension ending in it is claimed for it.
+fn is_bare_m_file(path: &Path) -> bool {
+    let is_m = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("m"));
+    let file_name = path.file_name().and_then(|name| name.to_str());
+    is_m && file_name.is_some_and(|name| crate::runtime::compound_owners(name).is_empty())
 }
 
 /// What an `env` option takes after it.

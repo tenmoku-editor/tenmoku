@@ -79,6 +79,13 @@ const REGISTERED_SLOW_POLL: Duration = Duration::from_secs(2);
 /// The most of a file's first line looked at for a shebang.
 const FIRST_LINE_BYTES: usize = 1024;
 
+/// How much of a file's start tells Objective-C from MATLAB in a `.m` file,
+/// as the editor's detection reads it.
+const TEXT_START_BYTES: usize = 512;
+
+/// How much of a file's end the editor's detection reads for a modeline.
+const TEXT_END_BYTES: usize = 1024;
+
 /// A grammar that can be installed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrammarOffer {
@@ -356,8 +363,12 @@ fn sweep(workbench: &Workbench, seen: &Seen, cx: &mut Context<Workbench>) {
         if chosen {
             continue;
         }
+        let start = text_start(view);
+        if overridden(view, &path, &start, cx) {
+            continue;
+        }
         let first_line = first_line(view);
-        if let Some(offer) = offer_for(&path, first_line.as_deref(), &offers) {
+        if let Some(offer) = offer_for(&path, first_line.as_deref(), &start, &offers) {
             let offer = offer.clone();
             ask(
                 offer,
@@ -384,9 +395,45 @@ fn first_line(view: &EditorView) -> Option<String> {
     (!line.is_empty()).then(|| line.to_owned())
 }
 
+/// The first [`TEXT_START_BYTES`] of `view`'s text.
+fn text_start(view: &EditorView) -> String {
+    let text = view.model().text();
+    text.slice_to_string(0..text.clip_offset(TEXT_START_BYTES, Bias::Left))
+}
+
+/// `view`'s last [`TEXT_END_BYTES`], from the first line start in them, as
+/// the editor reads them for a modeline: none if they're all one long line.
+fn text_end(view: &EditorView) -> String {
+    let text = view.model().text();
+    let cut = text.offset_to_point(text.len().saturating_sub(TEXT_END_BYTES));
+    let tail_start = if cut.column == 0 {
+        text.row_start(cut.row)
+    } else if cut.row + 1 < text.row_count() {
+        text.row_start(cut.row + 1)
+    } else {
+        text.len()
+    };
+    text.slice_to_string(tail_start..text.len())
+}
+
+/// Whether a modeline or `files.associations` decide the language of the
+/// file at `path` in `view`, whose start is `start`: then what its path or
+/// content would say isn't offered. An association counts whether its
+/// language is registered or still on its way
+/// ([`Workbench::file_association`]).
+fn overridden(view: &EditorView, path: &Path, start: &str, cx: &App) -> bool {
+    fe_syntax::language_name_for_modeline(start, &text_end(view)).is_some()
+        || Workbench::file_association(path, cx).is_some()
+}
+
 /// The catalog entry to offer for the file at `path`, whose first line is
 /// `first_line`. What the app knows of the language decides; what's been
 /// answered is [`ask`]'s to check.
+///
+/// A `.m` file whose start `text_start` says Objective-C or MATLAB while
+/// that one isn't loaded ([`fe_syntax::m_file_missing_language`]) is offered
+/// that one if it's released and not installed, whichever language has `.m`
+/// already. Otherwise:
 ///
 /// With [`GrammarOffers::detect`], it says which language. Without it, the
 /// catalog's own claims do, as fe-syntax would once the language is there: a
@@ -404,9 +451,16 @@ fn first_line(view: &EditorView) -> Option<String> {
 fn offer_for<'a>(
     path: &Path,
     first_line: Option<&str>,
+    text_start: &str,
     offers: &'a GrammarOffers,
 ) -> Option<&'a GrammarOffer> {
     let released = || (offers.catalog.iter()).filter(|offer| !offer.sha256.is_empty());
+    let said = fe_syntax::m_file_missing_language(path, text_start)
+        .and_then(|language| released().find(|offer| offer.language == language))
+        .filter(|offer| !(offers.installed)(&offer.language));
+    if said.is_some() {
+        return said;
+    }
     let offer = match &offers.detect {
         Some(detect) => {
             let language = detect(path, first_line)?;
@@ -938,15 +992,25 @@ fn rehighlight(language: &str, cx: &mut App) {
 }
 
 /// Detects `editor`'s language if it has a path saying it's `language`, or a
-/// path saying nothing and a first line whose `#!` says so.
+/// path saying nothing and a first line whose `#!` says so, or a `.m` path
+/// and a start that says so, whichever language the path alone would give.
 fn rehighlight_editor(editor: &Entity<EditorView>, language: &str, cx: &mut App) {
     let view = editor.read(cx);
     let already = view.syntax().map(|syntax| syntax.language().name()) == Some(language);
-    let is_language = |path: &Path| match fe_syntax::language_name_for_path(path) {
-        Some(name) => name == language,
-        None => (first_line(view).as_deref())
-            .and_then(fe_syntax::language_name_for_shebang)
-            .is_some_and(|name| name == language),
+    let is_language = |path: &Path| {
+        // Loaded now, the sniff picks it.
+        let says_m_file =
+            || fe_syntax::detect_language_name(Some(path), &text_start(view)) == Some(language);
+        let is_m = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("m"));
+        let by_path = match fe_syntax::language_name_for_path(path) {
+            Some(name) => name == language,
+            None => (first_line(view).as_deref())
+                .and_then(fe_syntax::language_name_for_shebang)
+                .is_some_and(|name| name == language),
+        };
+        by_path || (is_m && says_m_file())
     };
     if already || view.is_language_chosen() || !view.language_path().is_some_and(is_language) {
         return;

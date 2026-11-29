@@ -186,10 +186,25 @@ fn a_modeline_beats_the_sniff() {
 fn the_sniff_keeps_the_paths_language_when_its_pick_isnt_loaded() {
     let _lock = lock();
     registered(&[("objc", &["m"])]);
-    assert_all("a.m", MATLAB, "objc");
+    for text in MATLAB {
+        assert_eq!(
+            detect("a.m", text),
+            None,
+            "plain until MATLAB is loaded: {text:?}"
+        );
+    }
     assert_all("a.m", OBJC, "objc");
+    assert_all("a.m", UNSURE, "objc");
     registered(&[("matlab", &["m"])]);
-    assert_all("a.m", OBJC, "matlab");
+    for text in OBJC {
+        // One is objc only as content that could be either is.
+        let want = text.starts_with("int r = a % b;").then_some("matlab");
+        assert_eq!(
+            detect("a.m", text),
+            want,
+            "plain until objc is loaded: {text:?}"
+        );
+    }
     assert_all("a.m", UNSURE, "matlab");
     assert_all("a.m", MATLAB, "matlab");
     registered(&[]);
@@ -230,8 +245,13 @@ fn a_third_claimant_of_m_is_left_alone() {
     assert_all("a.m", UNSURE, "mercury");
     // Registered after objc, the sniff never gives it the file.
     registered(&[("objc", &["m"]), ("mercury", &["m"])]);
-    assert_all("a.m", MATLAB, "objc");
+    for text in MATLAB {
+        assert_eq!(detect("a.m", text), None, "{text:?}");
+    }
     registered(&[("matlab", &["m"]), ("mercury", &["m"])]);
-    assert_all("a.m", OBJC, "matlab");
+    for text in OBJC {
+        let want = text.starts_with("int r = a % b;").then_some("matlab");
+        assert_eq!(detect("a.m", text), want, "{text:?}");
+    }
     assert_all("a.m", UNSURE, "matlab");
 }

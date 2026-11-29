@@ -575,6 +575,19 @@ struct WindowAssociations {
 /// as last given. So a project's associations apply to its own files in
 /// any window, and to no others.
 fn associated_language(path: &Path, cx: &App) -> Option<&'static str> {
+    match associations_for(path, cx)? {
+        (entry, Some(root)) => entry.compiled.language_for(path, Some(root)),
+        (entry, None) => entry.user.language_for(path, None),
+    }
+}
+
+/// Whose associations apply to the file at `path`, as [`associated_language`]
+/// picks them: the deepest root's that has it, with that root, else the
+/// newest's, with none (and then the user's alone apply).
+fn associations_for<'a>(
+    path: &Path,
+    cx: &'a App,
+) -> Option<(&'a WindowAssociations, Option<&'a Path>)> {
     let associations = cx.try_global::<RootAssociations>()?;
     let windows = || associations.workbenches.values();
     let under = windows()
@@ -582,11 +595,41 @@ fn associated_language(path: &Path, cx: &App) -> Option<&'static str> {
         .filter(|(root, _)| path.starts_with(root))
         .max_by_key(|(root, entry)| (root.components().count(), entry.serial));
     match under {
-        Some((root, entry)) => entry.compiled.language_for(path, Some(root)),
-        None => {
-            let newest = windows().max_by_key(|entry| entry.serial)?;
-            newest.user.language_for(path, None)
+        Some((root, entry)) => Some((entry, Some(root))),
+        None => Some((windows().max_by_key(|entry| entry.serial)?, None)),
+    }
+}
+
+impl Workbench {
+    /// The language `files.associations` name for the file at `path`, and
+    /// whether it's still on its way ([`pending_languages`]) rather than
+    /// registered: the one editors detect it as ([`associated_language`]),
+    /// else one on its way that a pattern matching it names. What the
+    /// grammar offer asks before offering by the file's path or content.
+    pub(crate) fn file_association<'a>(path: &Path, cx: &'a App) -> Option<(String, bool)> {
+        if let Some(language) = associated_language(path, cx) {
+            return Some((language.to_owned(), false));
         }
+        let (entry, root) = associations_for(path, cx)?;
+        // `language_for` names only a registered language, so a pending
+        // one's patterns are matched under one that is.
+        let stand_in = fe_syntax::language_names().next()?;
+        pending_languages(cx)
+            .into_iter()
+            .find(|pending| {
+                let named = |(pattern, language): (&'a str, &str)| {
+                    (language == pending).then_some((pattern, stand_in))
+                };
+                let project = (root.is_some())
+                    .then(|| entry.files.project_associations().filter_map(named))
+                    .into_iter()
+                    .flatten();
+                let user = entry.files.user_associations().filter_map(named);
+                FileAssociations::new(project, user)
+                    .language_for(path, root)
+                    .is_some()
+            })
+            .map(|pending| (pending, true))
     }
 }
 
