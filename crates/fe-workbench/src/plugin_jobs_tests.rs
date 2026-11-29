@@ -1220,7 +1220,9 @@ fn load_stream(plugins: &Plugins, cx: &mut TestAppContext) -> std::path::PathBuf
     let found = plugins.install_granted("1.0.0", STREAM, "", &capabilities, &bound);
     cx.update(|cx| set_plugins(cx, vec![found]));
     until(cx, "the stream plugin to run", running);
-    let root = root.canonicalize().unwrap();
+    // The user-facing form, as the app's roots are: Windows' verbatim `\\?\` form has no guest
+    // path.
+    let root = dunce::canonicalize(root).unwrap();
     cx.update(|cx| cx.global::<PluginHost>().jobs.set_roots(vec![root.clone()]));
     root
 }
@@ -1278,7 +1280,7 @@ fn a_workers_programs_start_in_its_roots_only(cx: &mut TestAppContext) {
         run_stream(&workbench, 1, "in", &guest(&root), cx),
         JobEnd::Passed
     );
-    let outside = plugins.dir.path().join("programs").canonicalize().unwrap();
+    let outside = dunce::canonicalize(plugins.dir.path().join("programs")).unwrap();
     let refused = run_stream(&workbench, 2, "in", &guest(&outside), cx);
     assert!(matches!(refused, JobEnd::Failed(_)), "{refused:?}");
     cx.update(|cx| unload_plugin(RUNNER, cx));
