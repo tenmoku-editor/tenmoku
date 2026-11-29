@@ -4,10 +4,11 @@
 //! plain lines, through pipes.
 //!
 //! [`RunProcess::start`] starts the program (its argv, folder and
-//! environment) only in a trusted folder, on a thread of its own, leading a
-//! process group of its own ([`crate::process_group`]) with stdin closed and
-//! stdout and stderr piped, or both written to one pipe when
-//! [`RunSpec::merged`], so their lines keep the order they were written in.
+//! environment) only in a trusted folder, on a thread of its own, as a
+//! process tree of its own ([`ProcessTree`]: a process group on Unix, a job
+//! object on Windows) with stdin closed and stdout and stderr piped, or both
+//! written to one pipe when [`RunSpec::merged`], so their lines keep the
+//! order they were written in.
 //! Its lines go to a [`LineSink`] there, off the main thread, in batches of
 //! at most one per [`BATCH_INTERVAL`]; what the sink makes of them
 //! ([`RunUpdate`]s) is applied to the run once a batch. A line longer than
@@ -25,15 +26,18 @@
 //!
 //! The program's exit finishes its run: zero passed, anything else failed
 //! with its code (none if a signal ended it). [`RunProcess::cancel`], or
-//! dropping the [`RunProcess`], cancels the run at once and stops the group:
-//! `SIGTERM`, then `SIGKILL` [`GRACE`] later. A thread that does only that,
-//! started before the program is, sends both, so neither waits for the sink
-//! or the main thread; with no such thread, nothing starts. A sink that
-//! panics stops the program the same way, its run failed. Quitting the app
-//! sends every group still running `SIGTERM`.
+//! dropping the [`RunProcess`], cancels the run at once and stops the tree:
+//! `SIGTERM`, then `SIGKILL` [`GRACE`] later (on Windows the job is
+//! terminated at once). A thread that does only that, started before the
+//! program is, sends both, so neither waits for the sink or the main thread;
+//! with no such thread, nothing starts. A sink that panics stops the program
+//! the same way, its run failed. Quitting the app sends every tree still
+//! running `SIGTERM`. A program that exits by itself has what it left in its
+//! tree killed as it's reaped.
 //!
-//! The leader isn't reaped before its group is last signalled, so the
-//! group's id can't pass to another process meanwhile.
+//! The program isn't reaped before its tree is last signalled, and a
+//! [`TreeHandle`] signals nothing after that, so on Unix the group's id
+//! can't pass to another process meanwhile.
 
 use std::{
     collections::VecDeque,
@@ -51,10 +55,10 @@ use std::{
 };
 
 use gpui::{App, AppContext as _, Context, Entity, Subscription, Task, WeakEntity};
+use kiln_core::platform::{ProcessTree, TreeHandle};
 use kiln_l10n::{tr, verbatim};
 
 use crate::{
-    process_group::{self, GroupId},
     runs::{RunEnd, RunId, RunKind, RunSummary, Runs},
     task_run,
 };
@@ -65,7 +69,7 @@ pub const BATCH_INTERVAL: Duration = Duration::from_millis(16);
 /// How much output a run keeps, counting each line's bytes and its newline.
 pub const OUTPUT_CAP: usize = 8 * 1024 * 1024;
 
-/// How long a cancelled run's group has between `SIGTERM` and `SIGKILL`.
+/// How long a cancelled run's tree has between `SIGTERM` and `SIGKILL`.
 pub const GRACE: Duration = Duration::from_secs(2);
 
 /// The longest line read as one: a longer one comes as several.
@@ -259,14 +263,14 @@ enum Message {
 /// the stopper's thread see it.
 #[derive(Default)]
 struct State {
-    /// The group, while its leader isn't reaped: it keeps its id until then.
-    group: Option<GroupId>,
+    /// The tree, while its program isn't reaped.
+    tree: Option<TreeHandle>,
     /// Nothing starts once this is set, and what's started is stopped.
     cancelled: bool,
     /// The program ended by itself, and was reaped, or never started: there's
     /// nothing to stop.
     finished: bool,
-    /// The stopper is done: the group has had its `SIGKILL`, and its leader
+    /// The stopper is done: the tree has had its `SIGKILL`, and its program
     /// may be reaped.
     killed: bool,
 }
@@ -309,16 +313,16 @@ impl Shared {
     fn quit(&self) {
         let mut state = self.state();
         state.cancelled = true;
-        if let Some(group) = state.group {
-            // Not reaped while it's here and the lock is held: it keeps its id.
-            process_group::terminate(group);
+        if let Some(tree) = &state.tree {
+            // Not reaped while it's here and the lock is held.
+            tree.terminate();
         }
         drop(state);
         self.changed.notify_all();
     }
 }
 
-/// The stopper's thread: once the run is cancelled, `SIGTERM` to the group,
+/// The stopper's thread: once the run is cancelled, `SIGTERM` to the tree,
 /// and `SIGKILL` [`GRACE`] later, whatever the other threads are doing.
 fn stop_when_cancelled(shared: &Shared) {
     let mut state = shared.state();
@@ -326,10 +330,10 @@ fn stop_when_cancelled(shared: &Shared) {
         state = shared.wait(state);
     }
     if !state.finished
-        && let Some(group) = state.group
+        && let Some(tree) = &state.tree
     {
-        // The leader isn't reaped until `killed` is set, below.
-        process_group::terminate(group);
+        // The program isn't reaped until `killed` is set, below.
+        tree.terminate();
         let deadline = Instant::now() + GRACE;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -339,8 +343,8 @@ fn stop_when_cancelled(shared: &Shared) {
             state = (shared.changed.wait_timeout(state, left))
                 .map_or_else(|poison| poison.into_inner().0, |(state, _)| state);
         }
-        if let Some(group) = state.group {
-            process_group::kill(group);
+        if let Some(tree) = &state.tree {
+            tree.kill();
         }
     }
     state.killed = true;
@@ -504,7 +508,7 @@ impl RunProcess {
         self.end
     }
 
-    /// Stops the program and everything it started: `SIGTERM` to its group,
+    /// Stops the program and everything it started: `SIGTERM` to its tree,
     /// `SIGKILL` [`GRACE`] later. The run is cancelled now, unless it had
     /// ended already, whatever the program's end turns out to be.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -611,7 +615,6 @@ fn run_to_end(
             None
         }
     };
-    process_group::lead_group(&mut command);
     if !spec.env.iter().any(|(name, _)| name == "PATH")
         && let Some(path) = fe_lsp::LoginPath::system().path()
     {
@@ -624,9 +627,9 @@ fn run_to_end(
         if state.cancelled {
             None
         } else {
-            let spawned = command.spawn();
-            if let Ok(child) = &spawned {
-                state.group = process_group::group_of(child);
+            let spawned = ProcessTree::spawn(&mut command);
+            if let Ok(tree) = &spawned {
+                state.tree = Some(tree.handle());
             }
             Some(spawned)
         }
@@ -634,8 +637,8 @@ fn run_to_end(
     // Its copies of the merged pipe's writing end: the reader sees the pipe
     // close once the program's have.
     drop(command);
-    let mut child = match spawned {
-        Some(Ok(child)) => child,
+    let mut tree = match spawned {
+        Some(Ok(tree)) => tree,
         Some(Err(error)) => {
             let program = spec.program.to_string_lossy().into_owned();
             let error = error.to_string();
@@ -662,8 +665,8 @@ fn run_to_end(
         }
     };
     let (lines, read) = mpsc::sync_channel(LINES_IN_FLIGHT);
-    read_lines(child.stdout.take(), Stream::Stdout, started, lines.clone());
-    read_lines(child.stderr.take(), Stream::Stderr, started, lines.clone());
+    read_lines(tree.take_stdout(), Stream::Stdout, started, lines.clone());
+    read_lines(tree.take_stderr(), Stream::Stderr, started, lines.clone());
     read_lines(merged, Stream::Stdout, started, lines);
     let mut pending: Vec<OutputLine> = Vec::new();
     let mut pending_size = 0;
@@ -699,7 +702,10 @@ fn run_to_end(
                 });
             }
         }
-        let over = read_all && process_group::exited(&child);
+        // Whether the program has exited, still unreaped on Unix. One that
+        // can't be told counts as exited rather than be asked forever: its
+        // wait then fails the run.
+        let over = read_all && !matches!(tree.try_wait(), Ok(None));
         let since = delivered.map(|at| at.elapsed());
         let due = since.is_none_or(|since| since >= BATCH_INTERVAL);
         if !pending.is_empty() && (due || over) {
@@ -742,14 +748,15 @@ fn run_to_end(
             }
             let mut state = shared.state();
             if state.cancelled {
-                // The stopper has the group: it may have members left.
+                // The stopper has the tree: it may have members left.
                 break RunEnd::Cancelled;
             }
-            state.group = None;
+            state.tree = None;
             state.finished = true;
             drop(state);
             shared.changed.notify_all();
-            let (end, code) = match child.wait() {
+            // Reaped, and what it left running in its tree killed.
+            let (end, code) = match tree.wait() {
                 Ok(status) => match status.code() {
                     Some(0) => (RunEnd::Passed, Some(0)),
                     code => (RunEnd::Failed { code }, code),
@@ -763,17 +770,14 @@ fn run_to_end(
     // What's still to read is nobody's now: the readers stop at their next
     // line.
     drop((read, pending));
-    // The leader is reaped once the stopper has killed its group.
+    // The program is reaped once the stopper has killed its tree.
     let mut state = shared.state();
     while !state.killed {
         state = shared.wait(state);
     }
-    state.group = None;
+    state.tree = None;
     drop(state);
-    if process_group::group_of(&child).is_none() {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
+    let _ = tree.kill();
     send(Message::Ended {
         end: stopped,
         code: None,
