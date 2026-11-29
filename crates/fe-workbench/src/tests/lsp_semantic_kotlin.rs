@@ -99,7 +99,9 @@ fn encode(line: &str, tokens: &[(&str, u32, u32)]) -> Vec<u32> {
     let mut data = Vec::new();
     let mut last = 0;
     for (name, kind, modifiers) in tokens {
-        let start = line.find(name).unwrap_or_else(|| panic!("{name} in {line}"));
+        let start = line
+            .find(name)
+            .unwrap_or_else(|| panic!("{name} in {line}"));
         assert!(start >= last, "{name} is out of order");
         data.extend([
             0,

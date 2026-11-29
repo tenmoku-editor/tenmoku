@@ -79,8 +79,9 @@ use kiln_shell::{PaneItem, PaneView as _};
 
 use self::recorder::Recorder;
 use crate::{
-    ListedCommands, Workbench, plugin_host,
+    ListedCommands, Workbench,
     picker::{self, PaletteOp},
+    plugin_host,
     workbench::toast::{self, Toast},
 };
 

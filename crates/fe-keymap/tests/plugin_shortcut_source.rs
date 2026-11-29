@@ -106,7 +106,10 @@ fn a_plugin_source_is_searched_for_by_name() {
             .map(|row| row.command.clone())
             .collect()
     };
-    assert_eq!(found("@source:plugin"), ["acme.tool.save", "acme.tool.tidy"]);
+    assert_eq!(
+        found("@source:plugin"),
+        ["acme.tool.save", "acme.tool.tidy"]
+    );
     assert_eq!(found("@source:default"), ["workspace.save"]);
     assert_eq!(found("@source:user"), ["workspace.close"]);
     // Case, and with words beside it.

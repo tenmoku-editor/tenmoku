@@ -34,9 +34,13 @@ use kiln_plugin::{
     manifest::{ExtensionOrigin, PluginManifest},
 };
 
-use super::{Found, GRANTS_FILE, PluginHost, PluginState, plugin_kind, plugin_states, set_plugin_dirs, set_plugins};
+use super::{
+    Found, GRANTS_FILE, PluginHost, PluginState, plugin_kind, plugin_states, set_plugin_dirs,
+    set_plugins,
+};
 use crate::{
-    Launch, Workbench, open::ConfigDirOverride,
+    Launch, Workbench,
+    open::ConfigDirOverride,
     shortcuts_editor::{MenuItem, ShortcutsEditor},
 };
 
@@ -385,9 +389,7 @@ fn runs(keys: &str, vcx: &mut VisualTestContext) -> Option<String> {
 }
 
 #[gpui::test]
-fn shortcuts_editor_shows_the_plugin_source_and_removing_writes_an_unbind(
-    cx: &mut TestAppContext,
-) {
+fn shortcuts_editor_shows_the_plugin_source_and_removing_writes_an_unbind(cx: &mut TestAppContext) {
     let plugins = start(cx);
     let (workbench, vcx) = load(&plugins, cx);
     let editor = shortcuts(&workbench, vcx);
@@ -463,9 +465,12 @@ fn keymaps_picker_lists_plugin_bindings(cx: &mut TestAppContext) {
         picker.read(cx).delegate.sourced()
     });
     let find = |keys: &str| {
-        (rows.iter().find(|row| row.0 == fe_keymap::shortcut_label(
-            &fe_keymap::KeySequence::parse_for(keys, kiln::core::Os::current()).unwrap(),
-        )))
+        (rows.iter().find(|row| {
+            row.0
+                == fe_keymap::shortcut_label(
+                    &fe_keymap::KeySequence::parse_for(keys, kiln::core::Os::current()).unwrap(),
+                )
+        }))
         .cloned()
         .unwrap_or_else(|| panic!("no row for {keys} among {rows:#?}"))
     };
