@@ -60,7 +60,7 @@ fn an_empty_write_truncates_what_was_there() {
     assert_eq!(names(dir.path()), ["state.toml"]);
 }
 
-/// The five fe-config savers rely on this: a file already sitting at the temp name is skipped,
+/// Callers that save settings files rely on this: a file already sitting at the temp name is skipped,
 /// never written through. `create_new` does not follow a symlink, and the counter moves on.
 #[cfg(unix)]
 #[test]
@@ -70,7 +70,7 @@ fn a_planted_temp_name_is_skipped_not_followed() {
     let victim = dir.path().join("victim");
     fs::write(&victim, "keep").unwrap();
     // The counter is shared by everything in the process, so plant a wide range of the names
-    // the next write may pick: fe-config's own test plants 2000 of them.
+    // the next write may pick: 2000 of them.
     for n in 0..2000 {
         let mut name = path.as_os_str().to_owned();
         name.push(format!(".{}.{n}.tmp", std::process::id()));
@@ -223,7 +223,7 @@ fn sync_dir_option_succeeds() {
     assert_eq!(names(dir.path()), ["state.toml"]);
 }
 
-/// What the writers in fe-config do under load: every write is whole, and no temp survives.
+/// What concurrent writers see under load: every write is whole, and no temp survives.
 #[test]
 fn concurrent_writers_never_share_a_temp_file() {
     let dir = tempfile::tempdir().unwrap();
