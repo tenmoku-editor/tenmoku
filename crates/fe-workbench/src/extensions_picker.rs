@@ -45,6 +45,7 @@ use crate::{
     plugin_host::{PluginHost, ask_for_grant, grant_to_ask},
     plugin_kind,
     plugin_manage::{self, PluginRow},
+    update_check::one_line,
 };
 
 /// Where an extension is installed from.
@@ -115,6 +116,8 @@ impl ExtensionState {
 #[derive(Clone, Debug)]
 pub(crate) struct Row {
     pub(crate) name: String,
+    /// What its manifest says its code plugin is for, on one line.
+    pub(crate) description: Option<String>,
     pub(crate) id: String,
     /// Its directory: the row's identity, as the user's and a workspace's
     /// extension may have one ID.
@@ -225,6 +228,10 @@ impl Row {
         }
         Self {
             name: manifest.name.clone(),
+            description: (plugin.as_ref())
+                .and(manifest.description.as_deref())
+                .map(one_line)
+                .filter(|text| !text.is_empty()),
             id: manifest.id.clone(),
             dir: manifest.dir.clone(),
             version: format!("{major}.{minor}.{patch}"),
@@ -306,10 +313,11 @@ impl Row {
         .into()
     }
 
-    /// The secondary line: kinds, licence, source, servers, and why it
-    /// isn't loaded.
+    /// The secondary line, under the name: a plugin's description, then
+    /// kinds, licence, source, servers, and why it isn't loaded.
     pub(crate) fn detail(&self) -> String {
-        let mut parts = vec![self.kinds.clone(), self.license_text(), self.source_text()];
+        let mut parts: Vec<String> = self.description.iter().cloned().collect();
+        parts.extend([self.kinds.clone(), self.license_text(), self.source_text()]);
         parts.extend(self.servers.iter().cloned());
         parts.extend(self.plugin.iter().flat_map(PluginRow::detail));
         parts.extend(self.reason.clone());
@@ -343,6 +351,13 @@ impl Row {
         ]
         .map(String::from)
         .into();
+        if let Some(description) = &self.description {
+            let line = tr!(
+                "workbench-extensions-detail-description",
+                description = description.as_str()
+            );
+            lines.insert(0, line.into());
+        }
         if !self.servers.is_empty() {
             lines.push(tr!("workbench-extensions-detail-servers").into());
             lines.extend(self.servers.iter().map(|server| format!("  {}", server)));
@@ -673,6 +688,7 @@ impl PickerDelegate for ExtensionsPicker {
                 div()
                     .text_size(px(10.))
                     .line_height(px(11.))
+                    .truncate()
                     .text_color(fe_ui::ui_theme(cx).muted_text)
                     .child(row.detail()),
             )

@@ -33,6 +33,7 @@ fn entry() -> PluginEntry {
         size: ARCHIVE.len() as u64,
         entries: 3,
         capabilities: vec!["fs.read:workspace".into(), "process.spawn:cargo".into()],
+        description: None,
     }
 }
 
@@ -167,4 +168,21 @@ fn a_tampered_or_rolled_back_index_installs_nothing() {
     assert!(matches!(old, Err(Refused::Rollback { .. })), "{old:?}");
     let swapped = verified_install(&bytes, &signature, &public, None, id, b"other bytes!");
     assert!(swapped.is_err());
+}
+
+#[test]
+fn plugin_index_description_is_optional() {
+    // Without one, the signed bytes are as they were before the field.
+    let (bytes, signature, public) = signed(&index(5, entry()));
+    assert!(!String::from_utf8_lossy(&bytes).contains("description"));
+    let (found, _) = verified_entry(&bytes, &signature, &public, None, "acme.cargo").unwrap();
+    assert_eq!(found.description, None);
+    // With one, it is signed with the rest and read back.
+    let described = PluginEntry {
+        description: Some("Runs cargo.".into()),
+        ..entry()
+    };
+    let (bytes, signature, public) = signed(&index(5, described.clone()));
+    let (found, _) = verified_entry(&bytes, &signature, &public, None, "acme.cargo").unwrap();
+    assert_eq!(found, described);
 }

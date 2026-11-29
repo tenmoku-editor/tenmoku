@@ -325,4 +325,46 @@ run || fail "two distinct id/version pairs that join alike were refused: $(cat "
 [ -f "$t/out/plugins/foo-1.0.0/2.0.0/foo-1.0.0-2.0.0.tar.gz" ] && [ -f "$t/out/plugins/foo/1.0.0-2.0.0/foo-1.0.0-2.0.0.tar.gz" ] || fail "an artifact is missing"
 [ "$(jq '.plugins | length' "$t/out/index.json")" = 2 ] || fail "both entries aren't in the index"
 ok "id foo-1.0.0 @ 2.0.0 and id foo @ 1.0.0-2.0.0 are both built"
+
+# --- by default no entry has a description; with PLUGIN_INDEX_DESCRIPTIONS=1 the
+# manifest's is the entry's, and without one there's still no key
+unset PLUGIN_INDEX_DESCRIPTIONS
+rm -rf "$t/plugins"
+make_plugin "$t/plugins/demo" "$good
+description = 'A demo: it shows \"quotes\" and a dash — as written.'"
+make_plugin "$t/plugins/bare" 'id = "acme.bare"
+name = "Bare"
+version = "1.0.0"
+license = "MIT"'
+make_plugin "$t/plugins/blank" 'id = "acme.blank"
+name = "Blank"
+version = "1.0.0"
+license = "MIT"
+description = "  "'
+for off in unset 0; do
+  fresh_out
+  if [ "$off" = unset ]; then
+    run || fail "plugins with and without a description were refused"
+  else
+    PLUGIN_INDEX_DESCRIPTIONS=$off run || fail "PLUGIN_INDEX_DESCRIPTIONS=$off was refused"
+  fi
+  jq -e '(.plugins | length) == 3 and all(.plugins[]; has("description") | not)' "$t/out/index.json" >/dev/null ||
+    fail "a description was written with PLUGIN_INDEX_DESCRIPTIONS $off"
+done
+ok "by default, and with PLUGIN_INDEX_DESCRIPTIONS=0, no entry has a description"
+fresh_out
+PLUGIN_INDEX_DESCRIPTIONS=1 run || fail "plugins with and without a description were refused"
+python3 -I - "$t/out/index.json" <<'PY' || fail "the entries' descriptions"
+import json, sys
+plugins = json.load(open(sys.argv[1], encoding="utf-8"))["plugins"]
+assert plugins["acme.demo"]["description"] == 'A demo: it shows "quotes" and a dash — as written.'
+assert "description" not in plugins["acme.bare"] and "description" not in plugins["acme.blank"]
+PY
+ok "with PLUGIN_INDEX_DESCRIPTIONS=1 the entry has the manifest's description, and none without one"
+make_plugin "$t/plugins/demo" "$good
+description = 3"
+fresh_out
+if run; then fail "a description that isn't a string was accepted"; fi
+grep -q "description isn't a string" "$t/log" || fail "the description refusal doesn't say so"
+ok "a description that isn't a string is refused"
 echo "all passed"

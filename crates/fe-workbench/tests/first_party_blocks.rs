@@ -192,6 +192,7 @@ fn install_from_registry(dir: &Path, extensions: &Path) -> fe_workbench::Install
         size: archive.len() as u64,
         entries: entries as u32,
         capabilities: vec!["panels".into(), "panels.realtime".into(), "commands".into()],
+        description: None,
     };
     let index_dir = dir.join("registry");
     fs::create_dir_all(&index_dir).unwrap();

@@ -336,7 +336,7 @@ fn release_of(reply: &Value, previews: bool) -> Option<(&str, ReleaseVersion, &s
 }
 
 /// `text` on one line, as a toast's reason.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

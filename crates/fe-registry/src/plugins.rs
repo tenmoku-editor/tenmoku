@@ -53,6 +53,10 @@ pub struct PluginEntry {
     pub entries: u32,
     /// The manifest's `[contributes.plugin] capabilities`, as written.
     pub capabilities: Vec<String>,
+    /// The manifest's `description`, as written. An entry without one leaves
+    /// the key out, so an index written before it parses as it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// Why an install was refused before it was unpacked.

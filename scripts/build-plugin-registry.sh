@@ -26,7 +26,10 @@
 # --dry-run builds nothing: the module is the one already at the manifest's
 # `wasm` path in the plugin directory (a fixture, for the tests). A missing or
 # empty --plugins-dir adds nothing and succeeds. The index's url_template and
-# serial are the grammar script's; GRAMMAR_REGISTRY is the grammar-registry
+# serial are the grammar script's. PLUGIN_INDEX_DESCRIPTIONS=1 writes each
+# manifest's description into its entry; by default none is written, since
+# releases whose reader doesn't know the field refuse the whole index
+# (docs/release/plugin-registry.md). GRAMMAR_REGISTRY is the grammar-registry
 # command for --sign, REGISTRY_TOML the registry.toml for it.
 set -euo pipefail
 export LC_ALL=C
@@ -194,6 +197,9 @@ for name in dirs:
     caps = plugin.get("capabilities", [])
     if not isinstance(caps, list) or not all(isinstance(c, str) for c in caps):
         die(f"{where}: capabilities isn't a list of strings")
+    description = manifest.get("description", "")
+    if not isinstance(description, str):
+        die(f"{where}: its extension.toml's description isn't a string")
 
     if dry:
         module = os.path.join(d, wasm)
@@ -260,6 +266,9 @@ for name in dirs:
         "entries": len(members),
         "capabilities": caps,
     }
+    # Off by default: an older app refuses an index with a key it doesn't know.
+    if os.environ.get("PLUGIN_INDEX_DESCRIPTIONS") == "1" and description.strip():
+        entries[pid]["description"] = description
     print(f"plugin {pid} {version}: {file} ({len(archive)} bytes)")
 
 with open(index_path, "rb") as f:

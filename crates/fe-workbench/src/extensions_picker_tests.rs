@@ -53,8 +53,15 @@ fn host(cx: &mut TestAppContext) -> TempDir {
         manifest("acme.wasm", "Wasm", "GPL-3.0-only", grammars),
     )
     .unwrap();
+    start(&dir, cx);
+    dir
+}
+
+/// Starts kiln over `dir`'s extensions.
+fn start(dir: &TempDir, cx: &mut TestAppContext) {
     let (_sender, batches) = batch_channel();
-    let api = ApiVersion { major: 1, minor: 0 };
+    let api = ApiVersion { major: 1, minor: 1 };
+    let plugin = crate::plugin_kind();
     let config = Config::new("dev.fastedit.test", "fastedit")
         .extensions(
             dir.path().join("extensions"),
@@ -63,6 +70,7 @@ fn host(cx: &mut TestAppContext) -> TempDir {
         )
         .extension_kind("lsp", json!({ "type": "object" }))
         .extension_kind("grammars", json!({ "type": "array" }))
+        .extension_kind(plugin.name, plugin.schema)
         // Not the real watcher, whose thread the test scheduler can't follow.
         .watch_with(batches);
     cx.update(|cx| {
@@ -73,7 +81,6 @@ fn host(cx: &mut TestAppContext) -> TempDir {
         cx.reset_prompt_builder();
     });
     cx.run_until_parked();
-    dir
 }
 
 fn server(dir: &std::path::Path) -> ExtensionServer {
@@ -271,4 +278,29 @@ fn enter_on_a_waiting_row_opens_its_consent_prompt(cx: &mut TestAppContext) {
         "{detail}"
     );
     let _: PathBuf = host.path().into();
+}
+
+#[gpui::test]
+fn a_plugin_row_shows_its_description_under_its_name(cx: &mut TestAppContext) {
+    const BLOCKS: &str = "A falling-blocks game in a panel. Start it with Blocks: Play.";
+    let host = tempfile::tempdir().unwrap();
+    let blocks = host.path().join("extensions/blocks");
+    fs::create_dir_all(&blocks).unwrap();
+    // The first-party plugin's own manifest.
+    let manifest = include_str!("../../../extensions/plugins/blocks/extension.toml");
+    fs::write(blocks.join(MANIFEST_FILE), manifest).unwrap();
+    fs::write(blocks.join("blocks.wasm"), "").unwrap();
+    start(&host, cx);
+    let (workbench, mut cx) = workbench(&host, cx);
+    let picker = picker(&workbench, &mut cx);
+    dispatch("workbench.show_extensions", &mut cx);
+    let row = rows(&picker, &mut cx).remove(0);
+    assert_eq!(row.name, "Blocks");
+    assert_eq!(row.description.as_deref(), Some(BLOCKS));
+    // The line under the name leads with it, and Enter's details have it.
+    let detail = row.detail();
+    assert!(detail.starts_with(&format!("{BLOCKS} · ")), "{detail}");
+    let full = row.full_detail();
+    assert!(full.starts_with("Description: "), "{full}");
+    assert!(full.contains(BLOCKS), "{full}");
 }

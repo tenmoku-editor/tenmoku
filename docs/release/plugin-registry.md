@@ -23,7 +23,10 @@ Put the plugin in a directory under `extensions/plugins/<name>/` with:
 - `extension.toml`, the manifest (`docs/plugins/authoring.md`), which must
   have `id`, `name`, `version` and `license`, `[engine] tenmoku = "1.<minor>"`
   (the minor is the entry's `api_minor`) and `[contributes.plugin]` with `wasm`
-  and `capabilities` (the entry's `capabilities`, as written);
+  and `capabilities` (the entry's `capabilities`, as written). It may have a
+  `description`, a sentence saying what the plugin is for, which the Extensions
+  list shows under an installed plugin's name and which can be the entry's
+  `description` ("Descriptions in the index");
 - `Cargo.toml`, a crate that builds for `wasm32-wasip2`;
 - `LICENSE*` and `README*` files, which go in the archive;
 - `registry.toml`, which marks the directory for listing. It can hold
@@ -42,7 +45,8 @@ For each listed directory the script builds the module
 `extension.toml`, the module at the manifest's `wasm` path, and the `LICENSE*`
 and `README*` files. The archive is reproducible: sorted members, zero
 timestamps and owners. Its entry (`id`, `name`, `version`, `api_minor`,
-`license`, `file`, `sha256`, `size`, `entries`, `capabilities`) is merged into
+`license`, `file`, `sha256`, `size`, `entries`, `capabilities`, and
+`description` when turned on, below) is merged into
 `<out>/index.json`, replacing the plugins already there. The grammars, the
 serial and the `url_template` are untouched. A manifest without id, name,
 version or license, a duplicate id, or a missing module fails the run before
@@ -52,6 +56,23 @@ added and the run succeeds.
 `--dry-run` skips the cargo build and takes the module already at the
 manifest's `wasm` path in the plugin directory; `scripts/test-build-plugin-registry.sh`
 uses it with a tiny fixture module.
+
+## Descriptions in the index
+
+The script writes an entry's `description`, the manifest's as written, only
+with `PLUGIN_INDEX_DESCRIPTIONS=1`, and then only if it isn't blank. **By
+default it writes none**, and CI doesn't set the variable.
+
+An app whose `PluginEntry` has no `description` field refuses the whole index
+when any entry has one, since it refuses unknown keys: v0.3.0 and
+v0.3.1-preview.1 do. Such an app keeps its cached index, so it gets no newer
+grammars, and one with no cached index offers none.
+
+Turn it on once a release that has the field is out and it is acceptable for
+every earlier release to stop getting index updates: set
+`PLUGIN_INDEX_DESCRIPTIONS: '1'` in the environment of the "Add the plugins to
+the registry" step of `.github/workflows/grammars.yml`. An app with the field
+reads an index with or without descriptions, so it can be turned off again.
 
 ## Signing
 
@@ -174,6 +195,8 @@ releases stay.
   their reader refuses unknown keys. They keep the last index they cached, so
   they get no newer grammars, and one with no cached index offers none. v0.3.0
   and later read it.
+- **v0.3.0 and v0.3.1-preview.1 refuse an index whose plugin entry has a
+  `description`**, so none is published yet ("Descriptions in the index").
 
 ## Known limits
 

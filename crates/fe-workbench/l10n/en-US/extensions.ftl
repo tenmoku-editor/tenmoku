@@ -163,6 +163,7 @@ workbench-extensions-license-unknown = { $license } (unknown)
 workbench-extensions-linked-from = Linked from { $folder }
 workbench-extensions-source-user = User
 workbench-extensions-source-workspace = Workspace
+workbench-extensions-detail-description = Description: { $description }
 workbench-extensions-detail-id = ID: { $id }
 workbench-extensions-detail-version = Version: { $version }
 workbench-extensions-detail-contributes = Contributes: { $kinds }
