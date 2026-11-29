@@ -903,9 +903,11 @@ mod locale_tests {
         let picker = picker(&workbench, &mut cx);
         let detail = |cx: &mut VisualTestContext| rows(&picker, cx)[0].detail();
         let english = detail(&mut cx);
+        // The command as the consent shows it: resolved, so rooted.
+        let zls = crate::tests::rooted("/opt/zls").display().to_string();
         for part in [
             "1 theme",
-            "zls: /opt/zls (pending)",
+            &format!("zls: {zls} (pending)"),
             "Asks to: commands: ",
             "Turn on extensions.plugins_preview",
         ] {
@@ -915,7 +917,7 @@ mod locale_tests {
         let fake = detail(&mut cx);
         for part in [
             "⟦1 thémé⟧",
-            "⟦zls: /opt/zls péñdíñg⟧",
+            &format!("⟦zls: {zls} péñdíñg⟧"),
             "⟦Áskś: ⟦commands → ",
             "⟦Túrñ óñ extensions.plugins_preview⟧",
         ] {

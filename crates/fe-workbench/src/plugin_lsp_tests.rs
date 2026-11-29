@@ -178,10 +178,12 @@ fn a_plugins_lsp_request_reaches_the_fake_servers_session(cx: &mut TestAppContex
     assert_eq!(answer.unwrap(), "{\"answered\":true}");
 
     // A root no window has, and a method the editor routes itself, are refused.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = paths::root(elsewhere.path(), paths::Rules::HOST).expect("a guest root");
     let (missing, mut plugin) = on_plugin_thread(&mut s, move || {
         let missing = plugin.request(
             "rust-analyzer".into(),
-            Target::Root("/no/such/root".into()),
+            Target::Root(elsewhere),
             METHOD.into(),
             "null".into(),
         );

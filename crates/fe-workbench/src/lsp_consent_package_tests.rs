@@ -10,7 +10,7 @@ use crate::lsp_consent::{ConsentStore, Decision, Entry, PACKAGE_INCOMPLETE, pack
 use crate::{
     CONSENT_FILE, ExtensionServer, Invocation, PendingConsent, extension_servers,
     grant_extension_server, pending_extension_consents, set_extension_consent_file,
-    set_extension_servers, tests::rooted,
+    set_extension_servers,
 };
 
 /// An extension directory whose `server.js` imports `lib/util.js`.
@@ -179,7 +179,7 @@ fn a_changed_module_asks_again_and_the_old_spec_keeps_running(cx: &mut TestAppCo
     // What is handed is still the granted spec.
     let handed = cx.update(|cx| extension_servers(cx));
     assert_eq!(handed.len(), 1);
-    assert_eq!(handed[0].command, rooted(&server.spec.command));
+    assert_eq!(handed[0].command, server.spec.command);
 
     // Accepting it clears the question.
     cx.update(|cx| grant_extension_server(cx, &asked[0]))
