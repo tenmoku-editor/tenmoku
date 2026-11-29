@@ -39,6 +39,7 @@ use fe_gpui::{
 use gpui::{
     App, AppContext as _, Context, Entity, EntityId, Global, Subscription, WeakEntity, Window,
 };
+use kiln::core::path_util::canonical_or_self;
 use kiln_l10n::tr;
 
 use crate::{
@@ -284,7 +285,7 @@ impl DebugGutter {
                 // Only the reply to the send they wait on (or a later one)
                 // answers them: a `breakpoint` event, or an earlier send's
                 // reply, leaves them waiting.
-                let file = canonical(path);
+                let file = canonical_or_self(path);
                 let answered = self.debugger.upgrade().is_some_and(|debugger| {
                     let debugger = debugger.read(cx);
                     self.pending.get(&file).is_none_or(|pending| {
@@ -321,7 +322,7 @@ impl DebugGutter {
         let lines: BTreeSet<u32> = (store.read(cx).enabled(path).into_iter())
             .map(|breakpoint| breakpoint.line)
             .collect();
-        let file = canonical(path);
+        let file = canonical_or_self(path);
         let seen = self.enabled.insert(file.clone(), lines.clone());
         let fresh: Vec<u32> = match (saved, seen) {
             (false, Some(seen)) => lines.difference(&seen).copied().collect(),
@@ -362,7 +363,7 @@ impl DebugGutter {
             .and_then(|debugger| Some(debugger.read(cx).stop_location()?.epoch));
         self.caller = frame
             .zip(epoch)
-            .map(|((path, row), epoch)| (canonical(path), row, epoch));
+            .map(|((path, row), epoch)| (canonical_or_self(path), row, epoch));
         self.refresh(cx);
     }
 
@@ -390,7 +391,7 @@ impl DebugGutter {
             return;
         };
         let snapshot = editor.read(cx).model().snapshot().clone();
-        let canonical = canonical(&path);
+        let canonical = canonical_or_self(&path);
         // Its enabled lines as first seen, which later changes are told
         // from.
         if let Some(store) = &self.store
@@ -484,7 +485,7 @@ impl DebugGutter {
             snapshot.anchor_after(text.row_start(row))
         };
         let stop_anchor = (stop.as_ref())
-            .filter(|stop| stop.path.as_deref().map(self::canonical) == Some(canonical.clone()))
+            .filter(|stop| stop.path.as_deref().map(canonical_or_self) == Some(canonical.clone()))
             .map(|stop| {
                 (kept.as_ref())
                     .and_then(|frames| frames.stop)
@@ -645,12 +646,6 @@ enum Act {
     Add,
     Enable(bool),
     Remove,
-}
-
-/// `path` with its symlinks resolved, or as it is if that fails: how the
-/// debugger keys its files.
-fn canonical(path: &Path) -> PathBuf {
-    dunce::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 impl Workbench {

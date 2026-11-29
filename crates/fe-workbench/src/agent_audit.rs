@@ -39,6 +39,7 @@ use fe_buffer::Buffer;
 use fe_chat::permissions::Class;
 use fe_editor::EditorModel;
 use gpui::{App, AppContext as _, Context, Focusable as _, Global, Window};
+use kiln::core::path_util::canonical_or_self;
 use kiln::{Cx, platform::command_actions::dispatch_window};
 use kiln_l10n::tr;
 use serde::Serialize;
@@ -472,14 +473,9 @@ fn state_dir(cx: &App) -> Option<PathBuf> {
     }
 }
 
-/// `root` with its symlinks resolved, or as it is if that fails.
-fn canonical(root: &Path) -> PathBuf {
-    dunce::canonicalize(root).unwrap_or_else(|_| root.to_owned())
-}
-
 /// The log of the folder at `root`, if there's a state directory.
 pub(crate) fn file_for(root: &Path, cx: &App) -> Option<PathBuf> {
-    Some(audit_file(&state_dir(cx)?, &canonical(root)))
+    Some(audit_file(&state_dir(cx)?, &canonical_or_self(root)))
 }
 
 /// Where a request's line goes, taken when the request is made, while its
@@ -507,7 +503,7 @@ impl Destination {
 /// if the folder isn't trusted, or there's no state directory, so an
 /// untrusted folder writes nothing.
 pub(crate) fn destination(root: &Path, cx: &App) -> Option<Destination> {
-    let root = canonical(root);
+    let root = canonical_or_self(root);
     if kiln_shell::trust::decided(&root, cx) != Some(true) {
         return None;
     }

@@ -38,13 +38,14 @@
 //! parses it again on a background thread when its modification time or
 //! length changes, keeping the report it had when the new one fails.
 
+pub(crate) use kiln::core::path_util::normalize_lexical as normalize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, BufReader, Read},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant, SystemTime},
@@ -1042,7 +1043,7 @@ impl Resolver {
         }
         let path = path_from_bytes(raw);
         if path.is_absolute() {
-            return self.canonical(normalize(&path));
+            return self.canonical_of(normalize(&path));
         }
         let candidates: Vec<PathBuf> = bases
             .iter()
@@ -1051,14 +1052,14 @@ impl Resolver {
         let found = (candidates.iter())
             .find(|candidate| self.inside(candidate) && fs::symlink_metadata(candidate).is_ok());
         match found.or(candidates.first()) {
-            Some(candidate) => self.canonical(candidate.clone()),
+            Some(candidate) => self.canonical_of(candidate.clone()),
             None => normalize(&self.root.join(&path)),
         }
     }
 
     /// `path` with its symlinks resolved when it's inside the project; as
     /// it is outside, never read.
-    fn canonical(&mut self, path: PathBuf) -> PathBuf {
+    fn canonical_of(&mut self, path: PathBuf) -> PathBuf {
         if !self.inside(&path) {
             // Spelled through a symlinked ancestor of the root (`/var` on
             // macOS): inside once resolved. Otherwise kept as spelled.
@@ -1166,25 +1167,6 @@ pub(crate) fn is_foreign_absolute(raw: &[u8]) -> bool {
         [b'\\', b'\\', ..] => true,
         _ => false,
     }
-}
-
-/// `path` with `.` and `..` taken out, as written: nothing read.
-pub(crate) fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 /// `path` spelled the way a case-folding filesystem compares it.

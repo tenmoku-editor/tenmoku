@@ -39,6 +39,7 @@ pub mod layout;
 mod load;
 mod matcher;
 pub mod menu;
+pub mod path_util;
 pub mod paths;
 pub mod platform;
 mod report;

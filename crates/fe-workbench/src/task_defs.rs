@@ -86,8 +86,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
+use kiln::core::path_util::resolve_beneath;
 use kiln_l10n::{tr, verbatim};
 use serde::Deserialize;
 use serde::de::{Deserializer, MapAccess, Visitor};
@@ -369,7 +370,7 @@ fn parse_entry(entry: &toml::Value, root: &Path) -> Result<Task, String> {
         Some(cwd) => {
             let cwd =
                 (cwd.as_str()).ok_or_else(|| problem(tr!("workbench-lsp-tasks-cwd-not-string")))?;
-            resolve_cwd(root, cwd)
+            resolve_beneath(root, cwd)
                 .ok_or_else(|| problem(tr!("workbench-lsp-tasks-cwd-outside", cwd = cwd)))?
         }
     };
@@ -455,28 +456,6 @@ fn parse_group(group: &toml::Value) -> Result<Group, String> {
         ))),
         None => Err(problem(tr!("workbench-lsp-tasks-group-not-string"))),
     }
-}
-
-/// `cwd` under `root` with its `.` and `..` worked out, unless it leaves the
-/// root or isn't relative.
-fn resolve_cwd(root: &Path, cwd: &str) -> Option<PathBuf> {
-    let mut resolved = root.to_path_buf();
-    let mut depth = 0_usize;
-    for component in Path::new(cwd).components() {
-        match component {
-            Component::Normal(name) => {
-                resolved.push(name);
-                depth += 1;
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                depth = depth.checked_sub(1)?;
-                resolved.pop();
-            }
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    Some(resolved)
 }
 
 /// Leaves at most one default in each group; see the module's docs.

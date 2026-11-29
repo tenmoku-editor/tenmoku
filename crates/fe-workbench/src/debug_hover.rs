@@ -36,6 +36,7 @@ use fe_dap::{
 };
 use fe_gpui::HoverContent;
 use gpui::{AsyncApp, Context, Entity, WeakEntity};
+use kiln::core::path_util::canonical_or_self;
 use kiln_l10n::{tr, verbatim};
 
 use crate::{
@@ -95,11 +96,6 @@ impl Plan {
 pub(crate) struct Value {
     pub(crate) content: HoverContent,
     pub(crate) stop: StopId,
-}
-
-/// `path` with its symlinks resolved, or as it is if that fails.
-fn canonical(path: &std::path::Path) -> std::path::PathBuf {
-    dunce::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// Whether `text` is an identifier: word characters, not starting with a
@@ -167,13 +163,16 @@ impl Workbench {
                 (range, text)
             }
         };
-        let path = model.path().map(canonical).ok_or(Refusal::NoFrame)?;
+        let path = model
+            .path()
+            .map(canonical_or_self)
+            .ok_or(Refusal::NoFrame)?;
         let stop = session.stop_data().ok_or(Refusal::NotStopped)?;
         if stop.epoch != location.epoch {
             return Err(Refusal::NotStopped);
         }
         let frame = (stop.frames.iter())
-            .find(|frame| frame_path(frame).is_some_and(|file| canonical(&file) == path))
+            .find(|frame| frame_path(frame).is_some_and(|file| canonical_or_self(&file) == path))
             .ok_or(Refusal::NoFrame)?;
         let arguments = EvaluateArguments {
             expression: expression.clone(),

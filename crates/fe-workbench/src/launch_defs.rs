@@ -100,9 +100,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use fe_dap::{HostOs, Registry};
+use kiln::core::path_util::resolve_beneath;
 use kiln_l10n::tr;
 use serde_json::{Map, Value};
 
@@ -641,31 +642,9 @@ fn parse_cwd(cwd: &str, root: &Path) -> Result<Cwd, String> {
     if relative.contains("${") {
         return Ok(Cwd::Expand(cwd.to_owned()));
     }
-    resolve_cwd(root, relative)
+    resolve_beneath(root, relative)
         .map(Cwd::At)
         .ok_or_else(|| problem(tr!("workbench-debug-launch-cwd-outside", cwd = cwd)))
-}
-
-/// `cwd` under `root` with its `.` and `..` worked out, unless it leaves the
-/// root or isn't relative.
-fn resolve_cwd(root: &Path, cwd: &str) -> Option<PathBuf> {
-    let mut resolved = root.to_path_buf();
-    let mut depth = 0_usize;
-    for component in Path::new(cwd).components() {
-        match component {
-            Component::Normal(name) => {
-                resolved.push(name);
-                depth += 1;
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                depth = depth.checked_sub(1)?;
-                resolved.pop();
-            }
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    Some(resolved)
 }
 
 fn parse_env(env: Option<&Value>, source: Source) -> Result<BTreeMap<String, String>, String> {
