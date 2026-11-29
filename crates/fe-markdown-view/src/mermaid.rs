@@ -71,6 +71,7 @@ pub(crate) fn note(why: SharedString, style: &MarkdownStyle) -> Div {
 #[cfg(feature = "mermaid")]
 mod engine {
     use std::{
+        borrow::Cow,
         panic::{AssertUnwindSafe, catch_unwind},
         sync::Arc,
         time::Duration,
@@ -423,25 +424,86 @@ mod engine {
     ///   emptied, leaving the width every branch has.
     /// - A Gantt chart's grid lines ask for the current colour, which is
     ///   black. Without that they take the grid's.
+    ///
+    /// Each repair reaches only where it belongs: the stroke width rule the
+    /// contents of a `<style>` element, the other two the attributes of the
+    /// element they name. Text is left as merman wrote it, because a label
+    /// may read `{stroke-width:-1}` because a diagram asked for it, and
+    /// repairing the whole string emptied that label and deleted the markup
+    /// up to the next `}` with it (T2219).
     fn repair(svg: &str) -> String {
-        const VIEWPORT: &str = verbatim!(r#"preserveAspectRatio="none" style="overflow:"#);
-        const NEGATIVE: &str = "{stroke-width:-";
-        const GRID_LINE: &str = verbatim!(r#"<line stroke="currentColor""#);
-        let svg = svg
-            .replace(
-                &[VIEWPORT, "hidden;"].concat(),
-                &[VIEWPORT, "visible;"].concat(),
-            )
-            .replace(GRID_LINE, "<line");
-        let mut rules = svg.split(NEGATIVE);
-        let mut repaired = rules.next().unwrap_or_default().to_owned();
-        for rest in rules {
-            match rest.split_once('}') {
-                Some((_, after)) => repaired.extend(["{}", after]),
-                None => repaired.extend([NEGATIVE, rest]),
+        let mut repaired = String::with_capacity(svg.len());
+        let mut rest = svg;
+        while let Some(open) = rest.find('<') {
+            let (text, tagged) = rest.split_at(open);
+            repaired.push_str(text);
+            let Some(end) = tagged.find('>') else {
+                rest = tagged;
+                break;
+            };
+            let (tag, after) = tagged.split_at(end + 1);
+            repaired.push_str(&repair_attributes(tag));
+            rest = after;
+            if opens_style(tag) {
+                let (css, after) = rest.split_at(rest.find(STYLE_END).unwrap_or(rest.len()));
+                repaired.push_str(&empty_negative_widths(css));
+                rest = after;
             }
         }
+        repaired.push_str(rest);
         repaired
+    }
+
+    /// Where a `<style>` element's contents end.
+    const STYLE_END: &str = "</style>";
+
+    /// The element an opening `tag` names, or `""` for a closing tag or
+    /// anything else that isn't one.
+    fn element_of(tag: &str) -> &str {
+        let named = tag.trim_start_matches('<');
+        let end = named
+            .find(|char: char| char.is_ascii_whitespace() || char == '>' || char == '/')
+            .unwrap_or(named.len());
+        &named[..end]
+    }
+
+    /// Whether `tag` opens a `<style>` element, whose contents are CSS rather
+    /// than text.
+    fn opens_style(tag: &str) -> bool {
+        element_of(tag) == "style" && !tag.ends_with("/>")
+    }
+
+    /// One element's `tag`, with the two attributes GPUI's SVG renderer needs
+    /// otherwise put right: a label's viewport no longer clips, and a grid
+    /// line takes the grid's colour rather than the current one.
+    fn repair_attributes(tag: &str) -> Cow<'_, str> {
+        const VIEWPORT: &str = verbatim!(r#"preserveAspectRatio="none" style="overflow:"#);
+        const GRID_LINE: &str = verbatim!(r#" stroke="currentColor""#);
+        let mut tag = Cow::Borrowed(tag);
+        let clipped = [VIEWPORT, "hidden;"].concat();
+        if tag.contains(&clipped) {
+            let showing = [VIEWPORT, "visible;"].concat();
+            tag = Cow::Owned(tag.replace(&clipped, &showing));
+        }
+        if element_of(&tag) == "line" && tag.contains(GRID_LINE) {
+            tag = Cow::Owned(tag.replace(GRID_LINE, ""));
+        }
+        tag
+    }
+
+    /// `css` with every rule that asks for a negative stroke width emptied,
+    /// leaving the width every line otherwise has.
+    fn empty_negative_widths(css: &str) -> String {
+        const NEGATIVE: &str = "{stroke-width:-";
+        let mut rules = css.split(NEGATIVE);
+        let mut emptied = rules.next().unwrap_or_default().to_owned();
+        for rest in rules {
+            match rest.split_once('}') {
+                Some((_, after)) => emptied.extend(["{}", after]),
+                None => emptied.extend([NEGATIVE, rest]),
+            }
+        }
+        emptied
     }
 
     /// What a merman error means for the note.
