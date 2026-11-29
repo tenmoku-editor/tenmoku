@@ -266,13 +266,20 @@ impl AddOns {
             .expect("a tab is shown")
     }
 
-    /// Opens [`STYLE`] and waits until both servers have it.
+    /// Opens [`STYLE`], waits until both servers have it, then draws, so
+    /// the workbench has seen both openings before a test moves a clock.
+    /// A hint request waits 250 ms on the executor's clock, which only
+    /// [`wait`](Self::wait) moves: a server first seen by a later draw
+    /// puts a new such wait in place of the request, which `wait` has then
+    /// gone past.
     pub(crate) fn open_style(&mut self) -> Entity<EditorView> {
         let editor = self.open(STYLE);
         let uri = self.uri(STYLE);
         for fake in [&self.primary, &self.add_on] {
             fake.wait_for_document(&uri, "didOpen", |r| r.is_some_and(|r| r.open));
         }
+        // The manager activates an opening before it sends the `didOpen`.
+        self.draw();
         editor
     }
 
