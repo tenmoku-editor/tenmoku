@@ -273,7 +273,7 @@ fn lines(editor: &Entity<ShortcutsEditor>, cx: &mut VisualTestContext) -> Vec<Sh
                     command: row.command.clone(),
                     keys: binding.map(|binding| binding.keys.to_string()),
                     when: binding.and_then(|binding| binding.when.clone()),
-                    source: binding.map(|binding| editor.source(binding)),
+                    source: binding.map(|binding| binding.source),
                 }
             })
             .collect()

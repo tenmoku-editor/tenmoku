@@ -157,10 +157,12 @@ command = "editor.unfold_all"
 
 #[test]
 fn source_default_vs_user() {
+    let user = Path::new("keymap.toml");
     let model = build(
         &[("defaults.toml", EDITING), ("keymap.toml", USER)],
         &editing_commands(),
-    );
+    )
+    .with_user_keymap(Some(user));
     let save = row(model.rows(), "workspace.save");
     assert!(
         save.bindings
@@ -169,14 +171,54 @@ fn source_default_vs_user() {
     );
     let close = row(model.rows(), "workspace.close");
     assert_eq!(close.bindings[0].source, ShortcutSource::User);
-    assert_eq!(close.bindings[0].location.file, Path::new("keymap.toml"));
-    // Any layer after the first is the user's.
+    assert_eq!(close.bindings[0].location.file, user);
+
+    // A layer after the first that is NOT the user's file - contributed keys, an extension's,
+    // an app layer - is not the user's doing, so it reads Default (T2220). The old rule read
+    // every layer after 0 as the user's.
     let model = build(
-        &[("defaults.toml", EDITING), ("a.toml", ""), ("b.toml", USER)],
+        &[
+            ("defaults.toml", EDITING),
+            ("contributed.toml", USER),
+            ("keymap.toml", ""),
+        ],
         &editing_commands(),
-    );
+    )
+    .with_user_keymap(Some(user));
     let close = row(model.rows(), "workspace.close");
-    assert_eq!(close.bindings[0].source, ShortcutSource::User);
+    assert_eq!(
+        close.bindings[0].location.file,
+        Path::new("contributed.toml")
+    );
+    assert_eq!(close.bindings[0].source, ShortcutSource::Default);
+
+    // Told nothing about the user's file, nothing is the user's.
+    let model = build(
+        &[("defaults.toml", EDITING), ("contributed.toml", USER)],
+        &editing_commands(),
+    )
+    .with_user_keymap(None);
+    let close = row(model.rows(), "workspace.close");
+    assert_eq!(close.bindings[0].source, ShortcutSource::Default);
+}
+
+/// A plugin's layer stays the plugin's, wherever it sits and whoever the user is (T2107 + T2220).
+#[test]
+fn source_of_a_host_layer_stays_the_plugins() {
+    let plugin = KeymapLayer::host_path("acme.tool");
+    let layers = vec![
+        layer("defaults.toml", EDITING),
+        {
+            let (layer, diagnostics) = KeymapLayer::parse_for(&plugin, USER, None, Os::Linux);
+            assert_eq!(diagnostics, []);
+            layer.unwrap()
+        },
+        layer("keymap.toml", ""),
+    ];
+    let model = ShortcutsModel::from_layers(&layers, &editing_commands(), Os::Linux)
+        .with_user_keymap(Some(Path::new("keymap.toml")));
+    let close = row(model.rows(), "workspace.close");
+    assert_eq!(close.bindings[0].source, ShortcutSource::Plugin);
 }
 
 #[test]

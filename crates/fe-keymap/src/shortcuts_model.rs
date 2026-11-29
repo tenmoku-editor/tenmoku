@@ -5,6 +5,7 @@
 //! them from its registry, and draws the rows.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use kiln_core::Os;
 
@@ -189,7 +190,11 @@ impl ShortcutsModel {
                 args: (!binding.args.is_null()).then(|| binding.args.to_string()),
                 // A host's layer goes in with the defaults, so its
                 // bindings are told apart by `Binding::host` and not by
-                // where the layer sits (T2107).
+                // where the layer sits (T2107). Which of the other layers
+                // is the user's own file is not knowable from here, so a
+                // later layer is read as the user's until
+                // [`ShortcutsModel::with_user_keymap`] says which file it
+                // really is (T2220).
                 source: match (binding.host, binding.layer) {
                     (true, _) => ShortcutSource::Plugin,
                     (false, 0) => ShortcutSource::Default,
@@ -222,6 +227,30 @@ impl ShortcutsModel {
         };
         model.mark(&keymap.report());
         model
+    }
+
+    /// The same model with each binding's [`ShortcutBinding::source`] settled against the
+    /// user's own keymap at `user`: a binding written there is theirs, and one from anywhere
+    /// else - the built-in keymap, contributed keys, an extension's or an app layer - is not,
+    /// however late its layer sits. A host's layer stays its plugin's either way. With `None`,
+    /// no file is the user's, so nothing but a plugin's layer is sourced to anyone.
+    ///
+    /// This is the rule the Keyboard Shortcuts editor shows and `@source:` filters on; without
+    /// it the model can only guess from a layer's place in the stack, which reads contributed
+    /// keys and an extension's as the user's (T2220).
+    pub fn with_user_keymap(mut self, user: Option<&Path>) -> Self {
+        for row in &mut self.rows {
+            for binding in &mut row.bindings {
+                if binding.source == ShortcutSource::Plugin {
+                    continue;
+                }
+                binding.source = match user {
+                    Some(user) if binding.location.file == *user => ShortcutSource::User,
+                    _ => ShortcutSource::Default,
+                };
+            }
+        }
+        self
     }
 
     /// The model with the bindings marked by `issues` instead of by

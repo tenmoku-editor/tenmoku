@@ -309,7 +309,7 @@ impl ShortcutsEditor {
     /// binding selected if it's still found. Closes the menu.
     fn refilter(&mut self, cx: &App) {
         let selected = self.selected.and_then(|ix| self.identity(ix));
-        // `@source:` is filtered here, by [`ShortcutsEditor::source`].
+        // `@source:` is filtered on the source the model settled.
         let mut source = None;
         let query: Vec<&str> = (self.search.read(cx).text().split_whitespace())
             .filter(|word| match word.strip_prefix("@source:") {
@@ -331,7 +331,7 @@ impl ShortcutsEditor {
         let mut found = self.model.search(&query.join(" "), false);
         if let Some(source) = source {
             for row in &mut found {
-                (row.bindings).retain(|binding| self.source(binding) == source);
+                (row.bindings).retain(|binding| binding.source == source);
             }
             found.retain(|row| !row.bindings.is_empty());
         }
@@ -442,23 +442,6 @@ impl ShortcutsEditor {
         })
     }
 
-    /// Where `binding` comes from: a plugin, the user's `keymap.toml`, or
-    /// else a keymap the app ships. Only the last two are decided here -
-    /// a plugin's layer goes in with the defaults and is told apart by
-    /// [`ShortcutBinding::source`], which the model sets from
-    /// `Binding::host` (T2107). The Default/User split is not taken from
-    /// there, since that takes only the first layer for the defaults,
-    /// where the app's keymap may lie over kiln's and its modules'.
-    pub(crate) fn source(&self, binding: &ShortcutBinding) -> ShortcutSource {
-        if binding.source == ShortcutSource::Plugin {
-            return ShortcutSource::Plugin;
-        }
-        match &self.user_keymap {
-            Some(user) if binding.location.file == *user => ShortcutSource::User,
-            _ => ShortcutSource::Default,
-        }
-    }
-
     /// What the Source column reads for `row`'s `binding`: the plugin's
     /// display name for one a plugin asked for, else Default or User.
     /// Empty for a row with no binding.
@@ -468,7 +451,7 @@ impl ShortcutsEditor {
         binding: Option<&ShortcutBinding>,
         cx: &App,
     ) -> SharedString {
-        match binding.map(|binding| self.source(binding)) {
+        match binding.map(|binding| binding.source) {
             Some(ShortcutSource::Default) => tr!("workbench-setup-shortcuts-source-default"),
             Some(ShortcutSource::User) => tr!("workbench-setup-shortcuts-source-user"),
             Some(ShortcutSource::Plugin) => {
@@ -1163,7 +1146,9 @@ fn input_command(input: &Entity<TextInput>, run: &RunCommand, cx: &mut App) -> b
 /// The model of the rows `keymap` gives the commands the palette lists,
 /// marked with the bindings that clash ([`clashes`]).
 fn build_model(keymap: &Keymap, cx: &App) -> ShortcutsModel {
-    ShortcutsModel::new(keymap, &commands(keymap, cx), Os::current()).with_issues(&clashes(keymap))
+    ShortcutsModel::new(keymap, &commands(keymap, cx), Os::current())
+        .with_issues(&clashes(keymap))
+        .with_user_keymap(keymap_path(cx).as_deref())
 }
 
 /// [`Keymap::report_with`] in the contexts the workbench has, as the

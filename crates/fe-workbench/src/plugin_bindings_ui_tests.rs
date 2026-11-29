@@ -349,7 +349,7 @@ fn lines(editor: &Entity<ShortcutsEditor>, vcx: &mut VisualTestContext) -> Vec<S
                     command: row.command.clone(),
                     title: row.title.clone(),
                     keys: binding.map(|binding| binding.keys.to_string()),
-                    source: binding.map(|binding| editor.source(binding)),
+                    source: binding.map(|binding| binding.source),
                     source_text: editor.source_label(row, binding, cx).to_string(),
                 }
             })
