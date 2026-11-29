@@ -10,9 +10,10 @@
 ))]
 
 use fe_buffer::Buffer;
-use fe_syntax::{Syntax, language_by_name};
+use fe_syntax::{HighlightSpan, Syntax, language_by_name};
 
-fn spans(language: &str, text: &str) -> Vec<(String, &'static str)> {
+/// `text` parsed and highlighted, with every layer it asks for loaded.
+fn highlighted(language: &str, text: &str) -> (Syntax, Vec<HighlightSpan>) {
     let mut syntax = Syntax::new(
         language_by_name(language).unwrap(),
         Buffer::new(text).current(),
@@ -22,15 +23,20 @@ fn spans(language: &str, text: &str) -> Vec<(String, &'static str)> {
         let spans = syntax.highlights(0..text.len());
         let missing = syntax.take_missing_languages();
         if missing.is_empty() {
-            return spans
-                .into_iter()
-                .map(|span| (text[span.range].to_string(), span.highlight.name()))
-                .collect();
+            return (syntax, spans);
         }
         for name in missing {
             language_by_name(name);
         }
     }
+}
+
+fn spans(language: &str, text: &str) -> Vec<(String, &'static str)> {
+    highlighted(language, text)
+        .1
+        .into_iter()
+        .map(|span| (text[span.range].to_string(), span.highlight.name()))
+        .collect()
 }
 
 fn has(found: &[(String, &str)], text: &str, highlight: &str) -> bool {
@@ -100,4 +106,26 @@ fn non_regex_calls_are_not_injected() {
     let go = spans("go", "package p\nvar r = regexp.QuoteMeta(`\\d+`)\n");
     assert!(!has(&go, "+", "operator"), "{go:?}");
     assert!(plain_string(&go, "`\\d+`"), "{go:?}");
+}
+
+/// A pattern that reads as SQL is still only a regex: Go's SQL-by-content rule
+/// skips these calls. The overlap shows only with `--features sql`, as without
+/// it no sql layer can exist.
+#[test]
+fn go_sql_looking_pattern_is_only_a_regex() {
+    let pattern = "SELECT a+ FROM t";
+    for name in ["MustCompile", "Compile", "MatchString", "MustCompilePOSIX"] {
+        for literal in [format!("`{pattern}`"), format!("\"{pattern}\"")] {
+            let text = format!("package p\nvar r = regexp.{name}({literal})\n");
+            let (syntax, _) = highlighted("go", &text);
+            // A layer's root is the one node of it without a parent.
+            let layers: Vec<_> = syntax
+                .injected_nodes(0..text.len())
+                .into_iter()
+                .filter(|node| node.parent.is_none())
+                .map(|node| (node.language, &text[node.range]))
+                .collect();
+            assert_eq!(layers, [("regex", pattern)], "{text}");
+        }
+    }
 }

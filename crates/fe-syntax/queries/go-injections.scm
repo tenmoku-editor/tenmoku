@@ -6,8 +6,8 @@
 ; The regex grammar is injected into the first argument of regexp.MustCompile,
 ; Compile, MatchString and MustCompilePOSIX. Limit: raw strings (backticks) are
 ; injected whole, without the backticks; an interpreted string only when its
-; content has no backslash. These names end in no f and are no SQL function, so
-; they stay disjoint from the printf and SQL sets below.
+; content has no backslash. These names end in no f, and the SQL call pattern
+; excludes them, so they stay disjoint from the printf and SQL sets below.
 ; The format is the first string argument of a Printf-style call, or the one
 ; after the writer, input or buffer argument for Fprintf, Fscanf, Sscanf
 ; and Appendf. The two
@@ -48,7 +48,9 @@
 ; The call pattern skips functions ending in f: those are the printf patterns
 ; above, and a string gets one layer only (two over the same bytes would paint
 ; in a match order we don't control), so a format string holding SQL stays
-; printf. An interpreted string injects only when its content is one piece: an
+; printf. It skips the regex names above too, whatever their receiver, so a
+; pattern holding SQL stays regex (and `x.Compile("SELECT 1")` stays plain).
+; An interpreted string injects only when its content is one piece: an
 ; escape sequence splits the content into pieces that would join wrongly
 ; without include-gaps, and with it the layer would get the backslash, so
 ; "SELECT a\nFROM t" stays plain. The case rule: both keywords of a statement
@@ -68,6 +70,7 @@
       (interpreted_string_literal . (interpreted_string_literal_content) @injection.content .)
     ])
   (#not-match? @_fn "^[A-Za-z]+f$")
+  (#not-any-of? @_fn "MustCompile" "Compile" "MatchString" "MustCompilePOSIX")
   (#match? @injection.content "(?s)\\A(?:\\s*--[^\\n]*\\n)*\\s*(?:SELECT\\b.*\\bFROM\\b|INSERT\\s+INTO\\b|UPDATE\\s+\\S+\\s+SET\\b|DELETE\\s+FROM\\b|WITH\\s+(?:RECURSIVE\\s+)?\\w+\\s*(?:\\([^)]*\\))?\\s*AS\\s*\\(|(?:CREATE|ALTER|DROP)\\s+(?:UNIQUE\\s+)?(?:TABLE|INDEX|VIEW)\\b|SELECT\\s+(?:[0-9*'(]|\\w+\\()|select\\b.*\\bfrom\\b|insert\\s+into\\b|update\\s+\\S+\\s+set\\b|delete\\s+from\\b|with\\s+(?:recursive\\s+)?\\w+\\s*(?:\\([^)]*\\))?\\s*as\\s*\\(|(?:create|alter|drop)\\s+(?:unique\\s+)?(?:table|index|view)\\b)")
   (#set! injection.language "sql"))
 
