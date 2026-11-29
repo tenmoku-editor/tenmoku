@@ -315,15 +315,34 @@ fn entries(entries: &[[String; 2]]) -> impl Iterator<Item = (&str, &str)> {
 }
 
 /// `[git]`: the Changes panel's git.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct GitSettings {
+    /// Fetch from the remote in the background every `auto_fetch_minutes`
+    /// while the app is active, so the branch's ahead and behind counts stay
+    /// current. It never asks for credentials: a remote that wants them is
+    /// left alone until a fetch, pull or push you run succeeds there.
+    pub auto_fetch: bool,
+    /// How many minutes apart background fetches are. A failed one waits
+    /// twice as long each time, up to 30 minutes.
+    #[schemars(range(min = 1, max = 60))]
+    pub auto_fetch_minutes: u32,
     /// The labels of project tasks to run, one at a time in this order, as
     /// pre-commit checks above the commit message: each time the staged
     /// files change and then stay as they are for 2 seconds, in a trusted
     /// folder. A label no task has shows as unavailable. A failing check
     /// doesn't stop a commit. Empty runs nothing.
     pub pre_commit_checks: Vec<String>,
+}
+
+impl Default for GitSettings {
+    fn default() -> Self {
+        Self {
+            auto_fetch: true,
+            auto_fetch_minutes: 3,
+            pre_commit_checks: Vec::new(),
+        }
+    }
 }
 
 /// Settings for the AI chat (docs/decisions/*-ai-chat.md §12). A project

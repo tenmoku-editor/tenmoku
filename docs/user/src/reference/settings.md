@@ -992,6 +992,20 @@ How long, in milliseconds, the program may run before it is killed and nothing c
 
 Git, in the Changes panel.
 
+### `git.auto_fetch`
+
+Fetch from the remote in the background every `auto_fetch_minutes` while the app is active, so the branch's ahead and behind counts stay current. It never asks for credentials: a remote that wants them is left alone until a fetch, pull or push you run succeeds there.
+
+- Type: boolean
+- Default: `true`
+
+### `git.auto_fetch_minutes`
+
+How many minutes apart background fetches are. A failed one waits twice as long each time, up to 30 minutes.
+
+- Type: integer, 1 to 60
+- Default: `3`
+
 ### `git.pre_commit_checks`
 
 The labels of project tasks to run, one at a time in this order, as pre-commit checks above the commit message: each time the staged files change and then stay as they are for 2 seconds, in a trusted folder. A label no task has shows as unavailable. A failing check doesn't stop a commit. Empty runs nothing.

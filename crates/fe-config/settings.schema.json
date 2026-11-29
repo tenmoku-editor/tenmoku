@@ -987,6 +987,19 @@
     "GitSettings": {
       "description": "`[git]`: the Changes panel's git.",
       "properties": {
+        "auto_fetch": {
+          "default": true,
+          "description": "Fetch from the remote in the background every `auto_fetch_minutes`\nwhile the app is active, so the branch's ahead and behind counts stay\ncurrent. It never asks for credentials: a remote that wants them is\nleft alone until a fetch, pull or push you run succeeds there.",
+          "type": "boolean"
+        },
+        "auto_fetch_minutes": {
+          "default": 3,
+          "description": "How many minutes apart background fetches are. A failed one waits\ntwice as long each time, up to 30 minutes.",
+          "format": "uint32",
+          "maximum": 60,
+          "minimum": 1,
+          "type": "integer"
+        },
         "pre_commit_checks": {
           "default": [],
           "description": "The labels of project tasks to run, one at a time in this order, as\npre-commit checks above the commit message: each time the staged\nfiles change and then stay as they are for 2 seconds, in a trusted\nfolder. A label no task has shows as unavailable. A failing check\ndoesn't stop a commit. Empty runs nothing.",
@@ -2565,6 +2578,8 @@
     "git": {
       "$ref": "#/$defs/GitSettings",
       "default": {
+        "auto_fetch": true,
+        "auto_fetch_minutes": 3,
         "pre_commit_checks": []
       },
       "description": "Git, in the Changes panel."

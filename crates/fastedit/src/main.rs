@@ -395,6 +395,13 @@ fn give(
     // Its editors keep undo history as its root says, whatever the others'.
     let persistent_undo = Some(settings.editor.persistent_undo);
     fe_gpui::pane_item::set_window_persistent_undo(id, persistent_undo, cx);
+    // Its background fetches follow its root's settings even when they're
+    // what it had, so never the launch root's.
+    window
+        .update(cx, |workbench, _, cx| {
+            workbench.settings_given(&settings, cx)
+        })
+        .ok();
     let previous = cx
         .default_global::<WindowSettings>()
         .given
@@ -1687,6 +1694,50 @@ mod tests {
         cx.update(|cx| super::give(off, settings(true), Vec::new(), cx));
         assert_eq!(given(off, cx), Some(true), "a reload turns it on again");
         assert_eq!(given(on, cx), Some(true));
+    }
+
+    /// Each window's background fetches follow its own root's settings,
+    /// given it even when they're what it had, so a change to another
+    /// root's never reaches it (T479 F2).
+    #[gpui::test]
+    fn each_window_fetches_in_the_background_as_its_root_says(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            fe_gpui::init(cx);
+            fe_workbench::init(cx);
+            cx.set_global(fe_workbench::ConfigDirOverride(None));
+        });
+        let window = |cx: &mut TestAppContext| {
+            let dir = tempfile::tempdir().unwrap();
+            let launch = Launch {
+                root: Some(fs::canonicalize(dir.path()).unwrap()),
+                file: None,
+            };
+            let window = cx.add_window(move |window, cx| {
+                let theme = EditorTheme::default_dark(cx);
+                Workbench::new(launch, theme, EditorSettings::default(), window, cx)
+            });
+            (window, dir)
+        };
+        let ((launch, _a), (other, _b)) = (window(cx), window(cx));
+        let settings = |auto_fetch: bool| {
+            let mut settings = fe_config::Settings::default();
+            settings.git.auto_fetch = auto_fetch;
+            std::sync::Arc::new(settings)
+        };
+        let given = |window: gpui::WindowHandle<Workbench>, cx: &mut TestAppContext| {
+            (window.update(cx, |workbench, _, cx| workbench.auto_fetch_given(cx))).unwrap()
+        };
+        // The defaults, what both had: no reload, yet each has them.
+        cx.update(|cx| {
+            super::give(launch, settings(true), Vec::new(), cx);
+            super::give(other, settings(true), Vec::new(), cx);
+        });
+        assert_eq!(given(launch, cx), Some((true, 3)));
+        assert_eq!(given(other, cx), Some((true, 3)));
+        // The launch root's turned off: the other's are its own.
+        cx.update(|cx| super::give(launch, settings(false), Vec::new(), cx));
+        assert_eq!(given(launch, cx), Some((false, 3)));
+        assert_eq!(given(other, cx), Some((true, 3)));
     }
 
     /// A window on a root other than the launch root waits for its root's

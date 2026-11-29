@@ -39,6 +39,8 @@ use super::{
 
 #[path = "commit_rows.rs"]
 mod commit_rows;
+#[path = "git_auto_fetch.rs"]
+pub(crate) mod git_auto_fetch;
 #[path = "git_history.rs"]
 pub(crate) mod git_history;
 #[path = "git_log.rs"]

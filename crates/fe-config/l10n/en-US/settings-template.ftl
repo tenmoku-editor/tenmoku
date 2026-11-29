@@ -502,6 +502,16 @@ settings-template-debug-adapters-codelldb =
     argument holds ${"{"}port{"}"} for the port it listens on. A project file can't
     set them.
 
+settings-template-git-auto_fetch =
+    Fetch from the remote in the background every auto_fetch_minutes while the
+    app is active, so the branch's ahead and behind counts stay current. It never
+    asks for credentials: a remote that wants them is left alone until a fetch,
+    pull or push you run succeeds there.
+
+settings-template-git-auto_fetch_minutes =
+    How many minutes apart background fetches are. A failed one waits twice as
+    long each time, up to 30 minutes.
+
 settings-template-git-pre_commit_checks =
     The labels of project tasks to run, one at a time in this order, as
     pre-commit checks above the commit message: each time the staged files

@@ -73,7 +73,7 @@ use kiln_l10n::tr;
 use crate::{
     GitPanel, Workbench,
     git_panel::{self, Located},
-    workbench::git_commands::git_remote,
+    workbench::git_commands::{git_auto_fetch, git_remote},
 };
 
 /// How long after the last watcher batch a refresh runs.
@@ -304,6 +304,8 @@ pub(crate) struct GitState {
     /// The branch picker's listings started, the last one the only one
     /// that may show (`git_branch`).
     branch_listings: u64,
+    /// The repository's background fetches, which go on while it's held.
+    auto_fetch: Option<Rc<git_auto_fetch::Watch>>,
     #[cfg(test)]
     test: std::rc::Rc<std::cell::RefCell<git_panel::TestHooks>>,
 }
@@ -336,6 +338,7 @@ impl GitState {
             again: false,
             asked: false,
             branch_listings: 0,
+            auto_fetch: None,
             #[cfg(test)]
             test: changes.read(cx).test_hooks(),
         }
@@ -349,6 +352,7 @@ impl GitState {
         self.due = false;
         self.running = None;
         self.again = false;
+        self.auto_fetch = None;
     }
 
     /// The workbench whose editors are given bases.
@@ -554,6 +558,7 @@ impl GitState {
                     repository: repo.repository.clone(),
                 };
                 self.show_sync(Some(sync), cx);
+                self.watch_remote(repo.repository.as_deref(), cx);
                 let after = Arc::new(snapshot);
                 let before = self.snapshot.replace(after.clone());
                 self.repo = Some(repo.clone());
@@ -567,6 +572,7 @@ impl GitState {
             Ok(None) => {
                 self.show_branch(None, cx);
                 self.show_sync(None, cx);
+                self.watch_remote(None, cx);
                 self.repo = None;
                 self.no_repo = true;
                 self.snapshot = None;
@@ -593,6 +599,21 @@ impl GitState {
         }
         if landed {
             self.finish(false, cx);
+        }
+    }
+
+    /// Has `repository`'s background fetches go on, those of any other
+    /// stop; none stops them.
+    fn watch_remote(&mut self, repository: Option<&Path>, cx: &mut Context<Self>) {
+        let held = (self.auto_fetch.as_deref()).map(git_auto_fetch::Watch::repository);
+        if held == repository {
+            return;
+        }
+        self.auto_fetch = None;
+        if let (Some(repository), Some(root)) = (repository, self.root.clone()) {
+            let (git, workbench) = (cx.weak_entity(), self.workbench.clone());
+            let watch = git_auto_fetch::watch(repository.to_owned(), root, git, workbench, cx);
+            self.auto_fetch = Some(watch);
         }
     }
 

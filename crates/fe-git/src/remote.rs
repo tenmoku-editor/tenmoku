@@ -6,7 +6,8 @@
 //! Git gets no stdin, and never prompts on a terminal. Without an
 //! [`Askpass`] ([`Repo::set_askpass`]) nothing here waits on a prompt:
 //! askpass prompts are off too, and `ssh` runs in batch mode unless the user
-//! configured their own ssh command. A remote that wants credentials it
+//! configured their own ssh command, which runs in a session of its own, with
+//! no terminal and `SSH_ASKPASS_REQUIRE=never`. A remote that wants credentials it
 //! can't get fails with [`RemoteError::Auth`]. With one, git's prompts, and
 //! ssh's unless the user's ssh command is their own, go to it instead (see
 //! [`crate::askpass`]), and one cancelled fails the same way.
@@ -27,9 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use crate::askpass::Askpass;
-#[cfg(unix)]
-use crate::cli::run_raw_with;
-use crate::cli::{Access, run, run_raw};
+use crate::cli::{Access, Start, run, run_raw, run_raw_with};
 use crate::{GitError, Repo};
 
 /// How [`Repo::pull`] brings in the upstream's commits.
@@ -98,20 +97,28 @@ impl Repo {
         self.askpass = askpass;
     }
 
+    /// The remote [`Repo::fetch`] fetches: HEAD's upstream's, or `origin`
+    /// when HEAD's branch has none or HEAD is detached; `None` with neither.
+    pub fn fetch_remote(&self) -> Result<Option<String>, RemoteError> {
+        let upstream = match self.branch()? {
+            Some(branch) => self.upstream_of(&branch)?,
+            None => None,
+        };
+        Ok(match upstream {
+            Some((remote, _)) => Some(remote),
+            None if self.remotes()?.iter().any(|name| name == "origin") => {
+                Some("origin".to_owned())
+            }
+            None => None,
+        })
+    }
+
     /// Fetches HEAD's upstream remote, or `origin` when HEAD's branch has none
     /// or HEAD is detached, deleting remote-tracking branches gone from the
     /// remote when `prune` (otherwise `fetch.prune` decides). `FETCH_HEAD`
     /// isn't written.
     pub fn fetch(&self, prune: bool) -> Result<(), RemoteError> {
-        let upstream = match self.branch()? {
-            Some(branch) => self.upstream_of(&branch)?,
-            None => None,
-        };
-        let remote = match upstream {
-            Some((remote, _)) => remote,
-            None if self.remotes()?.iter().any(|name| name == "origin") => "origin".to_owned(),
-            None => return Err(RemoteError::NoRemote),
-        };
+        let remote = self.fetch_remote()?.ok_or(RemoteError::NoRemote)?;
         let mut args: Vec<OsString> = ["fetch", "-q", "--no-write-fetch-head"]
             .map(OsString::from)
             .into();
@@ -447,7 +454,7 @@ impl Repo {
                 &with_config,
                 None,
                 &envs,
-                Some(&started),
+                Start::Group(&started),
             )?;
             if session.cancelled() {
                 // Stopped, it may have said nothing of why.
@@ -464,10 +471,23 @@ impl Repo {
         // An empty GIT_ASKPASS also keeps git from falling back to
         // SSH_ASKPASS for credentials.
         envs.push(("GIT_ASKPASS", "".as_ref()));
-        if !own_ssh {
+        if own_ssh {
+            // A command of the user's own may not take ssh's options: an
+            // inherited SSH_ASKPASS goes unused, and with no terminal (a
+            // session of git's own) there's nothing else to prompt on.
+            envs.push(("SSH_ASKPASS_REQUIRE", "never".as_ref()));
+        } else {
             envs.push(("GIT_SSH_COMMAND", "ssh -o BatchMode=yes".as_ref()));
         }
-        Ok(run_raw(&self.workdir, Access::Write, args, None, &envs)?)
+        let output = run_raw_with(
+            &self.workdir,
+            Access::Write,
+            args,
+            None,
+            &envs,
+            Start::Session,
+        )?;
+        Ok(output)
     }
 }
 

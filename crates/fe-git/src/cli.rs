@@ -51,19 +51,32 @@ pub(crate) fn run_raw(
     stdin: Option<&[u8]>,
     envs: &[(&str, &Path)],
 ) -> Result<Output, GitError> {
-    run_raw_with(workdir, access, args, stdin, envs, None)
+    run_raw_with(workdir, access, args, stdin, envs, Start::Here)
 }
 
-/// Like [`run_raw`]. With `group`, git runs in a process group of its own,
-/// whose id (git's pid) `group` is told once it's started, so all it runs
-/// can be stopped together. Unix only: elsewhere `group` is never told.
+/// Where [`run_raw_with`] starts git. Unix only: elsewhere it's always
+/// [`Start::Here`], and a group is never told.
+#[derive(Clone, Copy)]
+pub(crate) enum Start<'a> {
+    /// In the app's process group and session.
+    Here,
+    /// In a process group of its own, whose id (git's pid) this is told once
+    /// it's started, so all it runs can be stopped together.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Group(&'a dyn Fn(u32)),
+    /// In a session of its own, with no controlling terminal: nothing it
+    /// runs, ssh among them, can prompt on the one the app was started from.
+    Session,
+}
+
+/// Like [`run_raw`], started as `start` says.
 pub(crate) fn run_raw_with(
     workdir: &Path,
     access: Access,
     args: &[OsString],
     stdin: Option<&[u8]>,
     envs: &[(&str, &Path)],
-    group: Option<&dyn Fn(u32)>,
+    start: Start<'_>,
 ) -> Result<Output, GitError> {
     let mut command = Command::new("git");
     // Paths are literal file names, never pathspec patterns. Not for
@@ -94,19 +107,31 @@ pub(crate) fn run_raw_with(
         command.env("GIT_OPTIONAL_LOCKS", "0");
     }
     #[cfg(unix)]
-    if group.is_some() {
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    match start {
+        Start::Here => {}
+        Start::Group(_) => {
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
+        Start::Session => {
+            // SAFETY: setsid is async-signal-safe, and the closure touches
+            // nothing else between fork and exec.
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+                    rustix::process::setsid().map(drop).map_err(Into::into)
+                });
+            }
+        }
     }
     let mut child = command.spawn().map_err(|err| match err.kind() {
         ErrorKind::NotFound => GitError::GitMissing,
         _ => GitError::Io(err.to_string()),
     })?;
     #[cfg(unix)]
-    if let Some(group) = group {
+    if let Start::Group(group) = start {
         group(child.id());
     }
     #[cfg(not(unix))]
-    let _ = group;
+    let _ = start;
     // Written on its own thread: git may not read stdin until a hook has run,
     // and the hook's output must be drained meanwhile.
     let writer = match (stdin, child.stdin.take()) {

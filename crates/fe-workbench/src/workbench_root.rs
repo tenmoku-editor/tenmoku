@@ -17,7 +17,10 @@ use fe_syntax::FileAssociations;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Focusable, Subscription, Window};
 
 use super::workbench_chrome::terminal_dir;
-use super::{Launch, Palette, RootChanged, RootClosed, Workbench, git_blame, recent_picker};
+use super::{
+    Launch, Palette, RootChanged, RootClosed, Workbench, git_blame, git_commands::git_auto_fetch,
+    recent_picker,
+};
 use crate::{
     GitPanel, GitPanelEvent, Picker, ProjectPanel, QuickOpen, git::GitState,
     project_panel::PanelEvent, title_bar,
@@ -442,6 +445,19 @@ impl Workbench {
         }
     }
 
+    /// Has the window's background fetches follow `settings`, its root's,
+    /// as given it: also when they're what it had, which
+    /// [`Self::reload_settings`] isn't told.
+    pub fn settings_given(&mut self, settings: &fe_config::Settings, cx: &mut Context<Self>) {
+        git_auto_fetch::settings_given(cx.weak_entity(), settings, cx);
+    }
+
+    /// The `git.auto_fetch` and `git.auto_fetch_minutes` last given the
+    /// window ([`Self::settings_given`]), if any.
+    pub fn auto_fetch_given(&self, cx: &Context<Self>) -> Option<(bool, u32)> {
+        git_auto_fetch::given(&cx.weak_entity(), cx)
+    }
+
     /// Applies reloaded settings to the open editors and to editors yet to
     /// open, and `status_bar.visible` to the status bar and
     /// `workbench.rail` to the rail and sidebar if the reload changed them,
@@ -517,6 +533,7 @@ impl Workbench {
         self.reload_auto_save(&event.settings.editor, cx);
         self.reload_spell_squiggles(&event.settings.editor, cx);
         self.reload_todo_comments(&event.settings.editor, cx);
+        self.settings_given(&event.settings, cx);
         let inline_blame = event.settings.editor.inline_blame;
         if inline_blame != event.previous.editor.inline_blame {
             git_blame::set_line_blame(self, inline_blame, cx);

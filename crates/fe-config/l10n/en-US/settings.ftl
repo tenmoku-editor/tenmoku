@@ -532,6 +532,16 @@ settings-files-user_entries =
 
 settings-git = Git, in the Changes panel.
 
+settings-git-auto_fetch =
+    Fetch from the remote in the background every `auto_fetch_minutes`
+    while the app is active, so the branch's ahead and behind counts stay
+    current. It never asks for credentials: a remote that wants them is
+    left alone until a fetch, pull or push you run succeeds there.
+
+settings-git-auto_fetch_minutes =
+    How many minutes apart background fetches are. A failed one waits
+    twice as long each time, up to 30 minutes.
+
 settings-git-pre_commit_checks =
     The labels of project tasks to run, one at a time in this order, as
     pre-commit checks above the commit message: each time the staged

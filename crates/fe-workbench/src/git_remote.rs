@@ -34,7 +34,10 @@
 //! so finding the repository comes first, in the background. Each runs git in
 //! the background, with a toast saying it's going and one saying how it went.
 //! The Changes panel's header buttons run them too, and are off while one
-//! runs ([`is_busy`]), told as one starts and once it's done.
+//! runs ([`is_busy`]), told as one starts and once it's done. A background
+//! fetch (`git_auto_fetch`) isn't one of them: a command asked for while one
+//! runs waits for it to end, then runs, and once it's run the next background
+//! fetch is an interval later.
 //! How it went is said even if the root's changed or the window's closed by
 //! then, as nothing else would tell of a push that failed. A pull's open files
 //! are checked whatever the root is by then, as a new root keeps the tabs but
@@ -56,7 +59,7 @@ use super::{
         git_stage,
         toast::{self, Toast},
     },
-    GitCommand, GitOp,
+    GitCommand, GitOp, git_auto_fetch,
 };
 use crate::{Workbench, git_askpass};
 
@@ -292,7 +295,10 @@ impl Workbench {
             let gate = git_stage::test_gate(cx);
             let root = origin.root.clone();
             let askpass = git_askpass::askpass(workbench.clone(), window, cx);
+            let background = git_auto_fetch::in_flight(&repository, cx);
             let outcome = cx.background_spawn(async move {
+                // A background fetch running in the repository goes first.
+                background.await;
                 #[cfg(test)]
                 gate.await;
                 let Some(askpass) = askpass else {
@@ -326,10 +332,12 @@ impl Workbench {
                     .ok();
                 }))
                 .ok();
+                let succeeded = matches!(outcome, Outcome::Done(_));
                 let told = told(command, outcome, &origin.root);
                 cx.update(|cx| toast::show(cx, told));
                 drop(claim);
                 cx.update(forget_done);
+                cx.update(|cx| git_auto_fetch::remote_ran(&repository, succeeded, cx));
             })
         };
         match command {

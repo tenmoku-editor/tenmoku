@@ -493,6 +493,16 @@
 # types = ["my-adapter"]
 
 [git]
+# Fetch from the remote in the background every auto_fetch_minutes while the
+# app is active, so the branch's ahead and behind counts stay current. It never
+# asks for credentials: a remote that wants them is left alone until a fetch,
+# pull or push you run succeeds there.
+# auto_fetch = true
+#
+# How many minutes apart background fetches are. A failed one waits twice as
+# long each time, up to 30 minutes.
+# auto_fetch_minutes = 3
+#
 # The labels of project tasks to run, one at a time in this order, as
 # pre-commit checks above the commit message: each time the staged files
 # change and then stay as they are for 2 seconds, in a trusted folder. A label
