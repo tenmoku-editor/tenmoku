@@ -5,7 +5,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, UNIX_EPOCH},
@@ -625,7 +625,7 @@ fn the_record_keeps_every_lane_and_the_next_number() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = File::open(dir.join(RECORD))
+        let mode = fs::File::open(dir.join(RECORD))
             .unwrap()
             .metadata()
             .unwrap()
