@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use std::collections::HashMap;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
@@ -82,7 +82,22 @@ impl PtyHost for StreamHost {
         let mut stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = child.stdout.take().expect("piped stdout");
         let status = Arc::new(Mutex::new(None));
-        std::thread::spawn(move || io::copy(&mut far_input, &mut stdin));
+        // A plain read/write loop, not io::copy: on Linux std turns a socket-to-pipe
+        // copy into splice(), whose next call holds the stdin pipe's lock while it
+        // waits for socket data, so the shell can't read what was already written.
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match far_input.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stdin.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         let pid = child.id();
         std::thread::spawn({
             let (status, heard) = (status.clone(), self.heard.clone());
