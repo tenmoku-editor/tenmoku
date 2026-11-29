@@ -1174,6 +1174,9 @@ pub(crate) struct ClaimFor {
     /// Its record's folder, if the folder is trusted and there is a state
     /// directory.
     pub(crate) dir: Option<PathBuf>,
+    /// The lanes the store held when its root was left, if it was still
+    /// waiting for the worker's answer then.
+    pub(crate) departing: Option<LaneRecord>,
 }
 
 /// A request to take a folder's lock, and with `read` its record, as load
@@ -1202,8 +1205,12 @@ impl Workbench {
             .map(|(root, state)| record_dir(state, root));
         let leaving =
             (self.lanes.read(cx).claimed_root()).is_some_and(|held| Some(held) != root.as_deref());
+        let mut departing = None;
         if leaving {
             self.save_lanes(cx);
+            if self.lanes.read(cx).is_taking() {
+                departing = Some(self.lane_record(cx));
+            }
             // The shown turn was the old root's chat's.
             if let Some(state) = self.ai_changes.as_mut() {
                 state.lane = None;
@@ -1211,7 +1218,12 @@ impl Workbench {
         }
         let owners = LaneOwners::of(cx);
         let worker = RecordWorker::of(cx);
-        let claim = ClaimFor { root, trusted, dir };
+        let claim = ClaimFor {
+            root,
+            trusted,
+            dir,
+            departing,
+        };
         let take = (self.lanes).update(cx, |store, cx| {
             let take = store.claim_root(claim, &owners, &worker);
             cx.notify();
@@ -1261,6 +1273,10 @@ impl Workbench {
         let editors = self.open_editors(cx);
         let open = open_texts(&editors, &paths, cx);
         let held = (self.lanes).update(cx, |store, cx| {
+            if store.is_departing(load, claim) {
+                store.departed(load, claim, taken, &open);
+                return false;
+            }
             let held = store.taken(load, claim, taken, &open);
             // A failed take changes nothing shown, and notifying would ask
             // for it again at once.

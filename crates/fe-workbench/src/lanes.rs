@@ -299,6 +299,20 @@ pub(crate) struct LaneStore {
     window: Option<AnyWindowHandle>,
     /// Requests to take the lock, so a reply to an older one is dropped.
     loads: u64,
+    /// Roots left while the worker was still taking their lock and reading
+    /// their record, each kept until it answers.
+    departing: Vec<Departing>,
+}
+
+/// A root left with its lock and record not yet answered: its claim, and
+/// the lanes as they stood when it was left, to be saved into the record
+/// read once the worker answers.
+struct Departing {
+    guard: OwnerGuard,
+    dir: PathBuf,
+    worker: Arc<RecordWorker>,
+    load: u64,
+    snapshot: LaneRecord,
 }
 
 /// Whether a store holds its root's lanes (§ Where the state lives).
@@ -357,6 +371,21 @@ enum Record {
     Forfeited,
 }
 
+/// Each of `saved`'s whole-file operations checked against its open
+/// buffer's text, else the disk's.
+fn recheck_patches(
+    saved: &mut LaneRecord,
+    open: &HashMap<PathBuf, String>,
+    disk: &HashMap<PathBuf, FileNow>,
+) {
+    for patch in saved.patches.values_mut() {
+        patch.recheck(|path| match open.get(path) {
+            Some(text) => FileNow::Text(text.clone()),
+            None => disk.get(path).cloned().unwrap_or(FileNow::Unknown),
+        });
+    }
+}
+
 impl Default for LaneStore {
     fn default() -> Self {
         Self::new()
@@ -393,6 +422,7 @@ impl LaneStore {
             adopted: false,
             window: None,
             loads: 0,
+            departing: Vec::new(),
         }
     }
 
@@ -759,16 +789,41 @@ impl LaneStore {
         owners: &LaneOwners,
         worker: &Arc<RecordWorker>,
     ) -> Option<Take> {
-        let ClaimFor { root, trusted, dir } = claim;
+        let ClaimFor {
+            root,
+            trusted,
+            dir,
+            departing,
+        } = claim;
         if self.claimed_root() != root.as_deref() {
             let leaving = !matches!(self.owner, Ownership::Unclaimed);
-            self.owner = Ownership::Unclaimed;
+            let old = std::mem::replace(&mut self.owner, Ownership::Unclaimed);
+            // A lock still being taken keeps its claim until the worker
+            // answers, to save what the store held under it.
+            if let (
+                Ownership::Owner {
+                    guard,
+                    record: Record::Taking { dir, worker, load },
+                    ..
+                },
+                Some(snapshot),
+            ) = (old, departing)
+            {
+                self.departing.push(Departing {
+                    guard,
+                    dir,
+                    worker,
+                    load,
+                    snapshot,
+                });
+            }
             if leaving {
                 // Its requests' numbers go on, so a reply for the old root
                 // is never taken for one for the new.
                 let (window, loads) = (self.window, self.loads);
+                let departing = std::mem::take(&mut self.departing);
                 *self = Self::new();
-                (self.window, self.loads) = (window, loads);
+                (self.window, self.loads, self.departing) = (window, loads, departing);
             }
             let root = root?;
             match owners.claim(&root, self.window) {
@@ -908,12 +963,7 @@ impl LaneStore {
                     disk,
                 }) = loaded
                 {
-                    for patch in saved.patches.values_mut() {
-                        patch.recheck(|path| match open.get(path) {
-                            Some(text) => FileNow::Text(text.clone()),
-                            None => disk.get(path).cloned().unwrap_or(FileNow::Unknown),
-                        });
-                    }
+                    recheck_patches(&mut saved, open, &disk);
                     if !self.adopt_record(saved) {
                         // Kept as it is, never written over.
                         self.set_record(Record::Failed { dir, worker });
@@ -940,6 +990,94 @@ impl LaneStore {
                 guard.let_go();
                 false
             }
+        }
+    }
+
+    /// Whether the owner's lock and record are still being asked for.
+    pub(crate) fn is_taking(&self) -> bool {
+        matches!(
+            self.owner,
+            Ownership::Owner {
+                record: Record::Taking { .. },
+                ..
+            }
+        )
+    }
+
+    /// Whether load `load` of claim `claim` is one of a root left.
+    pub(crate) fn is_departing(&self, load: u64, claim: u64) -> bool {
+        (self.departing.iter()).any(|gone| gone.load == load && gone.guard.claim() == claim)
+    }
+
+    /// Load `load` of a root left before it came, as `taken`: the lanes
+    /// kept from when it was left are merged, as the live side, into the
+    /// record read, and saved under the old claim, which is then given
+    /// back. Another process holding the root drops them; a failed read
+    /// leaves the record as it is. Whether the reply was for such a root.
+    pub(crate) fn departed(
+        &mut self,
+        load: u64,
+        claim: u64,
+        taken: Result<Taken, RecordError>,
+        open: &HashMap<PathBuf, String>,
+    ) -> bool {
+        let Some(at) = (self.departing.iter())
+            .position(|gone| gone.load == load && gone.guard.claim() == claim)
+        else {
+            return false;
+        };
+        let Departing {
+            mut guard,
+            dir,
+            worker,
+            snapshot,
+            ..
+        } = self.departing.remove(at);
+        let record = match taken {
+            Ok(Taken::Held(None)) => Some(snapshot),
+            Ok(Taken::Held(Some(Loaded { record, disk }))) => {
+                let mut scratch = Self::from_snapshot(snapshot);
+                match record {
+                    None => Some(scratch.detached_record()),
+                    Some(mut saved) => {
+                        recheck_patches(&mut saved, open, &disk);
+                        scratch
+                            .adopt_record(saved)
+                            .then(|| scratch.detached_record())
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let (Some(record), Some(token)) = (record, worker.token(&dir, claim)) {
+            worker.save(token, record);
+        }
+        guard.let_go();
+        true
+    }
+
+    /// A store of `snapshot`, its lanes and their work as they stood.
+    fn from_snapshot(snapshot: LaneRecord) -> Self {
+        let mut store = Self::new();
+        store.adopt_record(snapshot);
+        store
+    }
+
+    /// The record of the lanes as this store holds them, their work the
+    /// detached files alone (no buffer is at hand).
+    fn detached_record(&self) -> LaneRecord {
+        let patches = (self.work.iter())
+            .map(|(id, work)| {
+                let files = work.detached.clone();
+                (*id, LanePatch { files })
+            })
+            .filter(|(_, patch)| !patch.is_empty())
+            .collect();
+        LaneRecord {
+            lanes: self.lanes.iter().cloned().collect(),
+            next: self.lanes.next_number(),
+            patches,
+            accepted: self.accepted(),
         }
     }
 

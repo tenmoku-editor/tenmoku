@@ -1314,3 +1314,58 @@ fn a_dangling_symlink_is_there() {
         assert_eq!(back.counts().stale, 1, "{back:?}");
     }
 }
+
+#[gpui::test]
+fn a_root_left_before_the_worker_answered_keeps_lane_1s_pending_work(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    let (first, second) = (project(), project());
+    let (first_dir, second_dir) = (
+        record_dir(state.path(), first.path()),
+        record_dir(state.path(), second.path()),
+    );
+    let lib = first.path().join("src/lib.go");
+    let new = first.path().join("src/new.go");
+    let deletion = PatchFile {
+        path: lib,
+        change: PatchChange::Deleted {
+            expected: LIB.to_owned(),
+            stale: false,
+        },
+    };
+    write_record(&first_dir, &record_with(vec![deletion.clone()])).unwrap();
+    setup(cx, state.path(), first.path());
+    cx.update(|cx| kiln_shell::trust::decide(second.path(), true, cx));
+
+    // The worker hasn't answered for the first root when lane 1 gets a
+    // proposal and the window moves on.
+    let (a, a_cx) = open_root(cx, first.path());
+    a_cx.run_until_parked();
+    let chat = chat_lane();
+    a_cx.update(|window, cx| {
+        a.update(cx, |workbench, cx| {
+            let mut changeset = Changeset::new("turn-1", origin());
+            changeset.add_new_file(new.clone(), "package main\n");
+            LaneStore::set_changeset(workbench, chat, changeset, None, window, cx);
+        })
+    });
+    set_root(&a, second.path(), a_cx);
+    draw(a_cx);
+
+    // Its record has the work beside what it already held.
+    let record = on_disk(&first_dir);
+    assert_eq!(record.lanes.len(), 2);
+    assert_eq!(
+        record.patches[&chat].files,
+        vec![PatchFile {
+            path: new,
+            change: PatchChange::New {
+                text: "package main\n".to_owned(),
+                stale: false,
+            },
+        }]
+    );
+    assert_eq!(record.patches[&two()].files, vec![deletion]);
+    assert!(!lock_held(&first_dir));
+    assert!(lock_held(&second_dir));
+    assert_eq!(store(&a, a_cx, |store| store.lanes().len()), 1);
+}
