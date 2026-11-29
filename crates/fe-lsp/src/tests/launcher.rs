@@ -17,6 +17,8 @@ use crate::{LaunchCancel, LspError, ServerIo, ServerLauncher, ServerSpec, Server
 mod process_tree;
 #[cfg(unix)]
 mod python_env;
+#[cfg(unix)]
+mod regroup_kill;
 
 #[test]
 // A Unix process group, of /bin/sh and what it starts.

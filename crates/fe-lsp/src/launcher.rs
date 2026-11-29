@@ -28,7 +28,9 @@ use std::time::Instant;
 use futures::channel::oneshot;
 use futures::future::{FutureExt, Shared};
 use futures::{AsyncRead, AsyncWrite};
-use kiln_core::platform::{ProcessTree, TreeHandle};
+use kiln_core::platform::ProcessTree;
+#[cfg(windows)]
+use kiln_core::platform::TreeHandle;
 
 use crate::python_env::{self, PythonEnvChoice};
 
@@ -955,11 +957,21 @@ impl Drop for PathFile {
     }
 }
 
-/// A language server's [`ProcessTree`], waited for on a thread of its own,
-/// which kills what the server left running once it exits and reaps it.
-/// The tree is signalled through its [`TreeHandle`], which signals nothing
-/// once the server is reaped, so no other process's group can be hit.
+/// A language server's [`ProcessTree`], owned by a thread of its own, which
+/// kills the whole tree - the server itself, not only its process group -
+/// and reaps it.
+///
+/// On Unix that thread is asked for the kill rather than signalled, because
+/// `SIGKILL` to the group reaches nothing of a server that has left it, and
+/// only the tree's owner can reach the server itself ([`ProcessTree::kill`]
+/// falls back to the direct child). On Windows a tree is a job, which its
+/// [`TreeHandle`](kiln_core::platform::TreeHandle) terminates from anywhere.
 struct LocalProcess {
+    /// Unix: the kill, asked of the thread that owns the tree.
+    #[cfg(unix)]
+    ask: std::sync::mpsc::Sender<TreeRequest>,
+    /// Windows: the tree's job, terminated from here.
+    #[cfg(windows)]
     tree: TreeHandle,
     id: u32,
     /// The server's exit, sent once it is reaped.
@@ -967,43 +979,125 @@ struct LocalProcess {
     exit: Option<ExitInfo>,
 }
 
+/// What the thread that owns a server's tree waits to be told on Unix,
+/// where it can't both wait for the server and watch for a kill.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum TreeRequest {
+    /// The server has exited; the tree is waited for, which kills what it
+    /// left running and reaps it.
+    Exited,
+    /// The tree is to be killed now, without waiting for an exit that may
+    /// never come.
+    Kill,
+}
+
 impl LocalProcess {
-    /// Starts `tree`'s waiting thread. A thread that can't start fails the
-    /// launch, and the tree, dropped, is killed.
+    /// Starts the threads that own `tree` and, on Unix, watch for its
+    /// server's exit. A thread that can't start fails the launch, and the
+    /// tree, dropped, is killed.
     fn new(tree: ProcessTree, name: &str) -> io::Result<Self> {
-        let handle = tree.handle();
         let id = tree.id();
         let (sender, reaped) = oneshot::channel();
         let name = name.to_owned();
+        #[cfg(windows)]
+        let handle = tree.handle();
+        #[cfg(unix)]
+        let (ask, asked) = std::sync::mpsc::channel();
+        // Started before the tree is handed over: a watcher that can't
+        // start fails the launch while the tree is still here to be killed.
+        #[cfg(unix)]
+        watch_for_exit(id, ask.clone())?;
         std::thread::Builder::new()
             .name(kiln_l10n::verbatim!("fe-lsp server wait").into())
             .spawn(move || {
                 let mut tree = tree;
-                let exit = match tree.wait() {
-                    Ok(status) => ExitInfo {
-                        code: status.code(),
-                        #[cfg(unix)]
-                        signal: status.signal(),
-                        #[cfg(windows)]
-                        signal: None,
-                    },
-                    Err(err) => {
-                        log::warn!("waiting for language server {name} ({id}): {err}");
-                        ExitInfo::default()
-                    }
+                // Both end the whole tree and reap the server: `wait` once
+                // it has exited by itself, `kill` for a cancellation, which
+                // must not wait for an exit first.
+                #[cfg(unix)]
+                let waited = match asked.recv() {
+                    Ok(TreeRequest::Exited) => tree.wait(),
+                    // Killed, or nothing is left to ask: either way nothing
+                    // waits for this server to exit by itself any more.
+                    Ok(TreeRequest::Kill) | Err(_) => tree.kill(),
                 };
+                #[cfg(windows)]
+                let waited = tree.wait();
+                let exit = exit_of(waited, &name, id);
                 // Killed and reaped before the exit is told, also when
-                // `wait` failed.
+                // the wait failed.
                 drop(tree);
                 let _ = sender.send(exit);
             })?;
         Ok(Self {
+            #[cfg(unix)]
+            ask,
+            #[cfg(windows)]
             tree: handle,
             id,
             reaped,
             exit: None,
         })
     }
+}
+
+/// `waited`'s exit, or nothing known once a wait has failed, which is
+/// logged against the server's `name` and `id`.
+fn exit_of(waited: io::Result<std::process::ExitStatus>, name: &str, id: u32) -> ExitInfo {
+    match waited {
+        Ok(status) => ExitInfo {
+            code: status.code(),
+            #[cfg(unix)]
+            signal: status.signal(),
+            #[cfg(windows)]
+            signal: None,
+        },
+        Err(err) => {
+            log::warn!("waiting for language server {name} ({id}): {err}");
+            ExitInfo::default()
+        }
+    }
+}
+
+/// Starts a thread that waits for the server `id` to exit and tells the
+/// thread that owns its tree, which is waiting to be told. The exit is left
+/// for the tree to reap, so the group's id stays the server's meanwhile.
+///
+/// Only an exit that was seen is told: after any other end of the wait the
+/// tree is killed by a cancellation or by its drop, never waited for.
+#[cfg(unix)]
+fn watch_for_exit(id: u32, ask: std::sync::mpsc::Sender<TreeRequest>) -> io::Result<()> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions};
+
+    let pid = i32::try_from(id)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    std::thread::Builder::new()
+        .name(kiln_l10n::verbatim!("fe-lsp server exit").into())
+        .spawn(move || {
+            loop {
+                // `NOWAIT` leaves the exit to be reaped, which the tree
+                // owns, as kiln-core's own wait does.
+                match rustix::process::waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                ) {
+                    Ok(_) => {
+                        let _ = ask.send(TreeRequest::Exited);
+                        return;
+                    }
+                    Err(rustix::io::Errno::INTR) => continue,
+                    // Reaped already, by a kill: the tree's owner is done.
+                    Err(err) => {
+                        log::debug!("watching language server {id} for its exit: {err}");
+                        return;
+                    }
+                }
+            }
+        })?;
+    Ok(())
 }
 
 /// A process dropped without having been seen to exit (its thread
@@ -1031,10 +1125,20 @@ impl ServerProcess for LocalProcess {
         })
     }
 
-    /// The whole tree: SIGKILL to the server's group on Unix, its job
-    /// terminated on Windows. Nothing, once the server is reaped: its
+    /// The whole tree at once. On Unix the thread that owns the tree is
+    /// asked to kill it, because a server that has left its process group
+    /// isn't reached by a signal to that group and only the tree's owner
+    /// can reach the server itself; on Windows the tree's job is
+    /// terminated from here. Nothing, once the server is reaped: its
     /// waiting thread has killed what was left by then.
     fn kill(&mut self) {
+        #[cfg(unix)]
+        {
+            // Gone once its thread has ended, which it does having killed
+            // and reaped the tree.
+            let _ = self.ask.send(TreeRequest::Kill);
+        }
+        #[cfg(windows)]
         self.tree.kill();
     }
 
