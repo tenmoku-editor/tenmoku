@@ -87,6 +87,14 @@
 //! it follows a proposal to a reopened buffer ([`ChatProposals::rebind_kept`])
 //! with every decision made since.
 //!
+//! Lane 1's work (`lanes.rs`) holds the chat's undecided proposals that the
+//! review shown doesn't ([`ChatProposals::lane_work`]): those not yet handed
+//! in, and those of a review given back, one a later proposal replaced
+//! while a hunk was stale too. They're counted with its pending work and
+//! written to the lane record as each is proposed. What leaves that work
+//! decided with hunks accepted is settled once
+//! ([`ChatProposals::settle_lane_work`]).
+//!
 //! The text here is the model's: the results, headers and truncation lines
 //! are what the tool descriptions in `fe_chat::tools` promise, in English.
 
@@ -95,7 +103,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -106,7 +114,7 @@ use fe_buffer::{
 use fe_chat::{
     EditBody, ListFilesInput, NotRun, ProposeEditInput, ProposedEdit, ReadFileInput, SearchInput,
 };
-use fe_editor::{BufferSet, Changeset};
+use fe_editor::{BufferSet, Changeset, Counts};
 use fe_gpui::EditorView;
 use fe_project::{FinderIndex, PathFilter, SearchOptions, SearchQuery};
 use gpui::{App, AppContext as _, AsyncWindowContext, Entity, Task, Window};
@@ -714,6 +722,108 @@ impl Live {
     }
 }
 
+/// One of the chat's undecided proposals as lane 1's work holds it
+/// ([`ChatProposals::lane_work`]), by the path its changeset names it by.
+pub(crate) enum ChatWork {
+    /// An existing file's, on its buffer.
+    Existing {
+        path: PathBuf,
+        proposal: Rc<RefCell<ProposedChange>>,
+    },
+    /// A new file's text, pending.
+    New { path: PathBuf, text: String },
+}
+
+/// One of the chat's proposals that lane 1's work looks at
+/// ([`ChatProposals::lane_proposals`]), by the path its changeset names it by.
+enum LaneProposal {
+    Existing {
+        path: PathBuf,
+        proposal: Rc<RefCell<ProposedChange>>,
+    },
+    /// A new file's text, and whether it's pending.
+    New {
+        path: PathBuf,
+        text: String,
+        pending: bool,
+    },
+}
+
+/// What of the chat's work lane 1 has settled
+/// ([`ChatProposals::settle_lane_work`]), so it's settled once.
+#[derive(Default)]
+struct Settled {
+    /// The existing files' proposals settled.
+    proposals: Vec<Weak<RefCell<ProposedChange>>>,
+    /// The new files settled, by turn and path.
+    new_files: HashSet<(String, PathBuf)>,
+    /// The accepted work of the reviews let go of, not yet given lane 1.
+    left: Vec<(PathBuf, Counts)>,
+}
+
+impl Settled {
+    /// Whether `proposal` wasn't settled yet; it is now.
+    fn first(&mut self, proposal: &Rc<RefCell<ProposedChange>>) -> bool {
+        self.proposals.retain(|held| held.strong_count() > 0);
+        let target = Rc::downgrade(proposal);
+        if self.proposals.iter().any(|held| held.ptr_eq(&target)) {
+            return false;
+        }
+        self.proposals.push(target);
+        true
+    }
+
+    /// Whether turn `turn`'s new file at `path` wasn't settled yet; it is
+    /// now.
+    fn first_new(&mut self, turn: &str, path: &Path) -> bool {
+        self.new_files.insert((turn.to_owned(), path.to_owned()))
+    }
+
+    /// Keeps `changeset`'s accepted work not yet settled, as it's let go
+    /// of, for lane 1 to settle.
+    fn leaving(&mut self, changeset: &mut Changeset) {
+        let turn = changeset.turn_id().to_owned();
+        for (path, proposal) in existing_entries(changeset) {
+            let counts = crate::lanes::proposal_counts(&proposal.borrow(), None);
+            if counts.accepted > 0 && self.first(&proposal) {
+                self.left.push((path, counts));
+            }
+        }
+        for entry in changeset.files(&mut NoBuffers) {
+            if entry.is_new && entry.counts.accepted > 0 && self.first_new(&turn, &entry.path) {
+                self.left.push((entry.path, entry.counts));
+            }
+        }
+    }
+}
+
+/// Each existing file of `changeset`, with its proposal.
+fn existing_entries(changeset: &mut Changeset) -> Vec<(PathBuf, Rc<RefCell<ProposedChange>>)> {
+    (changeset.files(&mut NoBuffers).into_iter())
+        .filter(|entry| !entry.is_new)
+        .filter_map(|entry| {
+            let (_, proposal) = changeset.proposal(&entry.path)?;
+            Some((entry.path, proposal))
+        })
+        .collect()
+}
+
+/// `changeset`'s existing files' proposals.
+fn existing_proposals(changeset: &mut Changeset) -> Vec<Rc<RefCell<ProposedChange>>> {
+    (existing_entries(changeset).into_iter())
+        .map(|(_, proposal)| proposal)
+        .collect()
+}
+
+/// Whether one of `changeset`'s existing files' proposals has hunks still
+/// to decide, as recorded.
+fn holds_undecided(changeset: &mut Changeset) -> bool {
+    (existing_proposals(changeset).iter()).any(|proposal| {
+        let counts = crate::lanes::proposal_counts(&proposal.borrow(), None);
+        counts.pending + counts.stale > 0
+    })
+}
+
 /// The turn running.
 struct Turn {
     id: String,
@@ -785,6 +895,11 @@ pub(crate) struct ChatProposals {
     kept: HashMap<String, Changeset>,
     /// The panes and tab editors [`watch`] follows, by entity.
     watched: HashMap<gpui::EntityId, gpui::Subscription>,
+    /// What of its work lane 1 has settled.
+    settled: Settled,
+    /// The turns whose changesets it handed in: the reviews that are its,
+    /// shown or given back.
+    handed: HashSet<String>,
 }
 
 impl ChatProposals {
@@ -802,15 +917,27 @@ impl ChatProposals {
     }
 
     /// Keeps each changeset given back whose turn a live proposal is
-    /// still of, and lets go of the rest.
+    /// still of, or that holds a proposal still undecided (one a later
+    /// proposal replaced while a hunk was stale), and lets go of the rest,
+    /// their accepted work kept for lane 1 to settle.
     fn absorb(&mut self) {
         let returned: Vec<Changeset> = self.inbox.borrow_mut().drain(..).collect();
         for changeset in returned {
             self.kept.insert(changeset.turn_id().to_owned(), changeset);
         }
-        let files = &self.files;
-        self.kept
-            .retain(|turn, _| files.values().any(|live| live.turn == *turn));
+        let Self {
+            files,
+            kept,
+            settled,
+            ..
+        } = self;
+        kept.retain(|turn, changeset| {
+            let keep = files.values().any(|live| live.turn == *turn) || holds_undecided(changeset);
+            if !keep {
+                settled.leaving(changeset);
+            }
+            keep
+        });
     }
 
     /// Follows the proposal of `key` to `buffer`, its file reopened, through
@@ -974,6 +1101,7 @@ impl ChatProposals {
                 }
             }
         }
+        self.handed.insert(turn.id);
         self.absorb();
         Some(changeset)
     }
@@ -1047,6 +1175,165 @@ impl ChatProposals {
             .collect();
         keys.sort();
         keys
+    }
+
+    /// The chat's work that lane 1's holds beside the changeset the
+    /// workbench shows (`lanes.rs`): each proposal still undecided that
+    /// `shown`, the chat's changeset if the workbench shows one, doesn't
+    /// hold ([`ChatProposals::lane_proposals`]). Those not yet handed in,
+    /// and those of a review the panel gave back.
+    pub(crate) fn lane_work(&mut self, shown: Option<&mut Changeset>) -> Vec<ChatWork> {
+        (self.lane_proposals(shown).into_iter())
+            .filter_map(|held| match held {
+                LaneProposal::Existing { path, proposal } => {
+                    let counts = crate::lanes::proposal_counts(&proposal.borrow(), None);
+                    (counts.pending + counts.stale > 0)
+                        .then_some(ChatWork::Existing { path, proposal })
+                }
+                LaneProposal::New {
+                    path,
+                    text,
+                    pending: true,
+                    ..
+                } => Some(ChatWork::New { path, text }),
+                LaneProposal::New { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The chat's work that has left lane 1's decided with hunks accepted
+    /// since last asked, each once: a proposal `shown` doesn't hold with
+    /// nothing left to decide, a new file accepted in a review it gave
+    /// back, live or replaced since, and what a review let go of held
+    /// ([`ChatProposals::absorb`]). With the files' counts, for lane 1 to
+    /// settle.
+    pub(crate) fn settle_lane_work(
+        &mut self,
+        shown: Option<&mut Changeset>,
+    ) -> Vec<(PathBuf, Counts)> {
+        let shown_turn = shown.as_deref().map(|shown| shown.turn_id().to_owned());
+        let held = self.lane_proposals(shown);
+        let mut settled = std::mem::take(&mut self.settled.left);
+        for held in held {
+            let LaneProposal::Existing { path, proposal } = held else {
+                continue;
+            };
+            let counts = crate::lanes::proposal_counts(&proposal.borrow(), None);
+            if counts.pending + counts.stale == 0
+                && counts.accepted > 0
+                && self.settled.first(&proposal)
+            {
+                settled.push((path, counts));
+            }
+        }
+        let Self {
+            kept,
+            settled: marks,
+            ..
+        } = self;
+        for (turn, changeset) in kept.iter_mut() {
+            if shown_turn.as_deref() == Some(turn.as_str()) {
+                continue;
+            }
+            for entry in changeset.files(&mut NoBuffers) {
+                if entry.is_new && entry.counts.accepted > 0 && marks.first_new(turn, &entry.path) {
+                    settled.push((entry.path, entry.counts));
+                }
+            }
+        }
+        settled
+    }
+
+    /// Takes everything of the chat's accepted so far as settled, without
+    /// giving it to lane 1: its turn started with nothing pending, so what
+    /// was accepted before no longer chooses between Accepted and
+    /// Rejected. `shown` is the chat's changeset if the workbench shows one.
+    pub(crate) fn forget_settled(&mut self, shown: Option<&mut Changeset>) {
+        self.absorb();
+        let Self { kept, settled, .. } = self;
+        for changeset in kept.values_mut().chain(shown) {
+            settled.leaving(changeset);
+        }
+        settled.left.clear();
+    }
+
+    /// Whether the chat holds work lane 1 counts, as last seen: a proposal
+    /// undecided, or a review given back not yet looked at.
+    pub(crate) fn holds_lane_work(&self) -> bool {
+        self.files.values().any(Live::undecided) || !self.inbox.borrow().is_empty()
+    }
+
+    /// Whether `turn` is one of the chat's turns: one it handed in, or a
+    /// review given back not yet looked at may be.
+    pub(crate) fn has_turn(&self, turn: &str) -> bool {
+        self.handed.contains(turn) || !self.inbox.borrow().is_empty()
+    }
+
+    /// The chat's proposals that lane 1's work looks at beside `shown`, the
+    /// chat's changeset if the workbench shows one, once each: each live
+    /// one, by key, then each a review it gave back still holds that a
+    /// later proposal of its file replaced while a hunk was stale, by turn.
+    /// An existing file's is `shown`'s if it's the same proposal; a new
+    /// file's is if it's `shown`'s turn's, and whether it's pending is read
+    /// again first, as its changeset says ([`ChatProposals::view`]). A new
+    /// file a review gave back that a later proposal replaced is the live
+    /// one's, or superseded.
+    fn lane_proposals(&mut self, mut shown: Option<&mut Changeset>) -> Vec<LaneProposal> {
+        self.absorb();
+        let mut keys: Vec<PathBuf> = self.files.keys().cloned().collect();
+        keys.sort();
+        for key in &keys {
+            self.refresh_new(key, shown.as_deref_mut());
+        }
+        let shown_turn = shown.as_deref().map(|shown| shown.turn_id().to_owned());
+        let mut seen: Vec<Rc<RefCell<ProposedChange>>> = Vec::new();
+        if let Some(shown) = shown {
+            seen.extend(existing_proposals(shown));
+        }
+        let mut first = |proposal: &Rc<RefCell<ProposedChange>>| {
+            let fresh = !seen.iter().any(|held| Rc::ptr_eq(held, proposal));
+            if fresh {
+                seen.push(proposal.clone());
+            }
+            fresh
+        };
+        let mut held = Vec::new();
+        for key in &keys {
+            let live = &self.files[key];
+            match &live.kind {
+                LiveKind::Existing { proposal, .. } => {
+                    if first(proposal) {
+                        held.push(LaneProposal::Existing {
+                            path: live.path.clone(),
+                            proposal: proposal.clone(),
+                        });
+                    }
+                }
+                LiveKind::New { text, pending } => {
+                    if shown_turn.as_deref() != Some(live.turn.as_str()) {
+                        held.push(LaneProposal::New {
+                            path: live.path.clone(),
+                            text: text.clone(),
+                            pending: *pending,
+                        });
+                    }
+                }
+            }
+        }
+        let mut turns: Vec<String> = (self.kept.keys())
+            .filter(|turn| shown_turn.as_deref() != Some(turn.as_str()))
+            .cloned()
+            .collect();
+        turns.sort();
+        for turn in turns {
+            let changeset = self.kept.get_mut(&turn).expect("listed above");
+            for (path, proposal) in existing_entries(changeset) {
+                if first(&proposal) {
+                    held.push(LaneProposal::Existing { path, proposal });
+                }
+            }
+        }
+        held
     }
 
     /// The live proposal on the file at `key`, if it's on a buffer.
@@ -1859,7 +2146,12 @@ pub(crate) fn propose_edit(
                 )?;
                 if proposed.shown_changed {
                     workbench.sync_ai_changes(cx);
+                } else {
+                    // Lane 1 counts it, though it's not handed in yet.
+                    workbench.sync_lanes(cx);
                 }
+                // And records it, its count changed or not.
+                workbench.lanes.update(cx, |_, cx| cx.notify());
                 Ok::<_, String>(proposed)
             })?;
             Ok(proposed_text(&input.path, &proposed))

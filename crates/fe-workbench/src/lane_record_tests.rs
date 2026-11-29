@@ -4,20 +4,23 @@
 //! now.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions, TryLockError},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::{Duration, UNIX_EPOCH},
 };
 
 use fe_buffer::{Buffer, HunkStatus, Origin};
+use fe_chat::{ProposeEditInput, ProposedEdit};
 use fe_editor::{
     Changeset,
-    lane::{Backing, Lane, LaneId, LaneKind, LaneState},
+    lane::{Backing, Lane, LaneEvent, LaneId, LaneKind, LaneState},
     lane_project,
 };
-use gpui::{AnyWindowHandle, Entity, TestAppContext, VisualTestContext};
+use gpui::{AnyWindowHandle, App, Entity, Task, TestAppContext, VisualTestContext, Window};
 
 use super::{
     FileNow, LOCK, LaneOwners, LanePatch, LaneRecord, LaneStateDir, OwnedBy, PATCH, PatchChange,
@@ -26,7 +29,8 @@ use super::{
 };
 use crate::{
     Launch, Workbench,
-    lanes::{LaneStore, Tally, chat_lane},
+    agent_tools::{self, ChatProposals},
+    lanes::{LaneStore, LaneSummary, Tally, chat_lane, lanes_tests::editor_of},
     tests::{open, open_root},
 };
 
@@ -38,6 +42,14 @@ fn origin() -> Origin {
     Origin::Ai {
         agent: AGENT.into(),
         session: "s1".into(),
+    }
+}
+
+/// The API chat's.
+fn chat_origin() -> Origin {
+    Origin::Ai {
+        agent: "fastedit.chat".into(),
+        session: "chat".into(),
     }
 }
 
@@ -1368,4 +1380,763 @@ fn a_root_left_before_the_worker_answered_keeps_lane_1s_pending_work(cx: &mut Te
     assert!(!lock_held(&first_dir));
     assert!(lock_held(&second_dir));
     assert_eq!(store(&a, a_cx, |store| store.lanes().len()), 1);
+}
+
+// --- The API chat's own work --------------------------------------------------
+
+/// Opens the window's chat, and gives its proposals, as its tool loop
+/// keeps them and gave them to lane 1.
+fn chat_proposals(
+    workbench: &Entity<Workbench>,
+    cx: &mut VisualTestContext,
+) -> Rc<RefCell<ChatProposals>> {
+    cx.update(|window, cx| workbench.update(cx, |workbench, cx| workbench.open_chat(window, cx)));
+    draw(cx);
+    store(workbench, cx, LaneStore::chat_proposals).expect("the chat's")
+}
+
+/// Runs `start`'s task, one of the chat's tools, to its end.
+fn finish<T: 'static>(
+    cx: &mut VisualTestContext,
+    start: impl FnOnce(&mut Window, &mut App) -> Task<T>,
+) -> T {
+    let slot: Rc<RefCell<Option<T>>> = Rc::default();
+    cx.update(|window, cx| {
+        let task = start(window, cx);
+        let slot = slot.clone();
+        cx.spawn(async move |_| *slot.borrow_mut() = Some(task.await))
+            .detach();
+    });
+    draw(cx);
+    slot.borrow_mut().take().expect("the tool finished")
+}
+
+/// The chat's `propose_edit` of `old_text` to `new_text` in `path`, in
+/// the turn running.
+fn chat_propose(
+    workbench: &Entity<Workbench>,
+    proposals: &Rc<RefCell<ChatProposals>>,
+    path: &str,
+    (old_text, new_text): (&str, &str),
+    cx: &mut VisualTestContext,
+) {
+    let input = ProposeEditInput {
+        path: path.to_owned(),
+        edits: vec![ProposedEdit {
+            old_text: old_text.to_owned(),
+            new_text: new_text.to_owned(),
+        }],
+    };
+    let proposed = finish(cx, |window, cx| {
+        agent_tools::propose_edit(workbench, proposals, input, window, cx)
+    });
+    proposed.expect("proposed");
+}
+
+/// A folder of `notes.txt` and `other.txt`, text files only, so no
+/// language server starts once it's trusted.
+fn text_project() -> tempfile::TempDir {
+    let temp = dunce::canonicalize(std::env::temp_dir()).unwrap();
+    let dir = tempfile::tempdir_in(temp).unwrap();
+    fs::write(dir.path().join("notes.txt"), "one\ntwo\n").unwrap();
+    fs::write(dir.path().join("other.txt"), "other\n").unwrap();
+    dir
+}
+
+fn chat_pending(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> usize {
+    store(workbench, cx, |store| {
+        store.lane(chat_lane()).unwrap().pending
+    })
+}
+
+/// Lane 1's restored work, by path.
+fn chat_detached(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<PatchFile> {
+    let mut files = store(workbench, cx, |store| store.detached(chat_lane()).to_vec());
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
+}
+
+/// `notes.txt`'s restored hunks, over its text: `two` made `TWO`, pending.
+fn assert_notes_restored(file: &PatchFile, root: &Path) {
+    assert_notes_made(file, root, "TWO\n");
+}
+
+/// `notes.txt`'s restored hunks, over its text: `two` made `made`, pending.
+fn assert_notes_made(file: &PatchFile, root: &Path, made: &str) {
+    assert_eq!(file.path, root.join("notes.txt"));
+    let buffer = Buffer::new("one\ntwo\n");
+    let proposal = file.change.restore(buffer.current(), origin()).unwrap();
+    let hunks: Vec<(HunkStatus, String, String)> = (proposal.hunks(buffer.current()).into_iter())
+        .map(|hunk| {
+            (
+                hunk.status,
+                hunk.old_text.to_string(),
+                hunk.new_text.to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        hunks,
+        vec![(HunkStatus::Pending, "two\n".to_owned(), made.to_owned())]
+    );
+}
+
+/// Ends the chat's turn and hands its changeset to the workbench, as the
+/// loop does.
+fn hand_in(
+    workbench: &Entity<Workbench>,
+    proposals: &Rc<RefCell<ChatProposals>>,
+    cx: &mut VisualTestContext,
+) {
+    let handed_in = finish(cx, |window, cx| {
+        agent_tools::end_turn(workbench, proposals, window, cx)
+    });
+    assert!(handed_in);
+}
+
+/// The turn the AI Changes panel shows, by id.
+fn shown_turn(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Option<String> {
+    workbench.read_with(cx, |workbench, _| {
+        (workbench.ai_changes.as_ref()).map(|state| state.changeset.turn_id().to_owned())
+    })
+}
+
+/// A refactor preview of an edit to `other.txt`, under `root`, takes the AI
+/// Changes panel, asked for in `notes.txt`'s editor.
+fn preview(workbench: &Entity<Workbench>, root: &Path, cx: &mut VisualTestContext) {
+    let source = editor_of(workbench, &root.join("notes.txt"), cx)
+        .read_with(cx, |editor, _| editor.model().buffer().id());
+    let edit = lsp_types::TextEdit {
+        range: lsp_types::Range::default(),
+        new_text: "// c\n".into(),
+    };
+    let edits = vec![fe_lsp::FileEdits::closed(
+        root.join("other.txt"),
+        vec![edit],
+        fe_lsp::PositionEncoding::Utf16,
+    )];
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.preview_file_edits("Rename", source, edits, window, cx)
+        })
+    })
+    .expect("previewed");
+    draw(cx);
+    assert_eq!(shown_turn(workbench, cx).as_deref(), Some("Rename"));
+}
+
+/// Lane 1 as the panels list it.
+fn chat_summary(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> LaneSummary {
+    (store(workbench, cx, LaneStore::summaries).into_iter())
+        .find(|summary| summary.id == chat_lane())
+        .unwrap()
+}
+
+/// Whether lane 1 wrote `path`.
+fn chat_wrote(workbench: &Entity<Workbench>, path: &Path, cx: &mut VisualTestContext) -> bool {
+    store(workbench, cx, |store| {
+        (store.written_files().get(path)).is_some_and(|lanes| lanes.contains(&chat_lane()))
+    })
+}
+
+/// Starts a new chat in `workbench`'s chat panel, by its New Chat button.
+fn new_chat(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) {
+    let chat = |cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, cx| {
+            let panel = workbench.dock().read(cx).chat().cloned().expect("a chat");
+            panel.read(cx).view().read(cx).conversation().id
+        })
+    };
+    let before = chat(cx);
+    cx.update(|window, cx| workbench.update(cx, |workbench, cx| workbench.open_chat(window, cx)));
+    draw(cx);
+    let button = cx.debug_bounds("chat-new").expect("drawn");
+    cx.simulate_click(button.center(), Default::default());
+    draw(cx);
+    assert_ne!(chat(cx), before, "a new chat");
+}
+
+/// The hunk of the chat's proposal of `path`, at `at`.
+fn chat_hunk(
+    proposals: &Rc<RefCell<ChatProposals>>,
+    editor: &Entity<fe_gpui::EditorView>,
+    path: &Path,
+    at: usize,
+    cx: &mut VisualTestContext,
+) -> fe_buffer::HunkId {
+    let proposal = proposals.borrow().proposal(path).expect("a proposal");
+    editor.read_with(cx, |editor, _| {
+        proposal.borrow().hunks(editor.model().buffer().current())[at].id
+    })
+}
+
+#[gpui::test]
+fn a_restart_during_a_tool_turn_brings_back_a_proposal_not_yet_handed_in(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    let root = text_project();
+    let dir = record_dir(state.path(), root.path());
+    setup(cx, state.path(), root.path());
+    let mut app = cx.clone();
+    let mut b_app = cx.clone();
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+
+    // The chat's turn proposes an edit, not yet handed in: nothing shows it
+    // in the AI Changes panel, but lane 1 counts and records it.
+    let proposals = chat_proposals(&a, a_cx);
+    proposals.borrow_mut().begin_turn("chat:0", chat_origin());
+    chat_propose(&a, &proposals, "notes.txt", ("two", "TWO"), a_cx);
+    assert!(a.read_with(a_cx, |workbench, _| workbench.ai_changes.is_none()));
+    assert_eq!(chat_pending(&a, a_cx), 1);
+    let record = on_disk(&dir);
+    let files = &record.patches[&chat_lane()].files;
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_notes_restored(&files[0], root.path());
+
+    // A restart: it comes back as lane 1's pending work.
+    close(a, a_cx, &mut app);
+    let (b, b_cx) = open_root(&mut b_app, root.path());
+    draw(b_cx);
+    let detached = chat_detached(&b, b_cx);
+    assert_eq!(detached.len(), 1, "{detached:?}");
+    assert_notes_restored(&detached[0], root.path());
+    assert_eq!(chat_pending(&b, b_cx), 1);
+}
+
+#[gpui::test]
+fn a_refactor_preview_over_a_chat_review_keeps_lane_1s_count_and_a_restart_brings_it_back_once(
+    cx: &mut TestAppContext,
+) {
+    let state = tempfile::tempdir().unwrap();
+    let root = text_project();
+    let dir = record_dir(state.path(), root.path());
+    let new = root.path().join("new.txt");
+    setup(cx, state.path(), root.path());
+    let mut app = cx.clone();
+    let mut b_app = cx.clone();
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+
+    // The chat's turn proposes an edit and a new file, and hands them in:
+    // the AI Changes panel shows them, counted and recorded once.
+    let proposals = chat_proposals(&a, a_cx);
+    proposals.borrow_mut().begin_turn("chat:0", chat_origin());
+    chat_propose(&a, &proposals, "notes.txt", ("two", "TWO"), a_cx);
+    chat_propose(&a, &proposals, "new.txt", ("", "fresh\n"), a_cx);
+    hand_in(&a, &proposals, a_cx);
+    assert_eq!(shown_turn(&a, a_cx).as_deref(), Some("chat:0"));
+    assert_eq!(chat_pending(&a, a_cx), 2);
+    assert_eq!(on_disk(&dir).patches[&chat_lane()].files.len(), 2);
+
+    // A refactor preview takes the panel, and the chat's review goes back
+    // to it: lane 1 still counts both.
+    let notes = root.path().join("notes.txt");
+    preview(&a, root.path(), a_cx);
+    assert_eq!(chat_pending(&a, a_cx), 2);
+    let summary = chat_summary(&a, a_cx);
+    let files: Vec<&Path> = summary
+        .files
+        .iter()
+        .map(|(path, _)| path.as_path())
+        .collect();
+    // The chat's own work, by path.
+    assert_eq!(files, [new.as_path(), notes.as_path()]);
+
+    // The record has each once, and a restart brings both back once.
+    let new_file = PatchFile {
+        path: new,
+        change: PatchChange::New {
+            text: "fresh\n".to_owned(),
+            stale: false,
+        },
+    };
+    let mut recorded = on_disk(&dir).patches[&chat_lane()].files.clone();
+    recorded.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    assert_eq!(recorded[0], new_file);
+    assert_notes_restored(&recorded[1], root.path());
+    close(a, a_cx, &mut app);
+    let (b, b_cx) = open_root(&mut b_app, root.path());
+    draw(b_cx);
+    let detached = chat_detached(&b, b_cx);
+    assert_eq!(detached.len(), 2, "{detached:?}");
+    assert_eq!(detached[0], new_file);
+    assert_notes_restored(&detached[1], root.path());
+    assert_eq!(chat_pending(&b, b_cx), 2);
+}
+
+#[gpui::test]
+fn coming_back_to_a_root_before_the_worker_answered_owns_it_again(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    let (first, second) = (project(), project());
+    let (first_dir, second_dir) = (
+        record_dir(state.path(), first.path()),
+        record_dir(state.path(), second.path()),
+    );
+    let deletion = PatchFile {
+        path: first.path().join("src/lib.go"),
+        change: PatchChange::Deleted {
+            expected: LIB.to_owned(),
+            stale: false,
+        },
+    };
+    write_record(&first_dir, &record_with(vec![deletion.clone()])).unwrap();
+    setup(cx, state.path(), first.path());
+    cx.update(|cx| kiln_shell::trust::decide(second.path(), true, cx));
+
+    // First, second and first again, the worker answering for neither.
+    let (a, a_cx) = open_root(cx, first.path());
+    a_cx.run_until_parked();
+    set_root(&a, second.path(), a_cx);
+    a_cx.run_until_parked();
+    set_root(&a, first.path(), a_cx);
+    draw(a_cx);
+
+    // Once it answers, the window owns the first root again, with its
+    // record's work restored; the second's lock is given back.
+    assert!(!store(&a, a_cx, LaneStore::is_local));
+    assert!(lock_held(&first_dir));
+    assert!(!lock_held(&second_dir));
+    assert_eq!(
+        store(&a, a_cx, |store| store.detached(two()).to_vec()),
+        vec![deletion.clone()]
+    );
+
+    // It opens lanes, and writes them.
+    let opened = open_lane(&a, "s5", a_cx).unwrap();
+    draw(a_cx);
+    let record = on_disk(&first_dir);
+    assert!(record.lanes.iter().any(|lane| lane.id == opened));
+    assert_eq!(record.patches[&two()].files, vec![deletion]);
+}
+
+// --- The API chat's own work, as it changes ---------------------------------------
+
+#[gpui::test]
+fn a_proposal_revised_with_its_count_unchanged_is_recorded_as_revised(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    let root = text_project();
+    let dir = record_dir(state.path(), root.path());
+    setup(cx, state.path(), root.path());
+    let mut app = cx.clone();
+    let mut b_app = cx.clone();
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+
+    // An edit and a new file, recorded; then both revised in the same
+    // turn, still one hunk each.
+    let proposals = chat_proposals(&a, a_cx);
+    proposals.borrow_mut().begin_turn("chat:0", chat_origin());
+    chat_propose(&a, &proposals, "notes.txt", ("two", "TWO"), a_cx);
+    chat_propose(&a, &proposals, "new.txt", ("", "fresh\n"), a_cx);
+    assert_eq!(on_disk(&dir).patches[&chat_lane()].files.len(), 2);
+    chat_propose(&a, &proposals, "notes.txt", ("TWO", "Two"), a_cx);
+    chat_propose(&a, &proposals, "new.txt", ("", "fresher\n"), a_cx);
+    assert_eq!(chat_pending(&a, a_cx), 2);
+
+    // A restart brings back the revisions.
+    close(a, a_cx, &mut app);
+    let (b, b_cx) = open_root(&mut b_app, root.path());
+    draw(b_cx);
+    let detached = chat_detached(&b, b_cx);
+    assert_eq!(detached.len(), 2, "{detached:?}");
+    assert_eq!(
+        detached[0],
+        PatchFile {
+            path: root.path().join("new.txt"),
+            change: PatchChange::New {
+                text: "fresher\n".to_owned(),
+                stale: false,
+            },
+        }
+    );
+    assert_notes_made(&detached[1], root.path(), "Two\n");
+}
+
+/// A chat's review handed in, then the chat replaced by a new one, before
+/// or after a refactor preview takes the panel: the old chat's work stays
+/// lane 1's, counted, recorded and restored.
+fn a_replaced_chats_review_stays_lane_1s(preview_first: bool, cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    let root = text_project();
+    setup(cx, state.path(), root.path());
+    let mut app = cx.clone();
+    let mut b_app = cx.clone();
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+    let proposals = chat_proposals(&a, a_cx);
+    proposals.borrow_mut().begin_turn("chat:0", chat_origin());
+    chat_propose(&a, &proposals, "notes.txt", ("two", "TWO"), a_cx);
+    chat_propose(&a, &proposals, "new.txt", ("", "fresh\n"), a_cx);
+    hand_in(&a, &proposals, a_cx);
+    // Only the chat and lane 1 hold its proposals now.
+    drop(proposals);
+
+    if preview_first {
+        preview(&a, root.path(), a_cx);
+        new_chat(&a, a_cx);
+    } else {
+        new_chat(&a, a_cx);
+        assert_eq!(shown_turn(&a, a_cx).as_deref(), Some("chat:0"));
+        assert_eq!(chat_pending(&a, a_cx), 2);
+        preview(&a, root.path(), a_cx);
+    }
+    // Counted and recorded again, as the next lane event would.
+    a.update(a_cx, |workbench, cx| {
+        workbench.sync_lanes(cx);
+        workbench.save_lanes(cx);
+    });
+    draw(a_cx);
+    assert_eq!(chat_pending(&a, a_cx), 2);
+    let summary = chat_summary(&a, a_cx);
+    assert_eq!(summary.files.len(), 2, "{:?}", summary.files);
+
+    close(a, a_cx, &mut app);
+    let (b, b_cx) = open_root(&mut b_app, root.path());
+    draw(b_cx);
+    let detached = chat_detached(&b, b_cx);
+    assert_eq!(detached.len(), 2, "{detached:?}");
+    assert_eq!(detached[0].path, root.path().join("new.txt"));
+    assert_notes_restored(&detached[1], root.path());
+    assert_eq!(chat_pending(&b, b_cx), 2);
+}
+
+#[gpui::test]
+fn a_chat_replaced_while_its_review_shows_keeps_it_lane_1s_after_a_preview(
+    cx: &mut TestAppContext,
+) {
+    a_replaced_chats_review_stays_lane_1s(false, cx);
+}
+
+#[gpui::test]
+fn a_chat_replaced_after_a_preview_took_its_review_keeps_it_lane_1s(cx: &mut TestAppContext) {
+    a_replaced_chats_review_stays_lane_1s(true, cx);
+}
+
+#[gpui::test]
+fn a_stale_hunk_a_later_proposal_left_stays_lane_1s_conflict(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    let root = text_project();
+    let notes = root.path().join("notes.txt");
+    setup(cx, state.path(), root.path());
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+
+    // Notes and other handed in, their review given back.
+    let proposals = chat_proposals(&a, a_cx);
+    proposals.borrow_mut().begin_turn("chat:0", chat_origin());
+    chat_propose(&a, &proposals, "notes.txt", ("two", "TWO"), a_cx);
+    chat_propose(&a, &proposals, "other.txt", ("other", "OTHER"), a_cx);
+    hand_in(&a, &proposals, a_cx);
+    preview(&a, root.path(), a_cx);
+
+    // The user edits under notes' hunk, which goes stale, and a later turn
+    // proposes to notes again: the stale hunk isn't superseded.
+    editor_of(&a, &notes, a_cx).update(a_cx, |editor, cx| {
+        editor
+            .model_mut()
+            .buffer_mut()
+            .edit([(4..7, "zwei")], Origin::User);
+        cx.notify();
+    });
+    draw(a_cx);
+    assert_eq!(chat_summary(&a, a_cx).conflicts, 1);
+    proposals.borrow_mut().begin_turn("chat:1", chat_origin());
+    chat_propose(&a, &proposals, "notes.txt", ("one", "ONE"), a_cx);
+    let summary = chat_summary(&a, a_cx);
+    assert_eq!(summary.conflicts, 1, "{:?}", summary.files);
+    let notes_counts = (summary.files.iter())
+        .find(|(path, _)| *path == notes)
+        .map(|(_, counts)| (counts.pending, counts.stale));
+    assert_eq!(notes_counts, Some((1, 1)));
+}
+
+#[gpui::test]
+fn accepting_the_last_hunk_after_a_preview_took_the_review_settles_it(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    let root = text_project();
+    let notes = root.path().join("notes.txt");
+    setup(cx, state.path(), root.path());
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+    let proposals = chat_proposals(&a, a_cx);
+    proposals.borrow_mut().begin_turn("chat:0", chat_origin());
+    chat_propose(&a, &proposals, "notes.txt", ("two", "TWO"), a_cx);
+    hand_in(&a, &proposals, a_cx);
+    preview(&a, root.path(), a_cx);
+
+    let editor = editor_of(&a, &notes, a_cx);
+    let hunk = chat_hunk(&proposals, &editor, &notes, 0, a_cx);
+    editor.update(a_cx, |editor, cx| editor.accept_hunk(hunk, cx).unwrap());
+    draw(a_cx);
+    let lane = store(&a, a_cx, |store| store.lane(chat_lane()).cloned()).unwrap();
+    assert_eq!((lane.state, lane.pending), (LaneState::Accepted, 0));
+    assert!(chat_wrote(&a, &notes, a_cx));
+}
+
+#[gpui::test]
+fn a_partly_accepted_proposal_rejected_after_a_preview_is_still_accepted(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    let root = text_project();
+    let list = root.path().join("list.txt");
+    fs::write(&list, "a\nb\nc\nd\ne\n").unwrap();
+    setup(cx, state.path(), root.path());
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+    let proposals = chat_proposals(&a, a_cx);
+    proposals.borrow_mut().begin_turn("chat:0", chat_origin());
+    chat_propose(&a, &proposals, "notes.txt", ("two", "TWO"), a_cx);
+    chat_propose(&a, &proposals, "list.txt", ("a\n", "A\n"), a_cx);
+    chat_propose(&a, &proposals, "list.txt", ("e\n", "E\n"), a_cx);
+    hand_in(&a, &proposals, a_cx);
+    let editor = editor_of(&a, &list, a_cx);
+    let first = chat_hunk(&proposals, &editor, &list, 0, a_cx);
+    editor.update(a_cx, |editor, cx| editor.accept_hunk(first, cx).unwrap());
+    draw(a_cx);
+
+    // The preview takes the review; then the rest is rejected.
+    preview(&a, root.path(), a_cx);
+    let notes = root.path().join("notes.txt");
+    let notes_editor = editor_of(&a, &notes, a_cx);
+    let rest = [
+        (
+            editor.clone(),
+            chat_hunk(&proposals, &editor, &list, 1, a_cx),
+        ),
+        (
+            notes_editor.clone(),
+            chat_hunk(&proposals, &notes_editor, &notes, 0, a_cx),
+        ),
+    ];
+    for (editor, hunk) in rest {
+        editor.update(a_cx, |editor, cx| editor.reject_hunk(hunk, cx).unwrap());
+    }
+    draw(a_cx);
+    let lane = store(&a, a_cx, |store| store.lane(chat_lane()).cloned()).unwrap();
+    assert_eq!((lane.state, lane.pending), (LaneState::Accepted, 0));
+    assert!(chat_wrote(&a, &list, a_cx));
+    assert!(!chat_wrote(&a, &notes, a_cx));
+}
+
+#[gpui::test]
+fn a_new_file_accepted_before_a_preview_took_its_review_is_written(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    let root = text_project();
+    let new = root.path().join("new.txt");
+    setup(cx, state.path(), root.path());
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+    let proposals = chat_proposals(&a, a_cx);
+    proposals.borrow_mut().begin_turn("chat:0", chat_origin());
+    chat_propose(&a, &proposals, "new.txt", ("", "fresh\n"), a_cx);
+    // The preview is asked for in notes' editor.
+    chat_propose(&a, &proposals, "notes.txt", ("two", "TWO"), a_cx);
+    hand_in(&a, &proposals, a_cx);
+    a_cx.update(|window, cx| {
+        a.update(cx, |workbench, cx| {
+            workbench.run_ai_changes_op(crate::ai_changes_panel::AiChangesOp::AcceptAll, window, cx)
+        })
+    });
+    draw(a_cx);
+    assert!(chat_wrote(&a, &new, a_cx), "as its review shows it");
+
+    preview(&a, root.path(), a_cx);
+    let lane = store(&a, a_cx, |store| store.lane(chat_lane()).cloned()).unwrap();
+    assert_eq!((lane.state, lane.pending), (LaneState::Accepted, 0));
+    assert!(chat_wrote(&a, &new, a_cx));
+}
+
+#[gpui::test]
+fn a_user_edit_under_a_proposal_not_handed_in_counts_its_conflict_at_once(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    let root = text_project();
+    let notes = root.path().join("notes.txt");
+    setup(cx, state.path(), root.path());
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+    let proposals = chat_proposals(&a, a_cx);
+    proposals.borrow_mut().begin_turn("chat:0", chat_origin());
+    chat_propose(&a, &proposals, "notes.txt", ("two", "TWO"), a_cx);
+    assert_eq!(chat_summary(&a, a_cx).conflicts, 0);
+
+    editor_of(&a, &notes, a_cx).update(a_cx, |editor, cx| {
+        editor
+            .model_mut()
+            .buffer_mut()
+            .edit([(4..7, "zwei")], Origin::User);
+        cx.notify();
+    });
+    a_cx.run_until_parked();
+    assert_eq!(chat_summary(&a, a_cx).conflicts, 1);
+}
+
+#[gpui::test]
+fn a_replaced_chats_stale_review_its_file_no_longer_proposed_to_stays_lane_1s(
+    cx: &mut TestAppContext,
+) {
+    let state = tempfile::tempdir().unwrap();
+    let root = text_project();
+    let notes = root.path().join("notes.txt");
+    setup(cx, state.path(), root.path());
+    let mut app = cx.clone();
+    let mut b_app = cx.clone();
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+    let proposals = chat_proposals(&a, a_cx);
+    proposals.borrow_mut().begin_turn("chat:0", chat_origin());
+    chat_propose(&a, &proposals, "notes.txt", ("two", "TWO"), a_cx);
+    hand_in(&a, &proposals, a_cx);
+
+    // Its hunk goes stale, and a later turn proposes the file's text as it
+    // is: no proposal takes its place, and the review shown keeps it.
+    editor_of(&a, &notes, a_cx).update(a_cx, |editor, cx| {
+        editor
+            .model_mut()
+            .buffer_mut()
+            .edit([(4..7, "zwei")], Origin::User);
+        cx.notify();
+    });
+    draw(a_cx);
+    proposals.borrow_mut().begin_turn("chat:1", chat_origin());
+    chat_propose(&a, &proposals, "notes.txt", ("zwei", "zwei"), a_cx);
+    assert!(proposals.borrow().proposal(&notes).is_none());
+    drop(proposals);
+
+    // The chat replaced, then a preview takes the review: still lane 1's.
+    let recount = |cx: &mut VisualTestContext| {
+        a.update(cx, |workbench, cx| {
+            workbench.sync_lanes(cx);
+            workbench.save_lanes(cx);
+        });
+        draw(cx);
+    };
+    new_chat(&a, a_cx);
+    recount(a_cx);
+    preview(&a, root.path(), a_cx);
+    recount(a_cx);
+    let summary = chat_summary(&a, a_cx);
+    assert_eq!((summary.pending, summary.conflicts), (1, 1));
+
+    close(a, a_cx, &mut app);
+    let (b, b_cx) = open_root(&mut b_app, root.path());
+    draw(b_cx);
+    let detached = chat_detached(&b, b_cx);
+    assert_eq!(detached.len(), 1, "{detached:?}");
+    assert_eq!(detached[0].path, notes);
+}
+
+#[gpui::test]
+fn a_new_file_accepted_then_proposed_to_again_is_written_once_its_review_is_given_back(
+    cx: &mut TestAppContext,
+) {
+    let state = tempfile::tempdir().unwrap();
+    let root = text_project();
+    let new = root.path().join("new.txt");
+    setup(cx, state.path(), root.path());
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+    let proposals = chat_proposals(&a, a_cx);
+    proposals.borrow_mut().begin_turn("chat:0", chat_origin());
+    chat_propose(&a, &proposals, "new.txt", ("", "fresh\n"), a_cx);
+    chat_propose(&a, &proposals, "notes.txt", ("two", "TWO"), a_cx);
+    hand_in(&a, &proposals, a_cx);
+    a_cx.update(|window, cx| {
+        a.update(cx, |workbench, cx| {
+            workbench.run_ai_changes_op(crate::ai_changes_panel::AiChangesOp::AcceptAll, window, cx)
+        })
+    });
+    draw(a_cx);
+
+    // A later turn edits the new file, and a preview takes the review
+    // before that turn's is handed in.
+    proposals.borrow_mut().begin_turn("chat:1", chat_origin());
+    chat_propose(&a, &proposals, "new.txt", ("fresh", "FRESH"), a_cx);
+    preview(&a, root.path(), a_cx);
+    assert!(chat_wrote(&a, &new, a_cx));
+}
+
+/// Lane 1's state once a chat turn is decided in full and accepted, then
+/// a fresh turn (`second`, proposing `edit` to `path`) is handed in and
+/// rejected: Rejected, whatever the first turn accepted.
+fn a_fresh_turn_rejected_is_rejected(
+    first: &[(&str, (&str, &str))],
+    second: (&str, (&str, &str)),
+    cx: &mut TestAppContext,
+) {
+    let state = tempfile::tempdir().unwrap();
+    let root = text_project();
+    fs::write(root.path().join("list.txt"), "a\nb\n").unwrap();
+    setup(cx, state.path(), root.path());
+    let (a, a_cx) = open_root(cx, root.path());
+    draw(a_cx);
+    let chat = chat_lane();
+    let turn = |event: LaneEvent, cx: &mut VisualTestContext| {
+        a.update(cx, |workbench, cx| workbench.lane_turn(chat, event, cx));
+        draw(cx);
+    };
+    let decide_all = |op, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            a.update(cx, |workbench, cx| {
+                workbench.run_ai_changes_op(op, window, cx)
+            })
+        });
+        draw(cx);
+    };
+    let state_of = |cx: &mut VisualTestContext| {
+        store(&a, cx, |store| store.lane(chat).map(|lane| lane.state)).unwrap()
+    };
+    let proposals = chat_proposals(&a, a_cx);
+
+    turn(LaneEvent::TurnStarted, a_cx);
+    proposals.borrow_mut().begin_turn("chat:0", chat_origin());
+    for (path, edit) in first {
+        chat_propose(&a, &proposals, path, *edit, a_cx);
+    }
+    hand_in(&a, &proposals, a_cx);
+    turn(LaneEvent::TurnEnded, a_cx);
+    decide_all(crate::ai_changes_panel::AiChangesOp::AcceptAll, a_cx);
+    assert_eq!(state_of(a_cx), LaneState::Accepted);
+
+    turn(LaneEvent::TurnStarted, a_cx);
+    proposals.borrow_mut().begin_turn("chat:1", chat_origin());
+    chat_propose(&a, &proposals, second.0, second.1, a_cx);
+    hand_in(&a, &proposals, a_cx);
+    turn(LaneEvent::TurnEnded, a_cx);
+    assert_eq!(shown_turn(&a, a_cx).as_deref(), Some("chat:1"));
+    decide_all(crate::ai_changes_panel::AiChangesOp::RejectAll, a_cx);
+    assert_eq!(state_of(a_cx), LaneState::Rejected);
+}
+
+#[gpui::test]
+fn a_fresh_turn_rejected_after_an_accepted_review_kept_by_its_live_files_is_rejected(
+    cx: &mut TestAppContext,
+) {
+    a_fresh_turn_rejected_is_rejected(
+        &[
+            ("notes.txt", ("two", "TWO")),
+            ("other.txt", ("other", "OTHER")),
+        ],
+        ("list.txt", ("a", "A")),
+        cx,
+    );
+}
+
+#[gpui::test]
+fn a_fresh_turn_rejected_after_an_accepted_review_let_go_of_is_rejected(cx: &mut TestAppContext) {
+    // The second turn's proposal takes the first's file: its review, given
+    // back, is let go of.
+    a_fresh_turn_rejected_is_rejected(
+        &[("notes.txt", ("two", "TWO"))],
+        ("notes.txt", ("TWO", "Two")),
+        cx,
+    );
+}
+
+#[gpui::test]
+fn a_fresh_turn_rejected_after_an_accepted_new_file_is_rejected(cx: &mut TestAppContext) {
+    a_fresh_turn_rejected_is_rejected(
+        &[("new.txt", ("", "fresh\n"))],
+        ("list.txt", ("a", "A")),
+        cx,
+    );
 }

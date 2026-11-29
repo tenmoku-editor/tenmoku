@@ -16,6 +16,12 @@
 //!   refactor preview taking the panel, which is no lane's.
 //! - **Apply's proposals**, loose ([`LaneStore::adopt`]), each held by its
 //!   editor too.
+//! - **The API chats' own proposals** the shown turn doesn't hold
+//!   (`Workbench::chat_work`): a tool turn's not yet handed in, and those
+//!   of a review the panel gave back to the chat, read from its
+//!   `ChatProposals` ([`LaneStore::follow_chat`]) each time they're counted
+//!   or recorded. A chat replaced is held until nothing of it is left to
+//!   decide; what left its work accepted is settled once.
 //!
 //! Review ([`Workbench::review_lane`]) shows the first of that work it can:
 //! work whose tab was closed is followed to its file opened again, and work
@@ -59,6 +65,7 @@ use kiln_l10n::tr;
 
 use crate::{
     Workbench,
+    agent_tools::{ChatProposals, ChatWork},
     ai_changes_buffers::{Made, with_editors},
     ai_changes_panel::{AiChanges, Returned},
     dock::DockOp,
@@ -237,7 +244,10 @@ fn resolved(entries: &[FileEntry]) -> bool {
 
 /// `proposal`'s counts: read against `buffer` if it's at hand, so a hunk
 /// gone stale counts so, else as last recorded.
-fn proposal_counts(proposal: &ProposedChange, buffer: Option<&mut fe_buffer::Buffer>) -> Counts {
+pub(crate) fn proposal_counts(
+    proposal: &ProposedChange,
+    buffer: Option<&mut fe_buffer::Buffer>,
+) -> Counts {
     if let Some(buffer) = buffer {
         let mut counts = Counts::default();
         for hunk in proposal.hunks(buffer.current()) {
@@ -302,6 +312,11 @@ pub(crate) struct LaneStore {
     /// Roots left while the worker was still taking their lock and reading
     /// their record, each kept until it answers.
     departing: Vec<Departing>,
+    /// The API chats' proposals, the current chat's last: lane 1's work
+    /// holds those the AI Changes panel doesn't ([`Workbench::chat_work`]).
+    /// A chat replaced stays until nothing of it is left to decide, settle
+    /// or show.
+    chats: Vec<Rc<RefCell<ChatProposals>>>,
 }
 
 /// A root left with its lock and record not yet answered: its claim, and
@@ -423,6 +438,7 @@ impl LaneStore {
             window: None,
             loads: 0,
             departing: Vec::new(),
+            chats: Vec::new(),
         }
     }
 
@@ -649,9 +665,11 @@ impl LaneStore {
         work.written.extend(tally.written);
     }
 
-    /// Whether any lane holds work outside the panel.
+    /// Whether any lane holds work outside the panel, the API chats' own
+    /// too.
     pub(crate) fn has_work(&self) -> bool {
         self.work.values().any(|work| !work.is_empty())
+            || (self.chats.iter()).any(|chat| chat.borrow().holds_lane_work())
     }
 
     /// Lane `id`'s count `tally`, moving its state: its last hunk decided,
@@ -1013,7 +1031,10 @@ impl LaneStore {
     /// kept from when it was left are merged, as the live side, into the
     /// record read, and saved under the old claim, which is then given
     /// back. Another process holding the root drops them; a failed read
-    /// leaves the record as it is. Whether the reply was for such a root.
+    /// leaves the record as it is. A store come back to the root meanwhile
+    /// is the window's own only because that claim still held it: it's
+    /// left unclaimed, to claim the root again, and the record it reads
+    /// then has what was saved. Whether it's to claim again.
     pub(crate) fn departed(
         &mut self,
         load: u64,
@@ -1053,12 +1074,23 @@ impl LaneStore {
             worker.save(token, record);
         }
         guard.let_go();
-        true
+        let returned = matches!(
+            &self.owner,
+            Ownership::Local { root, .. } if root.as_path() == guard.root()
+        );
+        drop(guard);
+        if returned {
+            self.owner = Ownership::Unclaimed;
+        }
+        returned
     }
 
-    /// A store of `snapshot`, its lanes and their work as they stood.
+    /// A store of `snapshot`, its lanes and their work as they stood. It
+    /// starts with no lanes, not even lane 1, so none made now is taken for
+    /// one of the snapshot's.
     fn from_snapshot(snapshot: LaneRecord) -> Self {
         let mut store = Self::new();
+        store.lanes = Lanes::restore(Vec::new(), Some(1), |_| (Hunks::default(), None));
         store.adopt_record(snapshot);
         store
     }
@@ -1170,6 +1202,20 @@ impl LaneStore {
         (self.lanes)
             .open(name, agent, session, kind, backing, started)
             .ok_or(Refused::Exhausted)
+    }
+
+    /// Holds `proposals`, the current API chat's under the store's root,
+    /// in lane 1's work, after any earlier chat's. A new root's lanes start
+    /// with none.
+    pub(crate) fn follow_chat(&mut self, proposals: &Rc<RefCell<ChatProposals>>) {
+        self.chats.retain(|held| !Rc::ptr_eq(held, proposals));
+        self.chats.push(proposals.clone());
+    }
+
+    /// The current API chat's proposals lane 1 holds.
+    #[cfg(test)]
+    pub(crate) fn chat_proposals(&self) -> Option<Rc<RefCell<ChatProposals>>> {
+        self.chats.last().cloned()
     }
 
     /// Lane `id`'s work restored from the record that no buffer holds yet.
@@ -1669,10 +1715,22 @@ impl Workbench {
         let editors = self.open_editors(cx);
         self.follow_lane_editors(&editors, cx);
         let tally = self.tally(id, &editors, cx);
+        let fresh = id == chat_lane() && event == LaneEvent::TurnStarted && tally.pending == 0;
         self.update_lane(id, cx, |store, cx| {
             store.turn(id, event, tally);
             cx.notify();
         });
+        // What the API chats accepted before doesn't come back to choose
+        // this turn's Accepted or Rejected once its review is given back.
+        if fresh {
+            let chats = self.lanes.read(cx).chats.clone();
+            let mut shown = (self.ai_changes.as_mut())
+                .filter(|state| state.lane == Some(chat_lane()))
+                .map(|state| &mut state.changeset);
+            for chat in &chats {
+                chat.borrow_mut().forget_settled(shown.as_deref_mut());
+            }
+        }
     }
 
     /// Opens a lane as [`LaneStore::open_lane`] does; the record is written
@@ -1699,7 +1757,8 @@ impl Workbench {
 
     /// The record as this window's lanes stand: each lane, the next number,
     /// and each lane's undecided work, its hunks detached with their
-    /// buffer's text as base. Work on a buffer no longer at hand isn't in it.
+    /// buffer's text as base, the API chat's own in lane 1's. Work on a
+    /// buffer no longer at hand isn't in it.
     pub(crate) fn lane_record(&mut self, cx: &mut Context<Self>) -> LaneRecord {
         let editors = self.open_editors(cx);
         let mut patches: BTreeMap<LaneId, LanePatch> = BTreeMap::new();
@@ -1741,6 +1800,10 @@ impl Workbench {
             });
             patches.entry(id).or_default().files.extend(files);
         }
+        let chat = self.chat_work(None, cx);
+        let mut made = Made::default();
+        let files = with_editors(&editors, &mut made, cx, |set| detach_chat(&chat, set));
+        patches.entry(chat_lane()).or_default().files.extend(files);
         patches.retain(|_, patch| !patch.is_empty());
         let store = self.lanes.read(cx);
         LaneRecord {
@@ -1817,7 +1880,8 @@ impl Workbench {
     }
 
     /// Lane `id`'s hunks: its kept turns', the shown turn's if it's the
-    /// lane's, and its loose proposals'. Kept turns resolved and proposals
+    /// lane's, the API chat's own work if it's lane 1, its restored work
+    /// and its loose proposals'. Kept turns resolved and proposals
     /// decided leave its work, settled.
     fn tally(
         &mut self,
@@ -1826,7 +1890,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Tally {
         let mut tally = Tally::default();
-        // The kept turns, the shown one, then the loose proposals.
+        // In turn order: the kept turns, the shown one, the API chat's own
+        // work, then the loose proposals.
         self.lanes.update(cx, |store, cx| {
             let Some(work) = store.work.get_mut(&id) else {
                 return;
@@ -1852,6 +1917,22 @@ impl Workbench {
                 state.changeset.files(set)
             });
             tally.add_entries(&entries);
+        }
+        if id == chat_lane() {
+            let chat = self.chat_work(Some(&mut tally), cx);
+            let mut made = Made::default();
+            with_editors(editors, &mut made, cx, |set| {
+                for work in &chat {
+                    match work {
+                        ChatWork::Existing { path, proposal } => {
+                            let proposal = proposal.borrow();
+                            let buffer = set.buffer_mut(proposal.buffer());
+                            tally.add(Some(path), proposal_counts(&proposal, buffer));
+                        }
+                        ChatWork::New { path, .. } => tally.add(Some(path), NEW_PENDING),
+                    }
+                }
+            });
         }
         self.lanes.update(cx, |store, cx| {
             let Some(work) = store.work.get_mut(&id) else {
@@ -1890,6 +1971,87 @@ impl Workbench {
         });
         tally
     }
+}
+
+/// A new file pending, counted as its changeset counts it: one hunk.
+const NEW_PENDING: Counts = Counts {
+    hunks: 1,
+    pending: 1,
+    accepted: 0,
+    rejected: 0,
+    stale: 0,
+};
+
+impl Workbench {
+    /// The API chat's own work in lane 1's ([`ChatProposals::lane_work`]):
+    /// its undecided proposals the AI Changes panel's turn doesn't hold,
+    /// if that's lane 1's, as lane 1 counts and records that turn already.
+    /// Every chat's lane 1 holds ([`LaneStore::follow_chat`]). Counting
+    /// (`settle`) settles what left the work decided, each once, and lets go
+    /// of a replaced chat with nothing left to decide, settle or show.
+    fn chat_work(
+        &mut self,
+        mut settle: Option<&mut Tally>,
+        cx: &mut Context<Self>,
+    ) -> Vec<ChatWork> {
+        let chats = self.lanes.read(cx).chats.clone();
+        let mut shown = (self.ai_changes.as_mut())
+            .filter(|state| state.lane == Some(chat_lane()))
+            .map(|state| &mut state.changeset);
+        let mut work = Vec::new();
+        let mut spent = Vec::new();
+        for (ix, chat) in chats.iter().enumerate() {
+            let mut proposals = chat.borrow_mut();
+            let held = proposals.lane_work(shown.as_deref_mut());
+            let Some(tally) = settle.as_deref_mut() else {
+                work.extend(held);
+                continue;
+            };
+            for (path, counts) in proposals.settle_lane_work(shown.as_deref_mut()) {
+                tally.settle(Some(&path), counts);
+            }
+            let showing =
+                (shown.as_deref()).is_some_and(|shown| proposals.has_turn(shown.turn_id()));
+            if held.is_empty() && !showing && ix + 1 < chats.len() {
+                spent.push(chat.clone());
+            }
+            work.extend(held);
+        }
+        if !spent.is_empty() {
+            self.lanes.update(cx, |store, _| {
+                (store.chats).retain(|chat| !spent.iter().any(|gone| Rc::ptr_eq(gone, chat)));
+            });
+        }
+        work
+    }
+}
+
+/// The API chat's own work as the record keeps it: a new file with its
+/// text, an existing one's hunks detached from its buffer. A proposal whose
+/// buffer is gone isn't kept.
+fn detach_chat(chat: &[ChatWork], set: &mut impl BufferSet) -> Vec<PatchFile> {
+    (chat.iter())
+        .filter_map(|work| {
+            let (path, change) = match work {
+                ChatWork::Existing { path, proposal } => {
+                    let proposal = proposal.borrow();
+                    let buffer = set.buffer_mut(proposal.buffer())?;
+                    (path, PatchChange::detach(&proposal, buffer.current())?)
+                }
+                ChatWork::New { path, text } => (
+                    path,
+                    PatchChange::New {
+                        text: text.clone(),
+                        stale: false,
+                    },
+                ),
+            };
+            Some(PatchFile {
+                path: path.clone(),
+                change,
+            })
+        })
+        .collect()
 }
 
 /// The editor of `editors` holding buffer `id`.
@@ -1974,4 +2136,4 @@ fn detach_turn(changeset: &mut Changeset, set: &mut impl BufferSet) -> Vec<Patch
 
 #[cfg(test)]
 #[path = "lanes_tests.rs"]
-mod lanes_tests;
+pub(crate) mod lanes_tests;

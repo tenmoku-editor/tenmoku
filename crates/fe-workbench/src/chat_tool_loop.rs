@@ -237,8 +237,21 @@ impl ToolLoop {
 
     /// The root, or its trust, changed: an empty chat is offered the tools
     /// as they stand now; a chat with tools whose folder lost its trust,
-    /// or whose root changed, has them withdrawn.
+    /// or whose root changed, has them withdrawn. A chat with tools under
+    /// the root has lane 1 hold its proposals.
     pub(crate) fn folder_changed(&mut self, cx: &mut Context<Self>) {
+        self.check_tools(cx);
+        let Some(workbench) = self.workbench.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        if self.chat_root.is_some() && self.trusted_root(cx) == self.chat_root {
+            let lanes = workbench.read(cx).lanes.clone();
+            lanes.update(cx, |store, _| store.follow_chat(&self.proposals));
+        }
+    }
+
+    /// Offers or withdraws the tools, for [`ToolLoop::folder_changed`].
+    fn check_tools(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.view.upgrade() else {
             return;
         };

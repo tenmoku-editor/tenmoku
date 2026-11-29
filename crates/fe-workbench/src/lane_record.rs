@@ -1272,10 +1272,9 @@ impl Workbench {
         };
         let editors = self.open_editors(cx);
         let open = open_texts(&editors, &paths, cx);
-        let held = (self.lanes).update(cx, |store, cx| {
+        let (held, returned) = (self.lanes).update(cx, |store, cx| {
             if store.is_departing(load, claim) {
-                store.departed(load, claim, taken, &open);
-                return false;
+                return (false, store.departed(load, claim, taken, &open));
             }
             let held = store.taken(load, claim, taken, &open);
             // A failed take changes nothing shown, and notifying would ask
@@ -1283,9 +1282,13 @@ impl Workbench {
             if held || store.is_local() {
                 cx.notify();
             }
-            held
+            (held, false)
         });
-        if held {
+        if returned {
+            // The window came back to the root before its old claim was
+            // answered: it claims it now that the claim's gone.
+            self.claim_lanes(cx);
+        } else if held {
             self.sync_lanes(cx);
         }
     }

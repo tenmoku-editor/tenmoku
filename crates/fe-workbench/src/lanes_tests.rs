@@ -5,6 +5,7 @@
 
 use std::{
     cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -30,6 +31,7 @@ use crate::{
     Launch, Workbench,
     ai_changes_panel::AiChangesOp,
     chat_panel::{ChatPanel, KeySource},
+    lane_record::{LanePatch, LaneRecord, PatchChange, PatchFile},
     tests::open,
 };
 
@@ -241,7 +243,8 @@ fn pending(lanes: &Entity<LaneStore>, cx: &mut VisualTestContext) -> usize {
     lanes.read_with(cx, |lanes, _| lanes.lane(chat_lane()).unwrap().pending)
 }
 
-fn editor_of(
+/// The open editor of `path` (the lane record's tests use it too).
+pub(crate) fn editor_of(
     workbench: &Entity<Workbench>,
     path: &Path,
     cx: &mut VisualTestContext,
@@ -768,4 +771,37 @@ fn a_turn_partly_accepted_then_reviewed_again_ends_accepted(cx: &mut TestAppCont
         Some(&[chat_lane()][..])
     );
     assert!(!written.contains_key(&root.join("src/lib.go")));
+}
+
+/// A root left before the worker answered is saved from a scratch store of
+/// the lanes as they stood ([`LaneStore::from_snapshot`]): the snapshot's
+/// lane 1, started this millisecond as a store made now starts its own,
+/// keeps its sessions and work.
+#[test]
+fn a_snapshot_whose_lane_1_started_now_keeps_its_sessions_and_work() {
+    let mut chat = LaneStore::new().lane(chat_lane()).unwrap().clone();
+    chat.sessions = vec!["chat-1".into()];
+    let file = PatchFile {
+        path: PathBuf::from("/root/new.txt"),
+        change: PatchChange::New {
+            text: "fresh\n".to_owned(),
+            stale: false,
+        },
+    };
+    let snapshot = LaneRecord {
+        lanes: vec![chat],
+        next: Some(2),
+        patches: BTreeMap::from([(
+            chat_lane(),
+            LanePatch {
+                files: vec![file.clone()],
+            },
+        )]),
+        accepted: BTreeSet::new(),
+    };
+    let store = LaneStore::from_snapshot(snapshot);
+    let sessions = store.lane(chat_lane()).unwrap().sessions.clone();
+    assert_eq!(sessions, [Arc::<str>::from("chat-1")]);
+    assert_eq!(store.detached(chat_lane()), std::slice::from_ref(&file));
+    assert_eq!(store.detached_record().patches[&chat_lane()].files, [file]);
 }
