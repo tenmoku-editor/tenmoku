@@ -7,8 +7,8 @@ use fe_remote_proto::heartbeat::{Beat, HEARTBEAT, Heartbeat, MISSED_PONGS, Rtt};
 use fe_remote_proto::testing::{self, Latency, RawPeer};
 use fe_remote_proto::window::INITIAL_WINDOW;
 use fe_remote_proto::{
-    BUILD, Config, Event, FsOp, Hello, Kind, Link, Lost, Mux, MuxError, PROTOCOL, PathBytes,
-    SERVER_ORIGINATED, SessionToken, Status, Welcome, chan, encode,
+    BUILD, Config, Event, FsOp, Kind, Link, Lost, Mux, MuxError, PathBytes, SERVER_ORIGINATED,
+    Status, chan,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -297,6 +297,7 @@ fn a_link_lost_to_its_heartbeat_takes_no_more_requests() {
     assert!(rest.iter().all(|h| h.kind != Kind::End), "{rest:?}");
 }
 
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
     std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -306,8 +307,15 @@ fn alive(pid: u32) -> bool {
         .success()
 }
 
+// Unix only: the child's `exec` has to replace the shell, and Git for
+// Windows' MSYS `sh` can't exec in place. It starts `sleep` as a new process
+// and stays behind, so it keeps its stdin (the mux's writes never fail) and
+// the pid that is killed isn't the one holding stdout.
+#[cfg(unix)]
 #[test]
 fn a_child_that_stops_reading_is_killed_and_reaped() {
+    use fe_remote_proto::{Hello, PROTOCOL, SessionToken, Welcome, encode};
+
     let dir = tempfile::tempdir().unwrap();
     let welcome = Welcome {
         protocol: PROTOCOL,
@@ -346,10 +354,13 @@ fn a_child_that_stops_reading_is_killed_and_reaped() {
     };
     let (client, _) = Mux::client(link, config, testing::location(), None).unwrap();
     // Requests until writing them fails on the closed stdin.
+    let read = FsOp::Read {
+        path: PathBytes(b"x".to_vec()),
+    };
     let mut held = Vec::new();
     while client.lost().is_none() {
         assert!(held.len() < 1_000_000, "the writer never failed");
-        if let Ok(s) = client.request(chan::FS, &read_of(b"x")) {
+        if let Ok(s) = client.request(chan::FS, &read) {
             held.push(s);
         }
         thread::yield_now();
@@ -362,10 +373,4 @@ fn a_child_that_stops_reading_is_killed_and_reaped() {
     // Closing waits for the reader, which the killed child releases.
     client.close();
     assert!(!alive(pid), "child {pid} is still there");
-}
-
-fn read_of(path: &[u8]) -> FsOp {
-    FsOp::Read {
-        path: PathBytes(path.to_vec()),
-    }
 }
