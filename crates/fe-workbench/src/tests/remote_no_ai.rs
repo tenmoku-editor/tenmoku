@@ -147,11 +147,9 @@ fn a_remote_windows_palette_hides_the_ai_commands(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_chat_key_in_a_remote_window_shows_the_notice(cx: &mut TestAppContext) {
     let (workbench, cx, _dir) = opened(cx, true);
-    let key = match cfg!(target_os = "macos") {
-        true => "ctrl-cmd-i",
-        false => "ctrl-alt-i",
-    };
-    cx.simulate_keystrokes(key);
+    // The keymap in these tests is macOS's on every platform, so the chat
+    // key is its `ctrl-cmd-i` here too.
+    cx.simulate_keystrokes("ctrl-cmd-i");
     draw(cx);
     assert_eq!(toasts(&workbench, cx), [NOTICE]);
     assert!(!ops(&workbench, cx).contains(&DockOp::ShowChat));
