@@ -193,6 +193,7 @@ mod rail_badge_placement;
 mod references_landing;
 mod references_panel;
 mod remote_no_ai;
+mod remote_pty_window;
 mod restore_lsp_clean;
 mod run_process;
 mod run_widget_b3;

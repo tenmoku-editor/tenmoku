@@ -43,6 +43,9 @@ fe-remote-proto = { workspace = true, features = ["test-support"] }
 # Turns `test-support` on for the tests, so the fixture binary is built for
 # them.
 fe-remote-client = { path = ".", features = ["test-support"] }
+# A real terminal session over a remote pty: its loop drives the
+# PtyStream as it drives a local pty.
+fe-terminal.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 # The daemon's lock, as the bootstrap's pruning must see it.

@@ -195,6 +195,9 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let Some(terminal) = &self.terminal else {
+            if self.opening.is_some() {
+                self.key_down_opening(event, cx);
+            }
             return;
         };
         // Vi mode takes every key, so none reaches the pty or the input
@@ -251,6 +254,32 @@ impl TerminalView {
         cx.stop_propagation();
     }
 
+    /// A key while a remote session opens: held as it would be written, its
+    /// encoding a fresh terminal's (no program has set a mode yet). Vi mode,
+    /// copying and the history suggestion wait for the session.
+    fn key_down_opening(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        match key_input(&event.keystroke) {
+            KeyInput::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.paste_text(&text, cx);
+                }
+            }
+            KeyInput::Key(key, mods) => {
+                let Some(bytes) = keys::encode(key, mods, &Default::default()) else {
+                    return;
+                };
+                self.marked = None;
+                self.write(bytes, cx);
+            }
+            KeyInput::Bytes(bytes) => {
+                self.marked = None;
+                self.write(bytes.to_vec(), cx);
+            }
+            KeyInput::Copy | KeyInput::Pass => return,
+        }
+        cx.stop_propagation();
+    }
+
     /// Writes `text` as a paste, bracketed when the program asked for that.
     /// A paste leaves vi mode.
     pub(crate) fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -260,10 +289,12 @@ impl TerminalView {
         if self.is_vi_mode() {
             self.set_vi_mode(false, cx);
         }
-        let Some(terminal) = &self.terminal else {
-            return;
+        // While a remote session opens, no program has asked for brackets.
+        let bracketed = match &self.terminal {
+            Some(terminal) => terminal.snapshot().modes.bracketed_paste,
+            None if self.opening.is_some() => false,
+            None => return,
         };
-        let bracketed = terminal.snapshot().modes.bracketed_paste;
         let bytes = keys::encode_paste(text, bracketed);
         // A paste cancels the composition it lands in, so a later commit
         // can't send stale text after it.
@@ -274,17 +305,18 @@ impl TerminalView {
     }
 
     /// Writes typed or pasted `bytes` to the pty, which scrolls to the
-    /// bottom, and clears the selection.
+    /// bottom, and clears the selection. While a remote session opens they
+    /// are held, to be written in order once it lands.
     pub(crate) fn write(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        if self.read_only {
+        if self.read_only || bytes.is_empty() {
             return;
         }
         let Some(terminal) = &self.terminal else {
+            if let Some(held) = &mut self.opening {
+                held.extend(bytes);
+            }
             return;
         };
-        if bytes.is_empty() {
-            return;
-        }
         terminal.clear_selection();
         terminal.input(bytes);
         cx.notify();

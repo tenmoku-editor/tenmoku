@@ -2737,6 +2737,7 @@ dependencies = [
  "fe-project",
  "fe-remote-client",
  "fe-remote-proto",
+ "fe-terminal",
  "flate2",
  "serde",
  "sha2 0.10.9",
@@ -9065,10 +9066,13 @@ dependencies = [
 name = "tenmoku-server"
 version = "0.3.1-preview.1"
 dependencies = [
+ "alacritty_terminal",
  "fe-host",
  "fe-project",
  "fe-remote-proto",
  "libc",
+ "polling",
+ "rustix-openpty",
  "serde",
  "tempfile",
  "tenmoku-server",

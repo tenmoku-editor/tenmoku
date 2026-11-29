@@ -92,8 +92,17 @@ pub struct TerminalView {
     /// ([`TerminalView::tap_output`]); taken when it starts.
     tap: Option<OutputTap>,
     /// What the session's pty is opened through: this machine's unless
-    /// [`TerminalView::set_pty_host`] said otherwise.
+    /// [`TerminalView::new_on`] or [`TerminalView::set_pty_host`] said
+    /// otherwise.
     pty: Arc<dyn PtyHost>,
+    /// The pty host is another machine's: its folders aren't this one's to
+    /// check, and opening its pty is a round trip, which runs off the UI
+    /// thread (D § 11).
+    remote: bool,
+    /// While a remote session opens, the input typed or pasted meanwhile,
+    /// written in order once it lands (D § 11: keystrokes are sent async,
+    /// none lost), dropped if it doesn't. `None` otherwise.
+    pub(crate) opening: Option<Vec<u8>>,
     pub(crate) terminal: Option<Terminal>,
     pub(crate) style: TerminalStyle,
     pub(crate) focus: FocusHandle,
@@ -158,15 +167,30 @@ impl TerminalView {
     /// A command block's edge's width.
     pub const BLOCK_EDGE: Pixels = px(2.);
 
-    /// A view that will run `options`' shell, drawn in `style`. Fails when
-    /// the working directory isn't one.
+    /// A view that will run `options`' shell on this machine, drawn in
+    /// `style`. Fails when the working directory isn't one.
     pub fn new(
         options: TerminalOptions,
         style: TerminalStyle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> io::Result<Self> {
-        if !std::fs::metadata(&options.cwd)?.is_dir() {
+        Self::new_on(options, style, Arc::new(LocalPty), false, window, cx)
+    }
+
+    /// [`Self::new`], its pty opened through `pty`, the window's (D § 5).
+    /// A `remote` host's working directory is a path there: this machine
+    /// doesn't check it, and the host fails the open for one that isn't a
+    /// directory, as this one would. Its pty opens on a background thread.
+    pub fn new_on(
+        options: TerminalOptions,
+        style: TerminalStyle,
+        pty: Arc<dyn PtyHost>,
+        remote: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> io::Result<Self> {
+        if !remote && !std::fs::metadata(&options.cwd)?.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
                 format!("{} is not a directory", options.cwd.display()),
@@ -181,7 +205,9 @@ impl TerminalView {
         Ok(Self {
             options: Some(options),
             tap: None,
-            pty: Arc::new(LocalPty),
+            pty,
+            remote,
+            opening: None,
             terminal: None,
             style,
             focus,
@@ -386,20 +412,72 @@ impl TerminalView {
         let Some(options) = self.options.take() else {
             return;
         };
-        match Terminal::spawn_on(&*self.pty, options, size, self.tap.take()) {
-            Ok((terminal, events)) => {
-                self.terminal = Some(terminal);
+        let (pty, tap) = (self.pty.clone(), self.tap.take());
+        if !self.remote {
+            let started = Terminal::spawn_on(&*pty, options, size, tap);
+            if let Some(events) = self.started(started, size, cx) {
                 self.events = Some(cx.spawn(async move |this, cx| {
-                    while let Ok(event) = events.recv().await {
-                        if this.update(cx, |view, cx| view.handle(event, cx)).is_err() {
-                            break;
-                        }
-                    }
+                    Self::hear(this, events, cx).await;
                 }));
+            }
+            return;
+        }
+        // A round trip to the host, and its shell's start: never on this
+        // thread (D § 11). Until it lands the view has no session, as
+        // before its first layout.
+        self.opening = Some(Vec::new());
+        let opening = cx
+            .background_executor()
+            .spawn(async move { Terminal::spawn_on(&*pty, options, size, tap) });
+        self.events = Some(cx.spawn(async move |this, cx| {
+            let started = opening.await;
+            let events = this.update(cx, |view, cx| {
+                cx.notify();
+                view.started(started, size, cx)
+            });
+            if let Ok(Some(events)) = events {
+                Self::hear(this, events, cx).await;
+            }
+        }));
+    }
+
+    /// Takes the session `fit` started at `size`, resized to the view's
+    /// size if that changed meanwhile, or says it couldn't start.
+    fn started(
+        &mut self,
+        started: io::Result<(Terminal, async_channel::Receiver<TerminalEvent>)>,
+        size: GridSize,
+        cx: &mut Context<Self>,
+    ) -> Option<async_channel::Receiver<TerminalEvent>> {
+        let held = self.opening.take();
+        match started {
+            Ok((terminal, events)) => {
+                if let Some(now) = self.size.filter(|now| *now != size) {
+                    terminal.resize(now);
+                }
+                if let Some(held) = held.filter(|held| !held.is_empty()) {
+                    terminal.input(held);
+                }
+                self.terminal = Some(terminal);
+                Some(events)
             }
             Err(err) => {
                 log::error!("couldn't start the terminal: {err}");
                 cx.emit(TerminalViewEvent::Exited(None));
+                None
+            }
+        }
+    }
+
+    /// Hands the session's events to the view until either goes.
+    async fn hear(
+        this: gpui::WeakEntity<Self>,
+        events: async_channel::Receiver<TerminalEvent>,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        while let Ok(event) = events.recv().await {
+            if this.update(cx, |view, cx| view.handle(event, cx)).is_err() {
+                break;
             }
         }
     }

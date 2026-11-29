@@ -14,7 +14,9 @@
 //!
 //! Pings are answered on the control channel, and `Open{Tcp}` connects to
 //! one of the host's loopback ports and relays it over a bulk channel of
-//! its own, for the client's port forwards (D § 8). The fixed service
+//! its own, for the client's port forwards (D § 8). `Open{Pty}` starts a
+//! shell on a new pty and speaks to it on a channel of its own, for the
+//! client's terminals and tasks (D § 5). The fixed service
 //! channels serve fe-host's `FsHost`, `WatchHost` and `SearchHost` from the
 //! session's [`Hosts`] (D § 2.2, § 5).
 
@@ -31,6 +33,7 @@ mod convert;
 mod daemon;
 mod forward;
 mod paths;
+mod pty;
 mod server;
 mod services;
 pub mod stdio;

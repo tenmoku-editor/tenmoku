@@ -1,7 +1,8 @@
 //! [`RemoteHost`]: fe-host's `FsHost`, `WatchHost` and `SearchHost` over
 //! a connection to the host's tenmoku-server (D § 5: a remote window's
-//! `HostSet` is `RemoteHost(conn)`), on channels 1, 2 and 3. Its
-//! `PtyHost` opens nothing yet: remote terminals are phase 7 (D § 13).
+//! `HostSet` is `RemoteHost(conn)`), on channels 1, 2 and 3, and its
+//! `PtyHost` over `Open{Pty}` channels: a remote window's terminals and
+//! tasks run on the host.
 //!
 //! Each call blocks, as the traits' do, so callers run it off the UI
 //! thread (D § 11: nothing on it awaits the network). A call is one
@@ -18,6 +19,7 @@
 mod conn;
 mod forward;
 mod fs;
+mod pty;
 mod search;
 mod watch;
 mod wire;
@@ -25,10 +27,7 @@ mod wire;
 pub use conn::{Conn, LinkError};
 pub use forward::{BadPortSpec, Forward, ForwardSource, Forwards, PortSpec, Unbound};
 
-use fe_host::{HostSet, PtyHost, PtyIo, PtySize};
-use std::collections::HashMap;
-use std::io;
-use std::path::Path;
+use fe_host::HostSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::Wake;
@@ -58,19 +57,6 @@ impl RemoteHost {
             search: Arc::new(self.clone()),
             pty: Arc::new(self.clone()),
         }
-    }
-}
-
-/// No remote ptys yet (phase 7, D § 13): every open fails `Unsupported`.
-impl PtyHost for RemoteHost {
-    fn open(
-        &self,
-        _: Option<(String, Vec<String>)>,
-        _: &Path,
-        _: HashMap<String, String>,
-        _: PtySize,
-    ) -> io::Result<PtyIo> {
-        Err(io::ErrorKind::Unsupported.into())
     }
 }
 

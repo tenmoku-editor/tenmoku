@@ -395,6 +395,10 @@ pub struct TerminalPanel {
     /// The window's pty host (its `HostSet`'s), which every session's pty
     /// is opened through, tasks' too.
     pty: Arc<dyn PtyHost>,
+    /// The window is a remote one, for its whole life: its paths are the
+    /// host's, which the host checks as it opens a pty, and its sessions
+    /// run the host user's login shell (D § 5, design § 5).
+    remote: bool,
     /// The shell a session runs instead of the user's.
     #[cfg(test)]
     shell: Option<(String, Vec<String>)>,
@@ -430,10 +434,12 @@ impl EventEmitter<DebuggeeRerun> for TerminalPanel {}
 
 impl TerminalPanel {
     /// A panel whose sessions start in `cwd`, on ptys `pty` opens, drawn in
-    /// `theme`'s font and colours.
+    /// `theme`'s font and colours. `remote`: `pty` is another machine's,
+    /// and `cwd` a path there.
     pub(crate) fn new(
         cwd: PathBuf,
         pty: Arc<dyn PtyHost>,
+        remote: bool,
         theme: &EditorTheme,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -460,6 +466,7 @@ impl TerminalPanel {
             runs_started: 0,
             this: cx.weak_entity(),
             pty,
+            remote,
             #[cfg(test)]
             shell: None,
             #[cfg(test)]
@@ -620,7 +627,7 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(dir) = dir.filter(|dir| dir.is_dir()) {
+        if let Some(dir) = dir.filter(|dir| self.is_dir_here(dir)) {
             let options = TerminalOptions {
                 shell: self.shell(),
                 scrollback: self.settings.scrollback,
@@ -630,11 +637,11 @@ impl TerminalPanel {
         }
         let reported = (self.view())
             .and_then(|view| view.read(cx).terminal()?.cwd())
-            .filter(|dir| dir.is_dir());
+            .filter(|dir| self.is_dir_here(dir));
         let options = TerminalOptions {
             shell: self.shell(),
             scrollback: self.settings.scrollback,
-            ..TerminalOptions::new(reported.unwrap_or_else(|| start_dir(&self.cwd)))
+            ..TerminalOptions::new(reported.unwrap_or_else(|| self.start_dir()))
         };
         self.add_session(options, window, cx);
     }
@@ -651,7 +658,7 @@ impl TerminalPanel {
         let options = TerminalOptions {
             shell: Some(("/bin/sh".to_owned(), args)),
             scrollback: self.settings.scrollback,
-            ..TerminalOptions::new(start_dir(&self.cwd))
+            ..TerminalOptions::new(self.start_dir())
         };
         self.add_session(options, window, cx);
     }
@@ -728,7 +735,7 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) -> bool {
         self.last_task = Some(task.clone());
-        let options = match task_options(task, self.settings.scrollback) {
+        let options = match task_options_for(task, self.settings.scrollback, self.remote) {
             Ok(options) => options,
             Err(error) => {
                 let toast =
@@ -783,7 +790,7 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> io::Result<Entity<TerminalView>> {
-        let options = debuggee_options(debuggee, self.settings.scrollback)?;
+        let options = debuggee_options(debuggee, self.settings.scrollback, self.remote)?;
         let reused = self.sessions.iter().position(|session| {
             (session.task.as_ref()).is_some_and(|tab| {
                 tab.debuggee && tab.label == debuggee.name && tab.root == self.cwd
@@ -924,22 +931,23 @@ impl TerminalPanel {
             self.started_options.push(options.clone());
         }
         let style = self.style.clone();
-        let pty = self.pty.clone();
+        let (pty, remote) = (self.pty.clone(), self.remote);
         cx.new(|cx| {
-            let fallback = (options.clone(), style.clone());
-            let mut view = TerminalView::new(options, style, window, cx).unwrap_or_else(|err| {
+            let fallback = (options.clone(), style.clone(), pty.clone());
+            // A remote window's view checks nothing here: the host fails the
+            // open of a folder it hasn't.
+            TerminalView::new_on(options, style, pty, remote, window, cx).unwrap_or_else(|err| {
                 // Removed since `start_dir` looked: the root always is one.
                 log::warn!("starting the terminal in /: {err}");
-                let (mut options, style) = fallback;
+                let (mut options, style, pty) = fallback;
                 options.cwd = PathBuf::from("/");
                 if task {
                     options.shell = Some(sh_c(verbatim!("exit 127")));
                     options.env.clear();
                 }
-                TerminalView::new(options, style, window, cx).expect("/ is a directory")
-            });
-            view.set_pty_host(pty);
-            view
+                TerminalView::new_on(options, style, pty, remote, window, cx)
+                    .expect("/ is a directory")
+            })
         })
     }
 
@@ -1587,6 +1595,11 @@ impl TerminalPanel {
     /// The shell sessions run: `terminal.shell`, else the user's login
     /// shell. Tests may override it ([`TerminalPanel::set_shell`]).
     fn shell(&self) -> Option<(String, Vec<String>)> {
+        // The setting names a program on this machine: a remote window's
+        // sessions run the host user's login shell.
+        if self.remote {
+            return None;
+        }
         #[cfg(test)]
         if let Some(shell) = &self.shell {
             return Some(shell.clone());
@@ -1618,7 +1631,14 @@ fn header_shortcut(command: &str, cx: &App) -> Option<String> {
 ///
 /// When its directory isn't one, or it names no program.
 pub(crate) fn task_options(task: &Task, scrollback: usize) -> io::Result<TerminalOptions> {
-    if !std::fs::metadata(&task.cwd)?.is_dir() {
+    task_options_for(task, scrollback, false)
+}
+
+/// [`task_options`] for a window whose ptys are `remote`: there the task's
+/// directory is the host's, which this machine doesn't check (the host's
+/// open fails for one that isn't a directory).
+fn task_options_for(task: &Task, scrollback: usize, remote: bool) -> io::Result<TerminalOptions> {
+    if !remote && !std::fs::metadata(&task.cwd)?.is_dir() {
         let path = task.cwd.display().to_string();
         return Err(io::Error::new(
             io::ErrorKind::NotADirectory,
@@ -1649,8 +1669,12 @@ pub(crate) fn task_options(task: &Task, scrollback: usize) -> io::Result<Termina
 /// # Errors
 ///
 /// When its directory isn't one, or its argv is empty.
-fn debuggee_options(debuggee: &Debuggee, scrollback: usize) -> io::Result<TerminalOptions> {
-    if !std::fs::metadata(&debuggee.cwd)?.is_dir() {
+fn debuggee_options(
+    debuggee: &Debuggee,
+    scrollback: usize,
+    remote: bool,
+) -> io::Result<TerminalOptions> {
+    if !remote && !std::fs::metadata(&debuggee.cwd)?.is_dir() {
         let path = debuggee.cwd.display().to_string();
         return Err(io::Error::new(
             io::ErrorKind::NotADirectory,
@@ -1739,6 +1763,25 @@ fn sh_c(line: &str) -> (String, Vec<String>) {
     let program = root + verbatim!(r"\System32\WindowsPowerShell\v1.0\powershell.exe");
     let args = ["-NoLogo", "-NoProfile", "-Command", line].map(str::to_owned);
     (program, args.to_vec())
+}
+
+impl TerminalPanel {
+    /// Where a shell starts with no other directory: in a remote window the
+    /// project's folder on the host, which the host checks; here
+    /// [`start_dir`] of it.
+    fn start_dir(&self) -> PathBuf {
+        if self.remote {
+            return self.cwd.clone();
+        }
+        start_dir(&self.cwd)
+    }
+
+    /// Whether `dir` is a directory a session may start in, as far as this
+    /// machine can say: a remote window's paths are the host's, whose open
+    /// says.
+    fn is_dir_here(&self, dir: &Path) -> bool {
+        self.remote || dir.is_dir()
+    }
 }
 
 /// `cwd` if it's a directory, else the home directory, else the root.

@@ -22,7 +22,8 @@ use std::time::Duration;
 /// answers at once, unless the port's backlog is full.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The dynamic channels one link hands out, in turn. A channel carries one
+/// The dynamic channels one link hands out, in turn, to forwarded
+/// connections and ptys alike. A channel carries one
 /// stream for the life of the link, so they aren't reused: a link runs out
 /// after 65,472 connections, and a reconnect starts again.
 pub(crate) struct Channels {
@@ -36,8 +37,9 @@ impl Channels {
         }
     }
 
-    /// Claims the next free channel's stream, sized as bulk (D § 2.4).
-    fn claim(&self, mux: &Mux) -> Result<fe_remote_proto::Stream, Status> {
+    /// Claims the next free channel's stream, sized as bulk if `bulk`
+    /// (D § 2.4).
+    pub(crate) fn claim(&self, mux: &Mux, bulk: bool) -> Result<fe_remote_proto::Stream, Status> {
         loop {
             let next = self.next.fetch_add(1, Ordering::Relaxed);
             let Ok(chan) = u16::try_from(next) else {
@@ -48,7 +50,7 @@ impl Channels {
             };
             match mux.stream(chan) {
                 Ok(stream) => {
-                    mux.set_bulk(chan, true);
+                    mux.set_bulk(chan, bulk);
                     return Ok(stream);
                 }
                 // The client sent on it first: it's no use to a new stream.
@@ -109,7 +111,7 @@ fn connect(mux: &Mux, channels: &Channels, incoming: Incoming, addr: SocketAddr)
         let _ = incoming.stream.end(Status::Cancelled);
         return;
     }
-    let stream = match channels.claim(mux) {
+    let stream = match channels.claim(mux, true) {
         Ok(stream) => stream,
         Err(status) => {
             let _ = incoming.stream.end(status);

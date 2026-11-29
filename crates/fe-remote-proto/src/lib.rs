@@ -7,7 +7,7 @@
 //! multiplexes requests and streams over a [`Link`] with per-channel
 //! credit, cancel, a heartbeat and the strict handshake. A [`Relay`]
 //! splices a dynamic channel's stream to a TCP connection, for forwarded
-//! ports (§ 8).
+//! ports (§ 8), and [`PtyIn`] and [`PtyOut`] are a remote pty's (§ 5).
 
 pub mod clock;
 mod control;
@@ -17,6 +17,7 @@ pub mod heartbeat;
 mod link;
 mod mux;
 mod path;
+mod pty;
 pub mod relay;
 mod search;
 #[cfg(feature = "test-support")]
@@ -41,6 +42,7 @@ pub use mux::{
     Accept, Config, Event, HandshakeError, Incoming, Lost, Mux, MuxError, StopSignal, Stream,
 };
 pub use path::PathBytes;
+pub use pty::{PTY_BYTES, PtyIn, PtyOpen, PtyOut, PtySize};
 pub use relay::{Relay, relay};
 pub use search::{
     FILES_BATCH, FileMatches, LineMatch, PathFilter, SearchData, SearchFailure, SearchOp,

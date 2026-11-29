@@ -554,7 +554,8 @@ impl Workbench {
             _ => None,
         };
         let pty = hosts.pty.clone();
-        let terminal = cx.new(|cx| TerminalPanel::new(terminal_dir(&launch), pty, &theme, cx));
+        let terminal =
+            cx.new(|cx| TerminalPanel::new(terminal_dir(&launch), pty, remote, &theme, cx));
         let problems = cx.weak_entity();
         let problems = cx.new(|cx| ProblemsPanel::new(problems, &theme, cx));
         let workbench = cx.weak_entity();

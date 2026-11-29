@@ -9,6 +9,7 @@
 use crate::Config;
 use crate::clock::Clock;
 use crate::forward;
+use crate::pty;
 use crate::services::Services;
 use fe_remote_proto::{
     Accept, ControlOp, HandshakeError, Hello, Incoming, IoError, IoKind, Link, Mux, OpenTarget,
@@ -573,12 +574,15 @@ fn signal_group(leader: &Child, signal: libc::c_int) {
     }
 }
 
-/// Answers a request on the control channel. Only `Open` is one, and only
-/// a TCP connection to a loopback port can be opened (D § 8).
+/// Answers a request on the control channel. Only `Open` is one: of a
+/// TCP connection to a loopback port (D § 8), or of a pty (D § 5).
 fn answer(mux: &Arc<Mux>, channels: &Arc<forward::Channels>, incoming: Incoming) {
     let status = match incoming.op::<ControlOp>() {
         Ok(ControlOp::Open(OpenTarget::Tcp { host, port })) => {
             return forward::open(mux, channels, incoming, host, port);
+        }
+        Ok(ControlOp::Open(OpenTarget::Pty(open))) => {
+            return pty::open(mux, channels, incoming, open);
         }
         Err(e) => Status::Error(IoError {
             kind: IoKind::InvalidData,

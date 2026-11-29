@@ -87,11 +87,14 @@ pub enum ControlOp {
 }
 
 /// What an `Open` connects a new channel to. Later phases add language
-/// servers, adapters, ptys and processes.
+/// servers, adapters and processes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpenTarget {
     /// A TCP connection from the host (§ 8).
     Tcp { host: String, port: u16 },
+    /// A shell on a new pty of the host's (§ 5), spoken to in
+    /// [`crate::PtyIn`] and [`crate::PtyOut`] on its channel.
+    Pty(crate::PtyOpen),
 }
 
 /// The `Data` body on channel 0: the channel an `Open` made.

@@ -244,3 +244,12 @@ pub(super) fn search_failed(failure: wire::SearchFailure) -> fe_host::SearchFail
         }
     }
 }
+
+pub(super) fn pty_size(size: fe_host::PtySize) -> wire::PtySize {
+    wire::PtySize {
+        rows: size.rows,
+        cols: size.cols,
+        cell_width: size.cell_width,
+        cell_height: size.cell_height,
+    }
+}
