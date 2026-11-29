@@ -63,6 +63,20 @@ pub enum LspEvent {
         name: String,
         status: ServerStatus,
     },
+    /// What `server` says about its own health changed (its
+    /// `experimental/serverStatus`): `message` is what it said about it,
+    /// if anything. Sent when the pair differs from the last this session
+    /// sent, which starts at [`ServerHealth::Ok`] with no message, and
+    /// before the `Status` that the same notification may also change, so
+    /// a host can show it beside a `Ready` server. A host forgets it when
+    /// the server's `Status` becomes `Starting`, `Restarting` or
+    /// `Stopped`: that health was the ended session's.
+    Health {
+        server: ServerId,
+        name: String,
+        health: ServerHealth,
+        message: Option<String>,
+    },
     /// What `server`'s open work-done progress (`$/progress`) shows
     /// changed: all of it, as [`LspManager::progress`](crate::LspManager::progress)
     /// now lists it for the server. An empty `work` means none is open,
@@ -227,6 +241,35 @@ pub enum ServerStatus {
     /// stopped (it couldn't launch, or crashed too often). Its thread has
     /// ended or is about to.
     Stopped(Option<String>),
+}
+
+/// How a server says its own work is going, beside where it is in its
+/// life: rust-analyzer's `experimental/serverStatus` reports it, and a
+/// server that never sends one is always [`ServerHealth::Ok`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerHealth {
+    /// Working, as far as it says.
+    #[default]
+    Ok,
+    /// Working, but something it needs failed: rust-analyzer sends this
+    /// for "Failed to run build scripts", say.
+    Warning,
+    /// Not working: "cargo metadata failed", say.
+    Error,
+}
+
+impl ServerHealth {
+    /// `health` as a server sent it. One this client doesn't know, and an
+    /// empty one, read as [`ServerHealth::Ok`]: a server saying something
+    /// new isn't a server in trouble.
+    pub(crate) fn parse(health: &str) -> Self {
+        match health {
+            "warning" => Self::Warning,
+            "error" => Self::Error,
+            _ => Self::Ok,
+        }
+    }
 }
 
 /// One open work-done progress token of a server (`$/progress`): its

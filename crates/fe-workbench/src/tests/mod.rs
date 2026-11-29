@@ -136,6 +136,7 @@ mod lsp_completion;
 mod lsp_diagnostics;
 mod lsp_folds_single_request;
 mod lsp_fragments_locale;
+mod lsp_health;
 mod lsp_hover;
 mod lsp_message_request;
 mod lsp_message_tone;

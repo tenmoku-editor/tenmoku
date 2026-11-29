@@ -11,6 +11,7 @@ mod decode_cost;
 mod diagnostics;
 mod encoding;
 mod fake_launchers;
+mod health;
 mod hover;
 mod identity;
 mod java_debug;

@@ -346,3 +346,16 @@ workbench-lsp-tasks-unknown-matcher = unknown problem matcher `{ $matcher }` (ex
 workbench-lsp-tasks-problem-code = { $message } ({ $code })
 # A test's panic: the test's name and the panic's message.
 workbench-lsp-tasks-panic = { $test }: { $message }
+
+## What a language server says about its own health
+## (`experimental/serverStatus`, lsp.rs). $name is the server's, such as
+## rust-analyzer.
+
+# $message is the first line of what the server said, such as Failed to
+# run build scripts.
+workbench-lsp-status-health = { $name }: { $message }
+# Shown when the server says its health is bad without saying why.
+workbench-lsp-status-health-warning = { $name }: has problems
+workbench-lsp-status-health-error = { $name }: not working
+# The button on the toast raised when a server's health turns bad.
+workbench-lsp-health-show-log = Show Log

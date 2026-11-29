@@ -135,15 +135,15 @@ use fe_editor::{
 };
 use fe_lsp::{
     FileDiagnostic, KillSwitch, LOGIN_SHELL_TIMEOUT, LocalLauncher, LspEvent, LspManager,
-    LspNavigation, PositionEncoding, PythonEnv, RouteServer, ServerId, ServerLauncher, ServerSpec,
-    ServerStatus,
+    LspNavigation, PositionEncoding, PythonEnv, RouteServer, ServerHealth, ServerId,
+    ServerLauncher, ServerSpec, ServerStatus,
 };
 use gpui::{App, AppContext as _, Context, Global, Subscription, Task, WeakEntity, Window};
 
 use crate::diagnostic_owner::{DiagnosticIdentity, DiagnosticOwner};
 use crate::lsp_consent::ConsentGate;
 use crate::open::settings_path;
-use crate::workbench::toast::{self, Toast};
+use crate::workbench::toast::{self, Toast, notification_inbox::NotificationSource};
 use crate::{RootChanged, RootClosed, TrustChanged, Workbench};
 use kiln_l10n::{tr, verbatim};
 use kiln_shell::{Icon, StatusSide, StatusTone};
@@ -509,6 +509,11 @@ pub(crate) struct Lsp {
     /// Each server's latest `window/showMessage`, shown in place of its
     /// status until its next one.
     messages: HashMap<ServerId, (StatusTone, String)>,
+    /// What each server last said about its own health, and about why,
+    /// shown in place of its status (a `Ready` one included) while it
+    /// isn't [`ServerHealth::Ok`]. Dropped when its session ends: it was
+    /// that session's trouble.
+    health: HashMap<ServerId, (ServerHealth, Option<String>)>,
     /// The log tab open for each server name and root.
     log_tabs: HashMap<(String, PathBuf), WeakEntity<fe_gpui::EditorView>>,
     /// Each server's diagnostics for files it doesn't have open, by the
@@ -802,6 +807,7 @@ impl Lsp {
             reserved: HashMap::new(),
             servers: HashMap::new(),
             messages: HashMap::new(),
+            health: HashMap::new(),
             log_tabs: HashMap::new(),
             file_diagnostics: HashMap::new(),
             unopened: Default::default(),
@@ -947,6 +953,35 @@ impl<'a> From<&'a (StatusTone, String)> for Said<'a> {
     }
 }
 
+/// How bad a health is, to compare two: a toast is raised when a server's
+/// rises, never when it falls or stays.
+fn rank(health: ServerHealth) -> u8 {
+    match health {
+        ServerHealth::Warning => 1,
+        ServerHealth::Error => 2,
+        // Well, or a health this client doesn't know.
+        _ => 0,
+    }
+}
+
+/// The toast for server `name`'s health having turned worse, with what it
+/// said about it and a button for its log: none while it's well.
+fn health_toast(name: &str, health: ServerHealth, message: Option<&str>) -> Option<Toast> {
+    let toast = match health {
+        ServerHealth::Warning => Toast::warning(name.to_owned()),
+        ServerHealth::Error => Toast::error(name.to_owned()),
+        _ => return None,
+    };
+    let mut toast = toast.source(NotificationSource::Lsp);
+    if let Some(message) = message.map(str::trim).filter(|m| !m.is_empty()) {
+        toast = toast.detail(message.to_owned());
+    }
+    if let Ok(log) = fe_command::CommandId::parse("lsp.show_log") {
+        toast = toast.action(tr!("workbench-lsp-health-show-log"), log);
+    }
+    Some(toast)
+}
+
 /// The status item's text and tone for server `name` in `status`, or its
 /// `message` if it has one: none for a server running with nothing to say.
 pub(crate) fn status_text<'a>(
@@ -990,6 +1025,33 @@ pub(crate) fn status_text<'a>(
         _ => return None,
     };
     Some((text.into(), tone))
+}
+
+/// What server `name`'s health shows in the status item, in place of its
+/// status: nothing while it's well, else the first non-empty line of what
+/// it said, or that it has problems if it said nothing.
+fn health_said(
+    name: &str,
+    health: Option<&(ServerHealth, Option<String>)>,
+) -> Option<(StatusTone, String)> {
+    let (health, message) = health?;
+    let tone = match health {
+        ServerHealth::Warning => StatusTone::Warning,
+        ServerHealth::Error => StatusTone::Error,
+        // Well, or a health this client doesn't know: the status shows.
+        _ => return None,
+    };
+    let line = (message.as_deref().unwrap_or_default().lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty());
+    let text = match line {
+        Some(line) => tr!("workbench-lsp-status-health", name = name, message = line),
+        None if tone == StatusTone::Error => {
+            tr!("workbench-lsp-status-health-error", name = name)
+        }
+        None => tr!("workbench-lsp-status-health-warning", name = name),
+    };
+    Some((tone, text.into()))
 }
 
 /// What a log tab for server `name` at `root` shows: `output`, or, while
@@ -1207,6 +1269,7 @@ impl Workbench {
         lsp.reserved.clear();
         lsp.servers.clear();
         lsp.messages.clear();
+        lsp.health.clear();
         let dropped = lsp.drop_file_diagnostics(None);
         lsp.resolved.clear();
         lsp.resolved_from.clear();
@@ -2026,12 +2089,36 @@ impl Workbench {
                     ServerStatus::Restarting(_) | ServerStatus::Stopped(_)
                 );
                 lsp.messages.remove(&server);
+                // A new or ended session: the health was the old one's.
+                // Not on `Ready` or `Indexing`, which the health's own
+                // notification can raise right after it.
+                if ended || matches!(status, ServerStatus::Starting) {
+                    lsp.health.remove(&server);
+                }
                 lsp.servers.insert(server, (name, status));
                 // Whether a rename can be asked of it may have changed.
                 self.forget_find_renames(cx);
                 let lsp = &mut self.lsp;
                 if ended && lsp.drop_file_diagnostics(Some(server)) {
                     self.sync_problems(cx);
+                }
+            }
+            LspEvent::Health {
+                server,
+                name,
+                health,
+                message,
+            } => {
+                log::info!("{name} health: {health:?}, saying {message:?}");
+                let was = (lsp.health.insert(server, (health, message.clone())))
+                    .map_or(ServerHealth::Ok, |(was, _)| was);
+                // Only a turn for the worse is worth interrupting for: not
+                // a repeat, not another message at the same level, and not
+                // getting better.
+                if rank(health) > rank(was)
+                    && let Some(toast) = health_toast(&name, health, message.as_deref())
+                {
+                    toast::show(cx, toast);
                 }
             }
             // Emptied before its session's end is reported.
@@ -2315,10 +2402,14 @@ impl Workbench {
         let shown = match self.untrusted_root(buffer, cx) {
             Some((name, root)) => Some(untrusted_status(&name, &root)),
             None => lsp.server(buffer).and_then(|(server, name, status)| {
-                let message = lsp.messages.get(&server);
+                // What the server says beats where it is in its life: its
+                // message first, then its health, `Ready` included.
+                let said = (lsp.messages.get(&server).cloned())
+                    .or_else(|| health_said(name, lsp.health.get(&server)));
+                let said = said.as_ref();
                 match lsp.python_env(buffer, server) {
-                    Some(env) => Some(python_status(name, &env, status, message)),
-                    None => status_text(name, status, message)
+                    Some(env) => Some(python_status(name, &env, status, said)),
+                    None => status_text(name, status, said)
                         .map(|(text, tone)| (text, tone, ItemTooltip::Log)),
                 }
             }),

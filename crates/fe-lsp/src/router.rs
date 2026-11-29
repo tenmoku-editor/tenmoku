@@ -41,7 +41,7 @@ use serde_json::Value;
 
 use crate::clock::Clock;
 use crate::diagnostics::Inbox;
-use crate::event::{LspEvent, MessageReply, Refresh, ServerId, SharedLog};
+use crate::event::{LspEvent, MessageReply, Refresh, ServerHealth, ServerId, SharedLog};
 use crate::readiness::Readiness;
 use crate::server::{Queue, Session, Sink, Taken};
 use crate::workspace_edit::Edits;
@@ -137,8 +137,14 @@ pub(crate) struct ClientState {
     pub(crate) _socket: ServerSocket,
 }
 
+/// The health a server last reported, and what it said about it: one
+/// session's, held by the router that reads its notifications. A session
+/// starts Ok with nothing said, whether or not the server ever says so.
+type LastHealth = RefCell<(ServerHealth, Option<String>)>;
+
 pub(crate) fn client_router(state: ClientState) -> Router<ClientState> {
     let mut router = Router::new(state);
+    let health: LastHealth = RefCell::new((ServerHealth::Ok, None));
     router
         .request::<WorkDoneProgressCreate, _>(|st, params| {
             st.readiness().created(&params.token, st.clock.now());
@@ -194,8 +200,8 @@ pub(crate) fn client_router(state: ClientState) -> Router<ClientState> {
         })
         // async-lsp's default stops the main loop on any notification it
         // has no handler for, unless its method starts with `$/`.
-        .unhandled_notification(|st, notif| {
-            st.notified(notif);
+        .unhandled_notification(move |st, notif| {
+            st.notified(notif, &health);
             ControlFlow::Continue(())
         });
     // Requests left unhandled get async-lsp's `MethodNotFound`.
@@ -223,12 +229,12 @@ impl ClientState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn notified(&self, notif: AnyNotification) {
+    fn notified(&self, notif: AnyNotification, health: &LastHealth) {
         let method = notif.method.as_str();
         let parsed = match method {
             Progress::METHOD => parse(notif.params).map(|params| self.progress(params)),
             ServerStatusNotification::METHOD => {
-                parse(notif.params).map(|params| self.server_status(&params))
+                parse(notif.params).map(|params| self.server_status(&params, health))
             }
             LogMessage::METHOD => parse(notif.params).map(|params: LogMessageParams| {
                 let line = format!("[{:?}] {}\n", params.typ, params.message);
@@ -303,7 +309,7 @@ impl ClientState {
         }
     }
 
-    fn server_status(&self, params: &ServerStatusParams) {
+    fn server_status(&self, params: &ServerStatusParams, last: &LastHealth) {
         log::info!(
             "{}: status {} quiescent {}{}",
             self.name,
@@ -315,6 +321,7 @@ impl ClientState {
                 .map(|m| format!(": {m}"))
                 .unwrap_or_default(),
         );
+        self.health_changed(params, last);
         if self.readiness().status(params.quiescent, self.clock.now()) {
             self.signal.raise();
         } else {
@@ -323,6 +330,25 @@ impl ClientState {
                 self.name
             );
         }
+    }
+
+    /// Reports what `params` says about the server's health, if it isn't
+    /// what this session last said. Sent before readiness reads the same
+    /// notification, so a `Status` it changes follows the health.
+    fn health_changed(&self, params: &ServerStatusParams, last: &LastHealth) {
+        let now = (ServerHealth::parse(&params.health), params.message.clone());
+        if *last.borrow() == now {
+            return;
+        }
+        *last.borrow_mut() = now.clone();
+        let (health, message) = now;
+        let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
+        sink(LspEvent::Health {
+            server: self.server,
+            name: self.name.clone(),
+            health,
+            message,
+        });
     }
 }
 
