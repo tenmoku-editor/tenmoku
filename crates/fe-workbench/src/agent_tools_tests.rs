@@ -902,7 +902,9 @@ fn only_the_file_the_walk_opened_is_reached() {
     assert_eq!(read.real, path);
     // A buffer read from the file before it was replaced isn't its text.
     let before = stamp(&path);
-    fs::write(dir.path().join("swap.txt"), "two\n").unwrap();
+    // Off unix a stamp has no file identity (len and mtime only), and both
+    // writes can share an mtime, so the swapped file must differ in length.
+    fs::write(dir.path().join("swap.txt"), "three\n").unwrap();
     fs::rename(dir.path().join("swap.txt"), &path).unwrap();
     assert!(vet(dir.path(), "a.txt", &[(path.clone(), before)]).is_err());
     // Nor is a buffer of a file now gone, nor one with no file now there.
@@ -918,7 +920,7 @@ fn only_the_file_the_walk_opened_is_reached() {
     // Read through the handle the walk opened, unless a buffer has it.
     let read = vet(dir.path(), "a.txt", &[]).unwrap();
     let loaded = read.loaded.expect("loaded");
-    assert_eq!(loaded.text().to_string(), "two\n");
+    assert_eq!(loaded.text().to_string(), "three\n");
     assert!(same_file(
         loaded.disk_stamp().as_ref(),
         stamp(&path).as_ref()
