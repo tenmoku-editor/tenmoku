@@ -53,6 +53,8 @@ fe-ui.workspace = true
 # The workbench's typed commands: `#[kiln::command]` expands to `::kiln::..` paths.
 kiln.workspace = true
 kiln-platform.workspace = true
+# Runs' programs as process trees, stopped together (src/run_process.rs).
+kiln-core.workspace = true
 # The UI string catalogue: the workbench's strings and command titles
 # (docs/decisions/xte5e7hqsw-i18n-design.md).
 kiln-l10n.workspace = true

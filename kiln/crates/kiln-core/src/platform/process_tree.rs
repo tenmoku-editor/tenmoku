@@ -14,11 +14,15 @@
 //!   the job: a job assigned after the start would miss what the program starts first. Its job
 //!   doesn't allow breaking away. Ending the tree is `TerminateJobObject`.
 //!
+//! A [`TreeHandle`] signals the tree from another thread while the [`ProcessTree`] is owned
+//! elsewhere: SIGTERM or SIGKILL to the group on Unix, `TerminateJobObject` on Windows.
+//!
 //! This is the only file in kiln-core with `unsafe` for processes; each block says why it is
 //! sound.
 
 use std::io;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How often [`ProcessTree::cancel_within`] looks whether the tree has ended.
@@ -36,10 +40,100 @@ pub struct ProcessTree {
     child: Child,
     /// The program's status once it is reaped.
     reaped: Option<ExitStatus>,
+    /// The group or job, shared with the tree's [`TreeHandle`]s.
+    signals: Arc<Signals>,
+}
+
+/// What a [`ProcessTree`] and its [`TreeHandle`]s signal the tree through.
+struct Signals {
+    /// Set, under this lock, before the program is reaped; a handle signals only under it and
+    /// while it is unset, so on Unix no handle's signal can reach a group id passed on since.
+    reaped: Mutex<bool>,
     #[cfg(unix)]
     group: unix::Group,
     #[cfg(windows)]
     job: windows::Job,
+}
+
+impl Signals {
+    fn new(#[cfg(unix)] group: unix::Group, #[cfg(windows)] job: windows::Job) -> Arc<Signals> {
+        Arc::new(Signals {
+            reaped: Mutex::new(false),
+            #[cfg(unix)]
+            group,
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    /// SIGTERM, or SIGKILL if `kill`, to the group on Unix; on Windows the job is terminated
+    /// either way. False, and nothing sent, once the program is reaped.
+    fn send(&self, kill: bool) -> bool {
+        let reaped = self
+            .reaped
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if *reaped {
+            return false;
+        }
+        #[cfg(unix)]
+        self.group
+            .signal(if kill { unix::KILL } else { unix::TERM });
+        #[cfg(windows)]
+        {
+            let _ = kill;
+            self.job.kill();
+        }
+        true
+    }
+
+    /// No handle signals from now on: the program is about to be reaped.
+    fn reaping(&self) {
+        *self
+            .reaped
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = true;
+    }
+}
+
+/// Signals a [`ProcessTree`] from any thread, while the tree itself is owned elsewhere; from
+/// [`ProcessTree::handle`].
+///
+/// Once the tree's program is reaped this signals nothing: on Unix its group's id may belong
+/// to another process by then. On Windows it holds the tree's job open, so the job's
+/// kill-on-close waits for the last handle too; the tree terminates the job before it reaps
+/// its program, so nothing of it outlives the tree meanwhile.
+#[derive(Clone)]
+pub struct TreeHandle {
+    signals: Arc<Signals>,
+}
+
+impl TreeHandle {
+    /// Asks the tree to end: SIGTERM to the group on Unix. Windows has no such request for a
+    /// program with no console, so there the job is terminated. False, and nothing sent, once
+    /// the tree's program is reaped.
+    pub fn terminate(&self) -> bool {
+        self.signals.send(false)
+    }
+
+    /// Kills the whole tree: SIGKILL to the group on Unix, `TerminateJobObject` on Windows.
+    /// False, and nothing sent, once the tree's program is reaped.
+    pub fn kill(&self) -> bool {
+        self.signals.send(true)
+    }
+}
+
+impl std::fmt::Debug for TreeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reaped = *self
+            .signals
+            .reaped
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        f.debug_struct("TreeHandle")
+            .field("reaped", &reaped)
+            .finish()
+    }
 }
 
 impl ProcessTree {
@@ -62,7 +156,7 @@ impl ProcessTree {
             Ok(ProcessTree {
                 child,
                 reaped: None,
-                group,
+                signals: Signals::new(group),
             })
         }
         #[cfg(windows)]
@@ -83,7 +177,7 @@ impl ProcessTree {
             Ok(ProcessTree {
                 child,
                 reaped: None,
-                job,
+                signals: Signals::new(job),
             })
         }
     }
@@ -91,6 +185,13 @@ impl ProcessTree {
     /// The program's process id.
     pub fn id(&self) -> u32 {
         self.child.id()
+    }
+
+    /// A handle that signals this tree from another thread, until its program is reaped.
+    pub fn handle(&self) -> TreeHandle {
+        TreeHandle {
+            signals: self.signals.clone(),
+        }
     }
 
     /// Its stdin, if the command piped it and it hasn't been taken.
@@ -118,7 +219,7 @@ impl ProcessTree {
         }
         #[cfg(unix)]
         {
-            self.group.exited()
+            self.signals.group.exited()
         }
         // The process handle this holds keeps its id from being reused, so std's reaping is
         // safe to use.
@@ -140,13 +241,15 @@ impl ProcessTree {
         #[cfg(unix)]
         {
             // The group's last signal: the program is reaped next, which frees its id.
-            self.group.signal(unix::KILL);
+            self.signals.group.signal(unix::KILL);
             // A program that left its group isn't reached by that, and would be waited for
             // forever.
             drop(self.child.kill());
         }
         #[cfg(windows)]
-        self.job.kill();
+        self.signals.job.kill();
+        // No handle signals once the program may be reaped.
+        self.signals.reaping();
         let status = self.child.wait()?;
         self.reaped = Some(status);
         Ok(status)
@@ -179,10 +282,10 @@ impl ProcessTree {
             if let Some(status) = self.reaped {
                 return Ok(status);
             }
-            self.group.signal(unix::TERM);
+            self.signals.group.signal(unix::TERM);
             let ends = std::time::Instant::now().checked_add(grace);
             // Looked at without reaping, so the group's id stays the program's.
-            while self.group.exited()?.is_none() || self.group.others_remain() {
+            while self.signals.group.exited()?.is_none() || self.signals.group.others_remain() {
                 let now = std::time::Instant::now();
                 if ends.is_some_and(|ends| now >= ends) {
                     break;
@@ -204,7 +307,7 @@ impl ProcessTree {
             // On Unix without reaping, so the group's id stays the program's while what is
             // left of it is killed.
             #[cfg(unix)]
-            self.group.wait_exited()?;
+            self.signals.group.wait_exited()?;
             #[cfg(windows)]
             self.child.wait()?;
         }

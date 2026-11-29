@@ -2931,6 +2931,7 @@ dependencies = [
  "imara-diff",
  "kiln",
  "kiln-command",
+ "kiln-core",
  "kiln-l10n",
  "kiln-platform",
  "kiln-plugin",

@@ -178,6 +178,7 @@ fn ended(plugin: &Plugin, job: JobId) -> Ended {
 }
 
 /// The second line `show` printed: the directory it ran in.
+#[cfg_attr(windows, allow(dead_code))]
 fn ran_in(ended: Ended) -> String {
     let Ended::Finished(Ok(shown)) = ended else {
         panic!("show didn't run: {ended:?}");
