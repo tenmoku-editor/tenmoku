@@ -1016,27 +1016,13 @@ impl FaceShaping {
         {
             true => (self.faces).get_or_insert_with(|| Faces::new(text_system, font, font_size)),
             false => {
-                let whole = [TextRun {
-                    len: text.len(),
-                    font: font.clone(),
-                    color: Hsla::default(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }];
+                let whole = [whole_run(font, text.len())];
                 return text_system.layout_line(text, font_size, &whole, None);
             }
         };
         text_runs(text, runs, faces, &mut self.runs);
         if ligature_risk(text, &self.runs) {
-            let whole = [TextRun {
-                len: text.len(),
-                font: font.clone(),
-                color: Hsla::default(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }];
+            let whole = [whole_run(font, text.len())];
             let plain = text_system.layout_line(text, font_size, &whole, None);
             // A character's own glyph: it shaped alone, which the text
             // system caches.
@@ -1076,6 +1062,9 @@ fn ligature_risk(text: &str, runs: &[TextRun]) -> bool {
 pub(crate) struct StyledShaper {
     shaper: Shaper,
     faces: FaceShaping,
+    /// The plain face's digits, probed once a number is first shaped:
+    /// `Some(None)` where they can't be placed without shaping.
+    digits: Option<Option<Digits>>,
 }
 
 impl StyledShaper {
@@ -1083,6 +1072,7 @@ impl StyledShaper {
         Self {
             shaper,
             faces: FaceShaping::default(),
+            digits: None,
         }
     }
 
@@ -1104,6 +1094,145 @@ impl TextMeasure for StyledShaper {
         } = &self.shaper;
         let layout = (self.faces).layout(text_system, font, *font_size, text, runs);
         self.shaper.line(text, layout, colour_runs(runs))
+    }
+
+    /// Placed from the plain face's digits where they're tabular
+    /// ([`Digits`]), else shaped.
+    fn shape_digits(&mut self, digits: &str, style: &SpanStyle) -> Line {
+        let run = [StyleRun {
+            len: digits.len(),
+            style: *style,
+        }];
+        let placeable = !style.changes_face() && digits.bytes().all(|b| b.is_ascii_digit());
+        let Shaper {
+            text_system,
+            font,
+            font_size,
+        } = &self.shaper;
+        let probed = placeable.then(|| {
+            self.digits.get_or_insert_with(|| {
+                let pairs = DIGIT_PAIRS.as_str();
+                let whole = [whole_run(font, pairs.len())];
+                Digits::probe(
+                    pairs,
+                    &text_system.layout_line(pairs, *font_size, &whole, None),
+                )
+            })
+        });
+        match probed.and_then(|probed| probed.as_ref()?.layout(digits)) {
+            Some(layout) => self
+                .shaper
+                .line(digits, Arc::new(layout), colour_runs(&run)),
+            None => self.shape(digits, &run),
+        }
+    }
+}
+
+/// Every ordered pair of digits, side by side: `000102…9899`.
+static DIGIT_PAIRS: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| (0..100).map(|n| format!("{n:02}")).collect());
+
+/// A face's digits, where each is one glyph, the same whatever digit is
+/// beside it, a fixed pitch apart: tabular figures with no kerning or
+/// contextual forms between them, as code fonts' are. A number is then
+/// placed from them as its shaping would place it, rather than shaped,
+/// which each row a jump scrolls to would otherwise have its line number
+/// be (T975).
+#[derive(Clone, Debug)]
+pub(crate) struct Digits {
+    font_id: FontId,
+    /// Each digit's glyph and whether it's an emoji's.
+    glyphs: [(GlyphId, bool); 10],
+    /// The x of each glyph of the probe, then its width: where the shaper
+    /// put the `n`th digit of any number, and ended one of `n` digits.
+    xs: Vec<Pixels>,
+    font_size: Pixels,
+    ascent: Pixels,
+    descent: Pixels,
+}
+
+impl Digits {
+    /// The digits of `layout`, the shaping of `probe` (ASCII digits alone),
+    /// if every glyph is its digit's own, at the same place a fixed pitch
+    /// would put it. Shaped with each pair of digits side by side, so kerning
+    /// or a contextual form between any two shows.
+    pub(crate) fn probe(probe: &str, layout: &LineLayout) -> Option<Self> {
+        let [run] = layout.runs.as_slice() else {
+            return None;
+        };
+        if run.glyphs.len() != probe.len() || probe.is_empty() {
+            return None;
+        }
+        let pitch = f32::from(layout.width) / probe.len() as f32;
+        let mut glyphs: [Option<(GlyphId, bool)>; 10] = [None; 10];
+        for ((ix, digit), glyph) in probe.bytes().enumerate().zip(&run.glyphs) {
+            let digit = usize::from(digit.checked_sub(b'0').filter(|digit| *digit < 10)?);
+            let placed = glyph.index == ix
+                && f32::from(glyph.position.y) == 0.
+                && (f32::from(glyph.position.x) - pitch * ix as f32).abs() <= DIGIT_SLACK;
+            let own = *glyphs[digit].get_or_insert((glyph.id, glyph.is_emoji));
+            if !placed || own != (glyph.id, glyph.is_emoji) {
+                return None;
+            }
+        }
+        if glyphs.iter().any(Option::is_none) {
+            return None;
+        }
+        let xs = (run.glyphs.iter().map(|glyph| glyph.position.x))
+            .chain([layout.width])
+            .collect();
+        Some(Self {
+            font_id: run.font_id,
+            glyphs: glyphs.map(|glyph| glyph.unwrap_or((GlyphId(0), false))),
+            xs,
+            font_size: layout.font_size,
+            ascent: layout.ascent,
+            descent: layout.descent,
+        })
+    }
+
+    /// `digits` (ASCII digits alone) laid out as shaping would, unless
+    /// there are more than the probe had.
+    pub(crate) fn layout(&self, digits: &str) -> Option<LineLayout> {
+        let width = *self.xs.get(digits.len())?;
+        let glyphs = (digits.bytes().enumerate())
+            .map(|(ix, digit)| {
+                let (id, is_emoji) = self.glyphs[usize::from(digit - b'0')];
+                gpui::ShapedGlyph {
+                    id,
+                    position: point(self.xs[ix], px(0.)),
+                    index: ix,
+                    is_emoji,
+                }
+            })
+            .collect();
+        Some(LineLayout {
+            font_size: self.font_size,
+            width,
+            ascent: self.ascent,
+            descent: self.descent,
+            runs: vec![ShapedRun {
+                font_id: self.font_id,
+                glyphs,
+            }],
+            len: digits.len(),
+        })
+    }
+}
+
+/// How far, in pixels, a probed digit may be from where its pitch puts it:
+/// CoreText sums advances in floating point.
+const DIGIT_SLACK: f32 = 0.01;
+
+/// One run in `font` over `len` bytes, the colours left to decoration runs.
+fn whole_run(font: &Font, len: usize) -> TextRun {
+    TextRun {
+        len,
+        font: font.clone(),
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
     }
 }
 
@@ -1163,14 +1292,7 @@ impl TextMeasure for Shaper {
     type Line = Line;
 
     fn shape(&mut self, text: &str, runs: &[StyleRun<Hsla>]) -> Line {
-        let whole = [TextRun {
-            len: text.len(),
-            font: self.font.clone(),
-            color: Hsla::default(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
+        let whole = [whole_run(&self.font, text.len())];
         let layout = (self.text_system).layout_line(text, self.font_size, &whole, None);
         self.line(text, layout, decoration_runs(runs))
     }
@@ -5747,6 +5869,8 @@ fn visible_columns(scroll_x: f32, text_width: f32, space: f32) -> Option<Range<u
 mod foreground_spans_tests;
 #[cfg(test)]
 mod highlight_limit_tests;
+#[cfg(test)]
+mod scroll_jump_shape_tests;
 #[cfg(test)]
 mod tests;
 

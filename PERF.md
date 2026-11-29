@@ -167,7 +167,44 @@ the event to the scene being committed with `render_to_image`; it leaves out
 vsync, the compositor and the GPU's own time, as the keystroke bench's numbers
 do. Budget: frame p99 at most 8.33 ms (120 fps).
 
-Apple M3 Max (14 cores), bench at commit 0ccc6f6, 2026-11-02, release build,
+**T975, 2026-11-28:** Apple M3 Max (14 cores), release build, the bench
+binaries of base 3edd88b and of 5c74514 (line numbers placed from the face's
+probed digits rather than shaped, below) run alternately, five rounds of the
+three `1m-plain` cases, one-minute load 13.1-15.5 throughout. Each cell is
+the case's fastest run of five by frame p99:
+
+| Case (base run / T975 run) | Frame p50 / p99 / max | Prepaint p50 / p99 / max | Paint p50 / p99 / max | Over 8.33 ms | p99 <= 8.33 ms |
+|---|---|---|---|---|---|
+| `smooth/1m-plain`, base (3) | 0.56 / 0.83 / 1.7 ms | 0.20 / 0.31 / 0.35 ms | 0.21 / 0.29 / 0.37 ms | 0 of 600 | holds |
+| `smooth/1m-plain`, T975 (5) | 0.50 / 0.80 / 1.8 ms | 0.14 / 0.26 / 0.32 ms | 0.21 / 0.31 / 0.37 ms | 0 of 600 | holds |
+| `jump/1m-plain`, base (5) | 2.7 / 3.6 / 4.7 ms | 2.3 / 2.9 / 3.7 ms | 0.23 / 0.37 / 0.92 ms | 0 of 600 | holds |
+| `jump/1m-plain`, T975 (2) | 1.7 / 2.3 / 2.3 ms | 1.3 / 1.7 / 1.7 ms | 0.23 / 0.36 / 0.51 ms | 0 of 600 | holds |
+| `jump/1m-plain-wrapped`, base (2) | 2.3 / 3.6 / 6.6 ms | 2.0 / 3.1 / 5.9 ms | 0.20 / 0.27 / 0.28 ms | 0 of 600 | holds |
+| `jump/1m-plain-wrapped`, T975 (2) | 1.9 / 2.3 / 2.5 ms | 1.4 / 1.7 / 1.9 ms | 0.23 / 0.30 / 0.40 ms | 0 of 600 | holds |
+| `jump/7mb-rust`, T975 (one run) | 72 / 221 / 281 ms | 71 / 220 / 280 ms | 0.27 / 1.5 / 5.3 ms | 563 of 600 | **misses** |
+
+Across all five runs, jump prepaint p50 went from 2.26-2.70 ms to
+1.25-1.45 ms on `jump/1m-plain` and from 1.98-2.72 ms to 1.27-1.48 ms on
+`jump/1m-plain-wrapped`; base today is slower than T974's numbers below
+(other load, other day), so compare within this table. A sampled profile
+put nearly all of a plain jump frame's prepaint in CoreText through GPUI's
+`layout_line`, half of it the gutter's ~40 line numbers, each a call of its
+own that a jump's new rows miss GPUI's two-frame line cache with. Line
+numbers are now placed from the editor face's digits when a probe of every
+pair of digits shows them tabular, with no kerning, ligature or contextual
+form between them (fe-gpui `Digits`); otherwise they're shaped as before.
+What's left of a plain jump frame's prepaint, about 95%, is CoreText shaping
+the text rows themselves.
+
+`jump/7mb-rust` misses the budget by far, base and T975 alike, and isn't a
+shaping cost: since T649 (2026-11-15) Rust `///` and `//!` comments are
+injected through `injection.doc-prefix`, and `fe_syntax::injection::DocRun`
+walks a doc line's parent's children from the first to find the run it's in.
+In this file the parent is the root, with about 77k children, so each
+visible doc comment walks tens of thousands of siblings a frame. That fix is
+T2226; rerun this case after it.
+
+**T974, 2026-11-02 (before T649):** Apple M3 Max (14 cores), bench at commit 0ccc6f6, 2026-11-02, release build,
 five back-to-back runs (T974). **Not a quiet machine, by decision:** other lanes
 kept building, and the one-minute load average read 20.8-23.8 across the runs
 (22.9, 23.0, 23.8, 20.9, 20.8 before each; 21-24 after). Each case below is its

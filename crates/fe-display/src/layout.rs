@@ -112,6 +112,18 @@ pub trait TextMeasure {
     /// Shapes one row of displayed text (tabs already expanded, no newline).
     /// `runs` cover `text` exactly.
     fn shape(&mut self, text: &str, runs: &[StyleRun<Self::Style>]) -> Self::Line;
+
+    /// Shapes a line number: `digits` is ASCII digits alone, in one style.
+    /// By default as any text is; a measure that can place digits from ones
+    /// it shaped before may, since each row a jump scrolls to has a number
+    /// no frame shaped.
+    fn shape_digits(&mut self, digits: &str, style: &Self::Style) -> Self::Line {
+        let run = StyleRun {
+            len: digits.len(),
+            style: style.clone(),
+        };
+        self.shape(digits, &[run])
+    }
 }
 
 /// A shaped line. Indices are byte offsets into its text.
@@ -1815,13 +1827,6 @@ fn lay_out_frame<M: TextMeasure>(
         })
         .collect();
 
-    let mut shape = |text: &str, style: &M::Style| {
-        let run = StyleRun {
-            len: text.len(),
-            style: style.clone(),
-        };
-        measure.shape(text, &[run])
-    };
     // Rows that start their buffer row.
     let first_rows = || {
         rows.iter()
@@ -1849,7 +1854,7 @@ fn lay_out_frame<M: TextMeasure>(
             };
             let (primary_line, first_line) = relative_from.unwrap_or_default();
             let number = numbers.shown(row.buffer_row, first_line + ix as u32, primary_line)?;
-            let line = shape(&number.to_string(), style);
+            let line = measure.shape_digits(&number.to_string(), style);
             let origin = Vec2 {
                 x: fold_column_x - number_gap - line.width(),
                 y: row_top(row.row),
@@ -1861,7 +1866,11 @@ fn lay_out_frame<M: TextMeasure>(
         .into_iter()
         .map(|ix| {
             let row = &rows[ix];
-            let line = shape(FOLD_MARKER, &styles.line_number);
+            let run = StyleRun {
+                len: FOLD_MARKER.len(),
+                style: styles.line_number.clone(),
+            };
+            let line = measure.shape(FOLD_MARKER, &[run]);
             FoldMarker {
                 rect: Rect {
                     x: x_at(row, row.end, long_rows, widths) + em,
