@@ -483,6 +483,8 @@ fn stamp(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> Option<Disk
 
 /// `stamp` for a file of `len` bytes written later: another file's, as the
 /// buffer sees it.
+// Off unix a DiskStamp is only len and modified, so the update has nothing left.
+#[cfg_attr(not(unix), allow(clippy::needless_update))]
 fn later(stamp: DiskStamp, len: usize) -> DiskStamp {
     DiskStamp {
         len: len as u64,
