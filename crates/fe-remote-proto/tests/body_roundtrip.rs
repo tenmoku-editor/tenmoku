@@ -53,6 +53,24 @@ fn time() -> impl Strategy<Value = Time> {
     (any::<i64>(), 0u32..1_000_000_000).prop_map(|(secs, nanos)| Time { secs, nanos })
 }
 
+/// A [`Time`] this machine's `SystemTime` holds exactly. On unix that is any
+/// nanosecond within ±2^40 s. Windows' counts an `i64` of 100 ns intervals
+/// from 1601, so there it is whole 100 ns, from 1601 to the last whole
+/// second that count reaches.
+fn system_time() -> impl Strategy<Value = Time> {
+    const FROM_1601_TO_EPOCH: i64 = 11_644_473_600;
+    let (secs, step) = if cfg!(unix) {
+        (-(1i64 << 40)..(1i64 << 40), 1u32)
+    } else {
+        let end = i64::MAX / 10_000_000 - FROM_1601_TO_EPOCH;
+        (-FROM_1601_TO_EPOCH..end, 100)
+    };
+    (secs, 0..1_000_000_000 / step).prop_map(move |(secs, steps)| Time {
+        secs,
+        nanos: steps * step,
+    })
+}
+
 fn stamp() -> impl Strategy<Value = DiskStamp> {
     (any::<u64>(), time(), any::<u64>(), any::<u64>()).prop_map(|(len, modified, dev, ino)| {
         DiskStamp {
@@ -457,8 +475,7 @@ proptest! {
     }
 
     #[test]
-    fn a_time_round_trips_through_system_time(secs in -(1i64 << 40)..(1i64 << 40), nanos in 0u32..1_000_000_000) {
-        let time = Time { secs, nanos };
+    fn a_time_round_trips_through_system_time(time in system_time()) {
         let system = time.to_system_time().unwrap();
         prop_assert_eq!(Time::from(system), time);
     }

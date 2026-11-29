@@ -96,7 +96,10 @@ fn a_hosted_search_with_globs_matches_search_filtered() {
     let rels: Vec<_> = (expected.0.iter().flatten())
         .map(|file| file.rel.as_str())
         .collect();
-    assert_eq!(rels, ["docs/e.md", "src/b.rs"]);
+    // A rel is the walk's relative path, in the host's separator form.
+    let host_form =
+        ["docs/e.md", "src/b.rs"].map(|rel| rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    assert_eq!(rels, host_form);
     let globs = SearchFilter::globs(&include, &exclude);
     let got = hosted(&LocalSearch, dir.path(), &query, &globs);
     assert_eq!(got, expected);
@@ -267,12 +270,13 @@ const QUIET: Duration = Duration::from_secs(3);
 
 /// What one watcher delivered while `changes_through` waited on it.
 struct Wait {
-    /// Every change delivered, up to and including the batch naming `last`.
+    /// Every change delivered, up to and including the batch that left
+    /// nothing wanted missing.
     seen: HashSet<FsChange>,
     /// Each batch (when, after how many rewrites, which changes), quiet
     /// period and rewrite, in order.
     timeline: Vec<String>,
-    /// Why the wait ended without `last`: the deadline or a disconnect.
+    /// Why the wait ended with changes missing: the deadline or a disconnect.
     failure: Option<&'static str>,
 }
 
@@ -280,24 +284,37 @@ impl Wait {
     /// One line per watcher for a failure message: how its wait ended, and
     /// everything it delivered and when.
     fn report(&self, label: &str) -> String {
-        let end = self.failure.unwrap_or("named the last file");
+        let end = self.failure.unwrap_or("delivered every change");
         format!("{label}: {end}; {:#?}", self.timeline)
+    }
+
+    /// The changes in `wanted` not delivered: none after a rescan, which
+    /// says that anything may have changed.
+    fn missing<'a>(&self, wanted: &'a HashSet<FsChange>) -> Vec<&'a FsChange> {
+        if self.seen.contains(&FsChange::Rescan) {
+            return Vec::new();
+        }
+        let unseen = |change: &&FsChange| !self.seen.contains(*change);
+        wanted.iter().filter(unseen).collect()
     }
 }
 
-/// Every change `next` delivers up to and including the batch that names
-/// `last`: a watcher delivers a change after those made before it, so this
-/// is everything before `last` too. It never panics, so the caller can wait
-/// on every watcher and report all of their timelines together.
+/// Every change `next` delivers until each one in `wanted` has come, or a
+/// rescan in their place. Naming one file doesn't mean a watcher has named
+/// those changed before it: events can be coalesced, into a rescan too, or
+/// dropped and rescanned. It never panics, so the caller can wait on every
+/// watcher and report all of their timelines together.
 ///
 /// Under heavy load (a security scanner pinning the CPU) FSEvents has
 /// delivered a batch many seconds late or not at all; which, the timeline
 /// can't say, because a batch that comes after a rewrite may hold the
 /// original event delayed, not lost. So the wait is long, and when nothing
-/// arrives for `quiet` `last` is written again, which names it in a fresh
-/// event without changing the set of paths: the test tolerates either. A
-/// disconnected watcher fails at once, without writing anything.
+/// arrives for `quiet` `last`, the file written last, is written again,
+/// which names it in a fresh event without changing the set of paths: the
+/// test tolerates either. A disconnected watcher fails at once, without
+/// writing anything.
 fn changes_through(
+    wanted: &HashSet<FsChange>,
     last: &Path,
     quiet: Duration,
     deadline: Duration,
@@ -309,11 +326,10 @@ fn changes_through(
         timeline: Vec::new(),
         failure: None,
     };
-    let wanted = FsChange::Path(last.to_path_buf());
     let mut rewrites = 0;
-    while !wait.seen.contains(&wanted) {
+    while !wait.missing(wanted).is_empty() {
         let Some(left) = deadline.checked_sub(start.elapsed()) else {
-            wait.failure = Some("no last file by the deadline");
+            wait.failure = Some("changes missing at the deadline");
             break;
         };
         match next(left.min(quiet)) {
@@ -342,8 +358,8 @@ fn changes_through(
     wait
 }
 
-/// `Err` with both watchers' reports unless each named `last` and delivered
-/// every path in `changed`. Only those are compared: the writes that built
+/// `Err` with both watchers' reports unless each delivered every path in
+/// `changed`, or a rescan. Only those are compared: the writes that built
 /// the project before the watchers started can still be in fseventsd's queue
 /// when a stream opens, and reach one watcher and not the other (the root,
 /// `src`, `main.rs`).
@@ -353,7 +369,7 @@ fn compare(direct: &Wait, hosted: &Wait, changed: &HashSet<FsChange>) -> Result<
         if let Some(why) = wait.failure {
             return Err(format!("the {label} failed ({why})\n{reports}"));
         }
-        let missing: Vec<_> = changed.difference(&wait.seen).collect();
+        let missing = wait.missing(changed);
         if !missing.is_empty() {
             return Err(format!("the {label} missed {missing:?}\n{reports}"));
         }
@@ -381,13 +397,38 @@ fn batch(paths: &[&Path]) -> Vec<FsChange> {
         .collect()
 }
 
+fn paths(paths: &[&Path]) -> HashSet<FsChange> {
+    batch(paths).into_iter().collect()
+}
+
+#[test]
+fn a_wait_goes_on_past_the_last_file_until_every_change_or_a_rescan_comes() {
+    let dir = tempfile::tempdir().unwrap();
+    let last = dir.path().join("last.rs");
+    let other = dir.path().join("other.rs");
+    let wanted = paths(&[&other, &last]);
+    for late in [batch(&[&other]), vec![FsChange::Rescan]] {
+        let (tx, rx) = mpsc::channel();
+        tx.send(batch(&[&last])).unwrap();
+        tx.send(late).unwrap();
+        let wait = changes_through(&wanted, &last, QUIET, LOADED_TIMEOUT, |left| {
+            rx.recv_timeout(left)
+        });
+        assert_eq!(wait.failure, None);
+        assert_eq!(wait.timeline.len(), 2);
+        assert!(wait.missing(&wanted).is_empty());
+    }
+}
+
 #[test]
 fn a_disconnected_watcher_fails_without_rewriting() {
     let dir = tempfile::tempdir().unwrap();
     let last = dir.path().join("last.rs");
     let (tx, rx) = mpsc::channel::<Vec<FsChange>>();
     drop(tx);
-    let wait = changes_through(&last, QUIET, LOADED_TIMEOUT, |left| rx.recv_timeout(left));
+    let wait = changes_through(&paths(&[&last]), &last, QUIET, LOADED_TIMEOUT, |left| {
+        rx.recv_timeout(left)
+    });
     assert_eq!(wait.failure, Some("the watcher went away"));
     assert!(!last.exists());
 }
@@ -398,7 +439,9 @@ fn a_quiet_watcher_gets_the_file_rewritten_until_it_names_it() {
     let last = dir.path().join("last.rs");
     let (tx, rx) = mpsc::channel();
     let mut quiet_waits = 0;
-    let wait = changes_through(&last, Duration::from_millis(10), LOADED_TIMEOUT, |left| {
+    let wanted = paths(&[&last]);
+    let quiet = Duration::from_millis(10);
+    let wait = changes_through(&wanted, &last, quiet, LOADED_TIMEOUT, |left| {
         if last.exists() {
             tx.send(batch(&[&last])).unwrap();
         } else {
@@ -419,12 +462,13 @@ fn a_watcher_that_never_names_the_file_fails_at_the_deadline_with_what_it_saw() 
     let (tx, rx) = mpsc::channel();
     tx.send(batch(&[&other])).unwrap();
     let wait = changes_through(
+        &paths(&[&last]),
         &last,
         Duration::from_millis(10),
         Duration::from_millis(60),
         |left| rx.recv_timeout(left),
     );
-    assert_eq!(wait.failure, Some("no last file by the deadline"));
+    assert_eq!(wait.failure, Some("changes missing at the deadline"));
     let report = wait.report("watcher");
     assert!(report.contains("other.rs"), "{report}");
     assert!(report.contains("rewrote the file"), "{report}");
@@ -444,7 +488,7 @@ fn a_failure_reports_both_watchers_timelines_and_batch_contents() {
     let silent = Wait {
         seen: HashSet::new(),
         timeline: vec!["3s: quiet, rewrote the file".into()],
-        failure: Some("no last file by the deadline"),
+        failure: Some("changes missing at the deadline"),
     };
     // The direct watcher failing still shows what the host delivered.
     let error = compare(&silent, &named, &changed).unwrap_err();
@@ -459,7 +503,7 @@ fn a_failure_reports_both_watchers_timelines_and_batch_contents() {
     };
     let error = compare(&named, &partial, &changed).unwrap_err();
     assert!(error.contains("the host missed"), "{error}");
-    assert!(error.contains("watcher: named the last file"), "{error}");
+    assert!(error.contains("watcher: delivered every change"), "{error}");
     assert!(compare(&named, &named, &changed).is_ok());
 }
 
@@ -478,8 +522,7 @@ fn a_hosted_watch_delivers_the_watchers_changes() {
     let host: &dyn WatchHost = &LocalWatch;
     let hosted = host.watch(&root).unwrap();
 
-    // A create, a rename and a removal, then one file written last, which
-    // each watcher reports after the rest.
+    // A create, a rename and a removal, then one file written last.
     fs::write(root.join("src/new.rs"), "").unwrap();
     fs::rename(root.join("src/old.rs"), root.join("src/moved.rs")).unwrap();
     fs::remove_file(root.join("src/gone.rs")).unwrap();
@@ -489,13 +532,14 @@ fn a_hosted_watch_delivers_the_watchers_changes() {
     // Each watcher coalesces into batches as its own thread wakes, so the
     // batches can differ; the changes they hold don't. Both are waited on
     // before anything is judged, so a failure shows both timelines.
-    let from_watcher = changes_through(&last, QUIET, LOADED_TIMEOUT, |left| {
+    let changed = changed_set(&root);
+    let from_watcher = changes_through(&changed, &last, QUIET, LOADED_TIMEOUT, |left| {
         direct.recv_timeout(left)
     });
-    let from_host = changes_through(&last, QUIET, LOADED_TIMEOUT, |left| {
+    let from_host = changes_through(&changed, &last, QUIET, LOADED_TIMEOUT, |left| {
         hosted.recv_timeout(left)
     });
-    if let Err(error) = compare(&from_watcher, &from_host, &changed_set(&root)) {
+    if let Err(error) = compare(&from_watcher, &from_host, &changed) {
         panic!("{error}");
     }
 }
