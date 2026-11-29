@@ -87,9 +87,9 @@ pub enum MergeError {
     Git(#[from] GitError),
 }
 
-/// A branch to switch to, by the kind of ref it is, so a short name both
-/// kinds have (a local `origin/feat` and the remote one) can't be taken for
-/// the other.
+/// A branch to switch to, or a tag, by the kind of ref it is, so a short
+/// name two kinds have (a local `origin/feat` and the remote one) can't be
+/// taken for another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchRef {
     /// A local branch, by its short name.
@@ -97,6 +97,9 @@ pub enum BranchRef {
     /// A remote-tracking branch: its configured remote's whole name and the
     /// branch on it, `team/origin` and `feat` for `team/origin/feat`.
     Remote { remote: String, branch: String },
+    /// A tag, by its name under `refs/tags/`, which a switch checks out
+    /// detached.
+    Tag(String),
 }
 
 impl BranchRef {
@@ -105,13 +108,14 @@ impl BranchRef {
         match self {
             BranchRef::Local(name) => format!("refs/heads/{name}"),
             BranchRef::Remote { remote, branch } => format!("refs/remotes/{remote}/{branch}"),
+            BranchRef::Tag(name) => format!(kiln_l10n::verbatim!("refs/tags/{}"), name),
         }
     }
 
-    /// Its short name, `feat` or `origin/feat`, as git shows it.
+    /// Its short name, `feat`, `origin/feat` or `v1.0`, as git shows it.
     fn short_name(&self) -> String {
         match self {
-            BranchRef::Local(name) => name.clone(),
+            BranchRef::Local(name) | BranchRef::Tag(name) => name.clone(),
             BranchRef::Remote { remote, branch } => format!("{remote}/{branch}"),
         }
     }
@@ -120,8 +124,16 @@ impl BranchRef {
 impl Repo {
     /// Switches to `target`: a local branch, or for a remote-tracking one
     /// the local branch of its name if one exists, else a new one tracking
-    /// it. As [`Repo::switch`] otherwise.
+    /// it; a tag's commit, detached ([`Repo::checkout_detached`]). As
+    /// [`Repo::switch`] otherwise.
     pub fn switch_to(&self, target: &BranchRef, force: bool) -> Result<(), SwitchError> {
+        if let BranchRef::Tag(_) = target {
+            let full = target.full_name();
+            if !self.ref_exists(&full)? {
+                return Err(SwitchError::NotFound);
+            }
+            return self.checkout_detached(&full, force);
+        }
         let mut args: Vec<OsString> = ["switch", "-q"].map(OsString::from).into();
         if force {
             args.push("--discard-changes".into());
@@ -130,7 +142,7 @@ impl Repo {
             Some(local) => args.push(local.into()),
             None => {
                 let BranchRef::Remote { remote, branch } = target else {
-                    unreachable!("a local target resolves to itself");
+                    unreachable!("a local target resolves to itself, and a tag is detached");
                 };
                 let tracked = format!("refs/remotes/{remote}/{branch}");
                 args.extend(["-c".into(), branch.into(), "--track".into(), tracked.into()]);
@@ -149,17 +161,17 @@ impl Repo {
     }
 
     /// The local branch `target` switches to: none for a remote-tracking
-    /// one with no local branch of its name, which a switch creates.
+    /// one with no local branch of its name, which a switch creates, or a
+    /// tag, which it detaches at.
     fn resolve_ref(&self, target: &BranchRef) -> Result<Option<String>, SwitchError> {
-        let (full, local) = match target {
-            BranchRef::Local(name) => (format!("refs/heads/{name}"), name),
-            BranchRef::Remote { remote, branch } => {
-                (format!("refs/remotes/{remote}/{branch}"), branch)
-            }
-        };
-        if !self.ref_exists(&full)? {
+        if !self.ref_exists(&target.full_name())? {
             return Err(SwitchError::NotFound);
         }
+        let local = match target {
+            BranchRef::Local(name) => name,
+            BranchRef::Remote { branch, .. } => branch,
+            BranchRef::Tag(_) => return Ok(None),
+        };
         let is_local = matches!(target, BranchRef::Local(_))
             || self.ref_exists(&format!("refs/heads/{local}"))?;
         Ok(is_local.then(|| local.clone()))
@@ -190,6 +202,42 @@ impl Repo {
         })
     }
 
+    /// Checks out `rev`, anything git takes for a commit (a tag, a branch,
+    /// a hash, `HEAD~2`), with HEAD detached there (`git switch --detach`).
+    /// Local changes come along as [`Repo::switch`] carries them, and those
+    /// that clash refuse it as there; with `force`, they're discarded. One
+    /// git can't resolve to a commit is [`SwitchError::Failed`], with what
+    /// git said. Blocks until git exits.
+    pub fn checkout_detached(&self, rev: &str, force: bool) -> Result<(), SwitchError> {
+        let mut args: Vec<OsString> = ["switch", "-q", "--detach"].map(OsString::from).into();
+        if force {
+            args.push("--discard-changes".into());
+        }
+        // A revision that starts with `-` is a revision all the same.
+        args.extend(["--end-of-options".into(), rev.into()]);
+        self.run_switch(&args)
+    }
+
+    /// Stashes local changes, untracked files included, then checks out
+    /// the commit `rev` meant before the stash, detached, as
+    /// [`Repo::checkout_detached`] does. The stash is left for the user to
+    /// pop.
+    pub fn stash_and_checkout_detached(&self, rev: &str) -> Result<(), SwitchError> {
+        let args = ["rev-parse", "--verify", "-q", "--end-of-options"].map(OsString::from);
+        let mut args: Vec<OsString> = args.into();
+        args.push(format!(kiln_l10n::verbatim!("{}^{{commit}}"), rev).into());
+        let output = run_raw(&self.workdir, Access::Read, &args, None, &[])?;
+        if !output.status.success() {
+            // Nothing is stashed for a revision that can't be checked out:
+            // git says why.
+            return self.checkout_detached(rev, false);
+        }
+        // The commit it means now: stashing moves `stash@{0}` and the like.
+        let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        self.stash(rev)?;
+        self.checkout_detached(&commit, false)
+    }
+
     /// Switches to the local branch `name`, or to a remote-tracking one
     /// (`origin/feature`): its local branch if one of that name exists, else a
     /// new one tracking it. Local changes that don't clash come along; with
@@ -209,7 +257,7 @@ impl Repo {
     }
 
     /// Makes branch `name` at `start`, tracking it when it's a
-    /// remote-tracking branch and not when it's a local one, whatever
+    /// remote-tracking branch and not when it's a local one or a tag, whatever
     /// `branch.autoSetupMerge` says (`git branch --track` / `--no-track`).
     /// With `switch`, also switches to it, carrying local changes as
     /// [`Repo::switch`] does (`git switch -c`); a clash leaves no branch made.
@@ -230,7 +278,7 @@ impl Repo {
             return Err(SwitchError::Exists);
         }
         let track = match start {
-            BranchRef::Local(_) => "--no-track",
+            BranchRef::Local(_) | BranchRef::Tag(_) => "--no-track",
             BranchRef::Remote { .. } => "--track",
         };
         if switch {

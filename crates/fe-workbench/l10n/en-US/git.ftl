@@ -161,11 +161,13 @@ workbench-git-branches-push = Push
 workbench-git-branches-publish = Publish Branch
 workbench-git-branches-fetch = Fetch
 workbench-git-branches-new = New Branch…
+workbench-git-branches-checkout-revision = Checkout Tag or Revision…
 # The sections' titles.
 workbench-git-branches-recent = Recent
 workbench-git-branches-local = Local
 workbench-git-branches-remote = Remote
-# A branch's actions: $name is the branch, as `feat` or `origin/feat`;
+workbench-git-branches-tags = Tags
+# A branch's actions, and a tag's: $name is the branch, as `feat` or `origin/feat`, or the tag;
 # $into is the branch checked out.
 workbench-git-branches-checkout = Checkout
 workbench-git-branches-new-from = New Branch from '{ $name }'…
@@ -177,8 +179,14 @@ workbench-git-branches-update-branch = Update
 # The name's picker's row: $start is the branch it's made from.
 workbench-git-branches-create-from = Create branch '{ $name }' from '{ $start }' and switch to it
 workbench-git-branches-rename-to = Rename '{ $old }' to '{ $name }'
+# Checkout Tag or Revision…'s prompt, before anything's typed, and its row:
+# $name is what's typed, a tag, a branch, a commit or an expression like HEAD~2.
+workbench-git-branches-revision-placeholder = Tag, branch or revision
+workbench-git-branches-checkout-row = Checkout '{ $name }' detached
 # How they went.
 workbench-git-branches-merged = Merged { $name } into { $into }
+# A tag or a revision checked out, with HEAD detached there.
+workbench-git-branches-detached = Checked out { $name } (detached HEAD)
 workbench-git-branches-merge-conflicts =
     The merge stopped on conflicts in { $count ->
         [one] 1 file

@@ -6,21 +6,26 @@
 //! - **Search.** Its first row, the `Search branches and actions` field,
 //!   has focus and takes what's typed, composed or pasted, with a text
 //!   field's editing keys. Everything below keeps only what holds the
-//!   text, ignoring case: the actions by title, the branches by name, in
-//!   folded groups too.
+//!   text, ignoring case: the actions by title, the branches and tags by
+//!   name, in folded groups too.
 //! - **Actions.** Update Project (`git.update_project`: fetch, then
 //!   fast-forward), Commit… (the Changes panel and its message box), Push
 //!   (Publish Branch with no upstream) and Fetch; then New Branch…, which
-//!   asks for the name of a branch to make at HEAD and switch to. Each has
-//!   its icon, and, right-aligned, the key that runs its command in the
-//!   workbench, read from the keymap as it's drawn ([`KeyHints`]).
+//!   asks for the name of a branch to make at HEAD and switch to, and
+//!   Checkout Tag or Revision…, which asks for a revision (a tag, a branch,
+//!   a hash, `HEAD~2`) in the same prompt, checks it out detached and says
+//!   so, or shows git's refusal in the prompt. Each has its icon, and,
+//!   right-aligned, the key that runs its command in the workbench, read
+//!   from the keymap as it's drawn ([`KeyHints`]).
 //! - **Branches.** Recent, the last five local branches checked out (from
 //!   the reflog), newest first; Local, newest tip first; and Remote, under
 //!   each remote's name. Each row shows the branch's name, a check on the
 //!   one checked out, how far a local branch is from its upstream as the
 //!   title bar draws it ([`crate::git::sync_arrows`]), its tip's summary,
-//!   a local branch's upstream, its tip's age, and a chevron.
-//! - **Groups.** Recent, Local, Remote and each remote's name fold and
+//!   a local branch's upstream, its tip's age, and a chevron. Then Tags,
+//!   newest commit first: each with a tag icon, its name, its commit's
+//!   summary and age, and a chevron.
+//! - **Groups.** Recent, Local, Remote, each remote's name and Tags fold and
 //!   unfold by a click, Enter, or Left and Right on them; what's folded is
 //!   remembered for the session, a window's own ([`Folded`]). While
 //!   something's typed, every group shows what holds it.
@@ -32,8 +37,9 @@
 //!   with) and Delete (a local branch but the current one: a branch that
 //!   isn't fully merged asks first). The current branch has New Branch
 //!   from, Rename, Push, Pull and Update instead; a remote-tracking one
-//!   Checkout (a local branch tracking it), New Branch from and Merge.
-//!   Left or Escape closes them.
+//!   Checkout (a local branch tracking it), New Branch from and Merge; a
+//!   tag Checkout (detached), New Branch from and Merge. Left or Escape
+//!   closes them.
 //!
 //! The widget's click, or `git.branches_menu` from a key, closes it while
 //! it shows. Up and Down move the highlight, wrapping, over the actions and the
@@ -45,7 +51,7 @@
 
 use std::{cell::Cell, collections::HashSet, path::Path, rc::Rc};
 
-use fe_git::{Branch, BranchError, BranchRef, MergeError, Repo, Upstream};
+use fe_git::{Branch, BranchError, BranchRef, MergeError, Repo, Tag, Upstream};
 use fe_ui::{
     ActiveTheme as _, Icon, MenuEntry, MenuInput, MenuModifiers, PopupMenu, Role, States,
     TextInput, TextInputEvent,
@@ -138,6 +144,8 @@ enum Row {
     Remote(String),
     /// A branch in a section, by its index in the listing.
     Branch(Section, usize),
+    /// A tag, under Tags, by its index in theirs.
+    Tag(usize),
     /// What shows when nothing holds the search.
     NoMatch,
 }
@@ -147,7 +155,7 @@ impl Row {
     fn is_item(&self) -> bool {
         matches!(
             self,
-            Row::Action(_) | Row::Title(_) | Row::Remote(_) | Row::Branch(..)
+            Row::Action(_) | Row::Title(_) | Row::Remote(_) | Row::Branch(..) | Row::Tag(_)
         )
     }
 
@@ -199,6 +207,7 @@ enum Section {
     Recent,
     Local,
     Remote,
+    Tags,
 }
 
 impl Section {
@@ -207,6 +216,7 @@ impl Section {
             Section::Recent => tr!("workbench-git-branches-recent"),
             Section::Local => tr!("workbench-git-branches-local"),
             Section::Remote => tr!("workbench-git-branches-remote"),
+            Section::Tags => tr!("workbench-git-branches-tags"),
         }
     }
 }
@@ -219,6 +229,7 @@ enum Action {
     Push,
     Fetch,
     NewBranch,
+    CheckoutRevision,
 }
 
 impl Action {
@@ -230,25 +241,28 @@ impl Action {
             Action::Push => Icon::ArrowUpRight,
             Action::Fetch => Icon::ArrowDownToDot,
             Action::NewBranch => Icon::Plus,
+            Action::CheckoutRevision => Icon::Tag,
         }
     }
 
-    /// The command that does what it does, whose key its row shows.
-    fn command(self) -> &'static str {
-        match self {
+    /// The command that does what it does, whose key its row shows: none
+    /// for Checkout Tag or Revision…, the menu's own.
+    fn command(self) -> Option<&'static str> {
+        Some(match self {
             Action::Update => GitCommand::UpdateProject.id(),
             Action::Commit => crate::dock::source_control::SIDEBAR.show_command,
             Action::Push => GitCommand::Push.id(),
             Action::Fetch => GitCommand::Fetch.id(),
             Action::NewBranch => GitCommand::CreateBranch.id(),
-        }
+            Action::CheckoutRevision => return None,
+        })
     }
 
     /// The key that runs its command in the workbench, as this platform
     /// prints it, read from the keymap now so it follows reloads.
     fn key(self, cx: &App) -> Option<SharedString> {
         let hints = KeyHints::in_contexts(&[crate::KEY_CONTEXT]);
-        hints.label(self.command(), cx).map(SharedString::from)
+        hints.label(self.command()?, cx).map(SharedString::from)
     }
 }
 
@@ -265,9 +279,9 @@ enum BranchAction {
     Update,
 }
 
-/// A branch's actions, open beside its row.
+/// A branch's actions, or a tag's, open beside its row.
 struct Submenu {
-    /// The branch's row.
+    /// The branch's row, or the tag's.
     row: usize,
     items: Vec<BranchAction>,
     /// Their menu, drawn beside the row, its keys handed on by the
@@ -291,6 +305,8 @@ pub(crate) struct BranchMenu {
     branches: Vec<Branch>,
     /// The recent branches, newest first, as indices into `branches`.
     recent: Vec<usize>,
+    /// The tags, newest commit first, as [`Repo::tags`] lists them.
+    tags: Vec<Tag>,
     /// When it opened, which the ages are from.
     now: i64,
     /// What's typed in the search field.
@@ -326,13 +342,15 @@ impl ModalView for BranchMenu {
 }
 
 impl Workbench {
-    /// Shows the branches menu for `origin`'s `branches`, under the title
-    /// bar's branch widget if it's drawn, in place of any other palette.
+    /// Shows the branches menu for `origin`'s `branches` and `tags`, under
+    /// the title bar's branch widget if it's drawn, in place of any other
+    /// palette.
     pub(super) fn show_branches_menu(
         &mut self,
         origin: Origin,
         branches: Vec<Branch>,
         recent: Vec<usize>,
+        tags: Vec<Tag>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -368,6 +386,7 @@ impl Workbench {
                 position,
                 branches,
                 recent,
+                tags,
                 now: now(),
                 query: String::new(),
                 folded: Folded::of(&workbench.downgrade(), cx),
@@ -694,6 +713,7 @@ impl BranchMenu {
             Action::Push => tr!("workbench-git-branches-push"),
             Action::Fetch => tr!("workbench-git-branches-fetch"),
             Action::NewBranch => tr!("workbench-git-branches-new"),
+            Action::CheckoutRevision => tr!("workbench-git-branches-checkout-revision"),
         }
     }
 
@@ -709,8 +729,8 @@ impl BranchMenu {
     }
 
     /// The rows for the query: the actions whose title holds it, then each
-    /// section's branches whose name does, sections with none left out,
-    /// and a folded group's title alone.
+    /// section's branches whose name does, and the tags whose name does,
+    /// sections with none left out, and a folded group's title alone.
     fn matching_rows(&self) -> Vec<Row> {
         let query = self.query.trim().to_lowercase();
         let holds = |text: &str| text.to_lowercase().contains(&query);
@@ -720,11 +740,14 @@ impl BranchMenu {
                 rows.push(Row::Action(action));
             }
         }
-        if holds(&self.title(Action::NewBranch)) {
-            if !rows.is_empty() {
+        let made = [Action::NewBranch, Action::CheckoutRevision]
+            .into_iter()
+            .filter(|&action| holds(&self.title(action)));
+        for (ix, action) in made.enumerate() {
+            if ix == 0 && !rows.is_empty() {
                 rows.push(Row::Separator);
             }
-            rows.push(Row::Action(Action::NewBranch));
+            rows.push(Row::Action(action));
         }
         let branch_matches = |ix: &usize| holds(&self.branches[*ix].name);
         let recent: Vec<usize> = self.recent.iter().copied().filter(branch_matches).collect();
@@ -772,6 +795,18 @@ impl BranchMenu {
                 }
             }
         }
+        let tags: Vec<usize> = (0..self.tags.len())
+            .filter(|&ix| holds(&self.tags[ix].name))
+            .collect();
+        if !tags.is_empty() {
+            if !rows.is_empty() {
+                rows.push(Row::Separator);
+            }
+            rows.push(Row::Title(Section::Tags));
+            if self.is_open(&Group::Section(Section::Tags)) {
+                rows.extend(tags.into_iter().map(Row::Tag));
+            }
+        }
         if rows.is_empty() {
             rows.push(Row::NoMatch);
         }
@@ -795,6 +830,7 @@ impl BranchMenu {
                 Row::Title(section) => item(section.title()),
                 Row::Remote(remote) => item(remote.clone().into()),
                 Row::Branch(_, branch) => item(self.branches[*branch].name.clone().into()),
+                Row::Tag(tag) => item(self.tags[*tag].name.clone().into()),
                 Row::Separator | Row::NoMatch => MenuEntry::Separator,
             })
             .collect()
@@ -847,13 +883,14 @@ impl BranchMenu {
         cx.notify();
     }
 
-    /// Shows the rows for the query, the first branch highlighted, else
-    /// the first action, with no branch's actions open.
+    /// Shows the rows for the query, the first branch or tag highlighted,
+    /// else the first action, with no branch's actions open.
     fn requery(&mut self, cx: &mut Context<Self>) {
         self.rows = self.matching_rows();
         self.list.set_entries(self.row_entries(cx));
         self.submenu = None;
-        let first_branch = (self.rows.iter()).position(|row| matches!(row, Row::Branch(..)));
+        let first_branch =
+            (self.rows.iter()).position(|row| matches!(row, Row::Branch(..) | Row::Tag(_)));
         let first = first_branch.or_else(|| self.rows.iter().position(Row::is_item));
         self.list.set_highlighted(first);
         self.scroll_to_highlighted();
@@ -939,7 +976,7 @@ impl BranchMenu {
         }
     }
 
-    /// Opens the actions of the branch on `row`, if it is one, with
+    /// Opens the actions of the branch or tag on `row`, if it is one, with
     /// `highlighted` highlighted; nothing if they're open already.
     fn open_submenu(&mut self, row: usize, highlighted: Option<usize>, cx: &mut Context<Self>) {
         if self
@@ -949,14 +986,16 @@ impl BranchMenu {
         {
             return;
         }
-        let Some(Row::Branch(_, branch)) = self.rows.get(row) else {
+        let Some((_, name)) = self.row_ref(row) else {
             return;
         };
-        let branch = &self.branches[*branch];
-        let items = self.branch_actions(branch);
+        let items = match self.rows[row] {
+            Row::Branch(_, branch) => self.branch_actions(&self.branches[branch]),
+            _ => self.tag_actions(),
+        };
         let entries = (items.iter())
             .map(|&action| MenuEntry::Item {
-                title: self.branch_action_title(action, branch),
+                title: self.branch_action_title(action, &name),
                 shortcut: None,
             })
             .collect();
@@ -996,8 +1035,30 @@ impl BranchMenu {
         actions
     }
 
-    fn branch_action_title(&self, action: BranchAction, branch: &Branch) -> SharedString {
-        let name = branch.name.as_str();
+    /// What a tag offers: see the module docs.
+    fn tag_actions(&self) -> Vec<BranchAction> {
+        let mut actions = vec![BranchAction::Checkout, BranchAction::NewBranchFrom];
+        actions.extend(self.current().is_some().then_some(BranchAction::Merge));
+        actions
+    }
+
+    /// The branch or tag on `row`, by the kind of ref it is, and its name.
+    fn row_ref(&self, row: usize) -> Option<(BranchRef, String)> {
+        match self.rows.get(row)? {
+            Row::Branch(_, branch) => {
+                let branch = &self.branches[*branch];
+                Some((branch_ref(branch), branch.name.clone()))
+            }
+            Row::Tag(tag) => {
+                let name = self.tags[*tag].name.clone();
+                Some((BranchRef::Tag(name.clone()), name))
+            }
+            _ => None,
+        }
+    }
+
+    /// Action `action`'s title for the branch or tag `name`.
+    fn branch_action_title(&self, action: BranchAction, name: &str) -> SharedString {
         match action {
             BranchAction::Checkout => tr!("workbench-git-branches-checkout"),
             BranchAction::NewBranchFrom => tr!("workbench-git-branches-new-from", name = name),
@@ -1018,7 +1079,7 @@ impl BranchMenu {
     fn choose(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         match self.rows.get(ix) {
             Some(Row::Action(action)) => self.run_action(*action, window, cx),
-            Some(Row::Branch(..)) => self.open_highlighted_submenu(cx),
+            Some(Row::Branch(..) | Row::Tag(_)) => self.open_highlighted_submenu(cx),
             Some(Row::Title(_) | Row::Remote(_)) => self.fold(ix, None, cx),
             _ => {}
         }
@@ -1033,6 +1094,9 @@ impl BranchMenu {
             Action::Push => workbench.run_git_command(GitCommand::Push, window, cx),
             Action::Fetch => workbench.run_git_command(GitCommand::Fetch, window, cx),
             Action::NewBranch => workbench.ask_branch_name(origin, NameFor::Head, back, window, cx),
+            Action::CheckoutRevision => {
+                workbench.ask_branch_name(origin, NameFor::Revision, back, window, cx)
+            }
         });
     }
 
@@ -1044,11 +1108,9 @@ impl BranchMenu {
         let Some(&action) = submenu.items.get(ix) else {
             return;
         };
-        let Some(Row::Branch(_, branch)) = self.rows.get(submenu.row) else {
+        let Some((target, name)) = self.row_ref(submenu.row) else {
             return;
         };
-        let branch = &self.branches[*branch];
-        let (target, name) = (branch_ref(branch), branch.name.clone());
         let (origin, back) = (self.origin.clone(), self.back.clone());
         self.then(window, cx, move |workbench, window, cx| match action {
             BranchAction::Checkout => {
@@ -1107,7 +1169,7 @@ impl BranchMenu {
     fn click(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         match self.rows.get(ix) {
             Some(Row::Action(action)) => self.run_action(*action, window, cx),
-            Some(Row::Branch(..)) => self.open_submenu(ix, None, cx),
+            Some(Row::Branch(..) | Row::Tag(_)) => self.open_submenu(ix, None, cx),
             Some(Row::Title(_) | Row::Remote(_)) => self.fold(ix, None, cx),
             _ => {}
         }
@@ -1274,7 +1336,79 @@ impl BranchMenu {
                 let branch = &self.branches[*branch];
                 self.render_branch(ix, *section, branch, window, cx)
             }
+            Row::Tag(tag) => self.render_tag(ix, &self.tags[*tag], window, cx),
         }
+    }
+
+    fn render_tag(
+        &self,
+        ix: usize,
+        tag: &Tag,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let icon = div().child(
+            svg()
+                .path(Icon::Tag.path())
+                .size(px(14.))
+                .text_color(colors.list.icon),
+        );
+        let label = SharedString::from(tag.name.clone());
+        let row = self.item(ix, icon, label.clone(), cx).relative();
+        let (row, open) = self.ref_row_tail(ix, row, &tag.summary, None, tag.committed, cx);
+        let states = States {
+            expanded: Some(open),
+            ..States::default()
+        };
+        fe_ui::node_with(row, window, cx, Role::MenuItem, label, states).into_any_element()
+    }
+
+    /// The rest of row `ix`, a branch's or a tag's, after its name: its
+    /// tip's `summary`, `upstream` if it has one, its age from `committed`,
+    /// the chevron that opens its actions, and those while they're open,
+    /// with whether they are.
+    fn ref_row_tail(
+        &self,
+        ix: usize,
+        row: gpui::Stateful<gpui::Div>,
+        summary: &str,
+        upstream: Option<gpui::Div>,
+        committed: i64,
+        cx: &mut Context<Self>,
+    ) -> (gpui::Stateful<gpui::Div>, bool) {
+        let muted = cx.theme().colors.text.muted;
+        let open = self.submenu.as_ref().filter(|submenu| submenu.row == ix);
+        let chevron = div()
+            .id(("git-branches-chevron", ix))
+            .debug_selector(move || format!("git-branches-chevron:{ix}"))
+            .flex_none()
+            .on_mouse_move(cx.listener(move |menu, _, _, cx| menu.open_submenu(ix, None, cx)))
+            .child(
+                svg()
+                    .path(Icon::ChevronRight.path())
+                    .size(px(14.))
+                    .text_color(muted),
+            );
+        let row = row
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(muted)
+                    .child(SharedString::from(summary.to_owned())),
+            )
+            .children(upstream)
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(muted)
+                    .child(ago(self.now - committed)),
+            )
+            .child(chevron)
+            .children(open.map(|submenu| self.render_submenu(submenu, cx)));
+        (row, open.is_some())
     }
 
     fn render_branch(
@@ -1318,40 +1452,13 @@ impl BranchMenu {
                     .text_color(colors.text.primary),
             )
         });
-        let open = self.submenu.as_ref().filter(|submenu| submenu.row == ix);
-        let chevron = div()
-            .id(("git-branches-chevron", ix))
-            .debug_selector(move || format!("git-branches-chevron:{ix}"))
-            .flex_none()
-            .on_mouse_move(cx.listener(move |menu, _, _, cx| menu.open_submenu(ix, None, cx)))
-            .child(
-                svg()
-                    .path(Icon::ChevronRight.path())
-                    .size(px(14.))
-                    .text_color(muted),
-            );
         let row = (self.item(ix, check, SharedString::from(shown.to_owned()), cx))
             .relative()
-            .children(arrows)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(muted)
-                    .child(SharedString::from(branch.summary.clone())),
-            )
-            .children(upstream)
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(muted)
-                    .child(ago(self.now - branch.committed)),
-            )
-            .child(chevron)
-            .children(open.map(|submenu| self.render_submenu(submenu, cx)));
+            .children(arrows);
+        let (row, open) =
+            self.ref_row_tail(ix, row, &branch.summary, upstream, branch.committed, cx);
         let mut states = States {
-            expanded: Some(open.is_some()),
+            expanded: Some(open),
             ..States::default()
         };
         let current = branch
@@ -1486,6 +1593,19 @@ impl Workbench {
         Some(picker.read(cx).delegate.labels())
     }
 
+    /// What's typed in the branch name's picker, and its status line,
+    /// while it shows.
+    pub(crate) fn branch_name_prompt(&self, cx: &App) -> Option<(String, Option<String>)> {
+        use crate::picker::PickerDelegate as _;
+        let view = self.modals.read(cx).modal_view()?.clone();
+        let picker = view
+            .downcast::<crate::picker::Picker<super::NamePicker>>()
+            .ok()?;
+        let picker = picker.read(cx);
+        let typed = picker.input().read(cx).text().to_owned();
+        Some((typed, picker.delegate.status().map(String::from)))
+    }
+
     /// The branches menu, while it shows.
     pub(crate) fn branches_menu(&self, cx: &App) -> Option<gpui::Entity<BranchMenu>> {
         let view = self.modals.read(cx).modal_view()?.clone();
@@ -1510,6 +1630,7 @@ impl BranchMenu {
             Row::Title(section) => format!("# {}", section.title()),
             Row::Remote(remote) => format!("## {remote}"),
             Row::NoMatch => tr!("workbench-git-branches-no-match").to_string(),
+            Row::Tag(tag) => format!("  {}", self.tags[*tag].name),
             Row::Branch(section, branch) => {
                 let branch = &self.branches[*branch];
                 let name = match (&branch.remote, section) {
@@ -1558,15 +1679,12 @@ impl BranchMenu {
         Some(self.line(self.list.highlighted()?))
     }
 
-    /// The open branch's actions' titles, and the highlighted one's.
+    /// The open branch's or tag's actions' titles, and the highlighted one's.
     pub(crate) fn actions(&self) -> Option<(Vec<String>, Option<String>)> {
         let submenu = self.submenu.as_ref()?;
-        let Row::Branch(_, branch) = &self.rows[submenu.row] else {
-            return None;
-        };
-        let branch = &self.branches[*branch];
+        let (_, name) = self.row_ref(submenu.row)?;
         let titles: Vec<String> = (submenu.items.iter())
-            .map(|&action| self.branch_action_title(action, branch).to_string())
+            .map(|&action| self.branch_action_title(action, &name).to_string())
             .collect();
         let highlighted = submenu.menu.highlighted().map(|ix| titles[ix].clone());
         Some((titles, highlighted))

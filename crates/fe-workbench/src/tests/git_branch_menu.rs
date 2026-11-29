@@ -352,6 +352,7 @@ const ALL: &[&str] = &[
     "Fetch",
     "-",
     "New Branch…",
+    "Checkout Tag or Revision…",
     "-",
     "# Recent",
     "  main *",
@@ -828,9 +829,9 @@ fn keyboard_navigation_and_escape(cx: &mut TestAppContext) {
             "Push",
             "Fetch",
             "New Branch…",
+            "Checkout Tag or Revision…",
             "# Recent",
             "  main *",
-            "  feat-search",
         ]
     );
     keys("up up up", cx);
@@ -1169,3 +1170,6 @@ fn search_takes_pasted_and_composed_text(cx: &mut TestAppContext) {
 
 #[path = "git_branch_menu_look.rs"]
 mod look;
+
+#[path = "git_branch_menu_tags.rs"]
+mod tags;

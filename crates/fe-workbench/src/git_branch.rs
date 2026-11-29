@@ -57,7 +57,7 @@ use std::{
     rc::Rc,
 };
 
-use fe_git::{Branch, BranchRef, Head, Repo, SwitchError, Upstream};
+use fe_git::{Branch, BranchRef, Head, Repo, SwitchError, Tag, Upstream};
 use fe_ui::ui_theme;
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Entity, EntityId, FocusHandle,
@@ -151,8 +151,8 @@ pub(super) fn run(
 }
 
 /// A listing: none outside a repository; else the branches, and for the
-/// menu the recent ones, as indices into them.
-type Listed = Result<Option<(Vec<Branch>, Vec<usize>)>, fe_git::GitError>;
+/// menu the recent ones, as indices into them, and the tags.
+type Listed = Result<Option<(Vec<Branch>, Vec<usize>, Vec<Tag>)>, fe_git::GitError>;
 
 /// What a branch listing is shown in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,22 +171,32 @@ struct Origin {
     git: EntityId,
 }
 
-/// The branch a switch goes to.
+/// The branch a switch goes to, or the commit it detaches at.
 #[derive(Clone, Debug)]
 enum Target {
     /// By the name typed, as git takes it: a local branch's, else a
     /// remote-tracking one's.
     Name(String),
-    /// A picked branch, by the kind of ref it is.
+    /// A picked branch, or tag, by the kind of ref it is.
     Ref(BranchRef),
+    /// A revision typed for Checkout Tag or Revision…, as git takes it,
+    /// checked out detached.
+    Revision(String),
 }
 
 impl Target {
     fn name(&self) -> String {
         match self {
-            Self::Name(name) | Self::Ref(BranchRef::Local(name)) => name.clone(),
+            Self::Name(name)
+            | Self::Revision(name)
+            | Self::Ref(BranchRef::Local(name) | BranchRef::Tag(name)) => name.clone(),
             Self::Ref(BranchRef::Remote { remote, branch }) => format!("{remote}/{branch}"),
         }
+    }
+
+    /// Whether switching to it leaves HEAD detached.
+    fn detaches(&self) -> bool {
+        matches!(self, Self::Revision(_) | Self::Ref(BranchRef::Tag(_)))
     }
 }
 
@@ -275,15 +285,7 @@ impl Workbench {
     ) {
         // Superseded once any modal shows: another listing's picker, a
         // palette, the name's picker.
-        let superseded = Rc::new(Cell::new(false));
-        let watch = cx.subscribe(&self.modals, {
-            let superseded = superseded.clone();
-            move |_, _, event: &ModalEvent, _| {
-                if matches!(event, ModalEvent::Shown(_)) {
-                    superseded.set(true);
-                }
-            }
-        });
+        let (superseded, watch) = self.watch_modals(cx);
         let listing = self.git.update(cx, |git, _| git.start_branch_listing());
         let root = origin.root.clone();
         let load = cx.background_spawn(async move {
@@ -291,11 +293,14 @@ impl Workbench {
                 return Ok(None);
             };
             let branches = repo.branches()?;
-            let recent = match shown {
-                Shown::Picker => Vec::new(),
-                Shown::Menu => git_branch_menu::recent_branches(&repo, &branches),
+            let (recent, tags) = match shown {
+                Shown::Picker => (Vec::new(), Vec::new()),
+                Shown::Menu => (
+                    git_branch_menu::recent_branches(&repo, &branches),
+                    repo.tags()?,
+                ),
             };
-            Ok(Some((branches, recent)))
+            Ok(Some((branches, recent, tags)))
         });
         cx.spawn_in(window, async move |workbench, cx| {
             let branches = load.await;
@@ -314,7 +319,7 @@ impl Workbench {
     }
 
     /// The branches listed for `op`, from `origin`, with the recent ones
-    /// for the menu.
+    /// and the tags for the menu.
     fn branches_listed(
         &mut self,
         origin: Origin,
@@ -325,11 +330,11 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         match branches {
-            Ok(Some((branches, _))) if shown == Shown::Picker => {
+            Ok(Some((branches, ..))) if shown == Shown::Picker => {
                 self.show_branch_picker(origin, branches, window, cx)
             }
-            Ok(Some((branches, recent))) => {
-                self.show_branches_menu(origin, branches, recent, window, cx)
+            Ok(Some((branches, recent, tags))) => {
+                self.show_branches_menu(origin, branches, recent, tags, window, cx)
             }
             Ok(None) => self.fail_git_op(&op, no_repo(), cx),
             Err(error) => {
@@ -369,8 +374,8 @@ impl Workbench {
 
     /// Asks for a branch's name, then does what `purpose` says with it:
     /// creates it and switches to it, or renames a branch to it, the old
-    /// name to start with. Focus goes back to `back` once it's answered or
-    /// dismissed.
+    /// name to start with; or asks for a revision, and checks it out
+    /// detached. Focus goes back to `back` once it's answered or dismissed.
     fn ask_branch_name(
         &mut self,
         origin: Origin,
@@ -383,23 +388,39 @@ impl Workbench {
             NameFor::Rename(old) => Some(old.clone()),
             _ => None,
         };
+        self.ask_name(origin, purpose, first, None, back, window, cx);
+    }
+
+    /// Asks as [`Self::ask_branch_name`] does, `first` typed already, and
+    /// `error` the status line until it's changed.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_name(
+        &mut self,
+        origin: Origin,
+        purpose: NameFor,
+        first: Option<String>,
+        error: Option<SharedString>,
+        back: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = match purpose {
+            NameFor::Revision => text!("workbench-git-branches-revision-placeholder"),
+            _ => text!("workbench-chrome-branch-name-placeholder"),
+        };
         let delegate = NamePicker {
             workbench: cx.entity().downgrade(),
             origin,
             purpose,
             name: String::new(),
             valid: false,
+            error: None,
             back,
             _root: None,
         };
         let picker = cx.new(|cx| {
             let ui = ui_theme(cx);
-            Picker::new(
-                delegate,
-                text!("workbench-chrome-branch-name-placeholder"),
-                ui,
-                cx,
-            )
+            Picker::new(delegate, placeholder, ui, cx)
         });
         self.show_branch_modal(picker.clone(), window, cx);
         if let Some(first) = first {
@@ -407,6 +428,10 @@ impl Workbench {
             input.update(cx, |input, cx| input.set_text(first.clone(), cx));
             picker.update(cx, |picker, cx| picker.delegate.update_matches(first, cx));
         }
+        picker.update(cx, |picker, cx| {
+            picker.delegate.error = error;
+            cx.notify();
+        });
     }
 
     /// Shows `picker`, focused, as [`Palette::Branch`], in place of any
@@ -466,9 +491,26 @@ impl Workbench {
         })
     }
 
+    /// Whether a modal has shown since, set by the subscription while it's
+    /// kept.
+    fn watch_modals(&self, cx: &mut Context<Self>) -> (Rc<Cell<bool>>, Subscription) {
+        let superseded = Rc::new(Cell::new(false));
+        let watch = cx.subscribe(&self.modals, {
+            let superseded = superseded.clone();
+            move |_, _, event: &ModalEvent, _| {
+                if matches!(event, ModalEvent::Shown(_)) {
+                    superseded.set(true);
+                }
+            }
+        });
+        (superseded, watch)
+    }
+
     /// Runs `switch` in `origin`'s repository in the background, answering
     /// `op` if it fails (in a toast without one). Nothing if the root's
-    /// changed since.
+    /// changed since. A typed revision git refuses is asked for again, with
+    /// what git said, unless a modal has shown meanwhile: a toast then says
+    /// it, the newer modal kept.
     fn start_switch(
         &mut self,
         origin: Origin,
@@ -482,10 +524,14 @@ impl Workbench {
         }
         let root = origin.root.clone();
         let run = switch.clone();
+        // Superseded once any modal shows, as a listing is.
+        let (superseded, watch) = self.watch_modals(cx);
         self.queue_branch_work(
             move || run_switch(&root, &run),
             move |workbench, outcome, window, cx| {
-                workbench.switched(origin, switch, op, outcome, window, cx)
+                drop(watch);
+                let superseded = superseded.get();
+                workbench.switched(origin, switch, op, outcome, superseded, window, cx)
             },
             window,
             cx,
@@ -525,13 +571,15 @@ impl Workbench {
     }
 
     /// A switch from `origin` landed: nothing more if the root's changed
-    /// since.
+    /// since. With `superseded`, a modal has shown since it started.
+    #[allow(clippy::too_many_arguments)]
     fn switched(
         &mut self,
         origin: Origin,
         switch: Switch,
         op: Option<GitOp>,
         outcome: Outcome,
+        superseded: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -540,6 +588,11 @@ impl Workbench {
             return log::info!("switching to {name} landed after the root changed");
         }
         let error = match outcome {
+            Outcome::Done if switch.target().is_some_and(Target::detaches) => {
+                self.branches_changed(true, true, window, cx);
+                let done = tr!("workbench-git-branches-detached", name = &name);
+                return toast::show(cx, Toast::info(done));
+            }
             Outcome::Done => return self.branches_changed(true, true, window, cx),
             Outcome::NoRepo => return self.answer_branch(op.as_ref(), no_repo(), cx),
             Outcome::Overwrite(paths, resolved) => match switch.target() {
@@ -555,6 +608,17 @@ impl Workbench {
             },
             Outcome::Failed(error) => error,
         };
+        // What git said of a typed revision, in its prompt again, unless
+        // another modal has taken its place.
+        if let Some(Target::Revision(rev)) = switch.target().filter(|_| !superseded) {
+            let said = match error {
+                SwitchError::Failed { output } => output,
+                error => error.to_string(),
+            };
+            let back = self.return_focus(window, cx);
+            let (first, said) = (Some(rev.clone()), Some(said.into()));
+            return self.ask_name(origin, NameFor::Revision, first, said, back, window, cx);
+        }
         let output = match error {
             SwitchError::InvalidName => {
                 return self.answer_branch(op.as_ref(), invalid_name().to_string(), cx);
@@ -670,12 +734,16 @@ fn run_switch(root: &Path, switch: &Switch) -> Outcome {
     };
     let resolve = |target: &Target| match target {
         Target::Name(name) => repo.resolve_branch(name),
+        Target::Revision(_) => unreachable!("a revision is checked out detached, not resolved"),
         Target::Ref(target) => Ok(target.clone()),
     };
     let mut resolved = None;
     let ran = match switch {
         Switch::Create(name) => repo.create_branch(name),
         Switch::CreateFrom(name, start) => repo.create_branch_at(name, start, true),
+        Switch::To(Target::Revision(rev)) => repo.checkout_detached(rev, false),
+        Switch::Force(Target::Revision(rev)) => repo.checkout_detached(rev, true),
+        Switch::Stash(Target::Revision(rev)) => repo.stash_and_checkout_detached(rev),
         Switch::To(target) | Switch::Force(target) | Switch::Stash(target) => resolve(target)
             .and_then(|branch| {
                 let ran = match switch {
@@ -961,20 +1029,24 @@ impl PickerDelegate for BranchPicker {
     }
 }
 
-/// What a branch name is asked for.
+/// What a branch name is asked for, or a revision.
 #[derive(Clone, Debug)]
 enum NameFor {
     /// A new branch at HEAD, switched to.
     Head,
-    /// A new branch at this one's tip, switched to.
+    /// A new branch at this one's tip, or this tag's commit, switched to.
     From(BranchRef),
     /// This local branch's new name.
     Rename(String),
+    /// A revision to check out detached, for Checkout Tag or Revision…:
+    /// whatever's typed, which git judges.
+    Revision,
 }
 
-/// `git.create_branch`'s picker, and the branches menu's New Branch from
-/// and Rename: the name typed, and a row that creates the branch, or renames
-/// one, while git would take it.
+/// `git.create_branch`'s picker, and the branches menu's New Branch from,
+/// Rename and Checkout Tag or Revision…: the name typed, and a row that
+/// creates the branch, renames one or checks the revision out, while git
+/// would take it.
 pub(crate) struct NamePicker {
     workbench: WeakEntity<Workbench>,
     /// The root it creates or renames the branch in.
@@ -982,8 +1054,12 @@ pub(crate) struct NamePicker {
     purpose: NameFor,
     /// The query, trimmed.
     name: String,
-    /// Whether it's a name git would take.
+    /// Whether it's a name git would take; for a revision, whether one's
+    /// typed.
     valid: bool,
+    /// What git said of the revision typed, which the status line shows
+    /// until it's changed.
+    error: Option<SharedString>,
     /// What had focus before it opened.
     back: Option<FocusHandle>,
     _root: Option<Subscription>,
@@ -1023,6 +1099,7 @@ impl NamePicker {
                     name = name
                 )
             }
+            NameFor::Revision => tr!("workbench-git-branches-checkout-row", name = name),
         }
         .to_string()
     }
@@ -1030,8 +1107,15 @@ impl NamePicker {
 
 impl PickerDelegate for NamePicker {
     fn update_matches(&mut self, query: String, cx: &mut Context<Picker<Self>>) {
-        self.name = query.trim().to_owned();
-        self.valid = is_valid_name(&self.name);
+        let name = query.trim();
+        if name != self.name {
+            self.error = None;
+        }
+        self.name = name.to_owned();
+        self.valid = match self.purpose {
+            NameFor::Revision => !self.name.is_empty(),
+            _ => is_valid_name(&self.name),
+        };
         cx.notify();
         let picker = cx.entity();
         cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
@@ -1054,7 +1138,8 @@ impl PickerDelegate for NamePicker {
         self.label().into()
     }
 
-    /// Creates the branch and switches to it, or renames the branch.
+    /// Creates the branch and switches to it, renames the branch, or checks
+    /// the revision out.
     fn confirm(&mut self, _: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
         let workbench = self.workbench.clone();
         let origin = self.origin.clone();
@@ -1071,6 +1156,10 @@ impl PickerDelegate for NamePicker {
                     workbench.start_switch(origin, switch, None, window, cx)
                 }
                 NameFor::Rename(old) => workbench.start_rename(origin, old, name, window, cx),
+                NameFor::Revision => {
+                    let switch = Switch::To(Target::Revision(name));
+                    workbench.start_switch(origin, switch, None, window, cx)
+                }
             }))
             .ok();
         });
@@ -1082,6 +1171,9 @@ impl PickerDelegate for NamePicker {
     }
 
     fn status(&self) -> Option<SharedString> {
+        if let Some(error) = &self.error {
+            return Some(error.clone());
+        }
         (!self.name.is_empty() && !self.valid).then(invalid_name)
     }
 }

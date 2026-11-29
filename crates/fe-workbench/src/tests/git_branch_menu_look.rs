@@ -76,6 +76,7 @@ fn actions_draw_their_icons(cx: &mut TestAppContext) {
         ("Push", Icon::ArrowUpRight),
         ("Fetch", Icon::ArrowDownToDot),
         ("New Branch…", Icon::Plus),
+        ("Checkout Tag or Revision…", Icon::Tag),
     ]
     .map(|(title, icon)| (title.to_owned(), icon));
     assert_eq!(icons, expected);

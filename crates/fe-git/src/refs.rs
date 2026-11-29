@@ -74,6 +74,19 @@ pub struct Branch {
     pub upstream_gone: bool,
 }
 
+/// A tag, as [`Repo::tags`] lists it: by the commit it peels to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    /// Its name under `refs/tags/`: `v1.0`.
+    pub name: String,
+    /// The commit it peels to, in full hex.
+    pub commit: String,
+    /// That commit's committer time, seconds since the epoch.
+    pub committed: i64,
+    /// That commit's subject, as git's `%s` gives it.
+    pub summary: String,
+}
+
 /// HEAD's branch's upstream, as of the last fetch: see [`Repo::upstream_status`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upstream {
@@ -220,6 +233,83 @@ impl Repo {
             ))
         });
         Ok(branches)
+    }
+
+    /// The tags that peel to a commit, newest commit first, ties by name,
+    /// from one `for-each-ref` call. A tag of a tag is peeled the rest of
+    /// the way in process; one of a tree or a blob is left out.
+    pub fn tags(&self) -> Result<Vec<Tag>, GitError> {
+        // `*` peels an annotated tag once; the plain fields are a
+        // lightweight tag's commit.
+        let args: Vec<OsString> = [
+            "for-each-ref",
+            "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(committerdate:unix)\
+             %00%(subject)%00%(*objecttype)%00%(*objectname)%00%(*committerdate:unix)%00%(*subject)",
+            "refs/tags",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let out = cli::run(&self.workdir, Access::Read, &args, None)?;
+        let mut tags = Vec::new();
+        for line in String::from_utf8_lossy(&out).lines() {
+            let fields: Vec<&str> = line.split('\0').collect();
+            let [
+                refname,
+                kind,
+                id,
+                time,
+                subject,
+                peeled_kind,
+                peeled,
+                peeled_time,
+                peeled_subject,
+            ] = fields[..]
+            else {
+                continue;
+            };
+            let Some(name) = refname.strip_prefix("refs/tags/") else {
+                continue;
+            };
+            let (commit, committed, summary) = match (kind, peeled_kind) {
+                ("commit", _) => (id.to_owned(), time.parse().unwrap_or(0), subject.to_owned()),
+                (_, "commit") => (
+                    peeled.to_owned(),
+                    peeled_time.parse().unwrap_or(0),
+                    peeled_subject.to_owned(),
+                ),
+                (_, "tag") => match self.peel_tag(peeled)? {
+                    Some(peeled) => peeled,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            tags.push(Tag {
+                name: name.to_owned(),
+                commit,
+                committed,
+                summary,
+            });
+        }
+        tags.sort_by(|a, b| {
+            (std::cmp::Reverse(a.committed), &a.name)
+                .cmp(&(std::cmp::Reverse(b.committed), &b.name))
+        });
+        Ok(tags)
+    }
+
+    /// The commit tag object `id` peels to, its committer time and subject;
+    /// none for a tag of a tree or a blob.
+    fn peel_tag(&self, id: &str) -> Result<Option<(String, i64, String)>, GitError> {
+        let repo = self.repo.to_thread_local();
+        let id = gix::ObjectId::from_hex(id.as_bytes()).map_err(GitError::from_gix)?;
+        let object = repo.find_object(id).map_err(GitError::from_gix)?;
+        let Ok(commit) = object.peel_to_commit() else {
+            return Ok(None);
+        };
+        let committed = commit.time().map_err(GitError::from_gix)?.seconds;
+        let summary = subject(commit.message_raw_sloppy());
+        Ok(Some((commit.id.to_string(), committed, summary)))
     }
 
     /// Each local branch's full ref name to whether it has an upstream and

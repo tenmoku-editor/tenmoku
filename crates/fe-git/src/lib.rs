@@ -50,7 +50,7 @@ pub use commit_stats::{CommitStats, FileStat};
 pub use index::SplitStatus;
 pub use log::FileCommit;
 pub use refs::Upstream;
-pub use refs::{Branch, Head};
+pub use refs::{Branch, Head, Tag};
 pub use remote::{PullMode, RemoteError};
 pub use stash::{StashEntry, StashError};
 pub use worktree::{RefNamespace, Revision, Worktree};

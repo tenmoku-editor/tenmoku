@@ -1,9 +1,10 @@
 //! The branches menu, open under the title bar's branch widget on the demo
 //! repository, as a click on the widget opens it: the search field, the
-//! actions, then the Recent, Local and Remote sections, Update Project
+//! actions, then the Recent, Local, Remote and Tags sections, Update Project
 //! highlighted from the keyboard. The repository has an `origin` that main
-//! is a commit ahead of and a commit behind, and two more branches, each
-//! checked out once (the scene's reflog, not its working tree).
+//! is a commit ahead of and a commit behind, two more branches, each
+//! checked out once (the scene's reflog, not its working tree), and two
+//! tags.
 
 use std::path::Path;
 
@@ -48,7 +49,8 @@ fn key(keys: &'static str) -> Step {
 /// Gives the demo repository in `parent` a bare `origin` that its main
 /// tracks, a commit ahead of it and a commit behind; `feature/word-counts`
 /// and `fix-readme` at main's first commit; and, in HEAD's reflog, a switch
-/// to each and back. Its working tree's changes stay as they are.
+/// to each and back; and tags `v0.1.0`, annotated, at main's first commit
+/// and `v0.2.0` at its second. Its working tree's changes stay as they are.
 fn with_origin(parent: &Path) {
     let git = |dir: &Path, args: &[&str]| -> String {
         audit_scenes::git(dir, args, "2026-11-02T10:00:00Z").expect("run git")
@@ -93,4 +95,9 @@ fn with_origin(parent: &Path) {
             &["symbolic-ref", "-m", &from, "HEAD", "refs/heads/main"],
         );
     }
+    git(
+        &root,
+        &["tag", "-a", "-m", "First release", "v0.1.0", "HEAD~2"],
+    );
+    git(&root, &["tag", "v0.2.0", "HEAD~1"]);
 }
