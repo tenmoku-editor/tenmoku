@@ -127,13 +127,17 @@ impl Badge {
 
     /// The text it shows: its count, or none for a dot.
     pub fn text(&self) -> Option<SharedString> {
-        self.count.map(|count| {
-            if count > MAX_COUNT {
-                format!("{MAX_COUNT}+").into()
-            } else {
-                count.to_string().into()
-            }
-        })
+        self.count.map(Self::count_text)
+    }
+
+    /// How a badge shows `count`: itself, or `99+` past 99. For counts
+    /// drawn beside a badge's, so they cap the same way.
+    pub fn count_text(count: usize) -> SharedString {
+        if count > MAX_COUNT {
+            format!("{MAX_COUNT}+").into()
+        } else {
+            count.to_string().into()
+        }
     }
 
     /// Its ring's colour in `c`.

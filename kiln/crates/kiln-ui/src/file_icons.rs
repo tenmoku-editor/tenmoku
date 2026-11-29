@@ -113,6 +113,9 @@ icons! {
         // The pane toolbar's; not mapped from names.
         ArrowLeft => "arrow-left",
         ArrowRight => "arrow-right",
+        // The title bar's ahead/behind counts; not mapped from names.
+        ArrowUpRight => "arrow-up-right",
+        ArrowDownLeft => "arrow-down-left",
         Columns2 => "columns-2",
         Rows2 => "rows-2",
         Ellipsis => "ellipsis",

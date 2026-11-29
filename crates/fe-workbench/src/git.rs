@@ -169,6 +169,84 @@ pub(crate) fn sync_counts(upstream: Option<&Upstream>) -> Option<String> {
     (!counts.is_empty()).then(|| counts.join(" "))
 }
 
+/// One of HEAD's branch's sync arrows, as [`sync_arrows`] draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SyncArrow {
+    pub(crate) icon: fe_ui::Icon,
+    /// The count as shown, `99+` past 99 ([`fe_ui::Badge::count_text`]).
+    pub(crate) count: gpui::SharedString,
+    pub(crate) color: gpui::Hsla,
+    /// Its debug selector: `sync-ahead` or `sync-behind`.
+    pub(crate) selector: &'static str,
+}
+
+/// The arrows for `ahead` and `behind` commits, in [`sync_counts`]' order:
+/// outgoing, an up-right arrow in `vcs.added`, then incoming, a down-left
+/// arrow in `vcs.modified`; each left out at 0.
+pub(crate) fn sync_arrow_parts(
+    ahead: u32,
+    behind: u32,
+    colors: &fe_ui::Tokens<gpui::Hsla>,
+) -> Vec<SyncArrow> {
+    use fe_ui::{Badge, Icon};
+    [
+        (ahead, Icon::ArrowUpRight, colors.vcs.added, "sync-ahead"),
+        (
+            behind,
+            Icon::ArrowDownLeft,
+            colors.vcs.modified,
+            "sync-behind",
+        ),
+    ]
+    .into_iter()
+    .filter(|(count, ..)| *count > 0)
+    .map(|(count, icon, color, selector)| SyncArrow {
+        icon,
+        count: Badge::count_text(count as usize),
+        color,
+        selector,
+    })
+    .collect()
+}
+
+/// How far HEAD's branch is from its upstream, drawn: [`sync_arrow_parts`],
+/// each a 12 px icon and its count at UI small, 2 px apart, the pairs 6 px
+/// apart; none if it's level. Only drawn: whoever shows it says the counts
+/// in its accessible name ([`sync_counts`]). The branch widget's, and the
+/// branches menu's.
+pub(crate) fn sync_arrows(ahead: u32, behind: u32, cx: &App) -> Option<gpui::Div> {
+    use fe_ui::{ActiveTheme as _, UI_SMALL};
+    use gpui::{InteractiveElement as _, ParentElement as _, Styled as _, div, px, svg};
+    let arrows = sync_arrow_parts(ahead, behind, &cx.theme().colors);
+    (!arrows.is_empty()).then(|| {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .whitespace_nowrap()
+            .children(arrows.into_iter().map(|arrow| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(2.))
+                    .text_size(UI_SMALL.size)
+                    .line_height(UI_SMALL.line_height)
+                    .text_color(arrow.color)
+                    .debug_selector(move || arrow.selector.into())
+                    .child(
+                        svg()
+                            .path(arrow.icon.path())
+                            .size(px(12.))
+                            .flex_none()
+                            .text_color(arrow.color),
+                    )
+                    .child(arrow.count)
+            }))
+    })
+}
+
 type Statuses = Result<Option<(Arc<Found>, Vec<SplitStatus>, Snapshot)>, GitError>;
 
 /// An open editor's file, for a background run.

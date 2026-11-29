@@ -374,7 +374,9 @@ pub struct Button {
     name: Option<SharedString>,
     shortcut: Option<SharedString>,
     icon: Option<Icon>,
+    icon_color: Option<Hsla>,
     after_icon: Option<AnyElement>,
+    after_label: Option<AnyElement>,
     variant: ButtonVariant,
     size: ButtonSize,
     disabled: bool,
@@ -421,7 +423,9 @@ impl Button {
             name: None,
             shortcut: None,
             icon: None,
+            icon_color: None,
             after_icon: None,
+            after_label: None,
             variant: ButtonVariant::default(),
             size: ButtonSize::default(),
             disabled: false,
@@ -435,6 +439,14 @@ impl Button {
     /// icon. It never shrinks.
     pub fn after_icon(mut self, element: impl IntoElement) -> Self {
         self.after_icon = Some(element.into_any_element());
+        self
+    }
+
+    /// An element on the label's far side from the icon: after the label
+    /// in the button's children, so with the row reversed, before it. It
+    /// never shrinks.
+    pub fn after_label(mut self, element: impl IntoElement) -> Self {
+        self.after_label = Some(element.into_any_element());
         self
     }
 
@@ -465,6 +477,12 @@ impl Button {
     /// An icon before the label.
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// The colour its icon is drawn in: its text's unless this sets one.
+    pub fn icon_color(mut self, color: Hsla) -> Self {
+        self.icon_color = Some(color);
         self
     }
 
@@ -643,15 +661,16 @@ impl Button {
         .children(self.icon.map(|icon| {
             let part_id = part_id.clone();
             let selector = move || part_selector(&part_id, "chevron");
+            let color = self.icon_color.unwrap_or(look.text);
             match icon {
-                Icon::LoaderCircle => Spinner::new(px(14.), look.text)
+                Icon::LoaderCircle => Spinner::new(px(14.), color)
                     .debug_selector(selector)
                     .into_any_element(),
                 _ => svg()
                     .path(icon.path())
                     .size(px(14.))
                     .flex_none()
-                    .text_color(look.text)
+                    .text_color(color)
                     .debug_selector(selector)
                     .into_any_element(),
             }
@@ -669,6 +688,10 @@ impl Button {
                 .debug_selector(move || part_selector(&part_id, "label"))
                 .child(label)
         }))
+        .children(
+            self.after_label
+                .map(|element| div().flex_none().child(element)),
+        )
         .when_some(self.on_click.filter(|_| !disabled), |base, on_click| {
             base.on_click(move |event, window, cx| on_click(event, window, cx))
         });

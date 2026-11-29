@@ -4,12 +4,13 @@
 //!
 //! - **Left**, after the traffic lights: back and forward (`nav.back`,
 //!   `nav.forward`), each off while the navigation history has nowhere to
-//!   go; then the project widget, the root folder's name (a remote one's
-//!   with its host, `app — neon`, as Open Recent shows it) and a chevron,
+//!   go; then the project widget, a folder icon, the root folder's name (a
+//!   remote one's with its host, `app — neon`, as Open Recent shows it) and
+//!   a muted chevron,
 //!   which opens Open Recent (`workbench.open_recent`); and beside it, no
-//!   slash between them, the branch widget, HEAD's branch (its short id
-//!   when detached), its marks and ahead/behind counts (`git_branch`) and a
-//!   chevron, which opens the branches menu under it (`git.branches_menu`),
+//!   slash between them, the branch widget, a branch icon, HEAD's branch
+//!   (its short id when detached), its marks and ahead/behind arrows
+//!   (`git_branch`, [`crate::git::sync_arrows`]) and a muted chevron, which opens the branches menu under it (`git.branches_menu`),
 //!   shown only in a repository; its tooltip names the branch's upstream.
 //!   After the branch, while any agent lane is Working, the chip `N agents
 //!   working` in `agent.base` (never the accent), which shows the Agents
@@ -214,11 +215,13 @@ fn left(state: &State, cx: &App) -> AnyElement {
         ));
     let project = widget(
         "title-project",
+        (Icon::Folder, "title-project-icon"),
         PROJECT_MAX_WIDTH,
         state.project.clone(),
         tr!("workbench-chrome-project", name = &state.project),
         tr!("workbench-chrome-open-recent"),
         "workbench.open_recent",
+        cx,
     );
     let branch = state.branch.clone().map(|branch| {
         let sync = match &state.tracking {
@@ -247,23 +250,27 @@ fn left(state: &State, cx: &App) -> AnyElement {
             Tracking::Detached => tr!("workbench-chrome-branches-menu"),
         };
         // The name gives way to the bar's width, ending in an ellipsis; the
-        // counts between it and the chevron never do.
-        let counts = sync.map(|sync| {
-            #[cfg(test)]
+        // arrows between it and the chevron never do.
+        #[cfg(test)]
+        if let Some(sync) = &sync {
             DRAWN.with_borrow_mut(|drawn| drawn.push(("title-branch-sync", sync.clone())));
-            div()
-                .whitespace_nowrap()
-                .text_size(px(12.))
-                .debug_selector(|| "title-branch-sync".into())
-                .child(sync)
-        });
+        }
+        let counts = match &state.tracking {
+            Tracking::Upstream(upstream) => {
+                crate::git::sync_arrows(upstream.ahead, upstream.behind, cx)
+            }
+            _ => None,
+        }
+        .map(|arrows| arrows.debug_selector(|| "title-branch-sync".into()));
         let button = widget(
             "title-branch",
+            (Icon::GitBranch, "title-branch-icon"),
             BRANCH_MAX_WIDTH,
             branch,
             name,
             title,
             "git.branches_menu",
+            cx,
         );
         let button = match counts {
             Some(counts) => button.after_icon(counts),
@@ -404,21 +411,37 @@ fn icon_button(
     }
 }
 
-/// A labelled ghost button with a chevron after its `label`, named `name`,
-/// that runs `command`, its `title` and key in its tooltip.
+/// A labelled ghost button with `icon` before its `label` and a muted
+/// chevron after it, named `name`, that runs `command`, its `title` and key
+/// in its tooltip. The icon is only drawn, with its debug selector beside
+/// it.
+#[allow(clippy::too_many_arguments)]
 fn widget(
     id: &'static str,
+    (icon, icon_selector): (Icon, &'static str),
     max_width: gpui::Pixels,
     label: SharedString,
     name: SharedString,
     title: SharedString,
     command: &'static str,
+    cx: &App,
 ) -> Button {
+    use fe_ui::ActiveTheme as _;
     #[cfg(test)]
     DRAWN.with_borrow_mut(|drawn| drawn.push((id, name.clone())));
+    let list = &cx.theme().colors.list;
+    let icon = gpui::svg()
+        .path(icon.path())
+        .size(px(14.))
+        .flex_none()
+        .text_color(list.icon)
+        .debug_selector(move || icon_selector.into());
     Button::new(id, Text::Verbatim(label))
         .ghost()
         .icon(Icon::ChevronDown)
+        .icon_color(list.chevron)
+        // With the row reversed, before the label.
+        .after_label(icon)
         .name(name)
         // The chevron after the label.
         .flex_row_reverse()
@@ -451,3 +474,7 @@ fn tooltip(
 fn run(command: &'static str, window: &mut Window, cx: &mut App) {
     pane_toolbar::dispatch(command, Source::Mouse, window, cx);
 }
+
+#[cfg(test)]
+#[path = "tests/title_bar_icons.rs"]
+mod icons_tests;

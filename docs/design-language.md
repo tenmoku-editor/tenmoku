@@ -541,9 +541,11 @@ By use, the literal sizes were 12 (24 times), 11 (8), 13 (4), 10 (2), 14 (1) and
 | 14 | Tabs | `list.icon` | `kiln/crates/kiln-ui/src/tab_bar.rs:Tab` |
 | 14 | Crumbs | `list.icon` | `kiln/crates/kiln-ui/src/breadcrumbs.rs` |
 | 14 | Button icon | The button's text | `kiln/crates/kiln-ui/src/controls.rs` |
+| 14 | Title bar's project and branch widgets: Folder and GitBranch before the name; chevron after it | `list.icon`; chevron `list.chevron` (`Button::icon_color`) | `crates/fe-workbench/src/title_bar.rs:widget` |
 | 14 | Window controls | `text.muted` | `kiln/crates/kiln-shell/src/window_frame.rs` |
 | 1em (in a 1.2em box) | Which-key popup rows | The icon's semantic colour (`ICON_COLOURS`) | `crates/fe-gpui/src/vim/which_key.rs:ICON_BOX`, `popup_layer` |
 | 12 | Crumb separators | `text.muted` | `kiln/crates/kiln-ui/src/breadcrumbs.rs` |
+| 12 | Branch ahead/behind arrows, each with its count at UI small: outgoing ArrowUpRight, incoming ArrowDownLeft | outgoing `vcs.added`, incoming `vcs.modified` (never `status.info`, the accent) | `crates/fe-workbench/src/git.rs:sync_arrows` |
 | 11 | Git log ref labels | The label's | `crates/fe-workbench/src/git_log.rs` |
 | 11 | A Markdown task's check (an image, not `svg()`) | One of two baked SVGs, by the link colour's lightness | `crates/fe-markdown-view/src/blocks.rs` |
 | 10 | A checkbox's check | `text.on_accent` | `kiln/crates/kiln-ui/src/controls.rs` |

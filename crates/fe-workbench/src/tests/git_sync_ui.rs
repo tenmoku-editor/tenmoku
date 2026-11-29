@@ -526,7 +526,8 @@ struct WidgetLayout {
     name: gpui::Bounds<gpui::Pixels>,
     counts: gpui::Bounds<gpui::Pixels>,
     chevron: gpui::Bounds<gpui::Pixels>,
-    /// The name and counts measured in full, unclipped, as the button sets them.
+    /// The name measured in full, unclipped, as the button sets it, and the
+    /// ahead arrow in full: its 12 px icon, 2 px and its count at UI small.
     name_full: gpui::Pixels,
     counts_full: gpui::Pixels,
 }
@@ -566,8 +567,9 @@ impl WidgetLayout {
 }
 
 /// Measures the widget now: the button, its name label, the counts and its
-/// chevron by their selectors, and the full text widths by shaping.
-fn widget_layout(cx: &mut VisualTestContext, name: &str, sync: &str) -> WidgetLayout {
+/// chevron by their selectors, and the full widths of the name and of the
+/// ahead arrow showing `count`, by shaping.
+fn widget_layout(cx: &mut VisualTestContext, name: &str, count: &str) -> WidgetLayout {
     let button = cx.debug_bounds("title-branch").expect("the branch widget");
     let counts = cx.debug_bounds("title-branch-sync").expect("the counts");
     let label = cx
@@ -598,7 +600,9 @@ fn widget_layout(cx: &mut VisualTestContext, name: &str, sync: &str) -> WidgetLa
         counts,
         chevron,
         name_full: measure(cx, name, 12.),
-        counts_full: measure(cx, sync, 12.),
+        counts_full: gpui::px(12.)
+            + gpui::px(2.)
+            + measure(cx, count, f32::from(fe_ui::UI_SMALL.size)),
     }
 }
 
@@ -615,7 +619,7 @@ fn the_counts_stay_when_a_long_branch_name_ellipsizes(cx: &mut TestAppContext) {
 
     assert_eq!(branch_item(&workbench, cx).as_deref(), Some(long));
     assert_eq!(branch_sync(&workbench, cx).as_deref(), Some("↑2"));
-    let wide = widget_layout(cx, long, "↑2");
+    let wide = widget_layout(cx, long, "2");
     assert!(
         wide.button.size.width <= gpui::px(200.),
         "{:?}",
@@ -632,10 +636,11 @@ fn the_counts_stay_when_a_long_branch_name_ellipsizes(cx: &mut TestAppContext) {
     );
 
     // In a narrow window the name gives way further; the counts keep their
-    // whole text and stay between the name and the chevron.
-    cx.simulate_resize(gpui::size(gpui::px(300.), gpui::px(400.)));
+    // whole width and stay between the name and the chevron. Narrow, with
+    // room left for some of the name beside both widgets' icons.
+    cx.simulate_resize(gpui::size(gpui::px(360.), gpui::px(400.)));
     draw(cx);
-    let narrow = widget_layout(cx, long, "↑2");
+    let narrow = widget_layout(cx, long, "2");
     assert!(
         narrow.button.size.width < wide.button.size.width,
         "{:?} vs {:?}",
