@@ -2746,13 +2746,18 @@ dependencies = [
 name = "fe-remote-client"
 version = "0.3.1-preview.2"
 dependencies = [
+ "base64 0.22.1",
  "fe-git",
  "fe-host",
+ "fe-net",
  "fe-project",
  "fe-remote-client",
  "fe-remote-proto",
  "fe-terminal",
  "flate2",
+ "futures",
+ "kiln-command",
+ "ring",
  "serde",
  "sha2 0.10.9",
  "tar",

@@ -13,7 +13,9 @@
 //!
 //! Where the server comes from is a [`ServerSource`]: a release archive the
 //! caller has downloaded and verified, a `remote.dev_server` binary, or, for
-//! a development build without one, nowhere.
+//! a development build without one, nowhere. A [`Download`] is a release's:
+//! it fetches the archive from the GitHub release, checks it against the
+//! sums file signed with the update key, and caches it per build.
 //!
 //! Once connected, a [`RemoteHost`] is a remote window's fe-host
 //! `FsHost`, `WatchHost` and `SearchHost` (D § 5), over a [`Conn`]: the
@@ -24,6 +26,7 @@
 
 pub mod bootstrap;
 mod connect;
+mod fetch;
 #[cfg(unix)]
 mod remote;
 mod source;
@@ -32,10 +35,20 @@ mod ssh;
 #[cfg(all(unix, feature = "test-support"))]
 pub mod testing;
 mod transport;
+// T1427's Ed25519 code, shared with the app's update check rather than a
+// second implementation of the scheme. The app's copy has helpers this
+// crate doesn't call, hence the allow.
+#[allow(dead_code)]
+#[path = "../../fastedit/src/update_signature.rs"]
+mod update_signature;
 
 pub use bootstrap::{Asset, Probe};
 pub use connect::{
     Answer, ConnectError, Connection, Connector, Failed, SignIn, State, server_build,
+};
+pub use fetch::{
+    CACHE_DIR, Download, DownloadError, FetchError, Fetching, GRANTED_HOSTS, PUBLIC_KEY, RELEASES,
+    VerifyError,
 };
 #[cfg(unix)]
 pub use remote::{

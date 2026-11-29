@@ -23,10 +23,19 @@ test = false
 doc = false
 
 [dependencies]
+# The sums file's signature, with crates/fastedit/src/update_signature.rs
+# (T1427), which src/lib.rs includes by #[path].
+base64.workspace = true
+ring.workspace = true
 fe-git.workspace = true
 # The traits `RemoteHost` implements, and their types.
 fe-host.workspace = true
 fe-remote-proto.workspace = true
+# Downloading a release's archive: fe-net's fetch_bounded, which the
+# download blocks on, under grants for GitHub's hosts only.
+fe-net.workspace = true
+futures.workspace = true
+kiln-command.workspace = true
 # Packing a remote.dev_server binary as the archive the bootstrap unpacks.
 flate2.workspace = true
 tar.workspace = true
