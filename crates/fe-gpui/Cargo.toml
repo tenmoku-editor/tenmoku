@@ -62,6 +62,8 @@ gpui_platform = { workspace = true, features = ["test-support"] }
 image.workspace = true
 # The screenshots example's harness: settling, comparison and goldens.
 kiln-platform = { workspace = true, features = ["test-support"] }
+# The language_gallery example's samples, problems and page; it renders them.
+fe-language-gallery.workspace = true
 # Invocations recorded in tests go through JSON, as a macro or log would.
 serde_json.workspace = true
 # The render tests build palettes from the bundled themes.

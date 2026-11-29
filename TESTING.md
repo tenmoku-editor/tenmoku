@@ -431,6 +431,25 @@ raising the tolerance: a failing run uploads `target/screenshots/` as the
 (OFL-1.1) would be steadier, but bundling it needs the licence added to
 the allowlist and a THIRD_PARTY.md row.
 
+**Language gallery.** `scripts/language-gallery.sh [--open]` (that is,
+`cargo run -p fe-gpui --example language_gallery -- --out target/language-gallery
+[--themes dark,light] [--lang rust,blade] [--check]`) renders every built-in and
+first-party WebAssembly language's sample in the editor, as the scenes are drawn
+(800×480, gutter on, the code font pinned, settled), in the dark and light
+themes, into a static page: `index.html` (a card per language, a theme toggle, a
+filter over names and extensions), `manifest.json` and `img/<id>.<theme>.png`,
+under `target/` and never committed. Built-in samples are fe-syntax's golden
+ones; WebAssembly ones are each extension's `test/sample.*`, drawn with the
+modules `scripts/build-grammar-wasm.sh` builds into `target/grammar-wasm/`. Each
+sample is parsed and highlighted with its language's driver, and a card is
+badged, and listed under Problems at the top, for an ERROR or MISSING node, no
+highlights at all, no sample, a module not built, or a failed render. `--check`
+exits nonzero for a problem `crates/fe-language-gallery/known-problems.toml`
+doesn't list (each entry has its reason); it isn't in CI. The page is for
+looking, not goldens: `cargo test` covers the generator with a stub renderer
+(`crates/fe-language-gallery/tests/it.rs`). Off macOS it draws with GPUI's
+headless wgpu context, or prints `skipped` without a Vulkan device.
+
 ## Linux
 
 macOS is the primary platform, but the app, every test and every bench

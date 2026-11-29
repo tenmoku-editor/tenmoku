@@ -33,6 +33,7 @@ fe-display = { path = "crates/fe-display" }
 fe-editor = { path = "crates/fe-editor" }
 fe-gpui = { path = "crates/fe-gpui" }
 fe-syntax = { path = "crates/fe-syntax" }
+fe-language-gallery = { path = "crates/fe-language-gallery" }
 fe-project = { path = "crates/fe-project" }
 fe-structural = { path = "crates/fe-structural" }
 fe-remote-proto = { path = "crates/fe-remote-proto" }

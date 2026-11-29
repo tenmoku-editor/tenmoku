@@ -1,0 +1,8 @@
+# The language gallery's known problems (crates/fe-language-gallery): what
+# `cargo run -p fe-gpui --example language_gallery -- --check` doesn't fail
+# on. A table per language id, a key per problem kind (no-sample, no-module,
+# not-loaded, parse-error, no-highlights, not-rendered), each with a one-line
+# reason. The run lists entries no longer found; remove them.
+#
+# Empty to start: the first full run (2026-11-29, every module built) found
+# no problem in any of the 128 languages.

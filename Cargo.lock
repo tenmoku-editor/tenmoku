@@ -2515,6 +2515,7 @@ dependencies = [
  "fe-fileview",
  "fe-fonts",
  "fe-keymap",
+ "fe-language-gallery",
  "fe-syntax",
  "fe-text",
  "fe-vim",
@@ -2571,6 +2572,19 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 1.1.6+spec-1.1.0",
  "toml_edit 0.25.15+spec-1.1.0",
+]
+
+[[package]]
+name = "fe-language-gallery"
+version = "0.3.1-preview.1"
+dependencies = [
+ "fe-buffer",
+ "fe-syntax",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.1.6+spec-1.1.0",
+ "tree-sitter",
 ]
 
 [[package]]
