@@ -29,7 +29,7 @@ use crate::{
     pane_toolbar::ToolbarRequest,
     picker::Picker,
     plugin_panel::PluginPanel,
-    terminal_panel::{RenameTerminal, TERMINAL, TerminalPanel, TerminalPanelEvent},
+    terminal_panel::{PickProfile, RenameTerminal, TERMINAL, TerminalPanel, TerminalPanelEvent},
     workbench::Palette,
 };
 use fe_command::Value;
@@ -203,6 +203,8 @@ impl Workbench {
                     output,
                     code,
                 } => workbench.ask_about_block(&command, &output, code, window, cx),
+                // For an open picker of them.
+                TerminalPanelEvent::ProfilesChanged => {}
             },
         );
         // A tool window dropped on it, from the sidebar's rail, moves.
@@ -690,6 +692,51 @@ impl Workbench {
         self.terminal
             .update(cx, |terminal, cx| terminal.add(window, cx));
         self.show_terminal_dock(window, cx);
+    }
+
+    /// `terminal.new_with_profile`: with `profile`, shows the bottom dock with
+    /// a new session of the profile it names, focused, as `terminal.new`
+    /// does with the default one; an unknown name is a toast and starts
+    /// nothing. Without, asks which profile. A remote window has no
+    /// profiles: either way, a toast says so and nothing starts.
+    pub(crate) fn new_terminal_with_profile(
+        &mut self,
+        profile: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal.read(cx).is_remote() {
+            let notice = toast::Toast::info(kiln_l10n::tr!("workbench-terminal-profile-remote"));
+            return toast::show(cx, notice);
+        }
+        let Some(profile) = profile else {
+            return self.ask_terminal_profile(window, cx);
+        };
+        let started = self.terminal.update(cx, |terminal, cx| {
+            terminal.add_profile(&profile, window, cx)
+        });
+        if started {
+            self.show_terminal_dock(window, cx);
+        }
+    }
+
+    /// Asks which profile to start a terminal from: Enter starts it, as
+    /// `terminal.new_with_profile` with its name does, and Escape starts
+    /// nothing.
+    fn ask_terminal_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_palette(window, cx);
+        let (workbench, terminal) = (cx.entity().downgrade(), self.terminal.clone());
+        let picker = cx.new(|cx| {
+            let delegate = PickProfile::new(workbench, &terminal, cx);
+            Picker::new(
+                delegate,
+                text!("workbench-terminal-profile-placeholder"),
+                fe_ui::ui_theme(cx),
+                cx,
+            )
+        });
+        picker.update(cx, |picker, cx| picker.show(window, cx));
+        self.show_palette(Palette::Rename, picker, window, cx);
     }
 
     /// `terminal.close`: drops the active session.
