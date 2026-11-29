@@ -30,22 +30,29 @@
   (#set! injection.language "regex"))
 
 ; text blocks: Pattern.compile("""...""")
+; The grammar cuts a text block's content into pieces, at each quote and
+; escape. The backslash check reads the whole literal, as an escape is a
+; sibling of the pieces, and the pieces are combined into one layer. The anchor
+; makes one match per literal; a block starting with an escape doesn't match,
+; and has a backslash anyway.
 (method_invocation
   object: (identifier) @_cls
   name: (identifier) @_fn
   arguments: (argument_list
     .
-    (string_literal (multiline_string_fragment) @injection.content))
+    (string_literal . (multiline_string_fragment) @injection.content) @_str)
   (#eq? @_cls "Pattern")
   (#any-of? @_fn "compile" "matches")
-  (#not-match? @injection.content "\\\\")
-  (#set! injection.language "regex"))
+  (#not-match? @_str "\\\\")
+  (#set! injection.language "regex")
+  (#set! injection.combined))
 
 (method_invocation
   name: (identifier) @_fn
   arguments: (argument_list
     .
-    (string_literal (multiline_string_fragment) @injection.content))
+    (string_literal . (multiline_string_fragment) @injection.content) @_str)
   (#any-of? @_fn "matches" "replaceAll" "replaceFirst" "split")
-  (#not-match? @injection.content "\\\\")
-  (#set! injection.language "regex"))
+  (#not-match? @_str "\\\\")
+  (#set! injection.language "regex")
+  (#set! injection.combined))
