@@ -1,28 +1,30 @@
-//! A debugger's marks over the line numbers
+//! A debugger's marks in the breakpoint lane, left of the line numbers
 //! (`docs/design/design-system.md`, Debugger; `docs/decisions/r1b9dw3g0g-debugger.md`
-//! §5, card D6): [`EditorView::set_breakpoints`] and
-//! [`EditorView::set_breakpoint_handlers`].
+//! §5, card D6, and the lane's amendment in
+//! `docs/decisions/skgc7fe5z9-debugger-design.md`): [`EditorView::set_breakpoints`]
+//! and [`EditorView::set_breakpoint_handlers`].
 //!
-//! - **Where.** B3's gutter stays 81 px, so there is no lane: the marks
-//!   draw in the line-number column (the inset and the numbers), which has
-//!   two slots, the breakpoint's and the frame arrow's
-//!   ([`breakpoint_slot`], [`frame_slot`]). A row with a mark in either
-//!   draws no number; its tooltip and accessible name give it. The problem
-//!   dot, the host's glyph ([`crate::GutterGlyph`]), the fold column and
-//!   the change bar don't move.
+//! - **Where.** The gutter's first column is a 16 px lane at 13 px code,
+//!   always reserved ([`crate::element::GUTTER_LANE`]). A breakpoint's glyph
+//!   is centred in it ([`breakpoint_slot`]), and a frame's arrow too
+//!   ([`frame_slot`]), drawn over the breakpoint's on a row with both. Line
+//!   numbers always draw. The problem dot, the host's glyph
+//!   ([`crate::GutterGlyph`]), the fold column and the change bar keep their
+//!   places right of the numbers.
 //! - **Rows** are buffer rows of the text at the marks' version, anchored
 //!   at each row's start with [`Bias::Right`] as the breakpoint store
 //!   anchors them, so they follow edits until the host sets them again.
 //!   Two on one row show as one: the first's breakpoint, and the current
 //!   frame's arrow over a caller's.
-//! - **Pointer.** With handlers, the column is a click target on every
+//! - **Pointer.** With handlers, the column (the lane, the room before the
+//!   numbers and the numbers) is a click target on every
 //!   display row of a line. A plain left click toggles a breakpoint on
 //!   that buffer row ([`BreakpointHandlers::on_toggle`]) and leaves the
 //!   carets be; a press that moves [`DRAG_SLOP`] before its release is a
 //!   drag, as anywhere else in the gutter. A right click opens the host's
 //!   menu for the row ([`BreakpointHandlers::menu`]), drawn by the view,
 //!   its items named for assistive technology. Over the column the hovered
-//!   row's number sits on the fold chevrons' hover tile, and after a rest
+//!   row's lane and number sit on the fold chevrons' hover tile, and after a rest
 //!   its tooltip says what's there ("Add breakpoint, line 7"), which is the
 //!   row's accessible name too.
 //! - Without a gutter ([`EditorView::set_gutter`]) nothing here draws or
@@ -63,7 +65,7 @@ pub enum BreakpointState {
     Disabled,
 }
 
-/// A stopped session's frame arrow, in the slot right of the breakpoint's.
+/// A stopped session's frame arrow, in the lane over any breakpoint's glyph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameArrow {
     /// The top frame of the stopped thread: a filled arrow.
@@ -72,7 +74,7 @@ pub enum FrameArrow {
     Caller,
 }
 
-/// What one buffer row shows over its line number.
+/// What one buffer row shows in the breakpoint lane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BreakpointMark {
     /// The buffer row, from 0, in the text at the marks' version.
@@ -95,10 +97,10 @@ pub struct BreakpointMenuItem {
     pub run: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
-/// What a click and a right click on the line-number column do.
+/// What a click and a right click on the lane and line-number column do.
 #[derive(Clone)]
 pub struct BreakpointHandlers {
-    /// A plain click on buffer row `row`'s numbers: add or remove one.
+    /// A plain click on buffer row `row`'s lane or number: add or remove one.
     #[allow(clippy::type_complexity)]
     pub on_toggle: Rc<dyn Fn(u32, &mut Window, &mut App)>,
     /// The menu a right click on buffer row `row` opens; none opens for
@@ -144,7 +146,7 @@ pub(crate) struct Breakpoints {
 }
 
 impl EditorView {
-    /// Shows `marks` over the line numbers, replacing any shown: see
+    /// Shows `marks` in the breakpoint lane, replacing any shown: see
     /// [`crate::view::breakpoints`]. Their rows are those of the text at
     /// `version`, from which they follow edits. Marks for another version
     /// than the buffer's, whose rows it can't tell, show nothing until the
@@ -694,11 +696,12 @@ impl EditorView {
     }
 }
 
-/// The line-number column of `layout`'s frame, in frame coordinates: the
-/// room before the numbers and the numbers, after any annotation column.
+/// The debugger's click target column of `layout`'s frame, in frame
+/// coordinates: the breakpoint lane, the room before the numbers and the
+/// numbers, after any annotation column.
 pub(crate) fn number_column(layout: &FrameLayout) -> fe_display::layout::Rect {
     let frame = &layout.frame;
-    let left = frame.annotation_column.x + frame.annotation_column.width;
+    let left = frame.breakpoint_lane.x;
     fe_display::layout::Rect {
         x: left,
         y: 0.,
@@ -707,53 +710,53 @@ pub(crate) fn number_column(layout: &FrameLayout) -> fe_display::layout::Rect {
     }
 }
 
-/// The design's line-number column at 13 px code: 42 px, the breakpoint's
-/// slot x 14–26 and the frame arrow's x 29–41 in it, from its left. Wider
-/// numbers widen it to the left, so the slots keep to its right edge.
-const COLUMN: f32 = 42.;
-const BREAKPOINT_X: f32 = 14.;
-const FRAME_X: f32 = 29.;
-
 /// `width` at 13 px code, scaled to `font_size` and rounded, as the
 /// gutter's columns are.
 fn scaled(width: f32, font_size: f32) -> f32 {
     (width * font_size / 13.).round()
 }
 
-/// The breakpoint's slot on a row whose top is `top`, in frame coordinates,
-/// for a column ending at `right`: a square [`fe_ui::glyph::BREAKPOINT`]
-/// across, centred in the row.
+/// A glyph `width` × `height` centred in `lane`, the frame's breakpoint lane
+/// ([`fe_display::layout::Frame::breakpoint_lane`]), on a row whose top is
+/// `top`, in frame coordinates.
+fn lane_slot(
+    lane: fe_display::layout::Rect,
+    top: f32,
+    line_height: f32,
+    width: f32,
+    height: f32,
+) -> fe_display::layout::Rect {
+    fe_display::layout::Rect {
+        x: lane.x + ((lane.width - width) / 2.).round(),
+        y: top + ((line_height - height) / 2.).round(),
+        width,
+        height,
+    }
+}
+
+/// The breakpoint's slot on a row whose top is `top`: a square
+/// [`fe_ui::glyph::BREAKPOINT`] across, centred in the lane and the row.
 pub(crate) fn breakpoint_slot(
-    right: f32,
+    lane: fe_display::layout::Rect,
     top: f32,
     line_height: f32,
     font_size: f32,
 ) -> fe_display::layout::Rect {
     let side = scaled(f32::from(fe_ui::glyph::BREAKPOINT), font_size);
-    fe_display::layout::Rect {
-        x: right - scaled(COLUMN - BREAKPOINT_X, font_size),
-        y: top + ((line_height - side) / 2.).round(),
-        width: side,
-        height: side,
-    }
+    lane_slot(lane, top, line_height, side, side)
 }
 
-/// The frame arrow's slot, as [`breakpoint_slot`]: [`fe_ui::glyph::BREAKPOINT`]
-/// wide and [`fe_ui::glyph::ARROW_HEIGHT`] tall.
+/// The frame arrow's slot, as [`breakpoint_slot`] and over it:
+/// [`fe_ui::glyph::BREAKPOINT`] wide and [`fe_ui::glyph::ARROW_HEIGHT`] tall.
 pub(crate) fn frame_slot(
-    right: f32,
+    lane: fe_display::layout::Rect,
     top: f32,
     line_height: f32,
     font_size: f32,
 ) -> fe_display::layout::Rect {
     let width = scaled(f32::from(fe_ui::glyph::BREAKPOINT), font_size);
     let height = scaled(f32::from(fe_ui::glyph::ARROW_HEIGHT), font_size);
-    fe_display::layout::Rect {
-        x: right - scaled(COLUMN - FRAME_X, font_size),
-        y: top + ((line_height - height) / 2.).round(),
-        width,
-        height,
-    }
+    lane_slot(lane, top, line_height, width, height)
 }
 
 /// What a row's tooltip and accessible name say: what its mark is, or

@@ -1,11 +1,13 @@
-//! The debugger over the line numbers (`docs/design/design-system.md`,
-//! Debugger; debugger card D6), in `src/main.rs`: every D6 state, each on
+//! The debugger in the breakpoint lane left of the line numbers
+//! (`docs/design/design-system.md`, Debugger; debugger card D6 and its lane,
+//! T1894), in `src/main.rs`: every D6 state, each on
 //! a row of its own, as the editor's public API draws them (the workbench's
 //! `debug_gutter.rs` hands it the same marks from the store and a session):
 //! an enabled breakpoint on `use`, an unverified one on the doc comment, a
 //! disabled one on `let`, the stopped frame on a breakpoint on the loop's
-//! body, with the current line's band, and a caller frame's band and
-//! outlined arrow on `println!`.
+//! body, with the current line's band (the arrow over the dot, cut out of
+//! it), and a caller frame's band and outlined arrow on `println!`. Every
+//! row keeps its line number.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -33,29 +35,33 @@ const DISABLED: u32 = 6;
 const STOPPED: u32 = 8;
 const CALLER: u32 = 10;
 
-// The line-number column starts at x 282 and the code at 363; the rows
-// are 20 px from y 96 (`src/main.rs`'s row 2 at 136).
+// The gutter starts at x 282 with the 16 px breakpoint lane (its glyphs
+// centred on x 290), and the code at 379; the rows are 20 px from y 96
+// (`src/main.rs`'s row 2 at 136).
 const PROBES: &[Probe] = &[
     // The enabled breakpoint's dot, at its centre: shinsha's value, its
     // own role.
-    probe(302., 146., "status.error"),
-    // The stopped frame's arrow, in its body: the accent.
-    probe(313.5, 266., "accent.base"),
+    probe(290., 146., "status.error"),
+    // The stopped frame's arrow, in its body over the dot: the accent.
+    probe(286.5, 266., "accent.base"),
     // The current line's band's edge, the last 2 px before the code: the
     // accent.
-    probe(362., 266., "accent.base"),
+    probe(378., 266., "accent.base"),
     // The caller frame's band's edge: muted text.
-    probe(362., 306., "text.muted"),
+    probe(378., 306., "text.muted"),
 ];
 
 const EDITOR_PROBES: &[EditorProbe] = &[
     // The disabled breakpoint's grey dot, at its centre.
-    editor_probe(302., 226., "debug_breakpoint_disabled"),
+    editor_probe(290., 226., "debug_breakpoint_disabled"),
+    // The 1 px cut above the stopped arrow's body, inside the dot: the
+    // editor's ground.
+    editor_probe(287., 262.5, "background"),
     // The current line's band, in the loop body's indent, clear of the
     // indent guides.
-    editor_probe(378., 266., "debug_current_line"),
+    editor_probe(394., 266., "debug_current_line"),
     // A caller frame's band, in `println!`'s indent.
-    editor_probe(378., 306., "debug_frame_line"),
+    editor_probe(394., 306., "debug_frame_line"),
 ];
 
 /// The marks: every D6 state.
@@ -151,6 +157,13 @@ fn check() -> Step {
         ];
         if glyphs != want {
             return fail(format!("the gutter drew {glyphs:?}, not {want:?}"));
+        }
+        let hidden: Vec<u32> = [ENABLED, UNVERIFIED, DISABLED, STOPPED, CALLER]
+            .into_iter()
+            .filter(|row| !drawn.numbers.contains(row))
+            .collect();
+        if !hidden.is_empty() {
+            return fail(format!("rows {hidden:?} drew no line number"));
         }
         let bands: Vec<Tint> = (editor.drawn_row_backgrounds().into_iter())
             .map(|(_, tint, _)| tint)

@@ -8,7 +8,36 @@ where they part from §5, and the script that checks its colours.
 
 ## Calls, and where they part from §5
 
-- **Breakpoints over the line numbers, which they hide.** B3 pins the gutter at
+- **Amended by T1894 (2026-11-29): a breakpoint lane left of the numbers.**
+  The next call, as D6 (T1849) built it, read as a bug in use: "Adding a
+  breakpoint hides the line number. We need to add some more gutter space"
+  (the user, 2026-11-16, a Go file with a breakpoint on line 34). The user's
+  ruling: one 16 px lane, always present, left of the line numbers, as VS
+  Code's glyph margin. The gutter goes from 81 to 97 px at 13 px code and
+  scales with the code as its other columns do (`GUTTER_LANE` in fe-gpui's
+  `element.rs`, `Gutter::breakpoint_lane` and `Frame::breakpoint_lane` in
+  fe-display; `crates/fe-gpui/tests/gutter_b3.rs` pins it). Every glyph,
+  the breakpoint's and the frame arrows, is centred in the lane (x 2–14),
+  the arrow over the breakpoint's on a row with both; line numbers always
+  draw. The click target and the hover tile are the lane and the number
+  together (58 × 20 px). The two fixed slots and `GUTTER_BREAKPOINT_X` and
+  `GUTTER_FRAME_X` (`BREAKPOINT_X` and `FRAME_X` in `view/breakpoints.rs`)
+  are gone.
+  - Considered and not chosen: two lanes, breakpoint then arrow, at 111 px;
+    a lane only in projects with breakpoints or a debug configuration, which
+    would move the code when the first one appears.
+  - The arrow over a dot: the accent and shinsha are close in lightness
+    (Yohen `#e0874c` on `#f2716f` is 1.05:1, Hakuji `#a84a16` on `#a1100e`
+    1.41:1), so over a breakpoint the
+    arrow is outlined 1 px in the row's ground (the editor, the cursor line
+    over it, the hover tile over that), cut out of the dot as the later
+    conditional bar is. Stepping onto a breakpoint still moves nothing: the
+    dot stays, the arrow covers its middle.
+  - What this gives up from "Fixed slots" below: a stopped breakpoint's dot
+    is mostly under the arrow. Its tooltip, accessible name and the
+    Breakpoints tab still say it's there.
+- **Breakpoints over the line numbers, which they hide** (superseded by the
+  amendment above). B3 pins the gutter at
   81 px (`crates/fe-gpui/tests/gutter_b3.rs`), so §5's lane is gone. The
   line-number column (the 4 px inset and the 38 px of numbers, x 0–42 at 13 px
   code) gets two slots: breakpoint (x 14–26) and frame (x 29–41). A row with a
@@ -24,7 +53,7 @@ where they part from §5, and the script that checks its colours.
     debugger's main mark or to tell a ring from a dot.
   - The cost: the row's number. Its tooltip and the accessible name carry it,
     and so do the status bar's position and the numbers above and below.
-- **Fixed slots.** The frame arrow has its own slot, so stepping onto a
+- **Fixed slots** (superseded: one lane, above). The frame arrow has its own slot, so stepping onto a
   breakpoint never moves the breakpoint's glyph. The arrow points into the code.
 - **State by shape and lightness.** Filled dot (enabled), ring (unverified),
   grey dot (disabled), filled and outlined arrows (current and caller frame);
@@ -87,9 +116,27 @@ where they part from §5, and the script that checks its colours.
   `width::CALL_STACK_DEFAULT` (280), and a `glyph` module: `ICON` (16),
   `BREAKPOINT` (12), `ARROW_HEIGHT` (10), `HALF` (6) and `STROKE` (2). The
   slots' positions are fe-gpui gutter constants (`GUTTER_BREAKPOINT_X`,
-  `GUTTER_FRAME_X`), as the gutter's columns are. The gutter glyphs scale with the code size
+  `GUTTER_FRAME_X`; since T1894 the lane's `GUTTER_LANE`), as the gutter's
+  columns are. The gutter glyphs scale with the code size
   as the gutter's columns do. New Lucide icons: `pause`, `redo-dot`,
   `arrow-down-to-dot` and `arrow-up-from-dot`.
+
+## The lane on the Mac (T1894, 2026-11-29)
+
+`cargo run -p fe-workbench --example screenshots -- audit target/ui-audit`
+on macOS 27, at 2×: the `debug_gutter` scene (`audit/debug_gutter.rs`)
+renders in Yohen and Hakuji with the 16 px lane, the gutter from x 282 and
+the code from 379. Every row with a mark keeps its number: an enabled dot on
+3, a ring on 5, a grey dot on 7, the current arrow over a dot on 9 (cut out
+of it, the dot's red showing around the arrow), and a caller's outlined
+arrow on 11. Its probes pass in both themes, 4 token probes and 4 editor
+probes each: the enabled dot at (290, 146), the current arrow's body over
+the dot at (286.5, 266), both bands' edges at x 378, the disabled dot at
+(290, 226), the cut above the arrow's body at (287, 262.5) in the editor's
+ground, and both bands at x 394. Of the run's 91 captures only `inbox`
+(dark and light) fails, at (621, 403). Nothing in the inbox popup reads the
+gutter: main's d30e9208d (a Review changes action on an agent's row) and
+3ae30d086 (the Focus mode footer) moved its task row below that point.
 
 ## The colour check
 
@@ -148,8 +195,8 @@ CODE = {
     },
 }
 
-# The glyphs, by the role each is drawn in. They sit over the line numbers
-# and, at the same size, in Call Stack and Breakpoints rows.
+# The glyphs, by the role each is drawn in. They sit in the gutter's
+# breakpoint lane and, at the same size, in Call Stack and Breakpoints rows.
 GLYPHS = {
     "breakpoint (dot, ring, bar, diamond)": "debug_breakpoint",
     "disabled breakpoint": "debug_breakpoint_disabled",

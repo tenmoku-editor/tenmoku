@@ -1,7 +1,7 @@
 //! The editor gutter in B3 (`docs/design/design-system.md#editor`, Gutter,
-//! Folding and Indent guides; `#agent-provenance`): 81 px at 13 px code
-//! (line numbers 38, problem dot 10, fold column 16, change bar 3, 10 to the
-//! code, after a 4 px inset), scaled with the font; a fold column always
+//! Folding and Indent guides; `#agent-provenance`): 97 px at 13 px code
+//! (a breakpoint lane 16, a 4 px inset, line numbers 38, problem dot 10,
+//! fold column 16, change bar 3, 10 to the code), scaled with the font; a fold column always
 //! reserved, so the code never moves; chevrons only while the pointer is in
 //! the gutter, folded rows' always, the hovered one on a tile with an
 //! up-chevron on its closing row; a notch for removed lines and a dotted
@@ -134,13 +134,16 @@ fn widths(drawn: &DrawnGutter) -> Vec<f32> {
 }
 
 #[gpui::test]
-fn the_gutter_is_81_px_at_13_px_and_scales_with_the_font(cx: &mut TestAppContext) {
+fn the_gutter_is_97_px_at_13_px_and_scales_with_the_font(cx: &mut TestAppContext) {
     let (view, cx) = editor(cx);
     let drawn = drawn(&view, cx);
-    // Inset, numbers, problem dot, fold column, change bar, gap.
+    // The breakpoint lane, then inset, numbers, problem dot, fold column,
+    // change bar, gap.
+    assert_eq!(drawn.lane.size.width, px(16.));
     assert_eq!(widths(&drawn), [4., 38., 10., 16., 3., 10.]);
-    let left = drawn.columns[0].left();
-    assert_eq!(drawn.text_left - left, px(81.));
+    let left = drawn.lane.left();
+    assert_eq!(drawn.text_left - left, px(97.));
+    assert_eq!(drawn.lane.right(), drawn.columns[0].left());
     // Side by side, left to right, the last ending where the code starts.
     for pair in drawn.columns.windows(2) {
         assert_eq!(pair[0].right(), pair[1].left(), "{pair:?}");
@@ -153,8 +156,9 @@ fn the_gutter_is_81_px_at_13_px_and_scales_with_the_font(cx: &mut TestAppContext
 fn at_26_px_every_column_is_twice_as_wide(cx: &mut TestAppContext) {
     let (view, cx) = editor_with(TEXT, 26., Vec::new(), cx);
     let drawn = drawn(&view, cx);
+    assert_eq!(drawn.lane.size.width, px(32.));
     assert_eq!(widths(&drawn), [8., 76., 20., 32., 6., 20.]);
-    assert_eq!(drawn.text_left - drawn.columns[0].left(), px(162.));
+    assert_eq!(drawn.text_left - drawn.lane.left(), px(194.));
 }
 
 #[gpui::test]
@@ -206,14 +210,18 @@ fn chevrons_show_only_while_the_pointer_is_in_the_gutter(cx: &mut TestAppContext
 
     move_to(point(drawn.text_left + px(30.), y), cx);
     assert_eq!(chevrons(&view, cx), [], "over the code");
-    // Over the line numbers, the dot's column, the bar and the gap: all
-    // the gutter.
-    for column in [1, 2, 4, 5] {
-        move_to(point(drawn.columns[column].center().x, y), cx);
+    // Over the breakpoint lane, the line numbers, the dot's column, the bar
+    // and the gap: all the gutter.
+    let lane = drawn.lane.center().x;
+    for (column, x) in [(None, lane)]
+        .into_iter()
+        .chain([1, 2, 4, 5].map(|column| (Some(column), drawn.columns[column].center().x)))
+    {
+        move_to(point(x, y), cx);
         assert_eq!(
             chevrons(&view, cx),
             [open(0), open(2), open(6)],
-            "column {column}"
+            "column {column:?}"
         );
     }
     move_to(point(drawn.text_left + px(30.), y), cx);

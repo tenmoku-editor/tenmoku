@@ -1,10 +1,11 @@
-//! A debugger's marks over the line numbers (`docs/design/design-system.md`,
-//! Debugger; debugger card D6): the gutter stays 81 px and the marks draw
-//! in the line-number column, the breakpoint's slot at x 14–26 and the
-//! frame arrow's at x 29–41 at 13 px code, hiding their row's number; a
-//! click on a row's number toggles a breakpoint there and leaves the
-//! carets be; the problem dot and the host's lightbulb stay where they
-//! are. Read back through `drawn_gutter`.
+//! A debugger's marks in the breakpoint lane (`docs/design/design-system.md`,
+//! Debugger; debugger card D6 and its lane amendment, T1894): the gutter is
+//! 97 px at 13 px code, its first 16 px a lane left of the line numbers in
+//! which a breakpoint's glyph and a frame's arrow are centred, the arrow
+//! over the dot; every row still draws its number; a click on a row's lane
+//! or number toggles a breakpoint there and leaves the carets be; the
+//! problem dot and the host's lightbulb stay where they are. Read back
+//! through `drawn_gutter`.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -124,18 +125,27 @@ fn host(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Rc<RefCell<Vec
     toggled
 }
 
-/// The middle of buffer row `row`'s line-number column.
+/// The middle of buffer row `row`'s line number.
 fn number_at(view: &Entity<EditorView>, row: u32, cx: &mut VisualTestContext) -> Point<Pixels> {
-    let drawn = drawn(view, cx);
-    let column = drawn.columns[0].union(&drawn.columns[1]);
-    let y = view.update(cx, |view, _| {
+    let x = drawn(view, cx).columns[1].center().x;
+    point(x, row_middle(view, row, cx))
+}
+
+/// The middle of buffer row `row`'s breakpoint lane.
+fn lane_at(view: &Entity<EditorView>, row: u32, cx: &mut VisualTestContext) -> Point<Pixels> {
+    let x = drawn(view, cx).lane.center().x;
+    point(x, row_middle(view, row, cx))
+}
+
+/// The y of the middle of buffer row `row`'s first display row.
+fn row_middle(view: &Entity<EditorView>, row: u32, cx: &mut VisualTestContext) -> Pixels {
+    view.update(cx, |view, _| {
         let offset = view.model().text().row_start(row);
         view.caret_bounds_at(offset)
             .expect("row in view")
             .center()
             .y
-    });
-    point(column.center().x, y)
+    })
 }
 
 fn caret(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> usize {
@@ -156,11 +166,12 @@ fn glyphs(drawn: &DrawnGutter) -> Vec<(u32, BreakpointGlyph)> {
         .collect()
 }
 
-/// C1: a click on row 7's number toggles a breakpoint on row 7, whatever
-/// row the caret is on, and doesn't move the caret; a second click removes
-/// it; a press that moves first is a drag, not a toggle.
+/// C3: a click on row 7's number toggles a breakpoint on row 7, whatever
+/// row the caret is on, and doesn't move the caret; a click on its lane
+/// removes it, and one there adds it back; a press that moves first is a
+/// drag, not a toggle.
 #[gpui::test]
-fn a_click_on_row_7s_number_toggles_a_breakpoint_at_row_7_not_at_the_carets(
+fn a_click_on_row_7s_number_or_lane_toggles_a_breakpoint_at_row_7_not_at_the_carets(
     cx: &mut TestAppContext,
 ) {
     let (view, cx) = editor(cx);
@@ -173,15 +184,20 @@ fn a_click_on_row_7s_number_toggles_a_breakpoint_at_row_7_not_at_the_carets(
     assert_eq!(caret(&view, cx), before, "the caret stays on row 1");
     let drawn = drawn(&view, cx);
     assert_eq!(glyphs(&drawn), [(7, BreakpointGlyph::Dot)]);
-    let column = drawn.columns[0].union(&drawn.columns[1]);
-    assert!(column.contains(&drawn.breakpoints[0].bounds.center()));
-    assert!(!drawn.numbers.contains(&7), "row 7 draws no number");
-    assert!(drawn.numbers.contains(&6) && drawn.numbers.contains(&8));
+    assert!(drawn.lane.contains(&drawn.breakpoints[0].bounds.center()));
+    assert!(drawn.numbers.contains(&7), "row 7 still draws its number");
 
-    click(number_at(&view, 7, cx), cx);
+    click(lane_at(&view, 7, cx), cx);
     assert_eq!(*toggled.borrow(), [7, 7]);
     assert_eq!(glyphs(&self::drawn(&view, cx)), []);
     assert!(self::drawn(&view, cx).numbers.contains(&7));
+    assert_eq!(caret(&view, cx), before);
+
+    click(lane_at(&view, 7, cx), cx);
+    assert_eq!(*toggled.borrow(), [7, 7, 7]);
+    assert_eq!(glyphs(&self::drawn(&view, cx)), [(7, BreakpointGlyph::Dot)]);
+    click(lane_at(&view, 7, cx), cx);
+    assert_eq!(glyphs(&self::drawn(&view, cx)), []);
 
     // Pressed on row 2's number and dragged down: a selection, no toggle.
     let (from, to) = (number_at(&view, 2, cx), number_at(&view, 5, cx));
@@ -190,15 +206,16 @@ fn a_click_on_row_7s_number_toggles_a_breakpoint_at_row_7_not_at_the_carets(
     cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
     draw(cx);
-    assert_eq!(*toggled.borrow(), [7, 7]);
+    assert_eq!(*toggled.borrow(), [7, 7, 7, 7]);
     let selected = view.read_with(cx, |view, _| view.model().primary_selection().range);
     assert!(!selected.is_empty(), "a drag selects");
 }
 
-/// C2: every state draws in its slot over the number column, its row's
-/// number hidden, and the gutter keeps its six columns and 81 px.
+/// C1: every state draws centred in the 16 px lane left of the numbers, a
+/// frame's arrow over its row's breakpoint; every row with a breakpoint, an
+/// arrow or both still draws its number, and the gutter doesn't move.
 #[gpui::test]
-fn breakpoints_draw_over_the_number_column_and_the_gutter_stays_81_px(cx: &mut TestAppContext) {
+fn breakpoints_draw_in_the_lane_and_their_rows_keep_their_numbers(cx: &mut TestAppContext) {
     let (view, cx) = editor(cx);
     let widths = |drawn: &DrawnGutter| -> Vec<f32> {
         (drawn.columns.iter())
@@ -226,9 +243,13 @@ fn breakpoints_draw_over_the_number_column_and_the_gutter_stays_81_px(cx: &mut T
     );
     let drawn = drawn(&view, cx);
     assert_eq!(drawn.columns, before.columns, "the gutter doesn't move");
+    assert_eq!(drawn.lane, before.lane);
     assert_eq!(drawn.text_left, before.text_left);
-    let left = drawn.columns[0].left();
-    assert_eq!(f32::from(drawn.text_left - left), 81.);
+    let lane = drawn.lane;
+    let left = lane.left();
+    assert_eq!(f32::from(lane.size.width), 16.);
+    assert_eq!(lane.right(), drawn.columns[0].left(), "left of the numbers");
+    assert_eq!(f32::from(drawn.text_left - left), 97.);
     assert_eq!(
         glyphs(&drawn),
         [
@@ -256,18 +277,19 @@ fn breakpoints_draw_over_the_number_column_and_the_gutter_stays_81_px(cx: &mut T
         );
         let (x, width, height) = slot(drawn.bounds);
         match arrow {
-            true => assert_eq!((x, width, height), (29., 12., 10.), "{drawn:?}"),
-            false => assert_eq!((x, width, height), (14., 12., 12.), "{drawn:?}"),
+            true => assert_eq!((x, width, height), (2., 12., 10.), "{drawn:?}"),
+            false => assert_eq!((x, width, height), (2., 12., 12.), "{drawn:?}"),
         }
+        assert_eq!(drawn.bounds.center().x, lane.center().x, "{drawn:?}");
         let color = match drawn.glyph {
             BreakpointGlyph::Dot | BreakpointGlyph::Ring => theme.debug_breakpoint,
             BreakpointGlyph::Disabled => theme.debug_breakpoint_disabled,
             _ => theme.debug_frame_arrow,
         };
         assert_eq!(drawn.color, color, "{drawn:?}");
-        // Inside the number column, centred on its row.
-        let column = drawn_column(&self::drawn(&view, cx));
-        assert!(column.contains(&drawn.bounds.origin), "{drawn:?}");
+        // Inside the lane, centred on its row.
+        assert!(lane.contains(&drawn.bounds.origin), "{drawn:?}");
+        assert!(drawn.bounds.right() <= lane.right(), "{drawn:?}");
         let row = view.update(cx, |view, _| {
             let offset = view.model().text().row_start(drawn.row);
             view.caret_bounds_at(offset).unwrap()
@@ -275,21 +297,33 @@ fn breakpoints_draw_over_the_number_column_and_the_gutter_stays_81_px(cx: &mut T
         let middle = f32::from(drawn.bounds.center().y - row.center().y);
         assert!(middle.abs() <= 0.5, "{drawn:?} on {row:?}");
     }
-    for row in 1..=5 {
-        assert!(!drawn.numbers.contains(&row), "row {row} draws no number");
+    // Rows 1 to 3 have a breakpoint, 4 the arrow and 5 both: all draw
+    // their numbers, as 0 and 6 do.
+    for row in 0..=6 {
+        assert!(drawn.numbers.contains(&row), "row {row} draws its number");
     }
-    assert!(drawn.numbers.contains(&0) && drawn.numbers.contains(&6));
+    assert_eq!(drawn.numbers, before.numbers);
+    // On row 5 the arrow is drawn after the dot, over it.
+    let on_5: Vec<_> = (drawn.breakpoints.iter())
+        .filter(|drawn| drawn.row == 5)
+        .collect();
+    assert_eq!(on_5[0].glyph, BreakpointGlyph::Dot);
+    assert_eq!(on_5[1].glyph, BreakpointGlyph::CallerArrow);
+    assert!(on_5[1].bounds.intersects(&on_5[0].bounds));
+    assert_eq!(on_5[1].bounds.center(), on_5[0].bounds.center());
+    // Cut out of the dot by the row's ground, so it keeps its shape over
+    // a red near its own lightness; alone on row 4, nothing to cut.
+    assert_eq!(on_5[1].cut, Some(theme.background));
+    for drawn in &drawn.breakpoints {
+        let over_a_dot = drawn.row == 5 && drawn.glyph == BreakpointGlyph::CallerArrow;
+        assert_eq!(drawn.cut.is_some(), over_a_dot, "{drawn:?}");
+    }
     assert_ne!(theme.debug_breakpoint, theme.debug_breakpoint_disabled);
 
-    // Without a gutter, nothing over the numbers.
+    // Without a gutter, no lane and nothing in it.
     view.update(cx, |view, cx| view.set_gutter(false, cx));
     draw(cx);
     assert_eq!(self::drawn(&view, cx).breakpoints, []);
-}
-
-/// The number column: the room before the numbers and the numbers.
-fn drawn_column(drawn: &DrawnGutter) -> Bounds<Pixels> {
-    drawn.columns[0].union(&drawn.columns[1])
 }
 
 /// C2: a breakpoint shares its row with a problem dot, and another with
@@ -347,6 +381,7 @@ fn they_coexist_with_the_diagnostic_dot_and_the_lightbulb(cx: &mut TestAppContex
     );
     let problem = drawn.columns[2];
     for glyph in &drawn.breakpoints {
+        assert!(glyph.bounds.right() <= drawn.lane.right(), "{glyph:?}");
         assert!(glyph.bounds.right() <= problem.left(), "{glyph:?}");
         assert!(!glyph.bounds.intersects(&drawn.dots[0].1));
         assert!(!glyph.bounds.intersects(&lightbulb.1));

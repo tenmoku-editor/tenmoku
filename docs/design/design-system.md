@@ -1,6 +1,6 @@
 # Tenmoku design system
 
-Written 2026-11-07 by Daryl Robbins (revision 20, direction B3). This is the
+Written 2026-11-07 by Daryl Robbins (revision 21, direction B3). This is the
 **should** for Tenmoku's look and feel; `docs/design-language.md` records what
 the code does today, and the cards that implement this file bring the two
 together.
@@ -181,8 +181,9 @@ The editor carries most of the information density, so its layers are ranked:
 code first, then problems and changes, then language-server annotations, then
 guides that only appear on demand.
 
-**Gutter**, left to right (81 px at 13 px code). Line numbers 38 px
-right-aligned; problem dot 10 px (ochre warning, red error); fold column 16 px,
+**Gutter**, left to right (97 px at 13 px code). Breakpoint lane 16 px, always
+reserved, so code never shifts when a breakpoint is set (Debugger); a 4 px
+inset; line numbers 38 px right-aligned; problem dot 10 px (ochre warning, red error); fold column 16 px,
 always reserved so code never shifts; change bar 3 px (blue modified, green
 added, a red notch for removed, a dotted silver-blue lane for agent-written
 lines); 10 px to the code.
@@ -322,46 +323,53 @@ moved to the right.
 ### Debugger
 
 The debugger (`docs/decisions/r1b9dw3g0g-debugger.md`) fits into the parts that are
-already here: its breakpoints sit over the line numbers, its controls are in the
+already here: its breakpoints sit in the gutter's lane left of the line numbers, its controls are in the
 title bar's run widget, its views are one more bottom tool window, and a session
 is one more Run. There is no right dock and no debug layout. The calls behind
 this section, and the script that checks its colours, are in
 `docs/decisions/skgc7fe5z9-debugger-design.md`.
 
-**Breakpoints over the line numbers.** The gutter stays 81 px (Editor, Gutter);
-breakpoints get no lane. They draw in the line-number column: x 0–42 at 13 px
-code, the 4 px inset and the 38 px of numbers. The column has two slots, and a
-row with a glyph in either draws no line number; the glyph's tooltip and the
-status bar's position give it, and the numbers above and below bracket it.
-The problem dot, the fold column and the change bar don't move, so a breakpoint
-and a problem dot sit side by side. Sizes are at 13 px code, on a 20 px row, and
-scale with the code as the gutter does.
+**The breakpoint lane.** The gutter's first column (Editor, Gutter) is a 16 px
+lane left of the line numbers, x 0–16 at 13 px code, as VS Code's glyph margin.
+It is always there, with or without breakpoints or a debug configuration, so
+setting the first breakpoint never moves the code. Each glyph is centred in
+the lane, so a 12 px glyph sits at x 2–14. A frame arrow draws in the same
+place, over the breakpoint's glyph on a row that has both, and there the row's
+ground cuts it out of the dot with a 1 px outline: shinsha and hare's fur sit
+too close in lightness to tell apart by colour alone. Line numbers always draw.
+The problem dot, the fold column and the change bar keep their places right of
+the numbers, so a breakpoint and a problem dot sit apart on one row. Sizes are
+at 13 px code, on a 20 px row, and scale with the code as the gutter does.
+(Until T1894 the gutter was 81 px and the glyphs hid their row's number; the
+calls are in the D0 decision file.)
 
-| State | Glyph | Slot | Colour |
+| State | Glyph | In the lane | Colour |
 | --- | --- | --- | --- |
-| Enabled, verified (or no session) | Filled dot, 12 px | Breakpoint, x 14–26 | Breakpoint |
-| Enabled, not yet verified | Ring, 12 px, 2 px stroke; tooltip is the adapter's message | Breakpoint | Breakpoint |
-| Disabled | Filled grey dot, 12 px | Breakpoint | Disabled breakpoint |
-| Current frame (the top frame, stopped) | Filled arrow pointing right, 12 × 10 px: a 6 px body and a 6 px point | Frame, x 29–41 | Hare's fur |
-| Caller frame (selected in Call Stack) | The same arrow as an outline, 2 px stroke | Frame | Hare's fur |
-| Conditional or hit count (later) | The state's dot or ring with a 6 × 2 px bar across its middle: cut out of a dot, drawn in the ring | Breakpoint | The state's |
-| Logpoint (later) | A diamond 12 px corner to corner, filled, outlined or grey as the dot | Breakpoint | The state's |
+| Enabled, verified (or no session) | Filled dot, 12 px | Centred, x 2–14 | Breakpoint |
+| Enabled, not yet verified | Ring, 12 px, 2 px stroke; tooltip is the adapter's message | Centred | Breakpoint |
+| Disabled | Filled grey dot, 12 px | Centred | Disabled breakpoint |
+| Current frame (the top frame, stopped) | Filled arrow pointing right, 12 × 10 px: a 6 px body and a 6 px point | Centred, x 2–14, over any breakpoint's glyph, cut out of it by 1 px | Hare's fur |
+| Caller frame (selected in Call Stack) | The same arrow as an outline, 2 px stroke | As the current frame's | Hare's fur |
+| Conditional or hit count (later) | The state's dot or ring with a 6 × 2 px bar across its middle: cut out of a dot, drawn in the ring | Centred | The state's |
+| Logpoint (later) | A diamond 12 px corner to corner, filled, outlined or grey as the dot | Centred | The state's |
 
 Every state differs from the others in shape or in lightness, not only in hue:
 filled against outlined, a dot against an arrow, and the disabled grey is at
 least 0.13 OKLab L from the breakpoint red in both themes. A breakpoint the
 adapter moved draws on the row the adapter reports for the session's lifetime.
 
-- **Click target:** the whole line-number column of a row, 42 × 20 px at 13 px
-  code, every display row of a wrapped line. A click toggles a breakpoint on
+- **Click target:** a row's lane and its line number together, from the
+  lane's left to the numbers' right, 58 × 20 px at 13 px code (the lane, the
+  4 px inset and the 38 px of numbers), every display row of a wrapped line. A click toggles a breakpoint on
   that buffer row and doesn't move the caret; a press that moves before release
   is a drag, as in the rest of the gutter. Right-click opens the menu: Add
   Breakpoint, or Disable or Enable Breakpoint and Remove Breakpoint, and Run to
   Line while stopped; later Edit Condition…, Edit Hit Count… and Edit Log
   Message…. The keys (F9, ␣db) do the same at the caret, so the mouse is never
   the only way.
-- **Hover:** the pointer over the column draws the fold chevrons' hover tile
-  (the hover surface, 38 × 16 px, 4 px radius) behind the number, and after a rest
+- **Hover:** the pointer over the click target draws the fold chevrons' hover
+  tile (the hover surface, 58 × 16 px, 4 px radius) behind the row's lane and
+  number, and after a rest
   the tooltip: "Add breakpoint", or the glyph's own text, with the key.
 - **The current line:** while stopped, the top frame's row gets the current-line
   band and the selected caller frame's row the caller-frame band. Each spans the

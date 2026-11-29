@@ -329,13 +329,18 @@ fn number_at(view: &Entity<EditorView>, row: u32, cx: &mut VisualTestContext) ->
 fn the_line_number_column_keeps_the_breakpoint_menu(cx: &mut TestAppContext) {
     let (view, cx, _) = editor(cx);
     let asked = provide(cx, items());
+    let menu_rows: Rc<RefCell<Vec<u32>>> = Rc::default();
     let handlers = BreakpointHandlers {
         on_toggle: Rc::new(|_, _, _| {}),
-        menu: Rc::new(|_, _| {
-            vec![BreakpointMenuItem {
-                title: "Add Breakpoint".into(),
-                run: Rc::new(|_, _| {}),
-            }]
+        menu: Rc::new({
+            let menu_rows = menu_rows.clone();
+            move |row, _| {
+                menu_rows.borrow_mut().push(row);
+                vec![BreakpointMenuItem {
+                    title: "Add Breakpoint".into(),
+                    run: Rc::new(|_, _| {}),
+                }]
+            }
         }),
     };
     view.update(cx, |view, cx| {
@@ -357,15 +362,20 @@ fn the_line_number_column_keeps_the_breakpoint_menu(cx: &mut TestAppContext) {
     assert!(!is_open(&view, cx));
     assert!(asked.borrow().is_empty(), "the provider wasn't asked");
 
-    // The text's menu closes the breakpoint menu, and the other way round.
+    // The text's menu closes the breakpoint menu, and the other way round:
+    // a right click on row 3's breakpoint lane, left of its number, opens
+    // row 3's.
     right_click(&view, at("call_5"), cx);
     assert!(is_open(&view, cx));
     assert_eq!(breakpoint_menu(&view, cx), None);
-    cx.simulate_mouse_down(number, MouseButton::Right, Modifiers::none());
-    cx.simulate_mouse_up(number, MouseButton::Right, Modifiers::none());
+    let drawn = view.read_with(cx, |view, _| view.drawn_gutter().expect("drawn").clone());
+    let lane = point(drawn.lane.center().x, number.y);
+    cx.simulate_mouse_down(lane, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(lane, MouseButton::Right, Modifiers::none());
     draw(cx);
     assert!(breakpoint_menu(&view, cx).is_some());
     assert!(!is_open(&view, cx));
+    assert_eq!(*menu_rows.borrow(), [3, 3]);
 }
 
 #[gpui::test]

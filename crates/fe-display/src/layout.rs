@@ -223,6 +223,11 @@ pub struct Frame<L> {
     /// The column left of the gutter, the frame's height, where a host's
     /// per-row annotations go; zero wide when there's none.
     pub annotation_column: Rect,
+    /// The gutter's first column, right of any annotation column and left
+    /// of the line numbers, the frame's height ([`Gutter::breakpoint_lane`]),
+    /// where a host may draw a debugger's glyphs; zero wide without a gutter
+    /// or a lane.
+    pub breakpoint_lane: Rect,
     /// The side of a chevron's square box.
     pub fold_chevron: f32,
     /// Chevrons in the gutter of the rows that can fold or are folded.
@@ -760,12 +765,16 @@ pub fn gutter_width(buffer_rows: u32, em: f32) -> f32 {
 }
 
 /// The widths of the gutter's columns, in pixels, left to right after any
-/// annotation column: the line numbers', right-aligned in it; a gap (the
+/// annotation column: a lane a host may draw a debugger's glyphs in
+/// ([`Frame::breakpoint_lane`]); the line numbers', right-aligned in it; a gap (the
 /// column a host may draw a problem dot in, [`Frame::problem_column`]); the
 /// fold column; the change lane, whose left edge the change marks take and
 /// whose rest is clear room before the text.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Gutter {
+    /// The lane left of the line numbers, always reserved; none in
+    /// [`Gutter::ems`].
+    pub breakpoint_lane: f32,
     /// The line numbers' column at least, room left of the digits included.
     pub numbers: f32,
     /// The room left of the widest line number once its digits widen the
@@ -781,11 +790,12 @@ pub struct Gutter {
 }
 
 impl Gutter {
-    /// The gutter in ems: 2 em for the diagnostics' marks and room for three
-    /// digits at least, [`LINE_NUMBER_GAP_EMS`], [`FOLD_COLUMN_EMS`],
+    /// The gutter in ems: no breakpoint lane, 2 em for the diagnostics'
+    /// marks and room for three digits at least, [`LINE_NUMBER_GAP_EMS`], [`FOLD_COLUMN_EMS`],
     /// [`CHANGE_LANE_EMS`], chevrons [`FOLD_CHEVRON_EMS`].
     pub fn ems(em: f32) -> Self {
         Gutter {
+            breakpoint_lane: 0.,
             numbers: em * 5.,
             numbers_pad: em * 2.,
             number_gap: em * LINE_NUMBER_GAP_EMS,
@@ -804,7 +814,11 @@ impl Gutter {
 
     /// The whole gutter's width for `buffer_rows` rows' numbers.
     pub fn width(&self, buffer_rows: u32, em: f32) -> f32 {
-        self.numbers_width(buffer_rows, em) + self.number_gap + self.fold_column + self.change_lane
+        self.breakpoint_lane
+            + self.numbers_width(buffer_rows, em)
+            + self.number_gap
+            + self.fold_column
+            + self.change_lane
     }
 }
 
@@ -1156,6 +1170,7 @@ fn lay_out_frame<M: TextMeasure>(
         None => (em * NO_GUTTER_LEFT_EMS, 0., 0.),
     };
     let number_gap = columns.map_or(0., |columns| columns.number_gap);
+    let breakpoint_lane = columns.map_or(0., |columns| columns.breakpoint_lane);
     let chevron = columns.map_or(em * FOLD_CHEVRON_EMS, |columns| columns.chevron);
     let lane_x = if gutter {
         text_left - change_lane_width
@@ -2003,6 +2018,12 @@ fn lay_out_frame<M: TextMeasure>(
             width: annotation_width,
             height,
         },
+        breakpoint_lane: Rect {
+            x: annotation_width,
+            y: 0.,
+            width: breakpoint_lane,
+            height,
+        },
         fold_chevron: chevron.min(line_height * FOLD_CHEVRON_LINE_FRACTION),
         fold_toggles,
         fold_markers,
@@ -2118,6 +2139,8 @@ pub fn row_runs<S: Clone>(
     runs
 }
 
+#[cfg(test)]
+mod breakpoint_lane_tests;
 #[cfg(test)]
 mod change_lane_beside_text_tests;
 #[cfg(test)]

@@ -2531,20 +2531,13 @@ impl Element for EditorElement {
         #[cfg(test)]
         let mut painted_inlay_hints = Vec::new();
         let mut drawn = DrawnAnnotations::default();
-        let drawn_breakpoints = breakpoint_glyphs(&layout, view);
-        // A row with a debugger's glyph draws no number: each number's
-        // buffer row, `None` for one that isn't drawn.
-        let glyph_rows: HashSet<u32> = drawn_breakpoints.iter().map(|drawn| drawn.row).collect();
-        let number_rows: Vec<Option<u32>> = (layout.frame.line_numbers.iter())
-            .map(|(origin, _)| number_row(&layout.frame, view.model.text(), origin.y))
-            .collect();
-        let shown_numbers: Vec<bool> = (number_rows.iter())
-            .map(|row| row.is_none_or(|row| !glyph_rows.contains(&row)))
-            .collect();
-        let drawn_numbers: Vec<u32> = (number_rows.iter().zip(&shown_numbers))
-            .filter_map(|(row, shown)| row.filter(|_| *shown))
-            .collect();
         let number_tile = number_tile(&layout, view, column_hovered, window);
+        let tile_row = number_tile.as_ref().map(|(row, _, _)| *row);
+        let drawn_breakpoints = breakpoint_glyphs(&layout, view, tile_row);
+        // The debugger's glyphs are in their own lane: every number draws.
+        let drawn_numbers: Vec<u32> = (layout.frame.line_numbers.iter())
+            .filter_map(|(origin, _)| number_row(&layout.frame, view.model.text(), origin.y))
+            .collect();
         let band_edges: Vec<(Bounds<Pixels>, Hsla)> = (layout.decorations.band_edges(view.gutter))
             .into_iter()
             .map(|(edge, tint)| (edge, band_edge_color(&theme, tint, cx)))
@@ -2802,12 +2795,10 @@ impl Element for EditorElement {
                 let radius = tile.size.height * NUMBER_TILE_RADIUS;
                 window.paint_quad(fill(tile, color).corner_radii(radius));
             }
-            // A row with a debugger's glyph draws none.
-            for ((origin, number), shown) in frame.line_numbers.iter().zip(&shown_numbers) {
-                if *shown {
-                    number.paint(layout.to_window(*origin), line_height, window, cx);
-                }
+            for (origin, number) in &frame.line_numbers {
+                number.paint(layout.to_window(*origin), line_height, window, cx);
             }
+            // In the lane, a frame's arrow over its row's breakpoint.
             for drawn in &drawn_breakpoints {
                 paint_breakpoint(drawn, theme.font_size, window);
             }
@@ -3550,9 +3541,15 @@ fn restyle_spans<S: HighlightStyle>(
 }
 
 /// The code size the design's gutter widths are given at
-/// (`docs/design/design-system.md#editor`): 81 px in all at 13 px.
+/// (`docs/design/design-system.md#editor`): 97 px in all at 13 px.
 const GUTTER_DESIGN_SIZE: f32 = 13.;
-/// The room left of the line numbers.
+/// The breakpoint lane, left of the line numbers, always reserved: the
+/// debugger's glyphs centre in it ([`crate::view::breakpoints::lane_slot`]).
+pub(crate) const GUTTER_LANE: f32 = 16.;
+/// How wide the row's ground outlines a frame arrow drawn over a
+/// breakpoint, cutting it out of the dot.
+const GUTTER_ARROW_CUT: f32 = 1.;
+/// The room between the breakpoint lane and the line numbers.
 const GUTTER_INSET: f32 = 4.;
 /// The line numbers, right-aligned.
 const GUTTER_NUMBERS: f32 = 38.;
@@ -3573,12 +3570,13 @@ const GUTTER_NUMBERS_PAD: f32 = 8.;
 
 /// The gutter's columns for code `font_size` px: the design's widths at
 /// [`GUTTER_DESIGN_SIZE`], scaled with the font and rounded to whole pixels.
-/// Left to right: the line numbers ([`GUTTER_INSET`] and
-/// [`GUTTER_NUMBERS`]), the problem dot, the fold column, and the change
+/// Left to right: the breakpoint lane ([`GUTTER_LANE`]), the line numbers
+/// ([`GUTTER_INSET`] and [`GUTTER_NUMBERS`]), the problem dot, the fold column, and the change
 /// lane (the bar and the gap to the code).
 pub(crate) fn gutter_columns(font_size: f32) -> layout::Gutter {
     let scaled = |width: f32| (width * font_size / GUTTER_DESIGN_SIZE).round();
     layout::Gutter {
+        breakpoint_lane: scaled(GUTTER_LANE),
         numbers: scaled(GUTTER_INSET + GUTTER_NUMBERS),
         numbers_pad: scaled(GUTTER_NUMBERS_PAD),
         number_gap: scaled(GUTTER_DOT),
@@ -3656,9 +3654,11 @@ fn toggle_under(
 #[doc(hidden)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DrawnGutter {
-    /// Left to right: the room before the line numbers, the numbers, the
-    /// problem dot's column, the fold column, the change bar and the gap to
-    /// the code.
+    /// The breakpoint lane, left of [`DrawnGutter::columns`].
+    pub lane: Bounds<Pixels>,
+    /// Left to right after the lane: the room before the line numbers, the
+    /// numbers, the problem dot's column, the fold column, the change bar
+    /// and the gap to the code.
     pub columns: [Bounds<Pixels>; 6],
     /// The x the code starts at, before any scrolling.
     pub text_left: Pixels,
@@ -3678,7 +3678,8 @@ pub struct DrawnGutter {
     pub coverage: Vec<(Bounds<Pixels>, CoverageMark, Hsla)>,
     /// The indent guides, and whether each is a step brighter.
     pub indent_guides: Vec<(Bounds<Pixels>, bool)>,
-    /// The debugger's glyphs over the line numbers ([`EditorView::set_breakpoints`]).
+    /// The debugger's glyphs in the lane ([`EditorView::set_breakpoints`]),
+    /// each row's breakpoint before its frame arrow.
     pub breakpoints: Vec<DrawnBreakpoint>,
     /// The buffer rows whose line numbers were drawn.
     pub numbers: Vec<u32>,
@@ -3692,7 +3693,7 @@ pub struct DrawnGutter {
     pub glyph: Option<(u32, Bounds<Pixels>)>,
 }
 
-/// A debugger's glyph drawn over the line numbers.
+/// A debugger's glyph drawn in the breakpoint lane.
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawnBreakpoint {
@@ -3701,6 +3702,9 @@ pub struct DrawnBreakpoint {
     pub glyph: BreakpointGlyph,
     pub bounds: Bounds<Pixels>,
     pub color: Hsla,
+    /// A frame arrow over its row's breakpoint: the row's ground, which
+    /// outlines the arrow [`GUTTER_ARROW_CUT`] wide, cut out of the dot.
+    pub cut: Option<Hsla>,
 }
 
 /// Which glyph: a breakpoint's state's or a frame arrow.
@@ -3929,10 +3933,11 @@ fn drawn_gutter(
 ) -> DrawnGutter {
     use fe_editor::decorations::GutterMark;
     let frame = &layout.frame;
-    let left = frame.annotation_column.x + frame.annotation_column.width;
+    let lane = frame.breakpoint_lane;
+    let left = lane.x + lane.width;
     let inset = (GUTTER_INSET * f32::from(theme.font_size) / GUTTER_DESIGN_SIZE).round();
-    let (problem, fold, lane) = (frame.problem_column, frame.fold_column, frame.change_lane);
-    let bar = change_bar_width(lane.width);
+    let (problem, fold, change) = (frame.problem_column, frame.fold_column, frame.change_lane);
+    let bar = change_bar_width(change.width);
     let span = |from: f32, to: f32| {
         layout.bounds(Rect {
             x: from,
@@ -3948,13 +3953,14 @@ fn drawn_gutter(
             .collect()
     };
     DrawnGutter {
+        lane: span(lane.x, left),
         columns: [
             span(left, left + inset),
             span(left + inset, problem.x),
             span(problem.x, problem.x + problem.width),
             span(fold.x, fold.x + fold.width),
-            span(lane.x, lane.x + bar),
-            span(lane.x + bar, frame.text_left),
+            span(change.x, change.x + bar),
+            span(change.x + bar, frame.text_left),
         ],
         text_left: layout.origin.x + px(frame.text_left),
         chevrons,
@@ -4067,7 +4073,8 @@ fn up_chevron_points(chevron: Bounds<Pixels>) -> [Point<Pixels>; 3] {
     [flip(start), flip(tip), flip(end)]
 }
 
-/// The line-number column's click targets, with the debugger's handlers:
+/// The breakpoint lane's and line numbers' click targets, with the
+/// debugger's handlers:
 /// each shown buffer row's, over all its display rows, in window
 /// coordinates, and its mark.
 fn breakpoint_targets(
@@ -4113,11 +4120,16 @@ fn number_row(frame: &Frame<Line>, text: &Text, y: f32) -> Option<u32> {
         .map(|row| row.buffer_row)
 }
 
-/// The debugger's glyphs to draw over the line numbers, in window
+/// The debugger's glyphs to draw in the breakpoint lane, in window
 /// coordinates: on each shown buffer row's first display row, the
-/// breakpoint's in its slot and the frame arrow in its own. None without a
-/// gutter.
-fn breakpoint_glyphs(layout: &FrameLayout, view: &EditorView) -> Vec<DrawnBreakpoint> {
+/// breakpoint's centred in the lane and then the frame arrow, centred too,
+/// over it, cut out of it by the row's ground. None without a gutter.
+/// `tile_row` is the row the number hover tile is on, if any.
+fn breakpoint_glyphs(
+    layout: &FrameLayout,
+    view: &EditorView,
+    tile_row: Option<u32>,
+) -> Vec<DrawnBreakpoint> {
     use crate::view::breakpoints::{BreakpointState, FrameArrow, breakpoint_slot, frame_slot};
     if !view.gutter {
         return Vec::new();
@@ -4130,7 +4142,7 @@ fn breakpoint_glyphs(layout: &FrameLayout, view: &EditorView) -> Vec<DrawnBreakp
     let text = view.model.text();
     let theme = &view.theme;
     let font_size = f32::from(theme.font_size);
-    let right = frame.problem_column.x;
+    let lane = frame.breakpoint_lane;
     let mut drawn = Vec::new();
     for row in &frame.rows {
         if row.start != text.row_start(row.buffer_row) {
@@ -4141,6 +4153,17 @@ fn breakpoint_glyphs(layout: &FrameLayout, view: &EditorView) -> Vec<DrawnBreakp
         };
         let mark = &marks[at];
         let top = frame.row_top(row.row);
+        // What the lane is painted with on this row: the editor, the
+        // cursor line over it, and the hover tile over that.
+        let mut ground = theme.background;
+        let cursor_line =
+            (frame.active_lines.iter()).any(|line| line.y <= top && top < line.y + line.height);
+        if cursor_line && view.paints_cursor_line() {
+            ground = ground.blend(theme.active_line);
+        }
+        if tile_row == Some(row.buffer_row) {
+            ground = ground.blend(theme.fold_hover);
+        }
         if let Some(state) = &mark.breakpoint {
             let (glyph, color) = match state {
                 BreakpointState::Enabled => (BreakpointGlyph::Dot, theme.debug_breakpoint),
@@ -4151,12 +4174,13 @@ fn breakpoint_glyphs(layout: &FrameLayout, view: &EditorView) -> Vec<DrawnBreakp
                     (BreakpointGlyph::Disabled, theme.debug_breakpoint_disabled)
                 }
             };
-            let slot = breakpoint_slot(right, top, frame.line_height, font_size);
+            let slot = breakpoint_slot(lane, top, frame.line_height, font_size);
             drawn.push(DrawnBreakpoint {
                 row: row.buffer_row,
                 glyph,
                 bounds: layout.bounds(slot),
                 color,
+                cut: None,
             });
         }
         if let Some(arrow) = mark.frame {
@@ -4164,23 +4188,26 @@ fn breakpoint_glyphs(layout: &FrameLayout, view: &EditorView) -> Vec<DrawnBreakp
                 FrameArrow::Current => BreakpointGlyph::CurrentArrow,
                 FrameArrow::Caller => BreakpointGlyph::CallerArrow,
             };
-            let slot = frame_slot(right, top, frame.line_height, font_size);
+            let slot = frame_slot(lane, top, frame.line_height, font_size);
             drawn.push(DrawnBreakpoint {
                 row: row.buffer_row,
                 glyph,
                 bounds: layout.bounds(slot),
                 // The accent, hare's fur.
                 color: theme.debug_frame_arrow,
+                // Over a breakpoint, whose red sits near the accent's
+                // lightness, a cut in the ground keeps the arrow's shape.
+                cut: mark.breakpoint.is_some().then_some(ground),
             });
         }
     }
     drawn
 }
 
-/// With the debugger's handlers and the pointer over the line-number
-/// column, the hover tile behind its row's number: the numbers' width less
-/// the inset, 16 px tall at 13 px code, centred in the row's first display
-/// row.
+/// With the debugger's handlers and the pointer over the breakpoint lane or
+/// the line numbers, the hover tile behind its row's lane and number: from
+/// the lane's left to the numbers' right, 16 px tall at 13 px code, centred
+/// in the row's first display row.
 fn number_tile(
     layout: &FrameLayout,
     view: &EditorView,
@@ -4197,12 +4224,11 @@ fn number_tile(
         .find(|shown| shown.buffer_row == row && shown.start == text.row_start(row))?;
     let font_size = f32::from(view.theme.font_size);
     let column = crate::view::breakpoints::number_column(layout);
-    let inset = (GUTTER_INSET * font_size / GUTTER_DESIGN_SIZE).round();
     let height = (16. * font_size / GUTTER_DESIGN_SIZE).round();
     let rect = Rect {
-        x: column.x + inset,
+        x: column.x,
         y: frame.row_top(shown.row) + ((frame.line_height - height) / 2.).round(),
-        width: (column.width - inset).max(0.),
+        width: column.width,
         height,
     };
     Some((row, layout.bounds(rect), view.theme.fold_hover))
@@ -4253,16 +4279,31 @@ fn paint_breakpoint(drawn: &DrawnBreakpoint, font_size: Pixels, window: &mut Win
                 point(neck, middle + body),
                 point(left, middle + body),
             ];
-            let mut path = match filled {
+            let path = match filled {
                 true => PathBuilder::fill(),
                 false => PathBuilder::stroke(stroke),
             };
-            path.move_to(points[0]);
-            for &at in &points[1..] {
-                path.line_to(at);
+            let outline = |mut path: PathBuilder| {
+                path.move_to(points[0]);
+                for &at in &points[1..] {
+                    path.line_to(at);
+                }
+                path.close();
+                path.build().ok()
+            };
+            // The cut: a stroke of the ground centred on the outline, as
+            // wide outside it as the cut, and as the outline's inside half.
+            if let Some(ground) = drawn.cut {
+                let cut = px((GUTTER_ARROW_CUT * scale).max(1.));
+                let width = match filled {
+                    true => cut * 2.,
+                    false => stroke + cut * 2.,
+                };
+                if let Some(path) = outline(PathBuilder::stroke(width)) {
+                    window.paint_path(path, ground);
+                }
             }
-            path.close();
-            if let Ok(path) = path.build() {
+            if let Some(path) = outline(path) {
                 window.paint_path(path, drawn.color);
             }
         }
