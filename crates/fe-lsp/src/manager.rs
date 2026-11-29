@@ -2297,6 +2297,22 @@ impl LspManager {
         }
     }
 
+    /// What `server`'s actor is sent commands by, for a future that sends
+    /// a request of its own later, after an earlier one's reply, without
+    /// borrowing the manager (lean_goal.rs). Requests still go through the
+    /// actor, which mirrors their ids.
+    pub(crate) fn commands(&self, server: ServerId) -> Option<mpsc::UnboundedSender<Command>> {
+        self.servers
+            .get(&server)
+            .map(|handle| handle.commands.clone())
+    }
+
+    /// The LSP `languageId` open buffer `buffer` is synced with (§3.2).
+    pub(crate) fn language_id_of(&self, buffer: BufferId) -> Option<&str> {
+        let placed = self.documents.get(&buffer)?;
+        Some(&placed.filtered_as.1)
+    }
+
     /// The position encoding `server` chose, once it has initialized.
     pub fn position_encoding(&self, server: ServerId) -> Option<PositionEncoding> {
         self.session(server, |session| session.encoding)

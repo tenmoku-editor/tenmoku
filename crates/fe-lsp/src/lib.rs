@@ -38,6 +38,9 @@
 //!   session ends.
 //! - [`LspManager::hover`] asks for a [`Hover`] at an offset of an open
 //!   buffer: its text, and its range in that buffer's version.
+//! - [`LspManager::lean_goal`] asks Lean 4's server for the [`LeanGoal`] at
+//!   an offset of an open buffer: the tactic goals there, else the term's
+//!   expected type ([`lean_goal`]).
 //! - [`LspManager::inlay_hints`] asks for the [`InlayHint`]s in a byte range of
 //!   an open buffer, and [`LspManager::resolve_inlay_hint`] fills in a hint's
 //!   tooltip and edits.
@@ -109,6 +112,7 @@ mod identity;
 mod inlay_hint;
 pub mod l10n;
 mod launcher;
+pub mod lean_goal;
 pub mod linked_editing;
 mod manager;
 mod navigation;
@@ -168,6 +172,7 @@ pub use launcher::{
     ExitInfo, LOGIN_SHELL_TIMEOUT, LaunchCancel, LocalLauncher, LoginPath, PullDiagnostics,
     ReadinessMode, ServerIo, ServerLauncher, ServerProcess, ServerSpec, UnversionedDiagnostics,
 };
+pub use lean_goal::{LeanGoal, TermGoal};
 pub use linked_editing::LinkedEditing;
 pub use lsp_types::FileChangeType;
 pub use manager::{

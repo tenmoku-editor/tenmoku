@@ -447,6 +447,12 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 |---|---|---|---|
 | `language.select` | Change Language Mode… | <kbd>⌘K M</kbd> | <kbd>Ctrl+K M</kbd> |
 
+## `lean`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `lean.show_goals` | Show Lean Goals | — | — |
+
 ## `location`
 
 | ID | Title | macOS | Linux and Windows |

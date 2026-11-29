@@ -165,6 +165,8 @@ command-keymaps-search = Search Keymaps
 
 command-language-select = Change Language Mode…
 
+command-lean-show_goals = Show Lean Goals
+
 command-location-next = Location List: Next Item
 command-location-previous = Location List: Previous Item
 command-location-show = Location List: Show List

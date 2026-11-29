@@ -30,7 +30,8 @@
 //! ([`Dock::set_history`]), the others with the dock; the Call Hierarchy panel
 //! is made by `nav.show_call_hierarchy` ([`Dock::set_hierarchy`]), and the
 //! Quickfix List panel by `:copen` and its commands ([`Dock::set_quickfix`],
-//! [`quickfix_panel`]). With vim on,
+//! [`quickfix_panel`]), and the Lean Goals panel by `lean.show_goals`
+//! ([`Dock::set_lean_goals`]). With vim on,
 //! `<C-w>h`/`l`/`j` past the panes' edge focus what the dock shows
 //! ([`Dock::focus_active`], `dock_focus.rs`).
 //!
@@ -63,6 +64,7 @@ use crate::{
     agents_panel::{self, AgentsPanel},
     ai_changes_panel::AiChangesPanel,
     debug_panel::{self, DebugPanel},
+    lean_goals_panel::LeanGoalsPanel,
     outline_panel::CaretSymbol,
     plugin_panel::PluginPanel,
     runs_panel::{self, RunsPanel},
@@ -104,6 +106,7 @@ impl DockPanel {
     pub const Chat: DockPanel = crate::chat_panel::SIDEBAR.panel;
     pub const CallHierarchy: DockPanel = crate::hierarchy_panel::SIDEBAR.panel;
     pub const Quickfix: DockPanel = quickfix_panel::SIDEBAR.panel;
+    pub const LeanGoals: DockPanel = crate::lean_goals_panel::SIDEBAR.panel;
 }
 
 impl DockPanel {
@@ -182,6 +185,7 @@ const PANELS: &[&SidebarPanel] = &[
     &crate::ai_changes_panel::SIDEBAR,
     &crate::hierarchy_panel::SIDEBAR,
     &quickfix_panel::SIDEBAR,
+    &crate::lean_goals_panel::SIDEBAR,
 ];
 
 const _: () = {
@@ -194,26 +198,30 @@ const _: () = {
         ix += 1;
     }
     // History ([`Dock::set_history`]), then AI Changes
-    // ([`Dock::set_ai_changes`]), Call Hierarchy ([`Dock::set_hierarchy`])
-    // and Quickfix List ([`Dock::set_quickfix`]), the panels registered
-    // after the dock is made, are added at the rail's end, in that order:
-    // their places.
+    // ([`Dock::set_ai_changes`]), Call Hierarchy ([`Dock::set_hierarchy`]),
+    // Quickfix List ([`Dock::set_quickfix`]) and Lean Goals
+    // ([`Dock::set_lean_goals`]), the panels registered after the dock is
+    // made, are added at the rail's end, in that order: their places.
     assert!(
-        PANELS[PANELS.len() - 4].order
+        PANELS[PANELS.len() - 5].order
             == crate::workbench::git_commands::git_history::SIDEBAR.order,
-        "History, registered fourth from last, is fourth from last on the rail"
+        "History, registered fifth from last, is fifth from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 3].order == crate::ai_changes_panel::SIDEBAR.order,
-        "AI Changes, registered third from last, is third from last on the rail"
+        PANELS[PANELS.len() - 4].order == crate::ai_changes_panel::SIDEBAR.order,
+        "AI Changes, registered fourth from last, is fourth from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 2].order == crate::hierarchy_panel::SIDEBAR.order,
-        "Call Hierarchy, registered last but one, is last but one on the rail"
+        PANELS[PANELS.len() - 3].order == crate::hierarchy_panel::SIDEBAR.order,
+        "Call Hierarchy, registered third from last, is third from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 1].order == quickfix_panel::SIDEBAR.order,
-        "Quickfix List, registered last, is last on the rail"
+        PANELS[PANELS.len() - 2].order == quickfix_panel::SIDEBAR.order,
+        "Quickfix List, registered last but one, is last but one on the rail"
+    );
+    assert!(
+        PANELS[PANELS.len() - 1].order == crate::lean_goals_panel::SIDEBAR.order,
+        "Lean Goals, registered last, is last on the rail"
     );
 };
 
@@ -645,6 +653,14 @@ dock_item!(
 );
 // Titled with the list it shows.
 dock_item!(QuickfixPanel, quickfix_panel::SIDEBAR, QuickfixPanel::title);
+// Its header carries Copy.
+dock_item!(
+    LeanGoalsPanel,
+    crate::lean_goals_panel::SIDEBAR,
+    LeanGoalsPanel::title,
+    true,
+    |panel: &LeanGoalsPanel, _: &App| panel.pane_actions()
+);
 
 /// A rail button was clicked: a panel's, for which the workbench runs
 /// [`Dock::rail_op`], or a bottom tool window's action, or a bottom tool
@@ -690,6 +706,8 @@ pub struct Dock {
     hierarchy: Option<Entity<HierarchyPanel>>,
     /// Made the first time it's asked for.
     quickfix: Option<Entity<QuickfixPanel>>,
+    /// Made the first time it's asked for.
+    lean_goals: Option<Entity<LeanGoalsPanel>>,
     /// The bottom dock's, kept here for the workbench's git code.
     git_log: Option<Entity<GitLogPanel>>,
     /// Made with the dock in a local window; none in a remote one.
@@ -744,11 +762,12 @@ pub(crate) struct PendingGroups {
 }
 
 /// The tool windows made on first use.
-pub(crate) const LAZY_TOOLS: [DockPanel; 4] = [
+pub(crate) const LAZY_TOOLS: [DockPanel; 5] = [
     DockPanel::History,
     DockPanel::CallHierarchy,
     DockPanel::Quickfix,
     DockPanel::AiChanges,
+    DockPanel::LeanGoals,
 ];
 
 /// The Explorer: `project`'s tree, its lead, over `outline`, collapsed at
@@ -891,6 +910,7 @@ impl Dock {
             history: None,
             hierarchy: None,
             quickfix: None,
+            lean_goals: None,
             git_log: Some(git_log),
             chat,
             ai_changes: None,
@@ -1221,6 +1241,10 @@ impl Dock {
                 Some(quickfix) => DockItem::title(quickfix.read(cx), cx),
                 None => tr!("workbench-lsp-quickfix-quickfix-list"),
             },
+            DockPanel::LeanGoals => match self.lean_goals.as_ref() {
+                Some(panel) => DockItem::title(panel.read(cx), cx),
+                None => tr!("workbench-lean-goals-title"),
+            },
             DockPanel::AiChanges => match self.ai_changes.as_ref() {
                 Some(panel) => DockItem::title(panel.read(cx), cx),
                 None => tr!("workbench-dock-ai-changes-title"),
@@ -1299,6 +1323,19 @@ impl Dock {
     pub(crate) fn set_quickfix(&mut self, quickfix: Entity<QuickfixPanel>, cx: &mut Context<Self>) {
         self.state.add_panel(quickfix.clone(), cx);
         self.quickfix = Some(quickfix);
+        self.sync_foot(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn lean_goals(&self) -> Option<&Entity<LeanGoalsPanel>> {
+        self.lean_goals.as_ref()
+    }
+
+    /// Registers `panel`, the Lean Goals panel made on first use, as
+    /// [`Dock::set_history`] does the History panel.
+    pub(crate) fn set_lean_goals(&mut self, panel: Entity<LeanGoalsPanel>, cx: &mut Context<Self>) {
+        self.state.add_panel(panel.clone(), cx);
+        self.lean_goals = Some(panel);
         self.sync_foot(cx);
         cx.notify();
     }
@@ -1618,7 +1655,7 @@ impl Dock {
         let active = self.state.active()?;
         match DockPanel::of(active) {
             // Not lists vim's window keys go to.
-            Some(DockPanel::CallHierarchy | DockPanel::AiChanges) => None,
+            Some(DockPanel::CallHierarchy | DockPanel::AiChanges | DockPanel::LeanGoals) => None,
             Some(panel) => self.panel_focus(panel, cx),
             // A bottom tool window moved here.
             None => self.state.panel_focus(active, cx),
@@ -1655,6 +1692,9 @@ impl Dock {
             }
             DockPanel::AiChanges => {
                 return self.ai_changes.as_ref().map(|panel| panel.focus_handle(cx));
+            }
+            DockPanel::LeanGoals => {
+                return self.lean_goals.as_ref().map(|panel| panel.focus_handle(cx));
             }
             _ => return None,
         };
@@ -1813,6 +1853,8 @@ pub(crate) enum DockOp {
     /// `quickfix.show`, `location.show` and `:copen`, once they have made
     /// the panel and set the list it shows; its rail button.
     ShowQuickfix,
+    /// `lean.show_goals`, once it has made the panel.
+    ShowLeanGoals,
     /// The Chat button, and `chat.open` once it has made the panel.
     ShowChat,
     /// The Agents button and `agent.show_panel`: shows the Agents panel.

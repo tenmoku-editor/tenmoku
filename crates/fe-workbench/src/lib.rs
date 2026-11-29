@@ -74,6 +74,7 @@ mod lane_record;
 mod lanes;
 mod language_picker;
 pub mod launch_defs;
+mod lean_goals_panel;
 mod line_ending_picker;
 pub mod loader;
 mod lsp;

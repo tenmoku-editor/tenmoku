@@ -25,7 +25,7 @@ fn base() -> [(
     Icon,
     &'static str,
     DockOp,
-); 10] {
+); 11] {
     [
         (
             DockPanel::Explorer,
@@ -106,6 +106,14 @@ fn base() -> [(
             Icon::List,
             "quickfix.show",
             DockOp::ShowQuickfix,
+        ),
+        (
+            DockPanel::LeanGoals,
+            "Lean Goals",
+            "lean_goals",
+            Icon::Target,
+            "lean.show_goals",
+            DockOp::ShowLeanGoals,
         ),
     ]
 }
@@ -324,6 +332,7 @@ fn each_panels_show_command_shows_it(cx: &mut TestAppContext) {
         DockPanel::AiChanges,
         DockPanel::Chat,
         DockPanel::Quickfix,
+        DockPanel::LeanGoals,
     ];
     for panel in order {
         dispatch(panel.show_command(), cx);

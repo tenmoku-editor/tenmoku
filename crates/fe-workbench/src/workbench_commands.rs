@@ -1434,6 +1434,13 @@ impl Workbench {
         self.show_type_hierarchy(cx.window, cx.cx);
     }
 
+    /// Show Lean Goals
+    #[command(id = "lean.show_goals")]
+    fn show_lean_goals_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.show_lean_goals(cx.window, cx.cx);
+    }
+
     /// Toggle Incoming and Outgoing Calls
     #[command(id = "hierarchy.toggle_direction")]
     fn toggle_hierarchy_direction_command(&mut self, cx: &mut Cx<Self>) {
