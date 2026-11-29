@@ -88,13 +88,15 @@
 //!
 //! [`Kernel::start`] runs the interpreter in a folder only if it's trusted
 //! ([`TrustedFolder`], with `kiln_shell::trust::decided`), as a run or a
-//! task does, leading a process group of its own
-//! ([`crate::process_group`]). Four threads serve it: one writes its stdin,
-//! one reads its stdout, one keeps the last [`LAST_WORDS`] bytes of its
-//! stderr (the script's own last words, should it fail), and one watches for
-//! its exit or a stop and then stops the group: `SIGTERM`, then `SIGKILL`
-//! [`GRACE`] later for a stop, `SIGKILL` at once for a death. The leader is
-//! reaped only after the group's last signal, so its id can't pass to
+//! task does, through the window's [`ProcessHost`], as a process tree of
+//! its own (locally kiln-core's `ProcessTree`: a process group on Unix).
+//! Four threads serve it: one writes its stdin, one reads its stdout, one
+//! keeps the last [`LAST_WORDS`] bytes of its stderr (the script's own last
+//! words, should it fail), and one watches for its exit or a stop and then
+//! stops the tree ([`ProcessExit::cancel_within`]): `SIGTERM`, then
+//! `SIGKILL` [`GRACE`] later for a stop, `SIGKILL` at once for a death.
+//! The kernel is reaped only after the tree's last signal, and its
+//! [`ProcessKill`] signals nothing after that, so its id can't pass to
 //! another process meanwhile.
 //!
 //! A kernel that exits by itself, says something it mustn't, or closes its
@@ -103,8 +105,8 @@
 //! ([`Failure::Died`]). The [`Kernel`] is then dead: the caller starts a new
 //! one. Restart is [`Kernel::shutdown`] and [`Kernel::start`]: the
 //! namespace, and everything the cells defined, is gone. Shutdown, or
-//! dropping the [`Kernel`], stops the group, and fails the cells left with
-//! [`Failure::ShutDown`]; shutdown waits for the group to be stopped, a drop
+//! dropping the [`Kernel`], stops the tree, and fails the cells left with
+//! [`Failure::ShutDown`]; shutdown waits for the tree to be stopped, a drop
 //! doesn't.
 
 use std::{
@@ -112,7 +114,7 @@ use std::{
     ffi::OsString,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio},
+    process::ExitStatus,
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -122,14 +124,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use fe_host::{ErrPipe, Pipe, ProcSpec, ProcStdio, ProcessExit, ProcessHost, ProcessKill};
 use kiln_l10n::verbatim;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    process_group::{self, GroupId},
-    run_process::Refused,
-    task_run,
-};
+use crate::{run_process::Refused, task_run};
 
 /// The kernel script, as [`write_script`] writes it.
 pub const SCRIPT: &str = include_str!("notebook_kernel.py");
@@ -147,7 +146,7 @@ pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// How many cells may wait while one runs.
 pub const QUEUE_CAP: usize = 256;
 
-/// How long a stopped kernel's group has between `SIGTERM` and `SIGKILL`.
+/// How long a stopped kernel's tree has between `SIGTERM` and `SIGKILL`.
 pub const GRACE: Duration = Duration::from_secs(2);
 
 /// How much of the kernel's stderr is kept for [`KernelEvent::Died`].
@@ -156,8 +155,8 @@ pub const LAST_WORDS: usize = 64 * 1024;
 /// How often the watcher looks for the kernel's exit.
 const POLL: Duration = Duration::from_millis(20);
 
-/// How long the watcher waits, once the group is killed, for the readers
-/// to reach the end of its output: a process that left the group could
+/// How long the watcher waits, once the tree is killed, for the readers
+/// to reach the end of its output: a process that left the tree could
 /// keep the pipes open.
 const READERS_GRACE: Duration = Duration::from_secs(2);
 
@@ -397,7 +396,7 @@ enum Phase {
     Alive,
     /// Stopping, or dying: cells still queue, and fail once it's dead.
     Ending,
-    /// Its group is stopped and its leader reaped: the cells given it fail
+    /// Its tree is stopped and the kernel reaped: the cells given it fail
     /// so.
     Dead(Failure),
 }
@@ -410,8 +409,8 @@ struct State {
     stdin: Option<mpsc::Sender<Vec<u8>>>,
     running: Option<CellId>,
     queue: VecDeque<(CellId, Vec<u8>)>,
-    /// The group, while its leader isn't reaped: it keeps its id until then.
-    group: Option<GroupId>,
+    /// The tree's signals, until it's stopping.
+    kill: Option<Arc<dyn ProcessKill>>,
     /// Asked to stop: shutdown, or a drop.
     stop: bool,
     /// What the reader found that ends the kernel.
@@ -491,7 +490,7 @@ impl Shared {
             Message::Busy { id } if state.running == Some(id) && !state.started => {
                 state.started = true;
                 if std::mem::take(&mut state.interrupt_held) {
-                    interrupt_group(&state);
+                    interrupt_tree(&state);
                 }
                 KernelEvent::Started { cell: id }
             }
@@ -557,42 +556,43 @@ pub struct Kernel {
 }
 
 impl Kernel {
-    /// Starts `spec`'s interpreter running the kernel script, in its
+    /// Starts `spec`'s interpreter on `host`, the window's
+    /// ([`fe_host::HostSet::process`]), running the kernel script, in its
     /// trusted folder. An error if it couldn't start, or a thread to serve
     /// it couldn't, which leaves nothing running. It doesn't wait for the
     /// kernel: [`KernelEvent::Ready`] says it's up, and cells given it
     /// before then wait for it.
-    pub fn start(spec: KernelSpec) -> io::Result<Self> {
+    pub fn start(spec: KernelSpec, host: &dyn ProcessHost) -> io::Result<Self> {
         let file = spec.file.to_string_lossy();
         let config = serde_json::to_string(&Config {
             file: &file,
             output_cap: OUTPUT_CAP,
             max_line: MAX_LINE,
         })?;
-        let mut command = Command::new(&spec.python);
-        command
-            .arg(verbatim!("-u"))
-            .arg(&spec.script)
-            .arg(config)
-            .current_dir(spec.cwd.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        process_group::lead_group(&mut command);
-        if !spec.env.iter().any(|(name, _)| name == "PATH")
-            && let Some(path) = fe_lsp::LoginPath::system().path()
-        {
-            command.env("PATH", path);
+        let command = ProcSpec {
+            program: spec.python.into_os_string(),
+            args: vec![
+                verbatim!("-u").into(),
+                spec.script.into_os_string(),
+                config.into(),
+            ],
+            env: spec.env,
+            cwd: spec.cwd.path().to_owned(),
+            stdio: ProcStdio {
+                stdin: Pipe::Piped,
+                stdout: Pipe::Piped,
+                stderr: ErrPipe::Piped,
+            },
         }
-        command.envs(spec.env.iter().map(|(name, value)| (name, value)));
-        let mut child = command.spawn()?;
-        let (stdin, stdout, stderr) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        .on_login_path(host);
+        let mut io = host.spawn(command)?;
+        let (stdin, stdout, stderr) = (io.stdin.take(), io.stdout.take(), io.stderr.take());
         let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
-            stop_now(&mut child);
+            // Dropped, its tree is killed and it's reaped.
+            drop(io);
             return Err(io::ErrorKind::BrokenPipe.into());
         };
-        let pid = child.id();
+        let pid = io.pid;
         let (lines, to_write) = mpsc::channel::<Vec<u8>>();
         let (events, receiver) = async_channel::unbounded();
         let shared = Arc::new(Shared {
@@ -601,7 +601,7 @@ impl Kernel {
                 stdin: Some(lines),
                 running: None,
                 queue: VecDeque::new(),
-                group: process_group::group_of(&child),
+                kill: Some(io.kill.clone()),
                 stop: false,
                 bad: None,
                 closed_at: None,
@@ -613,24 +613,15 @@ impl Kernel {
             changed: Condvar::new(),
             events,
         });
-        // The watcher first: once it runs, the group is stopped whatever
-        // else fails.
+        // The watcher first: once it runs, the tree is stopped whatever
+        // else fails. If it can't, its exit went with the closure, which
+        // killed the tree as it dropped.
+        let exited = io.exited;
         let watcher = {
             let shared = shared.clone();
             thread::Builder::new()
                 .name(verbatim!("notebook kernel watch").into())
-                .spawn(move || watch(child, &shared))
-        };
-        let watcher = match watcher {
-            Ok(watcher) => watcher,
-            Err(error) => {
-                // The child went with the closure: the group's id is all
-                // that's left, and its leader isn't reaped.
-                if let Some(group) = shared.state().group {
-                    process_group::kill(group);
-                }
-                return Err(error);
-            }
+                .spawn(move || watch(exited, &shared))?
         };
         let kernel = Self {
             shared: shared.clone(),
@@ -654,7 +645,7 @@ impl Kernel {
                 .spawn(move || read_last_words(stderr, &shared))
         });
         if let Err(error) = errors {
-            // The kernel, dropped, stops the group.
+            // The kernel, dropped, stops the tree.
             let mut kernel = kernel;
             kernel.shutdown();
             return Err(error);
@@ -747,7 +738,7 @@ impl Kernel {
             return false;
         }
         if state.started {
-            interrupt_group(&state);
+            interrupt_tree(&state);
         } else {
             state.interrupt_held = true;
         }
@@ -755,7 +746,7 @@ impl Kernel {
     }
 
     /// Stops the kernel and everything it started, and waits for that:
-    /// `SIGTERM` to its group, `SIGKILL` [`GRACE`] later. Its running and
+    /// `SIGTERM` to its tree, `SIGKILL` [`GRACE`] later. Its running and
     /// queued cells fail as [`Failure::ShutDown`].
     pub fn shutdown(&mut self) {
         self.request_stop();
@@ -778,24 +769,11 @@ impl Drop for Kernel {
     }
 }
 
-/// `SIGINT` to the kernel's group, if it's still there: nothing on Windows.
-fn interrupt_group(state: &State) {
-    #[cfg(unix)]
-    if let Some(group) = state.group {
-        // SAFETY: kill(2) on a group whose leader isn't reaped while it's in
-        // the state, which the caller holds locked, so it keeps its id.
-        unsafe { libc::kill(-group, libc::SIGINT) };
+/// `SIGINT` to the kernel's tree, unless it's stopping: nothing on Windows.
+fn interrupt_tree(state: &State) {
+    if let Some(kill) = &state.kill {
+        kill.interrupt();
     }
-    #[cfg(not(unix))]
-    let _ = state;
-}
-
-/// Kills `child`, which leads its group, and reaps it.
-fn stop_now(child: &mut Child) {
-    if let Some(group) = process_group::group_of(child) {
-        process_group::kill(group);
-    }
-    let _ = child.wait();
 }
 
 /// The writer's thread: each line to the kernel's stdin, until it's
@@ -810,7 +788,7 @@ fn write_lines(mut stdin: impl Write, lines: &mpsc::Receiver<Vec<u8>>) {
 
 /// The reader's thread: the kernel's messages, until its stdout closes or
 /// it says something that ends it.
-fn read_messages(stdout: ChildStdout, shared: &Shared) {
+fn read_messages(stdout: impl Read, shared: &Shared) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     loop {
@@ -843,7 +821,7 @@ fn read_messages(stdout: ChildStdout, shared: &Shared) {
 }
 
 /// The stderr reader's thread: the last [`LAST_WORDS`] bytes of it.
-fn read_last_words(mut stderr: ChildStderr, shared: &Shared) {
+fn read_last_words(mut stderr: impl Read, shared: &Shared) {
     let mut buffer = [0; 8192];
     loop {
         match stderr.read(&mut buffer) {
@@ -861,8 +839,8 @@ fn read_last_words(mut stderr: ChildStderr, shared: &Shared) {
 }
 
 /// The watcher's thread: waits for a stop, a bad message or the kernel's
-/// exit, stops the group, reaps the kernel and fails what's left.
-fn watch(mut child: Child, shared: &Shared) {
+/// exit, stops the tree, reaps the kernel and fails what's left.
+fn watch(mut exited: Box<dyn ProcessExit>, shared: &Shared) {
     let mut state = shared.state();
     let cause = loop {
         if state.stop {
@@ -871,7 +849,7 @@ fn watch(mut child: Child, shared: &Shared) {
         if let Some(cause) = state.bad {
             break Some(cause);
         }
-        if process_group::exited(&child) {
+        if matches!(exited.try_wait(), Ok(Some(_))) {
             break Some(DeathCause::Exited);
         }
         if state
@@ -885,18 +863,15 @@ fn watch(mut child: Child, shared: &Shared) {
     state.phase = Phase::Ending;
     // The writer ends, and the kernel reads the end of its stdin.
     state.stdin = None;
-    let group = state.group;
+    // Not interrupted from now on.
+    state.kill = None;
     drop(state);
-    if let Some(group) = group {
-        if cause.is_none() {
-            process_group::terminate(group);
-            let deadline = Instant::now() + GRACE;
-            while !process_group::exited(&child) && Instant::now() < deadline {
-                thread::sleep(POLL);
-            }
-        }
-        process_group::kill(group);
+    // Stopped, or dead and what it left killed, and reaped.
+    let status = match cause {
+        None => exited.cancel_within(GRACE),
+        Some(_) => exited.kill(),
     }
+    .ok();
     let deadline = Instant::now() + READERS_GRACE;
     let mut state = shared.state();
     while state.readers > 0 {
@@ -906,10 +881,7 @@ fn watch(mut child: Child, shared: &Shared) {
         }
         state = shared.wait_timeout(state, left);
     }
-    // Not signalled again: it may be reaped.
-    state.group = None;
     drop(state);
-    let status = child.wait().ok();
     let mut state = shared.state();
     let why = match cause {
         Some(cause) => {

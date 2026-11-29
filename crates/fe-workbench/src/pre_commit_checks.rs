@@ -462,6 +462,14 @@ impl PreCommitChecks {
                 return self.next(at + 1, cx);
             }
         }
+        // The window's programs: it's there, as its runs are.
+        let Some(host) = self
+            .workbench(cx)
+            .map(|workbench| workbench.read(cx).hosts.process.clone())
+        else {
+            self.current = None;
+            return;
+        };
         self.checks[at].status = CheckStatus::Running;
         #[cfg(test)]
         if let Some(fake) = cx.try_global::<FakeCheckRunner>().cloned() {
@@ -490,7 +498,7 @@ impl PreCommitChecks {
             run: None,
             _process: None,
         });
-        let starting = RunProcess::start(spec, Ignore, runs, cx);
+        let starting = RunProcess::start(spec, Ignore, runs, host, cx);
         let round = self.round;
         self.work = Some(cx.spawn(async move |panel, cx| {
             let started = starting.await;

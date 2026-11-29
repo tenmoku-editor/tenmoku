@@ -1247,6 +1247,7 @@ impl Workbench {
         let saving = self.save_all(window, cx);
         let files: Files = project_files(cx);
         let path = runner_path(cx);
+        let host = self.hosts.process.clone();
         cx.spawn_in(window, async move |workbench, cx| {
             saving.await;
             let saved = workbench.update(cx, |workbench, cx| {
@@ -1258,10 +1259,7 @@ impl Workbench {
             let planning = cx.background_spawn({
                 let root = root.clone();
                 async move {
-                    let path = path.or_else(|| {
-                        let login = fe_lsp::LoginPath::system().path();
-                        login.map(ToOwned::to_owned)
-                    });
+                    let path = path.or_else(|| host.login_path());
                     plan(
                         &*files,
                         &scope,
@@ -1290,7 +1288,8 @@ impl Workbench {
     fn begin_test_run(&mut self, plan: Plan, root: PathBuf, cx: &mut Context<Self>) {
         let (results, binaries) = (Results::default(), Binaries::default());
         let sink = TestSink::new(plan.nextest, results.clone(), binaries.clone());
-        let starting = RunProcess::start(plan.spec.clone(), sink, self.runs().clone(), cx);
+        let host = self.hosts.process.clone();
+        let starting = RunProcess::start(plan.spec.clone(), sink, self.runs().clone(), host, cx);
         let state_dir = history_dir(cx);
         cx.spawn(async move |workbench, cx| {
             let started = starting.await;

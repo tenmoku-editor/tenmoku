@@ -635,7 +635,8 @@ impl Workbench {
     fn begin_build(&mut self, plan: Plan, root: PathBuf, cx: &mut Context<Self>) {
         let (timeline, live) = (Timeline::default(), Timeline::default());
         let sink = BuildSink::new(timeline.clone(), live.clone());
-        let starting = RunProcess::start(plan.spec, sink, self.runs().clone(), cx);
+        let host = self.hosts.process.clone();
+        let starting = RunProcess::start(plan.spec, sink, self.runs().clone(), host, cx);
         let (manifest_dirs, crate_dirs) = (plan.manifest_dirs, plan.crate_dirs);
         cx.spawn(async move |workbench, cx| {
             let started = starting.await;

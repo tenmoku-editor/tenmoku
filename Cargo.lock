@@ -2552,6 +2552,7 @@ name = "fe-host"
 version = "0.3.1-preview.2"
 dependencies = [
  "dunce",
+ "kiln-core",
  "log",
  "tempfile",
 ]

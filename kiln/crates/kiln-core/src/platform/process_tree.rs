@@ -69,6 +69,27 @@ impl Signals {
     /// SIGTERM, or SIGKILL if `kill`, to the group on Unix; on Windows the job is terminated
     /// either way. False, and nothing sent, once the program is reaped.
     fn send(&self, kill: bool) -> bool {
+        self.unreaped(|signals| {
+            #[cfg(unix)]
+            signals
+                .group
+                .signal(if kill { unix::KILL } else { unix::TERM });
+            #[cfg(windows)]
+            {
+                let _ = kill;
+                signals.job.kill();
+            }
+        })
+    }
+
+    /// SIGINT to the group. False, and nothing sent, once the program is reaped.
+    #[cfg(unix)]
+    fn interrupt(&self) -> bool {
+        self.unreaped(|signals| signals.group.signal(unix::INT))
+    }
+
+    /// Runs `send` under the lock unless the program is reaped: whether it ran.
+    fn unreaped(&self, send: impl FnOnce(&Self)) -> bool {
         let reaped = self
             .reaped
             .lock()
@@ -76,14 +97,7 @@ impl Signals {
         if *reaped {
             return false;
         }
-        #[cfg(unix)]
-        self.group
-            .signal(if kill { unix::KILL } else { unix::TERM });
-        #[cfg(windows)]
-        {
-            let _ = kill;
-            self.job.kill();
-        }
+        send(self);
         true
     }
 
@@ -120,6 +134,20 @@ impl TreeHandle {
     /// False, and nothing sent, once the tree's program is reaped.
     pub fn kill(&self) -> bool {
         self.signals.send(true)
+    }
+
+    /// Interrupts the tree, as Ctrl-C at a terminal does: SIGINT to the group on Unix. Windows
+    /// has no such signal for a program with no console, so there nothing is sent and this is
+    /// false, as it is once the tree's program is reaped.
+    pub fn interrupt(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.signals.interrupt()
+        }
+        #[cfg(windows)]
+        {
+            false
+        }
     }
 }
 
@@ -475,6 +503,7 @@ mod unix {
 
     pub(super) const TERM: libc::c_int = libc::SIGTERM;
     pub(super) const KILL: libc::c_int = libc::SIGKILL;
+    pub(super) const INT: libc::c_int = libc::SIGINT;
 
     /// The directory `name` in `dir`, opened without following a link: one is
     /// [`DirError::Outside`](super::DirError::Outside).

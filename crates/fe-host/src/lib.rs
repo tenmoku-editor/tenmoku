@@ -12,8 +12,9 @@
 //! (docs/decisions/7p724bm90r-watch-search-host.md). [`PtyHost`] runs a
 //! terminal's shell, and its local impl is fe-terminal's. A window's
 //! [`ProjectLocation`] says which machine its hosts are for, and has the
-//! text form recents and the command line write it in. The other traits
-//! (processes, git) join them here.
+//! text form recents and the command line write it in. [`ProcessHost`]
+//! runs programs, [`LocalProcess`] as kiln-core's `ProcessTree`s. The other
+//! traits (git) join them here.
 //!
 //! This crate is GPUI-free and depends on none of the fe-* crates that use
 //! it (fe-project, fe-buffer, fe-editor, fe-terminal, fe-git, fe-workbench),
@@ -22,6 +23,7 @@
 
 mod local;
 mod location;
+mod process;
 mod pty;
 mod search;
 mod stream;
@@ -41,6 +43,10 @@ use std::{
 pub use local::{CommitOptions, LocalFs};
 pub use location::{
     HostId, HostKind, LocationError, ProjectLocation, RemotePath, RemoteUnsupported, SSH_SCHEME,
+};
+pub use process::{
+    ErrPipe, LocalProcess, LoginShell, Pipe, ProcSpec, ProcStdio, ProcessExit, ProcessHost,
+    ProcessIo, ProcessKill,
 };
 #[cfg(unix)]
 pub use pty::{PtyControl, PtyStream};
@@ -526,6 +532,7 @@ pub struct HostSet {
     pub fs: Arc<dyn FsHost>,
     pub watch: Arc<dyn WatchHost>,
     pub search: Arc<dyn SearchHost>,
+    pub process: Arc<dyn ProcessHost>,
     pub pty: Arc<dyn PtyHost>,
 }
 

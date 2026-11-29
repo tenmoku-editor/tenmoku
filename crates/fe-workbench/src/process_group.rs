@@ -7,13 +7,13 @@
 //! `Child` holds the leader's handle, which keeps its id from being reused.
 //!
 //! Being replaced by kiln-core's `ProcessTree`, a job object on Windows,
-//! which `run_process` already uses: the Windows tree walk here follows
-//! parent ids, and is known to miss MSYS/Cygwin descendants (a fork's
-//! exec'd process can have a parent that has already exited), so a
-//! cancelled program can leave them running (T2029). T2059 moves the
-//! notebook kernel and T2060 the formatter and vim filter onto a
-//! ProcessHost on `ProcessTree`; T2151 moves `agent_command` and deletes
-//! this file.
+//! which runs, tests, builds, test lenses and the notebook kernel start
+//! through, as the window's `fe_host::ProcessHost`: the Windows tree walk
+//! here follows parent ids, and is known to miss MSYS/Cygwin descendants
+//! (a fork's exec'd process can have a parent that has already exited), so
+//! a cancelled program can leave them running (T2029). T2060 moves the
+//! formatter and vim filter onto the ProcessHost; T2151 moves
+//! `agent_command` and deletes this file.
 
 use std::process::{Child, Command, ExitStatus};
 

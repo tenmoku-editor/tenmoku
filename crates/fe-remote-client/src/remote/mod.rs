@@ -11,7 +11,9 @@
 //! [`LinkError::Lost`], as its outcome isn't known (D § 7). A watch
 //! watches again on each next connection, and a search or file list that
 //! has delivered nothing yet runs again once. Dropping a watch's
-//! subscription or a search's stream cancels its request.
+//! subscription or a search's stream cancels its request. Its
+//! `ProcessHost` starts nothing yet: remote processes are phase 6
+//! (D § 13).
 //!
 //! [`Forwards`] are the window's forwarded ports over the same [`Conn`]
 //! (D § 8): a loopback listener each, relayed over `Open{Tcp}` channels.
@@ -27,7 +29,9 @@ mod wire;
 pub use conn::{Conn, LinkError};
 pub use forward::{BadPortSpec, Forward, ForwardSource, Forwards, PortSpec, Unbound};
 
-use fe_host::HostSet;
+use fe_host::{HostSet, ProcSpec, ProcessHost, ProcessIo};
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::Wake;
@@ -55,8 +59,24 @@ impl RemoteHost {
             fs: Arc::new(self.clone()),
             watch: Arc::new(self.clone()),
             search: Arc::new(self.clone()),
+            process: Arc::new(self.clone()),
             pty: Arc::new(self.clone()),
         }
+    }
+}
+
+/// No program runs on the host yet (D § 13, phase 6).
+impl ProcessHost for RemoteHost {
+    fn spawn(&self, _: ProcSpec) -> std::io::Result<ProcessIo> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn which(&self, _: &OsStr) -> Option<PathBuf> {
+        None
+    }
+
+    fn login_path(&self) -> Option<OsString> {
+        None
     }
 }
 

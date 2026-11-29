@@ -212,6 +212,7 @@ fn local_hosts() -> HostSet {
         fs: std::sync::Arc::new(crate::LocalFs),
         watch: std::sync::Arc::new(Nowhere),
         search: std::sync::Arc::new(Nowhere),
+        process: std::sync::Arc::new(crate::LocalProcess::default()),
         pty: std::sync::Arc::new(Nowhere),
     }
 }

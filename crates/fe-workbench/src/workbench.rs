@@ -111,11 +111,16 @@ pub fn hosts_for(location: &ProjectLocation) -> Result<HostSet, RemoteUnsupporte
 /// fe-project's ([`fe_project::local_hosts`]) with fe-terminal's
 /// [`LocalPty`](fe_terminal_view::LocalPty) for terminals, and a project replace's
 /// reads and writes beneath the folder it searched, which are the
-/// workbench's own code ([`crate::search_panel::search_replace`]).
+/// workbench's own code ([`crate::search_panel::search_replace`]), and
+/// programs looked up on the login shell's `PATH`
+/// ([`crate::run_process::SystemLoginShell`]).
 pub fn local_hosts() -> HostSet {
     let mut hosts = fe_project::local_hosts(std::sync::Arc::new(fe_terminal_view::LocalPty));
     hosts.fs = std::sync::Arc::new(crate::search_panel::search_replace::LocalProjectFs::new(
         hosts.fs,
+    ));
+    hosts.process = std::sync::Arc::new(fe_host::LocalProcess::with_login_shell(
+        std::sync::Arc::new(crate::run_process::SystemLoginShell),
     ));
     hosts
 }
@@ -491,8 +496,9 @@ impl Workbench {
     }
 
     /// [`Self::new`], with its files read, written, listed, watched and
-    /// searched through `hosts`, which must be the hosts of the launch
-    /// root's machine: this one's, the root a local location.
+    /// searched, and its runs, tests, builds and test lenses' programs run,
+    /// through `hosts`, which must be the hosts of the launch root's
+    /// machine: this one's, the root a local location.
     pub fn with_hosts(
         launch: Launch,
         hosts: HostSet,

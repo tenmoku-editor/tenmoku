@@ -178,6 +178,7 @@ mod problems_ask_agent;
 mod problems_b3;
 mod problems_detail;
 mod problems_detail_scheme;
+mod process_host;
 mod project_drag;
 mod project_folder_icons;
 mod project_menu;
@@ -225,6 +226,7 @@ mod terminal_single_header;
 mod test_ask_agent;
 mod test_failure_detail;
 mod test_lens_history;
+mod test_lens_targets;
 mod test_run_view;
 mod test_run_view_module_keys;
 mod test_runner;
@@ -258,11 +260,35 @@ use kiln_shell::PanelId;
 
 use crate::{Launch, ProjectPanel, Workbench};
 
+/// A project's files read from the disk, as the tests read them through
+/// [`crate::task_commands::TestFiles`]: `task_defs::DiskFiles` is out of
+/// their reach.
+pub(crate) struct Disk;
+
+impl crate::task_defs::ProjectFiles for Disk {
+    fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        std::fs::read_to_string(path)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+}
+
 /// A workbench for `launch` in a headless window, run until parked, and how
 /// many entries its tree had loaded right after `Workbench::new` returned.
 pub(crate) fn open(
     cx: &mut TestAppContext,
     launch: Launch,
+) -> (Entity<Workbench>, &mut VisualTestContext, usize) {
+    open_with_hosts(cx, launch, crate::local_hosts())
+}
+
+/// [`open`], the workbench given `hosts`.
+pub(crate) fn open_with_hosts(
+    cx: &mut TestAppContext,
+    launch: Launch,
+    hosts: fe_host::HostSet,
 ) -> (Entity<Workbench>, &mut VisualTestContext, usize) {
     cx.update(|cx| {
         fe_gpui::init(cx);
@@ -273,8 +299,8 @@ pub(crate) fn open(
         let loaded = loaded.clone();
         move |window, cx| {
             let theme = EditorTheme::default_dark(cx);
-            let mut workbench =
-                Workbench::new(launch, theme, EditorSettings::default(), window, cx);
+            let settings = EditorSettings::default();
+            let mut workbench = Workbench::with_hosts(launch, hosts, theme, settings, window, cx);
             // A click on a file opens it to stay, as these tests were
             // written for; `preview_tab_tests` turns previews on.
             workbench.set_preview_tabs(false);

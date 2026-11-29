@@ -46,7 +46,8 @@ fn spawn(setup: &Setup, script: &Path) -> (Kernel, async_channel::Receiver<Kerne
         script: script.to_owned(),
         env: Vec::new(),
     };
-    let kernel = Kernel::start(spec).expect("python3 on the PATH starts");
+    let host = crate::local_hosts().process;
+    let kernel = Kernel::start(spec, &*host).expect("python3 on the PATH starts");
     let events = kernel.events();
     (kernel, events)
 }

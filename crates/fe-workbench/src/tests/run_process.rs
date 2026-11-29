@@ -119,6 +119,11 @@ fn setup(cx: &mut TestAppContext) -> (Entity<Runs>, tempfile::TempDir) {
     (runs, tempfile::tempdir().unwrap())
 }
 
+/// This machine's programs, as a local window runs them.
+fn local() -> Arc<dyn fe_host::ProcessHost> {
+    crate::local_hosts().process
+}
+
 fn trust(folder: &Path, trusted: bool, cx: &mut TestAppContext) {
     let folder = dunce::canonicalize(folder).unwrap();
     cx.update(|cx| kiln_shell::trust::decide(&folder, trusted, cx));
@@ -145,7 +150,7 @@ async fn start(
     cx: &mut TestAppContext,
 ) -> Result<Entity<RunProcess>, Refused> {
     let (sink, runs) = (sink.clone(), runs.clone());
-    cx.update(|cx| RunProcess::start(spec, sink, runs, cx))
+    cx.update(|cx| RunProcess::start(spec, sink, runs, local(), cx))
         .await
 }
 
@@ -678,7 +683,7 @@ async fn long_lines_come_in_parts_and_the_sink_has_the_last_word(cx: &mut TestAp
     let process = {
         let (sink, runs) = (sink.clone(), runs.clone());
         let spec = sh(&script, dir.path());
-        cx.update(|cx| RunProcess::start(spec, sink, runs, cx))
+        cx.update(|cx| RunProcess::start(spec, sink, runs, local(), cx))
             .await
             .unwrap()
     };
@@ -722,7 +727,7 @@ async fn a_cancelled_run_has_no_end(cx: &mut TestAppContext) {
     let process = {
         let (sink, runs) = (sink.clone(), runs.clone());
         let spec = sh("echo a; sleep 30", dir.path());
-        cx.update(|cx| RunProcess::start(spec, sink, runs, cx))
+        cx.update(|cx| RunProcess::start(spec, sink, runs, local(), cx))
             .await
             .unwrap()
     };

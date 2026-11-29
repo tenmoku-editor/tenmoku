@@ -4,11 +4,12 @@
 //! plain lines, through pipes.
 //!
 //! [`RunProcess::start`] starts the program (its argv, folder and
-//! environment) only in a trusted folder, on a thread of its own, as a
-//! process tree of its own ([`ProcessTree`]: a process group on Unix, a job
-//! object on Windows) with stdin closed and stdout and stderr piped, or both
-//! written to one pipe when [`RunSpec::merged`], so their lines keep the
-//! order they were written in.
+//! environment) only in a trusted folder, on a thread of its own, through
+//! the window's [`ProcessHost`], as a process tree of its own (locally
+//! kiln-core's `ProcessTree`: a process group on Unix, a job object on
+//! Windows) with stdin closed and stdout and stderr piped, or both written
+//! to one pipe when [`RunSpec::merged`], so their lines keep the order they
+//! were written in.
 //! Its lines go to a [`LineSink`] there, off the main thread, in batches of
 //! at most one per [`BATCH_INTERVAL`]; what the sink makes of them
 //! ([`RunUpdate`]s) is applied to the run once a batch. A line longer than
@@ -35,17 +36,17 @@
 //! running `SIGTERM`. A program that exits by itself has what it left in its
 //! tree killed as it's reaped.
 //!
-//! The program isn't reaped before its tree is last signalled, and a
-//! [`TreeHandle`] signals nothing after that, so on Unix the group's id
+//! The program isn't reaped before its tree is last signalled, and its
+//! [`ProcessKill`] signals nothing after that, so on Unix the group's id
 //! can't pass to another process meanwhile.
 
 use std::{
     collections::VecDeque,
+    ffi::OsStr,
     ffi::OsString,
     io::{BufRead, BufReader, Read},
     panic::{self, AssertUnwindSafe},
-    path::PathBuf,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         mpsc::{self, RecvTimeoutError, TryRecvError},
@@ -54,8 +55,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use fe_host::{ErrPipe, LoginShell, Pipe, ProcSpec, ProcStdio, ProcessHost, ProcessKill};
 use gpui::{App, AppContext as _, Context, Entity, Subscription, Task, WeakEntity};
-use kiln_core::platform::{ProcessTree, TreeHandle};
 use kiln_l10n::{tr, verbatim};
 
 use crate::{
@@ -263,8 +264,8 @@ enum Message {
 /// the stopper's thread see it.
 #[derive(Default)]
 struct State {
-    /// The tree, while its program isn't reaped.
-    tree: Option<TreeHandle>,
+    /// The tree's signals, while its program isn't reaped.
+    tree: Option<Arc<dyn ProcessKill>>,
     /// Nothing starts once this is set, and what's started is stopped.
     cancelled: bool,
     /// The program ended by itself, and was reaped, or never started: there's
@@ -389,13 +390,15 @@ pub struct RunProcess {
 }
 
 impl RunProcess {
-    /// Starts `spec` for a new run in `runs`, its lines to `sink`, if its
-    /// folder resolves to one that's trusted when it's checked, just before
-    /// it starts; else nothing starts and no run begins.
+    /// Starts `spec` on `host`, the window's ([`fe_host::HostSet::process`]),
+    /// for a new run in `runs`, its lines to `sink`, if its folder resolves
+    /// to one that's trusted when it's checked, just before it starts; else
+    /// nothing starts and no run begins.
     pub fn start(
         spec: RunSpec,
         sink: impl LineSink,
         runs: Entity<Runs>,
+        host: Arc<dyn ProcessHost>,
         cx: &mut App,
     ) -> Task<Result<Entity<RunProcess>, Refused>> {
         let cwd = spec.cwd.clone();
@@ -411,7 +414,7 @@ impl RunProcess {
                     return Err(Refused::Untrusted(task_run::untrusted_message()));
                 };
                 let spec = RunSpec { cwd, ..spec };
-                Ok(cx.new(|cx| Self::new(spec, Box::new(sink), runs, cx)))
+                Ok(cx.new(|cx| Self::new(spec, Box::new(sink), runs, host, cx)))
             })
         })
     }
@@ -420,6 +423,7 @@ impl RunProcess {
         spec: RunSpec,
         sink: Box<dyn LineSink>,
         runs: Entity<Runs>,
+        host: Arc<dyn ProcessHost>,
         cx: &mut Context<Self>,
     ) -> Self {
         let run = runs.update(cx, |runs, cx| runs.begin(spec.kind, spec.title.clone(), cx));
@@ -435,7 +439,7 @@ impl RunProcess {
         let runner = stopper.and_then(|()| {
             let (runner_shared, sender) = (shared.clone(), sender.clone());
             let started = spawn_thread(verbatim!("run process"), move || {
-                run_to_end(spec, sink, runner_shared, &sender)
+                run_to_end(spec, &*host, sink, runner_shared, &sender)
             });
             if started.is_err() {
                 shared.finish();
@@ -574,71 +578,47 @@ impl Drop for RunProcess {
     }
 }
 
-/// Runs `spec` to its end, or until it's cancelled, on the runner's thread:
-/// see the module docs.
+/// Runs `spec` on `host` to its end, or until it's cancelled, on the
+/// runner's thread: see the module docs.
 fn run_to_end(
     spec: RunSpec,
+    host: &dyn ProcessHost,
     mut sink: Box<dyn LineSink>,
     shared: Arc<Shared>,
     sender: &async_channel::Sender<Message>,
 ) {
     let send = |message| sender.send_blocking(message).is_ok();
-    let mut command = Command::new(&spec.program);
-    command
-        .args(&spec.args)
-        .current_dir(&spec.cwd)
-        .stdin(Stdio::null());
-    // The merged pipe's reading end: its writing end is the program's, both
-    // its stdout and its stderr.
-    let merged = match spec.merged {
-        true => match merged_pipe(&mut command) {
-            Ok(reader) => Some(reader),
-            Err(error) => {
-                let program = spec.program.to_string_lossy().into_owned();
-                let error = error.to_string();
-                let said = tr!(
-                    "workbench-workbench-filter-cant-run",
-                    program = program,
-                    error = error
-                );
-                shared.finish();
-                send(Message::CantRun(said.into()));
-                send(Message::Ended {
-                    end: RunEnd::Failed { code: None },
-                    code: None,
-                });
-                return;
-            }
+    let stdio = ProcStdio {
+        stdin: Pipe::Null,
+        stdout: Pipe::Piped,
+        stderr: match spec.merged {
+            true => ErrPipe::Stdout,
+            false => ErrPipe::Piped,
         },
-        false => {
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            None
-        }
     };
-    if !spec.env.iter().any(|(name, _)| name == "PATH")
-        && let Some(path) = fe_lsp::LoginPath::system().path()
-    {
-        command.env("PATH", path);
+    let proc_spec = ProcSpec {
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        env: spec.env.clone(),
+        cwd: spec.cwd.clone(),
+        stdio,
     }
-    command.envs(spec.env.iter().map(|(name, value)| (name, value)));
+    .on_login_path(host);
     let started = Instant::now();
     let spawned = {
         let mut state = shared.state();
         if state.cancelled {
             None
         } else {
-            let spawned = ProcessTree::spawn(&mut command);
-            if let Ok(tree) = &spawned {
-                state.tree = Some(tree.handle());
+            let spawned = host.spawn(proc_spec);
+            if let Ok(io) = &spawned {
+                state.tree = Some(io.kill.clone());
             }
             Some(spawned)
         }
     };
-    // Its copies of the merged pipe's writing end: the reader sees the pipe
-    // close once the program's have.
-    drop(command);
-    let mut tree = match spawned {
-        Some(Ok(tree)) => tree,
+    let mut io = match spawned {
+        Some(Ok(io)) => io,
         Some(Err(error)) => {
             let program = spec.program.to_string_lossy().into_owned();
             let error = error.to_string();
@@ -664,10 +644,10 @@ fn run_to_end(
             return;
         }
     };
+    let tree = &mut io.exited;
     let (lines, read) = mpsc::sync_channel(LINES_IN_FLIGHT);
-    read_lines(tree.take_stdout(), Stream::Stdout, started, lines.clone());
-    read_lines(tree.take_stderr(), Stream::Stderr, started, lines.clone());
-    read_lines(merged, Stream::Stdout, started, lines);
+    read_lines(io.stdout.take(), Stream::Stdout, started, lines.clone());
+    read_lines(io.stderr.take(), Stream::Stderr, started, lines);
     let mut pending: Vec<OutputLine> = Vec::new();
     let mut pending_size = 0;
     let mut delivered: Option<Instant> = None;
@@ -784,14 +764,6 @@ fn run_to_end(
     });
 }
 
-/// Has `command` write its stdout and its stderr to one pipe, and gives the
-/// pipe's reading end.
-fn merged_pipe(command: &mut Command) -> std::io::Result<std::io::PipeReader> {
-    let (reader, writer) = std::io::pipe()?;
-    command.stdout(writer.try_clone()?).stderr(writer);
-    Ok(reader)
-}
-
 /// Sends `message` to the main thread, waiting while it's behind, unless the
 /// run is cancelled meanwhile: false then, or if nobody's listening.
 fn publish(sender: &async_channel::Sender<Message>, message: Message, shared: &Shared) -> bool {
@@ -879,5 +851,21 @@ fn read_lines(
         .spawn(read);
     if let Err(error) = spawned {
         log::warn!("couldn't read a run's {stream:?}: {error}");
+    }
+}
+
+/// This machine's login shell, as fe-lsp's [`fe_lsp::LoginPath`] has it:
+/// what a local window's programs are looked up on
+/// ([`crate::workbench::local_hosts`]).
+pub(crate) struct SystemLoginShell;
+
+impl LoginShell for SystemLoginShell {
+    fn path(&self) -> Option<OsString> {
+        fe_lsp::LoginPath::system().path().map(OsStr::to_owned)
+    }
+
+    fn which(&self, program: &OsStr) -> Option<PathBuf> {
+        // A bare name is looked up on a `PATH`, whatever the folder.
+        fe_lsp::LoginPath::system().resolve(Path::new(program), None, Path::new(""))
     }
 }

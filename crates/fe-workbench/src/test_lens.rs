@@ -27,11 +27,14 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
+    time::SystemTime,
 };
 
 use fe_buffer::{Anchor, BufferSnapshot, Version};
 use fe_command::{Invocation, Value};
 use fe_gpui::{EditorView, Lens, LensItem, LensProvider};
+use fe_host::{ErrPipe, Pipe, ProcSpec, ProcStdio, ProcessHost, ProcessIo};
 use fe_runlog::{History, Outcome};
 use gpui::{App, Context, Entity, EntityId, SharedString, Subscription, WeakEntity};
 use kiln_l10n::{tr, verbatim};
@@ -56,9 +59,9 @@ type Row = (Anchor, RunnableKind, Option<String>);
 /// ([`CargoTarget::id`](crate::test_runner::CargoTarget): `p`, `p::bin/p`,
 /// `p::more`), and its root source file.
 #[derive(Clone, Debug, PartialEq)]
-struct TestTarget {
-    binary: String,
-    root: PathBuf,
+pub(crate) struct TestTarget {
+    pub(crate) binary: String,
+    pub(crate) root: PathBuf,
 }
 
 /// The targets `cargo metadata` lists, and which root and read they are of.
@@ -115,25 +118,77 @@ fn parse_targets(metadata: &str) -> Vec<TestTarget> {
     out
 }
 
-/// `cargo metadata` of the packages of `root`, blocking: none if it can't
-/// be run.
-fn read_targets(root: &Path) -> Vec<TestTarget> {
-    let output = std::process::Command::new(verbatim!("cargo"))
-        .args([
-            "metadata",
-            "--no-deps",
-            "--format-version",
-            "1",
-            "--offline",
-        ])
-        .current_dir(root)
-        .stdin(std::process::Stdio::null())
-        .output();
-    match output {
-        Ok(output) if output.status.success() => {
-            parse_targets(&String::from_utf8_lossy(&output.stdout))
-        }
-        _ => Vec::new(),
+/// The manifests of the packages in `metadata`, as [`parse_targets`] reads
+/// it: where cargo says each is, whatever folder its targets are in.
+fn parse_members(metadata: &str) -> Vec<PathBuf> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(metadata) else {
+        return Vec::new();
+    };
+    let packages = value.get("packages").and_then(|p| p.as_array());
+    (packages.into_iter().flatten())
+        .filter_map(|package| package.get("manifest_path")?.as_str())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// `cargo metadata` of the packages of `root`, run on `host`, blocking:
+/// its JSON, none if it can't be run or fails.
+fn cargo_metadata(host: &dyn ProcessHost, root: &Path) -> Option<String> {
+    let args = [
+        "metadata",
+        "--no-deps",
+        "--format-version",
+        "1",
+        "--offline",
+    ];
+    let spec = ProcSpec {
+        program: verbatim!("cargo").into(),
+        args: args.map(Into::into).into(),
+        env: Vec::new(),
+        cwd: root.to_owned(),
+        stdio: ProcStdio {
+            stdin: Pipe::Null,
+            stdout: Pipe::Piped,
+            stderr: ErrPipe::Null,
+        },
+    };
+    let output = host.spawn(spec).and_then(ProcessIo::output).ok()?;
+    (output.status.success()).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// A read of the root's test targets, and what it was read at.
+pub(crate) struct TargetsRead {
+    /// Empty if `cargo metadata` failed.
+    pub(crate) targets: Vec<TestTarget>,
+    /// The packages' manifests, as cargo listed them; those known before,
+    /// if it failed, so fixing the one that broke it is seen.
+    pub(crate) members: Vec<PathBuf>,
+    /// What the read was of ([`watched`]), each as it was before the read
+    /// started; a path first known from the read as missing, so it's read
+    /// once more. A change during the read shows next sync, which reads
+    /// again ([`changed`]).
+    pub(crate) stamps: Vec<Stamp>,
+}
+
+/// Reads `root`'s test targets on `host`, blocking, its packages' manifests
+/// `known` from the last read: see [`TargetsRead`].
+pub(crate) fn read_targets(host: &dyn ProcessHost, root: &Path, known: &[PathBuf]) -> TargetsRead {
+    let before = stamps(watched(root, known));
+    let metadata = cargo_metadata(host, root);
+    let (targets, members) = match &metadata {
+        Some(json) => (parse_targets(json), parse_members(json)),
+        None => (Vec::new(), known.to_vec()),
+    };
+    let stamps = (watched(root, &members).into_iter())
+        .map(|path| {
+            let then = (before.iter()).find_map(|(at, stamp)| (*at == path).then_some(*stamp));
+            (path, then.flatten())
+        })
+        .collect();
+    TargetsRead {
+        targets,
+        members,
+        stamps,
     }
 }
 
@@ -324,6 +379,7 @@ impl State {
             reads: Rc::default(),
             targets: Rc::default(),
             manifests: Rc::default(),
+            members: Rc::default(),
         }
     }
 }
@@ -343,26 +399,17 @@ struct State {
     reads: Rc<std::cell::Cell<u64>>,
     /// The root's test targets.
     targets: Rc<RefCell<Targets>>,
-    /// The manifests the targets were read at.
+    /// What the targets were read at ([`TargetsRead::stamps`]).
     manifests: Rc<RefCell<Vec<Stamp>>>,
+    /// The packages' manifests the last read found.
+    members: Rc<RefCell<Vec<PathBuf>>>,
 }
 
-/// A manifest's path and, if it can be read, when it changed and its size.
-type Stamp = (PathBuf, Option<(std::time::SystemTime, u64)>);
+/// A path and, if it can be read, when it changed and its size.
+pub(crate) type Stamp = (PathBuf, Option<(SystemTime, u64)>);
 
-/// The stamps of the root's `Cargo.toml` and of the manifests of the
-/// packages `targets` are of (the workspace's members), so an edit to
-/// either shows.
-fn manifest_stamps(root: &Path, targets: &[TestTarget]) -> Vec<Stamp> {
-    let mut paths = vec![root.join(verbatim!("Cargo.toml"))];
-    for target in targets {
-        let manifest = (target.root.ancestors().skip(1))
-            .map(|dir| dir.join(verbatim!("Cargo.toml")))
-            .find(|manifest| manifest.is_file());
-        paths.extend(manifest);
-    }
-    paths.sort();
-    paths.dedup();
+/// The stamps of `paths`.
+fn stamps(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Stamp> {
     (paths.into_iter())
         .map(|path| {
             let stamp = std::fs::metadata(&path)
@@ -371,6 +418,62 @@ fn manifest_stamps(root: &Path, targets: &[TestTarget]) -> Vec<Stamp> {
             (path, stamp)
         })
         .collect()
+}
+
+/// Whether anything `read` stamps has changed since: the targets are to be
+/// read again.
+pub(crate) fn changed(read: &[Stamp]) -> bool {
+    stamps(read.iter().map(|(path, _)| path.clone())) != read
+}
+
+/// What a read of `root`'s targets, its packages' manifests `members`, is
+/// of, so an edit to any shows: the root's `Cargo.toml`, the members', and
+/// those that would make a member of the workspace's ([`member_globs`]).
+fn watched(root: &Path, members: &[PathBuf]) -> Vec<PathBuf> {
+    let mut paths = vec![root.join(verbatim!("Cargo.toml"))];
+    paths.extend(members.iter().cloned());
+    paths.extend(member_globs(root));
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Where a `Cargo.toml` would make a member of the workspace `root`'s
+/// manifest declares: each `members` entry's, a glob's in every folder at
+/// its depth, whatever its name (a `**` counts as one folder), with each
+/// folder a glob lists, whose listing changes with a folder added or
+/// removed there.
+fn member_globs(root: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(root.join(verbatim!("Cargo.toml"))) else {
+        return Vec::new();
+    };
+    let Ok(manifest) = text.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let members = (manifest.get("workspace"))
+        .and_then(|workspace| workspace.get("members"))
+        .and_then(|members| members.as_array());
+    let mut out = Vec::new();
+    for pattern in members.into_iter().flatten().filter_map(|m| m.as_str()) {
+        let mut dirs = vec![root.to_owned()];
+        for part in Path::new(pattern).iter() {
+            if part.to_string_lossy().contains(['*', '?', '[']) {
+                out.extend(dirs.iter().cloned());
+                dirs = (dirs.iter())
+                    .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
+                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .map(|entry| entry.path())
+                    .collect();
+            } else {
+                dirs = dirs.into_iter().map(|dir| dir.join(part)).collect();
+            }
+        }
+        out.extend(
+            dirs.into_iter()
+                .map(|dir| dir.join(verbatim!("Cargo.toml"))),
+        );
+    }
+    out
 }
 
 pub(crate) fn init(cx: &mut App) {
@@ -401,12 +504,9 @@ fn sync(workbench: &mut Workbench, again: &State, cx: &mut Context<Workbench>) {
     if *again.loaded.borrow() != root {
         load_history(workbench, again, cx);
         load_targets(workbench, again, true, cx);
-    } else if let Some(root) = &root {
+    } else if root.is_some() && changed(&again.manifests.borrow()) {
         // A manifest changed: members or targets were added or removed.
-        let now = manifest_stamps(root, &again.targets.borrow().list);
-        if now != *again.manifests.borrow() {
-            load_targets(workbench, again, false, cx);
-        }
+        load_targets(workbench, again, false, cx);
     }
     let on = workbench.lsp.code_lens_on.get() && workbench.root_trusted();
     let editors = match (&root, on) {
@@ -485,19 +585,33 @@ fn load_targets(
         targets.generation += 1;
         targets.generation
     };
-    *state.manifests.borrow_mut() = match &root {
-        Some(root) => manifest_stamps(root, &state.targets.borrow().list),
-        None => Vec::new(),
+    if new_root {
+        state.members.borrow_mut().clear();
+    }
+    // Not read again for what's changed already, while this read is.
+    let watching = match (&root, new_root) {
+        (Some(root), true) => stamps([root.join(verbatim!("Cargo.toml"))]),
+        (Some(_), false) => stamps(
+            state
+                .manifests
+                .borrow()
+                .iter()
+                .map(|(path, _)| path.clone()),
+        ),
+        (None, _) => Vec::new(),
     };
+    *state.manifests.borrow_mut() = watching;
     let Some(root) = root else {
         return;
     };
     let state = state.clone();
+    let host: Arc<dyn ProcessHost> = workbench.hosts.process.clone();
+    let known = state.members.borrow().clone();
     cx.spawn(async move |workbench, cx| {
-        let listed = {
+        let read = {
             let root = root.clone();
             cx.background_executor()
-                .spawn(async move { read_targets(&root) })
+                .spawn(async move { read_targets(&*host, &root, &known) })
                 .await
         };
         workbench
@@ -510,12 +624,13 @@ fn load_targets(
                 }
                 {
                     let mut targets = state.targets.borrow_mut();
-                    targets.list = listed;
+                    targets.list = read.targets;
                     targets.generation += 1;
                 }
-                // The members' manifests are known now.
-                *state.manifests.borrow_mut() =
-                    manifest_stamps(&root, &state.targets.borrow().list);
+                // What it was read at: the next sync reads again if that's
+                // changed since.
+                *state.members.borrow_mut() = read.members;
+                *state.manifests.borrow_mut() = read.stamps;
                 cx.notify();
             })
             .ok();
