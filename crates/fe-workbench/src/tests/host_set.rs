@@ -98,6 +98,7 @@ impl Recording {
             fs: Arc::new(self.clone()),
             watch: Arc::new(self.clone()),
             search: Arc::new(self.clone()),
+            pty: self.inner.pty.clone(),
         }
     }
 

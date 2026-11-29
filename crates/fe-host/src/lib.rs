@@ -9,10 +9,11 @@
 //! (docs/decisions/5zajsn5anw-fs-host-tree.md). [`WatchHost`] and
 //! [`SearchHost`] hand back a [`Subscription`] and [`Stream`]s, and their
 //! local impls are fe-project's too
-//! (docs/decisions/7p724bm90r-watch-search-host.md). A window's
+//! (docs/decisions/7p724bm90r-watch-search-host.md). [`PtyHost`] runs a
+//! terminal's shell, and its local impl is fe-terminal's. A window's
 //! [`ProjectLocation`] says which machine its hosts are for, and has the
 //! text form recents and the command line write it in. The other traits
-//! (processes, ptys, git) join them here.
+//! (processes, git) join them here.
 //!
 //! This crate is GPUI-free and depends on none of the fe-* crates that use
 //! it (fe-project, fe-buffer, fe-editor, fe-terminal, fe-git, fe-workbench),
@@ -21,6 +22,7 @@
 
 mod local;
 mod location;
+mod pty;
 mod search;
 mod stream;
 mod tree;
@@ -40,6 +42,9 @@ pub use local::{CommitOptions, LocalFs};
 pub use location::{
     HostId, HostKind, LocationError, ProjectLocation, RemotePath, RemoteUnsupported, SSH_SCHEME,
 };
+#[cfg(unix)]
+pub use pty::{PtyControl, PtyStream};
+pub use pty::{PtyEnds, PtyHost, PtyIo, PtySize};
 pub use search::{
     FileMatches, FilesStream, FilesSummary, LineMatch, SearchFailed, SearchFilter, SearchHost,
     SearchOptions, SearchQuery, SearchStream, SearchSummary,
@@ -514,13 +519,14 @@ pub trait FsHost: Send + Sync {
 
 /// The hosts a window works through, one per trait (D § 5): today's code
 /// for a local window, whose set is fe-project's `local_hosts`, since the
-/// tree's operations, the watch and the search are fe-project's. Cheap to
-/// clone.
+/// tree's operations, the watch and the search are fe-project's, with the
+/// pty host it's given (fe-terminal's `LocalPty`). Cheap to clone.
 #[derive(Clone)]
 pub struct HostSet {
     pub fs: Arc<dyn FsHost>,
     pub watch: Arc<dyn WatchHost>,
     pub search: Arc<dyn SearchHost>,
+    pub pty: Arc<dyn PtyHost>,
 }
 
 impl fmt::Debug for HostSet {

@@ -164,8 +164,9 @@ fn a_remote_path_has_a_name_and_a_parent() {
     assert!(RemotePath::new(b"/a\0b".to_vec()).is_none());
 }
 
-/// A watch and search that refuse everything: this crate's stand-in for
-/// fe-project's local ones, which it can't depend on.
+/// A watch, search and pty host that refuse everything: this crate's
+/// stand-in for fe-project's and fe-terminal's local ones, which it can't
+/// depend on.
 struct Nowhere;
 
 impl crate::WatchHost for Nowhere {
@@ -194,11 +195,24 @@ impl crate::SearchHost for Nowhere {
     }
 }
 
+impl crate::PtyHost for Nowhere {
+    fn open(
+        &self,
+        _: Option<(String, Vec<String>)>,
+        _: &Path,
+        _: std::collections::HashMap<String, String>,
+        _: crate::PtySize,
+    ) -> std::io::Result<crate::PtyIo> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 fn local_hosts() -> HostSet {
     HostSet {
         fs: std::sync::Arc::new(crate::LocalFs),
         watch: std::sync::Arc::new(Nowhere),
         search: std::sync::Arc::new(Nowhere),
+        pty: std::sync::Arc::new(Nowhere),
     }
 }
 

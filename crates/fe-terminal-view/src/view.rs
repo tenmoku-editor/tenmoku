@@ -2,11 +2,12 @@ use std::cell::Cell;
 use std::io;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use fe_terminal::history::History;
 use fe_terminal::{
-    CommandBlock, CommandStatus, GridSize, OutputTap, Terminal, TerminalEvent, TerminalMatch,
-    TerminalOptions, TerminalQuery,
+    CommandBlock, CommandStatus, GridSize, LocalPty, OutputTap, PtyHost, Terminal, TerminalEvent,
+    TerminalMatch, TerminalOptions, TerminalQuery,
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Hsla,
@@ -90,6 +91,9 @@ pub struct TerminalView {
     /// Hears the session's output from its first byte
     /// ([`TerminalView::tap_output`]); taken when it starts.
     tap: Option<OutputTap>,
+    /// What the session's pty is opened through: this machine's unless
+    /// [`TerminalView::set_pty_host`] said otherwise.
+    pty: Arc<dyn PtyHost>,
     pub(crate) terminal: Option<Terminal>,
     pub(crate) style: TerminalStyle,
     pub(crate) focus: FocusHandle,
@@ -177,6 +181,7 @@ impl TerminalView {
         Ok(Self {
             options: Some(options),
             tap: None,
+            pty: Arc::new(LocalPty),
             terminal: None,
             style,
             focus,
@@ -207,6 +212,13 @@ impl TerminalView {
             _focus_reports: focus_reports,
             _activation: activation,
         })
+    }
+
+    /// Opens the session's pty through `host`, the window's (D § 5), in
+    /// place of this machine's: set before the session starts (on the
+    /// view's first layout), else it changes nothing.
+    pub fn set_pty_host(&mut self, host: Arc<dyn PtyHost>) {
+        self.pty = host;
     }
 
     /// Hands all the session's output, every byte as the pty reads it, to
@@ -374,7 +386,7 @@ impl TerminalView {
         let Some(options) = self.options.take() else {
             return;
         };
-        match Terminal::spawn_tapped(options, size, self.tap.take()) {
+        match Terminal::spawn_on(&*self.pty, options, size, self.tap.take()) {
             Ok((terminal, events)) => {
                 self.terminal = Some(terminal);
                 self.events = Some(cx.spawn(async move |this, cx| {

@@ -14,10 +14,12 @@ mod shell;
 mod snapshot;
 mod vi;
 
+/// What [`Terminal::spawn_on`] opens its pty through (D § 5): fe-host's.
+pub use fe_host::PtyHost;
 pub use links::{Link, LinkTarget, link_at};
 pub use search::{GridPoint, QueryError, TerminalMatch, TerminalQuery};
 pub use session::{
-    GridSize, OutputTap, SelectionKind, Side, Terminal, TerminalEvent, TerminalOptions,
+    GridSize, LocalPty, OutputTap, SelectionKind, Side, Terminal, TerminalEvent, TerminalOptions,
 };
 pub use shell::{CommandBlock, CommandStatus, GridMemory};
 pub use snapshot::{

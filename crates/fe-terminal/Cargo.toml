@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 alacritty_terminal.workspace = true
 async-channel.workspace = true
+fe-host.workspace = true
 polling.workspace = true
 
 # Windows' pty is ConPTY, which alacritty_terminal opens itself.

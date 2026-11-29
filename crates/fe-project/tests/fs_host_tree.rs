@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fe_host::{FsHost, LocalFs};
+use fe_host::{FsHost, LocalFs, PtyHost, PtyIo, PtySize};
 use fe_project::{FileTree, LocalTreeFs, TreeOptions, fs_ops};
 
 /// The host under test, as the workbench will hold it.
@@ -431,10 +431,25 @@ fn fe_hosts_local_fs_has_no_tree_operations() {
     assert!(root.join("notes.txt").is_file());
 }
 
+/// A pty host that opens nothing: the tree's tests run no terminal.
+struct NoPty;
+
+impl PtyHost for NoPty {
+    fn open(
+        &self,
+        _: Option<(String, Vec<String>)>,
+        _: &Path,
+        _: std::collections::HashMap<String, String>,
+        _: PtySize,
+    ) -> io::Result<PtyIo> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 #[test]
 fn the_local_hosts_list_the_tree() {
     let (_dir, root) = fixture();
-    let hosts = fe_project::local_hosts();
+    let hosts = fe_project::local_hosts(std::sync::Arc::new(NoPty));
     assert!(hosts.fs.exists(&root, &root.join("notes.txt")).unwrap());
     let tree = FileTree::open(&root, TreeOptions::default()).unwrap();
     let listing = tree.listing(tree.find("src").unwrap()).unwrap();

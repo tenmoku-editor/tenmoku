@@ -108,11 +108,12 @@ pub fn hosts_for(location: &ProjectLocation) -> Result<HostSet, RemoteUnsupporte
 }
 
 /// This machine's hosts, as a local window works through them:
-/// fe-project's ([`fe_project::local_hosts`]), with a project replace's
+/// fe-project's ([`fe_project::local_hosts`]) with fe-terminal's
+/// [`LocalPty`](fe_terminal_view::LocalPty) for terminals, and a project replace's
 /// reads and writes beneath the folder it searched, which are the
 /// workbench's own code ([`crate::search_panel::search_replace`]).
 pub fn local_hosts() -> HostSet {
-    let mut hosts = fe_project::local_hosts();
+    let mut hosts = fe_project::local_hosts(std::sync::Arc::new(fe_terminal_view::LocalPty));
     hosts.fs = std::sync::Arc::new(crate::search_panel::search_replace::LocalProjectFs::new(
         hosts.fs,
     ));
@@ -552,7 +553,8 @@ impl Workbench {
             Some((path, None)) => Some(path.clone()),
             _ => None,
         };
-        let terminal = cx.new(|cx| TerminalPanel::new(terminal_dir(&launch), &theme, cx));
+        let pty = hosts.pty.clone();
+        let terminal = cx.new(|cx| TerminalPanel::new(terminal_dir(&launch), pty, &theme, cx));
         let problems = cx.weak_entity();
         let problems = cx.new(|cx| ProblemsPanel::new(problems, &theme, cx));
         let workbench = cx.weak_entity();

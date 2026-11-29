@@ -6,18 +6,24 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Direction, Point};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{self, Term, TermMode};
 use alacritty_terminal::tty;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+
+#[cfg(unix)]
+use fe_host::PtyStream;
+use fe_host::{PtyEnds, PtyHost, PtyIo, PtySize};
 #[cfg(unix)]
 use rustix_openpty::rustix::termios::Winsize;
 
@@ -356,111 +362,59 @@ impl EventListener for Listener {
     }
 }
 
-/// A running terminal session. Dropping it hangs up the child.
-pub struct Terminal {
-    pub(crate) term: Arc<FairMutex<Term<Listener>>>,
-    /// What the shell reported. Locked after `term`.
-    pub(crate) shell: Arc<Mutex<ShellState>>,
-    /// The `Term`'s options with a history too long to fill, set while it
-    /// resizes on the alternate screen: the only way to the hidden primary
-    /// grid's limit.
-    unbounded: term::Config,
-    pty: LoopSender,
-    size: Arc<Mutex<WindowSize>>,
-    pid: u32,
-    event_loop: Option<JoinHandle<()>>,
-    /// The output tap, where it hears the grid ([`GRID_TAP`]). Locked after
-    /// `shell`.
-    grid_tap: Option<Arc<Mutex<GridTap>>>,
+/// This machine's ptys: the [`PtyHost`] whose pty [`Terminal::spawn`]
+/// opens, as it opened its own before there was a host (D § 5). Its
+/// [`PtyIo`] is [`PtyEnds::Native`], which only a [`Terminal`] can drive.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalPty;
+
+/// What a session keeps of its pty's user end until its loop stops: on
+/// Unix the end itself ([`LocalPty::open`]); a ConPTY has none.
+#[cfg(unix)]
+type UserEnd = std::os::fd::OwnedFd;
+#[cfg(windows)]
+type UserEnd = ();
+
+/// A pty [`LocalPty`] opened, in its [`PtyEnds::Native`].
+struct LocalOpened {
+    pty: tty::Pty,
+    user: UserEnd,
 }
 
-impl Terminal {
-    /// Starts `options`' shell on a new pty of `size`.
-    pub fn spawn(
-        options: TerminalOptions,
-        size: GridSize,
-    ) -> io::Result<(Terminal, async_channel::Receiver<TerminalEvent>)> {
-        Self::spawn_tapped(options, size, None)
-    }
-
-    /// [`Terminal::spawn`], with `tap` hearing all the child's output from
-    /// its first byte, independent of what the grid and its scrollback keep.
-    pub fn spawn_tapped(
-        options: TerminalOptions,
-        size: GridSize,
-        tap: Option<OutputTap>,
-    ) -> io::Result<(Terminal, async_channel::Receiver<TerminalEvent>)> {
-        Self::spawn_hearing(options, size, tap, GRID_TAP)
-    }
-
-    /// [`Terminal::spawn_tapped`], with `tap` hearing the grid's lines if
-    /// `grid` ([`GridTap`]), else the pty's bytes.
-    pub(crate) fn spawn_hearing(
-        options: TerminalOptions,
-        size: GridSize,
-        tap: Option<OutputTap>,
-        grid: bool,
-    ) -> io::Result<(Terminal, async_channel::Receiver<TerminalEvent>)> {
-        let (events, receiver) = async_channel::unbounded();
-        let window_size = size.window_size();
-        let title = Arc::new(Mutex::new(TitleSlot {
-            events: events.clone(),
-            raw: None,
-            sent: String::new(),
-        }));
-        register_title_slot(&title);
-        let listener = Listener {
-            events,
-            title,
-            pty: Arc::new(OnceLock::new()),
-            size: Arc::new(Mutex::new(window_size)),
-            exit_code: Arc::new(Mutex::new(None)),
-            exited: Arc::new(AtomicBool::new(false)),
-        };
-
-        // The loop trims history back to the scrollback (`ShellState`).
-        let config = term::Config {
-            scrolling_history: ShellState::term_history(options.scrollback),
-            ..Default::default()
-        };
-        let unbounded = term::Config {
-            scrolling_history: UNBOUNDED_HISTORY,
-            ..config.clone()
-        };
-        let shell = Arc::new(Mutex::new(ShellState::new(options.scrollback)));
-        let term = Term::new(config, &TermSize::from(size), listener.clone());
-        let term = Arc::new(FairMutex::new(term));
-
-        // The child's environment is set here, never with `tty::setup_env`,
-        // which calls `env::set_var` in a multi-threaded process.
+impl PtyHost for LocalPty {
+    fn open(
+        &self,
+        shell: Option<(String, Vec<String>)>,
+        cwd: &Path,
+        env: HashMap<String, String>,
+        size: PtySize,
+    ) -> io::Result<PtyIo> {
         // alacritty's spawn ignores a failed `chdir`, which would run the shell
         // in the app's own directory.
-        if !std::fs::metadata(&options.cwd)?.is_dir() {
+        if !std::fs::metadata(cwd)?.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
-                format!("{} is not a directory", options.cwd.display()),
+                format!("{} is not a directory", cwd.display()),
             ));
         }
         // A directory the user cannot enter fails the same way. `access` asks
         // the OS without changing this process's cwd.
         #[cfg(unix)]
-        rustix::fs::access(&options.cwd, rustix::fs::Access::EXEC_OK)
+        rustix::fs::access(cwd, rustix::fs::Access::EXEC_OK)
             .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
         // Windows has no search permission to check: listing the directory
         // fails the same way for one the user cannot enter.
         #[cfg(windows)]
-        std::fs::read_dir(&options.cwd)?;
-        let mut env = HashMap::from([
-            ("TERM".to_owned(), "xterm-256color".to_owned()),
-            ("COLORTERM".to_owned(), "truecolor".to_owned()),
-            ("TERM_PROGRAM".to_owned(), "tenmoku".to_owned()),
-        ]);
-        env.extend(options.env);
+        std::fs::read_dir(cwd)?;
+        let window_size = WindowSize {
+            num_lines: size.rows,
+            num_cols: size.cols,
+            cell_width: size.cell_width,
+            cell_height: size.cell_height,
+        };
         let tty_options = tty::Options {
-            shell: options
-                .shell
-                .map(|(program, args)| tty::Shell::new(program, args)),
-            working_directory: Some(options.cwd),
+            shell: shell.map(|(program, args)| tty::Shell::new(program, args)),
+            working_directory: Some(cwd.to_owned()),
             drain_on_exit: true,
             env,
             // Arguments are passed through as the C runtime parses them.
@@ -499,7 +453,147 @@ impl Terminal {
                 .map_or(0, std::num::NonZeroU32::get);
             (pty, pid, ())
         };
+        Ok(PtyIo {
+            pid,
+            ends: PtyEnds::Native(Box::new(LocalOpened { pty, user })),
+        })
+    }
+}
 
+// The keys `PtyLoop` waits on a pty's data and its child's exit under:
+// alacritty's, which its Unix `Pty` registers with and doesn't export.
+#[cfg(unix)]
+const STREAM_READ_WRITE_TOKEN: usize = 0;
+#[cfg(unix)]
+const STREAM_CHILD_EVENT_TOKEN: usize = 1;
+
+/// A [`PtyStream`] as the pty loop drives it: alacritty's pty traits over
+/// its sockets and control. Dropping it hangs the shell up.
+#[cfg(unix)]
+struct StreamPty(PtyStream);
+
+#[cfg(unix)]
+impl StreamPty {
+    fn new(stream: PtyStream) -> io::Result<StreamPty> {
+        stream.io.set_nonblocking(true)?;
+        stream.exited.set_nonblocking(true)?;
+        Ok(StreamPty(stream))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StreamPty {
+    fn drop(&mut self) {
+        self.0.control.kill();
+    }
+}
+
+#[cfg(unix)]
+impl tty::EventedReadWrite for StreamPty {
+    type Reader = UnixStream;
+    type Writer = UnixStream;
+
+    unsafe fn register(
+        &mut self,
+        poll: &Arc<polling::Poller>,
+        mut interest: polling::Event,
+        mode: polling::PollMode,
+    ) -> io::Result<()> {
+        interest.key = STREAM_READ_WRITE_TOKEN;
+        let exited = polling::Event::readable(STREAM_CHILD_EVENT_TOKEN);
+        // SAFETY: both sockets are deregistered before they're dropped: the
+        // loop deregisters the pty as it ends, and owns it until then.
+        unsafe {
+            poll.add_with_mode(&self.0.io, interest, mode)?;
+            poll.add_with_mode(&self.0.exited, exited, polling::PollMode::Level)
+        }
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &Arc<polling::Poller>,
+        mut interest: polling::Event,
+        mode: polling::PollMode,
+    ) -> io::Result<()> {
+        interest.key = STREAM_READ_WRITE_TOKEN;
+        let exited = polling::Event::readable(STREAM_CHILD_EVENT_TOKEN);
+        poll.modify_with_mode(&self.0.io, interest, mode)?;
+        poll.modify_with_mode(&self.0.exited, exited, polling::PollMode::Level)
+    }
+
+    fn deregister(&mut self, poll: &Arc<polling::Poller>) -> io::Result<()> {
+        poll.delete(&self.0.io)?;
+        poll.delete(&self.0.exited)
+    }
+
+    fn reader(&mut self) -> &mut UnixStream {
+        &mut self.0.io
+    }
+
+    fn writer(&mut self) -> &mut UnixStream {
+        &mut self.0.io
+    }
+}
+
+#[cfg(unix)]
+impl tty::EventedPty for StreamPty {
+    fn next_child_event(&mut self) -> Option<tty::ChildEvent> {
+        use std::io::Read as _;
+        match (&self.0.exited).read(&mut [0]) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                None
+            }
+            // A byte, the end (the host's side gone), or a socket that fails:
+            // the shell is gone either way.
+            _ => Some(tty::ChildEvent::Exited(self.0.control.exit_status())),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl OnResize for StreamPty {
+    fn on_resize(&mut self, size: WindowSize) {
+        self.0.control.resize(PtySize {
+            rows: size.num_lines,
+            cols: size.num_cols,
+            cell_width: size.cell_width,
+            cell_height: size.cell_height,
+        });
+    }
+}
+
+/// A session's parts before its pty's loop starts.
+struct Parts {
+    term: Arc<FairMutex<Term<Listener>>>,
+    shell: Arc<Mutex<ShellState>>,
+    unbounded: term::Config,
+    listener: Listener,
+    tap: Option<OutputTap>,
+    grid: bool,
+    pid: u32,
+}
+
+impl Parts {
+    /// Starts the loop on `pty`, holding `hold` until it stops.
+    fn start<P, H>(self, pty: P, hold: H) -> io::Result<Terminal>
+    where
+        P: tty::EventedPty + OnResize + Send + 'static,
+        H: Send + 'static,
+    {
+        let Parts {
+            term,
+            shell,
+            unbounded,
+            listener,
+            tap,
+            grid,
+            pid,
+        } = self;
         let (event_loop, sender) =
             PtyLoop::new(term.clone(), shell.clone(), listener.clone(), pty)?;
         let (tap, grid_tap) = match tap {
@@ -519,10 +613,7 @@ impl Terminal {
             .name("fe-terminal pty".to_owned())
             .spawn(move || {
                 drop(handle.join());
-                #[cfg(unix)]
-                drop(user);
-                #[cfg(windows)]
-                let () = user;
+                drop(hold);
                 reaper.exit();
             })
             .inspect_err(|_| {
@@ -538,6 +629,133 @@ impl Terminal {
             pid,
             event_loop: Some(event_loop),
             grid_tap,
+        };
+        Ok(terminal)
+    }
+}
+
+/// A running terminal session. Dropping it hangs up the child.
+pub struct Terminal {
+    pub(crate) term: Arc<FairMutex<Term<Listener>>>,
+    /// What the shell reported. Locked after `term`.
+    pub(crate) shell: Arc<Mutex<ShellState>>,
+    /// The `Term`'s options with a history too long to fill, set while it
+    /// resizes on the alternate screen: the only way to the hidden primary
+    /// grid's limit.
+    unbounded: term::Config,
+    pty: LoopSender,
+    size: Arc<Mutex<WindowSize>>,
+    pid: u32,
+    event_loop: Option<JoinHandle<()>>,
+    /// The output tap, where it hears the grid ([`GRID_TAP`]). Locked after
+    /// `shell`.
+    grid_tap: Option<Arc<Mutex<GridTap>>>,
+}
+
+impl Terminal {
+    /// Starts `options`' shell on a new pty of `size`, on this machine
+    /// ([`LocalPty`]).
+    pub fn spawn(
+        options: TerminalOptions,
+        size: GridSize,
+    ) -> io::Result<(Terminal, async_channel::Receiver<TerminalEvent>)> {
+        Self::spawn_tapped(options, size, None)
+    }
+
+    /// [`Terminal::spawn`], with `tap` hearing all the child's output from
+    /// its first byte, independent of what the grid and its scrollback keep.
+    pub fn spawn_tapped(
+        options: TerminalOptions,
+        size: GridSize,
+        tap: Option<OutputTap>,
+    ) -> io::Result<(Terminal, async_channel::Receiver<TerminalEvent>)> {
+        Self::spawn_on(&LocalPty, options, size, tap)
+    }
+
+    /// [`Terminal::spawn_tapped`], on a pty `host` opens: the window's
+    /// (D § 5, docs/decisions/j8wvgszah0-remote-development.md).
+    pub fn spawn_on(
+        host: &dyn PtyHost,
+        options: TerminalOptions,
+        size: GridSize,
+        tap: Option<OutputTap>,
+    ) -> io::Result<(Terminal, async_channel::Receiver<TerminalEvent>)> {
+        Self::spawn_hearing(host, options, size, tap, GRID_TAP)
+    }
+
+    /// [`Terminal::spawn_on`], with `tap` hearing the grid's lines if
+    /// `grid` ([`GridTap`]), else the pty's bytes.
+    pub(crate) fn spawn_hearing(
+        host: &dyn PtyHost,
+        options: TerminalOptions,
+        size: GridSize,
+        tap: Option<OutputTap>,
+        grid: bool,
+    ) -> io::Result<(Terminal, async_channel::Receiver<TerminalEvent>)> {
+        let (events, receiver) = async_channel::unbounded();
+        let window_size = size.window_size();
+        let title = Arc::new(Mutex::new(TitleSlot {
+            events: events.clone(),
+            raw: None,
+            sent: String::new(),
+        }));
+        register_title_slot(&title);
+        let listener = Listener {
+            events,
+            title,
+            pty: Arc::new(OnceLock::new()),
+            size: Arc::new(Mutex::new(window_size)),
+            exit_code: Arc::new(Mutex::new(None)),
+            exited: Arc::new(AtomicBool::new(false)),
+        };
+
+        // The loop trims history back to the scrollback (`ShellState`).
+        let config = term::Config {
+            scrolling_history: ShellState::term_history(options.scrollback),
+            ..Default::default()
+        };
+        let unbounded = term::Config {
+            scrolling_history: UNBOUNDED_HISTORY,
+            ..config.clone()
+        };
+        let shell = Arc::new(Mutex::new(ShellState::new(options.scrollback)));
+        let term = Term::new(config, &TermSize::from(size), listener.clone());
+        let term = Arc::new(FairMutex::new(term));
+
+        // The child's environment is set here, never with `tty::setup_env`,
+        // which calls `env::set_var` in a multi-threaded process.
+        let mut env = HashMap::from([
+            ("TERM".to_owned(), "xterm-256color".to_owned()),
+            ("COLORTERM".to_owned(), "truecolor".to_owned()),
+            ("TERM_PROGRAM".to_owned(), "tenmoku".to_owned()),
+        ]);
+        env.extend(options.env);
+        let pty_size = PtySize {
+            rows: window_size.num_lines,
+            cols: window_size.num_cols,
+            cell_width: window_size.cell_width,
+            cell_height: window_size.cell_height,
+        };
+        let PtyIo { pid, ends } = host.open(options.shell, &options.cwd, env, pty_size)?;
+        let parts = Parts {
+            term,
+            shell,
+            unbounded,
+            listener,
+            tap,
+            grid,
+            pid,
+        };
+        let terminal = match ends {
+            PtyEnds::Native(native) => {
+                let LocalOpened { pty, user } =
+                    *native.downcast::<LocalOpened>().map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "a pty another terminal opened")
+                    })?;
+                parts.start(pty, user)?
+            }
+            #[cfg(unix)]
+            PtyEnds::Stream(stream) => parts.start(StreamPty::new(stream)?, ())?,
         };
         Ok((terminal, receiver))
     }
@@ -892,7 +1110,7 @@ mod grid_tap_tests {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
-    use super::{GridSize, OutputTap, Terminal, TerminalEvent, TerminalOptions};
+    use super::{GridSize, LocalPty, OutputTap, Terminal, TerminalEvent, TerminalOptions};
 
     fn size(cols: u16, rows: u16) -> GridSize {
         GridSize {
@@ -928,7 +1146,7 @@ mod grid_tap_tests {
                 move |bytes: &[u8]| heard.lock().unwrap().extend_from_slice(bytes)
             });
             let (terminal, events) =
-                Terminal::spawn_hearing(options, size(80, 24), Some(tap), true).unwrap();
+                Terminal::spawn_hearing(&LocalPty, options, size(80, 24), Some(tap), true).unwrap();
             let (done, ended) = mpsc::channel();
             std::thread::spawn(move || {
                 let sizes = [size(37, 7), size(80, 24), size(113, 30)];

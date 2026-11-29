@@ -2842,6 +2842,7 @@ dependencies = [
  "alacritty_terminal",
  "async-channel",
  "dunce",
+ "fe-host",
  "libc",
  "polling",
  "rustix",

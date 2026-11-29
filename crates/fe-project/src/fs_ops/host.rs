@@ -11,8 +11,8 @@ use std::{
 };
 
 use fe_host::{
-    Created, DirEntry, DiskStamp, FsHost, HostSet, ListReply, ListRequest, LocalFs, Placed, Stat,
-    TrashRecord, WriteError, WriteExpect,
+    Created, DirEntry, DiskStamp, FsHost, HostSet, ListReply, ListRequest, LocalFs, Placed,
+    PtyHost, Stat, TrashRecord, WriteError, WriteExpect,
 };
 use ignore::gitignore::Gitignore;
 
@@ -36,12 +36,15 @@ impl LocalTreeFs {
 }
 
 /// This machine's hosts: [`LocalTreeFs`] for its files, [`LocalWatch`] for
-/// watching them and [`LocalSearch`] for searching and listing them.
-pub fn local_hosts() -> HostSet {
+/// watching them and [`LocalSearch`] for searching and listing them, with
+/// `pty` for its terminals: fe-terminal's `LocalPty`, which this crate
+/// can't depend on, is the caller's to give.
+pub fn local_hosts(pty: Arc<dyn PtyHost>) -> HostSet {
     HostSet {
         fs: Arc::new(LocalTreeFs::new()),
         watch: Arc::new(LocalWatch),
         search: Arc::new(LocalSearch),
+        pty,
     }
 }
 

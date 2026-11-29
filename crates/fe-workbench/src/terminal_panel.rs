@@ -46,6 +46,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -54,8 +55,8 @@ use fe_config::TerminalSettings;
 use fe_editor::lane::LaneId;
 use fe_gpui::EditorTheme;
 use fe_terminal_view::{
-    CommandBlock, CommandBlockLook, CommandStatus, History, HistorySuggestions, TerminalOptions,
-    TerminalStyle, TerminalView, TerminalViewEvent,
+    CommandBlock, CommandBlockLook, CommandStatus, History, HistorySuggestions, PtyHost,
+    TerminalOptions, TerminalStyle, TerminalView, TerminalViewEvent,
 };
 use fe_ui::{ActiveTheme as _, Icon, IconButton, IconRef, TAB_HEIGHT, Tab, TabBar, Tooltip};
 use gpui::{
@@ -391,6 +392,9 @@ pub struct TerminalPanel {
     runs_started: u64,
     /// Itself, for the dock strip's actions ([`DockItem::actions`]).
     this: gpui::WeakEntity<Self>,
+    /// The window's pty host (its `HostSet`'s), which every session's pty
+    /// is opened through, tasks' too.
+    pty: Arc<dyn PtyHost>,
     /// The shell a session runs instead of the user's.
     #[cfg(test)]
     shell: Option<(String, Vec<String>)>,
@@ -425,9 +429,14 @@ impl EventEmitter<TerminalPanelEvent> for TerminalPanel {}
 impl EventEmitter<DebuggeeRerun> for TerminalPanel {}
 
 impl TerminalPanel {
-    /// A panel whose sessions start in `cwd`, drawn in `theme`'s font and
-    /// colours.
-    pub(crate) fn new(cwd: PathBuf, theme: &EditorTheme, cx: &mut Context<Self>) -> Self {
+    /// A panel whose sessions start in `cwd`, on ptys `pty` opens, drawn in
+    /// `theme`'s font and colours.
+    pub(crate) fn new(
+        cwd: PathBuf,
+        pty: Arc<dyn PtyHost>,
+        theme: &EditorTheme,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             sessions: Vec::new(),
             active: 0,
@@ -450,6 +459,7 @@ impl TerminalPanel {
             last_task_id: 0,
             runs_started: 0,
             this: cx.weak_entity(),
+            pty,
             #[cfg(test)]
             shell: None,
             #[cfg(test)]
@@ -914,9 +924,10 @@ impl TerminalPanel {
             self.started_options.push(options.clone());
         }
         let style = self.style.clone();
+        let pty = self.pty.clone();
         cx.new(|cx| {
             let fallback = (options.clone(), style.clone());
-            TerminalView::new(options, style, window, cx).unwrap_or_else(|err| {
+            let mut view = TerminalView::new(options, style, window, cx).unwrap_or_else(|err| {
                 // Removed since `start_dir` looked: the root always is one.
                 log::warn!("starting the terminal in /: {err}");
                 let (mut options, style) = fallback;
@@ -926,7 +937,9 @@ impl TerminalPanel {
                     options.env.clear();
                 }
                 TerminalView::new(options, style, window, cx).expect("/ is a directory")
-            })
+            });
+            view.set_pty_host(pty);
+            view
         })
     }
 
