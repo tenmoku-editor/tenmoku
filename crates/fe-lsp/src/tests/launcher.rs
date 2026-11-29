@@ -14,6 +14,7 @@ use super::{manager, wait_until};
 use crate::LocalLauncher;
 use crate::{LaunchCancel, LspError, ServerIo, ServerLauncher, ServerSpec, ServerStatus};
 
+mod process_tree;
 #[cfg(unix)]
 mod python_env;
 

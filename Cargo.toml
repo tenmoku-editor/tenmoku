@@ -116,6 +116,9 @@ lsp-types = "=0.95.1"
 # async-process, `killpg` through rustix (all already in the lock).
 async-io = "2"
 async-process = "2"
+# Pipes as async streams on Windows, as async-process wraps them (fe-lsp's
+# launcher, over kiln-core's ProcessTree; already in the lock).
+blocking = "1"
 futures = "0.3"
 # The Agent Client Protocol client (fe-acp; docs/decisions/50t8wt9we2-ai-agents.md
 # § 4), Apache-2.0. Pinned with `=`: the record read 5.2.0 and its schema

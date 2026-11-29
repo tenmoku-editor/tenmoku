@@ -14,8 +14,9 @@ test-support = []
 [dependencies]
 async-io.workspace = true
 async-lsp.workspace = true
-async-process.workspace = true
 kiln-l10n.workspace = true
+# The language server's process tree (src/launcher.rs).
+kiln-core.workspace = true
 futures.workspace = true
 globset.workspace = true
 log.workspace = true
@@ -32,18 +33,13 @@ fe-config.workspace = true
 fe-nav.workspace = true
 fe-text.workspace = true
 
-# Process groups and execute permission (src/launcher.rs).
+# Execute permission (src/launcher.rs).
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
-# A job object per language server, killed with it (src/launcher.rs).
+# The server's pipes as async streams (src/launcher.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_JobObjects",
-    "Win32_System_Threading",
-] }
+blocking.workspace = true
 
 [dev-dependencies]
 kiln-l10n = { workspace = true, features = ["lint"] }

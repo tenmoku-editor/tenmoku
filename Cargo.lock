@@ -2579,7 +2579,7 @@ version = "0.3.1-preview.1"
 dependencies = [
  "async-io",
  "async-lsp",
- "async-process",
+ "blocking",
  "dunce",
  "fe-buffer",
  "fe-config",
@@ -2587,6 +2587,7 @@ dependencies = [
  "fe-text",
  "futures",
  "globset",
+ "kiln-core",
  "kiln-l10n",
  "log",
  "lsp-types",
@@ -2595,7 +2596,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

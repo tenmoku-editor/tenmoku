@@ -13,9 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::process::Stdio;
@@ -30,6 +28,7 @@ use std::time::Instant;
 use futures::channel::oneshot;
 use futures::future::{FutureExt, Shared};
 use futures::{AsyncRead, AsyncWrite};
+use kiln_core::platform::{ProcessTree, TreeHandle};
 
 use crate::python_env::{self, PythonEnvChoice};
 
@@ -377,10 +376,11 @@ impl Flag {
     }
 }
 
-/// The default launcher: a local process in its own process group, with
-/// piped stdio, cwd = root, the spec's environment and `kill_on_drop`.
-/// [`ServerProcess::kill`] signals the whole group, so the server's own
-/// children go too.
+/// The default launcher: a local process tree (kiln-core's [`ProcessTree`]:
+/// a process group on Unix, a job on Windows), with piped stdio, cwd = root
+/// and the spec's environment. [`ServerProcess::kill`] kills the whole tree,
+/// so the server's own children go too, as they do once the server exits or
+/// its process is dropped.
 ///
 /// A bare `command` (a name with no `/`) is looked up on the login shell's
 /// `PATH` ([`LoginPath::system`]), which the process also gets, unless the
@@ -521,51 +521,47 @@ fn launch_local(
     if let (Some(env), Some(path)) = (&python, &env_path) {
         command.env("PATH", path).env("VIRTUAL_ENV", env.dir());
     }
-    #[cfg(unix)]
-    command.process_group(0);
-    // No console window for the server; its children go in a job (below).
-    #[cfg(windows)]
-    command.creation_flags(job::CREATE_NO_WINDOW);
-    let mut command = async_process::Command::from(command);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     if cancel.is_cancelled() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             tr!("lsp-launch-cancelled", name = spec.name.as_str()).to_string(),
         ));
     }
-    let mut child = command.spawn()?;
-    // What `process_group` does on Unix: the server and what it starts are
-    // killed together.
-    #[cfg(windows)]
-    let job = job::Job::for_process(child.id())
-        .inspect_err(|err| {
-            log::warn!(
-                "language server {} runs outside a job, so its children may outlive it: {err}",
-                spec.name
-            );
-        })
-        .ok();
+    // The server and what it starts are one tree, killed together: on
+    // Windows it is in its job before it runs, and it has no console window.
+    let mut tree = ProcessTree::spawn(&mut command)?;
     let (Some(input), Some(output), stderr) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        (tree.take_stdin(), tree.take_stdout(), tree.take_stderr())
     else {
         return Err(io::Error::other(tr!("lsp-launch-stdio").to_string()));
     };
+    let input = asynchronous(input)?;
+    let output = asynchronous(output)?;
+    let stderr = stderr.map(asynchronous).transpose()?;
+    let process = LocalProcess::new(tree, &spec.name)?;
     Ok(ServerIo {
         input: Box::pin(input),
         output: Box::pin(output),
         stderr: stderr.map(|s| Box::pin(s) as Pin<Box<dyn AsyncRead + Send>>),
-        process: Box::new(LocalProcess {
-            child,
-            exit: None,
-            #[cfg(windows)]
-            job,
-        }),
+        process: Box::new(process),
     })
+}
+
+/// One of the server's pipes, as async-process makes it: registered with
+/// async-io's reactor on Unix, on a thread pool on Windows, where a pipe
+/// can't be.
+#[cfg(unix)]
+fn asynchronous<T: std::os::fd::AsFd>(pipe: T) -> io::Result<async_io::Async<T>> {
+    async_io::Async::new(pipe)
+}
+
+#[cfg(windows)]
+fn asynchronous<T>(pipe: T) -> io::Result<blocking::Unblock<T>> {
+    Ok(blocking::Unblock::new(pipe))
 }
 
 /// `dir`, then `path`'s entries, as a `PATH`; `None` (with a warning) if
@@ -812,7 +808,7 @@ fn program_extensions() -> Vec<String> {
 /// A file the kernel lets this process execute, judged for its effective
 /// user and groups as `exec` judges it: an execute bit alone may be
 /// another user's, and an ACL may deny it. (rustix's `fs` is on through
-/// async-io and async-process.)
+/// async-io.)
 #[cfg(unix)]
 fn is_runnable(file: &Path) -> bool {
     use rustix::fs::{Access, AtFlags, CWD};
@@ -870,31 +866,27 @@ fn too_slow() -> String {
 #[cfg(unix)]
 fn capture_login_path(shell: &Path, deadline: Instant) -> Result<OsString, String> {
     let file = PathFile::create().map_err(|err| format!("had nowhere to write its PATH: {err}"))?;
-    let mut child = std::process::Command::new(shell)
+    let mut command = std::process::Command::new(shell);
+    command
         .args(["-l", "-c", PRINT_PATH])
         .env(PATH_FILE_VAR, &file.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|err| format!("didn't start: {err}"))?;
+        .stderr(Stdio::null());
+    let mut tree =
+        ProcessTree::spawn(&mut command).map_err(|err| format!("didn't start: {err}"))?;
+    // Returning drops the tree, which kills the shell's group and reaps it.
     let status = loop {
-        match child.try_wait() {
+        match tree.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Ok(None) => {
-                kill_group(&mut child);
-                return Err(too_slow());
-            }
-            Err(err) => {
-                kill_group(&mut child);
-                return Err(format!("couldn't be waited for: {err}"));
-            }
+            Ok(None) => return Err(too_slow()),
+            Err(err) => return Err(format!("couldn't be waited for: {err}")),
         }
     };
+    drop(tree);
     if !status.success() {
         return Err(format!("failed: {status}"));
     }
@@ -963,37 +955,65 @@ impl Drop for PathFile {
     }
 }
 
-/// Kills `child`'s process group, which it leads, and reaps it.
-#[cfg(unix)]
-fn kill_group(child: &mut std::process::Child) {
-    if let Some(group) = i32::try_from(child.id())
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+/// A language server's [`ProcessTree`], waited for on a thread of its own,
+/// which kills what the server left running once it exits and reaps it.
+/// The tree is signalled through its [`TreeHandle`], which signals nothing
+/// once the server is reaped, so no other process's group can be hit.
+struct LocalProcess {
+    tree: TreeHandle,
+    id: u32,
+    /// The server's exit, sent once it is reaped.
+    reaped: oneshot::Receiver<ExitInfo>,
+    exit: Option<ExitInfo>,
 }
 
-struct LocalProcess {
-    child: async_process::Child,
-    exit: Option<ExitInfo>,
-    /// The job the server and its children run in, killed with it, and
-    /// when this drops.
-    #[cfg(windows)]
-    job: Option<job::Job>,
+impl LocalProcess {
+    /// Starts `tree`'s waiting thread. A thread that can't start fails the
+    /// launch, and the tree, dropped, is killed.
+    fn new(tree: ProcessTree, name: &str) -> io::Result<Self> {
+        let handle = tree.handle();
+        let id = tree.id();
+        let (sender, reaped) = oneshot::channel();
+        let name = name.to_owned();
+        std::thread::Builder::new()
+            .name(kiln_l10n::verbatim!("fe-lsp server wait").into())
+            .spawn(move || {
+                let mut tree = tree;
+                let exit = match tree.wait() {
+                    Ok(status) => ExitInfo {
+                        code: status.code(),
+                        #[cfg(unix)]
+                        signal: status.signal(),
+                        #[cfg(windows)]
+                        signal: None,
+                    },
+                    Err(err) => {
+                        log::warn!("waiting for language server {name} ({id}): {err}");
+                        ExitInfo::default()
+                    }
+                };
+                // Killed and reaped before the exit is told, also when
+                // `wait` failed.
+                drop(tree);
+                let _ = sender.send(exit);
+            })?;
+        Ok(Self {
+            tree: handle,
+            id,
+            reaped,
+            exit: None,
+        })
+    }
 }
 
 /// A process dropped without having been seen to exit (its thread
-/// panicked, say) takes its group with it: `kill_on_drop` alone would
-/// leave the server's own children running.
+/// panicked, say) takes its tree with it.
 impl Drop for LocalProcess {
     fn drop(&mut self) {
         if self.exit.is_none() {
             self.kill();
             // Reaped before the thread ends, which a replacement waits for.
-            let _ = async_io::block_on(self.child.status());
+            let _ = async_io::block_on(&mut self.reaped);
         }
     }
 }
@@ -1004,127 +1024,22 @@ impl ServerProcess for LocalProcess {
             if let Some(exit) = self.exit {
                 return exit;
             }
-            let exit = match self.child.status().await {
-                Ok(status) => ExitInfo {
-                    code: status.code(),
-                    #[cfg(unix)]
-                    signal: status.signal(),
-                    #[cfg(windows)]
-                    signal: None,
-                },
-                Err(err) => {
-                    log::warn!("waiting for language server {}: {err}", self.child.id());
-                    ExitInfo::default()
-                }
-            };
+            // A waiting thread that went without telling: nothing is known.
+            let exit = (&mut self.reaped).await.unwrap_or_default();
             self.exit = Some(exit);
             exit
         })
     }
 
+    /// The whole tree: SIGKILL to the server's group on Unix, its job
+    /// terminated on Windows. Nothing, once the server is reaped: its
+    /// waiting thread has killed what was left by then.
     fn kill(&mut self) {
-        // The child leads its group (`process_group(0)`), so the group id is
-        // its pid. ESRCH means the whole group has already gone. Signalled
-        // even after the leader was reaped, so children it left behind go
-        // too: a pid isn't reused while its group still has members.
-        #[cfg(unix)]
-        {
-            let group = i32::try_from(self.child.id())
-                .ok()
-                .and_then(rustix::process::Pid::from_raw);
-            if let Some(group) = group
-                && let Err(err) =
-                    rustix::process::kill_process_group(group, rustix::process::Signal::KILL)
-                && err != rustix::io::Errno::SRCH
-            {
-                log::warn!("killing language server group {}: {err}", self.child.id());
-            }
-        }
-        // The job holds the server and everything it started.
-        #[cfg(windows)]
-        if let Some(job) = &self.job {
-            job.kill();
-        }
-        let _ = self.child.kill();
+        self.tree.kill();
     }
 
     /// Until it's seen to exit, when the id may go to another process.
     fn pid(&self) -> Option<u32> {
-        self.exit.is_none().then(|| self.child.id())
-    }
-}
-
-/// A Windows job object, which kills the processes in it together: what a
-/// process group is to a language server on Unix.
-#[cfg(windows)]
-mod job {
-    use std::io;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
-    };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-    };
-
-    pub(super) use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-    pub(super) struct Job(OwnedHandle);
-
-    impl Job {
-        /// A job holding process `pid`, which kills everything in it once
-        /// its last handle (this) closes. A process the server starts
-        /// before it is assigned stays outside it.
-        pub(super) fn for_process(pid: u32) -> io::Result<Job> {
-            // SAFETY: no name or security attributes.
-            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-            if job.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: `job` is a new handle that nothing else owns.
-            let job = Job(unsafe { OwnedHandle::from_raw_handle(job) });
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            // SAFETY: `limits` is valid for reads of its size.
-            let set = unsafe {
-                SetInformationJobObject(
-                    job.handle(),
-                    JobObjectExtendedLimitInformation,
-                    (&raw const limits).cast(),
-                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-            };
-            if set == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: always safe to call.
-            let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
-            if process.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: both handles are open.
-            let assigned = unsafe { AssignProcessToJobObject(job.handle(), process) };
-            let err = io::Error::last_os_error();
-            // SAFETY: `process` is ours and not used after this.
-            unsafe { CloseHandle(process) };
-            if assigned == 0 {
-                return Err(err);
-            }
-            Ok(job)
-        }
-
-        /// Kills every process in the job.
-        pub(super) fn kill(&self) {
-            // SAFETY: the job handle is open.
-            unsafe { TerminateJobObject(self.handle(), 1) };
-        }
-
-        fn handle(&self) -> HANDLE {
-            self.0.as_raw_handle() as HANDLE
-        }
+        self.exit.is_none().then_some(self.id)
     }
 }
