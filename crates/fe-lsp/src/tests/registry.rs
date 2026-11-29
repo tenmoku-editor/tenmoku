@@ -387,7 +387,7 @@ fn user_settings_and_host_specs() {
             open(&mut manager, root(), &mut buffer, &path, "python"),
             None
         );
-        assert_eq!(manager.server_of(buffer.id()), None);
+        assert_eq!(manager.lead_of(buffer.id()), None);
         // Edited while waiting: the server opens it with the latest text.
         buffer.edit([(0..0, "# hi\n")], Origin::User).unwrap();
         manager.changed(buffer.id());
@@ -399,7 +399,7 @@ fn user_settings_and_host_specs() {
             max_file_bytes: 1,
             ..LspSettings::default()
         });
-        let id = manager.server_of(buffer.id()).expect("a server now");
+        let id = manager.lead_of(buffer.id()).expect("a server now");
         let replica = fake.wait_for_document(&uri(&path), "didOpen", |r| r.is_some());
         assert_eq!(replica.unwrap().text, "# hi\nx = 1\n");
         assert_eq!(names(&fake.launched()), ["pyrefly"]);
@@ -596,7 +596,7 @@ fn project_settings_never_reach_the_server() {
             .expect("a change");
         manager.update_settings(&event.settings.lsp);
         assert_eq!(events.status(id), ServerStatus::Stopped(None));
-        assert_eq!(manager.server_of(buffer.id()), None);
+        assert_eq!(manager.lead_of(buffer.id()), None);
         let methods: Vec<String> = fake
             .records_of(1)
             .iter()
@@ -682,7 +682,7 @@ fn configuration_answers_and_changes() {
         manager.update_settings(&settings);
         fake.wait_initialized_at(launch);
         let next = manager
-            .server_of(buffer.id())
+            .lead_of(buffer.id())
             .expect("moved to the new server");
         assert_ne!(next, id);
         let text = buffer.text().to_string();
@@ -742,7 +742,7 @@ fn configuration_answers_and_changes() {
             .position(|(spec, _)| spec.args == [last.clone()])
             .unwrap();
         fake.wait_for_at(launch, "the document reopened", reopened);
-        let server = manager.server_of(buffer.id()).unwrap();
+        let server = manager.lead_of(buffer.id()).unwrap();
         barrier(&manager, server);
         assert_eq!(fake.launches(), launch);
     }
@@ -866,7 +866,7 @@ fn a_restart_waits_for_the_old_server_to_go() {
     fake.wait_initialized_at(2);
     fake.wait_for_document(&uri(&path), "didOpen", |r| r.is_some_and(|r| r.launch == 2));
     assert_eq!(fake.launched()[1].0.args, ["--two"]);
-    let server = manager.server_of(buffer.id()).unwrap();
+    let server = manager.lead_of(buffer.id()).unwrap();
     barrier(&manager, server);
     assert_eq!(fake.launches(), 2);
     assert_launches_follow_exits(&fake);
@@ -965,9 +965,7 @@ fn a_fixed_command_brings_back_the_documents_of_a_failed_server() {
         ))
     );
     // It waits, and edits meanwhile are drained as they're nudged.
-    wait_until("the document to wait", || {
-        manager.server_of(a.id()).is_none()
-    });
+    wait_until("the document to wait", || manager.lead_of(a.id()).is_none());
     a.edit([(0..0, "# edited\n")], Origin::User).unwrap();
     manager.changed(a.id());
 
@@ -976,7 +974,7 @@ fn a_fixed_command_brings_back_the_documents_of_a_failed_server() {
     manager.update_settings(&settings);
     let replica = fake.wait_for_document(&uri(&a_path), "didOpen", |r| r.is_some());
     assert_eq!(replica.unwrap().text, "# edited\na = 1\n");
-    let server = manager.server_of(a.id()).unwrap();
+    let server = manager.lead_of(a.id()).unwrap();
     assert_ne!(server, failed);
     barrier(&manager, server);
     assert_eq!(fake.launches(), 1);
@@ -1002,7 +1000,7 @@ fn a_fixed_command_brings_back_the_documents_of_a_failed_server() {
     });
     assert!(!records.is_empty());
     wait_until("the first document to move", || {
-        manager.server_of(a.id()) == Some(server)
+        manager.lead_of(a.id()) == Some(server)
     });
 
     // Stopping a failed server, then closing its waiting document, lets go
@@ -1012,9 +1010,7 @@ fn a_fixed_command_brings_back_the_documents_of_a_failed_server() {
         ..ServerSpec::new("pyright", "missing")
     });
     let failed = next_failure(&events);
-    wait_until("the document to wait", || {
-        manager.server_of(a.id()).is_none()
-    });
+    wait_until("the document to wait", || manager.lead_of(a.id()).is_none());
     manager.stop(failed);
     assert!(manager.is_subscribed(a.id()), "it still waits");
     manager.close(a.id());
@@ -1035,15 +1031,13 @@ fn a_fixed_command_brings_back_the_documents_of_a_failed_server() {
         events.status(panicked),
         ServerStatus::Stopped(Some("fe-lsp's server thread panicked".into()))
     );
-    wait_until("the document to wait", || {
-        manager.server_of(c.id()).is_none()
-    });
+    wait_until("the document to wait", || manager.lead_of(c.id()).is_none());
     manager.register_spec(ServerSpec {
         languages: strings(&["python"]),
         ..ServerSpec::new("pyright", "pyright-langserver")
     });
     fake.wait_for_document(&uri(&c_path), "didOpen", |r| r.is_some());
-    assert!(manager.server_of(c.id()).is_some());
+    assert!(manager.lead_of(c.id()).is_some());
 }
 
 /// Documents opened while their server fails to launch, or its launcher
@@ -1217,7 +1211,7 @@ fn a_restart_ending_the_commands_hands_the_documents_on() {
     let first = open(&mut manager, root(), &mut a, &a_path, "held").unwrap();
     hold.wait_held();
     manager.register_spec(held(&["--next"]));
-    let next = manager.server_of(a.id()).unwrap();
+    let next = manager.lead_of(a.id()).unwrap();
     assert_ne!(next, first);
     hold.release();
     fake.wait_initialized_at(2);
@@ -1382,7 +1376,7 @@ fn documents_bounced_off_a_failed_instance_reach_its_replacement() {
     manager.update_settings(&LspSettings::default());
     let replaced = buffers
         .iter()
-        .any(|b| manager.server_of(b.id()).is_some_and(|s| s != ServerId(0)));
+        .any(|b| manager.lead_of(b.id()).is_some_and(|s| s != ServerId(0)));
     if replaced {
         wait_until("every document opened on the second instance", || {
             fake.records()

@@ -30,7 +30,7 @@ fn both_servers_get_did_open_and_each_edit_at_its_own_version() {
     );
     assert_eq!(f.events.status(vars), ServerStatus::Starting);
     assert_eq!(f.manager.lead_of(buffer.id()), Some(css));
-    assert_eq!(f.manager.server_of(buffer.id()), Some(css));
+    assert_eq!(f.manager.lead_of(buffer.id()), Some(css));
     assert_eq!(f.manager.servers_of(buffer.id()), [css, vars]);
     assert!(f.manager.is_served(buffer.id()));
     assert_eq!(f.manager.route_of(buffer.id()).as_deref(), Some("css"));

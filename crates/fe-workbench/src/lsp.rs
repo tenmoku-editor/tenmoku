@@ -2496,8 +2496,8 @@ impl Workbench {
 }
 
 /// How long after a server was handed a notification
-/// ([`LspEvent::Notified`]) its part of the shown buffers' hints, lenses and
-/// links is asked again: time for it to read what it was handed.
+/// ([`LspEvent::Notified`]) its part of the shown buffers' hints, lenses,
+/// links and colours is asked again: time for it to read what it was handed.
 const NOTIFIED_REST: Duration = Duration::from_millis(250);
 
 /// How often the workbench looks for a server's poll come due
@@ -2554,6 +2554,7 @@ impl Workbench {
         self.reask_inlay_hints_of(server, why, cx);
         self.reask_lenses_of(server, why, cx);
         self.reask_links_of(server, why, cx);
+        self.reask_colors_of(server, why, cx);
     }
 
     /// Asks the shown buffers' hints, lenses and links again of each server
@@ -2582,6 +2583,7 @@ impl Workbench {
         self.repoll_inlay_hints(&dues, cx);
         self.repoll_lenses(&dues, cx);
         self.repoll_links(&dues, cx);
+        self.repoll_colors(&dues, cx);
         if !polls {
             self.lsp.repoll_tick = None;
         } else if self.lsp.repoll_tick.is_none() {

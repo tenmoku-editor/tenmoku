@@ -329,7 +329,7 @@ fn each_choice_launches_its_command() {
     let why = stopped_with(&events, ty);
     assert!(why.is_some_and(|why| why.starts_with("ty not found")));
     wait_until("the document to wait", || {
-        manager.server_of(buffer.id()).is_none()
+        manager.lead_of(buffer.id()).is_none()
     });
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(fake.launches(), 0, "{:?}", fake.launched());

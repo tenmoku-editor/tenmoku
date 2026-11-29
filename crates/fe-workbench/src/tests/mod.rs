@@ -131,6 +131,7 @@ mod lsp_add_ons;
 mod lsp_aliases;
 mod lsp_aliases_language;
 mod lsp_aliases_reroute;
+mod lsp_colors_add_ons;
 mod lsp_completion;
 mod lsp_diagnostics;
 mod lsp_folds_single_request;

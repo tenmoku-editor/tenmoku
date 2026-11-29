@@ -105,7 +105,7 @@ fn a_handoff_keeps_the_save_of_the_caught_up_version() {
         ))
     );
     wait_until("the documents to wait", || {
-        manager.server_of(saved.id()).is_none() && manager.server_of(superseded.id()).is_none()
+        manager.lead_of(saved.id()).is_none() && manager.lead_of(superseded.id()).is_none()
     });
 
     // Nothing drains these before the server comes back.
@@ -127,7 +127,7 @@ fn a_handoff_keeps_the_save_of_the_caught_up_version() {
     let replica = fake
         .wait_for_document(&uri(&superseded_path), "didOpen", |r| r.is_some())
         .unwrap();
-    barrier(&manager, manager.server_of(superseded.id()).unwrap());
+    barrier(&manager, manager.lead_of(superseded.id()).unwrap());
     let replica_now = fake
         .wait_for_document(&uri(&superseded_path), "didOpen", |r| r.is_some())
         .unwrap();

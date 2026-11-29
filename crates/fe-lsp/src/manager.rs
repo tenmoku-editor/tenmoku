@@ -704,14 +704,6 @@ impl LspManager {
             .map(|handle| handle.session.clone())
     }
 
-    /// `buffer`'s lead server, if it's placed there:
-    /// [`lead_of`](Self::lead_of), which it stays an alias of until its
-    /// last caller moves. Requests a feature routes to other servers (§5)
-    /// don't go by it.
-    pub fn server_of(&self, buffer: BufferId) -> Option<ServerId> {
-        self.lead_of(buffer)
-    }
-
     /// The server of `buffer`'s configured lead (§3), if the document is
     /// placed on it; never an add-on in its place, whatever runs. One
     /// opened with [`open_on`](Self::open_on): the server it's on.
@@ -1227,7 +1219,7 @@ impl LspManager {
         version: Version,
         params: impl FnOnce(&Admitted) -> R::Params + Send + 'static,
     ) -> impl Future<Output = Result<(Reply<R::Result>, Admitted), LspError>> + Send + 'static {
-        self.document_request_to::<R>(self.server_of(buffer), buffer, version, params)
+        self.document_request_to::<R>(self.lead_of(buffer), buffer, version, params)
     }
 
     /// As [`document_request`](Self::document_request), aimed at `server`
@@ -2219,7 +2211,7 @@ impl LspManager {
         &self,
         buffer: BufferId,
     ) -> impl Future<Output = Vec<(i32, Version)>> + use<> {
-        let server = self.server_of(buffer);
+        let server = self.lead_of(buffer);
         self.ring_on(buffer, server)
     }
 
@@ -2326,7 +2318,7 @@ impl LspManager {
         provides: fn(&ServerCapabilities) -> bool,
         params: impl FnOnce(&Admitted) -> R::Params + Send + 'static,
     ) -> impl Future<Output = Result<(Reply<R::Result>, Admitted), LspError>> + Send + 'static {
-        let lead = self.server_of(buffer).into_iter().collect();
+        let lead = self.lead_of(buffer).into_iter().collect();
         self.document_request_among::<R>(lead, buffer, version, feature, provides, params)
             .map(|answer| answer.map(|(reply, admitted, _)| (reply, admitted)))
     }

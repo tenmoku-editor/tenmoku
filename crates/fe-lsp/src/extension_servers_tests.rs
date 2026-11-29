@@ -118,7 +118,7 @@ fn user_settings_apply_over_an_extension_server() {
     let off = with_server(settings, "zls", json!({ "enabled": false }));
     manager.update_settings(&off);
     assert_eq!(manager.route_for("zig"), None);
-    assert_eq!(manager.server_of(zig.id()), None);
+    assert_eq!(manager.lead_of(zig.id()), None);
 
     // One named like a built-in is ignored: the built-in keeps its command
     // and languages. The zig buffer is closed first, so re-enabling zls has
@@ -181,8 +181,8 @@ fn changing_extension_specs_restarts_only_changed_servers() {
     fake.wait_initialized_at(1);
     fake.wait_initialized_at(2);
     let (zls_server, ols_server) = (
-        manager.server_of(zig.id()).unwrap(),
-        manager.server_of(odin.id()).unwrap(),
+        manager.lead_of(zig.id()).unwrap(),
+        manager.lead_of(odin.id()).unwrap(),
     );
 
     // Its settings alone: configured, not restarted.
@@ -210,8 +210,8 @@ fn changing_extension_specs_restarts_only_changed_servers() {
     assert_eq!(sent, Some(json!({ "zls": { "semantic_tokens": "full" } })));
     settle();
     assert_eq!(fake.launches(), 2);
-    assert_eq!(manager.server_of(zig.id()), Some(zls_server));
-    assert_eq!(manager.server_of(odin.id()), Some(ols_server));
+    assert_eq!(manager.lead_of(zig.id()), Some(zls_server));
+    assert_eq!(manager.lead_of(odin.id()), Some(ols_server));
 
     // A changed command: that server restarts, with its document, and the
     // other keeps running.
@@ -224,7 +224,7 @@ fn changing_extension_specs_restarts_only_changed_servers() {
         launched_with(&fake, "ols"),
         Some(("/opt/ols".into(), Vec::new()))
     );
-    assert_eq!(manager.server_of(zig.id()), Some(zls_server));
-    assert_ne!(manager.server_of(odin.id()), Some(ols_server));
-    assert!(manager.server_of(odin.id()).is_some());
+    assert_eq!(manager.lead_of(zig.id()), Some(zls_server));
+    assert_ne!(manager.lead_of(odin.id()), Some(ols_server));
+    assert!(manager.lead_of(odin.id()).is_some());
 }

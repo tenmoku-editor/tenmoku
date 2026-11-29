@@ -81,7 +81,7 @@ fn files_outside_the_root_get_their_marker_roots_server() {
     let main_path = path(&other, "src/main.rs");
     let at_other = open(&mut manager, Some(&window), &mut main, &main_path, "rust").unwrap();
     assert_ne!(at_other, at_window);
-    assert_eq!(manager.server_of(main.id()), Some(at_other));
+    assert_eq!(manager.lead_of(main.id()), Some(at_other));
     wait_opened(&fake, &main_path, 2);
     let launched = fake.launched();
     assert_eq!(launched.len(), 2);
@@ -128,7 +128,7 @@ fn untrusted_marker_roots_wait_for_trust() {
         open(&mut manager, Some(&window), &mut main, &main_path, "rust"),
         None
     );
-    assert_eq!(manager.server_of(main.id()), None);
+    assert_eq!(manager.lead_of(main.id()), None);
     assert_eq!(fake.launches(), 0);
 
     // Kept meanwhile: trusting its root starts a server there, which opens
@@ -137,7 +137,7 @@ fn untrusted_marker_roots_wait_for_trust() {
     manager.changed(main.id());
     let trusted = [window.clone(), other.clone()];
     manager.set_trust(move |root| trusted.iter().any(|t| t == root));
-    let server = manager.server_of(main.id()).unwrap();
+    let server = manager.lead_of(main.id()).unwrap();
     let uri = Url::from_file_path(&main_path).unwrap();
     let replica = fake.wait_for_document(&uri, "didOpen", |r| r.is_some_and(|r| r.open));
     assert_eq!(replica.unwrap().text, "// x\nfn main() {}\n");
@@ -156,7 +156,7 @@ fn no_window_root_still_routes() {
     let mut main = Buffer::new("fn main() {}\n");
     let main_path = path(&other, "src/main.rs");
     let server = open(&mut manager, None, &mut main, &main_path, "rust").unwrap();
-    assert_eq!(manager.server_of(main.id()), Some(server));
+    assert_eq!(manager.lead_of(main.id()), Some(server));
     wait_opened(&fake, &main_path, 1);
     assert_eq!(initialize(&fake, 1)["rootUri"], folder_uri(&other));
     let launched = fake.launched();

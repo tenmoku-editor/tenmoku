@@ -56,7 +56,7 @@ impl ServerLauncher for Named {
 fn assert_add_on_only(f: &Fixture, buffer: &Buffer, css_root: &Path, proj: &Path) -> ServerId {
     let vars = f.placed(buffer, "vars").expect("the add-on is placed");
     assert_eq!(f.manager.lead_of(buffer.id()), None);
-    assert_eq!(f.manager.server_of(buffer.id()), None);
+    assert_eq!(f.manager.lead_of(buffer.id()), None);
     assert_eq!(f.manager.servers_of(buffer.id()), [vars]);
     assert!(f.manager.is_served(buffer.id()));
     assert_eq!(f.manager.route_of(buffer.id()).as_deref(), Some("css"));

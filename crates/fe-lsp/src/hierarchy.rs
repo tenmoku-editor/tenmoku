@@ -383,7 +383,7 @@ impl LspManager {
                 return async { Err(LspError::Unavailable(STALE.into())) }.boxed();
             }
             Some(owner) => owner.server,
-            None => match self.server_of(server_of) {
+            None => match self.lead_of(server_of) {
                 Some(server) => server,
                 None => return async { Err(LspError::Unavailable(not_open())) }.boxed(),
             },

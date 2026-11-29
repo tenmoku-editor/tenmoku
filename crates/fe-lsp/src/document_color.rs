@@ -34,7 +34,7 @@ use lsp_types::{
 
 use crate::document::Admitted;
 use crate::encoding::to_lsp;
-use crate::event::LspError;
+use crate::event::{LspError, ServerId};
 use crate::manager::{LspManager, Owner};
 use crate::requests::{Gate, by_precedence, merged};
 
@@ -132,27 +132,43 @@ impl LspManager {
             Gate::Advertised,
             FEATURE,
             provides_colors,
-            |at| DocumentColorParams {
-                text_document: TextDocumentIdentifier {
-                    uri: at.document.uri.clone(),
-                },
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-            },
-            |server, reply, admitted| {
-                let owner = Some(Owner::of(server, &admitted));
-                (reply.result.unwrap_or_default().into_iter())
-                    .map(|info| ColorInformation {
-                        range: admitted.offsets(info.range),
-                        color: components(info.color),
-                        owner,
-                    })
-                    .collect::<Vec<_>>()
-            },
+            color_params,
+            color_part,
         );
         merged(asks).map(|answer| match answer {
             Ok(Some(parts)) => {
                 let mut colors = by_precedence(parts, |info| &info.range);
+                colors.sort_by_key(|info| (info.range.start, info.range.end));
+                Ok(Some(colors))
+            }
+            Ok(None) => Ok(None),
+            Err(LspError::Timeout) => Ok(Some(Vec::new())),
+            Err(err) => Err(err),
+        })
+    }
+
+    /// As [`document_colors`](Self::document_colors), asked of `server`
+    /// alone, whether or not it leads `buffer`, with that server's colours
+    /// only: how a server's part of a merged answer is asked again
+    /// (a poll, a notification) without asking the others. `Ok(None)` if
+    /// it doesn't provide colours.
+    pub fn document_colors_of(
+        &self,
+        buffer: BufferId,
+        version: Version,
+        server: ServerId,
+    ) -> impl Future<Output = Result<Option<Vec<ColorInformation>>, LspError>> + Send + 'static + use<>
+    {
+        let asks = self.ask_among::<DocumentColor, _>(
+            vec![server],
+            (buffer, version),
+            (Gate::Advertised, FEATURE, provides_colors),
+            color_params,
+            color_part,
+        );
+        merged(asks).map(|answer| match answer {
+            Ok(Some(parts)) => {
+                let mut colors: Vec<_> = parts.into_iter().flatten().collect();
                 colors.sort_by_key(|info| (info.range.start, info.range.end));
                 Ok(Some(colors))
             }
@@ -235,6 +251,34 @@ impl LspManager {
             })
             .boxed()
     }
+}
+
+/// The params of a `documentColor` request to a server that has the
+/// document as `at`.
+fn color_params(at: &Admitted) -> DocumentColorParams {
+    DocumentColorParams {
+        text_document: TextDocumentIdentifier {
+            uri: at.document.uri.clone(),
+        },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    }
+}
+
+/// One server's colours, owned by it.
+fn color_part(
+    server: ServerId,
+    reply: crate::requests::Reply<Option<Vec<lsp_types::ColorInformation>>>,
+    admitted: Admitted,
+) -> Vec<ColorInformation> {
+    let owner = Some(Owner::of(server, &admitted));
+    (reply.result.unwrap_or_default().into_iter())
+        .map(|info| ColorInformation {
+            range: admitted.offsets(info.range),
+            color: components(info.color),
+            owner,
+        })
+        .collect()
 }
 
 /// `color`'s components, each clamped to `0..=1`.

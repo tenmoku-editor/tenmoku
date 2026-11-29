@@ -118,8 +118,8 @@ fn untrusted_roots_start_nothing() {
     assert_eq!(server, None);
     settle();
     assert_eq!(fake.launches(), 0);
-    assert_eq!(manager.server_of(rs.id()), None);
-    assert_eq!(manager.server_of(py.id()), None);
+    assert_eq!(manager.lead_of(rs.id()), None);
+    assert_eq!(manager.lead_of(py.id()), None);
     let request = manager.document_request::<Echo>(rs.id(), rs.version(), |_| json!({}));
     assert!(matches!(
         async_io::block_on(request),
@@ -136,7 +136,7 @@ fn untrusted_roots_start_nothing() {
             .unwrap()
             .launch;
         wait_synced(&fake, uri, buffer, launch);
-        assert!(manager.server_of(buffer.id()).is_some());
+        assert!(manager.lead_of(buffer.id()).is_some());
     }
     let root = PathBuf::from(ROOT);
     assert_eq!(
@@ -153,7 +153,7 @@ fn untrusted_roots_start_nothing() {
     let (server, _) = open(&mut manager, OTHER, &mut other, "other.rs", "rust");
     assert_eq!(server, None);
     settle();
-    assert_eq!(manager.server_of(other.id()), None);
+    assert_eq!(manager.lead_of(other.id()), None);
     assert_eq!(fake.launches(), 2);
 }
 
@@ -165,14 +165,14 @@ fn untrusting_stops_servers() {
     let (server, a_uri) = open(&mut manager, ROOT, &mut a, "a.rs", "rust");
     let server = server.unwrap();
     let (_, b_uri) = open(&mut manager, ROOT, &mut b, "b.rs", "rust");
-    assert_eq!(manager.server_of(b.id()), Some(server));
+    assert_eq!(manager.lead_of(b.id()), Some(server));
     fake.wait_initialized();
     wait_synced(&fake, &a_uri, &a, 1);
     wait_synced(&fake, &b_uri, &b, 1);
 
     manager.set_trust(|_| false);
-    assert_eq!(manager.server_of(a.id()), None);
-    assert_eq!(manager.server_of(b.id()), None);
+    assert_eq!(manager.lead_of(a.id()), None);
+    assert_eq!(manager.lead_of(b.id()), None);
     fake.wait_for_at(1, "shutdown, then exit", |records| {
         let shutdown = records
             .iter()
@@ -213,12 +213,12 @@ fn untrusting_stops_servers() {
         settle();
     }
     assert_eq!(fake.launches(), 2);
-    assert_eq!(manager.server_of(a.id()), None);
+    assert_eq!(manager.lead_of(a.id()), None);
 
     // Untrusted while it waits out its restart's delay: none either.
     manager.set_trust(|_| true);
     fake.wait_initialized_at(3);
-    let server = manager.server_of(a.id()).unwrap();
+    let server = manager.lead_of(a.id()).unwrap();
     fake.crash();
     wait_restarting(&events, server);
     manager.set_trust(|_| false);

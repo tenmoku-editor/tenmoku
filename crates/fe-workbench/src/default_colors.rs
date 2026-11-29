@@ -54,8 +54,9 @@ struct Scan {
     language: Option<&'static str>,
     /// The rows scanned, sorted and apart.
     scanned: Vec<Range<u32>>,
-    /// The colours found, at `found_at`, in order.
-    found: Vec<ColorSwatch>,
+    /// The colours found, at `found_at`, in order, each with where its
+    /// text ends.
+    found: Vec<(ColorSwatch, usize)>,
     found_at: Version,
     /// No scan has finished since the editor was first shown, so the next
     /// one doesn't wait.
@@ -68,18 +69,24 @@ struct Scan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
     None,
+    /// The servers' merged colours.
     Server,
     BuiltIn,
+    /// The built-in colours, with the colours of add-ons laid over them.
+    Overlay,
 }
 
 /// Whose swatches an editor shows: `on` for `editor.color_decorators`,
-/// and `answered` when its server's latest answer had colours.
-fn source(on: bool, mode: DefaultColorDecorators, answered: bool) -> Source {
+/// `answered` when the lead's part of its latest answer had colours, and
+/// `add_on` when an add-on's part did.
+fn source(on: bool, mode: DefaultColorDecorators, answered: bool, add_on: bool) -> Source {
     match (on, mode) {
         (false, _) => Source::None,
         (true, DefaultColorDecorators::Always) => Source::BuiltIn,
         (true, _) if answered => Source::Server,
+        (true, DefaultColorDecorators::Never) if add_on => Source::Server,
         (true, DefaultColorDecorators::Never) => Source::None,
+        (true, DefaultColorDecorators::Auto) if add_on => Source::Overlay,
         (true, DefaultColorDecorators::Auto) => Source::BuiltIn,
     }
 }
@@ -116,11 +123,71 @@ impl Workbench {
         let answered =
             (colors.slots.get(&model.buffer().id())).and_then(|slot| slot.answered.as_ref());
         let on = self.lsp.color_decorators_on.get();
-        let wanted = match source(on, colors.defaults.mode, answered.is_some()) {
+        let lead = answered.is_some_and(|answered| answered.lead);
+        let add_on = answered.is_some_and(|answered| !answered.lead);
+        let scan = colors.defaults.scans.get(&editor.entity_id());
+        let built_in = || {
+            let (swatches, ends): (Vec<_>, Vec<_>) = scan?.found.iter().copied().unzip();
+            Some((swatches, ends, scan?.found_at))
+        };
+        let wanted = match source(on, colors.defaults.mode, lead, add_on) {
             Source::None => None,
-            Source::Server => answered.map(|(at, swatches)| follow(snapshot, *at, swatches)),
-            Source::BuiltIn => (colors.defaults.scans.get(&editor.entity_id()))
-                .map(|scan| follow(snapshot, scan.found_at, &scan.found)),
+            Source::Server => answered.map(|answered| {
+                let starts = answered
+                    .colors
+                    .iter()
+                    .map(|info| info.range.start)
+                    .collect();
+                follow_offsets(snapshot, answered.at, starts)
+                    .into_iter()
+                    .zip(&answered.colors)
+                    .filter_map(|(offset, info)| {
+                        Some(ColorSwatch {
+                            offset: offset?,
+                            rgba: info.color,
+                        })
+                    })
+                    .collect()
+            }),
+            Source::BuiltIn => built_in().map(|(swatches, _, at)| follow(snapshot, at, &swatches)),
+            Source::Overlay => answered.map(|answered| {
+                let own = &answered.colors;
+                let starts = own.iter().map(|info| info.range.start).collect();
+                let ends = own.iter().map(|info| info.range.end).collect();
+                let starts = follow_offsets(snapshot, answered.at, starts);
+                let ends = follow_offsets(snapshot, answered.at, ends);
+                let over: Vec<(Range<usize>, [f32; 4])> = (starts.into_iter().zip(ends))
+                    .zip(own)
+                    .filter_map(|((start, end), info)| Some((start?..end?, info.color)))
+                    .collect();
+                let mut shown: Vec<ColorSwatch> = Vec::new();
+                if let Some((swatches, ends, at)) = built_in() {
+                    let offsets = swatches.iter().map(|swatch| swatch.offset).collect();
+                    let starts = follow_offsets(snapshot, at, offsets);
+                    let ends = follow_offsets(snapshot, at, ends);
+                    for ((start, end), swatch) in starts.into_iter().zip(ends).zip(&swatches) {
+                        let (Some(start), Some(end)) = (start, end) else {
+                            continue;
+                        };
+                        // An add-on's colour replaces one it overlaps.
+                        let covered = over.iter().any(|(range, _)| {
+                            range.start < end.max(start + 1) && start < range.end
+                        });
+                        if !covered {
+                            shown.push(ColorSwatch {
+                                offset: start,
+                                rgba: swatch.rgba,
+                            });
+                        }
+                    }
+                }
+                shown.extend(over.into_iter().map(|(range, rgba)| ColorSwatch {
+                    offset: range.start,
+                    rgba,
+                }));
+                shown.sort_by_key(|swatch| swatch.offset);
+                shown
+            }),
         };
         let wanted = wanted.unwrap_or_default();
         if wanted != view.color_swatches() {
@@ -228,13 +295,15 @@ impl Workbench {
             scan.found.clear();
             scan.found_at = snapshot.version();
         }
-        scan.found
-            .extend(found.into_iter().map(|color| ColorSwatch {
+        scan.found.extend(found.into_iter().map(|color| {
+            let swatch = ColorSwatch {
                 offset: color.range.start,
                 rgba: color.rgba,
-            }));
-        scan.found.sort_by_key(|swatch| swatch.offset);
-        scan.found.dedup_by_key(|swatch| swatch.offset);
+            };
+            (swatch, color.range.end)
+        }));
+        scan.found.sort_by_key(|(swatch, _)| swatch.offset);
+        scan.found.dedup_by_key(|(swatch, _)| swatch.offset);
         for rows in rows {
             add_rows(&mut scan.scanned, rows);
         }
@@ -452,13 +521,34 @@ fn follow(snapshot: &BufferSnapshot, from: Version, swatches: &[ColorSwatch]) ->
     if from == snapshot.version() {
         return swatches.to_vec();
     }
+    let offsets = swatches.iter().map(|swatch| swatch.offset).collect();
+    (follow_offsets(snapshot, from, offsets)
+        .into_iter()
+        .zip(swatches))
+    .filter_map(|(offset, swatch)| {
+        Some(ColorSwatch {
+            offset: offset?,
+            rgba: swatch.rgba,
+        })
+    })
+    .collect()
+}
+
+/// `offsets` in the buffer at `from`, moved to `snapshot` as [`follow`]
+/// moves them, one for each, `None` where it's gone.
+fn follow_offsets(
+    snapshot: &BufferSnapshot,
+    from: Version,
+    offsets: Vec<usize>,
+) -> Vec<Option<usize>> {
+    if from == snapshot.version() {
+        return offsets.into_iter().map(Some).collect();
+    }
     // Compacted away: the offsets can't be carried.
     if from < snapshot.oldest_version() {
-        return Vec::new();
+        return vec![None; offsets.len()];
     }
-    let mut offsets: Vec<Option<usize>> = (swatches.iter())
-        .map(|swatch| Some(swatch.offset))
-        .collect();
+    let mut offsets: Vec<Option<usize>> = offsets.into_iter().map(Some).collect();
     for batch in snapshot.edits_since(from) {
         for slot in &mut offsets {
             let Some(offset) = *slot else { continue };
@@ -479,14 +569,7 @@ fn follow(snapshot: &BufferSnapshot, from: Version, swatches: &[ColorSwatch]) ->
             }
         }
     }
-    (offsets.into_iter().zip(swatches))
-        .filter_map(|(offset, swatch)| {
-            Some(ColorSwatch {
-                offset: offset?,
-                rgba: swatch.rgba,
-            })
-        })
-        .collect()
+    offsets
 }
 
 #[cfg(test)]

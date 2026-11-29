@@ -313,7 +313,7 @@ fn new_bundles_apply_on_the_next_jdtls_start() {
     );
     answer(manager.request::<Echo>(first, json!({}))).unwrap();
     assert_eq!(fake.launches(), 1);
-    assert_eq!(manager.server_of(buffer.id()), Some(first));
+    assert_eq!(manager.lead_of(buffer.id()), Some(first));
 
     // A jdtls starting at another root launches with them.
     let other = tempfile::tempdir().unwrap();
