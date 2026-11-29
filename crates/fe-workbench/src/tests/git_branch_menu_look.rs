@@ -89,12 +89,13 @@ fn a_key_bound_at_runtime_shows_in_its_action_row(cx: &mut TestAppContext) {
     let fixture = fixture();
     let (workbench, cx) = open(cx, &fixture.work);
     open_menu(&workbench, cx);
-    // None of the git actions has a default key.
+    // The default keymap binds the four (T2199); the keymaps below, the
+    // helper's own, don't.
     let shortcuts = |cx: &mut VisualTestContext| {
         ["Update Project", "Push", "Fetch", "New Branch…"]
             .map(|line| shortcut(&workbench, line, cx))
     };
-    assert_eq!(shortcuts(cx), [None, None, None, None]);
+    assert!(shortcuts(cx).iter().all(Option::is_some));
 
     // Bound, then bound to another key, while the menu shows: its row
     // shows it, right-aligned, its entry has it, and assistive technology
