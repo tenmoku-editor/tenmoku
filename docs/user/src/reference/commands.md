@@ -327,12 +327,12 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `git.commit_amend` | Git: Commit Staged (Amend) | — | — |
 | `git.commit_box.commit` | Commit from the Message Box | <kbd>⌘↩</kbd> | <kbd>Ctrl+Enter</kbd> |
 | `git.compare_conflict` | Git: Compare Conflict Changes | — | — |
-| `git.create_branch` | Git: Create Branch… | — | — |
+| `git.create_branch` | Git: Create Branch… | <kbd>⌘K G B</kbd> | <kbd>Ctrl+K G B</kbd> |
 | `git.diff_head` | Git: Compare with HEAD | — | — |
 | `git.diff_index` | Git: Compare with Index | — | — |
 | `git.discard_file` | Git: Discard File Changes | — | — |
 | `git.draft_commit_message` | Git: Draft Commit Message from Diff | — | — |
-| `git.fetch` | Git: Fetch | — | — |
+| `git.fetch` | Git: Fetch | <kbd>⌘K G F</kbd> | <kbd>Ctrl+K G F</kbd> |
 | `git.file_history` | Git: File History | — | — |
 | `git.log` | Git: Log | — | — |
 | `git.log_all` | Git: Log (All Branches) | — | — |
@@ -342,7 +342,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `git.previous_change` | Go to Previous Change | <kbd>⌥⇧F3</kbd> | <kbd>Alt+Shift+F3</kbd> |
 | `git.previous_conflict` | Git: Previous Conflict | — | — |
 | `git.pull` | Git: Pull | — | — |
-| `git.push` | Git: Push | — | — |
+| `git.push` | Git: Push | <kbd>⌘K G P</kbd> | <kbd>Ctrl+K G P</kbd> |
 | `git.push_force_with_lease` | Git: Push (Force with Lease) | — | — |
 | `git.refresh` | Refresh Changes | — | — |
 | `git.reset_buffer` | Git: Revert Editor to Index | — | — |
@@ -360,7 +360,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `git.toggle_line_blame` | Git: Toggle Line Blame | — | — |
 | `git.unstage_file` | Git: Unstage File | — | — |
 | `git.unstage_hunk` | Git: Undo Stage Change | — | — |
-| `git.update_project` | Git: Update Project | — | — |
+| `git.update_project` | Git: Update Project | <kbd>⌘K G U</kbd> | <kbd>Ctrl+K G U</kbd> |
 
 ## `git_log`
 

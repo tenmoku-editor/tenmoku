@@ -247,6 +247,13 @@ fn no_vim_keys() {
             .filter(|b| b.command.as_str() != "git.toggle_blame_annotations")
             // compare_saved_key.rs's chord.
             .filter(|b| b.command.as_str() != "diff.compare_saved")
+            // git_default_keys.rs's chords.
+            .filter(|b| {
+                !matches!(
+                    b.command.as_str(),
+                    "git.update_project" | "git.fetch" | "git.push" | "git.create_branch"
+                )
+            })
             .map(|b| (b.keys.to_string(), b.command.as_str().to_owned()))
             .collect();
         assert_eq!(added.len(), card(os).len(), "{os:?} {added:?}");

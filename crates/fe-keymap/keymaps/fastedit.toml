@@ -2310,6 +2310,26 @@ platform = "!macos"
 keys = "ctrl-shift-g"
 command = "git.show_changes"
 
+# Update Project, Fetch, Push and New Branch: the `secondary-k g` git family
+# (g for git). JetBrains' cmd-t, cmd-shift-k and cmd-alt-n are the symbol or
+# file picker, another command's key and another command's key here, and a
+# bound key is never taken; no key under `secondary-k g` is bound.
+[[bindings]]
+keys = "secondary-k g u"
+command = "git.update_project"
+
+[[bindings]]
+keys = "secondary-k g f"
+command = "git.fetch"
+
+[[bindings]]
+keys = "secondary-k g p"
+command = "git.push"
+
+[[bindings]]
+keys = "secondary-k g b"
+command = "git.create_branch"
+
 # Next and previous change in a diff view: VS Code's diff editor f7 and
 # shift-f7, and alt-f5, shift-alt-f5 (its Go to Next Change).
 [[bindings]]

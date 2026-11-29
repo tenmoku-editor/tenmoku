@@ -234,8 +234,11 @@ The default key bindings, by command, with the keys on each platform and the con
 |---|---|---|---|---|
 | `git.commit_box.commit` | Commit from the Message Box | <kbd>⌘↩</kbd> | — | `git_panel` |
 | `git.commit_box.commit` | Commit from the Message Box | — | <kbd>Ctrl+Enter</kbd> | `git_panel && editor && (!vim.enabled \|\| vim.mode == insert \|\| vim.mode == replace)` |
+| `git.create_branch` | Git: Create Branch… | <kbd>⌘K G B</kbd> | <kbd>Ctrl+K G B</kbd> | everywhere |
+| `git.fetch` | Git: Fetch | <kbd>⌘K G F</kbd> | <kbd>Ctrl+K G F</kbd> | everywhere |
 | `git.next_change` | Go to Next Change | <kbd>⌥F3</kbd> | <kbd>Alt+F3</kbd> | `editor` |
 | `git.previous_change` | Go to Previous Change | <kbd>⌥⇧F3</kbd> | <kbd>Alt+Shift+F3</kbd> | `editor` |
+| `git.push` | Git: Push | <kbd>⌘K G P</kbd> | <kbd>Ctrl+K G P</kbd> | everywhere |
 | `git.revert_hunk` | Git: Revert Change | <kbd>⌥⌘Z</kbd> | — | `editor` |
 | `git.revert_hunk` | Git: Revert Change | — | <kbd>Ctrl+Alt+Z</kbd> | `editor && (!vim.enabled \|\| vim.mode == insert \|\| vim.mode == replace)` |
 | `git.show_changes` | Show Changes | <kbd>⌃⇧G</kbd> | <kbd>Ctrl+Shift+G</kbd> | everywhere |
@@ -243,6 +246,7 @@ The default key bindings, by command, with the keys on each platform and the con
 | `git.stage_hunk` | Git: Stage Change | — | <kbd>Ctrl+Alt+Y</kbd> | `editor && !proposal && (!vim.enabled \|\| vim.mode == insert \|\| vim.mode == replace)` |
 | `git.toggle_blame_annotations` | Git: Toggle Blame Annotations | <kbd>⌥⌘G B</kbd> | — | `editor` |
 | `git.toggle_blame_annotations` | Git: Toggle Blame Annotations | — | <kbd>Ctrl+Alt+G B</kbd> | `editor && (!vim.enabled \|\| vim.mode == insert \|\| vim.mode == replace)` |
+| `git.update_project` | Git: Update Project | <kbd>⌘K G U</kbd> | <kbd>Ctrl+K G U</kbd> | everywhere |
 
 ## `go_to_line`
 

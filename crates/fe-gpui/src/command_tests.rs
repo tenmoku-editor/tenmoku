@@ -152,6 +152,10 @@ fn table_is_the_only_binding_source(cx: &mut TestAppContext) {
         ])
         .chain([
             ("ctrl-shift-g".to_string(), "git.show_changes", true),
+            ("cmd-k g u".to_string(), "git.update_project", true),
+            ("cmd-k g f".to_string(), "git.fetch", true),
+            ("cmd-k g p".to_string(), "git.push", true),
+            ("cmd-k g b".to_string(), "git.create_branch", true),
             ("f7".to_string(), "diff.next_change", false),
             ("shift-f7".to_string(), "diff.previous_change", false),
             ("alt-f5".to_string(), "diff.next_change", false),
