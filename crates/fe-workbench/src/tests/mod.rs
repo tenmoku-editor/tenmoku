@@ -176,6 +176,7 @@ mod pre_commit_checks;
 mod problems_ask_agent;
 mod problems_b3;
 mod problems_detail;
+mod problems_detail_scheme;
 mod project_drag;
 mod project_folder_icons;
 mod project_menu;

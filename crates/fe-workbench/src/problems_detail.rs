@@ -5,7 +5,8 @@
 //! where a pane below would leave the list a row or two.
 //!
 //! - **Code and source**, in code small: `code · source`, the code a link
-//!   to the page describing it (`codeDescription`) when the server gave one.
+//!   to the page describing it (`codeDescription`) when the server gave one
+//!   that's a web page ([`web_page`]).
 //! - **The message**, whole, wrapped.
 //! - **A snippet**: the problem's row and one row either side, in the
 //!   editor's font, with row numbers, the problem's range underlined in its
@@ -491,9 +492,10 @@ impl ProblemsPanel {
                 .text_size(CODE_SMALL.size)
                 .line_height(CODE_SMALL.line_height)
         };
+        let href = problem.code_href.as_deref().and_then(web_page);
         let code_part = problem.code.clone().map(|name| {
             let element = small(div()).text_color(c.text.muted).child(name);
-            match problem.code_href.clone() {
+            match href {
                 Some(href) => element
                     .id(CODE_LINK)
                     .cursor_pointer()
@@ -731,7 +733,8 @@ impl ProblemsPanel {
             self.drawn_detail = Some(DrawnDetail {
                 code: problem.code.clone(),
                 source: problem.source.clone(),
-                linked: problem.code.is_some() && problem.code_href.is_some(),
+                linked: problem.code.is_some()
+                    && problem.code_href.as_deref().and_then(web_page).is_some(),
                 message: problem.message.clone(),
                 snippet: drawn_snippet,
                 fix: drawn_fix.map(|(lines, title)| DrawnFix {
@@ -861,6 +864,16 @@ impl ProblemsPanel {
             .child(detail)
             .into_any_element()
     }
+}
+
+/// The page a code's `href` names, to link it and open it: only an `http`
+/// or `https` URL. A language server chooses the href, and the system's
+/// opener would hand any other (`file:`, `vscode:`) to a local app or
+/// whatever else is registered for it. As parsed, so what's opened is what
+/// was checked.
+fn web_page(href: &str) -> Option<String> {
+    let url = lsp_types::Url::parse(href).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.into())
 }
 
 /// One of the snippet's rows: its number, its text, and the bytes of it the
