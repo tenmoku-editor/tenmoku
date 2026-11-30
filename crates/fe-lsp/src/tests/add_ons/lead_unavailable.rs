@@ -52,8 +52,15 @@ impl ServerLauncher for Named {
 }
 
 /// The routed `buffer`'s placement once `vars` is placed and `css` isn't:
-/// the primary first, with no id.
-fn assert_add_on_only(f: &Fixture, buffer: &Buffer, css_root: &Path, proj: &Path) -> ServerId {
+/// the primary first, with no id but `failed`, the instance whose launch
+/// failed, if one did.
+fn assert_add_on_only(
+    f: &Fixture,
+    buffer: &Buffer,
+    css_root: &Path,
+    proj: &Path,
+    failed: Option<ServerId>,
+) -> ServerId {
     let vars = f.placed(buffer, "vars").expect("the add-on is placed");
     assert_eq!(f.manager.lead_of(buffer.id()), None);
     assert_eq!(f.manager.lead_of(buffer.id()), None);
@@ -63,7 +70,7 @@ fn assert_add_on_only(f: &Fixture, buffer: &Buffer, css_root: &Path, proj: &Path
     assert_eq!(
         route(f.manager.route_servers(buffer.id())),
         [
-            ("css".to_owned(), css_root.to_owned(), false, None),
+            ("css".to_owned(), css_root.to_owned(), false, failed),
             ("vars".to_owned(), proj.to_owned(), true, Some(vars)),
         ]
     );
@@ -82,7 +89,7 @@ fn untrusted_primary_still_places_trusted_add_on() {
     let mut buffer = Buffer::new("a {}\n");
     assert_eq!(f.open_at(None, &mut buffer, &path, CSS), None);
     f.wait_synced("vars", &uri, &buffer);
-    assert_add_on_only(&f, &buffer, path.parent().unwrap(), &proj);
+    assert_add_on_only(&f, &buffer, path.parent().unwrap(), &proj, None);
     assert_eq!(f.fake("css").launches(), 0);
     assert_eq!(f.manager.status_at("css", path.parent().unwrap()), None);
     assert_eq!(
@@ -130,7 +137,8 @@ fn missing_primary_still_places_add_on() {
     f.manager.register_spec(vars_spec());
 
     let mut buffer = Buffer::new("a {}\n");
-    f.open_at(None, &mut buffer, &path, CSS);
+    let css = f.open_at(None, &mut buffer, &path, CSS);
+    assert!(css.is_some());
     f.wait_synced("vars", &uri, &buffer);
     let css_root = path.parent().unwrap();
     super::super::wait_until("the primary to stop", || {
@@ -140,9 +148,9 @@ fn missing_primary_still_places_add_on() {
         )
     });
     super::super::wait_until("the primary to hand the document back", || {
-        f.manager.route_servers(buffer.id())[0].placed.is_none()
+        f.manager.lead_of(buffer.id()).is_none()
     });
-    assert_add_on_only(&f, &buffer, css_root, &proj);
+    assert_add_on_only(&f, &buffer, css_root, &proj, css);
     f.edit(&mut buffer, "x");
     f.wait_synced("vars", &uri, &buffer);
 }
@@ -179,7 +187,7 @@ fn crashed_out_primary_still_places_add_on() {
     super::super::wait_until("the primary to hand the document back", || {
         f.manager.lead_of(buffer.id()).is_none()
     });
-    assert_add_on_only(&f, &buffer, path.parent().unwrap(), &proj);
+    assert_add_on_only(&f, &buffer, path.parent().unwrap(), &proj, None);
 
     // Nothing starts it again, and the add-on syncs on.
     f.edit(&mut buffer, "x");

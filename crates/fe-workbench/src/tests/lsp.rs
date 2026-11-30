@@ -23,7 +23,8 @@ use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_config::{Settings, SettingsEvent};
 use fe_gpui::{EditorView, commands::RunCommand};
 use fe_lsp::{
-    ExitInfo, LaunchCancel, ManualClock, ServerIo, ServerLauncher, ServerProcess, ServerSpec,
+    ExitInfo, LaunchCancel, LspEvent, ManualClock, ServerIo, ServerLauncher, ServerProcess,
+    ServerSpec,
     fake::{FakeLauncher, FakeServer, OnExit, Record, Script},
 };
 use gpui::{Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
@@ -549,9 +550,10 @@ impl Lsp {
         self.hold.release_one();
     }
 
-    /// Draws until `done` holds. Panics after 60 s, naming `what`: a fake
-    /// server round trip can outlast 10 s on a loaded machine, and a real
-    /// hang still fails within the bound.
+    /// Draws until `done` holds. Panics after 60 s, naming `what` and where
+    /// the status item's server stands ([`Self::standing`]): a fake server
+    /// round trip can outlast 10 s on a loaded machine, and a real hang
+    /// still fails within the bound.
     pub(crate) fn until(&mut self, what: &str, done: impl Fn(&mut Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -559,9 +561,45 @@ impl Lsp {
             if done(self) {
                 return;
             }
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; {}",
+                self.standing()
+            );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// What a timed-out wait saw last: the status item's text; the active
+    /// buffer's server (`Some(None)`: opened on the manager, its lead
+    /// placed on none); the Python fake's launches, which count none
+    /// refused as missing; the launch hold (held, a launch waiting,
+    /// releases unused); the Python server in the settings last handed to
+    /// the manager; and the statuses delivered.
+    fn standing(&mut self) -> String {
+        let item = self.item();
+        let server = self.active_server();
+        let hold = *self.hold.state.lock().unwrap();
+        let (handed, delivered) = self
+            .workbench
+            .read_with(&self.cx, |w, _| (w.lsp_handed(), w.lsp_delivered()));
+        let statuses: Vec<_> = delivered
+            .into_iter()
+            .filter_map(|(_, event, _)| match event {
+                LspEvent::Status {
+                    server,
+                    name,
+                    status,
+                } => Some((server, name, status)),
+                _ => None,
+            })
+            .collect();
+        format!(
+            "the item last read {item:?}; active server {server:?}; python launches {}; \
+             launch hold {hold:?}; handed python_server {:?}; statuses {statuses:?}",
+            self.python.launches(),
+            handed.map(|settings| settings.python_server),
+        )
     }
 
     /// The notifications named `method` that launch `launch` got for

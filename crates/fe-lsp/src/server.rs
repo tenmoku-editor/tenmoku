@@ -50,7 +50,7 @@
 use kiln_l10n::tr;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -254,14 +254,20 @@ pub(crate) struct Places {
     /// drained. One no server lists keeps its opening here under the empty
     /// name, with no place, so its subscription is still drained.
     pub(crate) lot: HashMap<Key, Opening>,
+    /// The instances whose launch failed, noted before they hand anything
+    /// back ([`Places::waiting_after`]).
+    pub(crate) failed: HashSet<ServerId>,
 }
 
 #[derive(Clone)]
 pub(crate) enum Place {
     /// Synced to this server, or on its way there.
     Server(ServerId, mpsc::UnboundedSender<Command>),
-    /// Waiting in the lot, or on its way there.
-    Waiting,
+    /// Waiting in the lot, or on its way there: with the instance it was
+    /// on, if it waits because that one's launch failed. A host may read
+    /// where the document went only after that, and still has to find the
+    /// server whose status says why.
+    Waiting(Option<ServerId>),
 }
 
 impl Places {
@@ -279,22 +285,27 @@ impl Places {
             }
             opening.catch_up();
             let key = (opening.buffer, name.to_owned());
-            let opening = match self.places.get(&key) {
+            let (opening, place) = match self.places.get(&key) {
                 None => continue,
-                Some(Place::Waiting) => opening,
-                Some(Place::Server(_, commands)) => {
+                Some(&Place::Waiting(failed)) => (opening, Place::Waiting(failed)),
+                Some(Place::Server(server, commands)) => {
                     match commands.unbounded_send(Command::Open(Box::new(opening))) {
                         Ok(()) => continue,
                         Err(err) => match err.into_inner() {
-                            Command::Open(opening) => *opening,
+                            Command::Open(opening) => (*opening, self.waiting_after(*server)),
                             _ => continue,
                         },
                     }
                 }
             };
-            self.places.insert(key.clone(), Place::Waiting);
+            self.places.insert(key.clone(), place);
             self.lot.insert(key, opening);
         }
+    }
+
+    /// The place of a document that waits now that `server` has gone.
+    pub(crate) fn waiting_after(&self, server: ServerId) -> Place {
+        Place::Waiting(self.failed.contains(&server).then_some(server))
     }
 }
 
@@ -491,6 +502,7 @@ impl Server {
         let folder = match workspace_folder(&self.root) {
             Ok(folder) => folder,
             Err(err) => {
+                self.routes.lock().failed.insert(self.id);
                 carry.hand_over();
                 return status.send(ServerStatus::Stopped(Some(err)));
             }
@@ -556,6 +568,8 @@ impl Server {
                 // Not a crash (§3.5), even on a restart: nothing ran, and
                 // trying again is for the user (`lsp.restart`).
                 Err(err) => {
+                    // Noted first: the places handed back go on naming it.
+                    self.routes.lock().failed.insert(self.id);
                     carry.hand_over();
                     let why = launch_error(&self.spec, &err);
                     return status.send(ServerStatus::Stopped(Some(why)));

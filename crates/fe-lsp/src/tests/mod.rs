@@ -29,6 +29,7 @@ mod readiness;
 mod registration;
 mod registry;
 mod restart;
+mod route_after_failed_launch;
 mod router;
 mod status;
 mod stderr_errors;

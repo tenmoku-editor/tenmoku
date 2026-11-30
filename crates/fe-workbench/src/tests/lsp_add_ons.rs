@@ -500,9 +500,9 @@ fn primary_that_cannot_start_keeps_path_owner_with_served_add_on(cx: &mut TestAp
     assert!(served, "the add-on serves it");
     assert_eq!(lead, None, "the primary never started");
     assert_eq!(servers.len(), 1);
-    // The configured lead comes first, by name and root, with no instance
-    // now: the workbench's route keeps the one a failed launch had for a
-    // moment, so the manager's is asked.
+    // The configured lead comes first, by name and root, naming the
+    // instance whose launch failed, in the manager's route as in the
+    // workbench's.
     let route = s
         .workbench
         .read_with(&s.cx, |w, _| w.lsp.route(buffer).to_vec());
@@ -518,7 +518,7 @@ fn primary_that_cannot_start_keeps_path_owner_with_served_add_on(cx: &mut TestAp
     });
     assert_eq!(
         placed,
-        [(PRIMARY.to_owned(), false), (ADD_ON.to_owned(), true)]
+        [(PRIMARY.to_owned(), true), (ADD_ON.to_owned(), true)]
     );
     let lead = s.workbench.read_with(&s.cx, |w, _| {
         w.lsp.lead(buffer).map(|lead| lead.name.clone())

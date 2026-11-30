@@ -497,7 +497,8 @@ pub struct RouteServer {
     pub root: PathBuf,
     /// Whether its spec is an add-on.
     pub add_on: bool,
-    /// The instance the document is placed on now, if any.
+    /// The instance the document is placed on now, if any, or, while it
+    /// waits because that one's launch failed, that one.
     pub placed: Option<ServerId>,
 }
 
@@ -745,10 +746,11 @@ impl LspManager {
     }
 
     /// `buffer`'s configured servers: the lead first, placed or not, then
-    /// its add-ons, each by name and root with the instance it's placed on.
-    /// Configured identity, apart from live ids, for status, restart and the
-    /// log. Empty for a document no server lists; one opened with
-    /// [`open_on`](Self::open_on) has the server it's on.
+    /// its add-ons, each by name and root with its instance
+    /// ([`RouteServer::placed`]). Configured identity, apart from live ids,
+    /// for status, restart and the log. Empty for a document no server
+    /// lists; one opened with [`open_on`](Self::open_on) has the server it's
+    /// on.
     pub fn route_servers(&self, buffer: BufferId) -> Vec<RouteServer> {
         let Some(placed) = self.documents.get(&buffer) else {
             return Vec::new();
@@ -775,7 +777,8 @@ impl LspManager {
                 add_on: at > 0 || !route.primary,
                 placed: match routes.places.get(&(buffer, name.clone())) {
                     Some(Place::Server(server, _)) => Some(*server),
-                    _ => None,
+                    Some(Place::Waiting(failed)) => *failed,
+                    None => None,
                 },
             })
             .collect()
@@ -812,7 +815,7 @@ impl LspManager {
     fn placed_on(&self, buffer: BufferId, name: &str) -> Option<ServerId> {
         match self.routes.lock().places.get(&(buffer, name.to_owned()))? {
             Place::Server(server, _) => Some(*server),
-            Place::Waiting => None,
+            Place::Waiting(_) => None,
         }
     }
 
@@ -901,12 +904,16 @@ impl LspManager {
         });
         // Only the (document, server) places on those wait: the documents'
         // other servers keep them.
-        for place in self.routes.lock().places.values_mut() {
-            if let Place::Server(server, _) = place
-                && gone.contains(server)
-            {
-                *place = Place::Waiting;
-            }
+        let mut routes = self.routes.lock();
+        let left: Vec<_> = (routes.places.iter())
+            .filter_map(|(key, place)| match place {
+                Place::Server(server, _) if gone.contains(server) => Some((key.clone(), *server)),
+                _ => None,
+            })
+            .collect();
+        for (key, server) in left {
+            let place = routes.waiting_after(server);
+            routes.places.insert(key, place);
         }
     }
 
@@ -1623,7 +1630,7 @@ impl LspManager {
         specs: &[ServerSpec],
     ) -> (Option<ServerId>, Place) {
         if !self.holds_path(buffer) {
-            return (None, Place::Waiting);
+            return (None, Place::Waiting(None));
         }
         self.target(buffer, name, specs)
             // A server has one document per URI, however documents came to
@@ -1635,7 +1642,7 @@ impl LspManager {
                 let commands = self.servers.get(&server)?.commands.clone();
                 Some((Some(server), Place::Server(server, commands)))
             })
-            .unwrap_or((None, Place::Waiting))
+            .unwrap_or((None, Place::Waiting(None)))
     }
 
     /// Whether routed `buffer` holds its path for its lead (§4). One with
@@ -1818,7 +1825,9 @@ impl LspManager {
                 continue;
             };
             let mut routes = self.routes.lock();
-            routes.places.insert((buffer, name.clone()), Place::Waiting);
+            routes
+                .places
+                .insert((buffer, name.clone()), Place::Waiting(None));
             routes.lot.insert((buffer, name.clone()), opening);
         }
         for name in before.iter().filter(|name| !after.contains(name)) {
@@ -1841,8 +1850,13 @@ impl LspManager {
         let parked = match (keep, &placed) {
             (true, Some(Place::Server(..))) => {
                 let fresh = self.opening(buffer);
-                routes.places.insert(key.clone(), Place::Waiting);
+                routes.places.insert(key.clone(), Place::Waiting(None));
                 fresh.and_then(|fresh| routes.lot.insert(key, fresh))
+            }
+            // It no longer waits because of an instance that failed.
+            (true, Some(Place::Waiting(Some(_)))) => {
+                routes.places.insert(key, Place::Waiting(None));
+                None
             }
             (true, _) => None,
             (false, _) => {
@@ -1912,7 +1926,7 @@ impl LspManager {
             }
         }
         for buffer in lost {
-            for (name, _) in self.placements(buffer) {
+            for name in self.route(buffer).map(Route::names).unwrap_or_default() {
                 self.release(buffer, &name, true);
             }
         }
