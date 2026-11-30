@@ -794,25 +794,27 @@ fn the_test_platform_detects_nothing_off_the_executor(cx: &mut TestAppContext) {
     assert!(found.is_empty(), "only what the test lands: {found:?}");
 }
 
-/// As [`opened`], but the folder is an ssh location: a remote window,
+/// The project's folder on the remote window's host: a POSIX path on every
+/// OS, nowhere on this machine.
+const REMOTE_ROOT: &str = "/tenmoku-remote-test-host/home/me/app";
+
+/// A workbench on [`REMOTE_ROOT`] at the ssh host `neon`: a remote window,
 /// whose sessions run on the host (through this machine's pty host here,
-/// though the sessions are fakes and open none).
+/// though the sessions are fakes and open none). Focused, with detection
+/// not run. The temporary folder is this machine's, for a user profile's.
 fn opened_remote(
     cx: &mut TestAppContext,
 ) -> (Entity<Workbench>, &mut VisualTestContext, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let root = dunce::canonicalize(dir.path()).unwrap();
-    let path = root.join("a.rs");
-    fs::write(&path, "fn a() {}\n").unwrap();
-    let location = format!("ssh://neon{}", root.display());
+    let location = format!("ssh://neon{REMOTE_ROOT}");
     let location = fe_config::recent::ProjectLocation::parse(&location).unwrap();
     cx.update(|cx| {
         fe_gpui::init(cx);
         crate::init(cx);
     });
     let launch = Launch {
-        root: Some(root),
-        file: Some((path, Some(Buffer::new("fn a() {}\n").into()))),
+        root: Some(std::path::PathBuf::from(REMOTE_ROOT)),
+        file: None,
     };
     let (workbench, cx) = cx.add_window_view(move |window, cx| {
         let theme = fe_gpui::EditorTheme::default_dark(cx);
@@ -835,6 +837,12 @@ const REMOTE: &str = "Terminal profiles aren't available in remote windows";
 #[gpui::test]
 fn a_remote_window_has_no_profiles_and_runs_the_hosts_login_shell(cx: &mut TestAppContext) {
     let (workbench, cx, dir) = opened_remote(cx);
+    // This machine's file host can't open the host's folder, and says so,
+    // whenever it gets there: the terminal's toasts are the others.
+    let terminal_toasts = |workbench: &Entity<Workbench>, cx: &mut VisualTestContext| {
+        let shown = toasts(workbench, cx).into_iter();
+        (shown.filter(|toast| !toast.starts_with("Can't open folder"))).collect::<Vec<_>>()
+    };
     // This machine's programs, which aren't the host's to run: a default
     // profile, the user's own, and what detection would find here.
     set_settings(
@@ -856,8 +864,11 @@ fn a_remote_window_has_no_profiles_and_runs_the_hosts_login_shell(cx: &mut TestA
     toggle(cx);
     assert_eq!(started(&workbench, cx).len(), 1);
     assert_eq!(started_last(&workbench, cx).shell, None);
+    // In the project's folder on the host, which this machine hasn't.
+    let cwd = started_last(&workbench, cx).cwd;
+    assert_eq!(cwd, std::path::Path::new(REMOTE_ROOT));
     assert_eq!(labels(&workbench, cx), ["Terminal 1"]);
-    assert!(toasts(&workbench, cx).is_empty());
+    assert_eq!(terminal_toasts(&workbench, cx), Vec::<String>::new());
     // No caret in the dock strip, nor in the panel's own with two sessions.
     assert!(cx.debug_bounds(CARET).is_none(), "the dock strip's caret");
     run("terminal.new", cx);
@@ -873,7 +884,7 @@ fn a_remote_window_has_no_profiles_and_runs_the_hosts_login_shell(cx: &mut TestA
         serde_json::json!({ "profile": "Dev" }),
         cx,
     );
-    assert_eq!(toasts(&workbench, cx), [REMOTE]);
+    assert_eq!(terminal_toasts(&workbench, cx), [REMOTE]);
     run("terminal.new_with_profile", cx);
     let asking = workbench.read_with(cx, |workbench, _| workbench.palette);
     assert_eq!(asking, None, "no picker");
