@@ -33,3 +33,17 @@ Fix (test only, crates/fe-workbench/src/terminal_lane_tests.rs):
 - macOS and Linux runs unchanged.
 
 If the screen shows the line arriving after `ready` and still no answer, or typed keys lost after the shell is reading, stop and report it for a bugfix card (a fresh Windows terminal dropping keys would be a production bug).
+
+## Implementation notes
+
+- Both waits (`ready`, then `got:hello`) reuse `until_tabs`
+  (`terminal_tabs_tests.rs`) unchanged, passing the screen's lines as its
+  "tabs": 20 s each, and the timeout prints the screen. `type_in` and `screen`
+  are reused as they were.
+- The earlier spinner wait is unchanged (5 s, no screen text); it passed in the
+  run that failed.
+- Because the line is retyped, a passing run doesn't show whether an earlier
+  line was lost after `ready`. The cause of the one Windows failure is still
+  unconfirmed.
+- The `std::time` import also shortens two paths in the agent-terminal test;
+  its behaviour is the same.
