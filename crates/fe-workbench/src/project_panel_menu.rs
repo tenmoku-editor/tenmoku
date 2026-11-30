@@ -15,7 +15,9 @@
 //! and offers New File, New Folder | Paste | Refresh, each acting on the
 //! root. Items that would do nothing now are left out, not disabled: Paste
 //! with nothing cut or copied, or with a cut entry that would land where it
-//! is.
+//! is. An open menu follows: Paste goes once what it would paste is gone, and
+//! comes once a cut's paste no longer waits. The highlight stays on its item,
+//! or goes with it.
 //!
 //! The menu is drawn where it was asked for, over the window. A click
 //! outside it, Escape, focus leaving the panel, a refresh or its row going
@@ -160,7 +162,9 @@ impl MenuItem {
 pub(super) struct TreeMenu {
     /// The row it's for; `None` for the empty space.
     target: Option<NodeId>,
-    /// Its items; `None` is a separator.
+    /// Every item its row can have; `None` is a separator.
+    items: Vec<Option<MenuItem>>,
+    /// Those it offers now ([`offered`]).
     entries: Vec<Option<MenuItem>>,
     /// The menu drawn for them, whose highlight Up and Down move, or the
     /// pointer does, and Enter chooses: none until either does.
@@ -218,6 +222,11 @@ fn kept(items: &[Option<MenuItem>], keep: impl Fn(MenuItem) -> bool) -> Vec<Opti
     entries
 }
 
+/// `items` as a menu offers them: all, but Paste only if `can_paste`.
+fn offered(items: &[Option<MenuItem>], can_paste: bool) -> Vec<Option<MenuItem>> {
+    kept(items, |item| item != Paste || can_paste)
+}
+
 impl ProjectPanel {
     /// A right click at `position` on row `id`, or with `None` on the
     /// empty space below the rows: selects it (or nothing) and opens its
@@ -248,8 +257,7 @@ impl ProjectPanel {
         if let Some(ix) = self.selected_index() {
             self.selected_hint = ix;
         }
-        let can_paste = self.can_paste();
-        let entries = kept(&items, |item| item != Paste || can_paste);
+        let entries = offered(&items, self.can_paste(id));
         self.new_menu = None;
         window.focus(&self.focus, cx);
         let focus_out = cx.on_focus_out(&self.focus, window, |panel, _, _, cx| {
@@ -258,6 +266,7 @@ impl ProjectPanel {
         let menu = PopupMenu::new(menu_entries(&entries, cx));
         self.menu = Some(TreeMenu {
             target: id,
+            items,
             entries,
             menu,
             position,
@@ -273,6 +282,30 @@ impl ProjectPanel {
         if self.new_menu.take().is_some() || tree {
             cx.notify();
         }
+    }
+
+    /// Brings the open menu's Paste up to date with what a paste on its row
+    /// would do now: for when the entries to paste, or a cut's wait,
+    /// change. The highlight stays on its item; one whose item goes is
+    /// cleared, so Enter never chooses its neighbour.
+    pub(super) fn update_menu_paste(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.menu.as_ref().map(|menu| menu.target) else {
+            return;
+        };
+        let can_paste = self.can_paste(target);
+        let Some(menu) = &mut self.menu else {
+            return;
+        };
+        let entries = offered(&menu.items, can_paste);
+        if entries == menu.entries {
+            return;
+        }
+        let highlighted = (menu.menu.highlighted()).and_then(|ix| *menu.entries.get(ix)?);
+        menu.menu.set_entries(menu_entries(&entries, cx));
+        let ix = highlighted.and_then(|item| entries.iter().position(|&e| e == Some(item)));
+        menu.menu.set_highlighted(ix);
+        menu.entries = entries;
+        cx.notify();
     }
 
     /// Closes the open menu if the row it's for is gone from the tree.

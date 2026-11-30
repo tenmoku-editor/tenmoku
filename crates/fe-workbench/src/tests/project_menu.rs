@@ -477,3 +477,55 @@ fn arrows_and_enter_choose_an_item(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(highlighted(cx), Some("project_panel.duplicate"));
 }
+
+/// Removes `name`, in the project's root, behind the panel's back, and
+/// tells it as the watcher would.
+fn remove_outside(panel: &Entity<ProjectPanel>, name: &str, cx: &mut VisualTestContext) {
+    let path = panel.read_with(cx, |panel, _| panel.tree().unwrap().root_path().join(name));
+    fs::remove_file(&path).unwrap();
+    panel.update(cx, |panel, cx| {
+        panel.apply_fs_changes(&[fe_project::FsChange::Path(path)], cx)
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn open_menu_drops_paste_once_what_it_would_paste_is_gone(cx: &mut TestAppContext) {
+    let (dir, _workbench, panel, cx) = workbench(cx, false);
+    let highlighted =
+        |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.menu_highlighted());
+    // Each round: what's highlighted when the copied file goes, and what
+    // is after.
+    for (item, after) in [
+        ("Copy Path", Some("project_panel.copy_path")),
+        ("Paste", None),
+    ] {
+        fs::write(dir.path().join("a.txt"), "").unwrap();
+        right_click_at(empty_space(&panel, cx), cx);
+        choose("Refresh", cx);
+        right_click(&panel, "a.txt", cx);
+        choose("Copy", cx);
+        right_click(&panel, "src", cx);
+        let bounds = cx.debug_bounds(match item {
+            "Paste" => "menu-item:Paste",
+            _ => "menu-item:Copy Path",
+        });
+        cx.simulate_mouse_move(bounds.expect("drawn").center(), None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(highlighted(cx).is_some(), "{item} is highlighted");
+
+        remove_outside(&panel, "a.txt", cx);
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.clipboard_entry()),
+            None
+        );
+        assert_eq!(
+            menu(&panel, cx).as_deref(),
+            Some(&FOLDER_MENU[..]),
+            "the menu stays, without Paste"
+        );
+        assert_eq!(highlighted(cx), after, "{item} was highlighted");
+        assert!(cx.debug_bounds("menu-item:Paste").is_none(), "not drawn");
+        press("escape", cx);
+    }
+}

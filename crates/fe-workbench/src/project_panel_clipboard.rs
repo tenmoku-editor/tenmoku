@@ -216,7 +216,8 @@ impl ProjectPanel {
             ClipKind::Copy => &sources,
             ClipKind::Cut => &[],
         };
-        let Some(dir) = self.paste_folder(beside) else {
+        let selected = self.selected_index().and(self.selected);
+        let Some(dir) = self.paste_folder(selected, beside) else {
             return;
         };
         let (into_itself, sources): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -298,13 +299,11 @@ impl ProjectPanel {
         self.paste_into(kind, MoveOf::Drop, sources, several, dir, root, window, cx);
     }
 
-    /// The folder a paste goes in: the selected one, unless that's one of
-    /// `beside`, or the selected entry's folder, or the root with no row
-    /// selected.
-    fn paste_folder(&self, beside: &[PathBuf]) -> Option<PathBuf> {
+    /// The folder a paste on `row` goes in: it, unless it's one of
+    /// `beside`, or its folder if it's no folder, or the root with no row.
+    fn paste_folder(&self, row: Option<NodeId>, beside: &[PathBuf]) -> Option<PathBuf> {
         let tree = self.tree()?;
-        let selected = self.selected_index().and(self.selected);
-        let Some(id) = selected else {
+        let Some(id) = row else {
             return Some(tree.root_path().to_owned());
         };
         let path = tree.path(id)?;
@@ -506,6 +505,7 @@ impl ProjectPanel {
                 .update_in(cx, |panel, window, cx| {
                     panel.clipboard.moving = false;
                     panel.move_now(moving, edits, window, cx);
+                    panel.update_menu_paste(cx);
                 })
                 .ok();
         })
@@ -583,6 +583,7 @@ impl ProjectPanel {
                 .update_in(cx, |panel, window, cx| {
                     panel.clipboard.moving = false;
                     panel.move_each(moves, edits, failures, window, cx);
+                    panel.update_menu_paste(cx);
                 })
                 .ok();
         })
@@ -886,11 +887,11 @@ impl ProjectPanel {
         self.clipboard.moving
     }
 
-    /// Whether a paste now, on the selected row (or the root with none),
-    /// would do anything: there's an entry to paste, no cut's paste waits,
+    /// Whether a paste now, on `row` (or the root with none), would do
+    /// anything: there's an entry to paste, no cut's paste waits,
     /// and a cut entry wouldn't all land where they are. For the tree's
     /// menu, which leaves out Paste otherwise.
-    pub(super) fn can_paste(&self) -> bool {
+    pub(super) fn can_paste(&self, row: Option<NodeId>) -> bool {
         let Some(clip) = &self.clipboard.item else {
             return false;
         };
@@ -903,7 +904,7 @@ impl ProjectPanel {
         match clip.kind {
             ClipKind::Copy => true,
             ClipKind::Cut => {
-                let Some(dir) = self.paste_folder(&[]) else {
+                let Some(dir) = self.paste_folder(row, &[]) else {
                     return false;
                 };
                 (clip.rels.iter()).any(|rel| tree.root_path().join(rel).parent() != Some(&dir))
@@ -989,6 +990,7 @@ impl ProjectPanel {
         if item.rels.is_empty() {
             self.clipboard.item = None;
         }
+        self.update_menu_paste(cx);
         cx.notify();
     }
 }
