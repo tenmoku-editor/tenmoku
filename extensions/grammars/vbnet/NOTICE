@@ -1,0 +1,18 @@
+tree-sitter-vbnet is written from scratch. Its grammar, scanner, queries, and
+corpus tests do not derive from another grammar.
+
+The whole-file test fixtures in test/fixtures/ are unmodified copies of code
+from MIT-licensed repositories:
+
+- dotnet/samples (https://github.com/dotnet/samples), copyright (c) Microsoft
+  Corporation, code licensed under the MIT License in that repository's
+  LICENSE-CODE file.
+- dotnet/docs (https://github.com/dotnet/docs), copyright (c) Microsoft
+  Corporation, code samples licensed under the MIT License in that
+  repository's LICENSE-CODE file.
+- dotnet/roslyn (https://github.com/dotnet/roslyn), copyright (c) .NET
+  Foundation and Contributors, licensed under the MIT License in that
+  repository's License.txt file.
+
+test/fixtures/README.md lists the source path of each fixture. The fixtures are
+test data only; they are not part of the published crate or npm package.

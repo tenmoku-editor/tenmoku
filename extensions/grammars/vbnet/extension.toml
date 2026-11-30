@@ -1,0 +1,16 @@
+id = "tenmoku.grammar_vbnet"
+name = "Visual Basic .NET syntax"
+version = "1.0.0"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "vbnet"
+wasm = "tree-sitter-vbnet.wasm"
+extensions = ["vb"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+line_comment = "'"
+earlier_patterns_win = true
