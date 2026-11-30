@@ -245,7 +245,7 @@ impl Forwards {
         {
             return Ok(l.forward.clone());
         }
-        let listener = self.shared.listen(spec, ForwardSource::Added)?;
+        let listener = self.shared.listen(spec, ForwardSource::Added, &[])?;
         let forward = listener.forward.clone();
         st.listeners.push(listener);
         Ok(forward)
@@ -351,27 +351,52 @@ impl Shared {
             return;
         }
         st.unbound.clear();
-        for spec in st.settings.clone() {
+        // A setting naming a local port other than the host's binds before
+        // those that scan upward from the same port, so a fallback never
+        // takes a port another setting names; the order reported stays the
+        // settings'.
+        let settings = st.settings.clone();
+        let mut order: Vec<usize> = (0..settings.len()).collect();
+        order.sort_by_key(|&i| settings[i].local == settings[i].host);
+        let mut bound: Vec<(usize, Result<Listener, Unbound>)> = Vec::new();
+        for i in order {
+            let spec = settings[i];
             if st
                 .listeners
                 .iter()
                 .any(|l| l.forward.host_port == spec.host)
+                || bound
+                    .iter()
+                    .any(|(_, r)| r.as_ref().is_ok_and(|l| l.forward.host_port == spec.host))
             {
                 continue;
             }
-            match self.listen(spec, ForwardSource::Settings) {
-                Ok(listener) => st.listeners.push(listener),
-                Err(e) => st.unbound.push(Unbound {
+            let avoid: Vec<u16> = (settings.iter().enumerate())
+                .filter(|&(j, other)| j != i && other.host != spec.host)
+                .map(|(_, other)| other.local)
+                .collect();
+            let result = self
+                .listen(spec, ForwardSource::Settings, &avoid)
+                .map_err(|e| Unbound {
                     spec,
                     error: e.to_string(),
-                }),
+                });
+            bound.push((i, result));
+        }
+        bound.sort_by_key(|(i, _)| *i);
+        for (_, result) in bound {
+            match result {
+                Ok(listener) => st.listeners.push(listener),
+                Err(unbound) => st.unbound.push(unbound),
             }
         }
     }
 
     /// Listens for `spec` and starts accepting.
-    fn listen(&self, spec: PortSpec, source: ForwardSource) -> io::Result<Listener> {
-        let listener = bind_from(spec.local)?;
+    ///
+    /// A fallback scan passes over the `avoid` ports, those other settings ask for.
+    fn listen(&self, spec: PortSpec, source: ForwardSource, avoid: &[u16]) -> io::Result<Listener> {
+        let listener = bind_from(spec.local, avoid)?;
         let local = listener.local_addr()?;
         #[cfg(target_os = "linux")]
         let socket = TcpStream::from(std::os::fd::OwnedFd::from(listener.try_clone()?));
@@ -572,10 +597,10 @@ fn is_transient(e: &io::Error) -> bool {
 }
 
 /// A listener on `127.0.0.1` at `port` if it's free, else at the next free
-/// port, up to 65535.
-fn bind_from(port: u16) -> io::Result<TcpListener> {
+/// port, up to 65535, passing over the ports in `avoid`.
+fn bind_from(port: u16, avoid: &[u16]) -> io::Result<TcpListener> {
     for p in port..=u16::MAX {
-        if held(p) {
+        if held(p) || (p != port && avoid.contains(&p)) {
             continue;
         }
         match TcpListener::bind((Ipv4Addr::LOCALHOST, p)) {

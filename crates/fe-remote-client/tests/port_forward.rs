@@ -778,3 +778,78 @@ fn an_error_from_the_host_ends_a_connection_short_of_credit() {
     eventually("the relay ends", || forwards.connections(9).is_empty());
     assert_eq!(last_word(&mut host), Status::Cancelled);
 }
+
+/// A listener on a port, and the port above it, free now.
+fn adjacent_pair() -> (TcpListener, u16) {
+    loop {
+        let low = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = low.local_addr().unwrap().port();
+        if port < u16::MAX && TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
+            return (low, port + 1);
+        }
+    }
+}
+
+#[test]
+fn fallback_never_takes_an_explicit_ports_neighbour() {
+    for same_first in [true, false] {
+        let s = served();
+        let conn = Conn::new(s.connection);
+        let (_mapped_app, mapped) = host_app();
+        // `low` holds the port the first setting asks for, so it falls back
+        // to the next one, which the other setting names.
+        let (low, local) = adjacent_pair();
+        let same = local - 1;
+        let named: PortSpec = format!("{mapped}:{local}").parse().unwrap();
+        let settings = if same_first {
+            vec![PortSpec::same(same), named]
+        } else {
+            vec![named, PortSpec::same(same)]
+        };
+        let forwards = Forwards::new(conn, settings.clone());
+        let list = forwards.list();
+        assert_eq!(list.len(), 2, "{:?}", forwards.unbound());
+        let hosts: Vec<u16> = list.iter().map(|f| f.host_port).collect();
+        assert_eq!(hosts, settings.iter().map(|p| p.host).collect::<Vec<_>>());
+        let got = list.iter().find(|f| f.host_port == mapped).unwrap();
+        assert_eq!(got.local.port(), local);
+        drop(low);
+    }
+}
+
+#[test]
+fn two_mapped_settings_keep_each_others_ports_in_either_order() {
+    for first in [true, false] {
+        let s = served();
+        let conn = Conn::new(s.connection);
+        let (_a_app, a) = host_app();
+        let (_b_app, b) = host_app();
+        let (low, upper) = adjacent_pair();
+        let lower = upper - 1;
+        let held: PortSpec = format!("{a}:{lower}").parse().unwrap();
+        let wanted: PortSpec = format!("{b}:{upper}").parse().unwrap();
+        let settings = if first {
+            vec![held, wanted]
+        } else {
+            vec![wanted, held]
+        };
+        let forwards = Forwards::new(conn, settings);
+        let list = forwards.list();
+        assert_eq!(list.len(), 2, "{:?}", forwards.unbound());
+        let got = list.iter().find(|f| f.host_port == b).unwrap();
+        assert_eq!(got.local.port(), upper);
+        drop(low);
+    }
+}
+
+#[test]
+fn a_host_named_twice_in_the_settings_has_one_listener() {
+    let s = served();
+    let conn = Conn::new(s.connection);
+    let (_app, host) = host_app();
+    let settings = vec![mapped(host), mapped(host)];
+    let forwards = Forwards::new(conn, settings);
+    assert_eq!(forwards.list().len(), 1, "{:?}", forwards.unbound());
+    assert!(forwards.stop(host));
+    assert_eq!(forwards.list(), []);
+}
