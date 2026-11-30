@@ -32,8 +32,9 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     fs, io,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -754,6 +755,36 @@ fn copy_tree(root: &Path, src: &Path, dst: &Path, rel: &Path) -> io::Result<()> 
     Ok(())
 }
 
+/// A part of a path as [`within`] compares it.
+#[derive(PartialEq)]
+enum Part<'a> {
+    Drive(u8),
+    Share(&'a OsStr, &'a OsStr),
+    Other(Component<'a>),
+}
+
+fn part(component: Component<'_>) -> Part<'_> {
+    let Component::Prefix(prefix) = component else {
+        return Part::Other(component);
+    };
+    match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Part::Drive(drive),
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            Part::Share(server, share)
+        }
+        Prefix::Verbatim(_) | Prefix::DeviceNS(_) => Part::Other(component),
+    }
+}
+
+/// [`Path::starts_with`], with `C:` the same as `\\?\C:`, and so a share:
+/// Windows' `read_link` and `canonicalize` keep that on a path too long to do
+/// without it, so one side may have it and the other not.
+fn within(path: &Path, base: &Path) -> bool {
+    let mut parts = path.components().map(part);
+    base.components()
+        .all(|component| parts.next() == Some(part(component)))
+}
+
 /// Whether the symlink at `rel` (under `root`) pointing at `target` leaves
 /// the package: an absolute target in `root`, or a relative one climbing out
 /// of it. One to an absolute path elsewhere doesn't reach package files.
@@ -762,7 +793,7 @@ fn reaches_out(root: &Path, rel: &Path, target: &Path) -> bool {
         let canonical = dunce::canonicalize(target).ok();
         // Into the live directory, or to a directory holding it (a path
         // through that reaches it).
-        let reaches = |path: &Path| path.starts_with(root) || root.starts_with(path);
+        let reaches = |path: &Path| within(path, root) || within(root, path);
         return reaches(target) || canonical.is_some_and(|path| reaches(&path));
     }
     let mut depth = rel.components().count().saturating_sub(1) as i64;
@@ -882,7 +913,7 @@ pub(crate) fn link_escapes(root: &Path, live: &Path, dir: &Path, target: &Path) 
         return true;
     };
     if target.is_absolute() {
-        end.starts_with(live) || live.starts_with(&end)
+        within(&end, live) || within(live, &end)
     } else {
         through_absolute || !end.starts_with(root)
     }
@@ -1078,6 +1109,10 @@ mod windows_tests {
         ));
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "lsp_consent_snapshot_windows_tests.rs"]
+mod windows_fs_tests;
 
 /// Publishing racing a check of the same snapshot, and the causes of
 /// failures to take a lock or walk a staged copy (T2083).
