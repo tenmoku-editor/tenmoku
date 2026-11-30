@@ -161,9 +161,12 @@
 (enum_value) @constant
 
 ; Account({balance: 0}): a struct constructor call, after the call patterns.
+; Named arguments alone also appear in ordinary calls (set({key: 1})), so only
+; a capitalized callee (the struct naming convention) is treated as a type.
 (call_expression
   function: (expression (identifier) @type)
-  (call_argument (call_struct_argument)))
+  (call_argument (call_struct_argument))
+  (#match? @type "^[A-Z]"))
 
 ; Keywords
 [

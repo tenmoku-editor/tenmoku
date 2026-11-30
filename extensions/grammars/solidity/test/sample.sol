@@ -55,9 +55,12 @@ contract Vault is Owned, IVault {
     constructor(IERC20 token_) {
         token = token_;
         accounts[msg.sender] = Account({balance: 0, frozen: false});
+        setAccount({who: msg.sender, open: true});
     }
 
     receive() external payable {}
+
+    function setAccount(address who, bool open) internal {}
 
     function deposit(uint256 amount) external override {
         Account storage acct = accounts[msg.sender];
