@@ -1639,6 +1639,7 @@ impl Actor {
             .collect();
         Ok(Admitted {
             encoding: self.link.encoding,
+            server: self.link.server,
             document: admitted,
             others,
         })

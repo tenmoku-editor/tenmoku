@@ -451,6 +451,82 @@ fn one_server_failing_still_gives_the_others_results() {
     }
 }
 
+/// A server's references request and its definition request alongside
+/// are admitted as one: both at the version named, or neither, and the
+/// definition only if the server has it.
+#[test]
+fn references_and_definitions_are_admitted_together_per_server() {
+    let mut f = Fixture::css_and_vars_with(everything, |capabilities| {
+        everything(capabilities);
+        capabilities.definition_provider = None;
+    });
+    let mut buffer = Buffer::new(TEXT);
+    f.open_on_both(&mut buffer);
+    let (css, vars) = (
+        f.placed(&buffer, "css").unwrap(),
+        f.placed(&buffer, "vars").unwrap(),
+    );
+    for name in ["css", "vars"] {
+        f.fake(name)
+            .set_reply(REFERENCES, Scripted::now(Reply::Result(json!([]))));
+        f.fake(name)
+            .set_reply(DEFINITION, Scripted::now(Reply::Result(json!(null))));
+    }
+    let id = buffer.id();
+    let pair = |f: &Fixture, server, version| {
+        let (references, definitions) = f
+            .manager
+            .document_request_pair_on::<lsp_types::request::References, lsp_types::request::GotoDefinition>(
+                server,
+                (id, version),
+                false,
+                ("references", |c| c.references_provider.is_some()),
+                ("definition", |c| c.definition_provider.is_some()),
+                |at| lsp_types::ReferenceParams {
+                    text_document_position: at.position(0),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                    context: lsp_types::ReferenceContext {
+                        include_declaration: true,
+                    },
+                },
+                |at| lsp_types::GotoDefinitionParams {
+                    text_document_position_params: at.position(0),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                },
+            );
+        (
+            answer(references).map(|_| ()),
+            answer(definitions).map(|_| ()),
+        )
+    };
+    let stale = buffer.version();
+
+    // A server with both is asked both.
+    let (references, definitions) = pair(&f, css, stale);
+    assert!(references.is_ok() && definitions.is_ok());
+    assert_eq!(f.asked("css", REFERENCES).len(), 1);
+    assert_eq!(f.asked("css", DEFINITION).len(), 1);
+
+    // One without definitions is asked its references alone.
+    let (references, definitions) = pair(&f, vars, stale);
+    assert!(references.is_ok());
+    assert!(matches!(definitions, Err(crate::LspError::Unavailable(why)) if why == "definition"));
+    assert_eq!(f.asked("vars", REFERENCES).len(), 1);
+    assert!(f.asked("vars", DEFINITION).is_empty());
+
+    // An edit before the admission fails both: neither reaches the server,
+    // so a definition is never marked against another version's references.
+    f.edit(&mut buffer, "c {}\n");
+    let (references, definitions) = pair(&f, css, stale);
+    for answer in [references, definitions] {
+        assert!(matches!(answer, Err(crate::LspError::Unavailable(_))));
+    }
+    assert_eq!(f.asked("css", REFERENCES).len(), 1);
+    assert_eq!(f.asked("css", DEFINITION).len(), 1);
+}
+
 #[test]
 fn navigation_asks_the_ready_servers_without_waiting_for_one_starting() {
     // The primary never finishes starting; the add-on is ready.

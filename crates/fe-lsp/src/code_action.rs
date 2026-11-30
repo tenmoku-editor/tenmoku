@@ -51,7 +51,7 @@ use crate::event::ServerId;
 use crate::identity::{IncarnationId, SessionId};
 use crate::manager::LspManager;
 use crate::requests::{Gate, merged};
-use crate::workspace_edit::FileEdits;
+use crate::workspace_edit::{EditTarget, FileEdits, OperationId};
 
 /// What a server offers to do at a range.
 #[derive(Clone, Debug)]
@@ -442,7 +442,60 @@ fn equivalent(a: &CodeAction, b: &CodeAction) -> bool {
         && a.kind == b.kind
         && a.disabled == b.disabled
         && a.is_preferred == b.is_preferred
-        && a.payload.edits == b.payload.edits
+        && same_edits(&a.payload.edits, &b.payload.edits)
+}
+
+/// Whether two decoded edits do the same, whatever [`OperationId`]s each
+/// decoding minted: operations are matched by their place in the edit, so
+/// a dependency names the same operation in both or it doesn't match.
+fn same_edits(a: &Result<Vec<FileEdits>, LspError>, b: &Result<Vec<FileEdits>, LspError>) -> bool {
+    let (Ok(a), Ok(b)) = (a, b) else {
+        return a == b;
+    };
+    let ids = |edits: &[FileEdits]| -> Vec<OperationId> {
+        edits.iter().filter_map(|edit| edit.operation).collect()
+    };
+    let (ids_a, ids_b) = (ids(a), ids(b));
+    a.len() == b.len()
+        && ids_a.len() == ids_b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.path == b.path
+                && a.operation.is_some() == b.operation.is_some()
+                && same_target(&a.target, &b.target, (&ids_a, &ids_b))
+        })
+}
+
+/// Whether two targets are equal, their dependencies compared by the
+/// ordinal of the operation they name in `(a's, b's)` operations.
+fn same_target(a: &EditTarget, b: &EditTarget, ids: (&[OperationId], &[OperationId])) -> bool {
+    let place = |ids: &[OperationId], id| ids.iter().position(|&known| known == id);
+    let same_result = |a: &Result<EditTarget, String>, b: &Result<EditTarget, String>| match (a, b)
+    {
+        (Ok(a), Ok(b)) => same_target(a, b, ids),
+        (Err(a), Err(b)) => a == b,
+        _ => false,
+    };
+    match (a, b) {
+        (
+            EditTarget::Depends {
+                on: on_a,
+                made: made_a,
+                skipped: skipped_a,
+            },
+            EditTarget::Depends {
+                on: on_b,
+                made: made_b,
+                skipped: skipped_b,
+            },
+        ) => {
+            let (at_a, at_b) = (place(ids.0, *on_a), place(ids.1, *on_b));
+            at_a.is_some()
+                && at_a == at_b
+                && same_result(made_a, made_b)
+                && same_result(skipped_a, skipped_b)
+        }
+        _ => a == b,
+    }
 }
 
 /// Whether the server has the document an action came from open as it was.
@@ -486,7 +539,11 @@ fn encode(diagnostic: &Diagnostic, at: &Admitted) -> lsp_types::Diagnostic {
         source: diagnostic.source.clone(),
         message: diagnostic.message.clone(),
         tags: (!tags.is_empty()).then_some(tags),
-        data: diagnostic.data.clone(),
+        // The server's token is its own: another's never sees it.
+        data: match diagnostic.server {
+            Some(owner) if owner != at.server => None,
+            _ => diagnostic.data.clone(),
+        },
         ..Default::default()
     }
 }

@@ -42,6 +42,7 @@ use fe_text::Text;
 use lsp_types::{NumberOrString, PublishDiagnosticsParams, Url};
 
 use crate::encoding::{PositionEncoding, from_lsp};
+use crate::event::ServerId;
 
 /// A diagnostic, its range in bytes of the buffer version it came with.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +65,9 @@ pub struct Diagnostic {
     pub related: Vec<Related>,
     /// The `href` of `codeDescription`: a page describing the code.
     pub code_description: Option<Url>,
+    /// The server that published it, if it came from one: its `data` is
+    /// that server's alone, and goes back to it only.
+    pub server: Option<ServerId>,
 }
 
 /// A location a diagnostic points to besides its own range.
@@ -160,6 +164,7 @@ impl Diagnostic {
             data: None,
             related: Vec::new(),
             code_description: None,
+            server: None,
         }
     }
 }
@@ -265,6 +270,7 @@ pub(crate) fn decode_in(
                     })
                     .collect(),
                 code_description: diagnostic.code_description.map(|c| c.href),
+                server: None,
             }
         })
         .collect()

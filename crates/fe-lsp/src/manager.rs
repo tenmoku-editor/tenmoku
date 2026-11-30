@@ -2386,6 +2386,76 @@ impl LspManager {
         self.document_request_among::<R>(servers, buffer, version, feature, provides, params)
     }
 
+    /// `A` and `B` about `buffer`, to `server` alone, admitted together:
+    /// both go out at the one version, `A` first, or neither does. `A` is
+    /// gated as [`document_request_if_provided_on`](Self::document_request_if_provided_on)
+    /// gates it (`a_provided`: `(feature, provides)`); `B` is sent
+    /// alongside only if `b_provided` says the server has it, or `always`
+    /// (a lone lead is asked whatever it advertises): otherwise its answer
+    /// is `Unavailable(feature)`. Each has the timeout of its own method.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)] // Two requests, each with its gate and params.
+    pub(crate) fn document_request_pair_on<A: Request, B: Request>(
+        &self,
+        server: ServerId,
+        (buffer, version): (BufferId, Version),
+        always: bool,
+        a_provided: (&'static str, fn(&ServerCapabilities) -> bool),
+        b_provided: (&'static str, fn(&ServerCapabilities) -> bool),
+        a: impl FnOnce(&Admitted) -> A::Params + Send + 'static,
+        b: impl FnOnce(&Admitted) -> B::Params + Send + 'static,
+    ) -> (
+        BoxFuture<'static, Result<(Reply<A::Result>, Admitted), LspError>>,
+        BoxFuture<'static, Result<Reply<B::Result>, LspError>>,
+    ) {
+        let (answer_b, answered_b) = oneshot::channel();
+        let (a_feature, a_provides) = a_provided;
+        let (b_feature, b_provides) = b_provided;
+        let answered_a = self.admit_to_first(
+            vec![server],
+            (buffer, version),
+            self.timeout::<A>(),
+            (
+                move |capabilities: &ServerCapabilities| always || a_provides(capabilities),
+                LspError::Unavailable(a_feature.into()),
+            ),
+            move |_, capabilities, answer_a| {
+                let with_b = always || b_provides(capabilities);
+                Ok(Box::new(move |admission| {
+                    let admitted = match admission {
+                        Ok(admitted) => admitted,
+                        Err(err) => {
+                            let _ = answer_a.send(Err(err.clone()));
+                            let _ = answer_b.send(Err(err));
+                            return Vec::new();
+                        }
+                    };
+                    let params_a = a(&admitted);
+                    let params_b = with_b.then(|| b(&admitted));
+                    let mut calls = vec![call::<A, _>(answer_a, params_a, move |_, reply| {
+                        reply.map(|reply| (reply, admitted))
+                    })];
+                    match params_b {
+                        Some(params_b) => {
+                            calls.push(call::<B, _>(answer_b, params_b, |_, reply| reply));
+                        }
+                        None => {
+                            let _ = answer_b.send(Err(LspError::Unavailable(b_feature.into())));
+                        }
+                    }
+                    calls
+                }))
+            },
+        );
+        let answered_b = answered_b.map(|answer| answer.unwrap_or(Err(LspError::ServerDown)));
+        let answered_b = within(
+            answered_b,
+            self.timeout::<B>(),
+            &*self.clock,
+            Err(LspError::Timeout),
+        );
+        (answered_a.boxed(), answered_b.boxed())
+    }
+
     /// `R`, sent to the first of `servers` that `provides` says has
     /// `feature` (see [`admit_to_first`](Self::admit_to_first)).
     fn document_request_among<R: Request>(

@@ -438,6 +438,8 @@ pub struct SentDocument {
 pub struct Admitted {
     /// The session's position encoding.
     pub encoding: PositionEncoding,
+    /// The server it was admitted on.
+    pub server: ServerId,
     /// The document, at the version the request named.
     pub document: SentDocument,
     /// Every other document the server has open, at its current version.
@@ -815,7 +817,7 @@ impl Document {
         link: &Link,
     ) -> Option<LspEvent> {
         let synced = self.synced.as_mut()?;
-        let (buffer_version, items) = synced.diagnostics.accept(
+        let (buffer_version, mut items) = synced.diagnostics.accept(
             source,
             version,
             diagnostics,
@@ -823,6 +825,9 @@ impl Document {
             link.encoding,
             &self.uri,
         )?;
+        for item in &mut items {
+            item.server = Some(link.server);
+        }
         let (session, incarnation) = synced.identity;
         Some(LspEvent::Diagnostics {
             buffer: self.buffer,

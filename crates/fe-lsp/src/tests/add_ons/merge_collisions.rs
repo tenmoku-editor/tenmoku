@@ -425,3 +425,89 @@ fn code_action_collisions_give_same_list_in_both_orders() {
     let (.., list) = act_both(resolving, |_| (pending.clone(), pending.clone()));
     assert_eq!(list, both, "awaiting resolve");
 }
+
+/// A code action titled `Fix` whose edit is the file operations `ops`.
+fn operations(ops: Value) -> Value {
+    json!({ "title": "Fix", "kind": "refactor", "edit": { "documentChanges": ops } })
+}
+
+#[test]
+fn equal_resource_operations_dedupe_in_both_orders() {
+    let ops = |uri: &Url, extra: &str| {
+        json!([
+            { "kind": "create", "uri": uri.join("made.css").unwrap() },
+            { "kind": "delete", "uri": uri.join("gone.css").unwrap() },
+            { "kind": "rename", "oldUri": uri.join("old.css").unwrap(),
+              "newUri": uri.join(extra).unwrap() },
+        ])
+    };
+    // Each decoding mints its own operation ids, yet equal edits show once.
+    let (.., list) = act_both(FINAL, |uri| {
+        (
+            operations(ops(uri, "new.css")),
+            operations(ops(uri, "new.css")),
+        )
+    });
+    assert_eq!(list, [listed("css", false)], "equal operations");
+
+    // Another target keeps both.
+    let (.., list) = act_both(FINAL, |uri| {
+        (
+            operations(ops(uri, "new.css")),
+            operations(ops(uri, "other.css")),
+        )
+    });
+    assert_eq!(list, [listed("css", true), listed("vars", true)]);
+}
+
+#[test]
+fn diagnostic_data_goes_only_to_the_server_that_gave_it() {
+    let mut f = fixture(FINAL);
+    let mut buffer = Buffer::new(TEXT);
+    f.open_on_both(&mut buffer);
+    let (css, vars) = (
+        f.placed(&buffer, "css").unwrap(),
+        f.placed(&buffer, "vars").unwrap(),
+    );
+    for name in ["css", "vars"] {
+        f.fake(name)
+            .set_reply(CODE_ACTION, Scripted::now(Reply::Result(json!([]))));
+    }
+    let diagnostic = |server, message: &str, data| {
+        let mut diagnostic = crate::Diagnostic::new(4..6, message);
+        diagnostic.server = Some(server);
+        diagnostic.data = Some(data);
+        diagnostic
+    };
+    let found = f.manager.code_actions(
+        buffer.id(),
+        buffer.version(),
+        4..6,
+        vec![
+            diagnostic(css, "from css", json!({ "token": "css" })),
+            diagnostic(vars, "from vars", json!({ "token": "vars" })),
+        ],
+    );
+    answer(found).unwrap();
+    let data = |name: &str| -> Vec<(String, Value)> {
+        let sent = f.asked(name, CODE_ACTION);
+        assert_eq!(sent.len(), 1);
+        (sent[0]["context"]["diagnostics"].as_array().unwrap().iter())
+            .map(|d| (d["message"].as_str().unwrap().to_owned(), d["data"].clone()))
+            .collect()
+    };
+    assert_eq!(
+        data("css"),
+        [
+            ("from css".to_owned(), json!({ "token": "css" })),
+            ("from vars".to_owned(), Value::Null),
+        ]
+    );
+    assert_eq!(
+        data("vars"),
+        [
+            ("from css".to_owned(), Value::Null),
+            ("from vars".to_owned(), json!({ "token": "vars" })),
+        ]
+    );
+}

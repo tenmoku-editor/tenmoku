@@ -350,33 +350,43 @@ impl NavigationProvider for LspNavigation {
             // Each server is asked for its references, with a definition
             // request alongside, to it alone, at the one version.
             let servers = ready_servers(manager, buffer);
-            let references = manager.ask_among::<References, _>(
-                servers.clone(),
-                (buffer, version),
-                (Gate::UnlessLoneLead, "references", provides_references),
-                move |at| ReferenceParams {
-                    text_document_position: at.position(offset),
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                    context: ReferenceContext {
-                        include_declaration: true,
-                    },
-                },
-                |_, reply, admitted| (reply, admitted),
-            );
-            let definitions = manager.ask_among::<GotoDefinition, _>(
-                servers,
-                (buffer, version),
-                (Gate::UnlessLoneLead, "definition", defines),
-                move |at| GotoDefinitionParams {
-                    text_document_position_params: at.position(offset),
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                },
-                |_, reply, _| reply,
-            );
-            let asks: Vec<_> = (references.into_iter().zip(definitions))
-                .map(|(references, definitions)| marked(references, definitions).boxed())
+            let placed = manager.servers_of(buffer);
+            let lone_lead = placed.len() == 1 && manager.lead_of(buffer) == placed.first().copied();
+            // Admitted together per server, so both are asked of the same
+            // text, whatever edits come between servers' admissions.
+            let asks: Vec<_> = (servers.into_iter())
+                .map(|server| {
+                    let (references, definitions) = manager
+                        .document_request_pair_on::<References, GotoDefinition>(
+                            server,
+                            (buffer, version),
+                            lone_lead,
+                            ("references", provides_references),
+                            ("definition", defines),
+                            move |at| ReferenceParams {
+                                text_document_position: at.position(offset),
+                                work_done_progress_params: Default::default(),
+                                partial_result_params: Default::default(),
+                                context: ReferenceContext {
+                                    include_declaration: true,
+                                },
+                            },
+                            move |at| GotoDefinitionParams {
+                                text_document_position_params: at.position(offset),
+                                work_done_progress_params: Default::default(),
+                                partial_result_params: Default::default(),
+                            },
+                        );
+                    let references = references
+                        .map(|answer| match answer {
+                            Ok(part) => Ok(Some(part)),
+                            Err(LspError::Unavailable(why)) if why == "references" => Ok(None),
+                            Err(err) => Err(err),
+                        })
+                        .boxed();
+                    let definitions = definitions.map(|answer| answer.map(Some)).boxed();
+                    marked(references, definitions).boxed()
+                })
                 .collect();
             (merged(kept_failures(asks)), manager.max_file_bytes())
         });
