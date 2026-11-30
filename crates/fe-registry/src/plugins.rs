@@ -32,8 +32,18 @@ pub const MAX_ARCHIVE_ENTRIES: u32 = 10_000;
 pub const MAX_CAPABILITIES: usize = 256;
 
 /// One plugin in the index.
+///
+/// Alone among the index's types, this one **ignores keys it doesn't know**:
+/// grammars and plugins share one signed index, so denying them would make a
+/// field added to plugin entries cost every older app the whole index,
+/// grammars included (`docs/release/plugin-registry.md`, "Descriptions in the
+/// index"). An unknown key is never read, kept or written back - serializing
+/// an entry writes these fields and no others - and it buys no trust: the
+/// signature still covers the exact bytes, and [`PluginEntry::check`],
+/// [`PluginEntry::verify_archive`] and [`PluginEntry::verify_capabilities`]
+/// still hold the entry to what it says. The index's top level and every
+/// grammar type keep denying unknown keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PluginEntry {
     /// The extension's id, which is also its key.
     pub id: String,

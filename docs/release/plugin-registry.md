@@ -68,6 +68,11 @@ when any entry has one, since it refuses unknown keys: v0.3.0 and
 v0.3.1-preview.1 do. Such an app keeps its cached index, so it gets no newer
 grammars, and one with no cached index offers none.
 
+Apps from this release on read a plugin entry's unknown keys and ignore them,
+so adding a field to plugin entries now cuts off **v0.3.0 and
+v0.3.1-preview.1, and no release after them**. Those two are what the advice
+below is about, and they are the whole cost of turning descriptions on.
+
 Turn it on once a release that has the field is out and it is acceptable for
 every earlier release to stop getting index updates: set
 `PLUGIN_INDEX_DESCRIPTIONS: '1'` in the environment of the "Add the plugins to
@@ -197,6 +202,11 @@ releases stay.
   and later read it.
 - **v0.3.0 and v0.3.1-preview.1 refuse an index whose plugin entry has a
   `description`**, so none is published yet ("Descriptions in the index").
+- **Apps from this release on ignore a plugin entry's unknown keys**, so a
+  field added to plugin entries costs those two releases the index and no
+  later one. Only `PluginEntry` is read that way: an unknown key at the index's
+  top level or in a grammar entry is still refused, by every release, and
+  `grammar-registry sign` refuses to sign such an index at all.
 
 ## Known limits
 
