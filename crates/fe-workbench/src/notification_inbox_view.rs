@@ -33,7 +33,10 @@
 //! closes the popup and gives focus back, and focus going elsewhere closes
 //! it too. Dismissing a Needs-you row moves it to Earlier, dismissing an
 //! Earlier one or Clear earlier removes them, and any of their toasts still
-//! shown or waiting go with them.
+//! shown or waiting go with them. When the inbox changes by itself and takes
+//! away the focused button (a question answered elsewhere, a notification
+//! evicted), focus moves to its notification's dismiss, or to the popup if
+//! that's gone too.
 
 use std::{
     collections::HashMap,
@@ -138,7 +141,9 @@ impl NotificationInboxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe = cx.observe(&layer, |view, _, cx| view.changed(cx));
+        let observe = cx.observe_in(&layer, window, |view, _, window, cx| {
+            view.changed(window, cx)
+        });
         let focus = cx.focus_handle();
         // A click outside, or a picker opened: focus went, and the popup
         // goes with it.
@@ -177,6 +182,12 @@ impl NotificationInboxView {
     #[cfg(test)]
     pub(crate) fn selected(&self) -> Option<NotificationId> {
         self.selected
+    }
+
+    /// Whether the popup itself has focus, not one of its buttons.
+    #[cfg(test)]
+    pub(crate) fn popup_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
     }
 
     /// Each row's age as the last render drew it, and how many times the
@@ -256,19 +267,46 @@ impl NotificationInboxView {
     }
 
     /// The inbox changed: the bell follows, the selection stays on its
-    /// notification or falls to the row in its place, and the buttons of
-    /// notifications gone are forgotten.
-    fn changed(&mut self, cx: &mut Context<Self>) {
+    /// notification or falls to the row in its place, focus leaves a button
+    /// the change takes away, and the buttons of notifications gone are
+    /// forgotten.
+    fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_bell(cx);
         let rows = self.rows(cx);
         let at = self.selected_index(&rows);
         let selected = rows.get(at).map(|(_, item)| item.id);
         let ids: Vec<NotificationId> = rows.iter().map(|(_, item)| item.id).collect();
+        let order = Self::tab_order(&rows);
         self.selected = selected;
         self.selected_at = at;
+        self.keep_focus(&order, window, cx);
         (self.buttons).retain(|key, _| key.notification().is_none_or(|id| ids.contains(&id)));
         self.tick_later(cx);
         cx.notify();
+    }
+
+    /// Moves focus off a button that isn't in `order`, those the next render
+    /// draws, before that render drops it: with nothing drawn focused, the
+    /// popup would close. It goes to the dismiss of the button's
+    /// notification, selecting its row, or with none to the popup.
+    fn keep_focus(&mut self, order: &[ButtonKey], window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open {
+            return;
+        }
+        let Some(gone) = (self.buttons.iter())
+            .find(|(key, focus)| !order.contains(key) && focus.is_focused(window))
+            .map(|(key, _)| *key)
+        else {
+            return;
+        };
+        match gone.notification() {
+            Some(id) if order.contains(&ButtonKey::Dismiss(id)) => {
+                let dismiss = self.handle(ButtonKey::Dismiss(id), cx);
+                window.focus(&dismiss, cx);
+                self.select(id, cx);
+            }
+            _ => window.focus(&self.focus, cx),
+        }
     }
 
     fn sync_bell(&self, cx: &mut App) {
@@ -418,8 +456,8 @@ impl NotificationInboxView {
             .clone()
     }
 
-    /// Focus goes back to the popup from a button of its, which a change
-    /// may take away: with nothing drawn focused, the popup would close.
+    /// Focus goes back to the popup from a button of its, before the user's
+    /// dismissal through it changes the rows.
     fn refocus(&self, window: &mut Window, cx: &mut App) {
         if self.focus.contains_focused(window, cx) && !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);

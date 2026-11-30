@@ -3,13 +3,15 @@
 //! something needs you and its counted accessible name; the popup's Needs
 //! you and Earlier groups, a row's action, answers and dismiss, Clear
 //! earlier, its keys, the selection following its notification, and ages
-//! that count on. Notifications are numbered from 0 in the order raised,
+//! that count on, and focus staying in the popup as a change takes away the
+//! focused button. Notifications are numbered from 0 in the order raised,
 //! which names their rows' elements (`inbox-action-{n}`).
 
 use std::{cell::RefCell, fs, rc::Rc, time::Duration};
 
 use fe_buffer::Buffer;
 use fe_command::{CommandId, Invocation, Source};
+use fe_config::NotificationLevel;
 use fe_gpui::commands::RunCommand;
 use gpui::{Entity, Focusable as _, SharedString, TestAppContext, VisualTestContext};
 use kiln_l10n::tr;
@@ -20,7 +22,11 @@ use crate::{
     Launch, StatusItem, Workbench,
     workbench::{
         notification_inbox_view::{Group, NotificationInboxView},
-        toast::{Toast, notification_inbox::NotificationSource, show},
+        toast::{
+            Toast,
+            notification_inbox::{CAP, NotificationSource, Resolution},
+            show,
+        },
     },
 };
 
@@ -718,4 +724,124 @@ fn ages_count_on_while_open(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(3_600));
     cx.run_until_parked();
     assert_eq!(ages(cx).1, closed, "no ticking while closed");
+}
+
+fn popup_focused(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> bool {
+    let inbox = inbox(workbench, cx);
+    cx.update(|window, cx| inbox.read(cx).popup_focused(window))
+}
+
+/// A question answered elsewhere, as a Vim filter that finishes takes its
+/// Cancel, moves its row to Earlier: focus on the answer goes to the row's
+/// dismiss, and the popup stays.
+#[gpui::test]
+fn a_focused_answer_that_goes_passes_focus_to_its_dismiss(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) = opened(cx);
+    let layer = layer(&workbench, cx);
+    cx.update(|_, cx| show(cx, needs_you("Build failed")));
+    let running = layer.update(cx, |layer, cx| {
+        let toast = Toast::info("Running sort").choices(vec!["Cancel".into()], |_| {});
+        layer.push(toast, cx)
+    });
+    draw(cx);
+    run("notifications.show", cx);
+    // The newest row's first button: its Cancel.
+    press(cx, "tab");
+    assert!(!popup_focused(&workbench, cx));
+
+    layer.update(cx, |layer, cx| layer.dismiss(running, cx));
+    draw(cx);
+    assert!(is_open(&workbench, cx));
+    assert!(!popup_focused(&workbench, cx));
+    assert!(cx.debug_bounds("inbox-answer-1-0").is_none());
+    // Enter is its dismiss's: the row, now in Earlier, goes.
+    press(cx, "enter");
+    assert!(is_open(&workbench, cx));
+    assert_eq!(
+        rows(&workbench, cx),
+        [(Group::NeedsYou, "Build failed".to_owned())]
+    );
+    assert!(popup_focused(&workbench, cx));
+}
+
+/// An action taken elsewhere, from its toast say, likewise: focus on the
+/// row's action goes to its dismiss, and the row is the selected one.
+#[gpui::test]
+fn a_focused_action_that_goes_passes_focus_to_its_dismiss(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) = opened(cx);
+    cx.update(|_, cx| {
+        show(cx, needs_you("First"));
+        show(cx, needs_you("Second"));
+    });
+    draw(cx);
+    run("notifications.show", cx);
+    press(cx, "tab");
+    let view = inbox(&workbench, cx);
+    let second = view.read_with(cx, |view, _| view.selected().expect("a selected row"));
+
+    layer(&workbench, cx).update(cx, |layer, cx| {
+        layer.resolve_notification(second, Resolution::Acted, cx)
+    });
+    draw(cx);
+    assert!(is_open(&workbench, cx));
+    assert!(!popup_focused(&workbench, cx));
+    assert_eq!(view.read_with(cx, |view, _| view.selected()), Some(second));
+    let before = commands_run(&workbench, cx);
+    press(cx, "enter");
+    assert_eq!(commands_run(&workbench, cx), before, "no action ran");
+    assert_eq!(
+        rows(&workbench, cx),
+        [(Group::NeedsYou, "First".to_owned())]
+    );
+}
+
+/// Fills the inbox with notifications that need you and show no toast, so
+/// that none leaves for Earlier as the queue drops it.
+fn fill_needs_you(workbench: &Entity<Workbench>, count: usize, cx: &mut VisualTestContext) {
+    layer(workbench, cx).update(cx, |layer, cx| {
+        layer.set_level(NotificationLevel::Off, cx);
+        for i in 0..count {
+            let toast = Toast::info(format!("n{i}")).action("Show", toggle_breadcrumbs());
+            layer.push(toast, cx);
+        }
+    });
+    draw(cx);
+}
+
+/// A notification evicted for a newer one takes its buttons with it: focus
+/// on one goes to the popup, which stays open and takes its keys.
+#[gpui::test]
+fn evicting_the_focused_buttons_notification_focuses_the_popup(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) = opened(cx);
+    fill_needs_you(&workbench, CAP, cx);
+    run("notifications.show", cx);
+    // Back from the popup to the oldest row's dismiss, then its action.
+    press(cx, "shift-tab shift-tab");
+    assert!(!popup_focused(&workbench, cx));
+
+    fill_needs_you(&workbench, 1, cx);
+    assert_eq!(rows(&workbench, cx).len(), CAP);
+    assert!(is_open(&workbench, cx));
+    assert!(popup_focused(&workbench, cx));
+    press(cx, "escape");
+    assert!(!is_open(&workbench, cx));
+}
+
+/// Evicting the last Earlier notification takes Clear earlier away: focus
+/// on it goes to the popup.
+#[gpui::test]
+fn clear_earlier_going_focuses_the_popup(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) = opened(cx);
+    cx.update(|_, cx| show(cx, Toast::info("Saved")));
+    draw(cx);
+    fill_needs_you(&workbench, CAP - 1, cx);
+    run("notifications.show", cx);
+    // Back from the popup past Saved's dismiss to Clear earlier.
+    press(cx, "shift-tab shift-tab");
+    assert!(!popup_focused(&workbench, cx));
+
+    fill_needs_you(&workbench, 1, cx);
+    assert!(cx.debug_bounds("inbox-header-earlier").is_none());
+    assert!(is_open(&workbench, cx));
+    assert!(popup_focused(&workbench, cx));
 }
