@@ -141,10 +141,11 @@ rm -f "$dist/$name" "$dist/$name.sha256"
   if tar --version 2>/dev/null | grep -q GNU; then
     # --mtime, --sort and --mode repeat what the stage and list already give,
     # in case touch or chmod doesn't stick (Windows). The symbolic mode gives
-    # directories 755 and files 644 whatever bits the stage has: X is execute
-    # for directories only (the stage has no executable files).
+    # directories 755 and files 644 whatever bits the stage has: a=r resets
+    # every mode to read-only, then a+X adds execute for directories only and
+    # u+w owner write.
     tar --format=ustar --no-recursion --owner=0 --group=0 --numeric-owner \
-      --mtime='2000-01-01 00:00:00 UTC' --sort=name --mode='a=rX,u+w' \
+      --mtime='2000-01-01 00:00:00 UTC' --sort=name --mode='a=r,a+X,u+w' \
       -cf - -T "$list" | gzip -n >"$dist/$name.tmp"
   else
     tar --format ustar --no-recursion --uid 0 --gid 0 --numeric-owner \

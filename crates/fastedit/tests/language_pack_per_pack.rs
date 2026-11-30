@@ -217,7 +217,27 @@ impl Fixture {
     /// Runs the script with `args` on the fixture, writing into `dist`,
     /// under that umask and time zone.
     fn package_into(&self, dist: &Path, umask: &str, tz: &str, args: &[&str]) -> Output {
-        Command::new("sh")
+        self.package_with_path(dist, umask, tz, None, args)
+    }
+
+    /// As `package_into`, with `path_prefix` (if any) ahead of PATH.
+    fn package_with_path(
+        &self,
+        dist: &Path,
+        umask: &str,
+        tz: &str,
+        path_prefix: Option<&Path>,
+        args: &[&str],
+    ) -> Output {
+        let mut command = Command::new("sh");
+        if let Some(prefix) = path_prefix {
+            let mut paths = vec![prefix.to_path_buf()];
+            paths.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            command.env("PATH", std::env::join_paths(paths).unwrap());
+        }
+        command
             .args(["-c", "umask \"$0\" && exec \"$@\"", umask])
             .arg(root().join("scripts/package-language-pack.sh"))
             .args(args)
@@ -425,6 +445,54 @@ fn same_inputs_give_identical_tarballs() {
         };
         assert!(line.starts_with(expected), "{line}");
         assert!(line.contains("2000-01-01 00:00"), "{line}");
+    }
+}
+
+/// Whatever modes reach tar (a chmod that doesn't stick, as on Windows),
+/// the archive has directories 755 and files 644.
+#[cfg(unix)]
+#[test]
+fn stage_modes_that_reach_tar_are_normalised() {
+    use std::os::unix::fs::PermissionsExt;
+    if skip() {
+        return;
+    }
+    let version = Command::new("tar").arg("--version").output().unwrap();
+    if !String::from_utf8_lossy(&version.stdout).contains("GNU") {
+        return;
+    }
+    for incoming in ["755", "777", "700"] {
+        let fixture = Fixture::new();
+        // A chmod that gives everything it is given `incoming` instead.
+        let shim = fixture.dir.path().join("shim");
+        fs::create_dir_all(&shim).unwrap();
+        let chmod = shim.join("chmod");
+        fs::write(
+            &chmod,
+            format!("#!/bin/sh\nshift\nexec /bin/chmod {incoming} \"$@\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&chmod, fs::Permissions::from_mode(0o755)).unwrap();
+        succeeded(&fixture.package_with_path(&fixture.dist(), "022", "UTC", Some(&shim), &[]));
+        let listing = Command::new("tar")
+            .arg("-tvzf")
+            .arg(fixture.dist().join("Tenmoku-language-pack.tar.gz"))
+            .output()
+            .unwrap();
+        assert!(listing.status.success());
+        let listing = String::from_utf8(listing.stdout).unwrap();
+        assert!(
+            listing.lines().any(|line| !line.ends_with('/')),
+            "{listing}"
+        );
+        for line in listing.lines() {
+            let expected = if line.ends_with('/') {
+                "drwxr-xr-x"
+            } else {
+                "-rw-r--r--"
+            };
+            assert!(line.starts_with(expected), "{incoming}: {line}");
+        }
     }
 }
 
