@@ -224,7 +224,12 @@ impl ProblemsPanel {
             self.detail.fix = Lookup::None;
             self.detail.shown = shown;
             match &target {
-                Some((shown, Some(editor))) => self.ask_fix(shown.clone(), editor.clone(), cx),
+                Some((shown, Some(editor))) => {
+                    // The editor's text is the file's now; the disk's is stale
+                    // once it's closed again.
+                    self.detail.read = None;
+                    self.ask_fix(shown.clone(), editor.clone(), cx)
+                }
                 Some((shown, None)) => self.read_for_snippet(&shown.path, cx),
                 None => {}
             }
@@ -232,12 +237,10 @@ impl ProblemsPanel {
         target
     }
 
-    /// Reads `path`'s text off the main thread for the snippet, unless it's
-    /// read or being read.
+    /// Reads `path`'s text off the main thread for the snippet, again each
+    /// time what's shown changes, so refreshed diagnostics never sit over a
+    /// stale read. A read still under way is dropped.
     fn read_for_snippet(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if (self.detail.read.as_ref()).is_some_and(|(read, ..)| read == path) {
-            return;
-        }
         let read = cx.background_spawn({
             let path = path.to_owned();
             async move { read_text(path) }
@@ -268,12 +271,24 @@ impl ProblemsPanel {
         };
         let model = editor.read(cx).model();
         let (buffer, version) = (model.buffer().id(), model.buffer().version());
+        let text = model.buffer().text().clone();
         let problem = &shown.problem;
         // A task's problem isn't a diagnostic the server could fix.
         let diagnostics: Vec<_> = (model.diagnostics().into_iter())
             .filter(|entry| {
-                (&entry.range, entry.severity, &entry.message)
-                    == (&problem.range, problem.severity, &problem.message)
+                (
+                    &entry.range,
+                    entry.severity,
+                    &entry.message,
+                    &entry.code,
+                    &entry.source,
+                ) == (
+                    &problem.range,
+                    problem.severity,
+                    &problem.message,
+                    &problem.code,
+                    &problem.source,
+                )
             })
             .take(1)
             .map(|entry| crate::lsp_code_actions::sent_diagnostic(&entry))
@@ -291,32 +306,32 @@ impl ProblemsPanel {
         let reply = actioner.ask(buffer, version, problem.range.clone(), diagnostics, query);
         let weak = editor.downgrade();
         let task = cx.spawn(async move |panel, cx| {
-            let preferred = reply.await.ok().and_then(preferred_fix);
-            let resolved = match preferred {
-                Some(action) => actioner.resolve(&action).await.ok(),
-                None => None,
-            };
-            let edits = (resolved.as_ref()).and_then(|action| actioner.edits(action).ok());
+            // The first of the fixes, in preference order, that resolves to
+            // an edit of this buffer.
+            let mut found = None;
+            for action in reply.await.ok().map(preferred_fixes).unwrap_or_default() {
+                let Some(resolved) = actioner.resolve(&action).await.ok() else {
+                    continue;
+                };
+                let Some(edits) = actioner.edits(&resolved).ok() else {
+                    continue;
+                };
+                if let Some(lines) = fixed_lines(&text, buffer, version, shown.problem.row, &edits)
+                {
+                    found = Some((resolved, lines));
+                    break;
+                }
+            }
             panel
                 .update(cx, |panel, cx| {
                     if panel.detail.shown.as_ref() != Some(&shown) {
                         return;
                     }
-                    let lines = (weak.upgrade().zip(edits)).and_then(|(editor, edits)| {
-                        let buffer_now = editor.read(cx).model().buffer();
-                        if buffer_now.version() != version {
-                            return None;
-                        }
-                        fixed_lines(
-                            buffer_now.text(),
-                            buffer,
-                            version,
-                            shown.problem.row,
-                            &edits,
-                        )
+                    let current = (weak.upgrade()).is_some_and(|editor| {
+                        editor.read(cx).model().buffer().version() == version
                     });
-                    panel.detail.fix = match (resolved, lines) {
-                        (Some(action), Some(lines)) => Lookup::Found(Box::new(Fix {
+                    panel.detail.fix = match found {
+                        Some((action, lines)) if current => Lookup::Found(Box::new(Fix {
                             title: action.title.clone(),
                             lines,
                             action: Some(action),
@@ -928,13 +943,13 @@ fn dedent(rows: &mut [SnippetRow], lines: &mut [String]) {
 }
 
 /// Of `actions`, the enabled quick fixes, preferred first, then those that
-/// fix the diagnostic, in the order given: the first.
-fn preferred_fix(actions: Vec<CodeAction>) -> Option<CodeAction> {
+/// fix the diagnostic, in the order given.
+fn preferred_fixes(actions: Vec<CodeAction>) -> Vec<CodeAction> {
     let mut fixes: Vec<_> = (actions.into_iter())
         .filter(|action| action.is_quick_fix() && action.disabled.is_none())
         .collect();
     fixes.sort_by_key(|action| (!action.is_preferred, action.diagnostics_fixed == 0));
-    fixes.into_iter().next()
+    fixes
 }
 
 /// The rows of `text` (`buffer`'s at `version`) that `edits` change, as

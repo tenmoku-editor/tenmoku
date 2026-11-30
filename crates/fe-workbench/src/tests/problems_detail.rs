@@ -400,3 +400,46 @@ fn no_fix_means_no_button_and_alt_enter_does_nothing(cx: &mut TestAppContext) {
     assert!(s.cx.update(|window, cx| panel.focus_handle(cx).is_focused(window)));
     assert_eq!(panel.read_with(&s.cx, |panel, _| panel.selected()), Some(1));
 }
+
+#[gpui::test]
+fn an_unusable_preferred_fix_falls_through_to_the_next_one(cx: &mut TestAppContext) {
+    // The preferred fix only runs a command; the import changes the buffer.
+    let (mut s, _editor) = setup(cx, |s| {
+        json!([
+            { "title": "Run a command", "kind": "quickfix", "isPreferred": true,
+              "diagnostics": [diagnostic()],
+              "command": { "title": "after", "command": "fix.after" } },
+            { "title": "Import helper", "kind": "quickfix", "edit": import(s) },
+        ])
+    });
+    select(&mut s);
+    s.until("the fix", |s| drawn(s).fix.is_some());
+}
+
+#[gpui::test]
+fn the_diagnostic_sent_is_the_one_selected_when_two_share_a_range(cx: &mut TestAppContext) {
+    let (mut s, editor) = setup(cx, offered);
+    let uri = s.uri("src/main.rs");
+    let mut other = diagnostic();
+    other["code"] = json!("E2");
+    s.fake
+        .notify::<PublishDiagnostics>(PublishDiagnosticsParams {
+            uri,
+            diagnostics: vec![
+                serde_json::from_value(diagnostic()).unwrap(),
+                serde_json::from_value(other.clone()).unwrap(),
+            ],
+            version: Some(0),
+        });
+    s.until("both diagnostics", |s| {
+        editor.read_with(&s.cx, |view, _| view.model().diagnostics().len() == 2)
+    });
+    s.cx.simulate_keystrokes("down down");
+    s.until("the fixes asked for", |s| {
+        !asked(s, CodeActionRequest::METHOD).is_empty()
+    });
+    let requests = asked(&s, CodeActionRequest::METHOD);
+    let last = &requests[requests.len() - 1]["context"]["diagnostics"];
+    assert_eq!(last.as_array().map(Vec::len), Some(1));
+    assert_eq!(last[0]["code"], "E2");
+}
