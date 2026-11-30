@@ -19,6 +19,7 @@ use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_gpui::{
     EditorSettings, EditorTheme, EditorView, commands::RunCommand, set_vim_enabled, set_vim_remaps,
 };
+use fe_test_support::draw;
 use fe_vim::{Remap, RemapMode, VimKey};
 use fe_workbench::{Launch, Workbench};
 use gpui::{App, Entity, Focusable as _, OwnedMenuItem, TestAppContext, VisualTestContext};
@@ -58,12 +59,6 @@ fn set_locale(tag: &str, cx: &mut VisualTestContext) {
     let tag: LanguageIdentifier = tag.parse().unwrap();
     cx.update(|_, cx| kiln::platform::locale::set_locale(cx, &[tag]));
     draw(cx);
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 /// The app as Tenmoku starts it, through kiln: the workbench's commands,

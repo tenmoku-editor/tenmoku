@@ -329,12 +329,8 @@ pub(crate) fn open_root<'a>(
 }
 
 /// Lets background work land, draws a frame, then lets what it started
-/// land too.
-pub(crate) fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
-}
+/// land too (the submodules' `super::draw`).
+pub(crate) use fe_test_support::draw;
 
 /// Runs workbench command `id` as the palette would, for what has the focus,
 /// then [`draw`]s.

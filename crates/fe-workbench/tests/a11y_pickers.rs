@@ -19,6 +19,7 @@ use std::fs;
 
 use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_gpui::{EditorSettings, EditorTheme, commands::RunCommand};
+use fe_test_support::{draw, press};
 use fe_ui::{Node, Role, RowState, nodes};
 use fe_workbench::{Launch, Workbench};
 use gpui::{Bounds, Entity, Focusable as _, Modifiers, Pixels, TestAppContext, VisualTestContext};
@@ -75,12 +76,6 @@ fn opened<'a>(
     (dir, workbench, cx)
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
-}
-
 /// What the recorder saw in a frame that drew every view afresh.
 fn drawn(cx: &mut VisualTestContext) -> Vec<Node> {
     cx.run_until_parked();
@@ -103,11 +98,6 @@ fn run(command: &str, cx: &mut VisualTestContext) {
         let run = RunCommand(Invocation::of(command).unwrap().context(context));
         window.dispatch_action(Box::new(run), cx);
     });
-    draw(cx);
-}
-
-fn press(keys: &str, cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes(keys);
     draw(cx);
 }
 

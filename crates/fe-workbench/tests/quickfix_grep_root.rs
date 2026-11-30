@@ -5,14 +5,9 @@
 use std::{fs, path::Path};
 
 use fe_gpui::{EditorSettings, EditorTheme, set_vim_enabled};
+use fe_test_support::draw;
 use fe_workbench::{Launch, Workbench};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
-}
 
 fn window(cx: &mut TestAppContext, root: &Path) -> (Entity<Workbench>, VisualTestContext) {
     cx.update(|cx| {

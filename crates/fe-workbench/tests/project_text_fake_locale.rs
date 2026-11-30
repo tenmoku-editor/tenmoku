@@ -14,6 +14,7 @@ use fe_command::l10n::catalogue::{
 };
 use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_gpui::{EditorSettings, EditorTheme, commands::RunCommand};
+use fe_test_support::draw;
 use fe_workbench::{Launch, ProjectPanel, Workbench};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
@@ -43,12 +44,6 @@ fn set_locale(tag: &str, cx: &mut VisualTestContext) {
     let tag: LanguageIdentifier = tag.parse().unwrap();
     cx.update(|_, cx| kiln::platform::locale::set_locale(cx, &[tag]));
     draw(cx);
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 /// A workbench on `root`, its project tree focused.

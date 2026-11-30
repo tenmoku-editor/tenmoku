@@ -11,6 +11,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_config::SettingsStore;
 use fe_gpui::{EditorSettings, EditorTheme, commands::RunCommand};
+use fe_test_support::draw_refreshed;
 use fe_ui::{Role, nodes};
 use fe_workbench::{
     ConfigDirOverride, Launch, Workbench,
@@ -99,15 +100,10 @@ fn fake(running: &str, reply: Value, cx: &mut VisualTestContext) {
     });
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    for _ in 0..2 {
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
-    }
-    cx.run_until_parked();
+/// Two frames, each drawing every view afresh.
+fn draw_twice(cx: &mut VisualTestContext) {
+    draw_refreshed(cx);
+    draw_refreshed(cx);
 }
 
 /// Runs Check for Updates… against `reply` at `running`, and returns the
@@ -121,7 +117,7 @@ fn check(running: &str, reply: Value, cx: &mut VisualTestContext) -> String {
             .context(stack),
     );
     cx.update(|window, cx| window.dispatch_action(Box::new(run), cx));
-    draw(cx);
+    draw_twice(cx);
     cx.update(|window, cx| nodes(window, cx))
         .into_iter()
         .filter(|node| node.role == Role::Alert)

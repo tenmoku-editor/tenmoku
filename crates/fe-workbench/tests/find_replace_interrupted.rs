@@ -19,6 +19,7 @@ use fe_gpui::{
     EditorSettings, EditorTheme, EditorView, commands::RunCommand, set_vim_enabled,
     set_vim_time_limit,
 };
+use fe_test_support::park_then_draw;
 use fe_vim::search::{DEFAULT_TIME_LIMIT, regex_calls, set_call_limit};
 use fe_workbench::{Launch, Pane, Workbench};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
@@ -88,13 +89,8 @@ fn limited(limit: Duration, then: Duration) -> impl Drop {
     Restore(then)
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 /// Runs `command` as a key would: on the focused element, in the context
-/// its key contexts make. Without `draw`, nothing runs after it.
+/// its key contexts make. Without `park_then_draw`, nothing runs after it.
 fn dispatch(command: &str, cx: &mut VisualTestContext) {
     cx.update(|window, cx| {
         let context: ContextStack = window
@@ -109,7 +105,7 @@ fn dispatch(command: &str, cx: &mut VisualTestContext) {
 
 fn run(command: &str, cx: &mut VisualTestContext) {
     dispatch(command, cx);
-    draw(cx);
+    park_then_draw(cx);
 }
 
 /// A workbench showing a file holding `text`, its editor focused.
@@ -140,12 +136,12 @@ fn opened<'a>(
         Workbench::new(launch, theme, EditorSettings::default(), window, cx)
     });
     let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
-    draw(cx);
+    park_then_draw(cx);
     let editor = pane
         .read_with(cx, |pane, _| pane.active_editor().cloned())
         .expect("a tab is shown");
     cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
-    draw(cx);
+    park_then_draw(cx);
     (dir, pane, editor, cx)
 }
 
@@ -159,7 +155,7 @@ fn selection(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> Range<u
 
 fn select(editor: &Entity<EditorView>, range: Range<usize>, cx: &mut VisualTestContext) {
     editor.update(cx, |editor, cx| editor.select_and_reveal(range, cx));
-    draw(cx);
+    park_then_draw(cx);
 }
 
 /// The bar's label, and whether it's an error.
@@ -183,7 +179,7 @@ fn replace_row(
 ) {
     run("find.show_replace", cx);
     cx.simulate_input(replacement);
-    draw(cx);
+    park_then_draw(cx);
     // Hidden from the replace input, focus goes to the query; shown again,
     // it stays there.
     run("find.toggle_replace", cx);
@@ -193,7 +189,7 @@ fn replace_row(
     }
     run("text_input.clear", cx);
     cx.simulate_input(query);
-    draw(cx);
+    park_then_draw(cx);
     let _ = pane;
 }
 
@@ -202,12 +198,12 @@ fn replace_all_past_the_time_limit_changes_nothing(cx: &mut TestAppContext) {
     let _serial = serially(NO_LIMIT);
     let (_dir, pane, editor, cx) = opened("foo foo\n", cx);
     cx.update(|_, cx| set_vim_enabled(cx, true));
-    draw(cx);
+    park_then_draw(cx);
     let mode = |cx: &mut VisualTestContext| editor.read_with(cx, |editor, _| editor.vim_mode());
 
     // `2iz`, its session open; then the replace row, typed into.
     cx.simulate_keystrokes("2 i z");
-    draw(cx);
+    park_then_draw(cx);
     replace_row(&pane, "foo", false, "bar", cx);
     assert_eq!(mode(cx), Some("insert"));
 
@@ -276,7 +272,7 @@ fn replace_on_an_expensive_row_steps_only_as_far_as_it_needs(cx: &mut TestAppCon
     dispatch("find.replace_next", cx);
     let calls = regex_calls() - before;
     drop(limit);
-    draw(cx);
+    park_then_draw(cx);
     assert!(text(&editor, cx).starts_with("b\nca"));
     assert_eq!(selection(&editor, cx), 3..4, "the next a");
     assert_ne!(label(&pane, cx), too_long());
@@ -389,7 +385,7 @@ fn the_wanted_match_ends_the_search(cx: &mut TestAppContext) {
     dispatch("find.replace_next", cx);
     let calls = regex_calls() - before;
     drop(limit);
-    draw(cx);
+    park_then_draw(cx);
     assert_ne!(label(&pane, cx), too_long());
     assert_eq!(selection(&editor, cx), 2..3);
     assert!(
@@ -435,10 +431,10 @@ fn an_interrupted_replace_all_keeps_a_visual_selection(cx: &mut TestAppContext) 
     let _serial = serially(NO_LIMIT);
     let (_dir, pane, editor, cx) = opened("one\ntwo\n", cx);
     cx.update(|_, cx| set_vim_enabled(cx, true));
-    draw(cx);
+    park_then_draw(cx);
     let mode = |cx: &mut VisualTestContext| editor.read_with(cx, |editor, _| editor.vim_mode());
     cx.simulate_keystrokes("v j");
-    draw(cx);
+    park_then_draw(cx);
     let visual = selection(&editor, cx);
     replace_row(&pane, "zzz", false, "x", cx);
     assert_eq!(mode(cx), Some("visual"));

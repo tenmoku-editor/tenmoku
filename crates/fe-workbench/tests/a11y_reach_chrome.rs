@@ -29,6 +29,7 @@ use std::{
 
 use fe_command::Invocation;
 use fe_gpui::{EditorSettings, EditorTheme, EditorView, commands::RunCommand};
+use fe_test_support::draw_refreshed;
 use fe_workbench::{GrammarOffer, GrammarOffers, Launch, Workbench, set_grammar_offers};
 use gpui::{
     AppContext as _, Bounds, Entity, Focusable as _, Pixels, TestAppContext, VisualTestContext,
@@ -59,42 +60,33 @@ fn serially() -> MutexGuard<'static, ()> {
     guard
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        window.refresh();
-        window.draw(cx).clear(cx);
-    });
-    cx.run_until_parked();
-}
-
 /// Runs command `id` where focus is, as the palette or a key would.
 fn run(id: &str, cx: &mut VisualTestContext) {
     let run = RunCommand(Invocation::of(id).unwrap());
     cx.update(|window, cx| window.dispatch_action(Box::new(run), cx));
-    draw(cx);
+    draw_refreshed(cx);
 }
 
 /// Presses and releases `keys`, a key at a time: GPUI clicks a focused
 /// button when Enter or Space is released.
-fn press(keys: &str, cx: &mut VisualTestContext) {
+fn press_and_release(keys: &str, cx: &mut VisualTestContext) {
     for key in keys.split_whitespace() {
         cx.simulate_keystrokes(key);
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse(key).unwrap(),
         });
-        draw(cx);
+        draw_refreshed(cx);
     }
 }
 
 /// Runs the command titled `title` from the command palette, by keys.
 fn palette(title: &str, cx: &mut VisualTestContext) {
     cx.simulate_keystrokes("cmd-shift-p");
-    draw(cx);
+    draw_refreshed(cx);
     cx.simulate_input(title);
-    draw(cx);
+    draw_refreshed(cx);
     cx.simulate_keystrokes("enter");
-    draw(cx);
+    draw_refreshed(cx);
 }
 
 /// Whether the window draws what `selector` names.
@@ -188,10 +180,10 @@ mod toasts {
                 workbench.open_document(path, window, cx)
             });
         });
-        draw(cx);
+        draw_refreshed(cx);
         let editor = editor(&workbench, cx);
         cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
-        draw(cx);
+        draw_refreshed(cx);
         assert!(bounds(INSTALL, cx).is_some(), "the offer shows");
         assert!(editor_focused(&workbench, cx));
         (workbench, installs, never_file, cx)
@@ -216,7 +208,7 @@ mod toasts {
         let mut seen = Vec::new();
         for _ in 0..4 {
             cx.simulate_keystrokes("tab");
-            draw(cx);
+            draw_refreshed(cx);
             seen.push(ringed(cx));
         }
         assert_eq!(
@@ -225,7 +217,7 @@ mod toasts {
             "Tab goes through the answer and More, then the close button, and wraps"
         );
         cx.simulate_keystrokes("shift-tab");
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(ringed(cx), Some(INSTALL), "Shift-Tab goes back");
         assert_eq!(*installs.borrow(), 0, "moving presses nothing");
         assert!(bounds(INSTALL, cx).is_some());
@@ -267,7 +259,7 @@ mod toasts {
         let (workbench, installs, _, cx) = offered(dir.path(), cx);
 
         run("toast.focus", cx);
-        press("enter", cx);
+        press_and_release("enter", cx);
         assert_eq!(*installs.borrow(), 1, "Install, the first button");
         assert!(bounds(INSTALL, cx).is_none(), "the offer's gone");
         assert!(editor_focused(&workbench, cx), "focus is back");
@@ -281,7 +273,7 @@ mod toasts {
 
         run("toast.focus", cx);
         // Tab to More, open it, then Tab to Not now and Never.
-        press("tab space tab tab space", cx);
+        press_and_release("tab space tab tab space", cx);
         assert_eq!(*installs.borrow(), 0);
         let never = fs::read_to_string(&never_file).unwrap_or_default();
         assert!(never.contains("kotlin"), "Never was answered: {never:?}");
@@ -297,14 +289,14 @@ mod toasts {
 
         run("toast.focus", cx);
         cx.simulate_keystrokes("tab escape");
-        draw(cx);
+        draw_refreshed(cx);
         assert!(bounds(INSTALL, cx).is_none(), "dismissed");
         assert_eq!(*installs.borrow(), 0);
         assert!(!never_file.exists(), "no answer");
         assert!(editor_focused(&workbench, cx), "focus is back");
         // The editor has its keys again: Escape no longer reaches a toast.
         cx.simulate_keystrokes("tab");
-        draw(cx);
+        draw_refreshed(cx);
         assert!(editor_focused(&workbench, cx));
     }
 
@@ -315,7 +307,7 @@ mod toasts {
         let (workbench, installs, never_file, cx) = offered(dir.path(), cx);
 
         run("toast.focus", cx);
-        press("shift-tab enter", cx);
+        press_and_release("shift-tab enter", cx);
         assert!(bounds(INSTALL, cx).is_none(), "closed");
         assert_eq!(*installs.borrow(), 0);
         assert!(!never_file.exists());
@@ -332,18 +324,18 @@ mod toasts {
         let (workbench, installs, never_file, cx) = offered(dir.path(), cx);
 
         run("toast.focus", cx);
-        press("tab", cx);
+        press_and_release("tab", cx);
         assert_eq!(ringed(cx), Some(MORE));
         cx.simulate_keystrokes("cmd-p");
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(ringed(cx), None, "Go to File has focus");
         cx.simulate_keystrokes("escape");
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(ringed(cx), Some(MORE), "back on the same button");
-        press("tab", cx);
+        press_and_release("tab", cx);
         assert_eq!(ringed(cx), Some(CLOSE));
         cx.simulate_keystrokes("escape");
-        draw(cx);
+        draw_refreshed(cx);
         assert!(bounds(INSTALL, cx).is_none(), "dismissed");
         assert_eq!(*installs.borrow(), 0);
         assert!(!never_file.exists());
@@ -360,26 +352,26 @@ mod toasts {
 
         run("toast.focus", cx);
         cx.simulate_keystrokes("cmd-shift-p");
-        draw(cx);
+        draw_refreshed(cx);
         assert!(!editor_focused(&workbench, cx), "the palette has focus");
         // Dismissed, it gives focus to where it was opened from.
         cx.simulate_keystrokes("escape");
-        draw(cx);
+        draw_refreshed(cx);
         assert!(editor_focused(&workbench, cx));
         assert!(bounds(INSTALL, cx).is_some(), "the toast is still there");
 
         // And it runs its commands: Toast: Focus again.
         run("toast.focus", cx);
         cx.simulate_keystrokes("cmd-shift-p");
-        draw(cx);
+        draw_refreshed(cx);
         cx.simulate_input("Toast: Focus");
-        draw(cx);
+        draw_refreshed(cx);
         cx.simulate_keystrokes("enter");
-        draw(cx);
-        press("tab", cx);
+        draw_refreshed(cx);
+        press_and_release("tab", cx);
         assert_eq!(ringed(cx), Some(MORE));
         cx.simulate_keystrokes("escape");
-        draw(cx);
+        draw_refreshed(cx);
         assert!(bounds(INSTALL, cx).is_none());
         assert!(editor_focused(&workbench, cx));
     }
@@ -391,17 +383,17 @@ mod toasts {
         let (workbench, installs, _, cx) = offered(dir.path(), cx);
 
         cx.simulate_keystrokes("cmd-shift-p");
-        draw(cx);
+        draw_refreshed(cx);
         cx.simulate_input("Toast: Focus");
-        draw(cx);
+        draw_refreshed(cx);
         cx.simulate_keystrokes("enter");
-        draw(cx);
+        draw_refreshed(cx);
         assert!(!editor_focused(&workbench, cx), "the toast has focus");
         cx.simulate_keystrokes("tab");
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(ringed(cx), Some(MORE));
         cx.simulate_keystrokes("escape");
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(*installs.borrow(), 0);
         assert!(editor_focused(&workbench, cx), "focus is back");
     }
@@ -467,11 +459,11 @@ fn project<'a>(
                 workbench.open_document(path, window, cx)
             });
         });
-        draw(cx);
+        draw_refreshed(cx);
     }
     let editor = editor(&workbench, cx);
     cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
-    draw(cx);
+    draw_refreshed(cx);
     (dir, workbench, cx)
 }
 
@@ -491,7 +483,7 @@ mod reorder {
     /// The editor tabs' labels, in strip order, as a screen reader is
     /// given them.
     fn tabs(cx: &mut VisualTestContext) -> Vec<String> {
-        draw(cx);
+        draw_refreshed(cx);
         let drawn = cx.update(|window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
@@ -557,7 +549,7 @@ mod breadcrumbs {
         // The folder's entries, the file selected: the next one down is
         // `two.txt` (`mod.rs` sorts before `one.txt`).
         cx.simulate_keystrokes("down enter");
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(active_file(&workbench, cx), "two.txt");
         assert!(editor_focused(&workbench, cx));
     }
@@ -570,9 +562,9 @@ mod breadcrumbs {
 
         palette("Breadcrumbs: Pick Symbol", cx);
         cx.simulate_input("main");
-        draw(cx);
+        draw_refreshed(cx);
         cx.simulate_keystrokes("enter");
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(
             caret(&workbench, cx),
             MOD_RS.find("main").unwrap() + "main".len()
@@ -594,7 +586,7 @@ fn caret_to(workbench: &Entity<Workbench>, offset: usize, cx: &mut VisualTestCon
         editor.model_mut().set_cursor(offset);
         cx.notify();
     });
-    draw(cx);
+    draw_refreshed(cx);
 }
 
 /// The active editor's caret.
@@ -651,7 +643,7 @@ mod lenses {
             editor.add_lens_provider(provider);
             cx.notify();
         });
-        draw(cx);
+        draw_refreshed(cx);
     }
 
     #[gpui::test]
@@ -664,7 +656,7 @@ mod lenses {
         // The row's lenses, in order: the second is Line End.
         palette("Code Lens: Run…", cx);
         cx.simulate_keystrokes("down enter");
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(caret(&workbench, cx), "alpha".len(), "Line End ran");
         assert!(editor_focused(&workbench, cx));
 
@@ -672,16 +664,16 @@ mod lenses {
         caret_to(&workbench, 0, cx);
         palette("Code Lens: Run…", cx);
         cx.simulate_input("line");
-        draw(cx);
+        draw_refreshed(cx);
         cx.simulate_keystrokes("enter");
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(caret(&workbench, cx), "alpha".len());
 
         // Escape runs none, and gives the editor focus back.
         caret_to(&workbench, 0, cx);
         palette("Code Lens: Run…", cx);
         cx.simulate_keystrokes("escape");
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(caret(&workbench, cx), 0);
         assert!(editor_focused(&workbench, cx));
     }
@@ -696,7 +688,7 @@ mod lenses {
             editor.model_mut().insert("one\ntwo\n");
             cx.notify();
         });
-        draw(cx);
+        draw_refreshed(cx);
         with_lenses(&workbench, cx);
         // Row 1 has no lens: nothing opens, and the editor keeps focus.
         caret_to(&workbench, "one\n".len(), cx);
@@ -746,7 +738,7 @@ mod inlay_hints {
             editor.set_inlay_hints(version, hints);
             cx.notify();
         });
-        draw(cx);
+        draw_refreshed(cx);
         (dir, workbench, cx)
     }
 
@@ -831,7 +823,7 @@ mod inlay_hints {
         for go in gated.0.borrow_mut().drain(..) {
             go.send(()).ok();
         }
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(text(&workbench, cx), LINE);
     }
 
@@ -869,27 +861,27 @@ mod toast_gone_under_a_picker {
         let _serial = serially();
         let (_dir, workbench, cx) = project(&["a.txt"], cx);
         cx.update(|_, cx| Workbench::notify(cx, log::Level::Info, "Saved".into(), None));
-        draw(cx);
+        draw_refreshed(cx);
         assert!(bounds("icon-button:toast-close-0", cx).is_some());
 
         run("toast.focus", cx);
         assert!(!editor_focused(&workbench, cx), "the toast has focus");
         cx.simulate_keystrokes("cmd-p");
-        draw(cx);
+        draw_refreshed(cx);
         // The toast's time runs while Go to File has focus, and it goes.
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(30));
-        draw(cx);
+        draw_refreshed(cx);
         assert!(bounds("icon-button:toast-close-0", cx).is_none(), "expired");
 
         cx.simulate_keystrokes("escape");
-        draw(cx);
+        draw_refreshed(cx);
         assert!(
             editor_focused(&workbench, cx),
             "focus is back in the editor"
         );
         cx.simulate_input("x");
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(text(&workbench, cx), "xalpha\n", "and it types there");
     }
 }

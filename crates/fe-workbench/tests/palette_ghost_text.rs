@@ -6,6 +6,7 @@ use std::{cell::RefCell, rc::Rc};
 use fe_buffer::{Buffer, Origin};
 use fe_editor::ghost_text::GhostText;
 use fe_gpui::{EditorSettings, EditorTheme, EditorView, GhostTextEvent};
+use fe_test_support::park_then_draw;
 use fe_workbench::{Launch, Workbench};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
@@ -54,16 +55,11 @@ fn opened(
         window.activate_window();
         window.focus(&workbench.focus_handle(cx), cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     let editor = workbench.read_with(cx, |workbench, cx| workbench.active_editor(cx).cloned());
     let editor = editor.expect("the file opens in an editor");
     assert!(cx.update(|window, cx| editor.focus_handle(cx).is_focused(window)));
     (dir, workbench, editor, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 /// Suggests [`SUGGESTION`] at the editor's caret and draws it.
@@ -78,7 +74,7 @@ fn suggest(editor: &Entity<EditorView>, cx: &mut VisualTestContext) {
         let ghost = GhostText::new(model.snapshot(), at, SUGGESTION, origin);
         view.set_ghost_text(Some(ghost), cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     assert!(shown(editor, cx));
 }
 
@@ -115,10 +111,10 @@ fn palette_accepts_the_suggestion(cx: &mut TestAppContext) {
     // Escaping out of the palette leaves the suggestion dropped.
     suggest(&editor, cx);
     cx.simulate_keystrokes("cmd-shift-p");
-    draw(cx);
+    park_then_draw(cx);
     assert!(!shown(&editor, cx), "the palette's focus drops it");
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    park_then_draw(cx);
     assert!(cx.update(|window, cx| editor.focus_handle(cx).is_focused(window)));
     assert_eq!(text(&editor, cx), TEXT);
     assert!(!shown(&editor, cx));
@@ -129,11 +125,11 @@ fn palette_accepts_the_suggestion(cx: &mut TestAppContext) {
     // dropped.
     suggest(&editor, cx);
     cx.simulate_keystrokes("cmd-shift-p");
-    draw(cx);
+    park_then_draw(cx);
     cx.simulate_input("accept suggestion");
-    draw(cx);
+    park_then_draw(cx);
     cx.simulate_keystrokes("enter");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(text(&editor, cx), format!("{SUGGESTION}{TEXT}"));
     assert!(!shown(&editor, cx));
     assert_eq!(

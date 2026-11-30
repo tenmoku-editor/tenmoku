@@ -13,6 +13,7 @@ use std::{
 };
 
 use fe_gpui::{EditorSettings, EditorTheme};
+use fe_test_support::draw;
 use fe_workbench::{GrammarOffer, GrammarOffers, Launch, Workbench, set_grammar_offers};
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
@@ -103,12 +104,6 @@ fn window(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext
         let theme = EditorTheme::default_dark(cx);
         Workbench::new(launch, theme, EditorSettings::default(), window, cx)
     })
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 /// Opens both in the one update, as a restored layout or a drop does.

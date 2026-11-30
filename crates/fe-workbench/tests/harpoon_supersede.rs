@@ -10,6 +10,7 @@ use std::{
 use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_config::harpoon::{MarkList, marks_file};
 use fe_gpui::{EditorSettings, EditorTheme, commands::RunCommand};
+use fe_test_support::draw;
 use fe_workbench::{Launch, Workbench};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
@@ -41,19 +42,14 @@ fn scratch() -> PathBuf {
     tempfile::tempdir().unwrap().keep()
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
-}
-
 fn dispatch(id: &str, cx: &mut VisualTestContext) {
     let context = ContextStack::new().with(ContextFrame::new("workbench"));
     let run = RunCommand(Invocation::of(id).unwrap().context(context));
     cx.update(|window, cx| window.dispatch_action(Box::new(run), cx));
 }
 
-fn press(key: &str, cx: &mut VisualTestContext) {
+/// Dispatches `key` alone: nothing runs or draws after it.
+fn dispatch_key(key: &str, cx: &mut VisualTestContext) {
     let key = gpui::Keystroke::parse(key).unwrap();
     cx.update(|window, cx| window.dispatch_keystroke(key, cx));
 }
@@ -165,7 +161,7 @@ fn a_dismissed_list_picker_does_not_open_its_row(cx: &mut TestAppContext) {
     let before = focus(cx);
     assert!(before.is_some(), "something has focus");
     let dismiss = |how: &str, cx: &mut VisualTestContext| match how {
-        "escape" => press("escape", cx),
+        "escape" => dispatch_key("escape", cx),
         _ => dispatch("workbench.harpoon_toggle_list", cx),
     };
     for how in ["escape", "toggle"] {
@@ -178,7 +174,7 @@ fn a_dismissed_list_picker_does_not_open_its_row(cx: &mut TestAppContext) {
 
         run("workbench.harpoon_toggle_list", cx);
         // Not simulate_keystrokes, which parks: the read must stay pending.
-        press("enter", cx);
+        dispatch_key("enter", cx);
         dismiss(how, cx);
         draw(cx);
         assert_eq!(tabs(&workbench, cx), (vec![], None), "{how}");

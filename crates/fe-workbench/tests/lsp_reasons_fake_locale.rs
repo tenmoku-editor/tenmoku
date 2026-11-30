@@ -13,8 +13,9 @@ use fe_command::l10n::catalogue::{
 };
 use fe_editor::decorations::DecorationKind;
 use fe_gpui::{EditorSettings, EditorTheme};
+use fe_test_support::draw;
 use fe_workbench::{Launch, Workbench};
-use gpui::{Focusable as _, TestAppContext, VisualTestContext};
+use gpui::{Focusable as _, TestAppContext};
 
 /// The fake locale's words for fe-lsp's reasons a document request isn't
 /// served.
@@ -35,12 +36,6 @@ lsp-unavailable-not-open = ⟦nöt öpen⟧
 };
 
 inventory::submit! { Registered(&FAKE_LOCALE) }
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
-}
 
 #[gpui::test]
 fn an_unserved_buffer_shows_its_words_in_a_fake_locale(cx: &mut TestAppContext) {

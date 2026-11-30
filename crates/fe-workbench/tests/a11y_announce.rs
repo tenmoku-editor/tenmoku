@@ -18,6 +18,7 @@ use std::{fs, path::Path, time::Duration};
 use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_editor::diagnostics::{Diagnostic, Severity};
 use fe_gpui::{EditorSettings, EditorTheme, EditorView, commands::RunCommand, set_vim_enabled};
+use fe_test_support::draw_refreshed;
 use fe_ui::{Node, Politeness, Role, announce, nodes};
 use fe_workbench::{Launch, Workbench};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
@@ -60,28 +61,23 @@ fn opened<'a>(
     });
     let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
     cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(path, window, cx)));
-    draw(cx);
+    draw_twice(cx);
     let editor = workbench.read_with(cx, |workbench, cx| {
         workbench.active_editor(cx).expect("a.txt opens").clone()
     });
     cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
-    draw(cx);
+    draw_twice(cx);
     (workbench, editor, cx)
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    for _ in 0..2 {
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
-    }
-    cx.run_until_parked();
+/// Two frames, each drawing every view afresh.
+fn draw_twice(cx: &mut VisualTestContext) {
+    draw_refreshed(cx);
+    draw_refreshed(cx);
 }
 
 fn drawn(cx: &mut VisualTestContext) -> Vec<Node> {
-    draw(cx);
+    draw_twice(cx);
     cx.update(|window, cx| nodes(window, cx))
 }
 
@@ -125,7 +121,7 @@ fn run(command: &str, cx: &mut VisualTestContext) {
         let run = RunCommand(Invocation::of(command).unwrap().context(context));
         window.dispatch_action(Box::new(run), cx);
     });
-    draw(cx);
+    draw_twice(cx);
 }
 
 fn notify(level: log::Level, message: &str, detail: Option<&str>, cx: &mut VisualTestContext) {
@@ -173,7 +169,7 @@ fn the_find_count_is_said_after_typing_settles_and_at_once_on_next(cx: &mut Test
     run("find.show", cx);
     mark(cx);
     cx.simulate_input("needle");
-    draw(cx);
+    draw_twice(cx);
     assert_eq!(said(cx).0, MARK, "not while the query is typed");
     cx.executor().advance_clock(Duration::from_millis(300));
     assert_eq!(said(cx), polite("1 of 3"));
@@ -195,10 +191,10 @@ fn the_find_count_is_said_after_typing_settles_and_at_once_on_next(cx: &mut Test
     // "needlezz", a key at a time.
     cx.simulate_keystrokes(&["backspace"; 8].join(" "));
     cx.executor().advance_clock(Duration::from_millis(300));
-    draw(cx);
+    draw_twice(cx);
     mark(cx);
     cx.simulate_input("needle");
-    draw(cx);
+    draw_twice(cx);
     assert_eq!(said(cx).0, MARK, "not before its own wait");
     cx.executor().advance_clock(Duration::from_millis(300));
     assert_eq!(said(cx), polite("1 of 3"));
@@ -241,7 +237,7 @@ fn run_then(
     });
     // The command has run; the background count waits for the executor.
     cx.update(after);
-    draw(cx);
+    draw_twice(cx);
 }
 
 #[gpui::test]
@@ -295,7 +291,7 @@ fn a_closed_bars_count_is_dropped_once_the_user_has_moved_on(cx: &mut TestAppCon
     // Undisturbed, it's said.
     assert!(!cx.update(|window, cx| editor.focus_handle(cx).contains_focused(window, cx)));
     cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
-    draw(cx);
+    draw_twice(cx);
     run("find.next", cx);
     assert!(said(cx).0.ends_with(" of 3"), "{:?}", said(cx));
 }
@@ -315,7 +311,7 @@ fn go_to_next_problem_says_the_diagnostic_at_once(cx: &mut TestAppContext) {
         assert!((editor.model_mut()).apply_diagnostics(1u32, id, version, items, Some(id)));
         cx.notify();
     });
-    draw(cx);
+    draw_twice(cx);
     mark(cx);
     run("diagnostics.next", cx);
     assert_eq!(said(cx), polite("error: not a number"));
@@ -326,7 +322,7 @@ fn vim_host_errors_are_assertive_and_the_command_line_is_named(cx: &mut TestAppC
     let dir = tempfile::tempdir().unwrap();
     let (_workbench, _editor, cx) = opened(dir.path(), cx);
     cx.update(|_, cx| set_vim_enabled(cx, true));
-    draw(cx);
+    draw_twice(cx);
 
     for (key, name) in [
         (":", "Command"),
@@ -341,7 +337,7 @@ fn vim_host_errors_are_assertive_and_the_command_line_is_named(cx: &mut TestAppC
             .collect();
         assert!(inputs.contains(&name.to_string()), "{key}: {inputs:?}");
         cx.simulate_keystrokes("escape");
-        draw(cx);
+        draw_twice(cx);
     }
 
     // `:e` with no file is the host's to answer, an error with no code.
@@ -406,11 +402,11 @@ fn a_count_owed_when_another_window_becomes_active_is_dropped(cx: &mut TestAppCo
     run("find.show", cx);
     mark(cx);
     cx.simulate_input("needle");
-    draw(cx);
+    draw_twice(cx);
     // Another window comes forward before the query's wait is up.
     let elsewhere = activate_elsewhere(cx);
     cx.executor().advance_clock(Duration::from_millis(300));
-    draw(cx);
+    draw_twice(cx);
     assert_eq!(said_in(elsewhere, cx), None, "not said in the other window");
     assert_eq!(said(cx).0, MARK, "nor in its own");
 }
@@ -428,7 +424,7 @@ fn a_toast_shown_in_an_inactive_window_is_not_said(cx: &mut TestAppContext) {
     let elsewhere = activate_elsewhere(cx);
     // The info toasts go, and the waiting one shows in the inactive window.
     cx.executor().advance_clock(Duration::from_secs(7));
-    draw(cx);
+    draw_twice(cx);
     assert_eq!(said_in(elsewhere, cx), None, "not said in the other window");
     assert_eq!(said(cx).0, MARK, "nor in its own");
 }
@@ -438,7 +434,7 @@ fn ex(line: &str, cx: &mut VisualTestContext) {
     cx.simulate_keystrokes(":");
     cx.simulate_input(line);
     cx.simulate_keystrokes("enter");
-    draw(cx);
+    draw_twice(cx);
 }
 
 #[gpui::test]
@@ -446,7 +442,7 @@ fn a_typed_git_failure_is_assertive(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (_workbench, _editor, cx) = opened(dir.path(), cx);
     cx.update(|_, cx| set_vim_enabled(cx, true));
-    draw(cx);
+    draw_twice(cx);
 
     // The folder is no repository: `answer_git_op` answers with a failure.
     mark(cx);
@@ -459,7 +455,7 @@ fn a_quickfix_failure_is_assertive_and_a_report_polite(cx: &mut TestAppContext) 
     let dir = tempfile::tempdir().unwrap();
     let (_workbench, _editor, cx) = opened(dir.path(), cx);
     cx.update(|_, cx| set_vim_enabled(cx, true));
-    draw(cx);
+    draw_twice(cx);
 
     // A report: the list's summary, with no jump.
     mark(cx);
@@ -472,7 +468,7 @@ fn a_quickfix_failure_is_assertive_and_a_report_polite(cx: &mut TestAppContext) 
     mark(cx);
     ex("make", cx);
     cx.executor().advance_clock(Duration::from_secs(1));
-    draw(cx);
+    draw_twice(cx);
     let (text, politeness) = said(cx);
     assert_eq!(politeness, Politeness::Assertive, "{text}");
     assert!(!text.starts_with('E'), "an uncoded failure: {text}");

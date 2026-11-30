@@ -14,6 +14,7 @@ use std::{
 
 use fe_gpui::{EditorSettings, EditorTheme, EditorView};
 use fe_syntax::{GrammarDeadlines, GrammarSpec};
+use fe_test_support::draw;
 use fe_workbench::{
     DetectGrammar, GrammarInstallError, GrammarOffer, GrammarOffers, GrammarPack, Launch,
     PROMPT_FILE, Workbench, set_grammar_offers,
@@ -227,12 +228,6 @@ fn window(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext
         let theme = EditorTheme::default_dark(cx);
         Workbench::new(launch, theme, EditorSettings::default(), window, cx)
     })
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 /// Far enough for an installed language to be seen to have registered.

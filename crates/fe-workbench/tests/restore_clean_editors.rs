@@ -20,6 +20,7 @@ use std::{
 use fe_buffer::{BackupId, BackupMeta, BackupStore, Buffer, UndoStore};
 use fe_command::{ContextFrame, ContextStack, Invocation, Value};
 use fe_gpui::{EditorSettings, EditorTheme, EditorView, commands::RunCommand, pane_item};
+use fe_test_support::draw;
 use fe_text::Text;
 use fe_workbench::{Launch, Workbench, window_layouts};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
@@ -232,12 +233,6 @@ fn launch(project: &Project, cx: &mut TestAppContext) -> (Entity<Workbench>, Vis
     });
     draw(&mut vcx);
     (workbench, vcx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 /// A few frames, a second apart: past hot exit's wait to back up a dirty

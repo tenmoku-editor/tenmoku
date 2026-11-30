@@ -43,6 +43,7 @@ use fe_command::l10n::catalogue::{
 use fe_editor::Changeset;
 use fe_gpui::{EditorSettings, EditorTheme, EditorView};
 use fe_lsp::{FileEdits, PositionEncoding};
+use fe_test_support::draw_refreshed;
 use fe_workbench::{ConfigDirOverride, Launch, Workbench};
 use gpui::{
     Bounds, ClipboardItem, Entity, Focusable as _, Modifiers, MouseButton, Pixels, TestAppContext,
@@ -100,20 +101,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        window.refresh();
-        window.draw(cx).clear(cx);
-    });
-    cx.run_until_parked();
-}
-
-/// Presses `keys`, a key at a time.
-fn press(keys: &str, cx: &mut VisualTestContext) {
+/// Presses `keys` a key at a time, drawing every view afresh after each.
+fn press_each(keys: &str, cx: &mut VisualTestContext) {
     for key in keys.split_whitespace() {
         cx.simulate_keystrokes(key);
-        draw(cx);
+        draw_refreshed(cx);
     }
 }
 
@@ -121,9 +113,9 @@ fn press(keys: &str, cx: &mut VisualTestContext) {
 /// typed, then Down to it among those it matches, and Enter.
 fn palette(title: &str, cx: &mut VisualTestContext) {
     cx.simulate_keystrokes("cmd-shift-p");
-    draw(cx);
+    draw_refreshed(cx);
     cx.simulate_input(title);
-    draw(cx);
+    draw_refreshed(cx);
     let titles: Vec<String> = cx.update(|window, cx| {
         let shell = (window.root::<Workbench>().flatten())
             .expect("the window's root is a workbench")
@@ -145,7 +137,7 @@ fn palette(title: &str, cx: &mut VisualTestContext) {
         cx.simulate_keystrokes("down");
     }
     cx.simulate_keystrokes("enter");
-    draw(cx);
+    draw_refreshed(cx);
 }
 
 /// Where the window draws what `selector` names, if it does.
@@ -159,7 +151,7 @@ fn bounds(selector: &str, cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> 
 fn until(cx: &mut VisualTestContext, done: impl Fn(&mut VisualTestContext) -> bool) -> bool {
     let until = Instant::now() + Duration::from_secs(10);
     loop {
-        draw(cx);
+        draw_refreshed(cx);
         if done(cx) {
             return true;
         }
@@ -183,7 +175,7 @@ fn right_click(selector: &str, cx: &mut VisualTestContext) {
         .center();
     cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
     cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
-    draw(cx);
+    draw_refreshed(cx);
 }
 
 fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
@@ -220,7 +212,7 @@ fn workbench<'a>(
         window.activate_window();
         window.focus(&workbench.focus_handle(cx), cx);
     });
-    draw(cx);
+    draw_refreshed(cx);
     (workbench, cx)
 }
 
@@ -236,7 +228,7 @@ fn open(
             workbench.open_document(path, window, cx)
         });
     });
-    draw(cx);
+    draw_refreshed(cx);
     workbench.read_with(cx, |workbench, cx| {
         workbench.active_editor(cx).expect("an editor").clone()
     })
@@ -288,30 +280,30 @@ mod git_panel {
         let dir = fixture();
         let root = &dunce::canonicalize(dir.path()).unwrap();
         let (workbench, cx) = workbench(root, false, cx);
-        press("ctrl-shift-g", cx);
+        press_each("ctrl-shift-g", cx);
         let panel = workbench.read_with(cx, |workbench, cx| {
             workbench.dock().read(cx).changes().clone()
         });
         cx.update(|window, cx| window.focus(&panel.focus_handle(cx), cx));
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(staged(root), ["a.rs"]);
 
         // b.rs, the second row: staged.
-        press("down down", cx);
+        press_each("down down", cx);
         palette("Git: Stage Selected Row", cx);
         assert_eq!(staged(root), ["a.rs", "b.rs"]);
 
         // a.rs, the first: unstaged.
-        press("up up up", cx);
+        press_each("up up up", cx);
         palette("Git: Unstage Selected Row", cx);
         assert_eq!(staged(root), ["b.rs"]);
 
         // c.rs, the last of b.rs, a.rs and c.rs: discarded, once asked.
-        press("down down down", cx);
+        press_each("down down down", cx);
         palette("Git: Discard Selected Row", cx);
         assert!(cx.has_pending_prompt(), "discarding asks first");
         cx.simulate_prompt_answer("Discard File");
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(fs::read_to_string(root.join("c.rs")).unwrap(), "head\n");
         assert_eq!(fs::read_to_string(root.join("a.rs")).unwrap(), "index\n");
     }
@@ -337,7 +329,7 @@ mod search_panel {
         // The query, run; the replacement.
         palette("Find in Files", cx);
         cx.simulate_input("foo");
-        press("enter", cx);
+        press_each("enter", cx);
         palette("Replace in Files…", cx);
         cx.simulate_input("bar");
         // A row per file, each with its line under it.
@@ -346,7 +338,7 @@ mod search_panel {
         assert_eq!(count("search-replace-file:", cx), 3);
 
         let replaced = |cx: &mut VisualTestContext| {
-            draw(cx);
+            draw_refreshed(cx);
             (files.iter())
                 .filter(|file| fs::read_to_string(file).unwrap() == "bar\n")
                 .count()
@@ -388,7 +380,7 @@ mod search_panel {
         let (_workbench, cx) = workbench(root, false, cx);
         palette("Find in Files", cx);
         cx.simulate_input("foo");
-        press("enter", cx);
+        press_each("enter", cx);
         palette("Replace in Files…", cx);
         cx.simulate_input("bar");
         assert!(until(cx, |cx| count("search-dismiss:", cx) == 3));
@@ -396,7 +388,7 @@ mod search_panel {
 
         // a.txt's first match, then its last.
         palette("Focus Search Results", cx);
-        press("down down", cx);
+        press_each("down down", cx);
         palette("Dismiss Selected File", cx);
         assert_eq!(count("search-dismiss:", cx), 2);
         palette("Replace in Selected File", cx);
@@ -423,7 +415,7 @@ mod search_panel {
         let (_workbench, cx) = workbench(root, false, cx);
         palette("Find in Files", cx);
         cx.simulate_input("foo");
-        press("enter", cx);
+        press_each("enter", cx);
         palette("Replace in Files…", cx);
         cx.simulate_input("bar");
         assert!(until(cx, |cx| count("search-dismiss:", cx) == 3));
@@ -432,7 +424,7 @@ mod search_panel {
 
         // a/, opened, then a.txt.
         palette("Focus Search Results", cx);
-        press("right right", cx);
+        press_each("right right", cx);
         palette("Dismiss Selected File", cx);
         palette("Replace in Selected File", cx);
         let read = |path: &Path| fs::read_to_string(path).unwrap();
@@ -465,7 +457,7 @@ mod search_panel {
         let (_workbench, cx) = workbench(root, false, cx);
         palette("Find in Files", cx);
         cx.simulate_input("foo");
-        press("enter", cx);
+        press_each("enter", cx);
         palette("Replace in Files…", cx);
         cx.simulate_input("bar");
         assert!(until(cx, |cx| count("search-dismiss:", cx) == 3));
@@ -473,7 +465,7 @@ mod search_panel {
 
         // The first file's match, then the middle file's row.
         palette("Focus Search Results", cx);
-        press("down", cx);
+        press_each("down", cx);
         palette("Dismiss Selected File", cx);
         assert_eq!(count("search-dismiss:", cx), 2);
         palette("Replace in Selected File", cx);
@@ -559,7 +551,7 @@ mod ai_changes {
                 workbench.show_ai_changeset(changeset, window, cx)
             })
         });
-        draw(cx);
+        draw_refreshed(cx);
         palette("Show AI Changes", cx);
         let texts = |cx: &mut VisualTestContext| -> Vec<String> {
             (paths.iter())
@@ -568,7 +560,7 @@ mod ai_changes {
         };
 
         // The first file accepted.
-        press("alt-]", cx);
+        press_each("alt-]", cx);
         palette("AI Changes: Accept Selected File", cx);
         let accepted = texts(cx);
         assert_eq!(
@@ -577,7 +569,7 @@ mod ai_changes {
             "{accepted:?}"
         );
         // The second rejected: decided, so Accept does nothing to it after.
-        press("alt-]", cx);
+        press_each("alt-]", cx);
         palette("AI Changes: Reject Selected File", cx);
         palette("AI Changes: Accept Selected File", cx);
         assert_eq!(texts(cx), accepted);
@@ -594,7 +586,7 @@ mod ai_changes {
                 })
             })
             .expect("previewed");
-            draw(cx);
+            draw_refreshed(cx);
             assert!(
                 bounds("ai-changes-apply", cx).is_some(),
                 "the preview shows"
@@ -664,7 +656,7 @@ mod commit_diff {
         let (wb, cx) = workbench(root, false, cx);
         graph(&wb, root, cx);
         // HEAD's row, the first.
-        press("up", cx);
+        press_each("up", cx);
         palette("Git: Open Changes", cx);
         until(cx, |cx| count("commit-diff-hunk:", cx) == 3);
         let hunks = |cx: &mut VisualTestContext| count("commit-diff-hunk:", cx);
@@ -674,10 +666,10 @@ mod commit_diff {
         palette("Commit Diff: Collapse All", cx);
         assert_eq!(hunks(cx), 0);
         // F7 goes to the first change, expanding its section, a.txt's.
-        press("f7", cx);
+        press_each("f7", cx);
         assert_eq!(hunks(cx), 2);
         // Shift-F7 from there wraps to the last, b.txt's.
-        press("shift-f7", cx);
+        press_each("shift-f7", cx);
         assert_eq!(hunks(cx), 3);
         // Its section, where navigation is, collapses and expands.
         palette("Commit Diff: Toggle Section", cx);
@@ -690,7 +682,7 @@ mod commit_diff {
 
         // In a.txt, the rows folded between its changes show: F7 goes on
         // from b.txt's section to its change, then wraps to a.txt's first.
-        press("f7 f7", cx);
+        press_each("f7 f7", cx);
         let folds = count("commit-diff-hidden:", cx);
         assert!(folds > 0, "a.txt's unchanged rows are folded");
         palette("Commit Diff: Show Hidden Lines", cx);
@@ -715,22 +707,22 @@ mod git_log {
         // Open Changes, Copy Commit Hash, Copy Subject: the second.
         right_click("git-log-row:0", cx);
         assert!(bounds("git-log-menu", cx).is_some());
-        press("down down enter", cx);
+        press_each("down down enter", cx);
         assert_eq!(clipboard(cx), Some(head));
         assert!(bounds("git-log-menu", cx).is_none(), "choosing closes it");
 
         // Up from none is the last; Escape closes it, choosing nothing.
         set_clipboard("-", cx);
         right_click("git-log-row:0", cx);
-        press("up escape", cx);
+        press_each("up escape", cx);
         assert!(bounds("git-log-menu", cx).is_none());
         assert_eq!(clipboard(cx).as_deref(), Some("-"));
         right_click("git-log-row:0", cx);
-        press("up enter", cx);
+        press_each("up enter", cx);
         assert_eq!(clipboard(cx).as_deref(), Some("second"));
         // Down wraps past the last to the first: Open Changes.
         right_click("git-log-row:0", cx);
-        press("up down enter", cx);
+        press_each("up down enter", cx);
         let opened = until(cx, |cx| bounds("commit-diff-header:0", cx).is_some());
         assert!(opened, "its changes open");
     }
@@ -746,7 +738,7 @@ mod git_log {
         graph(&wb, root, cx);
         let wait = |cx: &mut VisualTestContext| {
             cx.executor().advance_clock(Duration::from_secs(2));
-            draw(cx);
+            draw_refreshed(cx);
         };
         let rows = |cx: &mut VisualTestContext| count("git-log-row:", cx);
         assert_eq!(rows(cx), 2);
@@ -756,18 +748,18 @@ mod git_log {
         wait(cx);
         assert_eq!(rows(cx), 1, "filtered from the box");
         // Escape clears it, the keys still in the box.
-        press("escape", cx);
+        press_each("escape", cx);
         wait(cx);
         assert_eq!(rows(cx), 2);
         cx.simulate_input("no such commit");
         wait(cx);
         assert_eq!(rows(cx), 0, "typed into the box");
-        press("escape", cx);
+        press_each("escape", cx);
         wait(cx);
         assert_eq!(rows(cx), 2);
         // Escape in the empty box: Enter in the list expands its commit.
-        press("escape", cx);
-        press("down enter", cx);
+        press_each("escape", cx);
+        press_each("down enter", cx);
         assert!(rows(cx) > 2, "the commit's files are listed under it");
     }
 
@@ -790,7 +782,7 @@ mod git_log {
         let head = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
         let (wb, cx) = workbench(root, false, cx);
         graph(&wb, root, cx);
-        press("up", cx);
+        press_each("up", cx);
         palette("Git: Open Commit on Remote", cx);
         assert_eq!(
             cx.opened_url(),
@@ -842,9 +834,9 @@ mod shortcuts {
     /// Searches for `text`, then goes down into the list, its first line
     /// selected.
     fn find(text: &str, cx: &mut VisualTestContext) {
-        press("secondary-f cmd-backspace", cx);
+        press_each("secondary-f cmd-backspace", cx);
         cx.simulate_input(text);
-        press("down", cx);
+        press_each("down", cx);
     }
 
     /// The labels of the inputs the window draws.
@@ -898,28 +890,28 @@ mod shortcuts {
         set_clipboard("-", cx);
         right_click("shortcuts-row-find.close", cx);
         assert!(bounds("shortcuts-menu", cx).is_some());
-        press("down enter", cx);
+        press_each("down enter", cx);
         assert_eq!(clipboard(cx).as_deref(), Some("find.close"));
         assert!(bounds("shortcuts-menu", cx).is_none(), "choosing closes it");
 
         // Show Same Keybindings, the last: Up from none.
         right_click("shortcuts-row-find.close", cx);
-        press("up enter", cx);
+        press_each("up enter", cx);
         assert!(bounds("shortcuts-row-picker.dismiss", cx).is_some());
 
         // Add Keybinding, the second: the recorder, with its When field.
         find("find.close", cx);
         right_click("shortcuts-row-find.close", cx);
-        press("up down down enter", cx);
+        press_each("up down down enter", cx);
         assert_eq!(input_labels(cx), [SEARCH, "When"]);
 
         // In the fake locale, and back, the recorder still open.
         let tags: Vec<LanguageIdentifier> = vec!["qps-ploc".parse().unwrap()];
         cx.update(|_, cx| kiln::platform::locale::set_locale(cx, &tags));
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(input_labels(cx), ["⟦Séárçh kéýbíñdíñgs⟧", "⟦Whéñ⟧"]);
         cx.update(|_, cx| kiln::platform::locale::set_locale(cx, &[]));
-        draw(cx);
+        draw_refreshed(cx);
         assert_eq!(input_labels(cx), [SEARCH, "When"]);
     }
 }
@@ -949,28 +941,28 @@ mod settings {
 
         palette("Open Settings (UI)", cx);
         cx.simulate_input("code_actions_on_save");
-        press("down", cx);
+        press_each("down", cx);
         palette("Settings: Switch Scope", cx);
 
         // Add Item, on the selected row's list, then on the focused one's.
         palette("Settings: Add List Item", cx);
         assert!(bounds(&format!("setting-item-{KEY}-0"), cx).is_some());
         cx.simulate_input("x");
-        press("enter", cx);
+        press_each("enter", cx);
         assert_eq!(read(), "[editor]\ncode_actions_on_save = [\"x\"]\n");
         palette("Settings: Add List Item", cx);
         cx.simulate_input("y");
-        press("enter", cx);
+        press_each("enter", cx);
         assert_eq!(read(), "[editor]\ncode_actions_on_save = [\"x\", \"y\"]\n");
 
         // Up and Down between the items.
-        press("up", cx);
+        press_each("up", cx);
         cx.simulate_input("z");
-        press("enter", cx);
+        press_each("enter", cx);
         assert_eq!(read(), "[editor]\ncode_actions_on_save = [\"xz\", \"y\"]\n");
-        press("down", cx);
+        press_each("down", cx);
         cx.simulate_input("w");
-        press("enter", cx);
+        press_each("enter", cx);
         assert_eq!(
             read(),
             "[editor]\ncode_actions_on_save = [\"xz\", \"yw\"]\n"
@@ -981,11 +973,11 @@ mod settings {
         assert_eq!(read(), "[editor]\ncode_actions_on_save = [\"xz\"]\n");
         assert!(bounds(&format!("setting-item-{KEY}-1"), cx).is_none());
         cx.simulate_input("!");
-        press("enter", cx);
+        press_each("enter", cx);
         assert_eq!(read(), "[editor]\ncode_actions_on_save = [\"xz!\"]\n");
 
         // Reset to Default, from the list.
-        press("escape", cx);
+        press_each("escape", cx);
         palette("Settings: Reset to Default", cx);
         assert!(!read().contains("code_actions_on_save"), "{}", read());
 
@@ -993,7 +985,7 @@ mod settings {
         palette("Settings: Switch Scope", cx);
         palette("Settings: Add List Item", cx);
         cx.simulate_input("u");
-        press("enter", cx);
+        press_each("enter", cx);
         let user = || fs::read_to_string(config.join("settings.toml")).unwrap_or_default();
         until(cx, |_| user().contains("code_actions_on_save"));
         assert!(
@@ -1041,7 +1033,7 @@ mod settings {
         cx.update(|_, cx| cx.set_global(ConfigDirOverride(Some(config.clone()))));
         palette("Open Settings (UI)", cx);
         cx.simulate_input("code_actions_on_save");
-        press("down", cx);
+        press_each("down", cx);
         palette("Settings: Switch Scope", cx);
         (project, cx)
     }
@@ -1061,7 +1053,7 @@ mod settings {
 
         // From item b: the user's values, focus on the list.
         palette("Settings: Add List Item", cx);
-        press("up", cx);
+        press_each("up", cx);
         assert!(!list_focused(cx), "in item b");
         palette("Settings: Switch Scope", cx);
         assert!(list_focused(cx), "{:?}", focus_contexts(cx));
@@ -1072,14 +1064,14 @@ mod settings {
         // Reset from item b, whose default list is empty: focus on the
         // list, from which Add Item goes on.
         palette("Settings: Add List Item", cx);
-        press("up", cx);
+        press_each("up", cx);
         assert!(!list_focused(cx), "in item b");
         palette("Settings: Reset to Default", cx);
         assert!(!read().contains("code_actions_on_save"), "{}", read());
         assert!(list_focused(cx), "{:?}", focus_contexts(cx));
         palette("Settings: Add List Item", cx);
         cx.simulate_input("c");
-        press("enter", cx);
+        press_each("enter", cx);
         assert_eq!(read(), "[editor]\ncode_actions_on_save = [\"c\"]\n");
     }
 
@@ -1107,18 +1099,18 @@ mod settings {
         assert!(!shown(0, cx));
         // Up to the first, each in view as it's reached.
         for item in (0..12).rev() {
-            press("up", cx);
+            press_each("up", cx);
             assert!(until(cx, |cx| shown(item, cx)), "item {item} shows");
         }
 
         // Down to the end, out to the row and Enter: back to the first,
         // in view (T584 review F4).
         for item in 1..12 {
-            press("down", cx);
+            press_each("down", cx);
             assert!(until(cx, |cx| shown(item, cx)), "item {item} shows");
         }
         assert!(!shown(0, cx));
-        press("escape enter", cx);
+        press_each("escape enter", cx);
         assert!(until(cx, |cx| shown(0, cx)), "the first item shows");
     }
 }

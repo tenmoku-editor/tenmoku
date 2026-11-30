@@ -10,6 +10,7 @@ use std::{
 use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_config::recent::{self, Entry};
 use fe_gpui::{EditorSettings, EditorTheme, commands::RunCommand};
+use fe_test_support::draw;
 use fe_workbench::{Launch, Workbench};
 use gpui::{
     Bounds, Entity, Focusable as _, Keystroke, Pixels, TestAppContext, VisualTestContext, px, size,
@@ -51,12 +52,6 @@ fn seed(dir: &Path, count: usize) -> Vec<PathBuf> {
         recent::record(&list, Entry::File(file)).unwrap();
     }
     files
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn launch(cx: &mut TestAppContext) -> (Entity<Workbench>, VisualTestContext) {

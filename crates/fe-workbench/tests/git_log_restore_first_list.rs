@@ -13,6 +13,7 @@ use std::{
 
 use fe_command::{ContextFrame, ContextStack, Invocation, Value};
 use fe_gpui::{EditorSettings, EditorTheme, commands::RunCommand};
+use fe_test_support::draw;
 use fe_workbench::{Launch, Workbench, loader};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
@@ -67,12 +68,6 @@ fn repository(dir: &Path, file: &str, summary: &str) -> PathBuf {
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", summary]);
     dir.join(file)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn run(id: &str, cx: &mut VisualTestContext) {

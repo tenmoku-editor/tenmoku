@@ -132,6 +132,8 @@ fe-lsp = { workspace = true, features = ["test-support"] }
 fe-dap = { workspace = true, features = ["test-support"] }
 lsp-types.workspace = true
 gpui = { workspace = true, features = ["test-support", "leak-detection"] }
+# The tests' draw, press and type_text.
+fe-test-support.workspace = true
 # The a11y recorder (a11y_announcer.rs).
 fe-ui = { workspace = true, features = ["test-support"] }
 # The screenshots example renders with the real Metal platform.

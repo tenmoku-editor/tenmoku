@@ -2883,6 +2883,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fe-test-support"
+version = "0.3.1-preview.2"
+dependencies = [
+ "gpui-pre",
+ "tempfile",
+]
+
+[[package]]
 name = "fe-text"
 version = "0.4.0-preview.1"
 dependencies = [
@@ -2947,6 +2955,7 @@ dependencies = [
  "fe-runlog",
  "fe-syntax",
  "fe-terminal-view",
+ "fe-test-support",
  "fe-text",
  "fe-vim",
  "flate2",

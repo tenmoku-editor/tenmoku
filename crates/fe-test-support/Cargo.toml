@@ -1,0 +1,17 @@
+[package]
+name = "fe-test-support"
+description = "Test helpers for GPUI windows: draw a frame, press keys, type text; and executable scripts. Dev-dependency only."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
