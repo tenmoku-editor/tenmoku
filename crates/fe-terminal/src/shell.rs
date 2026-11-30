@@ -23,10 +23,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::EventListener;
-use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
+
+use crate::pty_loop::{after_cells, cells_before, logical_starts};
 
 /// Rows of history the `Term` keeps beyond the scrollback, so that what one
 /// parser call scrolls into history doesn't rotate rows out uncounted.
@@ -445,11 +447,30 @@ impl CommandBlock {
     }
 }
 
-/// A cell by absolute row (see the module's doc) and column.
+/// A boundary between cells, by absolute row (see the module's doc) and
+/// column: just before that cell. A column equal to the grid's width is past
+/// the row's last cell, where the cursor logically is once it has printed
+/// there and the wrap is pending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Spot {
     row: u64,
     col: usize,
+}
+
+impl Spot {
+    /// The spot by the cell it comes before, on a grid `columns` wide: past
+    /// a row's last cell is before the next row's first. Spots compare, and
+    /// what starts at one is found, by this.
+    fn next_cell(self, columns: usize) -> Spot {
+        if self.col < columns {
+            self
+        } else {
+            Spot {
+                row: self.row + 1,
+                col: 0,
+            }
+        }
+    }
 }
 
 /// A command block as recorded, by absolute rows.
@@ -471,12 +492,12 @@ struct Block {
 }
 
 impl Block {
-    /// The block's last row, from its end: the row before the end's if the
-    /// end starts a row.
-    fn last_row(&self) -> Option<u64> {
+    /// The block's last row on a grid `columns` wide, from its end: the row
+    /// before the end's if the end starts a row, but none above the prompt's.
+    fn last_row(&self, columns: usize) -> Option<u64> {
         let end = self.end?;
-        let before = end.col == 0 && end.row > self.prompt.row;
-        Some(end.row - u64::from(before))
+        let last = end.row.saturating_sub(u64::from(end.col == 0));
+        Some(last.max(self.prompt.next_cell(columns).row))
     }
 
     /// The spots a reflow moves: prompt, input, output and end.
@@ -490,8 +511,9 @@ impl Block {
 enum Anchor {
     /// Above the top of history: the reflow doesn't move it.
     Above(Spot),
-    /// `offset` cells into logical line `line`, counted from the top of
-    /// history.
+    /// `offset` text cells into logical line `line`, counted from the top of
+    /// history: the spacers a reflow adds and drops as wide chars move
+    /// between rows aren't counted.
     At { line: usize, offset: usize },
 }
 
@@ -606,15 +628,22 @@ impl ShellState {
     }
 
     /// The cursor's spot, or `None` on the alternate screen, whose rows
-    /// aren't counted.
+    /// aren't counted. With a wrap pending, the cursor stays on the last
+    /// cell it printed, and its spot is past it. (With autowrap off nothing
+    /// wraps: the next char overwrites that cell.)
     fn cursor<T>(&self, term: &Term<T>) -> Option<Spot> {
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return None;
         }
-        let point = term.grid().cursor.point;
+        let cursor = &term.grid().cursor;
+        let wraps = cursor.input_needs_wrap && term.mode().contains(TermMode::LINE_WRAP);
         Some(Spot {
-            row: self.base(term) + point.line.0.max(0) as u64,
-            col: point.column.0,
+            row: self.base(term) + cursor.point.line.0.max(0) as u64,
+            col: if wraps {
+                term.columns()
+            } else {
+                cursor.point.column.0
+            },
         })
     }
 
@@ -626,16 +655,20 @@ impl ShellState {
             return;
         };
         let now = Instant::now();
-        while self.blocks.back().is_some_and(|block| block.prompt >= at) {
+        let columns = term.columns();
+        let after = |spot: Spot| spot.next_cell(columns) > at.next_cell(columns);
+        while (self.blocks.back())
+            .is_some_and(|block| block.prompt.next_cell(columns) >= at.next_cell(columns))
+        {
             self.blocks.pop_back();
         }
         if let Some(last) = self.blocks.back_mut() {
-            if last.end.is_none_or(|end| end > at) {
+            if last.end.is_none_or(after) {
                 last.end = Some(at);
             }
             last.finished.get_or_insert(now);
             for spot in [&mut last.input, &mut last.output] {
-                if spot.is_some_and(|spot| spot > at) {
+                if spot.is_some_and(after) {
                     *spot = Some(at);
                 }
             }
@@ -685,10 +718,13 @@ impl ShellState {
 
     /// The command ended (`D`), with `code`: the newest block ends at the
     /// cursor. A `D` for a block whose command never started (`C`), as bash
-    /// sends for an empty command line, ends it with no exit code. On the
-    /// alternate screen the end's row is unknown: the next prompt sets it.
+    /// sends for an empty command line, ends it with no exit code. A `D` on
+    /// the alternate screen is ignored, as the other marks there are: it's of
+    /// a shell inside the program showing it, not of the block's command.
     fn end_block<T>(&mut self, term: &Term<T>, code: Option<i32>) {
-        let at = self.cursor(term);
+        let Some(at) = self.cursor(term) else {
+            return;
+        };
         let Some(block) = self.blocks.back_mut() else {
             return;
         };
@@ -697,18 +733,19 @@ impl ShellState {
         }
         block.finished = Some(Instant::now());
         block.exit_code = code.filter(|_| block.output.is_some());
-        if let Some(at) = at {
-            block.end = Some(at.max(block.prompt));
-        }
+        let columns = term.columns();
+        let above = at.next_cell(columns) < block.prompt.next_cell(columns);
+        block.end = Some(if above { block.prompt } else { at });
     }
 
     /// The blocks' rows past which each may still be on screen, oldest
     /// first: `None` for the newest while it hasn't ended.
-    fn block_last_rows(&self) -> impl Iterator<Item = Option<u64>> + '_ {
-        (self.blocks.iter().enumerate()).map(|(ix, block)| {
-            block.last_row().or_else(|| {
-                let next = self.blocks.get(ix + 1)?;
-                Some(next.prompt.row.saturating_sub(1).max(block.prompt.row))
+    fn block_last_rows(&self, columns: usize) -> impl Iterator<Item = Option<u64>> + '_ {
+        (self.blocks.iter().enumerate()).map(move |(ix, block)| {
+            block.last_row(columns).or_else(|| {
+                let next = self.blocks.get(ix + 1)?.prompt.next_cell(columns);
+                let prompt = block.prompt.next_cell(columns);
+                Some(next.row.saturating_sub(1).max(prompt.row))
             })
         })
     }
@@ -722,17 +759,20 @@ impl ShellState {
         let grid = term.grid();
         let top = self.base(term) as i64 - grid.display_offset() as i64;
         let bottom = top + grid.screen_lines() as i64 - 1;
+        let columns = grid.columns();
         let relative = |row: u64| (row as i64 - top) as isize;
-        (self.blocks.iter().zip(self.block_last_rows()))
+        let starts_on = |spot: Spot| relative(spot.next_cell(columns).row);
+        (self.blocks.iter().zip(self.block_last_rows(columns)))
             .filter(|(block, last)| {
-                block.prompt.row as i64 <= bottom && last.is_none_or(|last| last as i64 >= top)
+                block.prompt.next_cell(columns).row as i64 <= bottom
+                    && last.is_none_or(|last| last as i64 >= top)
             })
             .map(|(block, _)| CommandBlock {
                 id: block.id,
-                prompt_row: relative(block.prompt.row),
-                input_row: block.input.map(|spot| relative(spot.row)),
-                output_start_row: block.output.map(|spot| relative(spot.row)),
-                end_row: block.last_row().map(relative),
+                prompt_row: starts_on(block.prompt),
+                input_row: block.input.map(starts_on),
+                output_start_row: block.output.map(starts_on),
+                end_row: block.last_row(columns).map(relative),
                 exit_code: block.exit_code,
                 started: block.started,
                 finished: block.finished,
@@ -786,12 +826,15 @@ impl ShellState {
         }
         let input = block.input?;
         let cursor = self.cursor(term)?;
-        if (cursor.row, cursor.col) < (input.row, input.col) {
+        let columns = term.columns();
+        if cursor.next_cell(columns) < input.next_cell(columns) {
             return None;
         }
         let grid = term.grid();
+        // The cell the cursor shows on, which holds the last char while a
+        // wrap is pending: nothing can be drawn after the line there.
         let point = grid.cursor.point;
-        let after_is_blank = (point.column.0..grid.columns())
+        let after_is_blank = (point.column.0..columns)
             .all(|col| matches!(grid[Point::new(point.line, Column(col))].c, ' ' | '\0'));
         if !after_is_blank {
             return None;
@@ -823,10 +866,11 @@ impl ShellState {
         let base = self.base(term) as i64;
         let (top, bottom) = (grid.topmost_line().0, grid.bottommost_line().0);
         let line = |spot: Spot| (spot.row as i64 - base) as i32;
+        let from = from.next_cell(grid.columns());
         let start = if line(from) < top {
             Point::new(Line(top), Column(0))
         } else {
-            Point::new(Line(line(from)), Column(from.col.min(grid.columns() - 1)))
+            Point::new(Line(line(from)), Column(from.col))
         };
         // The cell before `to`.
         let end = if to.col > 0 {
@@ -842,16 +886,27 @@ impl ShellState {
         if end < start {
             return Some(String::new());
         }
+        // A wide char that didn't fit leaves a spacer at the end of its row.
+        // It's no text, and ending on it, `bounds_to_string` adds a char
+        // from another row.
+        let mut end = end;
+        if grid[end].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+            end.column -= 1;
+            if end < start {
+                return Some(String::new());
+            }
+        }
         Some(term.bounds_to_string(start, end))
     }
 
     /// Marks a prompt at the cursor's row, unless on the alternate screen.
     /// Marks below it are of rows the shell has since written over.
     fn mark<T>(&mut self, term: &Term<T>) {
-        if term.mode().contains(TermMode::ALT_SCREEN) {
+        let Some(at) = self.cursor(term) else {
             return;
-        }
-        let row = self.base(term) + term.grid().cursor.point.line.0.max(0) as u64;
+        };
+        // The row the prompt starts on, as its block has it.
+        let row = at.next_cell(term.columns()).row;
         while self.marks.back().is_some_and(|&mark| mark >= row) {
             self.marks.pop_back();
         }
@@ -914,7 +969,8 @@ impl ShellState {
         while self.marks.front().is_some_and(|&mark| mark < dropped) {
             self.marks.pop_front();
         }
-        while (self.block_last_rows().next())
+        let columns = grid.columns();
+        while (self.block_last_rows(columns).next())
             .is_some_and(|last| last.is_some_and(|last| last < dropped))
         {
             self.blocks.pop_front();
@@ -1006,7 +1062,8 @@ impl ShellState {
         if alt || (self.marks.is_empty() && self.blocks.is_empty()) {
             return anchors;
         }
-        let starts = logical_starts(term.grid());
+        let grid = term.grid();
+        let starts = logical_starts(grid);
         let base = self.base(term) as i64;
         let logical = |mark: u64| {
             let line = mark as i64 - base;
@@ -1016,14 +1073,13 @@ impl ShellState {
         };
         anchors.marks = self.marks.iter().map(|&mark| logical(mark)).collect();
         anchors.remembered = self.remembered.and_then(logical);
-        let columns = term.columns();
         let anchor = |spot: Spot| match logical(spot.row) {
             None => Anchor::Above(spot),
             Some(ix) => {
-                let row = (spot.row as i64 - base - i64::from(starts[ix])) as usize;
+                let row = (spot.row as i64 - base) as i32;
                 Anchor::At {
                     line: ix,
-                    offset: row * columns + spot.col,
+                    offset: cells_before(grid, starts[ix], row, spot.col),
                 }
             }
         };
@@ -1090,17 +1146,13 @@ impl ShellState {
         anchors: &[(u64, [Option<Anchor>; 4])],
     ) {
         let base = self.base(term) as i64;
-        let columns = term.columns();
-        let bottom = term.bottommost_line().0;
         let spot = |anchor: Anchor| match anchor {
             Anchor::Above(spot) => Some(spot),
             Anchor::At { line, offset } => {
-                let start = *starts.get(line)?;
-                let next = starts.get(line + 1).map_or(bottom + 1, |&next| next);
-                let row = (start + (offset / columns) as i32).min(next - 1);
+                let (row, col) = after_cells(term.grid(), *starts.get(line)?, offset);
                 Some(Spot {
                     row: (base + i64::from(row)) as u64,
-                    col: offset % columns,
+                    col,
                 })
             }
         };
@@ -1119,21 +1171,6 @@ impl ShellState {
             true
         });
     }
-}
-
-/// The grid line of each logical line's first row, top to bottom: a
-/// logical line is a row and the rows its `WRAPLINE` runs on to.
-fn logical_starts(grid: &Grid<Cell>) -> Vec<i32> {
-    let last = Column(grid.columns() - 1);
-    let mut starts = Vec::new();
-    let mut continues = false;
-    for line in grid.topmost_line().0..=grid.bottommost_line().0 {
-        if !continues {
-            starts.push(line);
-        }
-        continues = grid[Line(line)][last].flags.contains(Flags::WRAPLINE);
-    }
-    starts
 }
 
 #[cfg(test)]

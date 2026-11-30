@@ -661,25 +661,19 @@ impl GridTap {
             return;
         }
         let grid = term.grid();
-        let columns = grid.columns();
         let starts = logical_starts(grid);
         let row = self.heard_rows as i32;
         let ix = starts
             .partition_point(|&start| start <= row)
             .saturating_sub(1);
-        let mut cells: usize = (starts[ix]..row)
-            .map(|line| text_cells(&grid[Line(line)], columns))
-            .sum();
-        if row <= grid.bottommost_line().0 {
-            cells += text_cells(&grid[Line(row)], self.heard_cells.min(columns));
-        }
+        let cells = cells_before(grid, starts[ix], row, self.heard_cells);
         self.resizing = Some((ix, cells));
     }
 
     /// Finds where hearing goes on after `term` resized, before history is
     /// trimmed: rows the reflow put above the screen unheard are heard now.
     pub(crate) fn after_resize<T>(&mut self, term: &Term<T>) {
-        let Some((ix, mut cells)) = self.resizing.take() else {
+        let Some((ix, cells)) = self.resizing.take() else {
             return;
         };
         if term.mode().contains(TermMode::ALT_SCREEN) {
@@ -691,27 +685,8 @@ impl GridTap {
             self.heard_cells = 0;
             return;
         };
-        let columns = grid.columns();
-        let (last, bottom) = (grid.last_column(), grid.bottommost_line().0);
         // Down the line's rows, past the text cells heard.
-        let mut row = start;
-        loop {
-            let here = text_cells(&grid[Line(row)], columns);
-            let wraps = grid[Line(row)][last].flags.contains(Flags::WRAPLINE);
-            if cells < here || !wraps || row == bottom {
-                break;
-            }
-            cells -= here;
-            row += 1;
-        }
-        let line = &grid[Line(row)];
-        let mut column = 0;
-        while cells > 0 && column < columns {
-            if is_text(&line[Column(column)]) {
-                cells -= 1;
-            }
-            column += 1;
-        }
+        let (row, column) = after_cells(grid, start, cells);
         self.heard_cells = column;
         if row < 0 {
             self.heard_rows = 0;
@@ -792,8 +767,52 @@ fn text_cells(row: &Row<Cell>, end: usize) -> usize {
         .count()
 }
 
-/// The grid lines each logical line starts on, top first.
-fn logical_starts(grid: &Grid<Cell>) -> Vec<i32> {
+/// The text cells ([`is_text`]) from the start of grid line `start`, a
+/// logical line's first row, up to column `column` of grid line `row`.
+pub(crate) fn cells_before(grid: &Grid<Cell>, start: i32, row: i32, column: usize) -> usize {
+    let columns = grid.columns();
+    let end = grid.bottommost_line().0 + 1;
+    let mut cells = (start..row.min(end))
+        .map(|line| text_cells(&grid[Line(line)], columns))
+        .sum();
+    if row < end {
+        cells += text_cells(&grid[Line(row)], column.min(columns));
+    }
+    cells
+}
+
+/// Where `cells` text cells ([`is_text`]) into the logical line starting on
+/// grid line `start` end: the row, and the column just past the last of them.
+/// A row filled to there is followed by column 0 of the next, if the line
+/// goes on; if it doesn't, the column is the grid's width, past the row's
+/// last cell. More cells than the line has end on its last row.
+pub(crate) fn after_cells(grid: &Grid<Cell>, start: i32, mut cells: usize) -> (i32, usize) {
+    let columns = grid.columns();
+    let (last, bottom) = (grid.last_column(), grid.bottommost_line().0);
+    let mut row = start;
+    loop {
+        let here = text_cells(&grid[Line(row)], columns);
+        let wraps = grid[Line(row)][last].flags.contains(Flags::WRAPLINE);
+        if cells < here || !wraps || row == bottom {
+            break;
+        }
+        cells -= here;
+        row += 1;
+    }
+    let line = &grid[Line(row)];
+    let mut column = 0;
+    while cells > 0 && column < columns {
+        if is_text(&line[Column(column)]) {
+            cells -= 1;
+        }
+        column += 1;
+    }
+    (row, column)
+}
+
+/// The grid line of each logical line's first row, top to bottom: a logical
+/// line is a row and the rows its `WRAPLINE` runs on to.
+pub(crate) fn logical_starts(grid: &Grid<Cell>) -> Vec<i32> {
     let last = grid.last_column();
     let mut starts = Vec::new();
     let mut continues = false;

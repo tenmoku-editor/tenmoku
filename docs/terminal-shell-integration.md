@@ -41,9 +41,10 @@ add the snippet for your shell below to its startup file.
   empty line) ends the block with no exit code either. The terminal keeps
   the newest 1,000 blocks, each for as long as any of its rows are in the
   scrollback. Like prompt marks, blocks follow their lines when a resize
-  rewraps them, and programs on the alternate screen can't start or move
-  them. Nothing draws blocks yet: this is the model the terminal's view will
-  draw them from.
+  rewraps them, and programs on the alternate screen can't start, end or
+  move them: a `D` there, as from a shell running inside such a program,
+  leaves the outer command running. Nothing draws blocks yet: this is the
+  model the terminal's view will draw them from.
 
 The snippets send `133;B` so the command line of each block can be read.
 
@@ -194,14 +195,20 @@ view, oldest first; `snapshot_with_blocks()` returns them with the
   to the view's top row, negative above it and past its last row below.
   `end_row` is the block's last row: the row before the cursor's at `D` if
   the cursor was at the start of a row, else the cursor's row. A command
-  that printed nothing has an `output_start_row` past its `end_row`.
+  that printed nothing has an `output_start_row` past its `end_row`. A mark
+  made just after text filled a row to its last column, the wrap still
+  pending, is past that row: what it starts is on the next one, and what it
+  ends includes the last column.
 - `exit_code`, `started`, `finished`, and `duration()` (once it ended, if
   `C` marked its start) and `running()` (started, not ended).
 
-Internally (`crates/fe-terminal/src/shell.rs`) each mark is a cell by
-absolute row, the same row numbering the prompt marks use, so trimming
-history doesn't move it. A resize anchors each cell to its logical line and
-its offset in it, and puts it back after the reflow; a resize on the
-alternate screen uses the anchors taken as it hid the primary grid.
+Internally (`crates/fe-terminal/src/shell.rs`) each mark is the boundary
+before a cell, by absolute row, the same row numbering the prompt marks use,
+so trimming history doesn't move it; a column equal to the grid's width is
+past the row's last cell. A resize anchors each boundary to its logical line
+and the number of cells of text before it there (not the spacers a reflow
+adds and drops as wide characters move between rows), and puts it back after
+the reflow; a resize on the alternate screen uses the anchors taken as it hid
+the primary grid.
 Clearing history drops the blocks whose rows went, all but a block still
 running.

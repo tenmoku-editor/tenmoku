@@ -433,3 +433,219 @@ fn command_and_output_text_are_readable() {
     assert_eq!(terminal.command_text(first.id), None);
     assert_eq!(terminal.command_output(first.id), None);
 }
+
+/// The command line and output of block `id`.
+fn texts(terminal: &Terminal, id: u64) -> (String, String) {
+    (
+        terminal.command_text(id).expect("command text"),
+        terminal.command_output(id).expect("command output"),
+    )
+}
+
+/// Resizes `session` to each width in turn, checking block `id`'s command
+/// line and output stay `command` and `output`, and its last row holds the
+/// output's end.
+fn check_across_widths(
+    session: &Session,
+    widths: &[u16],
+    id: u64,
+    (command, output): (&str, &str),
+) {
+    for &cols in widths {
+        session.terminal.resize(size(cols, 10));
+        assert_eq!(
+            texts(&session.terminal, id),
+            (command.to_owned(), output.to_owned()),
+            "at {cols} columns"
+        );
+        let (snapshot, blocks) = session.terminal.snapshot_with_blocks();
+        let block = blocks.iter().find(|block| block.id == id).expect("block");
+        let last = snapshot.row_text(block.end_row.expect("ended") as usize);
+        let tail = output.chars().last().expect("output");
+        assert!(
+            last.ends_with(tail),
+            "at {cols} columns, row {last:?}; {block:#?}"
+        );
+    }
+}
+
+#[test]
+fn output_ending_at_a_new_width_keeps_its_end() {
+    // 20 chars with `D` right after them, then a prompt on a row of its own.
+    let script = format!(
+        r"printf '{A}$ {B}run\n{C}abcdefghijklmnopqrst{d0}\n{A}$ {B}'; read x",
+        d0 = d(0),
+    );
+    let session = Session::sh(&script, 40, 10, 100);
+    let blocks = session.wait_for_blocks("two blocks", |blocks| blocks.len() == 2);
+    let id = blocks[0].id;
+    let expected = ("run", "abcdefghijklmnopqrst");
+    // Exactly the width, half of it and a quarter, and back.
+    check_across_widths(&session, &[40, 20, 40, 10, 5, 20, 40], id, expected);
+    session.terminal.resize(size(20, 10));
+    let blocks = session.terminal.command_blocks();
+    assert_eq!(rows(&blocks[0]), (0, Some(0), Some(1), Some(1), Some(0)));
+    assert_eq!(blocks[1].prompt_row, 2);
+}
+
+#[test]
+fn a_hidden_grid_resized_to_the_output_width_keeps_its_end() {
+    let script = format!(
+        r"printf '{A}$ {B}run\n{C}abcdefghijklmnopqrst{d0}\n{A}$ {B}'; read x
+        printf '\033[?1049halt'; read x
+        printf '\033[?1049lback'; read x",
+        d0 = d(0),
+    );
+    let session = Session::sh(&script, 40, 10, 100);
+    let blocks = session.wait_for_blocks("two blocks", |blocks| blocks.len() == 2);
+    let id = blocks[0].id;
+    session.next_step("alt");
+    session.terminal.resize(size(20, 10));
+    session.next_step("back");
+    assert_eq!(
+        texts(&session.terminal, id),
+        ("run".to_owned(), "abcdefghijklmnopqrst".to_owned())
+    );
+    let blocks = session.terminal.command_blocks();
+    assert_eq!(rows(&blocks[0]), (0, Some(0), Some(1), Some(1), Some(0)));
+}
+
+#[test]
+fn full_width_output_without_a_line_break_keeps_its_last_char() {
+    // `D` with the wrap pending, then no `D` at all: the next prompt, also
+    // marked with the wrap pending, ends the block. Last, a running one.
+    let script = format!(
+        r"printf '{A}$ {B}one\n{C}abcdefghij{d0}\n'
+        printf '{A}$ {B}two\n{C}klmnopqrst'
+        printf '{A}$ three{B}\n{C}uvwxyzABCD'; read x",
+        d0 = d(0),
+    );
+    let session = Session::sh(&script, 10, 10, 100);
+    session.wait_for_text("uvwxyzABCD");
+    let blocks = session.wait_for_blocks("three blocks", |blocks| {
+        blocks.len() == 3 && blocks[2].output_start_row.is_some()
+    });
+    let terminal = &session.terminal;
+    assert_eq!(rows(&blocks[0]), (0, Some(0), Some(1), Some(1), Some(0)));
+    // The third prompt starts on the row after the second block's output.
+    assert_eq!(rows(&blocks[1]), (2, Some(2), Some(3), Some(3), None));
+    assert_eq!(blocks[2].prompt_row, 4);
+    let expected = [
+        ("one", "abcdefghij"),
+        ("two", "klmnopqrst"),
+        ("", "uvwxyzABCD"),
+    ];
+    for cols in [10, 20, 5, 10] {
+        terminal.resize(size(cols, 10));
+        for (block, (command, output)) in blocks.iter().zip(expected) {
+            assert_eq!(
+                texts(terminal, block.id),
+                (command.to_owned(), output.to_owned()),
+                "at {cols} columns"
+            );
+        }
+    }
+}
+
+#[test]
+fn prompt_navigation_finds_a_prompt_marked_with_the_wrap_pending() {
+    let script = format!(r"printf '{A}$ one\nabcdefghij{A}$ two\nx\ny'; read x");
+    let session = Session::sh(&script, 10, 2, 100);
+    session.wait_for_text("y");
+    assert!(session.terminal.scroll_to_prompt(false));
+    assert_eq!(session.terminal.snapshot().row_text(0), "$ two");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_full_width_prompt_is_no_part_of_the_command_B_starts() {
+    // `B` with the wrap pending after a prompt as wide as the grid; the
+    // command line is typed on the next row.
+    let script = format!(
+        r"printf '{A}prompt-10>{B}'; read x
+        printf 'ls\n{C}out\n{d0}{A}prompt-10>{B}'; read x",
+        d0 = d(0),
+    );
+    // No echo of the answers to `read`, which would land after the prompt.
+    let script = format!("stty -echo; {script}");
+    let session = Session::sh(&script, 10, 10, 100);
+    let blocks = session.wait_for_blocks("the prompt", |blocks| {
+        blocks.len() == 1 && blocks[0].input_row.is_some()
+    });
+    assert_eq!(blocks[0].prompt_row, 0);
+    assert_eq!(blocks[0].input_row, Some(1));
+    session.next_step("out");
+    let blocks = session.wait_for_blocks("the next prompt", |blocks| {
+        blocks.len() == 2 && blocks[1].input_row.is_some()
+    });
+    assert_eq!(rows(&blocks[0]), (0, Some(1), Some(2), Some(2), Some(0)));
+    let id = blocks[0].id;
+    check_across_widths(&session, &[10, 20, 5, 10], id, ("ls", "out"));
+}
+
+#[test]
+fn wide_chars_keep_their_place_across_reflows() {
+    // On 5 columns `abcd界` doesn't fit a row: a spacer pads the first. The
+    // command line has the same shape, and the last block's output ends just
+    // before a wide char that moves to the next row.
+    let script = format!(
+        r"printf '{A}$ {B}ec界cd界z\n{C}abcd界xy{d0}\n'
+        printf '{A}$ {B}w\n{C}界界界界界界!{d0}\n'
+        printf '{A}$ {B}s\n{C}abcd{d7}界tail\n{A}$ {B}'; read x",
+        d0 = d(0),
+        d7 = d(7),
+    );
+    let session = Session::sh(&script, 40, 10, 100);
+    let blocks = session.wait_for_blocks("four blocks", |blocks| blocks.len() == 4);
+    let widths = [5, 40, 6, 4, 7, 5, 40];
+    for cols in widths {
+        session.terminal.resize(size(cols, 40));
+        let terminal = &session.terminal;
+        assert_eq!(
+            texts(terminal, blocks[0].id),
+            ("ec界cd界z".to_owned(), "abcd界xy".to_owned()),
+            "at {cols} columns"
+        );
+        assert_eq!(
+            texts(terminal, blocks[1].id),
+            ("w".to_owned(), "界界界界界界!".to_owned()),
+            "at {cols} columns"
+        );
+        assert_eq!(
+            texts(terminal, blocks[2].id),
+            ("s".to_owned(), "abcd".to_owned()),
+            "at {cols} columns"
+        );
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_D_on_the_alternate_screen_ends_no_block() {
+    // A nested shell in a full-screen program marks a whole command while
+    // the outer one runs.
+    let script = format!(
+        r"printf '{A}$ {B}outer\n{C}before\n'
+        printf '\033[?1049h{A}$ {B}inner\n{C}x\n{d7}alt'; read x
+        printf '\033[?1049lafter\n'; read x
+        printf '{d0}done'; read x",
+        d0 = d(0),
+        d7 = d(7),
+    );
+    let session = Session::sh(&script, 40, 10, 100);
+    session.wait_for_text("alt");
+    session.next_step("after");
+    let blocks = session.terminal.command_blocks();
+    assert_eq!(blocks.len(), 1, "{blocks:#?}");
+    assert!(blocks[0].running(), "{blocks:#?}");
+    assert_eq!(rows(&blocks[0]), (0, Some(0), Some(1), None, None));
+
+    session.next_step("done");
+    let blocks = session.wait_for_blocks("the end", |blocks| !blocks[0].running());
+    assert_eq!(blocks.len(), 1, "{blocks:#?}");
+    assert_eq!(blocks[0].exit_code, Some(0));
+    assert_eq!(
+        texts(&session.terminal, blocks[0].id),
+        ("outer".to_owned(), "before\nafter".to_owned())
+    );
+}
