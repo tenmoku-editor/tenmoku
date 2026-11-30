@@ -5,6 +5,7 @@
 
 use fe_buffer::Buffer;
 use fe_editor::{EditorModel, IndentStyle};
+use fe_test_support::draw_frame;
 use gpui::{Bounds, Entity, TestAppContext, VisualTestContext, px};
 
 use super::*;
@@ -27,12 +28,8 @@ fn editor<'a>(
         EditorView::new(model, EditorTheme::default_dark(cx), cx)
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 /// The last frame's guides as laid out, after checking it painted just
@@ -159,7 +156,7 @@ fn a_wrapped_row_s_continuation_breaks_the_guide(cx: &mut TestAppContext) {
         },
         cx,
     );
-    draw(cx);
+    draw_frame(cx);
     let (pieces, line_height) = view.read_with(cx, |view, _| {
         let frame = &view.layout.as_ref().expect("drawn").frame;
         let pieces = (frame.rows.iter())
@@ -192,7 +189,7 @@ fn the_caret_s_block_is_active_and_the_setting_turns_guides_off(cx: &mut TestApp
         view.model_mut().set_cursor(start + 4);
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
     let theme = view.read_with(cx, |view, _| view.theme.clone());
     let placed = guides(&view, cx);
     assert_eq!(
@@ -209,7 +206,7 @@ fn the_caret_s_block_is_active_and_the_setting_turns_guides_off(cx: &mut TestApp
             ..EditorSettings::default()
         };
         view.update(cx, |view, cx| view.apply_settings(&settings, cx));
-        draw(cx);
+        draw_frame(cx);
     };
     set(false, cx);
     assert!(!view.read_with(cx, |view, _| view.theme.indent_guides));

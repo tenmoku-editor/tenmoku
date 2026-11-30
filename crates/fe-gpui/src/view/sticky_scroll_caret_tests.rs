@@ -5,6 +5,7 @@
 
 use fe_buffer::Buffer;
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{Entity, Focusable as _, Pixels, TestAppContext, VisualTestContext, px, size};
 
 use crate::{EditorTheme, EditorView, element::sticky_scroll::Painted, init, vim::set_vim_enabled};
@@ -46,13 +47,8 @@ fn editor(on: bool, cx: &mut TestAppContext) -> (Entity<EditorView>, &mut Visual
         window.focus(&view.focus_handle(cx), cx);
         set_vim_enabled(cx, on);
     });
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn line_height(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> f32 {
@@ -69,14 +65,14 @@ fn caret_and_top(view: &Entity<EditorView>, row: u32, top: u32, cx: &mut VisualT
         view.model.set_cursor(start);
         view.changed(cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     let line_height = line_height(view, cx);
     view.update(cx, |view, cx| {
         view.scroll.y = px(top as f32 * line_height);
         view.autoscroll = false;
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn band(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Option<Painted> {
@@ -127,7 +123,7 @@ fn moving_up_into_the_band_scrolls_the_caret_out_from_under_it(cx: &mut TestAppC
         assert_eq!(caret(&view, cx), (60, line_height * 5.));
         for step in 1..=6 {
             cx.simulate_keystrokes(key);
-            draw(cx);
+            park_then_draw(cx);
             let (row, top) = caret(&view, cx);
             assert_eq!(row, 60 - step, "vim {on}, {key}");
             // A row below the band, not fe-display's three rows down.
@@ -147,7 +143,7 @@ fn a_caret_below_the_band_stays_where_it_is(cx: &mut TestAppContext) {
     let line_height = px(line_height(&view, cx));
     caret_and_top(&view, 70, 55, cx);
     cx.simulate_keystrokes("up");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(caret(&view, cx), (69, line_height * 14.));
     assert_eq!(top_row(&view, cx), 55);
 }
@@ -162,31 +158,31 @@ fn after_zt_the_band_pins_only_what_is_above_the_caret(cx: &mut TestAppContext) 
 
     // nvim's top row, the caret's, and nothing pinned over it.
     cx.simulate_keystrokes("z t");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(top_row(&view, cx), row);
     assert_eq!(caret(&view, cx), (row, px(0.)));
     assert_eq!(pinned(&view, cx), Vec::<u32>::new());
     // Again, which leaves the top row where it is.
     cx.simulate_keystrokes("z t");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(top_row(&view, cx), row);
     assert_eq!(pinned(&view, cx), Vec::<u32>::new());
     // Scrolled back a row at a time, the caret stays and the band pins as
     // many rows as fit above it.
     cx.simulate_keystrokes("ctrl-y");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(top_row(&view, cx), row - 1);
     assert_eq!(caret(&view, cx), (row, line_height));
     assert_eq!(pinned(&view, cx), HEADERS[..1]);
     cx.simulate_keystrokes("ctrl-y ctrl-y");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(top_row(&view, cx), row - 3);
     assert_eq!(pinned(&view, cx), HEADERS[..3]);
     assert!(band_bottom(&view, cx) <= caret(&view, cx).1);
 
     // The caret's next move autoscrolls past the band again.
     cx.simulate_keystrokes("k");
-    draw(cx);
+    park_then_draw(cx);
     let (_, top) = caret(&view, cx);
     assert!(top >= band_bottom(&view, cx) + line_height, "{top:?}");
 }
@@ -209,13 +205,13 @@ fn a_view_too_short_for_the_band_keeps_the_caret_shown_over_it(cx: &mut TestAppC
         let line_height = line_height(&view, cx);
         // Eight rows, and the band five deep in the nested function.
         cx.simulate_resize(size(px(800.), px(8. * line_height)));
-        draw(cx);
+        park_then_draw(cx);
         let row = NESTED + 10;
         caret_and_top(&view, row, row - 6, cx);
         assert_eq!(pinned(&view, cx).len(), 5, "vim {on}");
         for step in 1..=3 {
             cx.simulate_keystrokes(key);
-            draw(cx);
+            park_then_draw(cx);
             let (at, top) = caret(&view, cx);
             assert_eq!(at, row - step, "vim {on}");
             // Shown whole, with the band over none of it.
@@ -225,7 +221,7 @@ fn a_view_too_short_for_the_band_keeps_the_caret_shown_over_it(cx: &mut TestAppC
             );
             assert!(band_bottom(&view, cx) <= top, "vim {on} {step}: {top:?}");
             // And still so on the next frame.
-            draw(cx);
+            park_then_draw(cx);
             assert!(
                 band_bottom(&view, cx) <= caret(&view, cx).1,
                 "vim {on} {step}"
@@ -247,7 +243,7 @@ fn a_scroll_before_the_frame_overrides_clearing_the_band(cx: &mut TestAppContext
         view.changed(cx);
         view.set_scroll_top(56., cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(top_row(&view, cx), 56);
     assert_eq!(caret(&view, cx), (57, px(line_height)));
     assert_eq!(pinned(&view, cx), HEADERS);
@@ -259,17 +255,17 @@ fn a_cancelled_search_puts_back_the_band_as_it_was(cx: &mut TestAppContext) {
     let row = NESTED + 10;
     caret_and_top(&view, row, row - 8, cx);
     cx.simulate_keystrokes("z t");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(pinned(&view, cx), Vec::<u32>::new());
     cx.simulate_keystrokes("/ w _ 3 escape");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(top_row(&view, cx), row);
     assert_eq!(pinned(&view, cx), Vec::<u32>::new());
 
     // The caret under the band, as a scroll left it: so it stays.
     caret_and_top(&view, 60, 58, cx);
     cx.simulate_keystrokes("/ w _ 3 escape");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(top_row(&view, cx), 58);
     assert_eq!(pinned(&view, cx), HEADERS);
 }
@@ -292,8 +288,8 @@ fn a_caret_move_while_parsing_clears_the_band_once_parsed(cx: &mut TestAppContex
     assert_eq!(top_row(&view, cx), 55);
     assert!(view.read_with(cx, |view, _| view.clear_band));
     // Parsed, a row below the band.
-    draw(cx);
-    draw(cx);
+    park_then_draw(cx);
+    park_then_draw(cx);
     assert_eq!(pinned(&view, cx), HEADERS);
     let (row, top) = caret(&view, cx);
     assert_eq!(row, 58);
@@ -318,7 +314,7 @@ fn the_band_clears_vims_cursor_in_visual_mode(cx: &mut TestAppContext) {
     // row, not the model's head below, is kept a row below the band.
     caret_and_top(&view, 60, 55, cx);
     cx.simulate_keystrokes("ctrl-v k k");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(
         view.read_with(cx, |view, _| view.vim_mode()),
         Some("visual_block")
@@ -335,7 +331,7 @@ fn the_band_clears_vims_cursor_in_visual_mode(cx: &mut TestAppContext) {
     let row = NESTED + 10;
     caret_and_top(&view, row, row - 8, cx);
     cx.simulate_keystrokes("v $ z t");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(top_row(&view, cx), row);
     assert_eq!(painted_caret_top(&view, cx), px(0.));
     assert_eq!(pinned(&view, cx), Vec::<u32>::new());
@@ -368,8 +364,8 @@ fn a_search_preview_while_parsing_clears_the_band_off_its_match(cx: &mut TestApp
     assert!(view.read_with(cx, |view, _| view.syntax.as_ref().unwrap().is_parsing()));
     assert!(row_top(&view, found, cx).is_some(), "previewed");
     // Parsed, the match is a row below the band, the caret where it was.
-    draw(cx);
-    draw(cx);
+    park_then_draw(cx);
+    park_then_draw(cx);
     assert_eq!(pinned(&view, cx).len(), 5);
     let top = row_top(&view, found, cx).expect("still shown");
     assert_eq!(top, band_bottom(&view, cx) + line_height);

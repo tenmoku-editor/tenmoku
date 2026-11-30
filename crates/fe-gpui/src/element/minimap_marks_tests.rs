@@ -10,6 +10,7 @@ use fe_editor::{
     EditorModel,
     diagnostics::{Diagnostic, Severity},
 };
+use fe_test_support::{draw_frame, park_then_draw};
 use fe_vim::search::{FindQuery, Pattern};
 use gpui::{
     Bounds, Entity, Focusable as _, Hsla, Pixels, TestAppContext, VisualTestContext, point, px,
@@ -37,18 +38,8 @@ fn editor<'a>(
     view.update(cx, |view, cx| {
         view.set_minimap(Some(MinimapOptions::default()), cx)
     });
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    frame(cx);
-}
-
-/// Draws a frame without letting background work land first.
-fn frame(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn painted(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Painted {
@@ -96,7 +87,7 @@ fn select(view: &Entity<EditorView>, ranges: &[Range<usize>], cx: &mut VisualTes
             }));
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn select_one(view: &Entity<EditorView>, range: Range<usize>, cx: &mut VisualTestContext) {
@@ -177,7 +168,7 @@ fn counted_find_matches_mark_their_columns_and_a_stale_count_nothing(cx: &mut Te
     let (view, cx) = editor(&numbered(5), "main.rs", cx);
     let color = theme(&view, cx).minimap_find_match;
     find(&view, "value", cx);
-    draw(cx);
+    park_then_draw(cx);
     let all: Vec<_> = (0..5).map(|row| (row, 4..9)).collect();
     assert_eq!(marks(&view, color, cx), all);
 
@@ -190,9 +181,9 @@ fn counted_find_matches_mark_their_columns_and_a_stale_count_nothing(cx: &mut Te
         view.model.insert("// ");
         cx.notify();
     });
-    frame(cx);
+    draw_frame(cx);
     assert_eq!(marks(&view, color, cx), []);
-    draw(cx);
+    park_then_draw(cx);
     let moved: Vec<_> = (0..5)
         .map(|row| (row, if row == 0 { 7..12 } else { 4..9 }))
         .collect();
@@ -219,7 +210,7 @@ fn errors_and_warnings_mark_their_columns_and_information_and_hints_nothing(
         ],
         cx,
     );
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(
         marks(&view, theme.minimap_error, cx),
         [(0, 3..4), (1, 8..9)]
@@ -238,7 +229,7 @@ fn git_changes_mark_a_lane_at_the_inner_edge(cx: &mut TestAppContext) {
         view.model.set_diff_base(Some(base.into()));
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     let theme = theme(&view, cx);
     let painted = painted(&view, cx);
     let (left, top) = (painted.bounds.left(), painted.bounds.top());
@@ -262,7 +253,7 @@ fn rows_deleted_from_the_end_mark_the_edge_below_the_last_row(cx: &mut TestAppCo
         view.model.set_diff_base(Some("a\nb".into()));
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     let theme = theme(&view, cx);
     let painted = painted(&view, cx);
     let (left, top) = (painted.bounds.left(), painted.bounds.top());
@@ -277,7 +268,7 @@ fn only_the_counted_matches_on_the_rows_shown_are_marked(cx: &mut TestAppContext
     let (view, cx) = editor(&numbered(100_000), "notes.txt", cx);
     let color = theme(&view, cx).minimap_find_match;
     find(&view, "value", cx);
-    draw(cx);
+    park_then_draw(cx);
     let shown = view.read_with(cx, |view, _| {
         let geometry = &view
             .layout
@@ -298,7 +289,7 @@ fn only_the_counted_matches_on_the_rows_shown_are_marked(cx: &mut TestAppContext
     select_one(&view, far..far + 3, cx);
     assert_eq!(painted(&view, cx).marks.len(), 200);
     view.update(cx, |view, cx| view.set_scroll_top(50_000., cx));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(painted(&view, cx).marks, []);
 }
 
@@ -311,10 +302,10 @@ fn a_caret_move_a_find_count_or_diagnostics_rebuild_no_tile(cx: &mut TestAppCont
     select_one(&view, 30..60, cx);
     assert!(!marks(&view, theme.minimap_selection, cx).is_empty());
     find(&view, "value", cx);
-    draw(cx);
+    park_then_draw(cx);
     assert!(!marks(&view, theme.minimap_find_match, cx).is_empty());
     diagnose(&view, vec![(4..9, Severity::Error)], cx);
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(marks(&view, theme.minimap_error, cx), [(0, 4..9)]);
     select_one(&view, 70..70, cx);
     assert_eq!(built(&view, cx), Vec::<u32>::new());

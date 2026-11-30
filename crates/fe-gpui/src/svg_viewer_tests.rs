@@ -4,16 +4,12 @@
 
 use std::path::{Path, PathBuf};
 
+use fe_test_support::park_then_draw;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use kiln_shell::PaneItem as _;
 use tempfile::TempDir;
 
 use super::*;
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
 
 /// A focused viewer of `path`, with `root` as the workspace, loaded and
 /// drawn.
@@ -30,8 +26,8 @@ fn open_viewer<'a>(
     });
     let focus = viewer.read_with(cx, |viewer, _| viewer.focus.clone());
     cx.update(|window, cx| window.focus(&focus, cx));
-    draw(cx);
-    draw(cx);
+    park_then_draw(cx);
+    park_then_draw(cx);
     (viewer, cx)
 }
 
@@ -193,17 +189,17 @@ fn zoom_in_rerenders_after_settling(cx: &mut TestAppContext) {
     assert_eq!(drawn, (80, 60));
     let at = viewer.read_with(cx, |viewer, _| viewer.viewport_centre());
     viewer.update(cx, |viewer, cx| viewer.zoom_to(8., at, cx));
-    draw(cx);
+    park_then_draw(cx);
     // The bitmap scales until the zoom has settled.
     cx.executor().advance_clock(Duration::from_millis(100));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(
         viewer.read_with(cx, |viewer, _| viewer.rendered_size().unwrap()),
         drawn
     );
     cx.executor().advance_clock(Duration::from_millis(100));
-    draw(cx);
-    draw(cx);
+    park_then_draw(cx);
+    park_then_draw(cx);
     let wanted = (
         (40. * 8. * scale_factor).ceil() as u32,
         (30. * 8. * scale_factor).ceil() as u32,
@@ -219,9 +215,9 @@ fn zoom_in_rerenders_after_settling(cx: &mut TestAppContext) {
     );
     // Zooming back out leaves the larger picture be.
     viewer.update(cx, |viewer, cx| viewer.zoom_to(1., at, cx));
-    draw(cx);
+    park_then_draw(cx);
     cx.executor().advance_clock(Duration::from_millis(300));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(
         viewer.read_with(cx, |viewer, _| viewer.rendered_size().unwrap()),
         wanted
@@ -436,7 +432,7 @@ fn a_restored_svg_still_links_files_in_the_workspace(cx: &mut TestAppContext) {
     let restored = futures::FutureExt::now_or_never(restoring)
         .flatten()
         .expect("restored");
-    draw(cx);
+    park_then_draw(cx);
     restored.read_with(cx, |viewer, _| {
         assert_eq!(viewer.message(), None);
         assert_eq!(viewer.pixel_size(), Some((40, 30)));
@@ -480,10 +476,10 @@ fn sharpening_compares_both_sides(cx: &mut TestAppContext) {
     let at = viewer.read_with(cx, |viewer, _| viewer.viewport_centre());
     for zoom in [2.1, 2.9] {
         viewer.update(cx, |viewer, cx| viewer.zoom_to(zoom, at, cx));
-        draw(cx);
+        park_then_draw(cx);
         cx.executor().advance_clock(Duration::from_millis(300));
-        draw(cx);
-        draw(cx);
+        park_then_draw(cx);
+        park_then_draw(cx);
         let wanted = rendered_size_at((1., 100.), zoom * scale_factor);
         let drawn = viewer.read_with(cx, |viewer, _| viewer.rendered_size().unwrap());
         assert!(

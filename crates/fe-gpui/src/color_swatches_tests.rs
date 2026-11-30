@@ -5,6 +5,7 @@
 use fe_buffer::{Buffer, Origin};
 use fe_command::Invocation;
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{
     Bounds, Entity, Focusable as _, Hsla, Modifiers, Pixels, Rgba, TestAppContext,
     VisualTestContext, point, px,
@@ -29,13 +30,8 @@ fn editor<'a>(
         window.activate_window();
         window.focus(&view.focus_handle(cx), cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn painted(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<Painted> {
@@ -44,7 +40,7 @@ fn painted(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<Painted
 
 fn set(view: &Entity<EditorView>, swatches: Vec<ColorSwatch>, cx: &mut VisualTestContext) {
     view.update(cx, |view, _| view.set_color_swatches(swatches));
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn swatch(offset: usize, rgba: [f32; 4]) -> ColorSwatch {
@@ -69,7 +65,7 @@ fn edit(
         drop(buffer);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 /// Equal to within a hair of a pixel: boxes are sums of float widths.
@@ -150,7 +146,7 @@ fn swatches_and_inlay_hints_coexist(cx: &mut TestAppContext) {
         let version = view.model.snapshot().version();
         view.set_inlay_hints(version, vec![hint(colon, "x"), hint(hash, "c:")]);
     });
-    draw(cx);
+    park_then_draw(cx);
     let (swatches, hints) = view.read_with(cx, |view, _| {
         (
             view.painted_swatches.clone(),
@@ -176,7 +172,7 @@ fn swatches_and_inlay_hints_coexist(cx: &mut TestAppContext) {
         "hints kept"
     );
     view.update(cx, |view, _| view.clear_inlay_hints());
-    draw(cx);
+    park_then_draw(cx);
     let swatches = painted(&view, cx);
     assert_eq!(swatches.len(), 2);
     assert_eq!(swatches[0].color, hsla(RED));
@@ -247,7 +243,7 @@ fn swatch_alpha_paints_over_the_checkerboard(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| {
         view.set_colors(EditorPalette::fastedit_light(), cx)
     });
-    draw(cx);
+    park_then_draw(cx);
     let light_theme = painted(&view, cx);
     assert_eq!(light_theme[0].checker.len(), 3);
     assert_ne!(light_theme[0].checker[1].1, dark);
@@ -277,7 +273,7 @@ fn the_caret_skips_the_gap(cx: &mut TestAppContext) {
 /// checking that each painted caret is outside every gap.
 fn walk(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<usize> {
     view.update(cx, |view, _| view.model.set_cursor(0));
-    draw(cx);
+    park_then_draw(cx);
     let mut visited = Vec::new();
     for _ in 0..TEXT.len() {
         let head = view.read_with(cx, |view, _| view.model.primary_selection().head());
@@ -297,7 +293,7 @@ fn walk(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<usize> {
         }
         let invocation = Invocation::of("editor.move_right").unwrap();
         cx.update(|window, cx| window.dispatch_action(Box::new(RunCommand(invocation)), cx));
-        draw(cx);
+        park_then_draw(cx);
         let next = view.read_with(cx, |view, _| view.model.primary_selection().head());
         if next == head {
             break;
@@ -312,12 +308,12 @@ fn wrapped_rows_keep_swatches(cx: &mut TestAppContext) {
     let text = "#abcdef ".repeat(40) + "\n";
     let (view, cx) = editor(cx, &text);
     view.update(cx, |view, _| view.model_mut().set_soft_wrap(true));
-    draw(cx);
+    park_then_draw(cx);
     let em = caret(&view, 1, cx).left() - caret(&view, 0, cx).left();
     let text_left = view.read_with(cx, |view, _| view.layout.as_ref().unwrap().frame.text_left);
     let height = cx.update(|window, _| window.viewport_size().height);
     cx.simulate_resize(gpui::size(px(text_left) + em * 40., height));
-    draw(cx);
+    park_then_draw(cx);
     let rows = |view: &Entity<EditorView>, cx: &mut VisualTestContext| {
         let mut tops: Vec<Pixels> = (0..text.len())
             .map(|offset| caret(view, offset, cx).top())
@@ -378,7 +374,7 @@ fn swatches_show_beside_the_annotation_column(cx: &mut TestAppContext) {
         };
         view.set_gutter_annotations(Some(annotations), cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     let column = view.read_with(cx, |view, _| {
         view.layout.as_ref().unwrap().frame.annotation_column.width
     });

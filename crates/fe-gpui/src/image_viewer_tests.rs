@@ -8,6 +8,7 @@ use std::{
 };
 
 use fe_command::Value;
+use fe_test_support::park_then_draw;
 use gpui::{
     AppContext as _, Entity, Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent, TestAppContext,
     TouchPhase, VisualTestContext, point, px,
@@ -31,11 +32,6 @@ fn write_png(path: &Path, width: u32, height: u32, rgba: [u8; 4]) {
         .unwrap();
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 /// A focused viewer of `path` in a headless window, loaded and drawn.
 fn open_viewer<'a>(
     cx: &'a mut TestAppContext,
@@ -49,8 +45,8 @@ fn open_viewer<'a>(
     });
     let focus = viewer.read_with(cx, |viewer, _| viewer.focus.clone());
     cx.update(|window, cx| window.focus(&focus, cx));
-    draw(cx);
-    draw(cx);
+    park_then_draw(cx);
+    park_then_draw(cx);
     (viewer, cx)
 }
 
@@ -119,7 +115,7 @@ fn actual_size_is_one_pixel_per_point(cx: &mut TestAppContext) {
     let (viewer, cx) = open_viewer(cx, &path);
     // `cmd-1` is `image.zoom_actual` in the viewer's key context.
     cx.simulate_keystrokes("cmd-1");
-    draw(cx);
+    park_then_draw(cx);
     let actual = geometry(&viewer, cx);
     assert_eq!(actual.scale, 1.);
     assert_eq!(actual.bounds.size, size(px(3000.), px(2000.)));
@@ -129,7 +125,7 @@ fn actual_size_is_one_pixel_per_point(cx: &mut TestAppContext) {
     });
 
     cx.simulate_keystrokes("cmd-0");
-    draw(cx);
+    park_then_draw(cx);
     viewer.read_with(cx, |viewer, _| assert_eq!(viewer.zoom(), Zoom::Fit));
 }
 
@@ -144,7 +140,7 @@ fn zoom_steps_stop_at_the_ends(cx: &mut TestAppContext) {
     let mut seen = Vec::new();
     for _ in 0..14 {
         cx.simulate_keystrokes("cmd-=");
-        draw(cx);
+        park_then_draw(cx);
         seen.push(scale(cx));
     }
     assert_eq!(
@@ -156,7 +152,7 @@ fn zoom_steps_stop_at_the_ends(cx: &mut TestAppContext) {
     let mut seen = Vec::new();
     for _ in 0..14 {
         cx.simulate_keystrokes("cmd--");
-        draw(cx);
+        park_then_draw(cx);
         seen.push(scale(cx));
     }
     assert_eq!(
@@ -181,13 +177,13 @@ fn wheel_zoom_keeps_the_pointer_point_fixed(cx: &mut TestAppContext) {
     let (_dir, path) = png(3000, 2000, [1, 2, 3, 255]);
     let (viewer, cx) = open_viewer(cx, &path);
     cx.simulate_keystrokes("cmd-1");
-    draw(cx);
+    park_then_draw(cx);
     let view = viewport(&viewer, cx);
     let at = view.origin + point(px(300.), px(200.));
     let before = pixel_under(geometry(&viewer, cx), at);
     for dy in [-40., -40., 60.] {
         cx.simulate_event(cmd_wheel(at, dy));
-        draw(cx);
+        park_then_draw(cx);
         let geometry = geometry(&viewer, cx);
         let after = pixel_under(geometry, at);
         assert!((after.0 - before.0).abs() < 0.5, "{before:?} {after:?}");
@@ -204,7 +200,7 @@ fn wheel_zoom_keeps_the_pointer_point_fixed(cx: &mut TestAppContext) {
         modifiers: Modifiers::default(),
         phase: TouchPhase::Moved,
     });
-    draw(cx);
+    park_then_draw(cx);
     let after = pixel_under(geometry(&viewer, cx), at);
     assert!((after.0 - before.0).abs() < 0.5 && (after.1 - before.1).abs() < 0.5);
 }
@@ -215,10 +211,10 @@ fn click_toggles_fit_and_actual(cx: &mut TestAppContext) {
     let (viewer, cx) = open_viewer(cx, &path);
     let at = geometry(&viewer, cx).bounds.center();
     cx.simulate_click(at, Modifiers::default());
-    draw(cx);
+    park_then_draw(cx);
     viewer.read_with(cx, |viewer, _| assert_eq!(viewer.zoom(), Zoom::Scale(1.)));
     cx.simulate_click(at, Modifiers::default());
-    draw(cx);
+    park_then_draw(cx);
     viewer.read_with(cx, |viewer, _| assert_eq!(viewer.zoom(), Zoom::Fit));
 }
 
@@ -227,7 +223,7 @@ fn drag_pans_a_zoomed_image(cx: &mut TestAppContext) {
     let (_dir, path) = png(3000, 2000, [1, 2, 3, 255]);
     let (viewer, cx) = open_viewer(cx, &path);
     cx.simulate_keystrokes("cmd-1");
-    draw(cx);
+    park_then_draw(cx);
     let scroll = |cx: &mut VisualTestContext| viewer.read_with(cx, |viewer, _| viewer.scroll);
     let before = scroll(cx);
     let start = point(px(500.), px(400.));
@@ -242,7 +238,7 @@ fn drag_pans_a_zoomed_image(cx: &mut TestAppContext) {
         MouseButton::Left,
         Modifiers::default(),
     );
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(scroll(cx), before + point(px(100.), px(50.)));
     // A drag isn't a click: the zoom stays.
     viewer.read_with(cx, |viewer, _| assert_eq!(viewer.zoom(), Zoom::Scale(1.)));
@@ -254,7 +250,7 @@ fn drag_pans_a_zoomed_image(cx: &mut TestAppContext) {
         modifiers: Modifiers::default(),
         touch_phase: TouchPhase::Moved,
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(scroll(cx).y, before.y + px(80.));
     cx.simulate_event(ScrollWheelEvent {
         position: start,
@@ -262,7 +258,7 @@ fn drag_pans_a_zoomed_image(cx: &mut TestAppContext) {
         modifiers: Modifiers::default(),
         touch_phase: TouchPhase::Moved,
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(scroll(cx).x, px(0.));
 }
 
@@ -349,7 +345,7 @@ fn status_items_show_dimensions_size_and_zoom(cx: &mut TestAppContext) {
         ]
     );
     cx.simulate_keystrokes("cmd-=");
-    draw(cx);
+    park_then_draw(cx);
     let items = items(cx);
     assert_eq!(items[2].1, "150%");
     assert_eq!(items[2].2.as_deref(), Some("image.zoom_fit"));
@@ -360,7 +356,7 @@ fn reload_on_activation_after_the_file_changed(cx: &mut TestAppContext) {
     let (_dir, path) = png(10, 10, [1, 2, 3, 255]);
     let (viewer, cx) = open_viewer(cx, &path);
     cx.simulate_keystrokes("cmd-=");
-    draw(cx);
+    park_then_draw(cx);
     viewer.read_with(cx, |viewer, _| {
         assert_eq!(viewer.pixel_size(), Some((10, 10)))
     });
@@ -368,13 +364,13 @@ fn reload_on_activation_after_the_file_changed(cx: &mut TestAppContext) {
     // Changed while the window was in the background.
     cx.deactivate_window();
     write_png(&path, 64, 48, [9, 9, 9, 255]);
-    draw(cx);
+    park_then_draw(cx);
     // Nothing is checked while it's away.
     viewer.read_with(cx, |viewer, _| {
         assert_eq!(viewer.pixel_size(), Some((10, 10)))
     });
     cx.update(|window, _| window.activate_window());
-    draw(cx);
+    park_then_draw(cx);
     viewer.read_with(cx, |viewer, _| {
         assert_eq!(viewer.pixel_size(), Some((64, 48)));
         // The zoom is kept.
@@ -384,9 +380,9 @@ fn reload_on_activation_after_the_file_changed(cx: &mut TestAppContext) {
     // Gone.
     std::fs::remove_file(&path).unwrap();
     cx.deactivate_window();
-    draw(cx);
+    park_then_draw(cx);
     cx.update(|window, _| window.activate_window());
-    draw(cx);
+    park_then_draw(cx);
     viewer.read_with(cx, |viewer, _| {
         assert_eq!(viewer.message().map(|m| m.as_ref()), Some("File not found"));
     });
@@ -457,7 +453,7 @@ async fn restore_round_trips_the_path_and_zoom(cx: &mut TestAppContext) {
     let (_dir, path) = png(3000, 2000, [1, 2, 3, 255]);
     let (viewer, cx) = open_viewer(cx, &path);
     cx.simulate_keystrokes("cmd-=");
-    draw(cx);
+    park_then_draw(cx);
     let state = viewer
         .read_with(cx, |viewer, cx| viewer.serialize(cx))
         .expect("a state");

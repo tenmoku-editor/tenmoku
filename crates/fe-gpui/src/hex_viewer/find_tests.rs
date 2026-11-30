@@ -8,16 +8,17 @@ use std::sync::{
 };
 
 use fe_fileview::FindOutcome;
+use fe_test_support::draw_frame;
 use futures::channel::oneshot;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 
-use super::tests::{draw, file_of, run, secondary, selected, viewer};
+use super::tests::{file_of, run, secondary, selected, viewer};
 use super::*;
 
 /// Opens Find with its key and types `text` over what it held.
 fn find(cx: &mut VisualTestContext, text: &str) {
     cx.simulate_keystrokes(&format!("{}-f", secondary()));
-    draw(cx);
+    draw_frame(cx);
     cx.simulate_input(text);
     cx.run_until_parked();
 }
@@ -73,7 +74,7 @@ fn hex_query_finds_bytes_with_nul_and_newline(cx: &mut TestAppContext) {
     assert_eq!(selected(&viewer, cx), 300..305);
 
     // The match found is outlined, until the query changes.
-    draw(cx);
+    draw_frame(cx);
     let outlined =
         |cx: &mut VisualTestContext| viewer.read_with(cx, |v, _| v.painted_match.clone());
     assert_eq!(outlined(cx), Some(300..305));
@@ -81,7 +82,7 @@ fn hex_query_finds_bytes_with_nul_and_newline(cx: &mut TestAppContext) {
     // An odd digit count, or a char that isn't hex, says why, and searches
     // nothing.
     find(cx, "de0");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(
         outlined(cx),
         None,
@@ -139,7 +140,7 @@ fn find_wraps_and_reports_not_found(cx: &mut TestAppContext) {
     find(cx, "CAFE");
     assert_eq!(selected(&viewer, cx), 16..18);
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(viewer.read_with(cx, |v, _| v.opened()), None);
 
     // With the input closed, the view's keys still step through the query.
@@ -161,7 +162,7 @@ fn find_wraps_and_reports_not_found(cx: &mut TestAppContext) {
     assert_eq!(selected(&viewer, cx), 16..18);
     assert_eq!(said(&viewer, cx).1, Some(FindSaid::Wrapped));
     // Said in the header, with the input closed.
-    draw(cx);
+    draw_frame(cx);
     assert!(cx.debug_bounds(verbatim!("hex-viewer-said")).is_some());
     cx.simulate_keystrokes(previous);
     cx.run_until_parked();
@@ -179,11 +180,11 @@ fn find_wraps_and_reports_not_found(cx: &mut TestAppContext) {
     events.borrow_mut().clear();
     find(cx, "CA FE BA BE");
     assert_eq!(selected(&viewer, cx), 1000..1002);
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(viewer.read_with(cx, |v, _| v.painted_match.clone()), None);
     assert_eq!(said(&viewer, cx), (None, Some(FindSaid::NotFound)));
     assert_eq!(*events.borrow(), [HexViewerEvent::NotFound]);
-    draw(cx);
+    draw_frame(cx);
     assert!(cx.debug_bounds(verbatim!("hex-viewer-said")).is_some());
 }
 
@@ -247,7 +248,7 @@ fn a_new_query_stops_the_running_search(cx: &mut TestAppContext) {
     // Switching to Go to Offset stops one, and the selection stays.
     let release = hold_next();
     cx.simulate_keystrokes(&format!("{}-f", secondary()));
-    draw(cx);
+    draw_frame(cx);
     cx.simulate_input("AA");
     let switched = flag(cx);
     until_begun(cx, 4);
@@ -279,7 +280,7 @@ fn a_new_query_stops_the_running_search(cx: &mut TestAppContext) {
     });
     drop(viewer);
     // The last frame's elements held it too.
-    draw(cx);
+    draw_frame(cx);
     cx.run_until_parked();
     assert!(stopped(&third));
     release.send(()).unwrap();

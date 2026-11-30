@@ -2,14 +2,15 @@
 //! is painted in bounded pieces.
 
 use fe_display::layout::MAX_SHAPED_ROW_BYTES;
+use fe_test_support::draw_frame;
 use gpui::TestAppContext;
 
-use super::{draw, editor, scroll_right, suggest, texts};
+use super::{editor, scroll_right, suggest, texts};
 
 #[gpui::test]
 fn oversized_cluster_is_shaped_in_bounded_pieces(cx: &mut TestAppContext) {
     let (view, cx) = editor(cx);
-    draw(cx);
+    draw_frame(cx);
     let row = format!("a{}tail!", "\u{301}".repeat(10_000));
     suggest(&view, &format!("bar(\n{row}\n)"), cx);
     let (_, rows) = texts(&view, cx).expect("shown");

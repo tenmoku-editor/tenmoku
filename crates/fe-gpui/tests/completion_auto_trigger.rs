@@ -19,6 +19,7 @@ use fe_gpui::{
     CompletionFuture, CompletionProvider, EditorSettings, EditorTheme, EditorView, ResolveFuture,
     init, set_vim_enabled,
 };
+use fe_test_support::draw_frame;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
 /// Offers `alpha` and `alter` over the two chars before the caret, and
@@ -110,24 +111,20 @@ fn editor<'a>(
         window.focus(&view.focus_handle(cx), cx);
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     Editor { view, provider, cx }
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 impl Editor<'_> {
     fn wait(&mut self, time: Duration) {
         self.cx.executor().advance_clock(time);
         self.cx.run_until_parked();
-        draw(self.cx);
+        draw_frame(self.cx);
     }
 
     fn keys(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
-        draw(self.cx);
+        draw_frame(self.cx);
     }
 
     fn asked(&self) -> Vec<(usize, CompletionTrigger)> {
@@ -242,7 +239,7 @@ fn no_quick_suggestion_in_comments_or_strings(cx: &mut TestAppContext) {
             view.model_mut().set_cursor(offset);
             cx.notify();
         });
-        draw(e.cx);
+        draw_frame(e.cx);
     };
     at(&mut e, in_string + 2);
     e.keys("a l");
@@ -284,7 +281,7 @@ fn in_comments_and_in_strings_turn_them_on(cx: &mut TestAppContext) {
         view.model_mut().set_cursor(in_string);
         cx.notify();
     });
-    draw(e.cx);
+    draw_frame(e.cx);
     e.keys("a l");
     e.wait(DELAY * 2);
     assert_eq!(e.asked().len(), 2, "in a string");
@@ -352,7 +349,7 @@ fn settings_applied_live_turn_it_off_and_on(cx: &mut TestAppContext) {
 fn vim_asks_only_in_insert_mode(cx: &mut TestAppContext) {
     let mut e = editor("let x = |;\n", None, settings(), cx);
     e.cx.update(|_, cx| set_vim_enabled(cx, true));
-    draw(e.cx);
+    draw_frame(e.cx);
 
     // Normal mode's keys are commands, which ask nothing.
     e.keys("w b e");
@@ -396,7 +393,7 @@ fn several_carets_or_a_snippet_under_way_ask_nothing(cx: &mut TestAppContext) {
         ]);
         cx.notify();
     });
-    draw(e.cx);
+    draw_frame(e.cx);
     e.keys("a l");
     e.wait(DELAY * 4);
     assert_eq!(e.asked(), [], "two carets");
@@ -410,7 +407,7 @@ fn several_carets_or_a_snippet_under_way_ask_nothing(cx: &mut TestAppContext) {
         );
         cx.notify();
     });
-    draw(e.cx);
+    draw_frame(e.cx);
     assert!(e.view.read_with(e.cx, |view, _| view.model().in_snippet()));
     e.keys("a l");
     e.wait(DELAY * 4);
@@ -522,7 +519,7 @@ fn without_a_provider_the_buffer_s_words_open_the_menu(cx: &mut TestAppContext) 
 fn enter_types_vim_s_new_line_in_insert_mode(cx: &mut TestAppContext) {
     let mut e = editor("let x = |;\n", None, settings(), cx);
     e.cx.update(|_, cx| set_vim_enabled(cx, true));
-    draw(e.cx);
+    draw_frame(e.cx);
     e.keys("i a l");
     e.wait(DELAY);
     assert!(e.shown());
@@ -547,7 +544,7 @@ fn accept_run_from_no_key_accepts(cx: &mut TestAppContext) {
         window.dispatch_action(Box::new(fe_gpui::commands::RunCommand(invocation)), cx)
     });
     e.cx.run_until_parked();
-    draw(e.cx);
+    draw_frame(e.cx);
     assert_eq!(e.text(), "let x = alpha;\n");
     assert!(!e.shown());
 }
@@ -567,7 +564,7 @@ fn the_context_is_the_typed_char_s(cx: &mut TestAppContext) {
         view.model_mut().set_cursor(after_comment);
         cx.notify();
     });
-    draw(e.cx);
+    draw_frame(e.cx);
     e.keys("a l");
     e.wait(DELAY);
     assert_eq!(
@@ -702,7 +699,7 @@ fn a_long_buffer_s_words_follow_the_caret(cx: &mut TestAppContext) {
     e.cx.update(|window, cx| {
         window.dispatch_action(Box::new(fe_gpui::commands::RunCommand(invocation)), cx)
     });
-    draw(e.cx);
+    draw_frame(e.cx);
     assert_eq!(e.caret(), e.text().len());
     e.keys("ctrl-space");
     e.wait(DELAY);
@@ -787,7 +784,7 @@ fn loading_rust_editor<'a>(
         window.activate_window();
         window.focus(&view.focus_handle(cx), cx);
     });
-    draw(cx);
+    draw_frame(cx);
     assert!(
         view.read_with(cx, |view, _| view.is_loading_language()),
         "the grammar loads in the background"
@@ -796,7 +793,7 @@ fn loading_rust_editor<'a>(
 }
 
 /// Dispatches `key` without running anything in the background.
-fn press(key: &str, cx: &mut VisualTestContext) {
+fn dispatch_key(key: &str, cx: &mut VisualTestContext) {
     let window = cx.update(|window, _| window.window_handle());
     cx.dispatch_keystroke(window, gpui::Keystroke::parse(key).unwrap());
 }
@@ -813,8 +810,8 @@ fn a_language_still_loading_isnt_plain_text(cx: &mut TestAppContext) {
     let (view, cx) = loading_rust_editor(text, text.len() - 1, wanted, Some(provider.clone()), cx);
     // Typed in a comment before the grammar is there: nothing is asked,
     // then or once it is.
-    press("a", cx);
-    press("l", cx);
+    dispatch_key("a", cx);
+    dispatch_key("l", cx);
     assert_eq!(
         view.read_with(cx, |view, _| view.model().text().to_string()),
         "fn main() {}\n// note al\n"
@@ -822,7 +819,7 @@ fn a_language_still_loading_isnt_plain_text(cx: &mut TestAppContext) {
     for _ in 0..40 {
         cx.executor().advance_clock(DELAY);
         cx.run_until_parked();
-        draw(cx);
+        draw_frame(cx);
     }
     assert!(view.read_with(cx, |view, _| view.syntax().is_some()));
     assert_eq!(*provider.asked.borrow(), []);
@@ -848,9 +845,9 @@ fn a_buffer_whose_language_loads_shares_no_words(cx: &mut TestAppContext) {
     cx_notes.run_until_parked();
     let text = "fn main() {}\nal";
     let (view, cx) = loading_rust_editor(text, text.len(), wanted, None, cx);
-    press("ctrl-space", cx);
+    dispatch_key("ctrl-space", cx);
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     let labels: Vec<String> = (view
         .read_with(cx, |view, _| view.completion_matches())
         .into_iter())
@@ -867,7 +864,7 @@ fn compose(e: &mut Editor, text: &str) {
             view.replace_and_mark_text_in_range(None, text, None, window, cx)
         })
     });
-    draw(e.cx);
+    draw_frame(e.cx);
 }
 
 fn marked(e: &mut Editor) -> Option<std::ops::Range<usize>> {

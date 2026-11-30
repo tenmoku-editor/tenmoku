@@ -6,6 +6,7 @@
 use fe_buffer::Buffer;
 use fe_display::minimap::{MinimapOptions, MinimapShowSlider, MinimapSide};
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext, px, size};
 
 use super::{device_scale, mask};
@@ -86,12 +87,7 @@ fn characters_on(characters: bool) -> MinimapOptions {
 
 fn set_options(view: &Entity<EditorView>, options: MinimapOptions, cx: &mut VisualTestContext) {
     view.update(cx, |view, cx| view.set_minimap(Some(options), cx));
-    draw(cx);
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
+    park_then_draw(cx);
 }
 
 /// Tile 0's width and its pixels, blue, green, red and alpha.

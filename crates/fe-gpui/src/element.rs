@@ -5940,6 +5940,7 @@ mod current_match_limit_tests {
     use fe_buffer::Buffer;
     use fe_command::Invocation;
     use fe_editor::EditorModel;
+    use fe_test_support::draw_frame;
     use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
     use super::{CURRENT_MATCH_SEARCHES, TEST_LIMIT};
@@ -5973,10 +5974,6 @@ mod current_match_limit_tests {
         cx.run_until_parked();
     }
 
-    fn draw(cx: &mut VisualTestContext) {
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-    }
-
     fn searches() -> usize {
         CURRENT_MATCH_SEARCHES.with(|n| n.replace(0))
     }
@@ -5995,7 +5992,7 @@ mod current_match_limit_tests {
         });
         TEST_LIMIT.with(|l| l.set(Some(Duration::ZERO)));
         searches();
-        draw(cx);
+        draw_frame(cx);
         assert_eq!(searches(), 1, "the first frame searches");
         let latched = view.read_with(cx, |view, _| {
             view.layout.as_ref().unwrap().highlight_ran_out.is_some()
@@ -6006,13 +6003,13 @@ mod current_match_limit_tests {
         TEST_LIMIT.with(|l| l.set(Some(Duration::from_secs(3600))));
         for keys in ["h", "h", "0", "$"] {
             cx.simulate_keystrokes(keys);
-            draw(cx);
-            draw(cx);
+            draw_frame(cx);
+            draw_frame(cx);
         }
         assert_eq!(searches(), 0, "nothing searched after running out");
         // An edit lifts the latch.
         view.update(cx, |view, _| view.model_mut().insert("b"));
-        draw(cx);
+        draw_frame(cx);
         assert_eq!(searches(), 1);
         TEST_LIMIT.with(|l| l.set(None));
     }
@@ -6036,13 +6033,13 @@ mod current_match_limit_tests {
     fn kept_while_nothing_changes(cx: &mut TestAppContext) {
         let (_view, cx) = editor(cx, "ab ab ab\n");
         search("ab", cx);
-        draw(cx);
+        draw_frame(cx);
         searches();
-        draw(cx);
-        draw(cx);
+        draw_frame(cx);
+        draw_frame(cx);
         assert_eq!(searches(), 0);
         cx.simulate_keystrokes("w");
-        draw(cx);
+        draw_frame(cx);
         assert_eq!(searches(), 1);
     }
 }

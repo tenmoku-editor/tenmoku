@@ -10,6 +10,7 @@ use fe_buffer::{Buffer, Origin};
 use fe_command::{Invocation, Source};
 use fe_display::layout::Rect;
 use fe_editor::{EditorModel, ghost_text::GhostText};
+use fe_test_support::draw_frame;
 use gpui::{
     Bounds, Entity, Focusable as _, Modifiers, MouseButton, Pixels, Point, TestAppContext,
     VisualTestContext, px,
@@ -53,15 +54,11 @@ fn suggest(view: &Entity<EditorView>, text: &str, cx: &mut VisualTestContext) {
     });
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 type Painted = (String, Vec<String>, Bounds<Pixels>);
 
 /// The ghost text a fresh frame paints.
 fn painted(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Option<Painted> {
-    draw(cx);
+    draw_frame(cx);
     view.read_with(cx, |view, _| view.painted_ghost.clone())
 }
 
@@ -167,7 +164,7 @@ fn inline_after_the_caret(cx: &mut TestAppContext) {
 #[gpui::test]
 fn extra_lines_as_rows_below(cx: &mut TestAppContext) {
     let (view, cx) = editor(cx);
-    draw(cx);
+    draw_frame(cx);
     let line_height = row_bounds(&view, 0, cx).size.height;
     let next_top = row_bounds(&view, 1, cx).top();
 
@@ -298,7 +295,7 @@ fn scroll_right(view: &Entity<EditorView>, x: f32, cx: &mut VisualTestContext) {
         view.autoscroll = false;
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
 }
 
 mod oversized_cluster_tests;
@@ -307,7 +304,7 @@ mod oversized_cluster_tests;
 fn wide_rows_scroll_into_view(cx: &mut TestAppContext) {
     use fe_display::layout::MAX_SHAPED_ROW_BYTES;
     let (view, cx) = editor(cx);
-    draw(cx);
+    draw_frame(cx);
     let text_width = f32::from(row_bounds(&view, 0, cx).size.width);
     // Monospaced, as wide as the `;`.
     let char_width =
@@ -361,7 +358,7 @@ fn replace_caret_ignores_the_inlay(cx: &mut TestAppContext) {
         Some("replace")
     );
     let carets = |cx: &mut VisualTestContext| {
-        draw(cx);
+        draw_frame(cx);
         view.read_with(cx, |view, _| view.painted_carets.clone())
     };
     // An underline under the `;`.
@@ -411,10 +408,10 @@ fn suggest_and_blur(view: &Entity<EditorView>, text: &str, cx: &mut VisualTestCo
     });
     cx.run_until_parked();
     suggest(view, text, cx);
-    draw(cx);
+    draw_frame(cx);
     cx.update(|window, cx| window.blur(cx));
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     assert!(!shown(view, cx));
 }
 
@@ -481,6 +478,6 @@ fn only_a_palette_accept_takes_back_what_blur_dropped(cx: &mut TestAppContext) {
     // Nor once focus is back and a frame has been drawn.
     suggest_and_blur(&view, "bar()", cx);
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
-    draw(cx);
+    draw_frame(cx);
     untouched(cx);
 }

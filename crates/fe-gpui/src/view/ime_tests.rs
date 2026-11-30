@@ -8,6 +8,7 @@ use fe_buffer::{Buffer, Origin, ResolvedSelection};
 use fe_command::{ContextFrame, Invocation, Value};
 use fe_display::layout::{MAX_SHAPED_ROW_BYTES, MeasuredLine};
 use fe_editor::EditorModel;
+use fe_test_support::draw_frame;
 use gpui::{
     Bounds, Entity, EntityInputHandler as _, Focusable as _, Modifiers, Pixels, TestAppContext,
     VisualTestContext, point, px,
@@ -122,10 +123,6 @@ fn undo(cx: &mut VisualTestContext) {
 #[track_caller]
 fn near(a: Pixels, b: Pixels) {
     assert!((f32::from(a) - f32::from(b)).abs() < 0.01, "{a:?} != {b:?}");
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 #[gpui::test]
@@ -266,7 +263,7 @@ fn caret_at(
 #[gpui::test]
 fn painted_as_inlay(cx: &mut TestAppContext) {
     let (view, cx, _) = editor(cx, "abcde\nf", &[(2, 2)]);
-    draw(cx);
+    draw_frame(cx);
     let at = caret_at(&view, cx, 2);
     let after = caret_at(&view, cx, 3);
     let next_row = caret_at(&view, cx, 7);
@@ -274,7 +271,7 @@ fn painted_as_inlay(cx: &mut TestAppContext) {
 
     // The input method's caret after the first char.
     mark(&view, cx, "かな", 1..1);
-    draw(cx);
+    draw_frame(cx);
     let (inlay, underline, carets) = view.read_with(cx, |view, _| {
         let layout = view.layout.as_ref().unwrap();
         let inlay = layout.bounds(layout.frame.inlay.expect("laid out"));
@@ -304,7 +301,7 @@ fn painted_as_inlay(cx: &mut TestAppContext) {
     // With "か" selected, at the selection's end, as the input method is
     // told.
     mark(&view, cx, "かな", 0..1);
-    draw(cx);
+    draw_frame(cx);
     let selected = ime(&view, cx, |view, window, cx| {
         view.selected_text_range(false, window, cx).unwrap()
     });
@@ -344,7 +341,7 @@ fn painted_as_inlay(cx: &mut TestAppContext) {
 
     // With the commit it's buffer text, drawn as any other.
     ime(&view, cx, |view, window, cx| view.unmark_text(window, cx));
-    draw(cx);
+    draw_frame(cx);
     view.read_with(cx, |view, _| {
         assert_eq!(view.layout.as_ref().unwrap().frame.inlay, None);
         assert_eq!(view.painted_composition, None);
@@ -356,7 +353,7 @@ fn painted_as_inlay(cx: &mut TestAppContext) {
 fn geometry_is_of_the_drawn_composition(cx: &mut TestAppContext) {
     let (view, cx, _) = editor(cx, "ab", &[(2, 2)]);
     mark(&view, cx, "k", 1..1);
-    draw(cx);
+    draw_frame(cx);
     let at = caret_at(&view, cx, 2);
     let k = ime_bounds(&view, cx, 2..3);
     assert!(k.size.width > px(0.));
@@ -372,7 +369,7 @@ fn geometry_is_of_the_drawn_composition(cx: &mut TestAppContext) {
         let index = view.character_index_for_point(k.center(), window, cx);
         assert_eq!(index, Some(2));
     });
-    draw(cx);
+    draw_frame(cx);
     let whole = ime_bounds(&view, cx, 2..4);
     assert!(whole.size.width > k.size.width);
     // Past the end of the row, its end.
@@ -395,7 +392,7 @@ fn compose_past_the_edge(view: &Entity<EditorView>, cx: &mut VisualTestContext, 
     mark(view, cx, long, 15..15);
     // The second frame doesn't autoscroll.
     for _ in 0..2 {
-        draw(cx);
+        draw_frame(cx);
         let carets = view.read_with(cx, |view, _| view.painted_carets.clone());
         assert_eq!(carets.len(), 1);
         near(
@@ -418,7 +415,7 @@ fn the_composition_caret_stays_in_view(cx: &mut TestAppContext) {
     let row = "x".repeat(2000);
     let (view, cx, _) = editor(cx, &row, &[(2000, 2000)]);
     view.update(cx, |view, _| view.model_mut().set_soft_wrap(false));
-    draw(cx);
+    draw_frame(cx);
     let scrolled = view.read_with(cx, |view, _| view.scroll.x);
     assert!(scrolled > px(0.));
     compose_past_the_edge(&view, cx, 2000);
@@ -430,20 +427,20 @@ fn the_caret_of_a_wrapped_composition_stays_in_view(cx: &mut TestAppContext) {
     let row = "x".repeat(5000);
     let (view, cx, _) = editor(cx, &row, &[(0, 0)]);
     view.update(cx, |view, _| view.model_mut().set_soft_wrap(true));
-    draw(cx);
+    draw_frame(cx);
     // On the last char of the first display row, by the right edge.
     let end = view.read_with(cx, |view, _| {
         view.layout.as_ref().unwrap().frame.rows[0].end
     });
     assert!(end < 5000);
     view.update(cx, |view, _| view.model_mut().set_cursor(end - 1));
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(view.read_with(cx, |view, _| view.scroll.x), px(0.));
     compose_past_the_edge(&view, cx, end - 1);
 
     // Once it's committed, rows wrap as before.
     ime(&view, cx, |view, window, cx| view.unmark_text(window, cx));
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(view.read_with(cx, |view, _| view.scroll.x), px(0.));
 }
 
@@ -451,13 +448,13 @@ fn the_caret_of_a_wrapped_composition_stays_in_view(cx: &mut TestAppContext) {
 fn the_caret_stays_in_a_text_area_narrower_than_the_margin(cx: &mut TestAppContext) {
     let (view, cx, _) = editor(cx, &"x".repeat(100), &[(0, 0)]);
     view.update(cx, |view, _| view.model_mut().set_soft_wrap(true));
-    draw(cx);
+    draw_frame(cx);
     let char_width = caret_at(&view, cx, 1).origin.x - caret_at(&view, cx, 0).origin.x;
     let text_left = view.read_with(cx, |view, _| view.layout.as_ref().unwrap().frame.text_left);
     // Two chars wide, half the four-em margin.
     let height = cx.update(|window, _| window.viewport_size().height);
     cx.simulate_resize(gpui::size(px(text_left) + char_width * 2., height));
-    draw(cx);
+    draw_frame(cx);
     let text_bounds = view.read_with(cx, |view, _| {
         let layout = view.layout.as_ref().unwrap();
         layout.bounds(layout.frame.text_bounds())
@@ -466,7 +463,7 @@ fn the_caret_stays_in_a_text_area_narrower_than_the_margin(cx: &mut TestAppConte
 
     for (composing, end) in [("か", 1), ("あいうえお", 5)] {
         mark(&view, cx, composing, end..end);
-        draw(cx);
+        draw_frame(cx);
         let carets = view.read_with(cx, |view, _| view.painted_carets.clone());
         assert_eq!(carets.len(), 1);
         near(carets[0].origin.x, ime_bounds(&view, cx, end..end).origin.x);
@@ -480,7 +477,7 @@ fn the_caret_of_a_composition_past_a_long_row_stays_in_view(cx: &mut TestAppCont
     let len = MAX_SHAPED_ROW_BYTES + 100;
     let (view, cx, _) = editor(cx, &"x".repeat(len), &[(len, len)]);
     view.update(cx, |view, _| view.model_mut().set_soft_wrap(false));
-    draw(cx);
+    draw_frame(cx);
     compose_past_the_edge(&view, cx, len);
 }
 
@@ -489,14 +486,14 @@ fn cancelling_an_overflowing_composition_shows_the_caret(cx: &mut TestAppContext
     let row = "x".repeat(2000);
     let (view, cx, _) = editor(cx, &row, &[(100, 100)]);
     view.update(cx, |view, _| view.model_mut().set_soft_wrap(false));
-    draw(cx);
+    draw_frame(cx);
     let long = "あいうえおかきくけこさしすせそ".repeat(30);
     let end = long.chars().count();
     for how in 0..2 {
         // Composed and drawn, so the frame scrolls to its caret.
         mark(&view, cx, &long, end..end);
-        draw(cx);
-        draw(cx);
+        draw_frame(cx);
+        draw_frame(cx);
         assert!(view.read_with(cx, |view, _| view.scroll.x) > px(0.));
         match how {
             0 => mark(&view, cx, "", 0..0),
@@ -505,8 +502,8 @@ fn cancelling_an_overflowing_composition_shows_the_caret(cx: &mut TestAppContext
             }),
             _ => unreachable!(),
         }
-        draw(cx);
-        draw(cx);
+        draw_frame(cx);
+        draw_frame(cx);
         assert_eq!(marked(&view, cx), None, "{how}");
         let text_bounds = view.read_with(cx, |view, _| {
             let layout = view.layout.as_ref().unwrap();
@@ -523,19 +520,19 @@ fn a_movement_that_goes_nowhere_ends_the_composition_and_shows_the_caret(cx: &mu
     let row = "x".repeat(2000);
     let (view, cx, _) = editor(cx, &row, &[(2000, 2000)]);
     view.update(cx, |view, _| view.model_mut().set_soft_wrap(false));
-    draw(cx);
+    draw_frame(cx);
     let long = "あいうえおかきくけこさしすせそ".repeat(30);
     let end = long.chars().count();
     mark(&view, cx, &long, end..end);
-    draw(cx);
-    draw(cx);
+    draw_frame(cx);
+    draw_frame(cx);
     let scrolled = view.read_with(cx, |view, _| view.scroll.x);
     // Right of the row's end, a move right goes nowhere.
     run(Invocation::of("editor.move_right").unwrap(), cx);
     assert_eq!(marked(&view, cx), None);
     assert_eq!(heads(&view, cx), [2000]);
-    draw(cx);
-    draw(cx);
+    draw_frame(cx);
+    draw_frame(cx);
     assert!(view.read_with(cx, |view, _| view.scroll.x) <= scrolled);
     let text_bounds = view.read_with(cx, |view, _| {
         let layout = view.layout.as_ref().unwrap();
@@ -552,12 +549,12 @@ fn another_long_row_stays_drawn_beside_a_wide_composition(cx: &mut TestAppContex
     let text = format!("{}\n{}", "x".repeat(len), "y".repeat(len));
     let (view, cx, _) = editor(cx, &text, &[(100, 100)]);
     view.update(cx, |view, _| view.model_mut().set_soft_wrap(false));
-    draw(cx);
+    draw_frame(cx);
     let long = "あいうえおかきくけこさしすせそ".repeat(60);
     let end = long.chars().count();
     mark(&view, cx, &long, end..end);
     for _ in 0..3 {
-        draw(cx);
+        draw_frame(cx);
         view.read_with(cx, |view, _| {
             let layout = view.layout.as_ref().unwrap();
             let frame = &layout.frame;
@@ -581,7 +578,7 @@ fn a_wide_composition_mid_way_along_a_long_row_stays_drawn(cx: &mut TestAppConte
     let len = MAX_SHAPED_ROW_BYTES + 100;
     let (view, cx, _) = editor(cx, &"x".repeat(len), &[(100, 100)]);
     view.update(cx, |view, _| view.model_mut().set_soft_wrap(false));
-    draw(cx);
+    draw_frame(cx);
     let text_bounds = view.read_with(cx, |view, _| {
         let layout = view.layout.as_ref().unwrap();
         layout.bounds(layout.frame.text_bounds())
@@ -590,7 +587,7 @@ fn a_wide_composition_mid_way_along_a_long_row_stays_drawn(cx: &mut TestAppConte
     let end = long.chars().count();
     mark(&view, cx, &long, end..end);
     for _ in 0..3 {
-        draw(cx);
+        draw_frame(cx);
         assert!(view.read_with(cx, |view, _| {
             view.layout.as_ref().unwrap().frame.inlay.is_some()
         }));
@@ -606,8 +603,8 @@ fn a_wide_composition_mid_way_along_a_long_row_stays_drawn(cx: &mut TestAppConte
     }
     // Cancelled, the buffer caret is back in view.
     mark(&view, cx, "", 0..0);
-    draw(cx);
-    draw(cx);
+    draw_frame(cx);
+    draw_frame(cx);
     let caret = caret_at(&view, cx, 100);
     assert!(caret.origin.x >= text_bounds.origin.x);
     assert!(caret.right() <= text_bounds.right());
@@ -617,7 +614,7 @@ fn a_wide_composition_mid_way_along_a_long_row_stays_drawn(cx: &mut TestAppConte
 fn dropped(cx: &mut TestAppContext) {
     let (view, cx, seen) = editor(cx, "ab", &[(2, 2)]);
     let before = history(&view, cx);
-    draw(cx);
+    draw_frame(cx);
     let start = caret_at(&view, cx, 0).center();
 
     // A click.
@@ -681,7 +678,7 @@ fn dropped(cx: &mut TestAppContext) {
     // Committing nothing, typing nothing: it's no longer drawn.
     for marked_range in [false, true] {
         mark(&view, cx, "か", 1..1);
-        draw(cx);
+        draw_frame(cx);
         assert!(view.read_with(cx, |view, _| view.painted_composition.is_some()));
         ime(&view, cx, |view, window, cx| {
             let range = marked_range

@@ -22,6 +22,7 @@ use fe_editor::{
 use fe_gpui::{
     DrawnAnnotations, DrawnText, EditorTheme, EditorView, InlayHint, Lens, LensItem, LensProvider,
 };
+use fe_test_support::draw;
 use fe_vim::search::{FindQuery, Pattern};
 use gpui::{
     Bounds, Entity, Focusable as _, FontWeight, Pixels, TestAppContext, VisualTestContext, px,
@@ -72,12 +73,6 @@ fn editor(
     });
     draw(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn annotations(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> DrawnAnnotations {

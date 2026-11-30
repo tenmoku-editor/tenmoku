@@ -21,6 +21,7 @@ use fe_editor::{
 };
 use fe_gpui::{EditorSettings, EditorTheme, EditorView, init};
 use fe_syntax::Highlight;
+use fe_test_support::park_then_draw;
 use gpui::{Entity, Hsla, TestAppContext, TestDispatcher, VisualTestContext, px, size};
 
 /// CoreText, which GPUI only builds with its Mac platform, and that only
@@ -88,14 +89,14 @@ fn editor<'a>(
         EditorView::new(model, theme, cx)
     });
     cx.simulate_resize(size(px(800.), px(300.)));
-    draw(cx);
+    draw_three_times(cx);
     (view, cx)
 }
 
-fn draw(cx: &mut VisualTestContext) {
+/// Three frames, each after what is pending has run.
+fn draw_three_times(cx: &mut VisualTestContext) {
     for _ in 0..3 {
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        park_then_draw(cx);
     }
 }
 
@@ -332,7 +333,7 @@ fn foreground_decorations_keep_markup_faces() {
                 .add_decoration_provider(Rc::new(RefCell::new(Fixed(decorations))));
             cx.notify();
         });
-        draw(cx);
+        draw_three_times(cx);
         let todo_colour = colour(&view, cx, "comment.todo");
         assert_eq!(
             view.read_with(cx, |view, _| view.drawn_color(todo)),
@@ -401,7 +402,7 @@ fn a_deprecated_symbol_is_struck_through_in_its_colour() {
                 .add_decoration_provider(Rc::new(RefCell::new(Fixed(decorations))));
             cx.notify();
         });
-        draw(cx);
+        draw_three_times(cx);
         for offset in call..call + 3 {
             let drawn = view.read_with(cx, |view, _| view.drawn_strike(offset));
             assert_eq!(drawn.map(|d| d.1), Some(true), "{offset}");
@@ -458,7 +459,7 @@ fn deprecated_twice_is_struck_once() {
             cx.notify();
             provider
         });
-        draw(cx);
+        draw_three_times(cx);
         for offset in diagnosed.clone() {
             let drawn = view.read_with(cx, |view, _| view.drawn_strike(offset));
             assert_eq!(drawn.map(|d| d.1), Some(true), "{offset}");
@@ -478,7 +479,7 @@ fn deprecated_twice_is_struck_once() {
             assert!(view.model_mut().remove_decoration_provider(provider));
             cx.notify();
         });
-        draw(cx);
+        draw_three_times(cx);
         assert_eq!(view.read_with(cx, |view, _| view.drawn_strikes()).len(), 1);
     });
 }
@@ -501,7 +502,7 @@ fn bracket_colours_keep_the_bracket_face() {
             let model = EditorModel::new(Buffer::new(text), Some("main.rs".into()));
             EditorView::new(model, theme, cx)
         });
-        draw(cx);
+        draw_three_times(cx);
         let spans = view.read_with(cx, |view, _| view.styled_spans(0..text.len()));
         for bracket in [text.find('(').unwrap(), text.find('{').unwrap()] {
             let (_, style) = (spans.iter())

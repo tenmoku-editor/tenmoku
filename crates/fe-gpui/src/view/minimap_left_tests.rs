@@ -12,6 +12,7 @@ use fe_display::{
     minimap::{MinimapOptions, MinimapSide},
 };
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{
     Bounds, Entity, EntityInputHandler as _, Focusable as _, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px,
@@ -63,12 +64,7 @@ fn set_side(view: &Entity<EditorView>, side: MinimapSide, cx: &mut VisualTestCon
         ..MinimapOptions::default()
     };
     view.update(cx, |view, cx| view.set_minimap(Some(options), cx));
-    draw(cx);
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
+    park_then_draw(cx);
 }
 
 fn minimap(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Bounds<Pixels> {
@@ -144,7 +140,7 @@ fn click(position: Point<Pixels>, cx: &mut VisualTestContext) {
         modifiers: Modifiers::none(),
         click_count: 1,
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn caret(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> (u32, u32) {
@@ -260,7 +256,7 @@ fn rest_on_b(view: &Entity<EditorView>, delay: bool, cx: &mut VisualTestContext)
     if delay {
         cx.executor().advance_clock(HOVER_DELAY);
     }
-    draw(cx);
+    park_then_draw(cx);
 }
 
 #[gpui::test]
@@ -275,7 +271,7 @@ fn switching_sides_hides_popovers_at_the_caret_and_the_pointer(cx: &mut TestAppC
         view.update(cx, |view, cx| {
             view.show_popover(content("at the caret"), cx)
         });
-        draw(cx);
+        park_then_draw(cx);
         assert_eq!(popover(&view, cx).as_deref(), Some("at the caret"));
         set_side(&view, side, cx);
         assert_eq!(popover(&view, cx), None, "{side:?}");
@@ -294,11 +290,11 @@ fn switching_sides_hides_popovers_at_the_caret_and_the_pointer(cx: &mut TestAppC
         // At the pointer, waiting for the delay: nothing comes of it.
         set_side(&view, back, cx);
         cx.simulate_mouse_move(point(px(400.), px(390.)), None, Modifiers::none());
-        draw(cx);
+        park_then_draw(cx);
         rest_on_b(&view, false, cx);
         set_side(&view, side, cx);
         cx.executor().advance_clock(HOVER_DELAY);
-        draw(cx);
+        park_then_draw(cx);
         assert_eq!(popover(&view, cx), None, "{side:?}");
     }
 }

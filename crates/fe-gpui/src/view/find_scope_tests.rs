@@ -15,6 +15,7 @@ use std::{
 
 use fe_buffer::{Buffer, Text};
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use fe_vim::search::{Deadline, FindQuery, Pattern, matches_in, regex_calls, set_call_limit};
 use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext};
 
@@ -53,11 +54,6 @@ fn regex(text: &str) -> Pattern {
     .unwrap()
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 /// Sets `query`'s find, scoped to `selected`, selected for the capture and
 /// then moved away from.
 fn scoped(
@@ -73,7 +69,7 @@ fn scoped(
         view.set_find_scoped(query.map(pattern), scope, cx);
         view.model_mut().select_range(0..0, false);
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn bands(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<Bounds<Pixels>> {
@@ -87,7 +83,7 @@ fn matches(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<Bounds<
 #[gpui::test]
 fn scope_is_painted(cx: &mut TestAppContext) {
     let (view, cx) = editor("foo one\nfoo two\nfoo three\nfoo four\n", cx);
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(bands(&view, cx), []);
 
     // A band on each row it covers, with no query yet too.
@@ -116,7 +112,7 @@ fn scope_is_painted(cx: &mut TestAppContext) {
 
     // Gone with the scope.
     view.update(cx, |view, cx| view.set_find(Some(pattern("foo")), cx));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(bands(&view, cx), []);
     assert_eq!(matches(&view, cx).len(), 4);
 }
@@ -139,7 +135,7 @@ fn whole_rows_selected_leave_out_the_next_row(cx: &mut TestAppContext) {
         let scope = view.selection_scope();
         view.set_find_scoped(Some(start), scope, cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     view.read_with(cx, |view, _| {
         assert_eq!(view.find_scope(), Some(vec![2..4]));
         assert_eq!(view.find_counted(), Some(&[2..2][..]));
@@ -156,7 +152,7 @@ fn a_blank_row_selected_is_a_scope(cx: &mut TestAppContext) {
         assert!(scope.is_some());
         view.set_find_scoped(Some(start), scope, cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     view.read_with(cx, |view, _| {
         assert_eq!(view.find_scope(), Some(vec![0..1]));
         assert_eq!(view.find_counted(), Some(&[0..0][..]));
@@ -171,7 +167,7 @@ fn text_inserted_at_the_row_after_a_whole_row_scope_stays_out(cx: &mut TestAppCo
         view.model_mut().select_range(4..4, false);
         view.model_mut().insert("x");
     });
-    draw(cx);
+    park_then_draw(cx);
     view.read_with(cx, |view, _| {
         assert_eq!(view.find_scope(), Some(vec![2..4]));
     });
@@ -408,7 +404,7 @@ fn a_new_scope_searches_again_after_a_frame_ran_out_of_time(cx: &mut TestAppCont
     scoped(&view, Some("foo"), 0..7, cx);
     assert!(ran_out(&view, cx));
     TEST_LIMIT.with(|limit| limit.set(Some(Duration::from_secs(3600))));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(matches(&view, cx), [], "latched");
 
     // Another scope with the same query: searched afresh.
@@ -422,7 +418,7 @@ fn a_new_scope_searches_again_after_a_frame_ran_out_of_time(cx: &mut TestAppCont
     assert!(ran_out(&view, cx));
     TEST_LIMIT.with(|limit| limit.set(Some(Duration::from_secs(3600))));
     view.update(cx, |view, cx| view.set_find(Some(pattern("foo")), cx));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(matches(&view, cx).len(), 3);
     TEST_LIMIT.with(|limit| limit.set(None));
 }

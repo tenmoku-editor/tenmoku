@@ -11,7 +11,7 @@ use fe_editor::{
 };
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
-use super::{TEXT, keys};
+use super::TEXT;
 use crate::{
     signature_help::{Signature, SignatureContext, SignatureHelp},
     *,
@@ -127,8 +127,8 @@ fn accepting_runs_the_items_command(cx: &mut TestAppContext) {
 
     // Asking again, at the caret the edit left.
     let (view, provider, cx) = editor(Some("editor.action.triggerSuggest"), cx);
-    keys("ctrl-space", cx);
-    keys("enter", cx);
+    cx.simulate_keystrokes("ctrl-space");
+    cx.simulate_keystrokes("enter");
     assert_eq!(
         *provider.asked.borrow(),
         [
@@ -140,8 +140,8 @@ fn accepting_runs_the_items_command(cx: &mut TestAppContext) {
 
     // Signature help, as `editor.show_signature_help` asks.
     let (view_hints, provider, cx) = editor(Some("editor.action.triggerParameterHints"), cx);
-    keys("ctrl-space", cx);
-    keys("enter", cx);
+    cx.simulate_keystrokes("ctrl-space");
+    cx.simulate_keystrokes("enter");
     let label = view_hints.read_with(cx, |view, _| {
         view.signature_help
             .painted
@@ -155,8 +155,8 @@ fn accepting_runs_the_items_command(cx: &mut TestAppContext) {
 
     // Another id goes to the provider, once, with the text in.
     let (view, provider, cx) = editor(Some("x.cmd"), cx);
-    keys("ctrl-space", cx);
-    keys("enter", cx);
+    cx.simulate_keystrokes("ctrl-space");
+    cx.simulate_keystrokes("enter");
     assert_eq!(text(&view, cx), TEXT.replace("va\n", "value\n"));
     let ran = provider.ran.borrow();
     assert_eq!(ran.len(), 1);
@@ -167,8 +167,8 @@ fn accepting_runs_the_items_command(cx: &mut TestAppContext) {
 
     // None runs nothing.
     let (view, provider, cx) = editor(None, cx);
-    keys("ctrl-space", cx);
-    keys("enter", cx);
+    cx.simulate_keystrokes("ctrl-space");
+    cx.simulate_keystrokes("enter");
     assert_eq!(text(&view, cx), TEXT.replace("va\n", "value\n"));
     assert!(provider.ran.borrow().is_empty());
     assert_eq!(provider.asked.borrow().len(), 1);
@@ -180,7 +180,7 @@ fn accepting_runs_the_items_command(cx: &mut TestAppContext) {
 fn a_commit_character_runs_the_command_after_it_is_typed(cx: &mut TestAppContext) {
     let word = TEXT.find("va\n").unwrap();
     let (view, provider, cx) = editor(Some("editor.action.triggerSuggest"), cx);
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     cx.simulate_input(".");
     cx.run_until_parked();
     assert_eq!(text(&view, cx), TEXT.replace("va\n", "value.\n"));

@@ -7,6 +7,7 @@ use std::{cell::RefCell, rc::Rc};
 use fe_buffer::{Buffer, BufferSnapshot};
 use fe_command::{Dispatched, Effect, Invocation, Source};
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{
     Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext,
     accesskit::Action, px, size,
@@ -43,11 +44,6 @@ impl LensProvider for Fixed {
     }
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 /// An 800×400 editor on 300 rows, with [`Fixed`]'s lenses.
 fn editor(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContext) {
     cx.update(init);
@@ -62,7 +58,7 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContex
     });
     cx.simulate_resize(size(px(800.), px(400.)));
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
 }
 
@@ -144,7 +140,7 @@ fn a_screen_readers_click_runs_the_lens_command(cx: &mut TestAppContext) {
     assert_eq!(ran[0].source, Source::Mouse);
 
     // The pointer still reaches the item through the layer, once.
-    draw(cx);
+    park_then_draw(cx);
     let rows = view.read_with(cx, |view, _| view.lens_rows.clone());
     let at = rows[0].items[0].1.center();
     cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());

@@ -14,6 +14,7 @@ use fe_editor::EditorModel;
 use fe_keymap::{
     DEFAULT_KEYMAP_PATH, DEFAULT_LINUX, DEFAULT_MACOS, KeySequence, Keymap, KeymapLayer,
 };
+use fe_test_support::draw_frame;
 use gpui::{
     Context, Entity, Focusable as _, IntoElement, Render, TestAppContext, VisualTestContext,
     Window, div, prelude::*, px,
@@ -95,12 +96,8 @@ fn shown(
         hunks.iter().map(|hunk| hunk.id).collect::<Vec<_>>()
     });
     assert_eq!(ids.len(), 3);
-    draw(cx);
+    draw_frame(cx);
     (proposal, ids)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn status(
@@ -143,10 +140,10 @@ fn events(
     events
 }
 
-fn keys(keys: &str, cx: &mut VisualTestContext) {
-    draw(cx);
+/// Draws a frame, then presses `keys`, with no frame after them.
+fn draw_then_keystrokes(keys: &str, cx: &mut VisualTestContext) {
+    draw_frame(cx);
     cx.simulate_keystrokes(keys);
-    cx.run_until_parked();
 }
 
 fn run(command: &str, cx: &mut VisualTestContext) {
@@ -243,7 +240,7 @@ fn keys_need_a_proposal(cx: &mut TestAppContext) {
     let events = events(&view, cx);
 
     // Nothing shown.
-    keys("cmd-y", cx);
+    draw_then_keystrokes("cmd-y", cx);
     assert_eq!(text(&view, cx), TEXT);
     assert_eq!(*events.borrow(), []);
     assert!(
@@ -254,7 +251,7 @@ fn keys_need_a_proposal(cx: &mut TestAppContext) {
         seen.borrow()
     );
     // cmd-backspace deletes to the row start there, rejecting nothing.
-    keys("cmd-backspace", cx);
+    draw_then_keystrokes("cmd-backspace", cx);
     assert_eq!(text(&view, cx), TEXT.replacen("r4", "4", 1));
     assert_eq!(*events.borrow(), []);
     assert!(
@@ -264,11 +261,11 @@ fn keys_need_a_proposal(cx: &mut TestAppContext) {
         "{:?}",
         seen.borrow()
     );
-    keys("cmd-z", cx);
+    draw_then_keystrokes("cmd-z", cx);
     assert_eq!(text(&view, cx), TEXT);
 
     let (proposal, ids) = shown(&view, cx);
-    keys("cmd-y", cx);
+    draw_then_keystrokes("cmd-y", cx);
     assert_eq!(
         text(&view, cx),
         PROPOSED.replace("x1", "r1").replace("x7", "r7")
@@ -279,7 +276,7 @@ fn keys_need_a_proposal(cx: &mut TestAppContext) {
         matches!(events[..], [ProposalEvent::Accepted { hunk, .. }] if hunk == ids[1]),
         "{events:?}"
     );
-    keys("cmd-z", cx);
+    draw_then_keystrokes("cmd-z", cx);
     assert_eq!(text(&view, cx), TEXT);
 
     // Every hunk resolved: the keys do nothing.
@@ -287,7 +284,7 @@ fn keys_need_a_proposal(cx: &mut TestAppContext) {
         view.update(cx, |view, cx| view.reject_hunk(id, cx).unwrap());
     }
     let before = events.len();
-    keys("cmd-y", cx);
+    draw_then_keystrokes("cmd-y", cx);
     assert_eq!(text(&view, cx), TEXT);
     assert_eq!(before, 1);
 }
@@ -400,7 +397,7 @@ fn host_and_failures(cx: &mut TestAppContext) {
 fn accepting_inside_a_completion_word_refreshes_the_menu(cx: &mut TestAppContext) {
     use super::completion_tests as menu;
     let (view, provider, cx) = menu::editor(cx);
-    menu::keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     cx.simulate_input("l");
     cx.run_until_parked();
     let (before, _) = menu::rows(&view, cx);
@@ -421,7 +418,7 @@ fn accepting_inside_a_completion_word_refreshes_the_menu(cx: &mut TestAppContext
         proposal.borrow().hunks(view.model().snapshot())[0].id
     });
     view.update(cx, |view, cx| view.accept_hunk(id, cx).unwrap());
-    draw(cx);
+    draw_frame(cx);
     cx.run_until_parked();
 
     assert_eq!(text(&view, cx), menu::TEXT.replace("va", "vxal"));
@@ -521,7 +518,7 @@ fn shown_over(
             .map(|hunk| (hunk.id, hunk.range.start))
             .collect::<Vec<_>>()
     });
-    draw(cx);
+    draw_frame(cx);
     hunks
 }
 
@@ -538,7 +535,7 @@ fn tall_row(row: usize) -> usize {
 /// Asserts the next frame paints the block of `hunk` with its header row,
 /// and its Accept and Reject buttons, inside the text area.
 fn assert_header_in_view(hunk: HunkId, view: &Entity<EditorView>, cx: &mut VisualTestContext) {
-    draw(cx);
+    draw_frame(cx);
     view.read_with(cx, |view, _| {
         let line_height = view.layout.as_ref().unwrap().frame.line_height;
         let block = (view.painted_proposals.iter()).find(|painted| painted.0 == hunk);
@@ -604,7 +601,7 @@ fn next_hunk_reveals_a_tall_replacement_block(cx: &mut TestAppContext) {
         view.model_mut().set_cursor(tall_row(90));
         view.changed(cx);
     });
-    draw(cx);
+    draw_frame(cx);
     run("proposal.previous_hunk", cx);
     assert_eq!(carets(&view, cx), [start]);
     assert_header_in_view(id, &view, cx);
@@ -630,7 +627,7 @@ fn navigation_reveals_an_insertion_block(cx: &mut TestAppContext) {
         view.model_mut().set_cursor(tall_row(90));
         view.changed(cx);
     });
-    draw(cx);
+    draw_frame(cx);
     run("proposal.previous_hunk", cx);
     assert_eq!(carets(&view, cx), [start]);
     assert_header_in_view(id, &view, cx);
@@ -641,24 +638,24 @@ fn hunk_jump_splits_an_insert_session(cx: &mut TestAppContext) {
     let (view, cx) = editor(0, cx);
     shown(&view, cx);
     cx.update(|_, cx| set_vim_enabled(cx, true));
-    keys("i a alt-f5 b escape", cx);
+    draw_then_keystrokes("i a alt-f5 b escape", cx);
     assert_eq!(
         text(&view, cx),
         TEXT.replace("r0", "ar0").replace("r1", "br1")
     );
 
-    keys("u", cx);
+    draw_then_keystrokes("u", cx);
     assert_eq!(text(&view, cx), TEXT.replace("r0", "ar0"));
-    keys("u", cx);
+    draw_then_keystrokes("u", cx);
     assert_eq!(text(&view, cx), TEXT);
 
     // `.` repeats what was typed after the jump alone.
-    keys("ctrl-r ctrl-r", cx);
+    draw_then_keystrokes("ctrl-r ctrl-r", cx);
     assert_eq!(
         text(&view, cx),
         TEXT.replace("r0", "ar0").replace("r1", "br1")
     );
-    keys("g g .", cx);
+    draw_then_keystrokes("g g .", cx);
     assert_eq!(
         text(&view, cx),
         TEXT.replace("r0", "bar0").replace("r1", "br1")
@@ -670,27 +667,27 @@ fn hunk_jump_splits_a_replace_session(cx: &mut TestAppContext) {
     let (view, cx) = editor(0, cx);
     shown(&view, cx);
     cx.update(|_, cx| set_vim_enabled(cx, true));
-    keys("shift-r z z", cx);
+    draw_then_keystrokes("shift-r z z", cx);
     assert_eq!(text(&view, cx), TEXT.replace("r0", "zz"));
     view.update(cx, |view, cx| assert!(view.next_hunk(cx)));
-    keys("y", cx);
+    draw_then_keystrokes("y", cx);
     assert_eq!(
         text(&view, cx),
         TEXT.replace("r0", "zz").replace("r1", "y1")
     );
 
     // Backspace takes back what `y` replaced, and nothing of row 0's.
-    keys("backspace", cx);
+    draw_then_keystrokes("backspace", cx);
     assert_eq!(text(&view, cx), TEXT.replace("r0", "zz"));
     assert_eq!(carets(&view, cx), [row(1)]);
 
-    keys("q escape", cx);
+    draw_then_keystrokes("q escape", cx);
     assert_eq!(
         text(&view, cx),
         TEXT.replace("r0", "zz").replace("r1", "q1")
     );
-    keys("u", cx);
+    draw_then_keystrokes("u", cx);
     assert_eq!(text(&view, cx), TEXT.replace("r0", "zz"));
-    keys("u", cx);
+    draw_then_keystrokes("u", cx);
     assert_eq!(text(&view, cx), TEXT);
 }

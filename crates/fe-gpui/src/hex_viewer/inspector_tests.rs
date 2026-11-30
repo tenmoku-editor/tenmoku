@@ -2,11 +2,12 @@
 //! and its saved state.
 
 use fe_command::Value;
+use fe_test_support::draw_frame;
 use gpui::{Modifiers, MouseButton, Pixels, TestAppContext, px};
 use kiln_shell::{ItemHandle, PaneItem as _};
 
 use super::inspector::{Endian, inspect};
-use super::tests::{counting, draw, file_of, run, viewer};
+use super::tests::{counting, file_of, run, viewer};
 use super::*;
 
 fn shown(
@@ -98,7 +99,7 @@ fn strip_follows_the_selection_start(cx: &mut TestAppContext) {
         viewer.select(10, 5);
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
     let rows = shown(&viewer, cx);
     assert_eq!(value(&rows, "u8"), "5");
     assert_eq!(value(&rows, "u16"), (5 + 6 * 256).to_string());
@@ -128,7 +129,7 @@ fn endian_toggle_flips_the_values(cx: &mut TestAppContext) {
     run(cx, "hex.toggle_endian");
     assert_eq!(value(&shown(&viewer, cx), "u16"), "258");
     // The button does the same.
-    draw(cx);
+    draw_frame(cx);
     let button = cx.debug_bounds("hex-viewer-endian").expect("the button");
     cx.simulate_click(button.center(), Modifiers::none());
     assert_eq!(value(&shown(&viewer, cx), "u16"), "513");
@@ -139,21 +140,21 @@ fn the_strip_reads_once_per_selection_change(cx: &mut TestAppContext) {
     let (_dir, path) = file_of(&counting(256));
     let (viewer, cx, _) = viewer(cx, &path);
     let reads = |cx: &mut gpui::VisualTestContext| viewer.read_with(cx, |v, _| v.inspect_reads);
-    draw(cx);
+    draw_frame(cx);
     let first = reads(cx);
     assert_eq!(first, 1);
     for _ in 0..5 {
         viewer.update(cx, |_, cx| cx.notify());
-        draw(cx);
+        draw_frame(cx);
     }
     run(cx, "hex.toggle_endian");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(reads(cx), first, "frames and byte order don't read");
     viewer.update(cx, |viewer, cx| {
         viewer.select(40, 40);
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(reads(cx), first + 1);
 }
 
@@ -168,11 +169,11 @@ fn hiding_the_strip_gives_rows_back(cx: &mut TestAppContext) {
     let with = height(cx);
     let strip = cx.debug_bounds("hex-viewer-inspector").unwrap().size.height;
     run(cx, "hex.toggle_inspector");
-    draw(cx);
+    draw_frame(cx);
     assert!(cx.debug_bounds("hex-viewer-inspector").is_none());
     assert_eq!(height(cx), with + strip);
     run(cx, "hex.toggle_inspector");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(height(cx), with);
 }
 
@@ -233,7 +234,7 @@ fn the_strip_is_one_row_wide_and_two_narrow_with_its_toggle_in_view(cx: &mut Tes
     let (_dir, path) = file_of(&bytes);
     let (viewer, cx, _) = viewer(cx, &path);
     cx.simulate_resize(gpui::size(px(1000.), px(400.)));
-    draw(cx);
+    draw_frame(cx);
     let wide = strip_height(cx);
     let toggle = cx.debug_bounds("hex-viewer-endian").expect("toggle");
     assert!(toggle.right() <= px(1000.), "{toggle:?}");
@@ -245,11 +246,11 @@ fn the_strip_is_one_row_wide_and_two_narrow_with_its_toggle_in_view(cx: &mut Tes
         v.select(8, 8);
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(strip_height(cx), wide, "content doesn't change the height");
 
     cx.simulate_resize(gpui::size(px(500.), px(400.)));
-    draw(cx);
+    draw_frame(cx);
     let narrow = strip_height(cx);
     assert!(narrow > wide, "{narrow:?} vs {wide:?}");
     let strip = cx.debug_bounds("hex-viewer-inspector").unwrap();
@@ -294,11 +295,11 @@ fn the_arrangement_follows_the_width_without_a_forced_draw(cx: &mut TestAppConte
     };
     // One frame, as a window gives; the viewer asks for the next itself.
     cx.simulate_resize(gpui::size(px(500.), px(400.)));
-    draw(cx);
+    draw_frame(cx);
     cx.run_until_parked();
     assert!(!one_row(cx), "narrow from the first frames after a resize");
     cx.simulate_resize(gpui::size(px(1000.), px(400.)));
-    draw(cx);
+    draw_frame(cx);
     cx.run_until_parked();
     assert!(one_row(cx), "and back");
 }
@@ -309,7 +310,7 @@ fn a_very_narrow_strip_wraps_and_keeps_every_type_and_the_toggle(cx: &mut TestAp
     let (viewer, cx, _) = viewer(cx, &path);
     for width in [400., 250., 150.] {
         cx.simulate_resize(gpui::size(px(width), px(400.)));
-        draw(cx);
+        draw_frame(cx);
         cx.run_until_parked();
         let strip = cx.debug_bounds("hex-viewer-inspector").unwrap();
         for id in [

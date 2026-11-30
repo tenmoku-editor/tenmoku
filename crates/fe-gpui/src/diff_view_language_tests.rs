@@ -1,5 +1,7 @@
 //! The language each side of a diff is highlighted in.
 
+use fe_test_support::draw_then_park;
+
 use super::*;
 
 fn language(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Option<&'static str> {
@@ -22,7 +24,7 @@ fn pathless<'a>(
             cx,
         )
     });
-    draw(cx);
+    draw_then_park(cx);
     (diff, cx)
 }
 
@@ -61,7 +63,7 @@ fn a_left_side_whose_text_lands_later_keeps_the_language(app: &mut TestAppContex
         drop(buffer);
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     cx.run_until_parked();
     let (name, parsed, current) = left.read_with(cx, |view, _| {
         let syntax = view.syntax().expect("highlighted");
@@ -108,7 +110,7 @@ fn compared<'a>(
         )
         .with_compared_path(PathBuf::from(compared))
     });
-    draw(cx);
+    draw_then_park(cx);
     (diff, cx)
 }
 

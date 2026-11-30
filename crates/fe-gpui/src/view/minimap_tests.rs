@@ -6,6 +6,7 @@
 use fe_buffer::{Buffer, ResolvedSelection};
 use fe_display::minimap::MinimapOptions;
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{
     Bounds, Entity, Focusable as _, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
@@ -36,13 +37,8 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContex
         window.activate_window();
         window.focus(&view.focus_handle(cx), cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn minimap(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Bounds<Pixels> {
@@ -71,7 +67,7 @@ fn press(position: Point<Pixels>, cx: &mut VisualTestContext) {
         click_count: 1,
         first_mouse: false,
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn drag_to(position: Point<Pixels>, cx: &mut VisualTestContext) {
@@ -80,7 +76,7 @@ fn drag_to(position: Point<Pixels>, cx: &mut VisualTestContext) {
         pressed_button: Some(MouseButton::Left),
         modifiers: Modifiers::none(),
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn release(position: Point<Pixels>, cx: &mut VisualTestContext) {
@@ -90,7 +86,7 @@ fn release(position: Point<Pixels>, cx: &mut VisualTestContext) {
         modifiers: Modifiers::none(),
         click_count: 1,
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 /// Where the minimap draws display row `row`, across its middle.
@@ -142,7 +138,7 @@ fn dragging_the_slider_reaches_the_last_page_and_back_from_anywhere(cx: &mut Tes
     assert!(!view.read_with(cx, |view, _| view.minimap_dragging()));
     // Released: moving no longer scrolls.
     cx.simulate_mouse_move(start, None, Modifiers::none());
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(top(&view, cx).0, first);
     assert_eq!(selection(&view, cx), 0..5, "no text selection started");
 }
@@ -157,7 +153,7 @@ fn the_wheel_over_the_minimap_scrolls(cx: &mut TestAppContext) {
         modifiers: Modifiers::none(),
         touch_phase: TouchPhase::Moved,
     });
-    draw(cx);
+    park_then_draw(cx);
     let (first, _) = top(&view, cx);
     assert!(first >= 9., "{first}");
     assert_eq!(selection(&view, cx), 0..5);
@@ -171,7 +167,7 @@ fn a_click_at_the_texts_right_edge_lands_in_the_text(cx: &mut TestAppContext) {
         (view.model.buffer_mut()).edit([(0..0, format!("{long}\n"))], fe_buffer::Origin::User);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     let (right, y) = view.read_with(cx, |view, _| {
         let layout = view.layout.as_ref().unwrap();
         let text = layout.bounds(layout.frame.text_bounds());
@@ -192,7 +188,7 @@ fn a_click_at_the_texts_right_edge_lands_in_the_text(cx: &mut TestAppContext) {
 fn in_vim_a_click_on_the_minimap_leaves_the_mode_and_caret(cx: &mut TestAppContext) {
     let (view, cx) = editor(cx);
     cx.update(|_, cx| set_vim_enabled(cx, true));
-    draw(cx);
+    park_then_draw(cx);
     let mode = |cx: &mut VisualTestContext| {
         view.update(cx, |view, cx| {
             view.sync_vim(cx);
@@ -267,14 +263,14 @@ fn editor_with_block_above(
         };
         view.set_blocks(vec![block], cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
 }
 
 /// Scrolls to screen row `top` and draws; the line height.
 fn scroll_to_screen(view: &Entity<EditorView>, top: f32, cx: &mut VisualTestContext) -> f32 {
     view.update(cx, |view, cx| view.set_scroll_top(top, cx));
-    draw(cx);
+    park_then_draw(cx);
     view.read_with(cx, |view, _| {
         view.layout.as_ref().unwrap().frame.line_height
     })
@@ -309,7 +305,7 @@ fn inside_a_block_a_drag_across_leaves_the_scroll(cx: &mut TestAppContext) {
 
     // Scrolled into the block, a press on the slider and a move sideways.
     view.update(cx, |view, cx| view.set_scroll_top(105., cx));
-    draw(cx);
+    park_then_draw(cx);
     let inside = scroll(&view, cx);
     let line_height = view.read_with(cx, |view, _| {
         view.layout.as_ref().unwrap().frame.line_height

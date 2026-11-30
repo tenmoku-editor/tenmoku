@@ -12,6 +12,7 @@ use fe_gpui::{
     DiffSide, DiffView, EditorSettings, EditorTheme, EditorView, GlyphKind, GutterAnnotation,
     GutterAnnotations, GutterGlyph, HostBlock, HostBlockKind, diff_view::Glyph,
 };
+use fe_test_support::draw_then_park;
 use gpui::{Bounds, Entity, Focusable as _, Hsla, Pixels, TestAppContext, VisualTestContext, hsla};
 
 /// Diff tokens no theme ships, so a colour drawn in one came from the
@@ -92,14 +93,9 @@ fn diff_view_with<'a>(
     });
     cx.update(|window, cx| window.focus(&diff.focus_handle(cx), cx));
     for _ in 0..3 {
-        draw(cx);
+        draw_then_park(cx);
     }
     (diff, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn side(diff: &Entity<DiffView>, ix: usize, cx: &mut VisualTestContext) -> Entity<EditorView> {
@@ -249,7 +245,7 @@ fn proposals_take_the_themes_diff_tokens(cx: &mut TestAppContext) {
         let proposal = ProposedChange::from_text(snapshot, 0..TEXT.len(), proposed, ai);
         view.set_proposals(vec![Rc::new(RefCell::new(proposal))], cx);
     });
-    draw(cx);
+    draw_then_park(cx);
     let theme = theme_of(cx);
     let tints: Option<[Hsla; 4]> = view.read_with(cx, |view, _| view.drawn_proposal_tints());
     assert_eq!(
@@ -267,7 +263,7 @@ fn proposals_take_the_themes_diff_tokens(cx: &mut TestAppContext) {
 fn inline_the_removed_rows_have_theirs(cx: &mut TestAppContext) {
     let (diff, cx) = diff_view(cx);
     cx.update(|window, cx| diff.update(cx, |diff, cx| diff.set_inline(true, window, cx)));
-    draw(cx);
+    draw_then_park(cx);
     let right = side(&diff, 1, cx);
     let drawn = diff.read_with(cx, |diff, cx| diff.drawn_glyphs(1, cx));
     let first = row_bounds(&right, 4, cx);
@@ -300,7 +296,7 @@ fn the_glyphs_have_a_column_of_their_own(cx: &mut TestAppContext) {
         };
         view.set_gutter_glyph(Some(glyph), None);
     });
-    draw(cx);
+    draw_then_park(cx);
     let bulb = diff.read_with(cx, |diff, cx| diff.drawn_lightbulb(1, cx));
     let bulb = bulb.expect("a lightbulb");
     let glyphs = diff.read_with(cx, |diff, cx| diff.drawn_glyphs(1, cx));
@@ -329,7 +325,7 @@ fn the_glyphs_have_a_column_of_their_own(cx: &mut TestAppContext) {
         };
         view.set_gutter_annotations(Some(annotations), cx);
     });
-    draw(cx);
+    draw_then_park(cx);
     let text = |right: &Entity<EditorView>, cx: &mut VisualTestContext| {
         right.read_with(cx, |view, _| {
             let annotations = view.gutter_annotations()?;
@@ -342,8 +338,8 @@ fn the_glyphs_have_a_column_of_their_own(cx: &mut TestAppContext) {
     let left = diff.read_with(cx, |diff, cx| diff.drawn_glyphs(0, cx));
     assert_eq!(left.len(), 2, "the other side keeps its own");
     right.update(cx, |view, cx| view.set_gutter_annotations(None, cx));
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
     let glyphs = diff.read_with(cx, |diff, cx| diff.drawn_glyphs(1, cx));
     assert_eq!(glyphs.len(), 3, "{glyphs:?}");
 }
@@ -364,13 +360,13 @@ fn a_large_removed_block_draws_only_the_glyphs_in_view(cx: &mut TestAppContext) 
     let left: String = (0..20_000).map(|row| format!("gone {row}\n")).collect();
     let (diff, cx) = diff_view_of(&left, "kept\n", cx);
     cx.update(|window, cx| diff.update(cx, |diff, cx| diff.set_inline(true, window, cx)));
-    draw(cx);
+    draw_then_park(cx);
     let right = side(&diff, 1, cx);
     // The rows the view shows, and one cut by each edge.
     let shown = right.read_with(cx, |view, _| view.viewport_rows().expect("drawn").1) as usize + 2;
     for top in [0., 5_000.5, 19_990.] {
         right.update(cx, |view, cx| view.set_scroll_top(top, cx));
-        draw(cx);
+        draw_then_park(cx);
         let glyphs = diff.read_with(cx, |diff, cx| diff.drawn_glyphs(1, cx));
         assert!(!glyphs.is_empty(), "at {top}");
         assert!(
@@ -421,7 +417,7 @@ fn the_glyph_column_keeps_up_with_edits(cx: &mut TestAppContext) {
             view.model_mut().insert("x");
             cx.notify();
         });
-        draw(cx);
+        draw_then_park(cx);
         let (version, shown) = right.read_with(cx, |view, _| {
             let version = view.model().buffer().version();
             (
@@ -480,7 +476,7 @@ fn the_glyph_column_is_current_after_an_edit_through_another_model(cx: &mut Test
     }
 
     // The diff lands; the glyphs show.
-    draw(cx);
+    draw_then_park(cx);
     let glyphs = diff.read_with(cx, |diff, cx| diff.drawn_glyphs(1, cx));
     assert!(!glyphs.is_empty());
 }

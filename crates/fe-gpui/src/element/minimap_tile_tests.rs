@@ -7,6 +7,7 @@ use std::time::Duration;
 use fe_buffer::{Buffer, ResolvedSelection};
 use fe_display::minimap::MinimapOptions;
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext, px, size};
 
 use super::{SPARE_TILES, TILE_ROWS};
@@ -42,13 +43,8 @@ fn editor_on<'a>(
         // tests of the budget set their own.
         view.minimap_cache.borrow_mut().budget = Duration::from_secs(3600);
     });
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 /// `rows` numbered rows of Rust.
@@ -101,7 +97,7 @@ fn caret_at(view: &Entity<EditorView>, row: u32, column: usize, cx: &mut VisualT
         }]);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 /// Scrolls so display row `row` is at the top, and draws.
@@ -112,7 +108,7 @@ fn scroll_to(view: &Entity<EditorView>, row: u32, cx: &mut VisualTestContext) {
         view.autoscroll = false;
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 #[gpui::test]
@@ -125,7 +121,7 @@ fn typing_and_inserting_a_row_rebuild_only_their_tile_and_those_below(cx: &mut T
     caret_at(&view, 66, 6, cx);
     built(&view, cx);
     cx.simulate_keystrokes("x");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(built(&view, cx), [1], "only the edited row's tile");
     assert_eq!(drawn(&view, cx), [0, 1, 2, 3, 4]);
 
@@ -133,7 +129,7 @@ fn typing_and_inserting_a_row_rebuild_only_their_tile_and_those_below(cx: &mut T
     caret_at(&view, 66, "let vaxlue_66 = 66;".len(), cx);
     built(&view, cx);
     cx.simulate_keystrokes("enter");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(built(&view, cx), [1, 2, 3, 4], "none above");
     assert_eq!(drawn(&view, cx), [0, 1, 2, 3, 4]);
     // The rows' runs drawn are the text's, as if drawn afresh.
@@ -148,7 +144,7 @@ fn typing_and_inserting_a_row_rebuild_only_their_tile_and_those_below(cx: &mut T
         view.minimap_cache.borrow_mut().budget = Duration::from_secs(3600);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(painted(&view, cx), runs);
 }
 
@@ -180,7 +176,7 @@ fn a_theme_change_rebuilds_every_tile(cx: &mut TestAppContext) {
         view.theme.foreground = gpui::red();
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(built(&view, cx), tiles);
 }
 
@@ -217,7 +213,7 @@ fn live_tiles_stay_bounded_and_dropped_ones_leave_the_atlas(cx: &mut TestAppCont
     });
     // Turned off, the minimap drops its tiles.
     view.update(cx, |view, cx| view.set_minimap(None, cx));
-    draw(cx);
+    park_then_draw(cx);
     let left = view.read_with(cx, |view, _| view.minimap_cache.borrow().live_tiles());
     assert_eq!(left, 0, "of {most}");
     cx.update(|window, _| {
@@ -328,7 +324,7 @@ fn fill_settles_with_every_row_shown_and_redraws_tiles_in_place(cx: &mut TestApp
         ..MinimapOptions::default()
     };
     view.update(cx, |view, cx| view.set_minimap(Some(fill), cx));
-    draw(cx);
+    park_then_draw(cx);
     let shown = drawn(&view, cx);
     // Rows less than a device pixel tall are drawn every so many.
     let rows = view.read_with(cx, |view, _| {
@@ -352,7 +348,7 @@ fn fill_settles_with_every_row_shown_and_redraws_tiles_in_place(cx: &mut TestApp
         }]);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     cx.simulate_keystrokes("enter");
     assert_eq!(images(&view, cx), shown);
     while cx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
@@ -374,7 +370,7 @@ fn fill_and_fit_draw_a_long_file_at_the_minimaps_resolution(cx: &mut TestAppCont
             ..MinimapOptions::default()
         };
         view.update(cx, |view, cx| view.set_minimap(Some(options), cx));
-        draw(cx);
+        park_then_draw(cx);
         assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
         let (live, cached, images, height) = view.read_with(cx, |view, _| {
             let cache = view.minimap_cache.borrow();
@@ -468,7 +464,7 @@ fn decorations_are_asked_for_by_chunk_within_the_budget_and_their_changes_drawn(
         view.model.add_decoration_provider(provider.clone());
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     let asked = ASKED.with(|asked| std::mem::take(&mut *asked.borrow_mut()));
     assert!(!asked.is_empty());
     // At most a tile of rows of what their columns can reach, and the gaps
@@ -498,7 +494,7 @@ fn decorations_are_asked_for_by_chunk_within_the_budget_and_their_changes_drawn(
     built(&view, cx);
     provider.borrow_mut().strings = true;
     view.update(cx, |_, cx| cx.notify());
-    draw(cx);
+    park_then_draw(cx);
     while cx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {}
     assert_eq!(built(&view, cx), shown);
     assert_eq!(drawn(&view, cx), shown);
@@ -601,7 +597,7 @@ fn a_change_to_a_tile_swept_already_is_drawn_before_frames_stop(cx: &mut TestApp
         view.model.add_decoration_provider(provider.clone());
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     let shown = drawn(&view, cx);
     assert!(shown.len() >= 3, "{shown:?}");
     // No time: the frame looks at tile 0, the next step at tile 1.

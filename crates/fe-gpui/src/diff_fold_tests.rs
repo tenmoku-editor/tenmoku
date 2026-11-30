@@ -6,6 +6,7 @@
 
 use fe_buffer::Buffer;
 use fe_command::Invocation;
+use fe_test_support::draw_then_park;
 use gpui::{
     Bounds, Modifiers, Pixels, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
     VisualTestContext, point, px,
@@ -59,7 +60,7 @@ fn diff_view_of<'a>(
         DiffView::new(name, left, DiffSide::new("Working Tree", right), cx)
     });
     cx.update(|window, cx| window.focus(&diff.focus_handle(cx), cx));
-    draw(cx);
+    draw_then_park(cx);
     (diff, cx)
 }
 
@@ -72,11 +73,6 @@ fn changed_view<'a>(
     let left = rows(count);
     let right = changed(&left, rows_changed);
     diff_view(&left.join("\n"), &right.join("\n"), "a.txt", cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn side(diff: &Entity<DiffView>, ix: usize, cx: &mut VisualTestContext) -> Entity<EditorView> {
@@ -154,14 +150,14 @@ fn drawn(selector: &str, cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
 fn click(selector: &str, cx: &mut VisualTestContext) {
     let bounds = drawn(selector, cx).unwrap_or_else(|| panic!("no {selector}"));
     cx.simulate_click(bounds.center(), Modifiers::none());
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
 }
 
 fn dispatch(command: &str, cx: &mut VisualTestContext) {
     let invocation = Invocation::of(command).unwrap();
     cx.update(|window, cx| window.dispatch_action(Box::new(RunCommand(invocation)), cx));
-    draw(cx);
+    draw_then_park(cx);
 }
 
 fn caret(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> u32 {
@@ -189,8 +185,8 @@ fn wheel_at(at: gpui::Point<Pixels>, rows: f32, cx: &mut VisualTestContext) {
         modifiers: Modifiers::none(),
         touch_phase: TouchPhase::Moved,
     });
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
 }
 
 /// Both sides fold the same rows, each its own, and their label rows sit
@@ -369,7 +365,7 @@ fn expand(cx: &mut TestAppContext) {
     for start in [254, 274, 294] {
         assert_eq!(hidden_left(&diff, cx)[1], start..300);
         diff.update(cx, |diff, cx| diff.expand(start, Expand::Top, cx));
-        draw(cx);
+        draw_then_park(cx);
     }
     assert_eq!(hidden_left(&diff, cx), only(0..147));
     assert_aligned(&diff, cx);
@@ -398,7 +394,7 @@ fn expand(cx: &mut TestAppContext) {
         view.model_mut().unfold_rows(0..=0);
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(hidden_left(&diff, cx), []);
     assert_aligned(&diff, cx);
     assert_eq!(folds(&right, cx), []);
@@ -421,7 +417,7 @@ fn crumb(cx: &mut TestAppContext) {
     let (left, right) = (left.join("\n"), right.join("\n"));
     let (diff, cx) = diff_view(&left, &right, "a.rs", cx);
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     // Hidden: rows 0 to 36, in inner; the comments and last's first rows;
     // and last's last rows, the last row its own.
     assert_eq!(hidden_left(&diff, cx), [0..37, 44..67, 74..77]);
@@ -444,7 +440,7 @@ fn crumb(cx: &mut TestAppContext) {
     // Plain text has no symbols.
     let (plain, cx) = diff_view(&left, &right, "a.txt", cx);
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(hidden_left(&plain, cx).len(), 3);
     let crumbs: Vec<_> = labels(&plain, 1, cx)
         .into_iter()
@@ -475,7 +471,7 @@ fn navigation(cx: &mut TestAppContext) {
                 false => diff.previous_change(window, cx),
             })
         });
-        draw(cx);
+        draw_then_park(cx);
         assert_eq!((caret(&left, cx), caret(&right, cx)), (row, row));
         assert_eq!(hidden_left(&diff, cx), blocks);
         assert!(drawn_rows(&right, cx).contains(&row));
@@ -486,7 +482,7 @@ fn navigation(cx: &mut TestAppContext) {
         let at = view.model().text().row_start(100);
         view.select_and_reveal(at..at, cx);
     });
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(hidden_left(&diff, cx), [0..47, 154..247, 254..300]);
     assert_aligned(&diff, cx);
     assert_eq!(caret(&right, cx), 100);
@@ -497,7 +493,7 @@ fn navigation(cx: &mut TestAppContext) {
         view.model_mut().set_cursor(at);
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(hidden_left(&diff, cx), [0..47, 254..300]);
     assert_aligned(&diff, cx);
     assert_eq!(caret(&left, cx), 200);
@@ -506,7 +502,7 @@ fn navigation(cx: &mut TestAppContext) {
     cx.update(|_, cx| crate::set_vim_enabled(cx, true));
     cx.update(|window, cx| window.focus(&right.focus_handle(cx), cx));
     cx.simulate_keystrokes("G");
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(caret(&right, cx), 299);
     assert_eq!(hidden_left(&diff, cx), only(0..47));
     assert_aligned(&diff, cx);
@@ -565,7 +561,7 @@ fn compare_two_files_starts_unfolded(cx: &mut TestAppContext) {
         DiffView::new("b.txt", left, DiffSide::new("b.txt", right), cx).with_folding(false)
     });
     cx.update(|window, cx| window.focus(&diff.focus_handle(cx), cx));
-    draw(cx);
+    draw_then_park(cx);
     assert!(!diff.read_with(cx, |diff, _| diff.is_folding()));
     assert_eq!(hidden_left(&diff, cx), []);
     for ix in 0..2 {
@@ -587,7 +583,7 @@ fn other_folds_are_undone(cx: &mut TestAppContext) {
         view.model_mut().set_soft_wrap(true);
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(hidden_left(&diff, cx), [0..36, 43..80]);
     assert_aligned(&diff, cx);
     assert!(!right.read_with(cx, |view, _| view.model().soft_wrap()));
@@ -608,7 +604,7 @@ fn an_edit_keeps_what_was_shown(cx: &mut TestAppContext) {
             .edit([(at..at, "new\n")], fe_buffer::Origin::User);
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     let blocks = hidden(&diff, cx);
     let pairs: Vec<_> = blocks
         .iter()
@@ -651,7 +647,7 @@ fn inline_keeps_the_top_row(cx: &mut TestAppContext) {
     assert!(top.is_some_and(|top| top > 150.), "{top:?}");
     for _ in 0..2 {
         dispatch(TOGGLE_INLINE, cx);
-        draw(cx);
+        draw_then_park(cx);
         assert_eq!(right.read_with(cx, |view, _| view.top_buffer_line()), top);
     }
 }
@@ -671,7 +667,7 @@ fn set_carets(view: &Entity<EditorView>, rows: &[u32], cx: &mut VisualTestContex
         view.model_mut().set_selections(carets.collect::<Vec<_>>());
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
 }
 
 /// Side `view`'s carets' rows, sorted.
@@ -721,7 +717,7 @@ fn a_second_caret_on_the_first_row(cx: &mut TestAppContext) {
     // Nor does it hide while they stay.
     dispatch(TOGGLE_FOLDING, cx);
     dispatch(TOGGLE_FOLDING, cx);
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(hidden_left(&diff, cx), only(43..80));
     // A lone caret on row 0 that isn't at its start is no untouched one.
     set_carets(&right, &[39], cx);
@@ -756,7 +752,7 @@ fn a_caret_moved_onto_the_first_row(cx: &mut TestAppContext) {
     cx.update(|_, cx| crate::set_vim_enabled(cx, true));
     cx.update(|window, cx| window.focus(&right.focus_handle(cx), cx));
     cx.simulate_keystrokes("g g");
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(caret(&right, cx), 0);
     assert_eq!(hidden_left(&diff, cx), only(43..80));
 }
@@ -794,12 +790,12 @@ fn a_caret_moved_while_a_diff_is_pending_stays_touched(cx: &mut TestAppContext) 
         .buffer_mut()
         .edit([(0..0, "x")], fe_buffer::Origin::User);
     set_carets(&right, &[39], cx);
-    draw(cx);
+    draw_then_park(cx);
     set_carets(&right, &[0], cx);
-    draw(cx);
+    draw_then_park(cx);
     cx.executor().advance_clock(POLL);
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
     assert_eq!(caret_rows(&right, cx), [0]);
     assert!(hidden_left(&diff, cx).iter().all(|rows| !rows.contains(&0)));
     assert_aligned(&diff, cx);
@@ -822,27 +818,27 @@ fn crumbs_follow_the_language(cx: &mut TestAppContext) {
     let (left, right) = (left.join("\n"), right.join("\n"));
     let (diff, cx) = diff_view(&left, &right, "a.rs", cx);
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     let inner = || vec![Some("inner".to_owned()), Some("inner".to_owned())];
     assert_eq!(crumbs(&diff, 1, cx), inner());
     let right = side(&diff, 1, cx);
 
     // Plain text, the text as it was: no crumbs, the left's kept.
     right.update(cx, |view, cx| view.set_language(None, cx));
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(crumbs(&diff, 1, cx), [None, None]);
     assert_eq!(crumbs(&diff, 0, cx), inner());
     // And back.
     right.update(cx, |view, cx| view.set_language(Some("rust"), cx));
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(crumbs(&diff, 1, cx), inner());
 
     // Another language with an outline, the text as it was: its outline,
     // which has nothing in it.
     right.update(cx, |view, cx| view.set_language(Some("python"), cx));
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(
         right.read_with(cx, |view, _| view
             .syntax()
@@ -852,7 +848,7 @@ fn crumbs_follow_the_language(cx: &mut TestAppContext) {
     assert_eq!(crumbs(&diff, 1, cx), [None, None]);
     right.update(cx, |view, cx| view.set_language(Some("rust"), cx));
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(crumbs(&diff, 1, cx), inner());
 
     // An outline still being found when the language goes isn't kept.
@@ -865,7 +861,7 @@ fn crumbs_follow_the_language(cx: &mut TestAppContext) {
     diff.update(cx, |diff, cx| diff.sync_outlines(cx));
     cx.run_until_parked();
     assert!(diff.read_with(cx, |diff, _| diff.outlines[1].is_none()));
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(crumbs(&diff, 1, cx), [None, None]);
 }
 
@@ -909,8 +905,8 @@ fn a_caret_moved_by_an_edit_elsewhere(cx: &mut TestAppContext) {
         .buffer_mut()
         .edit([(0..0, new.as_str())], fe_buffer::Origin::User);
     cx.executor().advance_clock(POLL);
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
     assert_eq!(caret(&right, cx), 139);
     assert_eq!(hidden_left(&diff, cx), []);
     assert_aligned(&diff, cx);

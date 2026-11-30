@@ -9,6 +9,7 @@ use std::{cell::RefCell, path::Path, rc::Rc};
 use fe_buffer::{Buffer, Origin};
 use fe_editor::{EditorModel, ghost_text::GhostText};
 use fe_keymap::{DEFAULT_KEYMAP_PATH, DEFAULT_LINUX, DEFAULT_MACOS, Keymap, KeymapLayer};
+use fe_test_support::draw_frame;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
 use crate::*;
@@ -90,14 +91,10 @@ fn accepted(text: &str, whole: bool) -> Option<(String, bool)> {
     Some((text.into(), whole))
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
-fn keys(keys: &str, cx: &mut VisualTestContext) {
-    draw(cx);
+/// Draws a frame, then presses `keys`, with no frame after them.
+fn draw_then_keystrokes(keys: &str, cx: &mut VisualTestContext) {
+    draw_frame(cx);
     cx.simulate_keystrokes(keys);
-    cx.run_until_parked();
 }
 
 fn text(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
@@ -118,23 +115,23 @@ fn tab_accepts_one_undo_step(cx: &mut TestAppContext) {
     let events = events(&view, cx);
 
     suggest(&view, "bar()", cx);
-    keys("tab", cx);
+    draw_then_keystrokes("tab", cx);
     assert_eq!(text(&view, cx), "foobar();\nnext\nlast\n");
     assert_eq!(taken(&events), [accepted("bar()", true)]);
     assert_eq!(remaining(&view, cx), None);
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(taken(&events), [], "accepting drops it without a dismissal");
 
     // One undo takes exactly that back.
-    keys("cmd-z", cx);
+    draw_then_keystrokes("cmd-z", cx);
     assert_eq!(text(&view, cx), TEXT);
-    keys("cmd-shift-z", cx);
+    draw_then_keystrokes("cmd-shift-z", cx);
     assert_eq!(text(&view, cx), "foobar();\nnext\nlast\n");
-    keys("cmd-z", cx);
+    draw_then_keystrokes("cmd-z", cx);
     assert_eq!(text(&view, cx), TEXT);
 
     // With none shown, `tab` is the editor's again.
-    keys("tab", cx);
+    draw_then_keystrokes("tab", cx);
     let after = text(&view, cx);
     let indent = &after[CARET..after.len() - (TEXT.len() - CARET)];
     assert!(
@@ -146,21 +143,21 @@ fn tab_accepts_one_undo_step(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn completion_tab_wins(cx: &mut TestAppContext) {
-    use super::completion_tests::{editor, keys};
+    use super::completion_tests::editor;
     let (view, _provider, cx) = editor(cx);
     let events = events(&view, cx);
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     suggest(&view, "riety", cx);
     let shown = view.read_with(cx, |view, _| {
         (view.completion_shown(), view.ghost_text_shown())
     });
     assert_eq!(shown, (true, true));
 
-    keys("tab", cx);
+    cx.simulate_keystrokes("tab");
     assert_eq!(text(&view, cx), "fn main() {\n    value\n}\n");
     assert!(!view.read_with(cx, |view, _| view.completion_shown()));
     // Not the suggestion, which `tab` didn't touch.
-    draw(cx);
+    draw_frame(cx);
     let accepts = (events.borrow().iter())
         .filter(|event| matches!(event, GhostTextEvent::Accepted { .. }))
         .count();
@@ -172,7 +169,7 @@ fn vim_insert(cx: &mut TestAppContext) {
     let (view, cx) = editor(true, cx);
     let events = events(&view, cx);
     let mode = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.vim_mode());
-    keys("i", cx);
+    draw_then_keystrokes("i", cx);
     assert_eq!(mode(cx), Some("insert"));
 
     // Typing consumes it; `tab` takes the rest.
@@ -180,7 +177,7 @@ fn vim_insert(cx: &mut TestAppContext) {
     cx.simulate_input("b");
     cx.run_until_parked();
     assert_eq!(remaining(&view, cx).as_deref(), Some("ar()"));
-    keys("tab", cx);
+    draw_then_keystrokes("tab", cx);
     assert_eq!(text(&view, cx), "foobar();\nnext\nlast\n");
     assert_eq!(taken(&events), [accepted("ar()", true)]);
     assert_eq!(mode(cx), Some("insert"));
@@ -188,15 +185,15 @@ fn vim_insert(cx: &mut TestAppContext) {
     // One `escape` drops another and leaves insert mode, editing nothing.
     suggest(&view, " + 1", cx);
     assert_eq!(remaining(&view, cx).as_deref(), Some(" + 1"));
-    keys("escape", cx);
+    draw_then_keystrokes("escape", cx);
     assert_eq!(mode(cx), Some("normal"));
     assert_eq!(remaining(&view, cx), None);
     assert_eq!(text(&view, cx), "foobar();\nnext\nlast\n");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(taken(&events), [None]);
 
     // `u` undoes the session, the accepted text with what was typed.
-    keys("u", cx);
+    draw_then_keystrokes("u", cx);
     assert_eq!(text(&view, cx), TEXT);
 }
 
@@ -207,9 +204,9 @@ fn escape_blur_and_accept_word(cx: &mut TestAppContext) {
 
     // `escape` drops it, editing nothing.
     suggest(&view, "bar()", cx);
-    keys("escape", cx);
+    draw_then_keystrokes("escape", cx);
     assert_eq!(remaining(&view, cx), None);
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(taken(&events), [None]);
     assert_eq!(text(&view, cx), TEXT);
 
@@ -218,7 +215,7 @@ fn escape_blur_and_accept_word(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.blur(cx));
     cx.run_until_parked();
     assert_eq!(remaining(&view, cx), None);
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(taken(&events), [None]);
     assert_eq!(text(&view, cx), TEXT);
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
@@ -226,21 +223,21 @@ fn escape_blur_and_accept_word(cx: &mut TestAppContext) {
 
     // `cmd-right` takes its next word; the rest still shows.
     suggest(&view, "bar(baz, qux)", cx);
-    keys("cmd-right", cx);
+    draw_then_keystrokes("cmd-right", cx);
     assert_eq!(text(&view, cx), "foobar;\nnext\nlast\n");
     assert_eq!(remaining(&view, cx).as_deref(), Some("(baz, qux)"));
     assert_eq!(taken(&events), [accepted("bar", false)]);
 
     // Off macOS, `ctrl-right`.
     cx.update(|_, cx| init_with_keymap(cx, keymap(DEFAULT_LINUX)));
-    keys("ctrl-right", cx);
+    draw_then_keystrokes("ctrl-right", cx);
     assert_eq!(text(&view, cx), "foobar(baz;\nnext\nlast\n");
     assert_eq!(remaining(&view, cx).as_deref(), Some(", qux)"));
-    keys("ctrl-right ctrl-right", cx);
+    draw_then_keystrokes("ctrl-right ctrl-right", cx);
     assert_eq!(text(&view, cx), "foobar(baz, qux);\nnext\nlast\n");
     assert_eq!(remaining(&view, cx), None);
     // The last word took the rest: whole, and not dismissed after.
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(
         taken(&events),
         [
@@ -257,7 +254,7 @@ fn dismiss_and_accept_line_from_the_registry(cx: &mut TestAppContext) {
     let events = events(&view, cx);
     // As the palette runs them, in the context the view last drew.
     let run = |command: &str, cx: &mut VisualTestContext| {
-        draw(cx);
+        draw_frame(cx);
         let shown = view.read_with(cx, |view, _| view.ghost_text_shown());
         let context = super::ghost_text::stamp(fe_editor::commands::context(), shown);
         let invocation = fe_command::Invocation::of(command)
@@ -272,7 +269,7 @@ fn dismiss_and_accept_line_from_the_registry(cx: &mut TestAppContext) {
     assert_eq!(remaining(&view, cx).as_deref(), Some("    baz\n}"));
     run("ghost_text.dismiss", cx);
     assert_eq!(remaining(&view, cx), None);
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(
         taken(&events),
         [accepted("bar() {\n", false), None],
@@ -292,13 +289,13 @@ fn host_replacing_it_isnt_a_dismissal(cx: &mut TestAppContext) {
     suggest(&view, "bar()", cx);
     suggest(&view, "baz()", cx);
     view.update(cx, |view, cx| view.set_ghost_text(None, cx));
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(taken(&events), []);
     // Typing what isn't suggested ends it: a dismissal.
     suggest(&view, "bar()", cx);
     cx.simulate_input("x");
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(taken(&events), [None]);
 }
 
@@ -312,7 +309,7 @@ fn shared_buffer_edit_drops_it_in_one_frame(cx: &mut TestAppContext) {
     suggest(&view, "bar()", cx);
     cx.simulate_input("b");
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(remaining(&view, cx).as_deref(), Some("ar()"));
 
     // The other view puts `z` for the `b` typed.
@@ -334,7 +331,7 @@ fn shared_buffer_edit_drops_it_in_one_frame(cx: &mut TestAppContext) {
 fn blur_repaints_without_another_draw(cx: &mut TestAppContext) {
     let (view, cx) = editor(false, cx);
     suggest(&view, "bar()", cx);
-    draw(cx);
+    draw_frame(cx);
     assert!(view.read_with(cx, |view, _| view.painted_ghost.is_some()));
     cx.update(|window, cx| window.blur(cx));
     cx.run_until_parked();
@@ -356,24 +353,24 @@ fn escape_dismisses_before_bindings(cx: &mut TestAppContext) {
     cx.update(|_, cx| init_with_keymap(cx, Keymap::from_layers(vec![default.unwrap(), user])));
     let events = events(&view, cx);
     suggest(&view, "bar()", cx);
-    keys("escape", cx);
+    draw_then_keystrokes("escape", cx);
     assert_eq!(remaining(&view, cx), None);
     assert_eq!(text(&view, cx), TEXT);
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(taken(&events), [None]);
 
     // In vim's insert mode, the same escape also leaves it.
     cx.update(|_, cx| set_vim_enabled(cx, true));
-    keys("i", cx);
+    draw_then_keystrokes("i", cx);
     suggest(&view, "bar()", cx);
-    keys("escape", cx);
+    draw_then_keystrokes("escape", cx);
     assert_eq!(
         view.read_with(cx, |view, _| view.vim_mode()),
         Some("normal")
     );
     assert_eq!(remaining(&view, cx), None);
     assert_eq!(text(&view, cx), TEXT);
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(taken(&events), [None]);
 }
 
@@ -388,7 +385,7 @@ fn host_edits_end_the_suggestion_blur_dropped(cx: &mut TestAppContext) {
         cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
         cx.run_until_parked();
         suggest(&view, "bar()", cx);
-        draw(cx);
+        draw_frame(cx);
         cx.update(|window, cx| window.blur(cx));
         cx.run_until_parked();
         assert_eq!(remaining(&view, cx), None);

@@ -18,7 +18,7 @@ fn vim_editor(
         let end = model.text().to_string().find("va\n").unwrap() + 2;
         view.select_and_reveal(end..end, cx);
     });
-    keys("a", cx);
+    cx.simulate_keystrokes("a");
     provider.calls.borrow_mut().clear();
     (view, provider, cx)
 }
@@ -30,7 +30,7 @@ fn text(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
 #[gpui::test]
 fn ctrl_n_shows_the_candidates(cx: &mut TestAppContext) {
     let (view, provider, cx) = vim_editor(cx);
-    keys("ctrl-n", cx);
+    cx.simulate_keystrokes("ctrl-n");
     let shown = view.read_with(cx, |view, _| view.painted_completion.clone());
     let shown = shown.expect("the menu shows");
     // Label only, the first candidate selected and in the text.
@@ -41,14 +41,14 @@ fn ctrl_n_shows_the_candidates(cx: &mut TestAppContext) {
     assert!(!view.read_with(cx, |view, _| view.completion_shown()));
 
     // The list grows as the search goes on, and the selection moves.
-    keys("ctrl-n", cx);
+    cx.simulate_keystrokes("ctrl-n");
     assert_eq!(
         rows(&view, cx),
         (vec!["value".into(), "values".into()], Some("values".into()))
     );
     assert!(text(&view, cx).ends_with("    values\n}\n"));
 
-    keys("space", cx);
+    cx.simulate_keystrokes("space");
     assert_eq!(
         view.read_with(cx, |view, _| view.painted_completion.clone()),
         None
@@ -65,28 +65,28 @@ fn menu_keys_stay_vims(cx: &mut TestAppContext) {
     };
 
     // `escape` leaves insert mode, keeping the match.
-    keys("ctrl-n", cx);
+    cx.simulate_keystrokes("ctrl-n");
     assert!(shown(cx));
     let completed = text(&view, cx);
-    keys("escape", cx);
+    cx.simulate_keystrokes("escape");
     assert_eq!(mode(cx), Some("normal"));
     assert_eq!(text(&view, cx), completed);
     assert!(!shown(cx));
 
     // `enter` breaks the line, as without the menu.
-    keys("a ctrl-n", cx);
+    cx.simulate_keystrokes("a ctrl-n");
     assert!(shown(cx));
-    keys("enter", cx);
+    cx.simulate_keystrokes("enter");
     assert!(text(&view, cx).ends_with('\n'));
     assert_eq!(text(&view, cx).lines().count(), 5);
     assert!(!shown(cx));
 
     // A language-server menu closes as keyword completion starts.
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     assert_eq!(provider.calls.borrow().len(), 1);
     assert!(view.read_with(cx, |view, _| view.completion_shown()));
-    keys("v a", cx);
-    keys("ctrl-n", cx);
+    cx.simulate_keystrokes("v a");
+    cx.simulate_keystrokes("ctrl-n");
     assert!(!view.read_with(cx, |view, _| view.completion_shown()));
     assert!(shown(cx));
     assert_eq!(provider.calls.borrow().len(), 1);

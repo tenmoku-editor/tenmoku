@@ -4,6 +4,7 @@
 
 use fe_buffer::Buffer;
 use fe_command::Invocation;
+use fe_test_support::draw_then_park;
 use gpui::{Bounds, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, size};
 
 use super::*;
@@ -42,13 +43,8 @@ fn diff_view<'a>(
     let diff = window.root(cx).unwrap();
     let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
     cx.update(|window, cx| window.focus(&diff.focus_handle(cx), cx));
-    draw(cx);
+    draw_then_park(cx);
     (diff, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn side(diff: &Entity<DiffView>, ix: usize, cx: &mut VisualTestContext) -> Entity<EditorView> {
@@ -69,7 +65,7 @@ fn toggle(_diff: &Entity<DiffView>, cx: &mut VisualTestContext) {
     // As a binding or the palette dispatches it: by command name.
     let invocation = Invocation::of(TOGGLE_INLINE).unwrap();
     cx.update(|window, cx| window.dispatch_action(Box::new(RunCommand(invocation)), cx));
-    draw(cx);
+    draw_then_park(cx);
 }
 
 fn caret(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> u32 {
@@ -81,7 +77,7 @@ fn set_caret(view: &Entity<EditorView>, row: u32, cx: &mut VisualTestContext) {
         let at = row_offset(view.model().text(), row);
         view.select_and_reveal(at..at, cx);
     });
-    draw(cx);
+    draw_then_park(cx);
 }
 
 fn focused(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> bool {
@@ -144,7 +140,7 @@ fn toggle_keeps_place(app: &mut TestAppContext) {
 
     set_caret(&right_view, 40, cx);
     right_view.update(cx, |view, cx| view.set_scroll_top(35., cx));
-    draw(cx);
+    draw_then_park(cx);
     let top_row = |cx: &mut VisualTestContext| {
         right_view.read_with(cx, |view, _| view.viewport_rows().unwrap().0)
     };
@@ -194,7 +190,7 @@ fn narrow_start(app: &mut TestAppContext) {
     toggle(&diff, cx);
     assert!(!diff.read_with(cx, |diff, _| diff.is_inline()));
     // The toggle wins from then on.
-    draw(cx);
+    draw_then_park(cx);
     assert!(!diff.read_with(cx, |diff, _| diff.is_inline()));
 
     let (wide, cx) = diff_view(&left, &right, 1200., app);
@@ -204,13 +200,13 @@ fn narrow_start(app: &mut TestAppContext) {
     // Navigation works on the right side inline.
     let right = side(&wide, 1, cx);
     cx.update(|window, cx| wide.update(cx, |diff, cx| diff.next_change(window, cx)));
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(caret(&right, cx), 1);
     cx.update(|window, cx| wide.update(cx, |diff, cx| diff.next_change(window, cx)));
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(caret(&right, cx), 3);
     cx.update(|window, cx| wide.update(cx, |diff, cx| diff.previous_change(window, cx)));
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(caret(&right, cx), 1);
 }
 

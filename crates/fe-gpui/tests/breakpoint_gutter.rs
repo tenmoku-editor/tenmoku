@@ -18,6 +18,7 @@ use fe_gpui::{
     BreakpointGlyph, BreakpointHandlers, BreakpointMark, BreakpointMenuItem, BreakpointState,
     DrawnGutter, EditorTheme, EditorView, FrameArrow, GlyphKind, GutterGlyph,
 };
+use fe_test_support::draw_then_park;
 use gpui::{
     Bounds, Entity, Focusable as _, Modifiers, MouseButton, Pixels, Point, TestAppContext,
     VisualTestContext, point, px,
@@ -54,13 +55,8 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContex
         window.focus(&view.focus_handle(cx), cx);
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn drawn(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> DrawnGutter {
@@ -85,7 +81,7 @@ fn set_marks(view: &Entity<EditorView>, marks: Vec<BreakpointMark>, cx: &mut Vis
         let version = view.model().snapshot().version();
         view.set_breakpoints(version, marks, cx);
     });
-    draw(cx);
+    draw_then_park(cx);
 }
 
 /// Handlers that keep a set of enabled breakpoints as a host's store
@@ -121,7 +117,7 @@ fn host(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Rc<RefCell<Vec
     view.update(cx, |view, cx| {
         view.set_breakpoint_handlers(Some(handlers), cx)
     });
-    draw(cx);
+    draw_then_park(cx);
     toggled
 }
 
@@ -156,7 +152,7 @@ fn click(at: Point<Pixels>, cx: &mut VisualTestContext) {
     cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
 }
 
 /// The glyphs drawn, as `(row, glyph)`.
@@ -205,7 +201,7 @@ fn a_click_on_row_7s_number_or_lane_toggles_a_breakpoint_at_row_7_not_at_the_car
     cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
     cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(*toggled.borrow(), [7, 7, 7, 7]);
     let selected = view.read_with(cx, |view, _| view.model().primary_selection().range);
     assert!(!selected.is_empty(), "a drag selects");
@@ -322,7 +318,7 @@ fn breakpoints_draw_in_the_lane_and_their_rows_keep_their_numbers(cx: &mut TestA
 
     // Without a gutter, no lane and nothing in it.
     view.update(cx, |view, cx| view.set_gutter(false, cx));
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(self::drawn(&view, cx).breakpoints, []);
 }
 
@@ -348,7 +344,7 @@ fn they_coexist_with_the_diagnostic_dot_and_the_lightbulb(cx: &mut TestAppContex
         );
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     let before = drawn(&view, cx);
     assert_eq!(
         (before.dots.iter()).map(|dot| dot.0).collect::<Vec<_>>(),

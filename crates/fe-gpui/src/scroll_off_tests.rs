@@ -7,6 +7,7 @@ use std::sync::Arc;
 use fe_buffer::Buffer;
 use fe_config::Settings;
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext, px, size};
 
 use crate::{EditorTheme, EditorView, init, vim::set_vim_enabled, *};
@@ -36,13 +37,8 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContex
         window.focus(&view.focus_handle(cx), cx);
         set_vim_enabled(cx, false);
     });
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn event(previous: &EditorSettings, settings: &EditorSettings) -> SettingsEvent {
@@ -67,7 +63,7 @@ fn caret_row_in_view(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> f
         view.model.set_cursor(start);
         view.changed(cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     let line_height = view.read_with(cx, |view, _| {
         view.layout.as_ref().expect("drawn").frame.line_height
     });
@@ -76,9 +72,9 @@ fn caret_row_in_view(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> f
         view.autoscroll = false;
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     cx.simulate_keystrokes("up");
-    draw(cx);
+    park_then_draw(cx);
     view.read_with(cx, |view, _| {
         let frame = &view.layout.as_ref().expect("drawn").frame;
         let top = frame.scroll.y / frame.line_height;

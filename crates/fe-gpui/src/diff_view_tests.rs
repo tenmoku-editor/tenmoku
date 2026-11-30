@@ -7,6 +7,7 @@
 use fe_buffer::Buffer;
 use fe_command::Invocation;
 use fe_editor::row_changes::{RowChange, RowChangeKind};
+use fe_test_support::draw_then_park;
 use gpui::{
     Modifiers, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
     VisualTestContext, point, px,
@@ -43,19 +44,14 @@ fn diff_view_of<'a>(
         DiffView::new("a.rs", left, DiffSide::new("Working Tree", right), cx)
     });
     cx.update(|window, cx| window.focus(&diff.focus_handle(cx), cx));
-    draw(cx);
+    draw_then_park(cx);
     (diff, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 /// Shows every row, for tests of scrolling and moving over them all.
 fn unfold(diff: &Entity<DiffView>, cx: &mut VisualTestContext) {
     diff.update(cx, |diff, cx| diff.set_folding(false, cx));
-    draw(cx);
+    draw_then_park(cx);
 }
 
 fn side(diff: &Entity<DiffView>, ix: usize, cx: &mut VisualTestContext) -> Entity<EditorView> {
@@ -277,8 +273,8 @@ fn scroll_synced(cx: &mut TestAppContext) {
     let sets = |cx: &mut VisualTestContext| diff.read_with(cx, |diff, _| diff.scroll_sets);
 
     wheel(middle(&right, cx), 40., cx);
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
     assert_eq!(scroll_top(&right, cx), 40.);
     assert_eq!(scroll_top(&left, cx), 40.);
     assert_eq!(sets(cx), [1, 0]);
@@ -287,8 +283,8 @@ fn scroll_synced(cx: &mut TestAppContext) {
 
     // And back, from the left.
     wheel(middle(&left, cx), -40., cx);
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
     assert_eq!(scroll_top(&left, cx), 0.);
     assert_eq!(scroll_top(&right, cx), 0.);
     assert_eq!(sets(cx), [1, 1]);
@@ -328,15 +324,15 @@ fn run(command: &str, cx: &mut VisualTestContext) {
         _ => unreachable!("{command}"),
     };
     cx.simulate_keystrokes(keys);
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
 }
 
 /// Runs `command` as the action its binding dispatches.
 fn dispatch(command: &str, cx: &mut VisualTestContext) {
     let invocation = Invocation::of(command).unwrap();
     cx.update(|window, cx| window.dispatch_action(Box::new(RunCommand(invocation)), cx));
-    draw(cx);
+    draw_then_park(cx);
 }
 
 fn caret(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> u32 {
@@ -414,7 +410,7 @@ fn call(diff: &Entity<DiffView>, forward: bool, cx: &mut VisualTestContext) {
             false => diff.previous_change(window, cx),
         })
     });
-    draw(cx);
+    draw_then_park(cx);
 }
 
 #[gpui::test]
@@ -560,8 +556,8 @@ fn sides_stay_unwrapped_and_unfolded(cx: &mut TestAppContext) {
         view.model_mut().fold_rows(2..=3);
         cx.notify();
     });
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
     for view in [&left, &right] {
         let (wraps, folds) = view.read_with(cx, |view, _| {
             let model = view.model();
@@ -617,7 +613,7 @@ fn edits_from_another_window(app: &mut TestAppContext) {
     };
     right.update(cx, |view, _| view.model_mut().set_cursor(0));
     cx.simulate_input("Z");
-    draw(cx);
+    draw_then_park(cx);
     other_cx.run_until_parked();
     assert_eq!(painted(&mut other_cx), text(&["Za", "Y", "X", "d"]));
 }
@@ -634,11 +630,11 @@ fn navigation_leaves_the_other_sides_visual_mode(cx: &mut TestAppContext) {
     // The left in visual mode over its last rows, then the right focused.
     cx.update(|window, cx| window.focus(&left.focus_handle(cx), cx));
     cx.simulate_keystrokes("G v k");
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(caret(&left, cx), 3);
     cx.update(|window, cx| window.focus(&right.focus_handle(cx), cx));
     dispatch(NEXT_CHANGE, cx);
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!((caret(&left, cx), caret(&right, cx)), (1, 1));
     let visual = left.read_with(cx, |view, _| {
         matches!(
@@ -672,7 +668,7 @@ fn messages_follow_the_diff(cx: &mut TestAppContext) {
         view.model_mut().insert(&big);
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     assert!(diff.read_with(cx, |diff, _| diff.diff().too_large()));
     assert_eq!(status(cx).as_deref(), Some(TOO_LARGE));
     assert_eq!(message(&diff, cx), None);
@@ -682,7 +678,7 @@ fn messages_follow_the_diff(cx: &mut TestAppContext) {
         view.model_mut().undo().unwrap();
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     assert!(!diff.read_with(cx, |diff, _| diff.diff().too_large()));
     assert_eq!(status(cx), None);
 
@@ -693,7 +689,7 @@ fn messages_follow_the_diff(cx: &mut TestAppContext) {
         view.model_mut().insert("c");
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(status(cx), None);
 }
 
@@ -721,8 +717,8 @@ fn navigation_across_tall_hunks_keeps_the_sides_together(cx: &mut TestAppContext
             cx.simulate_keystrokes("v");
             cx.update(|window, cx| window.focus(&focused.focus_handle(cx), cx));
             dispatch(NEXT_CHANGE, cx);
-            draw(cx);
-            draw(cx);
+            draw_then_park(cx);
+            draw_then_park(cx);
             let (focused_top, peer_top) = (scroll_top(focused, cx), scroll_top(peer, cx));
             assert_eq!(focused_top, peer_top);
             let row = caret(focused, cx);
@@ -743,7 +739,7 @@ fn a_save_elsewhere_redraws_the_tab(cx: &mut TestAppContext) {
         view.model_mut().insert("b");
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     assert!(diff.read_with(cx, |diff, cx| diff.is_dirty(cx)));
     let notified = Rc::new(std::cell::Cell::new(0));
     let _observing = cx.update(|_, cx| {

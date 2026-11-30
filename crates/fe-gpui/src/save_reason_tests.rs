@@ -48,11 +48,6 @@ fn text(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
     view.read_with(cx, |view, _| view.model().text().to_string())
 }
 
-fn keys(keys: &str, cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes(keys);
-    cx.run_until_parked();
-}
-
 #[gpui::test]
 fn delay_skips_edits(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -82,7 +77,7 @@ fn delay_skips_edits(cx: &mut TestAppContext) {
     // On focus out during a vim insert: it doesn't.
     cx.update(|_, cx| set_vim_enabled(cx, true));
     cx.run_until_parked();
-    keys("i", cx);
+    cx.simulate_keystrokes("i");
     assert_eq!(
         view.read_with(cx, |view, _| view.vim_mode()),
         Some("insert")
@@ -103,16 +98,16 @@ fn insert_session_kept(cx: &mut TestAppContext) {
     cx.update(|_, cx| set_vim_enabled(cx, true));
     cx.run_until_parked();
 
-    keys("i a b c", cx);
+    cx.simulate_keystrokes("i a b c");
     let saved = save_with(&view, SaveReason::AutoFocus, cx);
     cx.run_until_parked();
     drop(saved);
     assert_eq!(fs::read_to_string(&path).unwrap(), "abc");
 
     // The whole insert repeats, and undoes as one step.
-    keys("escape .", cx);
+    cx.simulate_keystrokes("escape .");
     assert_eq!(text(&view, cx).len(), 6, "{:?}", text(&view, cx));
-    keys("u", cx);
+    cx.simulate_keystrokes("u");
     assert_eq!(text(&view, cx), "abc");
 }
 
@@ -190,7 +185,7 @@ fn insert_entered_while_waiting(cx: &mut TestAppContext) {
     // Asked in normal mode; vim enters insert while the hook waits.
     let saved = save_with(&view, SaveReason::AutoFocus, cx);
     cx.run_until_parked();
-    keys("i", cx);
+    cx.simulate_keystrokes("i");
     go.set(true);
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(20));

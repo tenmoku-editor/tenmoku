@@ -17,6 +17,7 @@ use std::ops::Range;
 use fe_buffer::{Buffer, ResolvedSelection};
 use fe_editor::EditorModel;
 use fe_gpui::{EditorSettings, EditorTheme, EditorView, init, set_vim_enabled};
+use fe_test_support::draw_frame;
 use gpui::{
     Bounds, Entity, EntityInputHandler as _, Focusable as _, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px,
@@ -255,18 +256,14 @@ fn editor<'a>(
         set_vim_enabled(cx, vim);
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     (view, cx)
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
-fn keys(keys: &str, cx: &mut VisualTestContext) {
+/// Presses `keys`, then draws a frame, without running what it starts.
+fn keystrokes_then_frame(keys: &str, cx: &mut VisualTestContext) {
     cx.simulate_keystrokes(keys);
-    cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
 }
 
 fn text(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
@@ -299,7 +296,7 @@ fn set_caret(view: &Entity<EditorView>, at: usize, cx: &mut VisualTestContext) {
             reversed: false,
         }])
     });
-    draw(cx);
+    draw_frame(cx);
 }
 
 /// Runs `f` on the view as the platform's input handler does.
@@ -381,7 +378,7 @@ fn click(at: Point<Pixels>, count: usize, modifiers: Modifiers, cx: &mut VisualT
         click_count: count,
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
 }
 
 /// `text` shaped in the editor's font as one run: each glyph's byte index,
@@ -450,7 +447,7 @@ fn wrap_at_20(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
         view.model_mut().set_soft_wrap(true);
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
 }
 
 // Right-to-left and mixed direction.
@@ -464,16 +461,16 @@ fn rtl_logical_caret_steps_one_grapheme(cx: &mut TestAppContext) {
     let (view, cx) = editor(RUST_RTL, &[8], false, cx);
     let mut steps = Vec::new();
     for _ in 0..6 {
-        keys("right", cx);
+        keystrokes_then_frame("right", cx);
         steps.push(head(&view, cx));
     }
     assert_eq!(steps, [9, 11, 13, 15, 17, 18]);
     set_caret(&view, 9, cx);
-    keys("shift-right shift-right", cx);
+    keystrokes_then_frame("shift-right shift-right", cx);
     assert_eq!(selection(&view, cx), 9..13);
-    keys("end", cx);
+    keystrokes_then_frame("end", cx);
     assert_eq!(head(&view, cx), RUST_RTL.len());
-    keys("home", cx);
+    keystrokes_then_frame("home", cx);
     assert_eq!(head(&view, cx), 0);
     assert_eq!(text(&view, cx), RUST_RTL);
 }
@@ -768,11 +765,11 @@ fn cjk_soft_wrap_at_a_column_counts_the_shaped_width() {
 fn cjk_up_down_keep_the_visible_column(cx: &mut TestAppContext) {
     let text = "abcdefghij\n一二三四五六七八\nabcdefghij";
     let (view, cx) = editor(text, &[6], false, cx);
-    keys("down", cx);
+    keystrokes_then_frame("down", cx);
     assert_eq!(head(&view, cx), 11 + 3 * 3);
-    keys("down", cx);
+    keystrokes_then_frame("down", cx);
     assert_eq!(head(&view, cx), 36 + 6);
-    keys("up up", cx);
+    keystrokes_then_frame("up up", cx);
     assert_eq!(head(&view, cx), 6);
 }
 
@@ -784,7 +781,7 @@ fn cjk_up_down_keep_the_visible_column(cx: &mut TestAppContext) {
 fn cjk_keyboard_column_select_counts_visible_columns(cx: &mut TestAppContext) {
     let text = "ab一二cd\nabcdefgh";
     let (view, cx) = editor(text, &[1], false, cx);
-    keys(
+    keystrokes_then_frame(
         "cmd-shift-alt-right cmd-shift-alt-right cmd-shift-alt-down",
         cx,
     );
@@ -830,7 +827,7 @@ fn cjk_alt_shift_drag_selects_a_box_of_visible_columns() {
                 click_count: 1,
             });
             cx.run_until_parked();
-            draw(cx);
+            draw_frame(cx);
             assert_eq!(selections(&view, cx), [1..4, below + 1..below + 5]);
         },
     );
@@ -854,7 +851,7 @@ fn cjk_vim_gj_gk_move_by_display_row_over_wrapped_wide_text() {
             assert!(n > 10, "{n}");
             let mut heads = Vec::new();
             for typed in ["l l l", "g j", "g j", "g k", "g k"] {
-                keys(typed, cx);
+                keystrokes_then_frame(typed, cx);
                 heads.push(head(&view, cx));
             }
             assert_eq!(heads, [9, 3 * n + 9, 6 * n + 9, 3 * n + 9, 9]);
@@ -868,9 +865,9 @@ fn cjk_vim_gj_gk_move_by_display_row_over_wrapped_wide_text() {
 #[gpui::test]
 fn cjk_vim_bar_goes_to_the_display_column(cx: &mut TestAppContext) {
     let (view, cx) = editor("一二三abc", &[0], true, cx);
-    keys("4 |", cx);
+    keystrokes_then_frame("4 |", cx);
     assert_eq!(head(&view, cx), 3);
-    keys("7 |", cx);
+    keystrokes_then_frame("7 |", cx);
     assert_eq!(head(&view, cx), 9);
 }
 
@@ -887,7 +884,7 @@ fn cjk_vim_visual_block_edges_over_wide_chars_do_not_line_up() {
         |cx| {
             let text = "abcd\n一二三";
             let (view, cx) = editor(text, &[0], true, cx);
-            keys("ctrl-v l l l j", cx);
+            keystrokes_then_frame("ctrl-v l l l j", cx);
             assert_eq!(selections(&view, cx), [0..4, 5..11]);
             let (narrow, wide) = (caret_x(&view, 4, cx), caret_x(&view, 11, cx));
             assert!(narrow - wide > 4., "{narrow} {wide}");
@@ -905,13 +902,13 @@ fn grapheme_left_right_step_over_whole_clusters(cx: &mut TestAppContext) {
     let (view, cx) = editor(CLUSTERS, &[0], false, cx);
     let mut rights = Vec::new();
     for _ in CLUSTER_ENDS {
-        keys("right", cx);
+        keystrokes_then_frame("right", cx);
         rights.push(head(&view, cx));
     }
     assert_eq!(rights, CLUSTER_ENDS);
     let mut lefts = Vec::new();
     for _ in CLUSTER_ENDS {
-        keys("left", cx);
+        keystrokes_then_frame("left", cx);
         lefts.push(head(&view, cx));
     }
     let mut back = CLUSTER_ENDS[..CLUSTER_ENDS.len() - 1].to_vec();
@@ -931,13 +928,13 @@ fn grapheme_backspace_and_delete_remove_whole_clusters(cx: &mut TestAppContext) 
         let without = format!("{}{}", &CLUSTERS[..start], &CLUSTERS[end..]);
         let cluster = &CLUSTERS[start..end];
         set_caret(&view, end, cx);
-        keys("backspace", cx);
+        keystrokes_then_frame("backspace", cx);
         assert_eq!(text(&view, cx), without, "backspace after {cluster:?}");
-        keys("cmd-z", cx);
+        keystrokes_then_frame("cmd-z", cx);
         set_caret(&view, start, cx);
-        keys("delete", cx);
+        keystrokes_then_frame("delete", cx);
         assert_eq!(text(&view, cx), without, "delete before {cluster:?}");
-        keys("cmd-z", cx);
+        keystrokes_then_frame("cmd-z", cx);
         assert_eq!(text(&view, cx), CLUSTERS);
         start = end;
     }
@@ -981,18 +978,18 @@ fn grapheme_vim_keys_act_on_whole_clusters(cx: &mut TestAppContext) {
     let (view, cx) = editor(start, &[0], true, cx);
     let mut heads = Vec::new();
     for _ in 0..6 {
-        keys("l", cx);
+        keystrokes_then_frame("l", cx);
         heads.push(head(&view, cx));
     }
     assert_eq!(heads, [1, 4, 5, 23, 24, 32]);
-    keys("0 l x", cx);
+    keystrokes_then_frame("0 l x", cx);
     assert_eq!(text(&view, cx), "ab👨\u{200d}👩\u{200d}👧c🇨🇦d");
-    keys("u 0 l r z", cx);
+    keystrokes_then_frame("u 0 l r z", cx);
     assert_eq!(text(&view, cx), "azb👨\u{200d}👩\u{200d}👧c🇨🇦d");
-    keys("u 0 l ~", cx);
+    keystrokes_then_frame("u 0 l ~", cx);
     assert_eq!(text(&view, cx), "aE\u{301}b👨\u{200d}👩\u{200d}👧c🇨🇦d");
     assert_eq!(head(&view, cx), 4);
-    keys("u 0 l l l x", cx);
+    keystrokes_then_frame("u 0 l l l x", cx);
     assert_eq!(text(&view, cx), "ae\u{301}bc🇨🇦d");
 }
 
@@ -1004,10 +1001,10 @@ fn grapheme_vim_keys_act_on_whole_clusters(cx: &mut TestAppContext) {
 fn grapheme_up_down_land_on_cluster_boundaries(cx: &mut TestAppContext) {
     let text = "abcdef\ne\u{301}xyz\n👨\u{200d}👩\u{200d}👧xyz";
     let (view, cx) = editor(text, &[1], false, cx);
-    keys("down", cx);
+    keystrokes_then_frame("down", cx);
     assert_eq!(head(&view, cx), 10);
     set_caret(&view, 3, cx);
-    keys("down down", cx);
+    keystrokes_then_frame("down down", cx);
     assert_eq!(head(&view, cx), 33);
 }
 
@@ -1019,20 +1016,20 @@ fn grapheme_up_down_land_on_cluster_boundaries(cx: &mut TestAppContext) {
 #[gpui::test]
 fn ime_commit_in_vim_block_insert_repeats_on_every_row(cx: &mut TestAppContext) {
     let (view, cx) = editor("abcd\nefgh\nijkl", &[0], true, cx);
-    keys("ctrl-v j j shift-i", cx);
+    keystrokes_then_frame("ctrl-v j j shift-i", cx);
     input(&view, cx, |view, window, cx| {
         view.replace_and_mark_text_in_range(None, "にほ", None, window, cx)
     });
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(text(&view, cx), "abcd\nefgh\nijkl");
     input(&view, cx, |view, window, cx| {
         view.replace_text_in_range(None, "日本", window, cx)
     });
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(text(&view, cx), "日本abcd\nefgh\nijkl");
-    keys("escape", cx);
+    keystrokes_then_frame("escape", cx);
     assert_eq!(text(&view, cx), "日本abcd\n日本efgh\n日本ijkl");
-    keys("u", cx);
+    keystrokes_then_frame("u", cx);
     assert_eq!(text(&view, cx), "abcd\nefgh\nijkl");
 }
 
@@ -1042,18 +1039,18 @@ fn ime_commit_in_vim_block_insert_repeats_on_every_row(cx: &mut TestAppContext) 
 #[gpui::test]
 fn ime_composition_in_replace_mode_overwrites_wide_chars_on_commit(cx: &mut TestAppContext) {
     let (view, cx) = editor("一二三四", &[0], true, cx);
-    keys("shift-r", cx);
+    keystrokes_then_frame("shift-r", cx);
     input(&view, cx, |view, window, cx| {
         view.replace_and_mark_text_in_range(None, "にほ", None, window, cx)
     });
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(text(&view, cx), "一二三四");
     input(&view, cx, |view, window, cx| {
         view.replace_text_in_range(None, "日本", window, cx)
     });
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(text(&view, cx), "日本三四");
-    keys("backspace backspace", cx);
+    keystrokes_then_frame("backspace backspace", cx);
     assert_eq!(text(&view, cx), "一二三四");
 }
 
@@ -1074,7 +1071,7 @@ fn ime_composition_at_carets_on_rows_of_different_widths() {
             input(&view, cx, |view, window, cx| {
                 view.replace_and_mark_text_in_range(None, "にほ", None, window, cx)
             });
-            draw(cx);
+            draw_frame(cx);
             let marked = input(&view, cx, |view, window, cx| {
                 view.marked_text_range(window, cx)
             })

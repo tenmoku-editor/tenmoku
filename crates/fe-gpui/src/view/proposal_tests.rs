@@ -9,6 +9,7 @@ use std::{cell::RefCell, rc::Rc};
 use fe_buffer::{Buffer, HunkId, HunkStatus, Origin, Outcome, ProposedChange};
 use fe_display::layout::Rect;
 use fe_editor::EditorModel;
+use fe_test_support::draw_frame;
 use gpui::{
     AppContext as _, Bounds, Context, Entity, Focusable as _, IntoElement, Modifiers, MouseButton,
     ParentElement as _, Pixels, Point, Render, Styled as _, TestAppContext, VisualTestContext,
@@ -68,15 +69,11 @@ fn show(
     view.update(cx, |view, cx| view.set_proposals(proposals, cx));
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 type Painted = (HunkId, HunkStatus, String, Bounds<Pixels>);
 
 /// The proposals' blocks a fresh frame paints.
 fn painted(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<Painted> {
-    draw(cx);
+    draw_frame(cx);
     view.read_with(cx, |view, _| view.painted_proposals.clone())
 }
 
@@ -139,7 +136,7 @@ fn head(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> usize {
 #[gpui::test]
 fn blocks_under_hunks(cx: &mut TestAppContext) {
     let (view, cx) = editor(cx);
-    draw(cx);
+    draw_frame(cx);
     let line_height = line_height(&view, cx);
     let (row_2, row_3, row_6, row_7) = (
         row_bounds(&view, 2, cx),
@@ -251,7 +248,7 @@ fn edited_hunk_shows_stale(cx: &mut TestAppContext) {
 #[gpui::test]
 fn folded_hunks_hide(cx: &mut TestAppContext) {
     let (view, cx) = editor(cx);
-    draw(cx);
+    draw_frame(cx);
     let line_height = line_height(&view, cx);
     let proposal = proposal(&view, cx);
     let ids = hunk_ids(&proposal, &view, cx);
@@ -380,7 +377,7 @@ fn proposals_per_buffer(cx: &mut TestAppContext) {
         assert_eq!(proposals.len(), 1);
         assert!(Rc::ptr_eq(&proposals[0], &shared));
     }
-    draw(cx);
+    draw_frame(cx);
     let blocks = |view: &Entity<EditorView>, cx: &mut VisualTestContext| {
         view.read_with(cx, |view, _| {
             let painted = view.painted_proposals.iter();
@@ -401,7 +398,7 @@ fn proposals_per_buffer(cx: &mut TestAppContext) {
     shared.borrow_mut().reject(ids[1]).unwrap();
     top.update(cx, |_, cx| cx.notify());
     bottom.update(cx, |_, cx| cx.notify());
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(blocks(&top, cx), expected[..1]);
     assert_eq!(blocks(&bottom, cx), expected[..1]);
 }

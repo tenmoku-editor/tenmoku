@@ -6,6 +6,7 @@ use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc};
 
 use fe_command::Invocation;
 use fe_fileview::{CHUNK_BYTES, FileView};
+use fe_test_support::draw_frame;
 use gpui::{
     ClipboardItem, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollWheelEvent,
     TestAppContext, VisualTestContext, point, px,
@@ -58,12 +59,8 @@ pub(super) fn viewer<'a>(
     let viewer = host.read_with(cx, |host, _| host.viewer.clone());
     cx.update(|window, cx| window.focus(&viewer.focus_handle(cx), cx));
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     (viewer, cx, events)
-}
-
-pub(super) fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 /// The centre of byte `offset`'s cell in `column`, which must be on screen.
@@ -136,7 +133,7 @@ fn dragging_in_hex_highlights_the_same_bytes_in_ascii(cx: &mut TestAppContext) {
     cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
-    draw(cx);
+    draw_frame(cx);
 
     assert_eq!(selected(&viewer, cx), 2..21);
     assert_eq!(viewer.read_with(cx, |v, _| v.column()), Column::Hex);
@@ -157,7 +154,7 @@ fn clicking_ascii_selects_the_byte_in_hex(cx: &mut TestAppContext) {
 
     let at = cell(&viewer, cx, Column::Ascii, 37);
     cx.simulate_click(at, Modifiers::none());
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(selected(&viewer, cx), 37..38);
     assert_eq!(viewer.read_with(cx, |v, _| v.column()), Column::Ascii);
     assert_eq!(
@@ -171,7 +168,7 @@ fn clicking_ascii_selects_the_byte_in_hex(cx: &mut TestAppContext) {
     // Shift-click extends, from either column; the last one clicked has it.
     let to = cell(&viewer, cx, Column::Hex, 40);
     cx.simulate_click(to, Modifiers::shift());
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(selected(&viewer, cx), 37..41);
     assert_eq!(viewer.read_with(cx, |v, _| v.column()), Column::Hex);
     assert_eq!(viewer.read_with(cx, |v, _| v.selection_ends()), (37, 40));
@@ -202,7 +199,7 @@ fn shift_arrows_extend_by_byte_and_row(cx: &mut TestAppContext) {
     assert_eq!(ends(cx), (15, 15));
 
     // A page, then the file's ends, scrolled into view.
-    draw(cx);
+    draw_frame(cx);
     let page = viewer.read_with(cx, |v, _| v.page_rows());
     assert!(page > 2 && page < 90, "{page}");
     cx.simulate_keystrokes("pagedown");
@@ -210,7 +207,7 @@ fn shift_arrows_extend_by_byte_and_row(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(&format!("{secondary}-down"));
     let last = len as u64 - 1;
     assert_eq!(ends(cx), (last, last));
-    draw(cx);
+    draw_frame(cx);
     let (top, painted) = viewer.read_with(cx, |v, _| (v.top_row, v.painted.clone()));
     assert_eq!(top, 100 - page);
     assert_eq!(painted.last().map(|row| row.row), Some(99));
@@ -221,7 +218,7 @@ fn shift_arrows_extend_by_byte_and_row(cx: &mut TestAppContext) {
     assert_eq!(selected(&viewer, cx), 0..len as u64);
     cx.simulate_keystrokes(&format!("{secondary}-up"));
     assert_eq!(ends(cx), (0, 0));
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(viewer.read_with(cx, |v, _| v.top_row), 0);
 }
 
@@ -237,7 +234,7 @@ fn typing_edits_nothing(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("x 0 space backspace delete enter tab");
     cx.write_to_clipboard(ClipboardItem::new_string("pasted".into()));
     cx.simulate_keystrokes(&format!("{}-v", secondary()));
-    draw(cx);
+    draw_frame(cx);
 
     assert_eq!(viewer.read_with(cx, |v, _| v.selection_ends()), before);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -266,7 +263,7 @@ fn a_5_gib_sparse_file_scrolls_to_its_last_row_reading_only_the_screen(cx: &mut 
     );
 
     cx.simulate_keystrokes(&format!("{}-down", secondary()));
-    draw(cx);
+    draw_frame(cx);
     let last_row = len / 16 - 1;
     let (painted, top, page) =
         viewer.read_with(cx, |v, _| (v.painted.clone(), v.top_row, v.page_rows()));
@@ -292,7 +289,7 @@ fn a_5_gib_sparse_file_scrolls_to_its_last_row_reading_only_the_screen(cx: &mut 
         delta: ScrollDelta::Pixels(point(px(0.), row_height * 3.)),
         ..Default::default()
     });
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(viewer.read_with(cx, |v, _| v.top_row), top - 3);
     assert_eq!(*events.borrow(), []);
 }
@@ -313,38 +310,38 @@ fn go_to_offset_takes_decimal_and_0x(cx: &mut TestAppContext) {
     };
 
     cx.simulate_keystrokes("ctrl-g");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(viewer.read_with(cx, |v, _| v.opened()), Some(Opened::GoTo));
     assert!(input_focused(cx));
     cx.simulate_input("100");
     cx.simulate_keystrokes("enter");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(selected(&viewer, cx), 100..101);
     assert_eq!(viewer.read_with(cx, |v, _| v.opened()), None);
     assert!(rows_focused(cx));
 
     // Hex, far down: shown.
     cx.simulate_keystrokes("ctrl-g");
-    draw(cx);
+    draw_frame(cx);
     cx.simulate_input("0xF00A");
     cx.simulate_keystrokes("enter");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(selected(&viewer, cx), 0xF00A..0xF00B);
     let (top, page) = viewer.read_with(cx, |v, _| (v.top_row, v.page_rows()));
     assert!((top..top + page).contains(&0xF00), "{top} {page}");
 
     // Escape closes it, keeping the selection, and the rows have focus.
     cx.simulate_keystrokes("ctrl-g");
-    draw(cx);
+    draw_frame(cx);
     cx.simulate_input("12");
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(viewer.read_with(cx, |v, _| v.opened()), None);
     assert_eq!(selected(&viewer, cx), 0xF00A..0xF00B);
     assert!(rows_focused(cx));
     // The input's text was selected on opening, so typing replaces it.
     cx.simulate_keystrokes("ctrl-g");
-    draw(cx);
+    draw_frame(cx);
     cx.simulate_input("0x10");
     cx.simulate_keystrokes("enter");
     assert_eq!(selected(&viewer, cx), 0x10..0x11);
@@ -360,10 +357,10 @@ fn go_to_offset_past_the_end_says_so(cx: &mut TestAppContext) {
     };
 
     cx.simulate_keystrokes("ctrl-g");
-    draw(cx);
+    draw_frame(cx);
     cx.simulate_input("4096");
     cx.simulate_keystrokes("enter");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(
         said(cx).as_deref(),
         Some("4096 is past the end: the last byte is 0xFFF")
@@ -383,7 +380,7 @@ fn go_to_offset_past_the_end_says_so(cx: &mut TestAppContext) {
     assert_eq!(selected(&viewer, cx), 2..3);
 
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(viewer.read_with(cx, |v, _| v.opened()), None);
     assert_eq!(said(cx), None);
     assert_eq!(selected(&viewer, cx), 2..3);
@@ -418,7 +415,7 @@ fn copy_follows_the_focused_column(cx: &mut TestAppContext) {
     // In a header input the key copies nothing of the rows.
     cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
     cx.simulate_keystrokes("ctrl-g");
-    draw(cx);
+    draw_frame(cx);
     cx.simulate_input("3");
     cx.simulate_keystrokes(&copy);
     assert_eq!(copied(cx).as_deref(), Some("before"));
@@ -481,7 +478,7 @@ fn a_narrow_pane_scrolls_sideways_and_keeps_its_buttons(cx: &mut TestAppContext)
     let (_dir, path) = file_of(&counting(1024));
     let (viewer, cx, _) = viewer(cx, &path);
     cx.simulate_resize(gpui::size(px(320.), px(400.)));
-    draw(cx);
+    draw_frame(cx);
     let layout = |cx: &mut VisualTestContext| viewer.read_with(cx, |v, _| v.layout.unwrap());
     let ascii_end = |cx: &mut VisualTestContext| {
         let layout = layout(cx);
@@ -500,7 +497,7 @@ fn a_narrow_pane_scrolls_sideways_and_keeps_its_buttons(cx: &mut TestAppContext)
         delta: ScrollDelta::Pixels(point(px(-2000.), px(0.))),
         ..Default::default()
     });
-    draw(cx);
+    draw_frame(cx);
     let (right, end) = (layout(cx).rows.right(), ascii_end(cx));
     assert!(end <= right && end > right - px(20.), "{end:?} {right:?}");
     // The last ASCII byte, clicked, is the one under the pointer.
@@ -511,15 +508,15 @@ fn a_narrow_pane_scrolls_sideways_and_keeps_its_buttons(cx: &mut TestAppContext)
     // Keys bring the head's cell back into view.
     viewer.update(cx, |viewer, _| viewer.column = Column::Hex);
     cx.simulate_keystrokes("home");
-    draw(cx);
+    draw_frame(cx);
     let first = cell(&viewer, cx, Column::Hex, 0);
     assert!(first.x >= layout(cx).rows.left(), "{first:?}");
 
     // A long query that doesn't parse leaves the Text button in the pane.
     cx.simulate_keystrokes(&format!("{}-f", secondary()));
-    draw(cx);
+    draw_frame(cx);
     cx.simulate_input("not hex at all, and far too long for the header of a narrow pane");
-    draw(cx);
+    draw_frame(cx);
     let button = cx
         .debug_bounds(verbatim!("hex-viewer-open-as-text"))
         .expect("drawn");

@@ -12,6 +12,7 @@ use fe_editor::{
     decorations::{Decoration, DecorationKind, DecorationProvider, Tint},
     diagnostics::{Diagnostic, Severity},
 };
+use fe_test_support::park_then_draw;
 use gpui::{
     Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, point, px, size,
 };
@@ -34,13 +35,8 @@ fn editor<'a>(
     });
     cx.update(|window, _| window.activate_window());
     cx.simulate_resize(size(px(800.), px(400.)));
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn level(view: &Entity<EditorView>, level: InlineDiagnostics, cx: &mut VisualTestContext) {
@@ -48,7 +44,7 @@ fn level(view: &Entity<EditorView>, level: InlineDiagnostics, cx: &mut VisualTes
         view.theme.inline_diagnostics = level;
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn diagnose(
@@ -64,7 +60,7 @@ fn diagnose(
         );
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn messages(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<PaintedMessage> {
@@ -212,7 +208,7 @@ fn the_most_severe_message_per_row_shows_and_the_level_filters(cx: &mut TestAppC
         };
         view.apply_settings(&settings, cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(shown(&view, cx), owned(&[(0, "an error")]));
 
     // A change of palette keeps it.
@@ -264,7 +260,7 @@ fn a_wrapped_row_draws_on_its_last_display_row_and_is_cut_at_the_viewport(cx: &m
         view.model_mut().set_soft_wrap(true);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     let found = messages(&view, cx);
     let wrapped = found.iter().find(|m| m.buffer_row == 1).unwrap();
     let caret = view.update(cx, |view, _| {
@@ -281,7 +277,7 @@ fn a_wrapped_row_draws_on_its_last_display_row_and_is_cut_at_the_viewport(cx: &m
         view.model_mut().set_soft_wrap(false);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 
     // A long message ends in an ellipsis inside the right edge, and with a
     // minimap there, inside that.
@@ -315,7 +311,7 @@ fn a_wrapped_row_draws_on_its_last_display_row_and_is_cut_at_the_viewport(cx: &m
     view.update(cx, |view, cx| {
         view.set_minimap(Some(MinimapOptions::default()), cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     let narrowed = messages(&view, cx).remove(0);
     let (narrower, minimap_left) = (
         right(&view, cx),
@@ -325,7 +321,7 @@ fn a_wrapped_row_draws_on_its_last_display_row_and_is_cut_at_the_viewport(cx: &m
     assert!(narrowed.bounds.right() <= minimap_left + px(0.01));
     assert!(narrowed.text.len() < cut.text.len());
     view.update(cx, |view, cx| view.set_minimap(None, cx));
-    draw(cx);
+    park_then_draw(cx);
 
     // Under eight chars of room, drawn at nine, not at seven.
     let width = |cx: &mut VisualTestContext, view: &Entity<EditorView>, chars: f32| {
@@ -333,14 +329,14 @@ fn a_wrapped_row_draws_on_its_last_display_row_and_is_cut_at_the_viewport(cx: &m
         let wide = cx.update(|window, _| window.bounds().size.width);
         let edge = right(view, cx);
         cx.simulate_resize(size(wide - (edge - at) + em * chars, px(400.)));
-        draw(cx);
+        park_then_draw(cx);
     };
     width(cx, &view, 9.);
     assert_eq!(messages(&view, cx).len(), 1);
     width(cx, &view, 7.);
     assert_eq!(messages(&view, cx), []);
     cx.simulate_resize(size(px(800.), px(400.)));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(messages(&view, cx).len(), 1);
 
     // A folded row draws nothing.
@@ -360,13 +356,13 @@ fn a_wrapped_row_draws_on_its_last_display_row_and_is_cut_at_the_viewport(cx: &m
         model.display().folds().len()
     });
     assert_eq!(fold_row, 1);
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(shown(&view, cx), owned(&[]));
     view.update(cx, |view, cx| {
         view.model_mut().unfold_rows(2..=3);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(shown(&view, cx), owned(&[(2, "folded row")]));
 
     // Past the horizontal scroll: the row's end is left of the text.
@@ -383,7 +379,7 @@ fn a_wrapped_row_draws_on_its_last_display_row_and_is_cut_at_the_viewport(cx: &m
         view.autoscroll = false;
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(
         shown(&view, cx).iter().filter(|(row, _)| *row == 0).count(),
         0
@@ -442,7 +438,7 @@ fn the_overlay_changes_neither_the_layout_nor_the_minimap(cx: &mut TestAppContex
     cx.simulate_mouse_move(over, None, Modifiers::none());
     cx.simulate_mouse_down(over, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_up(over, MouseButton::Left, Modifiers::none());
-    draw(cx);
+    park_then_draw(cx);
     let end = text.find('\n').unwrap();
     assert_eq!(
         view.read_with(cx, |view, _| view.model().primary_selection().head()),
@@ -452,7 +448,7 @@ fn the_overlay_changes_neither_the_layout_nor_the_minimap(cx: &mut TestAppContex
     // Hovering on it shows no popover, there being no text under it; hovering
     // on the squiggle shows its message, as ever.
     cx.executor().advance_clock(HOVER_DELAY * 2);
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(
         view.read_with(cx, |view, _| view.painted_popover.clone()),
         None
@@ -463,7 +459,7 @@ fn the_overlay_changes_neither_the_layout_nor_the_minimap(cx: &mut TestAppContex
     });
     cx.simulate_mouse_move(squiggle, None, Modifiers::none());
     cx.executor().advance_clock(HOVER_DELAY * 2);
-    draw(cx);
+    park_then_draw(cx);
     let popover = view.read_with(cx, |view, _| view.painted_popover.clone());
     assert!(popover.is_some_and(|text| text.contains("unused variable 0")));
 }
@@ -476,7 +472,7 @@ fn only_visible_diagnostic_rows_are_shaped(cx: &mut TestAppContext) {
         view.layout.as_ref().unwrap().frame.line_height
     });
     cx.simulate_resize(size(px(800.), px(line_height * 50.)));
-    draw(cx);
+    park_then_draw(cx);
     let items: Vec<_> = (0..10_000)
         .map(|row| {
             let start = row * "let value = 1;\n".len();
@@ -535,7 +531,7 @@ fn a_long_rows_slice_draws_nothing(cx: &mut TestAppContext) {
         view.autoscroll = false;
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     let sliced = view.update(cx, |view, _| {
         let row = &view.layout.as_ref().unwrap().frame.rows[0];
         row.slice.is_some()
@@ -593,7 +589,7 @@ fn a_message_follows_what_else_is_drawn_after_the_line(cx: &mut TestAppContext) 
         view.set_inlay_hints(version, vec![hint]);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     let hint = view.read_with(cx, |view, _| view.painted_inlay_hints[0].1);
     let second = messages(&view, cx).remove(1);
     assert!(second.bounds.left() >= hint.right() + em - px(0.01));
@@ -604,7 +600,7 @@ fn a_message_follows_what_else_is_drawn_after_the_line(cx: &mut TestAppContext) 
             .add_decoration_provider(Rc::new(RefCell::new(After)));
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     let label = view.update(cx, |view, _| {
         let layout = view.layout.as_ref().unwrap();
         (layout.decorations.placed.iter())
@@ -739,7 +735,7 @@ fn overlapping_diagnostics_and_dense_folds_take_one_pass(cx: &mut TestAppContext
             .fold_all_exact((0..ROWS as u32 - 1).step_by(2).map(|row| row..=row + 1));
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     let painted = view.read_with(cx, |view, _| view.painted_inline_diagnostics.clone());
     let (rows, markers) = view.update(cx, |view, _| {
         let frame = &view.layout.as_ref().unwrap().frame;

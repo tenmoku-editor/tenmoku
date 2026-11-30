@@ -8,6 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 use fe_buffer::Buffer;
 use fe_command::Invocation;
 use fe_editor::EditorModel;
+use fe_test_support::draw;
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     Modifiers, MouseButton, ParentElement as _, Render, Styled as _, TestAppContext,
@@ -89,12 +90,6 @@ fn right_click(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
     cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
     draw(cx);
     assert!(view.read_with(cx, |view, _| view.editor_menu_ticket().is_some()));
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 /// Adds X and Y to the open menu at an anchor it doesn't have, after it

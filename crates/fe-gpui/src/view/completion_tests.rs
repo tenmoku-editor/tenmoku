@@ -113,11 +113,6 @@ pub(super) fn editor(
     (view, provider, cx)
 }
 
-pub(super) fn keys(keys: &str, cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes(keys);
-    cx.run_until_parked();
-}
-
 fn painted(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Option<Painted> {
     view.read_with(cx, |view, _| view.painted_completion.clone())
 }
@@ -146,7 +141,7 @@ fn menu_opens_narrows_and_accepts(cx: &mut TestAppContext) {
 
     // `ctrl-space` asks at the caret, and the menu opens below the word's
     // start, its first item selected and being resolved.
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     assert_eq!(
         *provider.calls.borrow(),
         [(va + 2, CompletionTrigger::Invoked)]
@@ -184,51 +179,51 @@ fn menu_opens_narrows_and_accepts(cx: &mut TestAppContext) {
         rows(&view, cx),
         (vec!["value".into(), "values".into()], Some("value".into()))
     );
-    keys("down", cx);
+    cx.simulate_keystrokes("down");
     assert_eq!(rows(&view, cx).1.as_deref(), Some("values"));
     cx.executor().advance_clock(RESOLVE);
     cx.run_until_parked();
     let documentation = painted(&view, cx).unwrap().documentation;
     assert_eq!(documentation.as_deref(), Some("The *values*."));
-    keys("up", cx);
+    cx.simulate_keystrokes("up");
     assert_eq!(rows(&view, cx).1.as_deref(), Some("value"));
 
     // `enter` accepts, over the word typed since; one undo takes it back.
-    keys("enter", cx);
+    cx.simulate_keystrokes("enter");
     assert_eq!(text(&view, cx), "fn main() {\n    value\n}\n");
     assert_eq!(painted(&view, cx), None);
-    keys("cmd-z", cx);
+    cx.simulate_keystrokes("cmd-z");
     assert_eq!(text(&view, cx), "fn main() {\n    val\n}\n");
 
     // `tab` accepts too.
     *provider.back.borrow_mut() = 3;
-    keys("ctrl-space", cx);
-    keys("down", cx);
-    keys("tab", cx);
+    cx.simulate_keystrokes("ctrl-space");
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("tab");
     assert_eq!(text(&view, cx), "fn main() {\n    values\n}\n");
-    keys("cmd-z", cx);
+    cx.simulate_keystrokes("cmd-z");
 
     // `escape` closes it without editing, and so does the caret leaving
     // the word.
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     assert!(painted(&view, cx).is_some());
-    keys("escape", cx);
+    cx.simulate_keystrokes("escape");
     assert_eq!(painted(&view, cx), None);
     assert_eq!(text(&view, cx), "fn main() {\n    val\n}\n");
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     assert!(painted(&view, cx).is_some());
-    keys("cmd-left", cx);
+    cx.simulate_keystrokes("cmd-left");
     assert_eq!(painted(&view, cx), None);
     assert_eq!(text(&view, cx), "fn main() {\n    val\n}\n");
     // A key the menu took nothing from moves the caret as before.
-    keys("down", cx);
+    cx.simulate_keystrokes("down");
     assert_eq!(
         view.read_with(cx, |view, _| view.model().primary_selection().head()),
         text(&view, cx).find("}\n").unwrap() + 1
     );
 
     // Typing a trigger character opens it, at the caret.
-    keys("cmd-up cmd-right", cx);
+    cx.simulate_keystrokes("cmd-up cmd-right");
     *provider.back.borrow_mut() = 0;
     provider.calls.borrow_mut().clear();
     cx.simulate_input(".");
@@ -239,16 +234,16 @@ fn menu_opens_narrows_and_accepts(cx: &mut TestAppContext) {
         [(dot, CompletionTrigger::Character(".".into()))]
     );
     assert_eq!(rows(&view, cx).0.len(), 3);
-    keys("escape", cx);
+    cx.simulate_keystrokes("escape");
 
     // With 1,000 items, a frame builds the rows that fit, and follows the
     // selection.
     *provider.labels.borrow_mut() = (0..1000).map(|ix| format!("item{ix:04}")).collect();
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     let (labels, selected) = rows(&view, cx);
     assert_eq!(labels.len(), MAX_ROWS);
     assert_eq!(selected.as_deref(), Some("item0000"));
-    keys("up", cx);
+    cx.simulate_keystrokes("up");
     let (labels, selected) = rows(&view, cx);
     assert_eq!(labels.len(), MAX_ROWS);
     assert_eq!(labels.last().map(String::as_str), Some("item0999"));
@@ -258,7 +253,7 @@ fn menu_opens_narrows_and_accepts(cx: &mut TestAppContext) {
     let height = px(160.);
     cx.simulate_resize(gpui::size(px(800.), height));
     cx.run_until_parked();
-    keys("down", cx);
+    cx.simulate_keystrokes("down");
     let shown = painted(&view, cx).unwrap();
     let bounds = shown.bounds.unwrap();
     assert!(
@@ -272,7 +267,7 @@ fn menu_opens_narrows_and_accepts(cx: &mut TestAppContext) {
         "{bounds:?}"
     );
     assert_eq!(rows(&view, cx).1.as_deref(), Some("item0000"));
-    keys("up", cx);
+    cx.simulate_keystrokes("up");
     let (labels, selected) = rows(&view, cx);
     assert_eq!(labels.last().map(String::as_str), Some("item0999"));
     assert_eq!(selected.as_deref(), Some("item0999"));
@@ -298,28 +293,28 @@ fn menu_closes_when_its_session_ends(cx: &mut TestAppContext) {
 
     // A jump moves the caret out of the word: `enter` is a line break,
     // not an accept.
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     assert!(shown(cx));
     view.update(cx, |view, cx| view.select_and_reveal(0..0, cx));
     cx.run_until_parked();
     assert!(!shown(cx));
-    keys("enter", cx);
+    cx.simulate_keystrokes("enter");
     assert_eq!(text(&view, cx), format!("\n{TEXT}"));
-    keys("cmd-z", cx);
+    cx.simulate_keystrokes("cmd-z");
 
     // Keys go by the menu as it is when they come, though no frame has
     // been drawn since it closed: the caret moved, so `enter` is a line
     // break.
     let va = TEXT.find("va\n").unwrap() + 2;
     view.update(cx, |view, cx| view.select_and_reveal(va..va, cx));
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     assert!(shown(cx));
     cx.update(|window, cx| {
         view.update(cx, |view, _| view.model_mut().set_cursor(0));
         window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
     });
     assert_eq!(text(&view, cx), format!("\n{TEXT}"));
-    keys("cmd-z", cx);
+    cx.simulate_keystrokes("cmd-z");
 
     // `escape` drops a request not answered yet.
     view.update(cx, |view, cx| view.select_and_reveal(va..va, cx));
@@ -328,7 +323,7 @@ fn menu_closes_when_its_session_ends(cx: &mut TestAppContext) {
     assert!(!shown(cx));
 
     // Losing focus closes it.
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     assert!(shown(cx));
     cx.update(|window, cx| {
         window.focus(&cx.focus_handle(), cx);
@@ -341,17 +336,17 @@ fn menu_closes_when_its_session_ends(cx: &mut TestAppContext) {
     // In vim: `escape` closes the menu and stays in insert mode; leaving
     // insert mode closes it, and `down` is vim's again.
     cx.update(|_, cx| set_vim_enabled(cx, true));
-    keys("a", cx);
+    cx.simulate_keystrokes("a");
     let mode = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.vim_mode());
     assert_eq!(mode(cx), Some("insert"));
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     assert!(shown(cx));
-    keys("escape", cx);
+    cx.simulate_keystrokes("escape");
     assert!(!shown(cx));
     assert_eq!(mode(cx), Some("insert"));
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     assert!(shown(cx));
-    keys("ctrl-[", cx);
+    cx.simulate_keystrokes("ctrl-[");
     assert!(!shown(cx));
     assert_eq!(mode(cx), Some("normal"));
     let row = |cx: &mut VisualTestContext| {
@@ -363,12 +358,12 @@ fn menu_closes_when_its_session_ends(cx: &mut TestAppContext) {
                 .row
         })
     };
-    keys("down", cx);
+    cx.simulate_keystrokes("down");
     assert_eq!(row(cx), 2);
     assert_eq!(text(&view, cx), TEXT);
     // Even with no frame drawn between leaving insert mode and `down`.
     view.update(cx, |view, cx| view.select_and_reveal(va..va, cx));
-    keys("i ctrl-space", cx);
+    cx.simulate_keystrokes("i ctrl-space");
     assert!(shown(cx));
     cx.update(|window, cx| {
         for key in ["ctrl-[", "down"] {
@@ -391,7 +386,7 @@ fn asking_again(cx: &mut TestAppContext) {
 
     // Typed into while the first answer is awaited, an incomplete list
     // asks again at once.
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     cx.simulate_input("l");
     cx.run_until_parked();
     assert!(!shown(cx));
@@ -422,10 +417,10 @@ fn asking_again(cx: &mut TestAppContext) {
     *provider.nothing.borrow_mut() = false;
     *provider.incomplete.borrow_mut() = false;
     *provider.delay.borrow_mut() = Duration::ZERO;
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     assert!(shown(cx));
     provider.calls.borrow_mut().clear();
-    keys("backspace", cx);
+    cx.simulate_keystrokes("backspace");
     assert_eq!(text(&view, cx), "fn main() {\n    val\n}\n");
     assert_eq!(
         *provider.calls.borrow(),

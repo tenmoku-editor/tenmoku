@@ -7,12 +7,13 @@
 
 use std::time::Duration;
 
+use fe_test_support::draw_frame;
 use gpui::{
     Bounds, Modifiers, Pixels, ScrollDelta, ScrollWheelEvent, Size, TestAppContext,
     VisualTestContext, point, px, size,
 };
 
-use super::tests::{draw, file_of, viewer};
+use super::tests::{file_of, viewer};
 use super::*;
 
 /// The window sizes the tooltip is drawn in.
@@ -67,9 +68,9 @@ fn check_tip(
     let (_dir, path) = file_starting(value);
     let (viewer, cx, _) = viewer(cx, &path);
     cx.simulate_resize(window);
-    draw(cx);
+    draw_frame(cx);
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     let full = full_text(&viewer, name, cx);
     assert!(full.len() > 40, "a long value: {full}");
     let probe = viewer.read_with(cx, |viewer, _| viewer.tip_probe.clone());
@@ -89,7 +90,7 @@ fn check_tip(
     );
     cx.simulate_mouse_move(shown.center(), None, Modifiers::none());
     cx.executor().advance_clock(Duration::from_millis(500));
-    draw(cx);
+    draw_frame(cx);
     let tip = cx
         .debug_bounds("hex-value-tip")
         .unwrap_or_else(|| panic!("{name}'s tooltip shows in {window:?}"));
@@ -146,7 +147,7 @@ fn check_tip(
     );
     cx.simulate_mouse_move(text.center(), None, Modifiers::none());
     cx.executor().advance_clock(Duration::from_millis(1000));
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(cx.debug_bounds("hex-value-tip"), Some(tip), "still shown");
     // GPUI takes one axis a wheel event, so down, then across.
     for delta in [
@@ -159,7 +160,7 @@ fn check_tip(
             ..Default::default()
         });
     }
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(scroll.offset(), -most, "scrolled to the end");
     assert_eq!(cx.debug_bounds("hex-value-tip"), Some(tip), "where it was");
     let drawn = probe.borrow().line_bounds.clone();

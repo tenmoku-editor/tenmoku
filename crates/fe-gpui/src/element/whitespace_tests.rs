@@ -4,6 +4,7 @@
 
 use fe_buffer::{Buffer, ResolvedSelection};
 use fe_editor::EditorModel;
+use fe_test_support::draw_frame;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
 use super::*;
@@ -23,12 +24,8 @@ fn editor<'a>(
         EditorView::new(model, EditorTheme::default_dark(cx), cx)
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 /// Switches the mode, as a settings reload does, and draws.
@@ -38,7 +35,7 @@ fn set(mode: RenderWhitespace, view: &Entity<EditorView>, cx: &mut VisualTestCon
         ..EditorSettings::default()
     };
     view.update(cx, |view, cx| view.apply_settings(&settings, cx));
-    draw(cx);
+    draw_frame(cx);
 }
 
 /// The last frame's marks as laid out, after checking it painted just
@@ -162,7 +159,7 @@ fn wrap_and_fold(cx: &mut TestAppContext) {
         cx,
     );
     // Wrapping takes a frame to settle.
-    draw(cx);
+    draw_frame(cx);
     set(RenderWhitespace::All, &view, cx);
     let marks = marks(&view, cx);
     let (pieces, shown, frame_end) = view.read_with(cx, |view, _| {
@@ -307,7 +304,7 @@ fn ghost_text_before_a_mark(cx: &mut TestAppContext) {
             view.set_ghost_text(Some(ghost), cx);
         });
         cx.run_until_parked();
-        draw(cx);
+        draw_frame(cx);
         set(RenderWhitespace::All, &view, cx);
         let marks = marks(&view, cx);
         assert_eq!(offsets(&marks), vec![1], "{text:?}");

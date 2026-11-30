@@ -2477,6 +2477,7 @@ mod wrap_reserve_tests {
         EditorModel,
         decorations::{Decoration, DecorationKind, DecorationProvider, Tint},
     };
+    use fe_test_support::park_then_draw;
     use gpui::{Entity, TestAppContext, VisualTestContext};
 
     use crate::{EditorTheme, EditorView, init};
@@ -2510,13 +2511,8 @@ mod wrap_reserve_tests {
             model.add_decoration_provider(Rc::new(RefCell::new(Count)));
             EditorView::new(model, EditorTheme::default_dark(cx), cx)
         });
-        draw(cx);
+        park_then_draw(cx);
         (view, cx)
-    }
-
-    fn draw(cx: &mut VisualTestContext) {
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
     }
 
     /// Replaces `view`'s text with `text` and draws it.
@@ -2526,7 +2522,7 @@ mod wrap_reserve_tests {
             (view.model.buffer_mut()).edit([(0..len, text)], fe_buffer::Origin::User);
             cx.notify();
         });
-        draw(cx);
+        park_then_draw(cx);
     }
 
     /// With `ems` reserved, fills the first row's pieces to the wrap width
@@ -2569,14 +2565,10 @@ mod wrap_reserve_tests {
 mod gutter_tests {
     use fe_buffer::Buffer;
     use fe_editor::EditorModel;
+    use fe_test_support::park_then_draw;
     use gpui::{TestAppContext, VisualTestContext};
 
     use crate::{EditorTheme, EditorView, init};
-
-    fn draw(cx: &mut VisualTestContext) {
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-    }
 
     #[gpui::test]
     fn without_a_gutter_the_text_starts_at_the_left_and_wraps_wider(cx: &mut TestAppContext) {
@@ -2586,7 +2578,7 @@ mod gutter_tests {
             model.set_soft_wrap(true);
             EditorView::new(model, EditorTheme::default_dark(cx), cx)
         });
-        draw(cx);
+        park_then_draw(cx);
         let shown = |cx: &mut VisualTestContext| {
             view.read_with(cx, |view, _| {
                 let frame = &view.layout.as_ref().expect("drawn").frame;
@@ -2598,7 +2590,7 @@ mod gutter_tests {
         assert_eq!(numbers, 2);
 
         view.update(cx, |view, cx| view.set_gutter(false, cx));
-        draw(cx);
+        park_then_draw(cx);
         let (left, numbers, wrap) = shown(cx);
         assert_eq!(numbers, 0);
         assert!(left < gutter_left / 4., "{left} vs {gutter_left}");

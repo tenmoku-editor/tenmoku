@@ -13,6 +13,7 @@ use fe_editor::{
     diagnostics::{Diagnostic, Severity},
     ghost_text::GhostText,
 };
+use fe_test_support::draw_refreshed;
 use fe_ui::{Announcer, Politeness, Role, announce, nodes};
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Render,
@@ -80,7 +81,7 @@ fn opened<'a>(
         window.activate_window();
         window.focus(&editor.focus_handle(cx), cx);
     });
-    draw(cx);
+    draw_twice(cx);
     (editor, cx)
 }
 
@@ -97,12 +98,12 @@ fn show_editor(shown: bool, cx: &mut VisualTestContext) {
         root.shown = shown;
         cx.notify();
     });
-    draw(cx);
+    draw_twice(cx);
 }
 
 fn focus(editor: &Entity<EditorView>, cx: &mut VisualTestContext) {
     cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
-    draw(cx);
+    draw_twice(cx);
 }
 
 fn focus_other(cx: &mut VisualTestContext) {
@@ -110,20 +111,15 @@ fn focus_other(cx: &mut VisualTestContext) {
     focus(&other, cx);
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    for _ in 0..2 {
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
-    }
-    cx.run_until_parked();
+/// Two frames, each drawing every view afresh.
+fn draw_twice(cx: &mut VisualTestContext) {
+    draw_refreshed(cx);
+    draw_refreshed(cx);
 }
 
 /// What the announcer says now, and how urgently.
 fn said(cx: &mut VisualTestContext) -> (String, Politeness) {
-    draw(cx);
+    draw_twice(cx);
     cx.update(|window, cx| {
         let status = (nodes(window, cx).into_iter())
             .find(|node| node.role == Role::Status)
@@ -286,7 +282,7 @@ fn diagnose(
         assert!((editor.model_mut()).apply_diagnostics(1u32, id, version, items, Some(id)));
         cx.notify();
     });
-    draw(cx);
+    draw_twice(cx);
 }
 
 fn ms(ms: u64) -> Duration {
@@ -532,7 +528,7 @@ impl CompletionProvider for Offers {
 /// The editor holds focus, and the frame made the text area the focused
 /// node (its active descendant), and the menu draws no node of its own.
 fn text_area_focused(editor: &Entity<EditorView>, cx: &mut VisualTestContext) {
-    draw(cx);
+    draw_twice(cx);
     cx.update(|window, cx| {
         assert!(
             editor.focus_handle(cx).is_focused(window),
@@ -573,7 +569,7 @@ fn completion_says_its_count_and_selection_and_keeps_the_text_area_focused(
             .set_cursor(TEXT.find("va\n").unwrap() + 2);
         editor.changed(cx);
     });
-    draw(cx);
+    draw_twice(cx);
     // Opening: how many, and the first.
     cx.simulate_keystrokes("ctrl-space");
     assert_eq!(said(cx), polite("3 suggestions, value"));
@@ -708,7 +704,7 @@ fn unfolded(_: usize) -> Option<u32> {
 /// The text node a frame of `editor` gives a screen reader, as its prepaint
 /// builds it while one is on: a test window never turns that on.
 fn built(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> A11yText {
-    draw(cx);
+    draw_twice(cx);
     editor.update(cx, |editor, _| {
         let tab_size = editor.model().tab_size();
         let primary = editor.model().primary_selection();
@@ -862,7 +858,7 @@ fn a_maps_command_that_cant_run_is_an_assertive_error(cx: &mut TestAppContext) {
     ];
     let issues = cx.update(|_, cx| set_vim_remaps(cx, &remaps, ","));
     assert_eq!(issues, []);
-    draw(cx);
+    draw_twice(cx);
     let message = |editor: &Entity<EditorView>, cx: &mut VisualTestContext| {
         editor.read_with(cx, |editor, _| {
             editor.vim_state().unwrap().message().map(str::to_owned)
@@ -968,7 +964,7 @@ fn moving_the_caret_back_within_the_typed_word_refilters_and_says_so(cx: &mut Te
             .set_cursor(TEXT.find("va\n").unwrap() + 2);
         editor.changed(cx);
     });
-    draw(cx);
+    draw_twice(cx);
     cx.simulate_keystrokes("ctrl-space");
     assert_eq!(said(cx), polite("3 suggestions, value"));
     cx.simulate_keystrokes("l u");

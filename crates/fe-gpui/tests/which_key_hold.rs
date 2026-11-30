@@ -10,6 +10,7 @@ use fe_gpui::{
     EditorTheme, EditorView, init, keymap::CHORD_TIMEOUT, set_vim_enabled, set_vim_remaps,
     set_vim_which_key,
 };
+use fe_test_support::draw_frame;
 use fe_vim::{Remap, RemapMode};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
@@ -43,10 +44,6 @@ fn wait(time: Duration, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 fn caret(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> (u32, u32) {
     view.read_with(cx, |view, _| {
         let model = view.model();
@@ -71,14 +68,14 @@ fn a_shown_chord_popup_outlasts_the_chord_timeout(cx: &mut TestAppContext) {
     let (view, cx) = editor("one two\nthree four", &[], cx);
     cx.simulate_keystrokes("j w g");
     wait(DELAY, cx);
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(cx.debug_bounds("which-key-entry-b").is_some(), true);
     wait(CHORD_TIMEOUT * 3, cx);
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(cx.debug_bounds("which-key-entry-b").is_some(), true);
     assert!(cx.update(|_, cx| kiln_platform::keys::chord_pending(cx)));
     cx.simulate_keystrokes("e");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(cx.debug_bounds("which-key-popup").is_some(), false);
     assert_eq!(caret(&view, cx), (1, 4));
 }
@@ -92,13 +89,13 @@ fn a_shown_map_popup_outlasts_the_map_timeout(cx: &mut TestAppContext) {
     let (view, cx) = editor("one\ntwo\nthree\nfour\nfive\nsix", &remaps, cx);
     cx.simulate_keystrokes("j j ,");
     wait(DELAY, cx);
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(cx.debug_bounds("which-key-entry-f").is_some(), true);
     wait(CHORD_TIMEOUT * 3, cx);
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(cx.debug_bounds("which-key-entry-f").is_some(), true);
     cx.simulate_keystrokes("f f");
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(cx.debug_bounds("which-key-popup").is_some(), false);
     assert_eq!(caret(&view, cx).0, 0);
 }

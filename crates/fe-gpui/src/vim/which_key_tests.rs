@@ -8,6 +8,7 @@ use std::time::Duration;
 use fe_buffer::Buffer;
 use fe_command::Invocation;
 use fe_editor::EditorModel;
+use fe_test_support::draw_frame;
 use fe_vim::{Remap, RemapMode, WhichKey, WhichKeyLabel};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
@@ -81,10 +82,6 @@ fn title_of(which: &WhichKey, key: &str, cx: &mut VisualTestContext) -> String {
         .1
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 fn mode(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Option<&'static str> {
     view.read_with(cx, |view, _| view.vim_mode())
 }
@@ -107,7 +104,7 @@ fn popup_waits_for_the_delay(cx: &mut TestAppContext) {
     assert_eq!(title_of(&which, "a", cx), "toggle fold");
     assert_eq!(title_of(&which, "<CR>", cx), "scroll top, first non-blank");
     // It paints, over the text.
-    draw(cx);
+    draw_frame(cx);
 
     cx.simulate_keystrokes("t");
     assert_eq!(popup(&view, cx), None);
@@ -348,7 +345,7 @@ fn lists_user_remaps(cx: &mut TestAppContext) {
         titles(&which, cx),
         [("w".into(), undo), ("f".into(), "+1".into())]
     );
-    draw(cx);
+    draw_frame(cx);
 
     cx.simulate_keystrokes("f");
     let which = popup(&view, cx).expect("f's popup, at once");
@@ -400,7 +397,7 @@ fn a_named_group_shows_its_name(cx: &mut TestAppContext) {
         [("b".into(), "+1".into()), ("f".into(), "+file/find".into())]
     );
     assert!(!shown.iter().any(|(_, title)| title == "+2"), "{shown:?}");
-    draw(cx);
+    draw_frame(cx);
 }
 
 /// Naming, renaming or unnaming a group while its popup shows updates the
@@ -428,9 +425,9 @@ fn reloading_group_names_keeps_the_popup(cx: &mut TestAppContext) {
         (Vec::new(), "+2"),
     ] {
         cx.update(|_, cx| set_vim_which_key_groups(cx, groups));
-        draw(cx);
+        draw_frame(cx);
         wait(DELAY * 4, cx);
-        draw(cx);
+        draw_frame(cx);
         assert_eq!(f_title(cx), [("f".into(), expected.into())]);
     }
 

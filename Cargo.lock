@@ -2517,6 +2517,7 @@ dependencies = [
  "fe-keymap",
  "fe-language-gallery",
  "fe-syntax",
+ "fe-test-support",
  "fe-text",
  "fe-vim",
  "fe-workbench",

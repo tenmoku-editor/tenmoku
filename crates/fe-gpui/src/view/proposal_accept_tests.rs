@@ -10,6 +10,7 @@ use fe_buffer::{Buffer, HunkId, HunkStatus, Origin, ProposalError, ProposedChang
 use fe_command::Invocation;
 use fe_display::layout::MAX_SHAPED_ROW_BYTES;
 use fe_editor::EditorModel;
+use fe_test_support::draw_frame;
 use gpui::{
     AppContext as _, Bounds, Context, Entity, Focusable as _, IntoElement, Modifiers, MouseButton,
     ParentElement as _, Pixels, Render, Styled as _, TestAppContext, VisualTestContext, Window,
@@ -110,13 +111,9 @@ fn status(
     })
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 /// The hunks whose blocks a fresh frame paints.
 fn painted(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<HunkId> {
-    draw(cx);
+    draw_frame(cx);
     view.read_with(cx, |view, _| {
         view.painted_proposals.iter().map(|block| block.0).collect()
     })
@@ -128,7 +125,7 @@ fn buttons(
     id: HunkId,
     cx: &mut VisualTestContext,
 ) -> Vec<(ProposalButton, Bounds<Pixels>)> {
-    draw(cx);
+    draw_frame(cx);
     view.read_with(cx, |view, _| {
         let buttons = view.proposal_buttons.iter();
         let ours = buttons.filter(|button| button.0 == id);
@@ -467,7 +464,7 @@ fn narrow_pane_scrolls_to_stale_reason(cx: &mut TestAppContext) {
     cx.simulate_input("x");
     assert_eq!(status(&proposal, ids[1], &view, cx), HunkStatus::Stale);
     let stale_header = |cx: &mut VisualTestContext| {
-        draw(cx);
+        draw_frame(cx);
         view.read_with(cx, |view, _| {
             let layout = view.layout.as_ref().unwrap();
             let headers = layout.proposals.headers();
@@ -524,7 +521,7 @@ fn frames_read_a_slice_of_a_long_line(cx: &mut TestAppContext) {
     let long = "0123456789abcdef".repeat(1 << 17);
     let proposal = proposal_of(&TEXT.replace("r2", &long), &view, cx);
     view.update(cx, |view, cx| view.set_proposals(vec![proposal], cx));
-    draw(cx);
+    draw_frame(cx);
     let (first, indexed) = read(&view, cx);
     assert_eq!(indexed, 1);
     assert!(first <= 2 * MAX_SHAPED_ROW_BYTES, "{first}");
@@ -535,7 +532,7 @@ fn frames_read_a_slice_of_a_long_line(cx: &mut TestAppContext) {
             view.model_mut().set_cursor(step);
             cx.notify();
         });
-        draw(cx);
+        draw_frame(cx);
         let (again, indexed) = read(&view, cx);
         assert_eq!(indexed, 1);
         assert!(again <= 2 * MAX_SHAPED_ROW_BYTES, "{again}");
@@ -545,7 +542,7 @@ fn frames_read_a_slice_of_a_long_line(cx: &mut TestAppContext) {
         view.autoscroll = false;
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
     let (scrolled, indexed) = read(&view, cx);
     assert_eq!(indexed, 1);
     assert!(scrolled <= 2 * MAX_SHAPED_ROW_BYTES, "{scrolled}");
@@ -567,7 +564,7 @@ fn frames_read_the_rows_of_a_tall_block_in_view(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| view.set_proposals(vec![proposal], cx));
     for top in [0., 90_000., 90_010., 50_000.] {
         view.update(cx, |view, cx| view.set_scroll_top(top, cx));
-        draw(cx);
+        draw_frame(cx);
         let (read, indexed) = read(&view, cx);
         assert_eq!(indexed, 1);
         assert!(read < 1000, "{read} bytes at {top}");

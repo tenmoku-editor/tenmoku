@@ -3,6 +3,7 @@
 
 use fe_buffer::Buffer;
 use fe_command::Invocation;
+use fe_test_support::draw_then_park;
 use gpui::{Bounds, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, size};
 
 use super::*;
@@ -35,13 +36,8 @@ fn diff_view(cx: &mut TestAppContext) -> (Entity<DiffView>, &mut VisualTestConte
     let diff = window.root(cx).unwrap();
     let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
     cx.update(|window, cx| window.focus(&diff.focus_handle(cx), cx));
-    draw(cx);
+    draw_then_park(cx);
     (diff, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn side(diff: &Entity<DiffView>, ix: usize, cx: &mut VisualTestContext) -> Entity<EditorView> {
@@ -51,7 +47,7 @@ fn side(diff: &Entity<DiffView>, ix: usize, cx: &mut VisualTestContext) -> Entit
 fn toggle(cx: &mut VisualTestContext) {
     let invocation = Invocation::of(TOGGLE_INLINE).unwrap();
     cx.update(|window, cx| window.dispatch_action(Box::new(RunCommand(invocation)), cx));
-    draw(cx);
+    draw_then_park(cx);
 }
 
 fn go(diff: &Entity<DiffView>, forward: bool, cx: &mut VisualTestContext) {
@@ -61,7 +57,7 @@ fn go(diff: &Entity<DiffView>, forward: bool, cx: &mut VisualTestContext) {
             false => diff.previous_change(window, cx),
         })
     });
-    draw(cx);
+    draw_then_park(cx);
 }
 
 fn caret(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> u32 {

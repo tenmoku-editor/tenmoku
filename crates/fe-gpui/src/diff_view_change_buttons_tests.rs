@@ -3,6 +3,7 @@
 //! no hunks, and the count follows moves, edits and inline mode.
 
 use fe_buffer::Buffer;
+use fe_test_support::draw_then_park;
 use gpui::{Modifiers, TestAppContext, VisualTestContext};
 
 use super::*;
@@ -33,14 +34,9 @@ fn diff_view<'a>(
         DiffView::new("a.rs", left, DiffSide::new("Working Tree", right), cx)
     });
     cx.update(|window, cx| window.focus(&diff.focus_handle(cx), cx));
-    draw(cx);
+    draw_then_park(cx);
     bind_navigation(cx);
     (diff, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 /// The default keymap with `f7` and `shift-f7` bound to the diff view's
@@ -77,14 +73,14 @@ fn click(id: &'static str, cx: &mut VisualTestContext) {
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("no {id} button"));
     cx.simulate_click(bounds.center(), Modifiers::none());
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
 }
 
 fn key(keys: &str, cx: &mut VisualTestContext) {
     cx.simulate_keystrokes(keys);
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
 }
 
 /// The right side's caret row.
@@ -136,12 +132,12 @@ fn count(cx: &mut TestAppContext) {
 
     // Inline mode counts the same hunks.
     cx.update(|window, cx| diff.update(cx, |diff, cx| diff.set_inline(true, window, cx)));
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(label(&diff, cx).as_deref(), Some("Change 2 of 3"));
     click("previous-change", cx);
     assert_eq!(label(&diff, cx).as_deref(), Some("Change 1 of 3"));
     cx.update(|window, cx| diff.update(cx, |diff, cx| diff.set_inline(false, window, cx)));
-    draw(cx);
+    draw_then_park(cx);
 
     // Making rows 2 and 3 differ joins the first two hunks.
     let right_view = diff.read_with(cx, |diff, _| diff.views[1].clone());
@@ -154,8 +150,8 @@ fn count(cx: &mut TestAppContext) {
         model.set_cursor(at);
         model.insert("x");
     });
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
     let text = right_view.read_with(cx, |view, _| view.model().text().to_string());
     assert!(text.contains("xa2\nxa3"), "{text}");
     assert_eq!(label(&diff, cx).as_deref(), Some("Change 1 of 2"));

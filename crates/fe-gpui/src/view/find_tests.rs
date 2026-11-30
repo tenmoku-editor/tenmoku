@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use fe_buffer::Buffer;
 use fe_editor::EditorModel;
+use fe_test_support::draw_frame;
 use fe_vim::search::{FindQuery, Pattern};
 use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px};
 
@@ -38,14 +39,10 @@ fn set_find(view: &Entity<EditorView>, text: Option<&str>, cx: &mut VisualTestCo
     view.update(cx, |view, cx| view.set_find(text.map(pattern), cx));
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 /// The match rects a frame painted, and how many matches it looked at.
 fn painted(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> (Vec<Bounds<Pixels>>, usize) {
     crate::element::CANDIDATES.with(|n| n.set(usize::MAX));
-    draw(cx);
+    draw_frame(cx);
     let looked_at = crate::element::CANDIDATES.with(|n| n.get());
     let painted = view.read_with(cx, |view, _| view.painted_matches.clone());
     (painted, looked_at)
@@ -161,7 +158,7 @@ fn next_previous_and_from(cx: &mut TestAppContext) {
             true => view.find_next(cx),
             false => view.find_previous(cx),
         });
-        draw(cx);
+        draw_frame(cx);
         found
     };
 
@@ -251,7 +248,7 @@ fn count_off_thread(cx: &mut TestAppContext) {
     edit(&view, 0, "foo ", cx);
     assert_eq!(count(&view, cx), None);
     view.update(cx, |_, cx| cx.notify());
-    draw(cx);
+    draw_frame(cx);
     edit(&view, 0, "foo ", cx);
     cx.run_until_parked();
     assert_eq!(count(&view, cx).map(|count| count.total), Some(15));
@@ -275,7 +272,7 @@ fn count_off_thread(cx: &mut TestAppContext) {
     // Past the cap, over more than one chunk of rows.
     replace(&view, &"foo foo foo foo\n".repeat(5_000), cx);
     assert_eq!(count(&view, cx), None);
-    draw(cx);
+    draw_frame(cx);
     cx.run_until_parked();
     let capped = count(&view, cx).unwrap();
     assert_eq!((capped.total, capped.capped), (10_000, true));

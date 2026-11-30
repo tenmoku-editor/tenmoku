@@ -5,10 +5,11 @@
 use std::{cell::RefCell, fs::OpenOptions, rc::Rc, sync::Arc};
 
 use fe_command::Value;
+use fe_test_support::draw_frame;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use kiln_shell::{CloseAnswer, ItemHandle, PaneItem as _};
 
-use super::tests::{counting, draw, file_of, viewer};
+use super::tests::{counting, file_of, viewer};
 use super::*;
 use crate::pane_item::status;
 
@@ -92,7 +93,7 @@ fn a_truncated_file_shows_changed_with_reload(cx: &mut TestAppContext) {
     // Going to the end reads past the cut: no panic, the banner offers a
     // reload.
     cx.simulate_keystrokes(&format!("{}-down", super::tests::secondary()));
-    draw(cx);
+    draw_frame(cx);
     cx.run_until_parked();
     let (banner, offers) = viewer.read_with(cx, |v, _| {
         (v.banner().map(|b| b.to_string()), v.offers_reload())
@@ -109,7 +110,7 @@ fn a_truncated_file_shows_changed_with_reload(cx: &mut TestAppContext) {
         .center();
     cx.simulate_click(reload, gpui::Modifiers::none());
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     viewer.read_with(cx, |v, _| {
         assert_eq!(v.view().len(), 100);
         assert!(!v.offers_reload());
@@ -137,7 +138,7 @@ fn restores_path_and_selection_clipped(cx: &mut TestAppContext) {
         viewer.select(3000, 3010);
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
     let item: Box<dyn ItemHandle> = Box::new(viewer.clone());
     let state = cx.update(|_, cx| item.serialize(cx)).expect("saved");
     assert_eq!(state.get("path").and_then(Value::as_str), path.to_str());

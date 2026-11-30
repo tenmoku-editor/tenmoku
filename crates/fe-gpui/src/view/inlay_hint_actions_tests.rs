@@ -5,6 +5,7 @@ use std::{cell::Cell, rc::Rc};
 
 use fe_buffer::Buffer;
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{
     Bounds, Entity, Focusable as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
     TestAppContext, VisualTestContext, px,
@@ -85,18 +86,13 @@ fn editor_with(
         window.activate_window();
         window.focus(&view.focus_handle(cx), cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     view.update(cx, |view, _| {
         let version = view.model.snapshot().version();
         view.set_inlay_hints(version, vec![hint(5, ": u8"), hint(8, "x:")]);
     });
-    draw(cx);
+    park_then_draw(cx);
     (view, asked, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn painted(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<Bounds<Pixels>> {
@@ -125,7 +121,7 @@ fn double_click(at: gpui::Point<Pixels>, cx: &mut VisualTestContext) {
             click_count,
         });
     }
-    draw(cx);
+    park_then_draw(cx);
 }
 
 #[gpui::test]
@@ -227,7 +223,7 @@ fn a_late_answer_for_replaced_hints_is_dropped(cx: &mut TestAppContext) {
         let version = view.model.snapshot().version();
         view.set_inlay_hints(version, vec![hint(5, ": u8"), hint(8, "x:")]);
     });
-    draw(cx);
+    park_then_draw(cx);
     cx.executor().advance_clock(SLOW);
     cx.run_until_parked();
     assert_eq!(text(&view, cx), TEXT);
@@ -244,7 +240,7 @@ fn edits_over_changed_text_are_not_applied(cx: &mut TestAppContext) {
         (view.model.buffer_mut()).edit([(4..5, "q")], fe_buffer::Origin::User);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     let at = painted(&view, cx)[0].center();
     double_click(at, cx);
     assert_eq!(text(&view, cx), "let q = 1;\n");

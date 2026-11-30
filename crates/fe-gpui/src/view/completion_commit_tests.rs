@@ -10,7 +10,7 @@ use fe_editor::{
 };
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
-use super::{TEXT, keys};
+use super::TEXT;
 use crate::*;
 
 /// Offers `value`, which commits on `.`, and `vanilla`, which doesn't.
@@ -74,7 +74,7 @@ fn text(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
 fn undone(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<String> {
     let mut texts = vec![text(view, cx)];
     loop {
-        keys("cmd-z", cx);
+        cx.simulate_keystrokes("cmd-z");
         let now = text(view, cx);
         if texts.last() == Some(&now) {
             return texts;
@@ -89,7 +89,7 @@ fn typing_a_commit_character_accepts_then_types_it(cx: &mut TestAppContext) {
     let (view, cx) = editor(cx);
 
     // `value` is selected: `.` accepts it, then lands after it.
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     cx.simulate_input(".");
     cx.run_until_parked();
     assert_eq!(text(&view, cx), at("value."));
@@ -101,16 +101,16 @@ fn typing_a_commit_character_accepts_then_types_it(cx: &mut TestAppContext) {
 
     // The same as accepting with the command, then typing it.
     let (view, cx) = editor(cx);
-    keys("ctrl-space", cx);
-    keys("enter", cx);
+    cx.simulate_keystrokes("ctrl-space");
+    cx.simulate_keystrokes("enter");
     cx.simulate_input(".");
     cx.run_until_parked();
     assert_eq!(undone(&view, cx), committed);
 
     // `vanilla` has none: `.` is typed over the word.
     let (view, cx) = editor(cx);
-    keys("ctrl-space", cx);
-    keys("down", cx);
+    cx.simulate_keystrokes("ctrl-space");
+    cx.simulate_keystrokes("down");
     cx.simulate_input(".");
     cx.run_until_parked();
     assert_eq!(text(&view, cx), at("va."));

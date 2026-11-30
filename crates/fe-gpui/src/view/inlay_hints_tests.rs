@@ -7,6 +7,7 @@ use std::rc::Rc;
 use fe_buffer::{Buffer, Origin};
 use fe_command::Invocation;
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{
     Bounds, Entity, Focusable as _, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px,
 };
@@ -24,13 +25,8 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContex
         window.activate_window();
         window.focus(&view.focus_handle(cx), cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn hint(offset: usize, label: &str, left: bool, right: bool) -> InlayHint {
@@ -55,7 +51,7 @@ fn set_hints(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
             vec![hint(5, ": u8", true, false), hint(10, "x:", false, true)],
         );
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn painted(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<(String, Bounds<Pixels>)> {
@@ -85,7 +81,7 @@ fn edit(
         drop(buffer);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 /// Equal to within a hair of a pixel: boxes are sums of float widths.
@@ -138,7 +134,7 @@ fn hints_paint_after_their_offset_and_follow_edits(cx: &mut TestAppContext) {
 
     // No hints, no chips.
     view.update(cx, |view, _| view.clear_inlay_hints());
-    draw(cx);
+    park_then_draw(cx);
     assert!(painted(&view, cx).is_empty());
 
     // A version the buffer never had is ignored.
@@ -152,7 +148,7 @@ fn hints_paint_after_their_offset_and_follow_edits(cx: &mut TestAppContext) {
         };
         view.set_inlay_hints(version, vec![hint(1, "t", false, false)]);
     });
-    draw(cx);
+    park_then_draw(cx);
     assert!(painted(&view, cx).is_empty());
 }
 
@@ -181,7 +177,7 @@ fn clicks_and_arrows_skip_hints(cx: &mut TestAppContext) {
 /// checking that each painted caret is outside every hint.
 fn walk(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<usize> {
     view.update(cx, |view, _| view.model.set_cursor(0));
-    draw(cx);
+    park_then_draw(cx);
     let mut visited = Vec::new();
     for _ in 0..TEXT.len() {
         let head = view.read_with(cx, |view, _| view.model.primary_selection().head());
@@ -203,7 +199,7 @@ fn walk(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<usize> {
         }
         let invocation = Invocation::of("editor.move_right").unwrap();
         cx.update(|window, cx| window.dispatch_action(Box::new(RunCommand(invocation)), cx));
-        draw(cx);
+        park_then_draw(cx);
         let next = view.read_with(cx, |view, _| view.model.primary_selection().head());
         if next == head {
             break;
@@ -224,7 +220,7 @@ fn box_anchor_inside_a_tab_keeps_its_column(cx: &mut TestAppContext) {
         window.activate_window();
         window.focus(&view.focus_handle(cx), cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     let bounds = |offset: usize, cx: &mut VisualTestContext| {
         view.update(cx, |view, _| {
             view.layout.as_mut().unwrap().caret_bounds(offset).unwrap()
@@ -272,6 +268,6 @@ fn hints_from_a_compacted_version_are_dropped(cx: &mut TestAppContext) {
         view.model.sync_display();
     });
     assert!(view.read_with(cx, |view, _| view.inlay_hints()).is_empty());
-    draw(cx);
+    park_then_draw(cx);
     assert!(painted(&view, cx).is_empty());
 }

@@ -11,6 +11,7 @@ use fe_editor::{
     EditorModel,
     decorations::{Decoration, DecorationKind, DecorationProvider, GutterMark, Tint, overlaps},
 };
+use fe_test_support::draw_frame;
 use fe_vim::search::{FindQuery, Pattern};
 use gpui::{Bounds, Entity, Hsla, Pixels, TestAppContext, VisualTestContext, px, rgb};
 
@@ -63,10 +64,6 @@ fn editor<'a>(
     (view, provider, cx)
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 /// Hands out `items` and draws a frame, noting what it painted.
 fn show(
     provider: &Rc<RefCell<Fixed>>,
@@ -75,7 +72,7 @@ fn show(
 ) -> Vec<&'static str> {
     provider.borrow_mut().items = items;
     PAINTED.with(|painted| painted.borrow_mut().clear());
-    draw(cx);
+    draw_frame(cx);
     PAINTED.with(|painted| painted.take())
 }
 
@@ -149,7 +146,7 @@ fn row_backgrounds_and_bars_cover_every_display_row(cx: &mut TestAppContext) {
         view.model_mut().set_soft_wrap(true);
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
     let theme = theme(&view, cx);
     let row_start: Vec<usize> = view.read_with(cx, |view, _| {
         let text = view.model().text();
@@ -235,7 +232,7 @@ fn row_backgrounds_and_bars_cover_every_display_row(cx: &mut TestAppContext) {
         view.model_mut().fold_rows(0..=2);
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
     let all = placed(&view, cx);
     assert!(of_kind(&all, &DecorationKind::RowBackground).is_empty());
     assert!(of_kind(&all, &BAR).is_empty());
@@ -366,7 +363,7 @@ fn highlights_cover_each_wrapped_piece(cx: &mut TestAppContext) {
         view.model_mut().set_soft_wrap(true);
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
     // The whole of row 1, without its line break.
     let start = text.find("word").unwrap();
     let end = start + "word ".repeat(80).len();
@@ -597,7 +594,7 @@ fn no_providers_paint_nothing_new(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     PAINTED.with(|painted| painted.borrow_mut().clear());
-    draw(cx);
+    draw_frame(cx);
     assert!(placed(&view, cx).is_empty());
     assert_eq!(PAINTED.with(|painted| painted.take()), ["text"]);
 }

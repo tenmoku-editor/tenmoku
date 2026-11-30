@@ -11,11 +11,12 @@ use fe_config::{
     EditorPalette, EditorSettings, Settings, StickyScrollModel, StickyScrollSettings,
     USER_SETTINGS_TEMPLATE, settings_schema,
 };
+use fe_test_support::park_then_draw;
 use gpui::{Entity, Pixels, VisualTestContext, point, px};
 
 use super::{
     Model, asked, asked_rows,
-    tests::{band, draw, editor, line_height, pinned, scroll_to_row, unscrolled},
+    tests::{band, editor, line_height, pinned, scroll_to_row, unscrolled},
 };
 use crate::EditorView;
 
@@ -47,7 +48,7 @@ fn apply(view: &Entity<EditorView>, sticky: StickyScrollSettings, cx: &mut Visua
         ..EditorSettings::default()
     };
     view.update(cx, |view, cx| view.apply_settings(&settings, cx));
-    draw(cx);
+    park_then_draw(cx);
 }
 
 /// Recolours the editor, and draws.
@@ -55,7 +56,7 @@ fn recolor(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
     view.update(cx, |view, cx| {
         view.set_colors(EditorPalette::fastedit_light(), cx)
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 #[gpui::test]
@@ -243,7 +244,7 @@ fn scroll_right(view: &Entity<EditorView>, x: f32, cx: &mut VisualTestContext) {
         view.autoscroll = false;
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 #[gpui::test]
@@ -302,7 +303,7 @@ fn fold(
         view.model.fold_rows(rows);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 #[gpui::test]

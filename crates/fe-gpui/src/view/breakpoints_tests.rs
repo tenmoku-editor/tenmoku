@@ -6,6 +6,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use fe_buffer::{Buffer, ResolvedSelection};
 use fe_editor::EditorModel;
+use fe_test_support::draw_then_park;
 use gpui::{
     Entity, Focusable as _, Modifiers, MouseButton, Pixels, Point, TestAppContext,
     VisualTestContext, point, px,
@@ -47,13 +48,8 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContex
         window.focus(&view.focus_handle(cx), cx);
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn drawn(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> DrawnGutter {
@@ -106,7 +102,7 @@ fn host(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Rc<RefCell<Vec
     view.update(cx, |view, cx| {
         view.set_breakpoint_handlers(Some(handlers), cx)
     });
-    draw(cx);
+    draw_then_park(cx);
     toggled
 }
 
@@ -147,7 +143,7 @@ fn a_screen_readers_click_on_a_row_toggles_it(cx: &mut TestAppContext) {
         cx.update(|window, cx| fe_ui::perform(window, &row(4), gpui::accesskit::Action::Click, cx));
     assert!(performed);
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(*toggled.borrow(), [4]);
     assert_eq!(glyphs(&drawn(&view, cx)), [(4, BreakpointGlyph::Dot)]);
 }
@@ -180,7 +176,7 @@ fn host_with_menu(
     view.update(cx, |view, cx| {
         view.set_breakpoint_handlers(Some(handlers), cx)
     });
-    draw(cx);
+    draw_then_park(cx);
     chosen
 }
 
@@ -190,7 +186,7 @@ fn open_menu(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
     cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
     cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     assert!(view.read_with(cx, |view, _| view.breakpoint_menu().is_some()));
 }
 
@@ -207,7 +203,7 @@ fn escape_closes_the_breakpoint_menu(cx: &mut TestAppContext) {
     let before = text_of(&view, cx);
     open_menu(&view, cx);
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_then_park(cx);
     assert!(view.read_with(cx, |view, _| view.breakpoint_menu().is_none()));
     assert!(chosen.borrow().is_empty());
     assert_eq!(text_of(&view, cx), before);
@@ -235,7 +231,7 @@ fn the_breakpoint_menu_takes_arrows_and_enter(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
 
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     assert!(view.read_with(cx, |view, _| view.breakpoint_menu().is_none()));
     assert_eq!(text_of(&view, cx), before, "Enter didn't edit the file");
     assert_eq!(*chosen.borrow(), [1]);
@@ -251,7 +247,7 @@ fn typed_keys_leave_the_open_breakpoint_menu_and_the_text_be(cx: &mut TestAppCon
     let before = text_of(&view, cx);
     open_menu(&view, cx);
     cx.simulate_keystrokes("x a shift-a shift-;");
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(text_of(&view, cx), before);
     assert!(view.read_with(cx, |view, _| view.breakpoint_menu().is_some()));
     assert!(chosen.borrow().is_empty());
@@ -271,7 +267,7 @@ fn vim_normal_mode_keys_do_not_reach_the_editor_behind_the_menu(cx: &mut TestApp
     let caret = view.read_with(cx, |view, _| view.model().primary_selection().head());
     open_menu(&view, cx);
     cx.simulate_keystrokes("d d x shift-x shift-d j l ctrl-d");
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(text_of(&view, cx), before);
     let now = view.read_with(cx, |view, _| view.model().primary_selection().head());
     assert_eq!(now, caret, "no motion reached vim either");

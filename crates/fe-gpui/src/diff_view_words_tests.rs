@@ -8,6 +8,7 @@
 
 use fe_buffer::Buffer;
 use fe_config::theme::EditorPalette;
+use fe_test_support::draw_then_park;
 use gpui::{Bounds, Hsla, Pixels, TestAppContext, VisualTestContext};
 
 use super::*;
@@ -35,13 +36,8 @@ fn diff_view<'a>(
         window.focus(&diff.focus_handle(cx), cx);
         diff.update(cx, |diff, cx| diff.set_inline(false, window, cx));
     });
-    draw(cx);
+    draw_then_park(cx);
     (diff, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn side(diff: &Entity<DiffView>, ix: usize, cx: &mut VisualTestContext) -> Entity<EditorView> {
@@ -209,7 +205,7 @@ fn inline_mode(cx: &mut TestAppContext) {
         cx,
     );
     cx.update(|window, cx| diff.update(cx, |diff, cx| diff.set_inline(true, window, cx)));
-    draw(cx);
+    draw_then_park(cx);
     let right = side(&diff, 1, cx);
     let theme = theme(&right, cx);
 

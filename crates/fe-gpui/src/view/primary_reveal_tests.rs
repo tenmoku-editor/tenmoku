@@ -72,11 +72,6 @@ fn ranges(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<(usize, 
     })
 }
 
-fn keys(keys: &str, cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes(keys);
-    cx.run_until_parked();
-}
-
 #[gpui::test]
 fn wrapped_cmd_d_scrolls_to_the_match(cx: &mut TestAppContext) {
     let last = ROWS - 1;
@@ -86,7 +81,7 @@ fn wrapped_cmd_d_scrolls_to_the_match(cx: &mut TestAppContext) {
         assert_eq!(ranges(&view, cx), [(bottom, bottom + 3)], "{key}");
         assert!(!visible_buffer_rows(&view, cx).contains(&0), "{key}");
         assert!(visible_buffer_rows(&view, cx).contains(&last), "{key}");
-        keys(key, cx);
+        cx.simulate_keystrokes(key);
         let expected = if kept {
             vec![(0, 3), (bottom, bottom + 3)]
         } else {
@@ -99,7 +94,7 @@ fn wrapped_cmd_d_scrolls_to_the_match(cx: &mut TestAppContext) {
     // Without a wrap, the view follows down as before.
     let (view, cx) = editor(&file(400), 0, cx);
     assert!(!visible_buffer_rows(&view, cx).contains(&400));
-    keys("cmd-d", cx);
+    cx.simulate_keystrokes("cmd-d");
     let match_start = row_start(&view, 400, cx);
     assert_eq!(ranges(&view, cx), [(0, 3), (match_start, match_start + 3)]);
     assert!(visible_buffer_rows(&view, cx).contains(&400));
@@ -111,7 +106,7 @@ fn cursor_undo_of_only_the_primary_reveals_it(cx: &mut TestAppContext) {
     let (view, cx) = editor(&file(last), last, cx);
     let bottom = row_start(&view, last, cx);
     // cmd-d wraps: two selections, the one on the first row primary.
-    keys("cmd-d", cx);
+    cx.simulate_keystrokes("cmd-d");
     assert!(visible_buffer_rows(&view, cx).contains(&0));
     // The same ranges with the last one primary, which is on screen.
     view.update(cx, |view, cx| {
@@ -123,7 +118,7 @@ fn cursor_undo_of_only_the_primary_reveals_it(cx: &mut TestAppContext) {
     assert!(visible_buffer_rows(&view, cx).contains(&last));
     assert!(!visible_buffer_rows(&view, cx).contains(&0));
     // Cursor Undo changes only the primary, back to the one offscreen.
-    keys("cmd-u", cx);
+    cx.simulate_keystrokes("cmd-u");
     assert_eq!(ranges(&view, cx), [(0, 3), (bottom, bottom + 3)]);
     assert!(visible_buffer_rows(&view, cx).contains(&0));
 }

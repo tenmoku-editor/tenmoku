@@ -10,6 +10,7 @@ use fe_buffer::Buffer;
 use fe_command::{Invocation, Value};
 use fe_display::layout::Rect;
 use fe_editor::{EditorModel, decorations::Tint};
+use fe_test_support::draw_frame;
 use fe_vim::search::{FindQuery, Pattern};
 use gpui::{
     Bounds, ClipboardItem, Entity, EntityInputHandler as _, Focusable as _, Modifiers, MouseButton,
@@ -83,10 +84,6 @@ fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
     cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 #[gpui::test]
 fn read_only_refuses_edits(cx: &mut TestAppContext) {
     const TEXT: &str = "alpha beta\n\tgamma\ndelta\n";
@@ -139,7 +136,7 @@ fn read_only_refuses_edits(cx: &mut TestAppContext) {
     }
 
     // A middle click's paste of the primary selection.
-    draw(cx);
+    draw_frame(cx);
     let middle = view.update(cx, |view, _| {
         let caret = view.layout.as_mut().unwrap().caret_bounds(0).unwrap();
         point(caret.left() + px(1.), caret.center().y)
@@ -318,7 +315,7 @@ fn read_only_vim(cx: &mut TestAppContext) {
     assert_eq!(state(&view, cx), before);
     cx.simulate_keystrokes("l");
     assert_eq!(message(&view, cx), None);
-    draw(cx);
+    draw_frame(cx);
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         let middle = on_row(&view, 0, cx);
@@ -422,7 +419,7 @@ fn painted_blocks(
     view: &Entity<EditorView>,
     cx: &mut VisualTestContext,
 ) -> Vec<element::PaintedBlock> {
-    draw(cx);
+    draw_frame(cx);
     view.read_with(cx, |view, _| view.painted_blocks.clone())
 }
 
@@ -438,7 +435,7 @@ fn filler(above: u32, rows: u32, id: u64) -> HostBlock {
 #[gpui::test]
 fn host_blocks(cx: &mut TestAppContext) {
     let (view, cx) = editor(cx, &rows(12), 0, false);
-    draw(cx);
+    draw_frame(cx);
     let line_height = view.read_with(cx, |view, _| {
         view.layout.as_ref().unwrap().frame.line_height
     });
@@ -528,7 +525,7 @@ fn host_blocks(cx: &mut TestAppContext) {
 #[gpui::test]
 fn scroll_sync_api(cx: &mut TestAppContext) {
     let (view, cx) = editor(cx, &rows(500), 0, false);
-    draw(cx);
+    draw_frame(cx);
     let events = Rc::new(RefCell::new(Vec::new()));
     cx.update(|_, cx| {
         let events = events.clone();
@@ -538,7 +535,7 @@ fn scroll_sync_api(cx: &mut TestAppContext) {
         .detach();
     });
     let taken = |cx: &mut VisualTestContext| {
-        draw(cx);
+        draw_frame(cx);
         cx.run_until_parked();
         events.take()
     };
@@ -656,7 +653,7 @@ fn a_top_in_a_block_keeps_its_place_while_rows_wrap(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| {
         view.set_blocks(vec![filler(2_000, 4, 1)], cx)
     });
-    draw(cx);
+    draw_frame(cx);
     let block_top = |cx: &mut VisualTestContext| {
         view.read_with(cx, |view, _| {
             let display = view.model().display();
@@ -669,7 +666,7 @@ fn a_top_in_a_block_keeps_its_place_while_rows_wrap(cx: &mut TestAppContext) {
     };
     let top = block_top(cx) + 1.5;
     view.update(cx, |view, cx| view.set_scroll_top(top, cx));
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(view.read_with(cx, |view, _| view.scroll_top()), top);
 
     // Widen until no row wraps.
@@ -677,7 +674,7 @@ fn a_top_in_a_block_keeps_its_place_while_rows_wrap(cx: &mut TestAppContext) {
     cx.simulate_resize(gpui::size(px(8_000.), height));
     cx.run_until_parked();
     wrap_through(&view, cx);
-    draw(cx);
+    draw_frame(cx);
     let top = view.read_with(cx, |view, _| view.scroll_top());
     assert_eq!(top, block_top(cx) + 1.5);
     assert_eq!(block_top(cx), 2_000.);
@@ -747,7 +744,7 @@ fn wide_host_lines_scroll(cx: &mut TestAppContext) {
         view.autoscroll = false;
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(scroll_x(cx), 1_000.);
 }
 
@@ -851,7 +848,7 @@ fn replace_mode_composition_caret(cx: &mut TestAppContext) {
         ime(&view, cx, |view, window, cx| {
             view.replace_and_mark_text_in_range(None, "かな", Some(selected), window, cx)
         });
-        draw(cx);
+        draw_frame(cx);
         view.update(cx, |view, _| {
             assert_eq!(view.painted_carets.len(), 1);
             let caret = view.painted_carets[0];

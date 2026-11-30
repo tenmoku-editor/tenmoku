@@ -5,6 +5,7 @@
 use fe_buffer::Buffer;
 use fe_display::minimap::{MinimapOptions, MinimapShowSlider};
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{
     Bounds, Entity, Focusable as _, Hsla, Modifiers, MouseExitEvent, Pixels, Point, TestAppContext,
     VisualTestContext, point, px, size,
@@ -46,13 +47,8 @@ fn editor_with<'a>(
     });
     cx.simulate_resize(size(px(800.), px(400.)));
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn set_minimap(
@@ -61,7 +57,7 @@ fn set_minimap(
     cx: &mut VisualTestContext,
 ) {
     view.update(cx, |view, cx| view.set_minimap(options, cx));
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn painted(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Option<Painted> {
@@ -83,7 +79,7 @@ fn scroll_to(view: &Entity<EditorView>, row: u32, cx: &mut VisualTestContext) {
         view.autoscroll = false;
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 /// The y the minimap draws display row `row` at, in the window.
@@ -100,7 +96,7 @@ fn the_text_area_and_soft_wrap_narrow_by_the_minimap(cx: &mut TestAppContext) {
     let (view, cx) = editor(&"word ".repeat(400), true, cx);
     // Wide enough for all its columns.
     cx.simulate_resize(size(px(1400.), px(400.)));
-    draw(cx);
+    park_then_draw(cx);
     let shown = |cx: &mut VisualTestContext| {
         view.read_with(cx, |view, _| {
             let frame = &view.layout.as_ref().expect("drawn").frame;
@@ -139,7 +135,7 @@ fn a_narrow_editor_hides_the_minimap(cx: &mut TestAppContext) {
     assert!(painted(&view, cx).is_some());
     // Too narrow for 2 of its columns beside the text's.
     cx.simulate_resize(size(px(12.), px(400.)));
-    draw(cx);
+    park_then_draw(cx);
     assert!(painted(&view, cx).is_none());
     let width = view.read_with(cx, |view, _| {
         view.layout.as_ref().expect("drawn").frame.width
@@ -147,7 +143,7 @@ fn a_narrow_editor_hides_the_minimap(cx: &mut TestAppContext) {
     assert_eq!(width, 12.);
     // Somewhat narrow, it shrinks to the text's columns.
     cx.simulate_resize(size(px(300.), px(400.)));
-    draw(cx);
+    park_then_draw(cx);
     let minimap = painted(&view, cx).expect("shown");
     assert!(minimap.bounds.size.width < px(120.), "{:?}", minimap.bounds);
 }
@@ -191,7 +187,7 @@ fn runs_paint_in_the_texts_colours_over_the_background_at_their_display_rows(
         view.model.fold_rows(0..=3);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     let minimap = painted(&view, cx).expect("shown");
     let ys: Vec<_> = (minimap.runs.iter())
         .map(|(bounds, _)| bounds.top() - top)
@@ -255,7 +251,7 @@ fn the_slider_covers_the_visible_rows_at_the_top_middle_and_end(cx: &mut TestApp
 /// Moves the pointer to `position` and draws.
 fn move_to(position: Point<Pixels>, cx: &mut VisualTestContext) {
     cx.simulate_mouse_move(position, None, Modifiers::none());
-    draw(cx);
+    park_then_draw(cx);
 }
 
 #[gpui::test]
@@ -286,7 +282,7 @@ fn the_slider_shows_on_hover_with_mouseover_and_always_with_always(cx: &mut Test
         pressed_button: None,
         modifiers: Modifiers::none(),
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(slider(cx), None, "the pointer left the window");
 
     let always = MinimapOptions {
@@ -314,7 +310,7 @@ fn a_diff_views_editors_show_no_minimap(cx: &mut TestAppContext) {
             cx,
         )
     });
-    draw(cx);
+    park_then_draw(cx);
     let sides = diff.read_with(cx, |diff, _| [diff.left().clone(), diff.right().clone()]);
     for side in sides {
         assert_eq!(side.read_with(cx, |view, _| view.minimap()), None);
@@ -353,7 +349,7 @@ fn with_lens_rows_the_slider_covers_only_the_text_rows_shown(cx: &mut TestAppCon
         view.add_lens_provider(std::rc::Rc::new(std::cell::RefCell::new(EveryRow)));
         view.set_minimap(Some(always), cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     scroll_to(&view, 101, cx);
     let (shown, first, screen_rows, slider_rows) = view.read_with(cx, |view, _| {
         let layout = view.layout.as_ref().expect("drawn");

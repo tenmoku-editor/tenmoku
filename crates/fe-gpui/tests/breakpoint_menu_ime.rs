@@ -10,6 +10,7 @@ use std::{cell::RefCell, rc::Rc};
 use fe_buffer::{Buffer, ResolvedSelection};
 use fe_editor::EditorModel;
 use fe_gpui::{BreakpointHandlers, BreakpointMenuItem, DrawnGutter, EditorTheme, EditorView};
+use fe_test_support::draw_then_park;
 use gpui::{
     Context, Entity, EntityInputHandler as _, Focusable as _, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point, TestAppContext, VisualTestContext,
@@ -47,13 +48,8 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContex
         window.focus(&view.focus_handle(cx), cx);
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn drawn(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> DrawnGutter {
@@ -101,7 +97,7 @@ fn host_with_menu(
     view.update(cx, |view, cx| {
         view.set_breakpoint_handlers(Some(handlers), cx)
     });
-    draw(cx);
+    draw_then_park(cx);
     chosen
 }
 
@@ -111,7 +107,7 @@ fn open_menu(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
     cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
     cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     assert!(view.read_with(cx, |view, _| view.breakpoint_menu().is_some()));
 }
 
@@ -140,7 +136,7 @@ fn mac_key(view: &Entity<EditorView>, key: &str, cx: &mut VisualTestContext) {
     let Some(range) = composing else {
         cx.simulate_keystrokes(key);
         cx.run_until_parked();
-        draw(cx);
+        draw_then_park(cx);
         return;
     };
     view.update_in(cx, |view, window, cx| match key {
@@ -154,7 +150,7 @@ fn mac_key(view: &Entity<EditorView>, key: &str, cx: &mut VisualTestContext) {
         _ => {}
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
 }
 
 #[gpui::test]
@@ -167,7 +163,7 @@ fn opening_the_breakpoint_menu_mid_composition_settles_it_and_the_menu_gets_the_
     view.update_in(cx, |view, window, cx| {
         view.replace_and_mark_text_in_range(None, "にほ", None, window, cx)
     });
-    draw(cx);
+    draw_then_park(cx);
     assert!(marked(&view, cx).is_some());
 
     open_menu(&view, cx);
@@ -190,7 +186,7 @@ fn opening_the_breakpoint_menu_mid_composition_settles_it_and_the_menu_gets_the_
         view.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
         view.replace_text_in_range(None, "日本", window, cx)
     });
-    draw(cx);
+    draw_then_park(cx);
     assert!(text_of(&view, cx).contains("日本"));
 }
 
@@ -242,7 +238,7 @@ fn input_method_calls_before_the_first_frame_do_nothing(cx: &mut TestAppContext)
     assert!(open);
     assert_eq!(text, before);
     assert_eq!(marked, None);
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(text_of(&view, cx), before);
 }
 
@@ -253,7 +249,7 @@ fn replacing_the_handlers_closes_the_open_menu(cx: &mut TestAppContext) {
     let old = host_with_menu(&view, cx);
     open_menu(&view, cx);
     let new = host_with_menu(&view, cx);
-    draw(cx);
+    draw_then_park(cx);
     assert!(view.read_with(cx, |view, _| view.breakpoint_menu().is_none()));
     assert!(focused(&view, cx));
     view.update_in(cx, |view, window, cx| {

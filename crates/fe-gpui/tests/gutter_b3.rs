@@ -15,6 +15,7 @@ use fe_editor::{
     decorations::{Decoration, DecorationKind, DecorationProvider, GutterMark, Tint, overlaps},
 };
 use fe_gpui::{ChevronKind, DrawnGutter, EditorTheme, EditorView, GutterAnnotations};
+use fe_test_support::draw_then_park;
 use gpui::{
     Bounds, Entity, Focusable as _, Modifiers, Pixels, Point, TestAppContext, VisualTestContext,
     point, px,
@@ -75,17 +76,12 @@ fn editor_set_up<'a>(
         view.syntax().and_then(fe_syntax::Syntax::tree).is_some()
     });
     assert!(parsed);
-    draw(cx);
+    draw_then_park(cx);
     (view, cx)
 }
 
 fn editor(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContext) {
     editor_with(TEXT, 13., Vec::new(), cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn drawn(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> DrawnGutter {
@@ -113,7 +109,7 @@ fn fold_column_at(
 fn move_to(position: Point<Pixels>, cx: &mut VisualTestContext) {
     cx.simulate_mouse_move(position, None, Modifiers::none());
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
 }
 
 /// The chevrons drawn, as `(row, kind, hovered)`.
@@ -190,7 +186,7 @@ fn the_code_does_not_move_when_the_pointer_enters_or_a_fold_toggles(cx: &mut Tes
     for _ in 0..2 {
         let at = fold_column_at(&view, 0, cx);
         cx.simulate_click(at, Modifiers::none());
-        draw(cx);
+        draw_then_park(cx);
         assert_eq!(drawn(&view, cx).text_left, text_left);
         assert_eq!(row_bounds(&view, 6, cx).left(), code);
     }
@@ -232,7 +228,7 @@ fn chevrons_show_only_while_the_pointer_is_in_the_gutter(cx: &mut TestAppContext
         view.model_mut().fold_rows(6..=7);
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(chevrons(&view, cx), [(6, ChevronKind::Folded, false)]);
     move_to(point(drawn.columns[1].center().x, y), cx);
     assert_eq!(
@@ -345,7 +341,7 @@ fn agent_lines_draw_a_dotted_agent_lane(cx: &mut TestAppContext) {
         };
         view.set_gutter_annotations_with_agent_lane(annotations, vec![rows], cx);
     });
-    draw(cx);
+    draw_then_park(cx);
     let after = drawn(&view, cx);
     let drawn = &after;
     // No annotation column: the gutter didn't move.
@@ -376,7 +372,7 @@ fn agent_lines_draw_a_dotted_agent_lane(cx: &mut TestAppContext) {
 
     // Taking the column away takes the lane.
     view.update(cx, |view, cx| view.set_gutter_annotations(None, cx));
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(self::drawn(&view, cx).agent_dots, []);
 }
 
@@ -412,7 +408,7 @@ fn indent_guides_stay_in_leading_whitespace_every_4_columns_the_caret_s_brighter
         view.model_mut().set_cursor(at);
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     let drawn = drawn(&view, cx);
     let space = (row_bounds(&view, 1, cx).left(), {
         let offset = view.read_with(cx, |view, _| view.model().text().row_start(1) + 4);
@@ -462,7 +458,7 @@ fn the_closing_row_is_the_fold_s_own_terminator(cx: &mut TestAppContext) {
         view.set_fold_ranges(Some(std::iter::once(4..=6).collect()));
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     move_to(fold_column_at(&view, 0, cx), cx);
     move_to(fold_column_at(&view, 4, cx), cx);
     assert_eq!(closing_rows(&view, cx), [6], "the server's range");

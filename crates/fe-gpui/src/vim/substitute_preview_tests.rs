@@ -7,6 +7,7 @@ use fe_buffer::Buffer;
 use fe_command::Invocation;
 use fe_editor::EditorModel;
 use fe_editor::decorations::{Decoration, DecorationKind};
+use fe_test_support::park_then_draw;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
 use super::*;
@@ -34,13 +35,8 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContex
     });
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
     cx.update(|_, cx| set_vim_enabled(cx, true));
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn run(command: &str, text: &str, cx: &mut VisualTestContext) {
@@ -48,12 +44,12 @@ fn run(command: &str, text: &str, cx: &mut VisualTestContext) {
         .unwrap()
         .args(serde_json::json!({ "text": text }));
     cx.update(|window, cx| window.dispatch_action(Box::new(RunCommand(invocation)), cx));
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn preview(view: &Entity<EditorView>, line: &str, cx: &mut VisualTestContext) {
     view.update(cx, |view, cx| view.preview_substitute(line, cx));
-    draw(cx);
+    park_then_draw(cx);
 }
 
 /// The highlighted ranges, the rows' text after their ends, the text, the
@@ -107,7 +103,7 @@ fn preview_follows_typing_and_restores(cx: &mut TestAppContext) {
     assert_eq!(before.3, 0.);
 
     cx.simulate_keystrokes(":");
-    draw(cx);
+    park_then_draw(cx);
     // Typed a key at a time: nothing until the pattern's delimiter closes.
     for typed in ["%", "%s", "%s/", "%s/a"] {
         preview(&view, typed, cx);
@@ -152,7 +148,7 @@ fn preview_follows_typing_and_restores(cx: &mut TestAppContext) {
 
     // Enter runs the real :s, no preview left over.
     cx.simulate_keystrokes(":");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "%s/a/b/", cx);
     assert_eq!(shown(&view, cx).0.len(), 3);
     run("vim.command_line_submit", "%s/a/b/", cx);
@@ -167,7 +163,7 @@ fn preview_follows_typing_and_restores(cx: &mut TestAppContext) {
 
     // A line that isn't a :s previews nothing.
     cx.simulate_keystrokes(":");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "%d", cx);
     assert!(shown(&view, cx).0.is_empty());
     run("vim.command_line_cancel", "", cx);
@@ -175,7 +171,7 @@ fn preview_follows_typing_and_restores(cx: &mut TestAppContext) {
     // 'inccommand' off: nothing.
     cx.update(|_, cx| set_vim_inccommand(cx, false));
     cx.simulate_keystrokes(":");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "%s/b/c/", cx);
     assert!(shown(&view, cx).0.is_empty());
     cx.update(|_, cx| set_vim_inccommand(cx, true));
@@ -194,7 +190,7 @@ fn a_preview_comes_down_when_the_buffer_changes_or_the_setting_goes_off(cx: &mut
     // An edit from elsewhere (another view of the buffer, a server): the
     // decorations of the text before go, nothing else.
     cx.simulate_keystrokes(":");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "%s/a/b/", cx);
     assert_eq!(shown(&view, cx).0.len(), 3);
     view.update(cx, |view, _| {
@@ -202,7 +198,7 @@ fn a_preview_comes_down_when_the_buffer_changes_or_the_setting_goes_off(cx: &mut
             .buffer_mut()
             .edit([(0..1, "R")], fe_buffer::Origin::Lsp);
     });
-    draw(cx);
+    park_then_draw(cx);
     let (highlights, after, ..) = shown(&view, cx);
     assert_eq!((highlights, after), (vec![], vec![]));
     // The line's next edit previews afresh.
@@ -213,11 +209,11 @@ fn a_preview_comes_down_when_the_buffer_changes_or_the_setting_goes_off(cx: &mut
     // 'inccommand' going off takes down a preview at once, putting back the
     // view it revealed a match in.
     cx.simulate_keystrokes(":");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "%s/far/near/", cx);
     assert!(shown(&view, cx).3 > 300.);
     cx.update(|_, cx| set_vim_inccommand(cx, false));
-    draw(cx);
+    park_then_draw(cx);
     let (highlights, after, _, top, _) = shown(&view, cx);
     assert_eq!((highlights, after, top), (vec![], vec![], before.3));
     cx.update(|_, cx| set_vim_inccommand(cx, true));
@@ -229,7 +225,7 @@ fn a_match_of_line_breaks_alone_paints_at_its_row_end(cx: &mut TestAppContext) {
     let _unhurried = unhurried();
     let (view, cx) = editor(cx);
     cx.simulate_keystrokes(":");
-    draw(cx);
+    park_then_draw(cx);
     // `r0`'s line break, joining it to `r1`.
     preview(&view, r"1s/\n//", cx);
     let (highlights, after, ..) = shown(&view, cx);
@@ -262,13 +258,13 @@ fn a_buffer_change_takes_down_the_whole_preview(cx: &mut TestAppContext) {
         })
     };
     view.update(cx, |view, _| view.model.fold_rows(390..=420));
-    draw(cx);
+    park_then_draw(cx);
     let before = shown(&view, cx);
     assert_eq!(folds(&view, cx), [(390, 420)]);
 
     // The distant folded match is revealed, its fold opened.
     cx.simulate_keystrokes(":");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "%s/far/near/", cx);
     assert!(shown(&view, cx).3 > 300.);
     assert_eq!(folds(&view, cx), []);
@@ -279,7 +275,7 @@ fn a_buffer_change_takes_down_the_whole_preview(cx: &mut TestAppContext) {
             .buffer_mut()
             .edit([(0..1, "R")], fe_buffer::Origin::Lsp);
     });
-    draw(cx);
+    park_then_draw(cx);
     let (highlights, after, _, top, caret) = shown(&view, cx);
     assert_eq!(
         (highlights, after, top, caret),
@@ -288,7 +284,7 @@ fn a_buffer_change_takes_down_the_whole_preview(cx: &mut TestAppContext) {
     assert_eq!(folds(&view, cx), [(390, 420)]);
     // 'inccommand' going off then leaves it so.
     cx.update(|_, cx| set_vim_inccommand(cx, false));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(shown(&view, cx).3, before.3);
     assert_eq!(folds(&view, cx), [(390, 420)]);
     cx.update(|_, cx| set_vim_inccommand(cx, true));

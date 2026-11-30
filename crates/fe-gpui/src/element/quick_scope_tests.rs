@@ -4,6 +4,7 @@
 
 use fe_buffer::Buffer;
 use fe_editor::EditorModel;
+use fe_test_support::draw_frame;
 use fe_text::Bias;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext, px, size};
 
@@ -29,18 +30,8 @@ fn editor<'a>(
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
     cx.update(|_, cx| set_vim_enabled(cx, true));
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
-/// Types `keys`. No explicit draw: a key has to ask for the frame itself.
-fn press(keys: &str, cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes(keys);
-    cx.run_until_parked();
 }
 
 fn set(mode: VimQuickScope, cx: &mut VisualTestContext) {
@@ -111,28 +102,28 @@ fn marks_follow_the_mode(cx: &mut TestAppContext) {
 
     // on_keys is the default: nothing until a find waits.
     assert_eq!(targets(&view, cx), []);
-    press("f", cx);
+    cx.simulate_keystrokes("f");
     assert_eq!(targets(&view, cx), forward);
-    press("escape", cx);
+    cx.simulate_keystrokes("escape");
     assert_eq!(targets(&view, cx), []);
-    press("shift-f", cx);
+    cx.simulate_keystrokes("shift-f");
     assert_eq!(targets(&view, cx), backward);
-    press("escape", cx);
-    press("t", cx);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("t");
     assert_eq!(targets(&view, cx), forward);
-    press("escape", cx);
-    press("shift-t", cx);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("shift-t");
     assert_eq!(targets(&view, cx), backward);
-    press("escape", cx);
+    cx.simulate_keystrokes("escape");
     // After an operator too.
-    press("d f", cx);
+    cx.simulate_keystrokes("d f");
     assert_eq!(targets(&view, cx), forward);
-    press("escape", cx);
+    cx.simulate_keystrokes("escape");
 
     // Gone once the char is typed: the caret is on `q`.
-    press("f q", cx);
+    cx.simulate_keystrokes("f q");
     assert_eq!(targets(&view, cx), []);
-    press("0 w w", cx);
+    cx.simulate_keystrokes("0 w w");
     assert_eq!(
         view.read_with(cx, |view, _| view.model().primary_selection().head()),
         8
@@ -143,44 +134,44 @@ fn marks_follow_the_mode(cx: &mut TestAppContext) {
     let marked = targets(&view, cx);
     assert_eq!(marked, both);
     assert!(marked.iter().any(|&(_, primary)| primary));
-    press("f", cx);
+    cx.simulate_keystrokes("f");
     assert_eq!(targets(&view, cx), forward);
-    press("escape", cx);
-    press("shift-f", cx);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("shift-f");
     assert_eq!(targets(&view, cx), backward);
-    press("escape", cx);
+    cx.simulate_keystrokes("escape");
 
     // In a visual mode, from the vim cursor, not the selection's head.
-    press("v", cx);
+    cx.simulate_keystrokes("v");
     assert_eq!(targets(&view, cx), both);
-    press("escape", cx);
-    press("shift-v", cx);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("shift-v");
     assert_eq!(targets(&view, cx), both);
-    press("escape", cx);
+    cx.simulate_keystrokes("escape");
 
     // Insert and replace mode: none, even with always.
-    press("i", cx);
+    cx.simulate_keystrokes("i");
     assert_eq!(targets(&view, cx), []);
-    press("escape", cx);
-    press("shift-r", cx);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("shift-r");
     assert_eq!(targets(&view, cx), []);
-    press("escape", cx);
-    press("l", cx);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("l");
     assert!(!targets(&view, cx).is_empty());
 
     // off: none, even while a find waits.
     set(VimQuickScope::Off, cx);
     assert_eq!(targets(&view, cx), []);
-    press("f", cx);
+    cx.simulate_keystrokes("f");
     assert_eq!(targets(&view, cx), []);
-    press("escape", cx);
+    cx.simulate_keystrokes("escape");
 
     // Vim off: none.
     set(VimQuickScope::Always, cx);
     assert!(!targets(&view, cx).is_empty());
     cx.update(|_, cx| set_vim_enabled(cx, false));
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(targets(&view, cx), []);
 }
 
@@ -210,7 +201,7 @@ fn the_visual_caret_is_the_vim_cursor(cx: &mut TestAppContext) {
     // `b` would be counted as a target on the backward side.
     let (view, cx) = editor(ROW, caret_at(8), cx);
     set(VimQuickScope::Always, cx);
-    press("v", cx);
+    cx.simulate_keystrokes("v");
     assert_eq!(
         view.read_with(cx, |view, _| view.model().primary_selection().head()),
         9
@@ -249,7 +240,7 @@ fn a_wrapped_row_s_targets_land_on_their_display_rows(cx: &mut TestAppContext) {
     let (view, cx) = editor(&text, |model| model.set_soft_wrap(true), cx);
     cx.simulate_resize(size(px(400.), px(400.)));
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     set(VimQuickScope::Always, cx);
     let marks = marks(&view, cx);
     let rows = view.read_with(cx, |view, _| {
@@ -314,7 +305,7 @@ fn a_row_scrolled_off_has_none(cx: &mut TestAppContext) {
         view.scroll.y = px(line_height * 100.);
         view.autoscroll = false;
     });
-    draw(cx);
+    draw_frame(cx);
     assert_eq!(targets(&view, cx), []);
 }
 
@@ -348,7 +339,7 @@ fn a_target_scrolled_off_to_the_side_has_none(cx: &mut TestAppContext) {
         view.scroll.x = px(past_first);
         view.autoscroll = false;
     });
-    draw(cx);
+    draw_frame(cx);
     let scrolled = targets(&view, cx);
     assert!(!scrolled.is_empty());
     assert!(!scrolled.contains(&first), "{scrolled:?}");
@@ -363,7 +354,7 @@ fn a_pending_jump_takes_the_row(cx: &mut TestAppContext) {
     let (view, cx) = editor(ROW, caret_at(8), cx);
     set(VimQuickScope::Always, cx);
     assert!(!targets(&view, cx).is_empty());
-    press("g s", cx);
+    cx.simulate_keystrokes("g s");
     assert!(view.read_with(cx, |view, _| view.layout.as_ref().unwrap().jump.is_some()));
     assert_eq!(targets(&view, cx), []);
 }
@@ -372,7 +363,7 @@ fn a_pending_jump_takes_the_row(cx: &mut TestAppContext) {
 fn an_open_command_line_has_none(cx: &mut TestAppContext) {
     let (view, cx) = editor(ROW, caret_at(8), cx);
     set(VimQuickScope::Always, cx);
-    press("/", cx);
+    cx.simulate_keystrokes("/");
     assert_eq!(
         view.read_with(cx, |view, _| view.vim_mode()),
         Some("cmdline")

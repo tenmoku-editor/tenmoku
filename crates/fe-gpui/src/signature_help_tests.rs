@@ -145,11 +145,6 @@ fn input(text: &str, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-fn keys(keys: &str, cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes(keys);
-    cx.run_until_parked();
-}
-
 /// The caret's bounds in the last frame.
 fn caret(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Bounds<Pixels> {
     view.update(cx, |view, _| {
@@ -186,9 +181,9 @@ fn trigger_retrigger_and_hide(cx: &mut TestAppContext) {
     assert_eq!(bold(&view, cx).as_deref(), Some("b: i32"));
     assert_eq!(painted(&view, cx).unwrap().documentation, ["Adds them."]);
     // So does moving the caret within its rows.
-    keys("left", cx);
+    cx.simulate_keystrokes("left");
     assert_eq!(calls(&provider)[3], (at + 2, ContentChange, true, true));
-    keys("right", cx);
+    cx.simulate_keystrokes("right");
 
     // `)` past the call: the provider has nothing, which hides it, and
     // typing on asks no more.
@@ -207,7 +202,7 @@ fn trigger_retrigger_and_hide(cx: &mut TestAppContext) {
     *provider.reply.borrow_mut() = help(vec![add(0)], 0);
     input("(", cx);
     assert!(painted(&view, cx).is_some());
-    keys("escape", cx);
+    cx.simulate_keystrokes("escape");
     assert_eq!(painted(&view, cx), None);
     input("x", cx);
     assert_eq!(calls(&provider).len(), asked + 1);
@@ -215,14 +210,14 @@ fn trigger_retrigger_and_hide(cx: &mut TestAppContext) {
     // So does moving off the rows it was asked on, and a selection.
     input("(", cx);
     assert!(painted(&view, cx).is_some());
-    keys("down", cx);
+    cx.simulate_keystrokes("down");
     assert_eq!(painted(&view, cx), None);
-    keys("up", cx);
+    cx.simulate_keystrokes("up");
     input("(", cx);
     assert!(painted(&view, cx).is_some());
-    keys("shift-left", cx);
+    cx.simulate_keystrokes("shift-left");
     assert_eq!(painted(&view, cx), None);
-    keys("right", cx);
+    cx.simulate_keystrokes("right");
     // A selection that leaves the caret where it was, too.
     input("(", cx);
     assert!(painted(&view, cx).is_some());
@@ -237,7 +232,7 @@ fn trigger_retrigger_and_hide(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(painted(&view, cx), None);
-    keys("right", cx);
+    cx.simulate_keystrokes("right");
 
     // Losing focus hides it, with no input after to draw again.
     input("(", cx);
@@ -310,7 +305,7 @@ fn complete_at(
     completions: Completions,
     cx: &mut VisualTestContext,
 ) {
-    keys("escape", cx);
+    cx.simulate_keystrokes("escape");
     view.update(cx, |view, cx| {
         view.set_completion_provider(Some(Rc::new(completions)));
         view.select_and_reveal(offset..offset, cx);
@@ -367,7 +362,7 @@ fn popover_placement(cx: &mut TestAppContext) {
     );
 
     // On the first visible row, below it.
-    keys("escape", cx);
+    cx.simulate_keystrokes("escape");
     let first = row_end(&text, 0);
     view.update(cx, |view, cx| view.select_and_reveal(first..first, cx));
     cx.run_until_parked();
@@ -411,7 +406,7 @@ fn popover_placement(cx: &mut TestAppContext) {
     long.label = format!("add(a: i32, b: i32{})", ", more: i32".repeat(20));
     *provider.reply.borrow_mut() = help(vec![long], 0);
     input("(", cx);
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     let (menu_at, menu_above) = menu(&view, cx);
     assert!(menu_above);
     let shown = assert_clear(&view, height, cx).expect("the help shows");
@@ -431,7 +426,7 @@ fn popover_placement(cx: &mut TestAppContext) {
     );
     *provider.reply.borrow_mut() = help(vec![add(0)], 0);
     input("(", cx);
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     cx.executor().advance_clock(Duration::from_millis(10));
     cx.run_until_parked();
     assert!(view.read_with(cx, |view, _| {
@@ -446,7 +441,7 @@ fn popover_placement(cx: &mut TestAppContext) {
     let height = resize(&view, 15., cx) * 15.;
     complete_at(&view, first, Completions::new(12, None), cx);
     input("(", cx);
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     let (_, menu_above) = menu(&view, cx);
     assert!(!menu_above);
     // Cut from the label's row and the docs' two to fit.
@@ -457,7 +452,7 @@ fn popover_placement(cx: &mut TestAppContext) {
     let low = row_end(&text, 14);
     complete_at(&view, low, Completions::new(12, None), cx);
     input("(", cx);
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     let (_, menu_above) = menu(&view, cx);
     assert!(menu_above);
     assert_clear(&view, height, cx);
@@ -488,7 +483,7 @@ fn popover_placement(cx: &mut TestAppContext) {
         view.run_command(show, None, cx)
     });
     cx.run_until_parked();
-    keys("ctrl-space", cx);
+    cx.simulate_keystrokes("ctrl-space");
     let (word, caret_at) = view.update(cx, |view, _| {
         let layout = view.layout.as_mut().unwrap();
         let word = layout.caret_bounds("add(".len()).unwrap();
@@ -511,7 +506,7 @@ fn vim_insert_only(cx: &mut TestAppContext) {
     let mode = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.vim_mode());
 
     // In normal mode, `(` is vim's: nothing is asked.
-    keys("(", cx);
+    cx.simulate_keystrokes("(");
     assert_eq!(calls(&provider), []);
     view.update(cx, |view, cx| view.select_and_reveal(at..at, cx));
     view.update(cx, |view, cx| {
@@ -521,30 +516,30 @@ fn vim_insert_only(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(calls(&provider), []);
     // Nor in replace mode.
-    keys("l R (", cx);
+    cx.simulate_keystrokes("l R (");
     assert_eq!(mode(cx), Some("replace"));
     assert_eq!(calls(&provider), []);
-    keys("escape u", cx);
+    cx.simulate_keystrokes("escape u");
     view.update(cx, |view, cx| view.select_and_reveal(at..at, cx));
     cx.run_until_parked();
 
     // In insert mode, typing it asks; leaving insert mode hides it.
-    keys("a", cx);
+    cx.simulate_keystrokes("a");
     assert_eq!(mode(cx), Some("insert"));
-    keys("(", cx);
+    cx.simulate_keystrokes("(");
     assert_eq!(
         calls(&provider),
         [(at + 2, SignatureTrigger::Character('('), false, false)]
     );
     assert!(painted(&view, cx).is_some());
-    keys("ctrl-[", cx);
+    cx.simulate_keystrokes("ctrl-[");
     assert_eq!(mode(cx), Some("normal"));
     assert_eq!(painted(&view, cx), None);
     assert_eq!(calls(&provider).len(), 1);
 
     // Turning vim on hides help shown, and drops an answer awaited.
     cx.update(|_, cx| set_vim_enabled(cx, false));
-    keys("end (", cx);
+    cx.simulate_keystrokes("end (");
     assert!(painted(&view, cx).is_some());
     cx.update(|_, cx| set_vim_enabled(cx, true));
     cx.run_until_parked();
@@ -552,7 +547,7 @@ fn vim_insert_only(cx: &mut TestAppContext) {
     cx.update(|_, cx| set_vim_enabled(cx, false));
     let delay = Duration::from_millis(100);
     *provider.delay.borrow_mut() = delay;
-    keys("(", cx);
+    cx.simulate_keystrokes("(");
     cx.update(|_, cx| set_vim_enabled(cx, true));
     cx.executor().advance_clock(delay);
     cx.run_until_parked();

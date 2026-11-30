@@ -7,6 +7,7 @@ use fe_buffer::{Buffer, BufferSnapshot};
 use fe_command::Invocation;
 use fe_display::layout::MAX_SHAPED_ROW_BYTES;
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{
     Entity, Focusable as _, Modifiers, MouseExitEvent, SharedString, TestAppContext,
     VisualTestContext, px, size,
@@ -35,11 +36,6 @@ impl LensProvider for Titled {
     }
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 /// An 800×400 editor on `text` with a lens of `titles` over its `target` row.
 fn editor<'a>(
     text: String,
@@ -59,7 +55,7 @@ fn editor<'a>(
     });
     cx.simulate_resize(size(px(800.), px(400.)));
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
 }
 
@@ -104,7 +100,7 @@ fn an_underline_goes_when_the_pointer_leaves_the_window(cx: &mut TestAppContext)
     let (view, cx) = editor(text, &["3 references", "Run"], cx);
     let first = lens_rows(&view, cx)[0].items[0].1;
     cx.simulate_mouse_move(first.center(), None, Modifiers::none());
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(lens_rows(&view, cx)[0].underlined, [true, false]);
 
     cx.simulate_event(MouseExitEvent {
@@ -112,6 +108,6 @@ fn an_underline_goes_when_the_pointer_leaves_the_window(cx: &mut TestAppContext)
         pressed_button: None,
         modifiers: Modifiers::none(),
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(lens_rows(&view, cx)[0].underlined, [false, false]);
 }

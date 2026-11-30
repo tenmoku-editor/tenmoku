@@ -5,6 +5,7 @@
 use fe_buffer::Buffer;
 use fe_command::Invocation;
 use fe_editor::EditorModel;
+use fe_test_support::draw_then_park;
 use gpui::{Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
 
 use super::sanitize;
@@ -28,13 +29,8 @@ fn editor<'a>(
     });
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn set(view: &Entity<EditorView>, cx: &mut VisualTestContext, ranges: Option<Vec<(u32, u32)>>) {
@@ -42,7 +38,7 @@ fn set(view: &Entity<EditorView>, cx: &mut VisualTestContext, ranges: Option<Vec
         view.set_fold_ranges(ranges.map(|r| r.into_iter().map(|(a, b)| a..=b).collect()));
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
 }
 
 fn run(view: &Entity<EditorView>, cx: &mut VisualTestContext, command: &str) {
@@ -51,7 +47,7 @@ fn run(view: &Entity<EditorView>, cx: &mut VisualTestContext, command: &str) {
         assert!(view.focus_handle(cx).is_focused(window));
         window.dispatch_action(Box::new(RunCommand(invocation)), cx);
     });
-    draw(cx);
+    draw_then_park(cx);
 }
 
 /// The rows with a chevron in the last frame.
@@ -140,7 +136,7 @@ fn ranges_follow_edits_above_them(cx: &mut TestAppContext) {
         view.model_mut().set_cursor(0);
         view.model_mut().insert("// a\n// b\n");
     });
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(chevrons(&view, cx), [3, 6]);
     run(&view, cx, "editor.fold_all");
     assert_eq!(folds(&view, cx), [(3, 5), (6, 8)]);
@@ -155,7 +151,7 @@ fn ranges_follow_edits_above_them(cx: &mut TestAppContext) {
         model.select_range(from..to, false);
         model.insert("x");
     });
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(chevrons(&view, cx), [3]);
 }
 

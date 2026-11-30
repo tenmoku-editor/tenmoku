@@ -3,6 +3,7 @@
 use fe_buffer::Buffer;
 use fe_editor::EditorModel;
 use fe_gpui::{EditorSettings, EditorTheme, EditorView};
+use fe_test_support::draw_frame;
 use gpui::{Entity, Hsla, TestAppContext, VisualTestContext};
 
 /// An editor on `text` as a Rust file, parsed and drawn, bracket pairs
@@ -23,13 +24,9 @@ fn editor<'a>(
         EditorView::new(model, EditorTheme::from_settings(&settings, cx), cx)
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_frame(cx);
     assert!(view.read_with(cx, |view, _| view.syntax().is_some()));
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 /// The colour each of `offsets` was drawn in.
@@ -90,7 +87,7 @@ fn on_until_the_setting_turns_it_off(cx: &mut TestAppContext) {
         };
         view.apply_settings(&settings, cx);
     });
-    draw(cx);
+    draw_frame(cx);
     let [one, two, ..] = colors;
     assert_eq!(drawn_at(&view, text, "g(", cx), two);
     assert_eq!(drawn_at(&view, text, "{", cx), one);

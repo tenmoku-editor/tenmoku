@@ -7,6 +7,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 use fe_buffer::{Buffer, Origin, ResolvedSelection};
 use fe_command::{Invocation, Source};
 use fe_editor::EditorModel;
+use fe_test_support::draw_then_park;
 use gpui::{
     AppContext as _, Context, Entity, EntityInputHandler as _, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
@@ -96,13 +97,8 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContex
         window.focus(&view.focus_handle(cx), cx);
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     (view, cx, seen)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn item(title: &'static str, command: &str, enabled: bool) -> Option<EditorMenuItem> {
@@ -200,7 +196,7 @@ fn right_press_then(
 /// A right click at `offset`, drawn after.
 fn right_click(view: &Entity<EditorView>, offset: usize, cx: &mut VisualTestContext) {
     right_press(view, offset, cx);
-    draw(cx);
+    draw_then_park(cx);
 }
 
 /// The open menu's titles, `None` for a separator.
@@ -240,7 +236,7 @@ fn set_selections(
         view.model_mut().set_selections(selections);
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
 }
 
 fn text_of(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
@@ -346,7 +342,7 @@ fn the_line_number_column_keeps_the_breakpoint_menu(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| {
         view.set_breakpoint_handlers(Some(handlers), cx)
     });
-    draw(cx);
+    draw_then_park(cx);
     let breakpoint_menu = |view: &Entity<EditorView>, cx: &mut VisualTestContext| {
         view.read_with(cx, |view, _| view.breakpoint_menu())
     };
@@ -354,7 +350,7 @@ fn the_line_number_column_keeps_the_breakpoint_menu(cx: &mut TestAppContext) {
     let number = number_at(&view, 3, cx);
     cx.simulate_mouse_down(number, MouseButton::Right, Modifiers::none());
     cx.simulate_mouse_up(number, MouseButton::Right, Modifiers::none());
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(
         breakpoint_menu(&view, cx),
         Some(vec!["Add Breakpoint".into()])
@@ -372,7 +368,7 @@ fn the_line_number_column_keeps_the_breakpoint_menu(cx: &mut TestAppContext) {
     let lane = point(drawn.lane.center().x, number.y);
     cx.simulate_mouse_down(lane, MouseButton::Right, Modifiers::none());
     cx.simulate_mouse_up(lane, MouseButton::Right, Modifiers::none());
-    draw(cx);
+    draw_then_park(cx);
     assert!(breakpoint_menu(&view, cx).is_some());
     assert!(!is_open(&view, cx));
     assert_eq!(*menu_rows.borrow(), [3, 3]);
@@ -409,13 +405,13 @@ fn a_disabled_item_does_not_run(cx: &mut TestAppContext) {
     // Its row takes no click: the menu stays open, nothing runs.
     let off = cx.debug_bounds("menu-item:Off").expect("Off is drawn");
     cx.simulate_click(off.center(), Modifiers::none());
-    draw(cx);
+    draw_then_park(cx);
     assert!(is_open(&view, cx));
     assert!(seen.borrow().is_empty());
 
     // Chosen anyway, it closes the menu and runs nothing.
     cx.update(|window, cx| view.update(cx, |view, cx| view.choose_editor_menu_item(5, window, cx)));
-    draw(cx);
+    draw_then_park(cx);
     assert!(!is_open(&view, cx));
     assert!(seen.borrow().is_empty());
     assert!(editor_focused(&view, cx));
@@ -431,7 +427,7 @@ fn a_chosen_item_runs_on_the_editor_after_focus_returns(cx: &mut TestAppContext)
     right_click(&view, at("call_3"), cx);
     let probe = cx.debug_bounds("menu-item:Probe").expect("Probe is drawn");
     cx.simulate_click(probe.center(), Modifiers::none());
-    draw(cx);
+    draw_then_park(cx);
     assert!(!is_open(&view, cx));
     {
         let seen = seen.borrow();
@@ -448,7 +444,7 @@ fn a_chosen_item_runs_on_the_editor_after_focus_returns(cx: &mut TestAppContext)
     // Enter runs the highlighted one: the editor's own.
     right_click(&view, at("call_3"), cx);
     cx.simulate_keystrokes("down down down enter");
-    draw(cx);
+    draw_then_park(cx);
     assert!(!is_open(&view, cx));
     assert_eq!(selections(&view, cx), [(0, text().len())]);
     assert!(editor_focused(&view, cx));
@@ -468,7 +464,7 @@ fn scroll_edit_and_save_as_close_it(cx: &mut TestAppContext) {
         modifiers: Modifiers::none(),
         touch_phase: TouchPhase::Moved,
     });
-    draw(cx);
+    draw_then_park(cx);
     assert!(!is_open(&view, cx), "scrolled");
     assert!(editor_focused(&view, cx));
 
@@ -479,7 +475,7 @@ fn scroll_edit_and_save_as_close_it(cx: &mut TestAppContext) {
         drop(buffer);
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     assert!(!is_open(&view, cx), "edited");
     assert!(editor_focused(&view, cx));
 
@@ -488,7 +484,7 @@ fn scroll_edit_and_save_as_close_it(cx: &mut TestAppContext) {
         view.model_mut().set_path(Some("other.rs".into()));
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     assert!(!is_open(&view, cx), "saved as");
     assert!(editor_focused(&view, cx));
     assert!(seen.borrow().is_empty(), "nothing ran");
@@ -533,7 +529,7 @@ fn extend_inserts_after_its_anchor_and_keeps_the_highlight(cx: &mut TestAppConte
         [None, Some("Last".into())]
     );
     assert_eq!(highlighted(&view, cx), Some(2));
-    draw(cx);
+    draw_then_park(cx);
     assert!(cx.debug_bounds("menu-item:Fix").is_some(), "drawn");
 }
 
@@ -576,7 +572,7 @@ fn extend_before_inserts_ahead_of_its_anchor_and_keeps_the_highlight(cx: &mut Te
         titles_now[titles_now.len() - 2..],
         [None, Some("Last".into())]
     );
-    draw(cx);
+    draw_then_park(cx);
     assert!(cx.debug_bounds("menu-item:Fix").is_some(), "drawn");
 }
 
@@ -587,7 +583,7 @@ fn a_stale_ticket_extends_nothing(cx: &mut TestAppContext) {
     right_click(&view, at("call_3"), cx);
     let old = view.read_with(cx, |view, _| view.editor_menu_ticket().unwrap());
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_then_park(cx);
 
     // Closed: nothing to extend.
     view.update(cx, |view, cx| {
@@ -624,7 +620,7 @@ fn the_menu_takes_its_own_focus_and_no_input_handler(cx: &mut TestAppContext) {
     // Typed text goes nowhere.
     let before = text_of(&view, cx);
     cx.simulate_input("abc");
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(text_of(&view, cx), before);
     assert!(is_open(&view, cx));
 }
@@ -658,7 +654,7 @@ fn opening_mid_composition_settles_it(cx: &mut TestAppContext) {
     assert_eq!(marked_then, None);
     assert_eq!(text_then, before, "nothing committed");
     assert_eq!(marked(&view, cx), None);
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(text_of(&view, cx), before);
 }
 
@@ -690,7 +686,7 @@ fn input_method_calls_before_the_first_frame_do_nothing(cx: &mut TestAppContext)
     let call = at("call_3");
     assert_eq!(selections, [(call, call)], "the press's caret only");
     assert_eq!(marked, None);
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(text_of(&view, cx), before);
     assert!(is_open(&view, cx));
 }
@@ -734,7 +730,7 @@ fn a_linked_diff_scroll_closes_it(cx: &mut TestAppContext) {
         .with_folding(false)
     });
     cx.update(|window, _| window.activate_window());
-    draw(cx);
+    draw_then_park(cx);
     provide(cx, items());
     let [left, right] = diff.read_with(cx, |diff, _| [diff.left().clone(), diff.right().clone()]);
     let text = text_of(&left, cx);
@@ -750,7 +746,7 @@ fn a_linked_diff_scroll_closes_it(cx: &mut TestAppContext) {
         })
         .expect("rows on screen");
     right_click(&left, low, cx);
-    draw(cx);
+    draw_then_park(cx);
     assert!(is_open(&left, cx));
 
     // The right side's wheel, which the left follows.
@@ -771,8 +767,8 @@ fn a_linked_diff_scroll_closes_it(cx: &mut TestAppContext) {
         modifiers: Modifiers::none(),
         touch_phase: TouchPhase::Moved,
     });
-    draw(cx);
-    draw(cx);
+    draw_then_park(cx);
+    draw_then_park(cx);
     let scrolled = left.read_with(cx, |left, _| left.scroll_top());
     assert!(scrolled > before, "the left side followed");
     assert!(!is_open(&left, cx), "closed by the linked scroll");
@@ -791,31 +787,31 @@ fn the_character_after_a_selection_is_outside_it(cx: &mut TestAppContext) {
     right_click(&view, b - 1, cx);
     assert_eq!(selections(&view, cx), ranges, "its last character");
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_then_park(cx);
     right_click(&view, b, cx);
     assert_eq!(selections(&view, cx), [(b, b)], "the character after");
     assert!(!asked.borrow()[1].inside_selection);
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_then_park(cx);
 
     // Vim's visual mode over `cal` of `call_1`.
     cx.update(|_, cx| crate::vim::set_vim_enabled(cx, true));
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_then_park(cx);
     let start = at("call_1");
     view.update(cx, |view, cx| {
         view.model_mut().set_cursor(start);
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     cx.simulate_keystrokes("v l l");
-    draw(cx);
+    draw_then_park(cx);
     let visual = selections(&view, cx);
     assert_eq!(visual, [(start, start + 3)]);
     right_click(&view, start + 2, cx);
     assert_eq!(selections(&view, cx), visual, "its last character");
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_then_park(cx);
     right_click(&view, start + 3, cx);
     let visual_now = view.read_with(cx, |view, _| view.vim_visual_kind());
     assert_eq!(visual_now, None, "out of visual mode");
@@ -832,16 +828,16 @@ fn the_request_follows_an_edit_the_caret_move_makes(cx: &mut TestAppContext) {
     let asked = provide(cx, items());
     cx.update(|_, cx| crate::vim::set_vim_enabled(cx, true));
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_then_park(cx);
     // A new line under `call_1();`, autoindented and left blank.
     let end_of_call_1 = at("call_2") - "\n    ".len();
     view.update(cx, |view, cx| {
         view.model_mut().set_cursor(end_of_call_1);
         cx.notify();
     });
-    draw(cx);
+    draw_then_park(cx);
     cx.simulate_keystrokes("a enter");
-    draw(cx);
+    draw_then_park(cx);
     let with_indent = text_of(&view, cx);
     assert!(with_indent.contains("call_1();\n    \n"), "{with_indent:?}");
 
@@ -866,13 +862,13 @@ fn escape_choose_and_outside_press_give_focus_back(cx: &mut TestAppContext) {
     right_click(&view, at("call_3"), cx);
     assert!(!editor_focused(&view, cx));
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_then_park(cx);
     assert!(!is_open(&view, cx));
     assert!(editor_focused(&view, cx), "after Escape");
 
     right_click(&view, at("call_3"), cx);
     cx.simulate_keystrokes("down down enter");
-    draw(cx);
+    draw_then_park(cx);
     assert!(!is_open(&view, cx));
     assert!(editor_focused(&view, cx), "after choosing");
 
@@ -880,14 +876,14 @@ fn escape_choose_and_outside_press_give_focus_back(cx: &mut TestAppContext) {
     // Above the menu, which covers the rows below the press.
     let elsewhere = point_at(&view, at("call_0"), cx);
     cx.simulate_click(elsewhere, Modifiers::none());
-    draw(cx);
+    draw_then_park(cx);
     assert!(!is_open(&view, cx));
     assert!(editor_focused(&view, cx), "after a press outside");
 
     // Closed by the host, without a window: at the next render.
     right_click(&view, at("call_3"), cx);
     view.update(cx, |view, cx| view.close_editor_menu(cx));
-    draw(cx);
+    draw_then_park(cx);
     assert!(!is_open(&view, cx));
     assert!(editor_focused(&view, cx), "after a close without a window");
 }
@@ -897,7 +893,7 @@ fn vim_keys_do_not_reach_the_buffer_while_open(cx: &mut TestAppContext) {
     let (view, cx, _) = editor(cx);
     cx.update(|_, cx| crate::vim::set_vim_enabled(cx, true));
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_then_park(cx);
     provide(cx, items());
     let before = text_of(&view, cx);
 
@@ -905,16 +901,16 @@ fn vim_keys_do_not_reach_the_buffer_while_open(cx: &mut TestAppContext) {
     right_click(&view, call, cx);
     let caret = selections(&view, cx);
     cx.simulate_keystrokes("j x d i");
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(text_of(&view, cx), before);
     assert_eq!(selections(&view, cx), caret, "no motion reached vim");
     assert!(is_open(&view, cx));
 
     cx.simulate_keystrokes("escape");
-    draw(cx);
+    draw_then_park(cx);
     assert!(!is_open(&view, cx));
     cx.simulate_keystrokes("x");
-    draw(cx);
+    draw_then_park(cx);
     let mut deleted = before.clone();
     deleted.remove(call);
     assert_eq!(text_of(&view, cx), deleted, "vim works again");

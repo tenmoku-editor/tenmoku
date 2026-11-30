@@ -56,6 +56,8 @@ criterion.workspace = true
 # fe-syntax's own tests: a 2 ms query budget cuts them short under load.
 fe-syntax = { workspace = true, features = ["no-query-budget"] }
 gpui = { workspace = true, features = ["test-support", "leak-detection"] }
+# The tests' frames: draw, draw_frame, park_then_draw and the rest.
+fe-test-support.workspace = true
 # The screenshots example renders with the real Metal platform.
 gpui_platform = { workspace = true, features = ["test-support"] }
 # The keystroke bench reads the drawn scene back as an image.

@@ -11,6 +11,7 @@ use fe_buffer::{Buffer, ResolvedSelection};
 use fe_config::{EditorSettings, Settings, USER_SETTINGS_TEMPLATE, settings_schema};
 use fe_display::minimap::{MinimapOptions, MinimapShowSlider};
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use gpui::{
     Entity, Focusable as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
     TestAppContext, VisualTestContext, px, size,
@@ -62,13 +63,8 @@ pub(super) fn editor<'a>(
         window.activate_window();
         window.focus(&view.focus_handle(cx), cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
-}
-
-pub(super) fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 pub(super) fn line_height(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> f32 {
@@ -84,7 +80,7 @@ pub(super) fn scroll_to(view: &Entity<EditorView>, y: f32, cx: &mut VisualTestCo
         view.autoscroll = false;
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
 }
 
 /// Scrolls so buffer row `row` (no blocks or folds above it) is at the top.
@@ -174,7 +170,7 @@ fn line_numbers_are_the_buffer_rows_one_based_and_active_on_the_caret(cx: &mut T
         }]);
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     scroll_to_row(&view, 10, cx);
     let theme = view.read_with(cx, |view, _| view.theme.clone());
     let band = band(&view, cx).expect("pinned");
@@ -216,7 +212,7 @@ fn pinned_numbers_follow_the_line_number_mode(cx: &mut TestAppContext) {
             view.model.set_line_numbers(numbers);
             cx.notify();
         });
-        draw(cx);
+        park_then_draw(cx);
     };
     // Rows 5 and 6.
     let [Some(one), Some(_)] = widths(&view, cx)[..] else {
@@ -304,7 +300,7 @@ fn scopes_are_found_once_per_top_row_and_version(cx: &mut TestAppContext) {
         view.model.insert("// start\n");
         cx.notify();
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(queries() - before, 4);
     assert_eq!(pinned(&view, cx).len(), 2);
 }
@@ -333,18 +329,18 @@ fn the_setting_turns_the_band_off_and_on_live(cx: &mut TestAppContext) {
     let mut settings = EditorSettings::default();
     settings.sticky_scroll.enabled = false;
     view.update(cx, |view, cx| view.apply_settings(&settings, cx));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(band(&view, cx), None);
     // Recolouring keeps it off.
     view.update(cx, |view, cx| {
         view.set_colors(fe_config::EditorPalette::fastedit_light(), cx)
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(band(&view, cx), None);
 
     settings.sticky_scroll.enabled = true;
     view.update(cx, |view, cx| view.apply_settings(&settings, cx));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(pinned(&view, cx).len(), 2);
 }
 
@@ -358,7 +354,7 @@ fn beside_the_minimap_the_band_ends_at_its_edge(cx: &mut TestAppContext) {
         };
         view.set_minimap(Some(options), cx)
     });
-    draw(cx);
+    park_then_draw(cx);
     scroll_to_row(&view, 10, cx);
     let band = band(&view, cx).expect("pinned");
     let minimap = view.read_with(cx, |view, _| view.minimap_bounds().expect("shown"));
@@ -387,7 +383,7 @@ fn beside_the_minimap_the_band_ends_at_its_edge(cx: &mut TestAppContext) {
             modifiers: Modifiers::none(),
             click_count: 1,
         });
-        draw(cx);
+        park_then_draw(cx);
         let scroll = view.read_with(cx, |view, _| view.scroll.y);
         let hovered = view.read_with(cx, |view, _| view.minimap_hover.over);
         (slider, scroll, hovered)
@@ -398,7 +394,7 @@ fn beside_the_minimap_the_band_ends_at_its_edge(cx: &mut TestAppContext) {
     let mut settings = EditorSettings::default();
     settings.sticky_scroll.enabled = false;
     view.update(cx, |view, cx| view.apply_settings(&settings, cx));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(click(cx), with_band);
 }
 

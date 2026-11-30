@@ -3,6 +3,7 @@
 
 use fe_buffer::Buffer;
 use fe_editor::EditorModel;
+use fe_test_support::draw_then_park;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
 use crate::{EditorTheme, EditorView, init};
@@ -27,15 +28,10 @@ fn wrapped<'a>(
         view.update(cx, |view, _| view.model().display().wrap_is_pending())
     };
     while pending(cx) {
-        draw(cx);
+        draw_then_park(cx);
     }
-    draw(cx);
+    draw_then_park(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn top_line(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> f32 {
@@ -52,13 +48,13 @@ fn scrolls_within_a_wrapped_last_row(cx: &mut TestAppContext) {
     assert!(rows > 50, "wrapped into {rows} rows");
 
     view.update(cx, |view, cx| view.scroll_to_buffer_line(0.5, cx));
-    draw(cx);
+    draw_then_park(cx);
     let top = top_line(&view, cx);
     assert!((top - 0.5).abs() < 0.05, "top at {top}");
 
     // Past the end, it stops where the frame's clamp lets it.
     view.update(cx, |view, cx| view.scroll_to_buffer_line(3., cx));
-    draw(cx);
+    draw_then_park(cx);
     let end = top_line(&view, cx);
     assert!(end > 0.9 && end <= 1., "top at {end}");
 }

@@ -1,5 +1,7 @@
 //! The find pattern's matches painted on rows dense with them, scrolled.
 
+use fe_test_support::draw_frame;
+
 use super::*;
 
 fn dense() -> String {
@@ -89,7 +91,7 @@ fn the_bottom_wrapped_rows_last_character_is_painted(cx: &mut TestAppContext) {
         view.model_mut().set_soft_wrap(true);
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
     let end = view.read_with(cx, |view, _| {
         view.layout.as_ref().unwrap().frame.rows.last().unwrap().end
     });

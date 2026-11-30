@@ -7,6 +7,7 @@
 use fe_buffer::Buffer;
 use fe_command::CommandId;
 use fe_editor::row_changes::{RowChange, RowChangeKind};
+use fe_test_support::draw_then_park;
 use gpui::{TestAppContext, VisualTestContext};
 use kiln_shell::{ItemPane, PaneView as _};
 
@@ -51,11 +52,6 @@ fn changes(
     })
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
-}
-
 fn caret(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> u32 {
     view.read_with(cx, |view, _| caret_row(view.model()))
 }
@@ -84,7 +80,7 @@ fn opened<'a>(
     let editor =
         cx.update(|_, cx| cx.new(|cx| EditorView::new(file, EditorTheme::default_dark(cx), cx)));
     cx.update(|window, cx| window.focus(&diff.focus_handle(cx), cx));
-    draw(cx);
+    draw_then_park(cx);
     (editor, diff, cx)
 }
 
@@ -135,7 +131,7 @@ fn editable_side_compares(app: &mut TestAppContext) {
     cx.update(|_, cx| crate::set_vim_enabled(cx, true));
     for inline in [false, true] {
         cx.update(|window, cx| diff.update(cx, |diff, cx| diff.set_inline(inline, window, cx)));
-        draw(cx);
+        draw_then_park(cx);
         right.update(cx, |view, _| view.model_mut().set_cursor(0));
         cx.simulate_keystrokes("] c");
         assert_eq!(caret(&right, cx), 5, "inline: {inline}");
@@ -199,10 +195,10 @@ fn catalog(app: &mut TestAppContext) {
     cx.update(|_, cx| crate::set_user_keymap(cx, keymap));
     let right = sides(&diff, cx)[1].clone();
     cx.simulate_keystrokes("f8");
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(caret(&right, cx), 5);
     cx.simulate_keystrokes("f8");
-    draw(cx);
+    draw_then_park(cx);
     assert_eq!(caret(&right, cx), 8);
 }
 
@@ -301,7 +297,7 @@ fn inline_navigation_leaves_no_left_caret(app: &mut TestAppContext) {
                 false => diff.previous_change(window, cx),
             })
         });
-        draw(cx);
+        draw_then_park(cx);
     };
     for forward in [true, false] {
         cx.update(|window, cx| diff.update(cx, |diff, cx| diff.set_inline(true, window, cx)));
@@ -312,7 +308,7 @@ fn inline_navigation_leaves_no_left_caret(app: &mut TestAppContext) {
         cx.update(|window, cx| diff.update(cx, |diff, cx| diff.set_inline(false, window, cx)));
         left.update(cx, |view, _| view.model_mut().set_cursor(0));
         cx.update(|window, cx| window.focus(&left.focus_handle(cx), cx));
-        draw(cx);
+        draw_then_park(cx);
         call(forward, cx);
         // From row 0: on to the first hunk, or back, wrapping, to the last.
         let expected = if forward { 5 } else { 25 };

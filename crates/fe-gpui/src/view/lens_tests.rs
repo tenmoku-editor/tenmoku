@@ -6,6 +6,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use fe_buffer::BufferSnapshot;
 use fe_command::{Dispatched, Effect, Invocation, Source};
+use fe_test_support::park_then_draw;
 use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext, point, px};
 
 use super::{caret, click, editor_on};
@@ -50,12 +51,7 @@ fn add_lenses(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
         view.add_lens_provider(Rc::new(RefCell::new(Targets)));
         cx.notify();
     });
-    draw(cx);
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
+    park_then_draw(cx);
 }
 
 /// The window y each buffer row shown starts at.
@@ -179,14 +175,14 @@ fn lenses_follow_the_text_and_folds(cx: &mut TestAppContext) {
         view.model.insert("new\n");
         view.changed(cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(row_of_target(&view, cx), Some(3));
 
     view.update(cx, |view, cx| {
         view.model.fold_rows(2..=4);
         view.changed(cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(
         view.read_with(cx, |view, _| view.shows_buffer_row(3)),
         Some(false)

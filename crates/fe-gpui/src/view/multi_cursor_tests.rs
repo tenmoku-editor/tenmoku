@@ -101,11 +101,6 @@ fn text(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
     view.update(cx, |view, _| view.model().text().to_string())
 }
 
-fn keys(keys: &str, cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes(keys);
-    cx.run_until_parked();
-}
-
 fn selection(range: std::ops::Range<usize>) -> ResolvedSelection {
     ResolvedSelection {
         range,
@@ -166,7 +161,7 @@ fn keys_add_carets(cx: &mut TestAppContext) {
     for (key, run) in steps {
         let before = selections(&view, cx);
         run(&mut expected);
-        keys(key, cx);
+        cx.simulate_keystrokes(key);
         let after = selections(&view, cx);
         assert_eq!(after, expected.selections(), "{key}");
         assert_ne!(after, before, "{key} changed nothing");
@@ -176,9 +171,9 @@ fn keys_add_carets(cx: &mut TestAppContext) {
 
     // Three carets, then escape leaves one, a caret.
     view.update(cx, |view, _| view.model_mut().set_cursor(1));
-    keys("cmd-alt-down cmd-alt-down", cx);
+    cx.simulate_keystrokes("cmd-alt-down cmd-alt-down");
     assert_eq!(selections(&view, cx).len(), 3);
-    keys("escape", cx);
+    cx.simulate_keystrokes("escape");
     let caret = selections(&view, cx);
     assert_eq!(caret.len(), 1);
     assert!(caret[0].range.is_empty());
@@ -214,11 +209,11 @@ fn vim_keeps_its_keys(cx: &mut TestAppContext) {
     };
     assert_eq!(mode(cx), Some("normal"));
     // Escape after an operator cancels it: `w` then only moves.
-    keys("d", cx);
+    cx.simulate_keystrokes("d");
     assert!(pending(cx));
-    keys("escape", cx);
+    cx.simulate_keystrokes("escape");
     assert!(!pending(cx));
-    keys("w", cx);
+    cx.simulate_keystrokes("w");
     assert_eq!(text(&view, cx), WORDS);
     assert_eq!(mode(cx), Some("normal"));
 
@@ -231,14 +226,14 @@ fn vim_keeps_its_keys(cx: &mut TestAppContext) {
             "alt-shift-i",
         ] {
             view.update(cx, |view, _| view.model_mut().set_cursor(1));
-            keys(visual, cx);
-            keys(key, cx);
+            cx.simulate_keystrokes(visual);
+            cx.simulate_keystrokes(key);
             // In normal mode the cmd keys add carets, in vim's layer
             // (`vim::visual_tests::multi_caret_tests`); escape drops them.
             if !(visual.is_empty() && key.starts_with("cmd-")) {
                 assert_eq!(selections(&view, cx).len(), 1, "{key} in {label} mode");
             }
-            keys("escape", cx);
+            cx.simulate_keystrokes("escape");
             assert_eq!(selections(&view, cx).len(), 1, "escape in {label} mode");
             assert_eq!(mode(cx), Some("normal"), "{key} in {label} mode");
         }
@@ -282,9 +277,9 @@ fn alt_click_and_box(cx: &mut TestAppContext) {
     assert_eq!(selections(&view, cx), boxed);
 
     // Typing edits every row, as one undo step.
-    keys("x", cx);
+    cx.simulate_keystrokes("x");
     assert_eq!(text(&view, cx), "01x56789\nabxfgh\nABxFGH\nklxpqrstu\nxy\n");
-    keys("cmd-z", cx);
+    cx.simulate_keystrokes("cmd-z");
     assert_eq!(text(&view, cx), GRID);
 
     // Past a short row's end the column goes on: from row 3 column 1 to

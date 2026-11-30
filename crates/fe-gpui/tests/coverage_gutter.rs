@@ -16,6 +16,7 @@ use fe_editor::{
     },
 };
 use fe_gpui::{DrawnGutter, EditorTheme, EditorView, GutterAnnotations};
+use fe_test_support::draw_then_park;
 use gpui::{Bounds, Entity, Hsla, Pixels, TestAppContext, VisualTestContext, px};
 
 const TEXT: &str = "one\ntwo\nthree\nfour\nfive\nsix\n";
@@ -49,13 +50,8 @@ fn editor(
         EditorView::new(model, theme, cx)
     });
     cx.run_until_parked();
-    draw(cx);
+    draw_then_park(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
 }
 
 fn drawn(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> DrawnGutter {
@@ -240,7 +236,7 @@ fn coverage_marks_do_not_hide_or_move_the_change_bar_or_agent_lane(cx: &mut Test
             };
             view.set_gutter_annotations_with_agent_lane(annotations, vec![rows], cx);
         });
-        draw(cx);
+        draw_then_park(cx);
     };
 
     let before = {

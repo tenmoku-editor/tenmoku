@@ -7,6 +7,7 @@
 use fe_buffer::Buffer;
 use fe_command::Invocation;
 use fe_editor::EditorModel;
+use fe_test_support::park_then_draw;
 use fe_vim::search::{Pattern, regex_calls, set_call_limit};
 use gpui::{Bounds, Entity, Focusable as _, Pixels, TestAppContext, VisualTestContext};
 
@@ -46,13 +47,8 @@ fn editor_with(
     });
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
     cx.update(|_, cx| set_vim_enabled(cx, true));
-    draw(cx);
+    park_then_draw(cx);
     (view, cx)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn run(command: &str, text: &str, cx: &mut VisualTestContext) {
@@ -60,12 +56,12 @@ fn run(command: &str, text: &str, cx: &mut VisualTestContext) {
         .unwrap()
         .args(serde_json::json!({ "text": text }));
     cx.update(|window, cx| window.dispatch_action(Box::new(RunCommand(invocation)), cx));
-    draw(cx);
+    park_then_draw(cx);
 }
 
 fn preview(view: &Entity<EditorView>, line: &str, cx: &mut VisualTestContext) {
     view.update(cx, |view, cx| view.preview_search(line, cx));
-    draw(cx);
+    park_then_draw(cx);
 }
 
 /// The previewed match, whether the frame painted it inside the text area,
@@ -144,11 +140,11 @@ fn a_preview_reveals_its_match_and_a_cancel_puts_the_view_back(cx: &mut TestAppC
     run("vim.command_line_submit", "r1", cx);
     let earlier = shown(&view, cx).3;
     cx.simulate_keystrokes("g g");
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(shown(&view, cx).2, 0.);
 
     cx.simulate_keystrokes("/");
-    draw(cx);
+    park_then_draw(cx);
     // Nothing typed: the earlier highlight, nothing current.
     preview(&view, "", cx);
     assert_eq!(shown(&view, cx), (None, false, 0., earlier.clone()));
@@ -178,7 +174,7 @@ fn a_preview_reveals_its_match_and_a_cancel_puts_the_view_back(cx: &mut TestAppC
 
     // Submitting lands on the match, in view.
     cx.simulate_keystrokes("/");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "far", cx);
     let top = shown(&view, cx).2;
     run("vim.command_line_submit", "far", cx);
@@ -193,12 +189,12 @@ fn a_cancel_puts_back_a_view_scrolled_away_from_the_caret(cx: &mut TestAppContex
     let _unhurried = unhurried();
     let (view, cx) = editor(cx);
     view.update(cx, |view, cx| view.set_scroll_top(200., cx));
-    draw(cx);
+    park_then_draw(cx);
     // Opening the line would scroll to the caret: a cancel puts the view
     // back, previewed or not.
     for typed in [None, Some("r210"), Some("far"), Some("nowhere")] {
         cx.simulate_keystrokes("/");
-        draw(cx);
+        park_then_draw(cx);
         if let Some(typed) = typed {
             preview(&view, typed, cx);
             let top = shown(&view, cx).2;
@@ -225,7 +221,7 @@ fn a_preview_reveals_a_match_past_the_right_edge(cx: &mut TestAppContext) {
     };
     assert_eq!(scroll_x(&view, cx), 0.);
     cx.simulate_keystrokes("/");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "far", cx);
     let (found, painted, _, _) = shown(&view, cx);
     assert_eq!(found, Some(400..403));
@@ -251,10 +247,10 @@ fn a_preview_opens_the_fold_hiding_its_match(cx: &mut TestAppContext) {
         })
     };
     view.update(cx, |view, _| view.model.fold_rows(390..=420));
-    draw(cx);
+    park_then_draw(cx);
     assert!(folded(&view, cx));
     cx.simulate_keystrokes("/");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "far", cx);
     assert!(!folded(&view, cx));
     assert!(shown(&view, cx).1);
@@ -267,7 +263,7 @@ fn a_preview_opens_the_fold_hiding_its_match(cx: &mut TestAppContext) {
     assert!(folded(&view, cx));
     // A submit leaves it open, the caret on the match.
     cx.simulate_keystrokes("/");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "far", cx);
     run("vim.command_line_submit", "far", cx);
     assert!(!folded(&view, cx));
@@ -290,13 +286,13 @@ fn a_preview_reveals_a_match_below_a_tall_block(cx: &mut TestAppContext) {
         id: 1,
     };
     view.update(cx, |view, cx| view.set_blocks(vec![block], cx));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(
         view.read_with(cx, |view, _| view.shows_buffer_row(10)),
         Some(false)
     );
     cx.simulate_keystrokes("/");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "r10", cx);
     assert!(shown(&view, cx).1);
     assert_eq!(
@@ -333,7 +329,7 @@ fn a_previews_matches_paint_within_its_time_limit(cx: &mut TestAppContext) {
     let _limits = Limits::hold();
     let (view, cx) = editor_with(cx, text);
     cx.simulate_keystrokes("/");
-    draw(cx);
+    park_then_draw(cx);
     // The wall-time limits (the preview's and the command's) are out of play:
     // the call budget does the cutting.
     fe_vim::set_search_preview_limit(Some(std::time::Duration::from_secs(3600)));
@@ -358,10 +354,10 @@ fn a_preview_paints_over_the_find_pattern(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| {
         view.set_find(Some(Pattern::parse("r1").unwrap()), cx)
     });
-    draw(cx);
+    park_then_draw(cx);
     let find = shown(&view, cx).3;
     cx.simulate_keystrokes("/");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "far", cx);
     let previewed = shown(&view, cx).3;
     assert_ne!(previewed, find);
@@ -378,11 +374,11 @@ fn turning_vim_off_ends_the_preview(cx: &mut TestAppContext) {
     let _unhurried = unhurried();
     let (view, cx) = editor(cx);
     cx.simulate_keystrokes("/");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "far", cx);
     assert!(shown(&view, cx).2 > 300.);
     cx.update(|_, cx| set_vim_enabled(cx, false));
-    draw(cx);
+    park_then_draw(cx);
     assert_eq!(shown(&view, cx), (None, false, 0., None));
 }
 
@@ -390,7 +386,7 @@ fn turning_vim_off_ends_the_preview(cx: &mut TestAppContext) {
 fn incsearch_off_previews_nothing(cx: &mut TestAppContext) {
     let (view, cx) = editor(cx);
     cx.simulate_keystrokes("/");
-    draw(cx);
+    park_then_draw(cx);
     cx.update(|_, cx| cx.default_global::<Vim>().registers.set_incsearch(false));
     preview(&view, "far", cx);
     assert_eq!(shown(&view, cx), (None, false, 0., None));
@@ -402,7 +398,7 @@ fn incsearch_set_through_the_shared_registers_reaches_another_editor(cx: &mut Te
     let (view, cx) = editor(cx);
     cx.update(|_, cx| cx.default_global::<Vim>().registers.set_incsearch(true));
     cx.simulate_keystrokes("/");
-    draw(cx);
+    park_then_draw(cx);
     preview(&view, "far", cx);
     assert!(shown(&view, cx).2 > 300.);
     cx.update(|_, cx| cx.default_global::<Vim>().registers.set_incsearch(false));
@@ -421,7 +417,7 @@ fn a_preview_follows_ignorecase_and_smartcase_as_the_submit_does(cx: &mut TestAp
             .set_search_case(true, false);
     });
     cx.simulate_keystrokes("/");
-    draw(cx);
+    park_then_draw(cx);
     // The match submitting would land on, and the highlight's.
     preview(&view, "hello", cx);
     let (found, _, _, pattern) = shown(&view, cx);
@@ -439,7 +435,7 @@ fn a_preview_follows_ignorecase_and_smartcase_as_the_submit_does(cx: &mut TestAp
             .set_search_case(true, true);
     });
     cx.simulate_keystrokes("g g /");
-    draw(cx);
+    park_then_draw(cx);
     // 'smartcase': an uppercase letter makes it exact; `\c` overrides.
     preview(&view, "Hello", cx);
     assert_eq!(shown(&view, cx).0, Some(upper..upper + 5));

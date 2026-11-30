@@ -3,6 +3,7 @@
 
 use fe_buffer::Buffer;
 use fe_editor::EditorModel;
+use fe_test_support::draw_frame;
 use gpui::{Entity, TestAppContext, VisualTestContext, px};
 
 use super::*;
@@ -19,10 +20,6 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContex
     (view, cx)
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
 /// Sets `editor.rulers`, small enough that 120 columns fit, as a settings
 /// reload does, and draws.
 fn set(rulers: &[i32], view: &Entity<EditorView>, cx: &mut VisualTestContext) {
@@ -32,7 +29,7 @@ fn set(rulers: &[i32], view: &Entity<EditorView>, cx: &mut VisualTestContext) {
         ..EditorSettings::default()
     };
     view.update(cx, |view, cx| view.apply_settings(&settings, cx));
-    draw(cx);
+    draw_frame(cx);
 }
 
 /// The last frame's rulers as laid out, after checking it painted just
@@ -89,7 +86,7 @@ fn columns(cx: &mut TestAppContext) {
         view.scroll.x = space * 10.;
         cx.notify();
     });
-    draw(cx);
+    draw_frame(cx);
     let scrolled = rulers(&view, cx);
     assert_eq!(
         scrolled,
