@@ -68,6 +68,8 @@ workbench-dock-agents-row = { $lane }, { $name }, { $state }, { $counts }
 workbench-dock-agents-review = Review
 workbench-dock-agents-stop = Stop
 workbench-dock-agents-clear = Clear
+# The toast when a lane's Review has nothing it can show.
+workbench-dock-agents-review-unavailable = None of the pending changes can be shown. A file may be gone or changed, or a rename preview is open.
 # Clearing an Abandoned lane with hunks still undecided asks first. $lane
 # is its number, $name its name and $count its undecided hunks.
 workbench-dock-agents-clear-title = Clear lane { $lane }?

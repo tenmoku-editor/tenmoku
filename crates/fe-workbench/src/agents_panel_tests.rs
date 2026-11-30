@@ -29,7 +29,7 @@ use super::{AgentsPanel, LaneAction};
 use crate::{
     DockPanel, Launch, Workbench,
     lanes::{LaneStore, Tally, chat_lane},
-    tests::open,
+    tests::{open, toasts},
 };
 
 const AGENT: &str = "acp.claude-agent";
@@ -784,6 +784,241 @@ fn review_reaches_lane_1s_undecided_work_wherever_it_is(cx: &mut TestAppContext)
     click("agents-review-1", cx);
     assert_eq!(active(&workbench, cx), (b, 3));
     assert_eq!(shown(cx).as_deref(), Some("Rename"), "the preview stays");
+}
+
+/// An Apply's proposal on `path`'s editor, adopted into lane 1.
+fn applied(
+    workbench: &Entity<Workbench>,
+    path: &Path,
+    cx: &mut VisualTestContext,
+) -> Rc<RefCell<ProposedChange>> {
+    let editor = editor_of(workbench, path, cx);
+    let (buffer, proposal) = proposal(&editor, chat_origin(), cx);
+    editor.update(cx, |editor, cx| {
+        editor.set_proposals(vec![proposal.clone()], cx)
+    });
+    let path = path.to_owned();
+    workbench.update(cx, |workbench, cx| {
+        workbench.adopt_proposal(buffer, Some(path), proposal.clone(), cx)
+    });
+    draw(cx);
+    proposal
+}
+
+/// Lane 1's newest turn, decided, so the ones before it are kept work.
+fn decided_turn(workbench: &Entity<Workbench>, path: &Path, cx: &mut VisualTestContext) {
+    chat_turn(workbench, "chat-1:decided", path, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.run_ai_changes_op(crate::ai_changes_panel::AiChangesOp::RejectAll, window, cx)
+    });
+    draw(cx);
+}
+
+/// Presses lane 1's Review, from the Agents panel.
+fn review(cx: &mut VisualTestContext) {
+    show(cx);
+    click("agents-review-1", cx);
+}
+
+/// Whether `path`'s editor, the active one, has the caret on the hunk and
+/// shows `proposal`, made on its buffer.
+fn assert_reviewing(
+    workbench: &Entity<Workbench>,
+    path: &Path,
+    proposal: &Rc<RefCell<ProposedChange>>,
+    cx: &mut VisualTestContext,
+) {
+    assert_eq!(active(workbench, cx), (path.to_owned(), 3));
+    let editor = editor_of(workbench, path, cx);
+    editor.read_with(cx, |editor, _| {
+        let shown = editor.proposals();
+        assert!(shown.iter().any(|held| Rc::ptr_eq(held, proposal)));
+        assert_eq!(proposal.borrow().buffer(), editor.model().buffer().id());
+    });
+    assert_eq!(undecided(proposal), 1);
+}
+
+#[gpui::test]
+fn review_takes_a_kept_turns_new_file_back_to_the_ai_changes_panel(cx: &mut TestAppContext) {
+    let dir = project();
+    let (workbench, cx, a) = opened(cx, dir.path());
+    lanes(&workbench, cx).update(cx, |store, _| store.claim(chat_lane(), "chat-1".into()));
+    let new = dir.path().join("new.rs");
+    let mut changeset = fe_editor::Changeset::new("chat-1:new", chat_origin());
+    changeset.add_new_file(new.clone(), "fn new() {}\n");
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.set_changeset(changeset, window, cx)
+    });
+    draw(cx);
+    decided_turn(&workbench, &a, cx);
+
+    review(cx);
+    let shown = workbench.read_with(cx, |workbench, _| {
+        (workbench.ai_changes.as_ref()).map(|state| state.changeset.turn_id().to_owned())
+    });
+    assert_eq!(shown.as_deref(), Some("chat-1:new"));
+    assert_eq!(active(&workbench, cx).0, new, "its text, to review");
+    let dock = workbench.read_with(cx, |workbench, cx| workbench.dock().read(cx).active());
+    assert_eq!(dock, DockPanel::AiChanges);
+    assert!(!new.exists(), "nothing was decided");
+
+    // Pressed again, it is the turn shown.
+    review(cx);
+    let dock = workbench.read_with(cx, |workbench, cx| workbench.dock().read(cx).active());
+    assert_eq!(dock, DockPanel::AiChanges);
+}
+
+#[gpui::test]
+fn review_reopens_a_kept_turns_closed_file(cx: &mut TestAppContext) {
+    let dir = project();
+    let (workbench, cx, [a, b]) = two_files(dir.path(), cx);
+    lanes(&workbench, cx).update(cx, |store, _| store.claim(chat_lane(), "chat-1".into()));
+    let kept = chat_turn(&workbench, "chat-1:0", &b, cx);
+    decided_turn(&workbench, &a, cx);
+
+    // Closed, it is opened again and the turn followed to it.
+    close(&workbench, &b, cx);
+    review(cx);
+    assert_reviewing(&workbench, &b, &kept, cx);
+
+    // Closed and opened again by the user, it is followed there.
+    close(&workbench, &b, cx);
+    activate(&workbench, &b, cx);
+    activate(&workbench, &a, cx);
+    review(cx);
+    assert_reviewing(&workbench, &b, &kept, cx);
+    assert_eq!(toasts(&workbench, cx), Vec::<String>::new());
+}
+
+#[gpui::test]
+fn review_reopens_a_loose_proposals_closed_file(cx: &mut TestAppContext) {
+    let dir = project();
+    let (workbench, cx, [a, b]) = two_files(dir.path(), cx);
+    lanes(&workbench, cx).update(cx, |store, _| store.claim(chat_lane(), "chat-1".into()));
+    close(&workbench, &b, cx);
+    fs::write(&b, "fn b() {}\n// 1\n// 2\n").unwrap();
+    activate(&workbench, &b, cx);
+    let loose = applied(&workbench, &b, cx);
+
+    close(&workbench, &b, cx);
+    review(cx);
+    assert_reviewing(&workbench, &b, &loose, cx);
+
+    // Changed on disk while closed, away from the hunk, and opened again
+    // by the user: the proposal is placed on the new text.
+    close(&workbench, &b, cx);
+    fs::write(&b, "fn b() {}\n// 1\n// 2\n// 3\n").unwrap();
+    activate(&workbench, &b, cx);
+    activate(&workbench, &a, cx);
+    review(cx);
+    assert_reviewing(&workbench, &b, &loose, cx);
+    assert_eq!(loose.borrow().status_count(HunkStatus::Pending), 1);
+
+    // The hunk itself changed: stale, and still shown to be rejected.
+    close(&workbench, &b, cx);
+    fs::write(&b, "fn q() {}\n// 1\n// 2\n").unwrap();
+    activate(&workbench, &a, cx);
+    review(cx);
+    assert_eq!(active(&workbench, cx).0, b);
+    assert_eq!(loose.borrow().status_count(HunkStatus::Stale), 1);
+}
+
+#[gpui::test]
+fn review_brings_back_an_untitled_buffers_loose_proposal(cx: &mut TestAppContext) {
+    let dir = project();
+    let (workbench, cx, _) = opened(cx, dir.path());
+    lanes(&workbench, cx).update(cx, |store, _| store.claim(chat_lane(), "chat-1".into()));
+    workbench.update(cx, |workbench, cx| {
+        let model = fe_editor::EditorModel::new(Buffer::new("fn u() {}\n"), None);
+        (workbench.pane().clone()).update(cx, |pane, cx| pane.add(model, cx));
+    });
+    draw(cx);
+    let untitled = workbench.read_with(cx, |workbench, cx| {
+        (workbench.open_editors(cx).into_iter())
+            .find(|editor| editor.read(cx).model().path().is_none())
+            .expect("added")
+    });
+    let (buffer, loose) = proposal(&untitled, chat_origin(), cx);
+    untitled.update(cx, |editor, cx| {
+        editor.set_proposals(vec![loose.clone()], cx)
+    });
+    workbench.update(cx, |workbench, cx| {
+        workbench.adopt_proposal(buffer, None, loose.clone(), cx)
+    });
+    draw(cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        (workbench.pane().clone())
+            .update(cx, |pane, cx| pane.discard_buffers(&[buffer], window, cx));
+    });
+    drop(untitled);
+    draw(cx);
+
+    review(cx);
+    let editor = workbench.read_with(cx, |workbench, cx| {
+        workbench.active_editor(cx).expect("an editor").clone()
+    });
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(editor.model().path(), None);
+        assert_eq!(editor.model().buffer().text().to_string(), "fn u() {}\n");
+        assert_eq!(editor.model().primary_selection().head(), 3);
+        assert_eq!(loose.borrow().buffer(), editor.model().buffer().id());
+        assert!(
+            editor
+                .proposals()
+                .iter()
+                .any(|held| Rc::ptr_eq(held, &loose))
+        );
+    });
+    assert_eq!(undecided(&loose), 1);
+}
+
+#[gpui::test]
+fn review_passes_over_work_it_cant_show(cx: &mut TestAppContext) {
+    let dir = project();
+    let c = dir.path().join("c.rs");
+    let d = dir.path().join("d.rs");
+    fs::write(&c, "fn c() {}\n").unwrap();
+    fs::write(&d, "fn d() {}\n").unwrap();
+    let (workbench, cx, [a, b]) = two_files(dir.path(), cx);
+    lanes(&workbench, cx).update(cx, |store, _| store.claim(chat_lane(), "chat-1".into()));
+    activate(&workbench, &c, cx);
+    activate(&workbench, &d, cx);
+
+    // In turn order: a file that will be gone, one that will change under
+    // its turn, then a loose proposal. The turn shown is on a file that
+    // will be gone too.
+    let gone = chat_turn(&workbench, "chat-1:0", &b, cx);
+    let changed = chat_turn(&workbench, "chat-1:1", &c, cx);
+    let shown = chat_turn(&workbench, "chat-1:2", &d, cx);
+    let loose = applied(&workbench, &a, cx);
+    for path in [&a, &b, &c, &d] {
+        close(&workbench, path, cx);
+    }
+    fs::remove_file(&b).unwrap();
+    fs::write(&c, "fn other() {}\n").unwrap();
+    fs::remove_file(&d).unwrap();
+
+    review(cx);
+    assert_reviewing(&workbench, &a, &loose, cx);
+    for proposal in [&gone, &changed, &shown] {
+        assert_eq!(undecided(proposal), 1, "left as it was");
+    }
+
+    // With nothing left it can show, it says so.
+    assert_eq!(toasts(&workbench, cx), Vec::<String>::new());
+    fs::remove_file(&a).unwrap();
+    close(&workbench, &a, cx);
+    let reviewed = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.review_lane(chat_lane(), window, cx)
+    });
+    draw(cx);
+    assert!(!reviewed);
+    let said = toasts(&workbench, cx);
+    assert!(
+        said.iter()
+            .any(|toast| toast.starts_with("None of the pending changes")),
+        "{said:?}"
+    );
 }
 
 #[gpui::test]

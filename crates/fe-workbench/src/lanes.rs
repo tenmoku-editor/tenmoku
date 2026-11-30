@@ -8,14 +8,18 @@
 //! `chat.propose_edit` and `chat.review_changes` claims its chat's session
 //! in it before proposing, so every chat is lane 1. Its work is:
 //!
-//! - **Its newest turn**, the one the AI Changes panel shows
-//!   (`Workbench::ai_changes`, which the panel is a view of).
-//!   [`LaneStore::set_changeset`] gives the panel a newer turn and keeps
-//!   the one it replaces in [`LaneWork`] while it has undecided hunks:
-//!   still on its editors, still counted. So does a refactor preview
-//!   taking the panel, which is no lane's.
+//! - **The turn the AI Changes panel shows** (`Workbench::ai_changes`,
+//!   which the panel is a view of): the newest, unless Review brought an
+//!   older one back. [`LaneStore::set_changeset`] gives the panel a newer
+//!   turn and keeps the one it replaces in [`LaneWork`] while it has
+//!   undecided hunks: still on its editors, still counted. So does a
+//!   refactor preview taking the panel, which is no lane's.
 //! - **Apply's proposals**, loose ([`LaneStore::adopt`]), each held by its
 //!   editor too.
+//!
+//! Review ([`Workbench::review_lane`]) shows the first of that work it can:
+//! work whose tab was closed is followed to its file opened again, and work
+//! that can't be shown is passed over for the next.
 //!
 //! The workbench counts a lane's hunks ([`Workbench::sync_lanes`]) whenever
 //! the AI Changes panel is listed again and as the open editors'
@@ -44,9 +48,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use fe_buffer::{BufferId, HunkStatus, Origin, ProposedChange};
+use fe_buffer::{BufferId, BufferSnapshot, HunkStatus, Origin, ProposedChange};
 use fe_editor::{
-    BufferSet, Changeset, Counts, FileEntry,
+    BufferSet, Changeset, Counts, EditorModel, FileEntry,
     lane::{Backing, Hunks, Lane, LaneCounts, LaneEvent, LaneId, LaneKind, LaneState, Lanes},
 };
 use fe_gpui::{EditorView, ProposalEvent};
@@ -57,11 +61,13 @@ use crate::{
     Workbench,
     ai_changes_buffers::{Made, with_editors},
     ai_changes_panel::{AiChanges, Returned},
+    dock::DockOp,
     lane_record::{
         Claim, ClaimFor, FileNow, LaneOwners, LanePatch, LaneRecord, Loaded, OwnedBy, OwnerGuard,
         PatchChange, PatchFile, RecordError, RecordToken, RecordWorker, Refused, Take, Taken,
         open_texts,
     },
+    workbench::toast::{self, Toast},
 };
 
 /// Lane 1's name.
@@ -79,13 +85,40 @@ struct Loose {
     /// The file it's for; `None` for an untitled buffer.
     path: Option<PathBuf>,
     proposal: Rc<RefCell<ProposedChange>>,
+    /// The buffer's text and the proposal over it, as last counted with the
+    /// buffer open: what Review makes the proposal again from once no
+    /// editor holds the buffer.
+    saved: Option<(BufferSnapshot, ProposedChange)>,
+}
+
+/// One file's pending hunks, or one loose proposal's, that Review can try
+/// to show.
+enum Target {
+    /// A file of the turn `turn`, shown or kept.
+    File {
+        turn: String,
+        path: PathBuf,
+    },
+    Loose(Rc<RefCell<ProposedChange>>),
+}
+
+/// How Review can show a [`Target`] now.
+enum Reach {
+    /// In this editor, which holds its buffer.
+    Editor(Entity<EditorView>, Rc<RefCell<ProposedChange>>),
+    /// A turn's new file, which only the AI Changes panel reviews.
+    NewFile,
+    /// Its file isn't open: opened, its hunks may be followed there.
+    Closed(PathBuf),
+    /// Not at all.
+    No,
 }
 
 /// A lane's undecided work, wherever it shows (§ What a lane owns).
 #[derive(Default)]
 pub(crate) struct LaneWork {
-    /// Each turn's changeset not yet resolved, oldest first, but the one
-    /// the AI Changes panel shows.
+    /// Each turn's changeset not yet resolved but the one the AI Changes
+    /// panel shows, in the order they left the panel.
     turns: Vec<AiChanges>,
     /// Proposals made outside a turn, until their last hunk is decided.
     loose: Vec<Loose>,
@@ -255,6 +288,8 @@ pub(crate) struct LaneStore {
     work: BTreeMap<LaneId, LaneWork>,
     /// The open editors whose proposal events count the lanes again.
     followed: HashMap<EntityId, Subscription>,
+    /// To the pane reading a file Review is opening.
+    opening: Option<Subscription>,
     /// Whose the root's lanes are.
     owner: Ownership,
     /// Whether the root's record has been read (or found missing) and taken
@@ -353,6 +388,7 @@ impl LaneStore {
             lanes,
             work: BTreeMap::new(),
             followed: HashMap::new(),
+            opening: None,
             owner: Ownership::Unclaimed,
             adopted: false,
             window: None,
@@ -560,6 +596,7 @@ impl LaneStore {
             buffer,
             path,
             proposal,
+            saved: None,
         });
     }
 
@@ -1026,17 +1063,23 @@ impl LaneStore {
                 .update(cx, |store, _| store.keep_turn(id, turn));
             return workbench.sync_lanes(cx);
         }
-        // The turn it replaces leaves no review tabs behind.
-        workbench.discard_ai_reviews(window, cx);
-        workbench.keep_shown_turn(cx);
-        workbench.ai_changes = Some(turn);
-        workbench.ai_changes_panel(cx);
-        workbench.sync_ai_changes(cx);
-        workbench.run_dock_op(crate::dock::DockOp::ShowAiChanges, window, cx);
+        workbench.show_turn(turn, window, cx);
     }
 }
 
 impl Workbench {
+    /// Puts `turn` on the AI Changes panel and shows it, in place of the
+    /// turn there, which stays in its lane's work.
+    fn show_turn(&mut self, turn: AiChanges, window: &mut Window, cx: &mut Context<Self>) {
+        // The turn it replaces leaves no review tabs behind.
+        self.discard_ai_reviews(window, cx);
+        self.keep_shown_turn(cx);
+        self.ai_changes = Some(turn);
+        self.ai_changes_panel(cx);
+        self.sync_ai_changes(cx);
+        self.run_dock_op(DockOp::ShowAiChanges, window, cx);
+    }
+
     /// Moves the turn the AI Changes panel shows, if it's a lane's, into its
     /// lane's work, for something else to take the panel.
     pub(crate) fn keep_shown_turn(&mut self, cx: &mut Context<Self>) {
@@ -1162,13 +1205,24 @@ impl Workbench {
     }
 
     /// Shows lane `id`'s undecided work for review: the AI Changes panel,
-    /// if it shows the lane's turn with hunks undecided; else the first of
-    /// its kept turns' files and its loose proposals (Apply's) with one,
-    /// in its editor, brought forward and focused, the caret on its first
-    /// undecided hunk. Whether it showed any. Only lane 1's work is
-    /// reviewed here; another lane's is `agent.review_lane`'s (card 19).
-    /// A refactor preview on the panel stays: the lane's turn under it is
-    /// kept work, reached through its editors.
+    /// if it shows the lane's turn with hunks it can show; else the first of
+    /// its other work that can be, in the order of the turn shown, the kept
+    /// turns' files, then the loose proposals (Apply's):
+    ///
+    /// - hunks in a file go to its editor, brought forward and focused, the
+    ///   caret on the first undecided one. A file whose tab was closed is
+    ///   opened again and its hunks followed there; a turn's must find its
+    ///   text as it left it ([`Changeset::rebind`]), a loose proposal's are
+    ///   placed as a saved hunk is, stale where they can't be. An untitled
+    ///   buffer's come back in a new one holding its text.
+    /// - a kept turn's new file takes the turn back to the panel and is
+    ///   reviewed there.
+    ///
+    /// Work that can't be shown (its file gone or changed, or a new file
+    /// while a refactor preview has the panel, which stays) is passed over;
+    /// with none that can, a toast says so. Whether it showed any, or is
+    /// opening a file to. Only lane 1's work is reviewed here; another
+    /// lane's is `agent.review_lane`'s (card 19).
     pub(crate) fn review_lane(
         &mut self,
         id: LaneId,
@@ -1178,51 +1232,287 @@ impl Workbench {
         if id != chat_lane() {
             return false;
         }
-        let editors = self.open_editors(cx);
-        // A refactor preview on the panel is no lane's turn.
-        if let Some(state) = (self.ai_changes.as_mut()).filter(|state| state.lane == Some(id)) {
-            let entries = with_editors(&editors, &mut state.made, cx, |set| {
-                state.changeset.files(set)
-            });
-            if (entries.iter()).any(|entry| entry.counts.pending + entry.counts.stale > 0) {
-                self.ai_changes_panel(cx);
-                self.run_dock_op(crate::dock::DockOp::ShowAiChanges, window, cx);
+        // A file an earlier Review is still opening lands without it.
+        self.lanes.update(cx, |store, _| store.opening = None);
+        for target in self.review_targets(id, cx) {
+            if matches!(&target, Target::File { turn, .. } if self.shows_turn(id, turn))
+                && matches!(
+                    self.reach(id, &target, cx),
+                    Reach::Editor(..) | Reach::NewFile
+                )
+            {
+                self.sync_ai_changes(cx);
+                self.run_dock_op(DockOp::ShowAiChanges, window, cx);
                 return true;
             }
         }
-        let target = self.lanes.update(cx, |store, cx| {
-            let work = store.work.get_mut(&id)?;
+        self.review_next(id, Vec::new(), window, cx)
+    }
+
+    /// [`Workbench::review_lane`] past the turn shown's open files, with
+    /// the files in `opened` opened for it already.
+    fn review_next(
+        &mut self,
+        id: LaneId,
+        opened: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        for target in self.review_targets(id, cx) {
+            match self.reach(id, &target, cx) {
+                Reach::Editor(editor, proposal) => match &target {
+                    Target::File { turn, .. } if self.shows_turn(id, turn) => {
+                        self.run_dock_op(DockOp::ShowAiChanges, window, cx);
+                    }
+                    _ => self.show_proposal(editor, &proposal, window, cx),
+                },
+                Reach::NewFile => {
+                    let Target::File { turn, path } = target else {
+                        continue;
+                    };
+                    let kept = self.lanes.update(cx, |store, _| {
+                        let turns = &mut store.work.get_mut(&id)?.turns;
+                        let at = (turns.iter()).position(|t| t.changeset.turn_id() == turn)?;
+                        Some(turns.remove(at))
+                    });
+                    if let Some(kept) = kept {
+                        self.show_turn(kept, window, cx);
+                    }
+                    self.open_ai_file(path, window, cx);
+                }
+                Reach::Closed(path) if !opened.contains(&path) => {
+                    self.open_to_review(id, path, opened, window, cx);
+                    return true;
+                }
+                Reach::Closed(_) | Reach::No => continue,
+            }
+            self.sync_ai_changes(cx);
+            return true;
+        }
+        let message = tr!("workbench-dock-agents-review-unavailable").to_string();
+        toast::show(cx, Toast::info(message));
+        false
+    }
+
+    /// Whether the AI Changes panel shows lane `id`'s turn `turn`.
+    fn shows_turn(&self, id: LaneId, turn: &str) -> bool {
+        (self.ai_changes.as_ref())
+            .is_some_and(|state| state.lane == Some(id) && state.changeset.turn_id() == turn)
+    }
+
+    /// Lane `id`'s files and loose proposals with hunks undecided, in the
+    /// order Review tries them.
+    fn review_targets(&mut self, id: LaneId, cx: &mut Context<Self>) -> Vec<Target> {
+        let editors = self.open_editors(cx);
+        let targets = |turn: &mut AiChanges, cx: &mut gpui::App| {
+            let entries = with_editors(&editors, &mut turn.made, cx, |set| {
+                turn.changeset.files(set)
+            });
+            let id = turn.changeset.turn_id().to_owned();
+            (entries.into_iter())
+                .filter(|entry| entry.counts.pending + entry.counts.stale > 0)
+                .map(move |entry| Target::File {
+                    turn: id.clone(),
+                    path: entry.path,
+                })
+        };
+        // A refactor preview on the panel is no lane's turn.
+        let mut found: Vec<Target> = Vec::new();
+        if let Some(state) = (self.ai_changes.as_mut()).filter(|state| state.lane == Some(id)) {
+            found.extend(targets(state, cx));
+        }
+        self.lanes.update(cx, |store, cx| {
+            let Some(work) = store.work.get_mut(&id) else {
+                return;
+            };
             for turn in &mut work.turns {
-                let entries = with_editors(&editors, &mut turn.made, cx, |set| {
-                    turn.changeset.files(set)
+                found.extend(targets(turn, cx));
+            }
+            let loose = (work.loose.iter())
+                .filter(|loose| undecided(&loose.proposal.borrow()) > 0)
+                .map(|loose| Target::Loose(loose.proposal.clone()));
+            found.extend(loose);
+        });
+        found
+    }
+
+    /// How `target`, of lane `id`'s, can be shown now. A file open in a
+    /// buffer other than the one its hunks are on, which no editor holds
+    /// any more, has them followed to it first if they can be, as does an
+    /// untitled buffer's proposal, to a new buffer.
+    fn reach(&mut self, id: LaneId, target: &Target, cx: &mut Context<Self>) -> Reach {
+        let editors = self.open_editors(cx);
+        match target {
+            Target::File { turn, path } => {
+                if self.shows_turn(id, turn) {
+                    let Some(state) = self.ai_changes.as_mut() else {
+                        return Reach::No;
+                    };
+                    return reach_file(state, path, &editors, cx);
+                }
+                // A refactor preview keeps the panel, so no new file shows.
+                let previewing = (self.ai_changes.as_ref()).is_some_and(|s| s.lane.is_none());
+                let reach = self.lanes.update(cx, |store, cx| {
+                    let turns = &mut store.work.get_mut(&id)?.turns;
+                    let kept = turns.iter_mut().find(|t| t.changeset.turn_id() == turn)?;
+                    Some(reach_file(kept, path, &editors, cx))
                 });
-                let found = (entries.iter())
-                    .filter(|entry| entry.counts.pending + entry.counts.stale > 0)
-                    .find_map(|entry| turn.changeset.proposal(&entry.path));
-                if found.is_some() {
-                    return found;
+                match reach {
+                    Some(Reach::NewFile) if previewing => Reach::No,
+                    reach => reach.unwrap_or(Reach::No),
                 }
             }
-            (work.loose.iter())
-                .find(|loose| undecided(&loose.proposal.borrow()) > 0)
-                .map(|loose| (loose.buffer, loose.proposal.clone()))
+            Target::Loose(proposal) => self.reach_loose(id, proposal, &editors, cx),
+        }
+    }
+
+    /// [`Workbench::reach`] for the loose proposal `proposal`.
+    fn reach_loose(
+        &mut self,
+        id: LaneId,
+        proposal: &Rc<RefCell<ProposedChange>>,
+        editors: &[Entity<EditorView>],
+        cx: &mut Context<Self>,
+    ) -> Reach {
+        let held = self.lanes.read(cx).work.get(&id).and_then(|work| {
+            let loose = (work.loose.iter()).find(|l| Rc::ptr_eq(&l.proposal, proposal))?;
+            let saved = (loose.saved.as_ref())
+                .and_then(|(snapshot, saved)| PatchChange::detach(saved, snapshot));
+            Some((loose.buffer, loose.path.clone(), saved))
         });
-        let Some((buffer, proposal)) = target else {
-            return false;
+        let Some((buffer, path, saved)) = held else {
+            return Reach::No;
         };
-        let shown = (self.pane_group(cx).panes().into_iter()).find_map(|pane| {
-            let at = (pane.read(cx).tabs().iter()).position(|tab| {
-                (tab.editor()).is_some_and(|editor| editor.read(cx).model().buffer().id() == buffer)
-            })?;
-            let editor = pane.read(cx).tabs()[at].editor().cloned()?;
-            Some((pane.clone(), at, editor))
+        if let Some(editor) = editor_holding(editors, buffer, cx) {
+            return Reach::Editor(editor, proposal.clone());
+        }
+        let Some(saved) = saved else {
+            return Reach::No;
+        };
+        let editor = match path {
+            Some(path) => match editor_on(editors, &path, cx) {
+                Some(editor) => editor,
+                None if path.is_file() => return Reach::Closed(path),
+                None => return Reach::No,
+            },
+            None => {
+                let PatchChange::Hunks { base, .. } = &saved else {
+                    return Reach::No;
+                };
+                let mut made = Made::default();
+                with_editors(&[], &mut made, cx, |set| set.create(Path::new(""), base));
+                let Some((_, buffer)) = made.buffers.pop() else {
+                    return Reach::No;
+                };
+                let id = buffer.id();
+                self.pane().clone().update(cx, |pane, cx| {
+                    pane.add(EditorModel::new(buffer, None), cx);
+                });
+                let editors = self.open_editors(cx);
+                let Some(editor) = editor_holding(&editors, id, cx) else {
+                    return Reach::No;
+                };
+                editor
+            }
+        };
+        let current = editor.read(cx).model().buffer().snapshot();
+        let origin = proposal.borrow().origin().clone();
+        let Some(fresh) = saved.restore(&current, origin) else {
+            return Reach::No;
+        };
+        self.lanes.update(cx, |store, cx| {
+            let Some(work) = store.work.get_mut(&id) else {
+                return;
+            };
+            let Some(loose) = (work.loose.iter_mut()).find(|l| Rc::ptr_eq(&l.proposal, proposal))
+            else {
+                return;
+            };
+            // What it accepted stays with the buffer that went.
+            let mut tally = Tally::default();
+            tally.settle(
+                loose.path.as_ref(),
+                proposal_counts(&proposal.borrow(), None),
+            );
+            // In place, for whoever else holds the proposal.
+            *proposal.borrow_mut() = fresh;
+            loose.buffer = current.id();
+            loose.saved = Some((current, proposal.borrow().clone()));
+            store.settle(id, tally);
+            cx.notify();
         });
-        let Some((pane, at, editor)) = shown else {
-            return false;
+        Reach::Editor(editor, proposal.clone())
+    }
+
+    /// Opens `path` in the active pane, as text, and goes on with the
+    /// Review once it is read, or isn't going to be; not if the user has
+    /// opened something else meanwhile.
+    fn open_to_review(
+        &mut self,
+        id: LaneId,
+        path: PathBuf,
+        mut opened: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        opened.push(path.clone());
+        let pane = self.pane().clone();
+        let svg = crate::loader::is_svg(&path);
+        pane.update(cx, |pane, cx| match svg {
+            true => pane.open_as_text(path.clone(), window, cx),
+            false => pane.open(path.clone(), window, cx),
+        });
+        let reading = move |pane: &crate::Pane| match svg {
+            true => pane.is_reading_text(&path),
+            false => pane.is_opening(&path),
+        };
+        if !reading(pane.read(cx)) {
+            self.review_next(id, opened, window, cx);
+            return;
+        }
+        let asked = |pane: &crate::Pane| (pane.open_serial(), pane.navigations());
+        let (serial, navigations) = asked(pane.read(cx));
+        let wait = cx.observe_in(&pane, window, move |workbench, pane, window, cx| {
+            let pane = pane.read(cx);
+            let (now, moved) = asked(pane);
+            // An SVG's read for text isn't an open, so a tab shown since
+            // counts too.
+            let current = now == serial && (!svg || moved == navigations);
+            if current && reading(pane) {
+                return;
+            }
+            workbench.lanes.update(cx, |store, _| store.opening = None);
+            if current {
+                workbench.review_next(id, opened.clone(), window, cx);
+            }
+        });
+        self.lanes.update(cx, |store, _| store.opening = Some(wait));
+    }
+
+    /// Brings `editor` forward and focuses it, showing `proposal`, the
+    /// caret on its first undecided hunk.
+    fn show_proposal(
+        &mut self,
+        editor: Entity<EditorView>,
+        proposal: &Rc<RefCell<ProposedChange>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = (self.pane_group(cx).panes().into_iter()).find_map(|pane| {
+            let at = (pane.read(cx).tabs().iter()).position(|tab| tab.editor() == Some(&editor))?;
+            Some((pane.clone(), at))
+        });
+        let Some((pane, at)) = shown else {
+            return;
         };
         self.activate(pane.clone(), window, cx);
         pane.update(cx, |pane, cx| pane.activate(at, window, cx));
         editor.update(cx, |editor, cx| {
+            let mut proposals = editor.proposals().to_vec();
+            if !proposals.iter().any(|held| Rc::ptr_eq(held, proposal)) {
+                proposals.push(proposal.clone());
+                editor.set_proposals(proposals, cx);
+            }
             let hunks = proposal.borrow().hunks(editor.model().buffer().current());
             let first = (hunks.iter())
                 .filter(|hunk| matches!(hunk.status, HunkStatus::Pending | HunkStatus::Stale))
@@ -1233,7 +1523,6 @@ impl Workbench {
             }
         });
         window.focus(&editor.focus_handle(cx), cx);
-        true
     }
 
     /// Lane `id`'s turn starts or ends (`event`): the chat's send, its
@@ -1399,15 +1688,17 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Tally {
         let mut tally = Tally::default();
-        // In turn order: the kept turns, the shown one, then the loose
-        // proposals.
+        // The kept turns, the shown one, then the loose proposals.
         self.lanes.update(cx, |store, cx| {
             let Some(work) = store.work.get_mut(&id) else {
                 return;
             };
             work.turns.retain_mut(|turn| {
-                let entries =
-                    with_editors(editors, &mut turn.made, cx, |set| turn.changeset.files(set));
+                let entries = with_editors(editors, &mut turn.made, cx, |set| {
+                    // What a tab closed from here on is followed by.
+                    turn.changeset.observe(set);
+                    turn.changeset.files(set)
+                });
                 tally.add_entries(&entries);
                 let resolved = resolved(&entries);
                 if resolved {
@@ -1443,9 +1734,13 @@ impl Workbench {
             }
             let mut made = Made::default();
             with_editors(editors, &mut made, cx, |set| {
-                work.loose.retain(|loose| {
+                work.loose.retain_mut(|loose| {
                     let proposal = loose.proposal.borrow();
-                    let counts = proposal_counts(&proposal, set.buffer_mut(loose.buffer));
+                    let mut buffer = set.buffer_mut(loose.buffer);
+                    let counts = proposal_counts(&proposal, buffer.as_deref_mut());
+                    if let Some(buffer) = buffer {
+                        loose.saved = Some((buffer.snapshot(), proposal.clone()));
+                    }
                     tally.add(loose.path.as_ref(), counts);
                     let decided = counts.pending + counts.stale == 0;
                     if decided {
@@ -1456,6 +1751,60 @@ impl Workbench {
             });
         });
         tally
+    }
+}
+
+/// The editor of `editors` holding buffer `id`.
+fn editor_holding(
+    editors: &[Entity<EditorView>],
+    id: BufferId,
+    cx: &gpui::App,
+) -> Option<Entity<EditorView>> {
+    (editors.iter())
+        .find(|editor| editor.read(cx).model().buffer().id() == id)
+        .cloned()
+}
+
+/// The editor of `editors` on the file `path`.
+fn editor_on(
+    editors: &[Entity<EditorView>],
+    path: &Path,
+    cx: &gpui::App,
+) -> Option<Entity<EditorView>> {
+    (editors.iter())
+        .find(|editor| editor.read(cx).model().path() == Some(path))
+        .cloned()
+}
+
+/// [`Workbench::reach`] for the file `path` of `turn`.
+fn reach_file(
+    turn: &mut AiChanges,
+    path: &Path,
+    editors: &[Entity<EditorView>],
+    cx: &mut gpui::App,
+) -> Reach {
+    let Some((buffer, proposal)) = turn.changeset.proposal(path) else {
+        return match turn.changeset.new_file_text(path) {
+            Some(_) => Reach::NewFile,
+            None => Reach::No,
+        };
+    };
+    if let Some(editor) = editor_holding(editors, buffer, cx) {
+        return Reach::Editor(editor, proposal);
+    }
+    let Some(editor) = editor_on(editors, path, cx) else {
+        return match path.is_file() {
+            true => Reach::Closed(path.to_owned()),
+            false => Reach::No,
+        };
+    };
+    let id = editor.read(cx).model().buffer().id();
+    let followed = with_editors(editors, &mut turn.made, cx, |set| {
+        turn.changeset.rebind(set, path, id).is_ok()
+    });
+    match followed {
+        true => Reach::Editor(editor, proposal),
+        false => Reach::No,
     }
 }
 

@@ -4,9 +4,10 @@
 //! number (`lane 2`, in the agent's silver-blue, `agent.base`), its name and
 //! state, then its files, pending hunks and conflicts, and its buttons:
 //!
-//! - **Review**, while lane 1 has hunks pending: shows the AI Changes
-//!   panel, its review. Another lane's review is `agent.review_lane`'s, a
-//!   later card's (card 19), so its row has none yet.
+//! - **Review**, while lane 1 has hunks pending: shows them, in the AI
+//!   Changes panel or their file's editor ([`Workbench::review_lane`]).
+//!   Another lane's review is `agent.review_lane`'s, a later card's (card
+//!   19), so its row has none yet.
 //! - **Stop**, while lane 1 is Working: stops the chat's reply, which ends
 //!   its turn. Stopping another lane's agent is the agent seam's (card 20).
 //! - **Clear**, on a lane that has ended (Accepted, Rejected or Abandoned)
