@@ -1079,6 +1079,10 @@ mod windows_tests {
     }
 }
 
+#[cfg(all(test, windows))]
+#[path = "lsp_consent_snapshot_windows_tests.rs"]
+mod windows_fs_tests;
+
 /// Publishing racing a check of the same snapshot, and the causes of
 /// failures to take a lock or walk a staged copy (T2083).
 #[cfg(all(test, unix))]
