@@ -779,12 +779,35 @@ fn an_error_from_the_host_ends_a_connection_short_of_credit() {
     assert_eq!(last_word(&mut host), Status::Cancelled);
 }
 
-/// A listener on a port, and the port above it, free now.
+/// A listener on a port, and the port above it, free now. Both ports sit
+/// below 32768, outside the ephemeral ranges of Linux (32768-60999) and macOS
+/// (49152-65535, handed out in ascending order, so a freed port above ours
+/// would be taken by the next connection). Each call steps a process-wide
+/// cursor by two, so tests running in parallel never share a candidate.
 fn adjacent_pair() -> (TcpListener, u16) {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    const BASE: u16 = 20000;
+    const SPAN: u16 = 10000;
     loop {
-        let low = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = low.local_addr().unwrap().port();
-        if port < u16::MAX && TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
+        let mut step = NEXT.load(Ordering::Relaxed);
+        if step == 0 {
+            // Different processes (parallel gates) start at different places.
+            let start = 1 + (std::process::id() % u32::from(SPAN / 2 - 1)) as u16 * 2;
+            step = match NEXT.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => start,
+                Err(now) => now,
+            };
+        }
+        let step = NEXT.fetch_add(2, Ordering::Relaxed);
+        let port = BASE + step % SPAN;
+        if port + 1 >= BASE + SPAN {
+            continue;
+        }
+        let Ok(low) = TcpListener::bind(("127.0.0.1", port)) else {
+            continue;
+        };
+        if TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
             return (low, port + 1);
         }
     }
