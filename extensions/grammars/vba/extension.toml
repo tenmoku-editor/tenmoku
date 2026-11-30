@@ -1,0 +1,16 @@
+id = "tenmoku.grammar_vba"
+name = "VBA syntax"
+version = "0.14.5"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "vba"
+wasm = "tree-sitter-vba.wasm"
+extensions = ["bas", "frm"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+line_comment = "'"
+earlier_patterns_win = false

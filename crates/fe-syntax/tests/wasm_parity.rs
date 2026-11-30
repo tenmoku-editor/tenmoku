@@ -456,6 +456,7 @@ const REQUIRED: [&str; 5] = [
 const CARGO_LOCK_KEYS: [&str; 4] = ["crate", "version", "src", "grammar"];
 const GIT_KEYS: [&str; 4] = ["git", "rev", "src", "grammar"];
 const CRATES_IO_KEYS: [&str; 6] = ["registry", "crate", "version", "sha256", "src", "grammar"];
+const NPM_KEYS: [&str; 6] = ["registry", "package", "version", "sha256", "src", "grammar"];
 
 fn is_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -712,6 +713,8 @@ fn check_source(
     }
     let (form, form_keys): (&str, &[&str]) = if values.contains_key("git") {
         ("git", &GIT_KEYS)
+    } else if values.get("registry").and_then(|value| string(value)) == Some("npm") {
+        ("npm", &NPM_KEYS)
     } else if values.contains_key("registry") {
         ("crates.io", &CRATES_IO_KEYS)
     } else {
@@ -761,10 +764,11 @@ fn check_source(
     );
     check(
         "registry",
-        |registry| registry == "crates.io",
-        "\"crates.io\"",
+        |registry| registry == "crates.io" || registry == "npm",
+        "\"crates.io\" or \"npm\"",
     );
     check("crate", |name| is_name(name, "_-"), "a crate's name");
+    check("package", |name| is_name(name, "_-"), "a package's name");
     check("version", |version| is_name(version, ".+-"), "a version");
     check("src", is_inside, "a relative path inside the source");
     check(
@@ -1202,6 +1206,15 @@ src = \"src\"
 grammar = \"<grammar>\"
 ";
 
+const NPM_SOURCE: &str = "\
+registry = \"npm\"
+package = \"tree-sitter-<grammar>\"
+version = \"0.14.5\"
+sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"
+src = \"<grammar>/src\"
+grammar = \"<grammar>\"
+";
+
 fn edit(file: &Path, from: &str, to: &str) {
     let text = read(file);
     assert!(text.contains(from), "{} has no {from:?}", file.display());
@@ -1252,6 +1265,22 @@ fn a_directorys_patches_are_the_ones_its_source_lists() {
         );
         root.assert_problem("patches isn't a one-line list of patch files");
     }
+}
+
+#[test]
+fn an_npm_source_is_well_formed_and_checked() {
+    let root = Root::new("npm");
+    let dir = root.add("zzlang", NPM_SOURCE);
+    assert_eq!(root.problems(), Vec::<String>::new());
+    let source = dir.join("grammar-source.toml");
+    edit(&source, "package = ", "crate = ");
+    let problems = root.problems();
+    assert_eq!(problems.len(), 2, "{problems:#?}");
+    assert!(problems[0].contains("crate isn't a key of its npm form"));
+    assert!(problems[1].contains("its npm form needs package"));
+    edit(&source, "crate = ", "package = ");
+    edit(&source, "abcdef\"", "\"");
+    root.assert_problem("isn't a SHA-256's 64 lowercase hex digits");
 }
 
 #[test]
@@ -1537,7 +1566,7 @@ fn a_source_of_no_one_form_is_a_problem() {
             .replace("crates.io\"", "crates\""),
     )
     .unwrap();
-    root.assert_problem("registry \"crates\" isn't \"crates.io\"");
+    root.assert_problem("registry \"crates\" isn't \"crates.io\" or \"npm\"");
     fs::write(
         &source,
         CRATES_IO_SOURCE
@@ -1603,15 +1632,15 @@ fn a_committed_module_or_another_file_is_a_problem() {
 }
 
 /// The README's templates, copied as they are, make well-formed directories:
-/// its two source forms and its manifest.
+/// its three source forms and its manifest.
 #[test]
 fn the_readmes_templates_are_well_formed() {
     let readme = read(&grammars().join("README.md"));
     let blocks: Vec<&str> = (readme.split("```toml\n").skip(1))
         .map(|block| block.split("```").next().unwrap())
         .collect();
-    let [git, crates_io, manifest] = blocks[..] else {
-        panic!("README.md has {} TOML blocks, not 3", blocks.len());
+    let [git, crates_io, npm, manifest] = blocks[..] else {
+        panic!("README.md has {} TOML blocks, not 4", blocks.len());
     };
     assert!(
         git.lines().any(|line| line.starts_with("git = ")) && crates_io.contains("registry = ")
@@ -1619,6 +1648,11 @@ fn the_readmes_templates_are_well_formed() {
     let root = Root::new("readme");
     let ocaml = root.add("ocaml", git);
     fs::write(ocaml.join("extension.toml"), manifest).unwrap();
+    let vba = root.add("vba", npm);
+    let vba_manifest = (manifest.replace("ocaml", "vba"))
+        .replace("OCaml", "VBA")
+        .replace("[\"ml\"]", "[\"bas\"]");
+    fs::write(vba.join("extension.toml"), vba_manifest).unwrap();
     let zig = root.add("zig", crates_io);
     let zig_manifest =
         (manifest.replace("ocaml", "zig").replace("OCaml", "Zig")).replace("[\"ml\"]", "[\"zig\"]");

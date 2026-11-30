@@ -1,0 +1,14 @@
+# Where this extension's WebAssembly grammar comes from: the npm package
+# tree-sitter-vba 0.14.5, whose tarball carries the generated parser.c that
+# the repository (harumiWeb/tree-sitter-vba, tag v0.14.5, commit
+# 83c5c3c3c7210468fb6745b585b5fb6532aa2376) doesn't commit.
+registry = "npm"
+package = "tree-sitter-vba"
+version = "0.14.5"
+# The tarball's SHA-256.
+sha256 = "bef4d31018598e68001b7000b6499ccbaa8838c005fddcb431aade0b0b2bfce5"
+# The directory holding parser.c (the VBA parser of the package's two).
+src = "vba/src"
+# The export tree_sitter_<grammar>, which fixes the file name
+# tree-sitter-<grammar>.wasm (with - for _).
+grammar = "vba"

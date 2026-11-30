@@ -17,11 +17,15 @@
 #   target/grammar-wasm-native/ instead, and the wasm_parity check, which
 #   reads only extensions/grammars, doesn't run.
 # - Each language's grammar-source.toml says where its source is, in one of
-#   four forms (extensions/grammars/README.md has the first three):
+#   five forms (extensions/grammars/README.md has the first three):
 #   - crate + version: the crate source Cargo.lock pins, from the cargo
 #     registry, so the wasm is the grammar fe-syntax links natively;
 #   - git + rev: that commit of a GitHub repository, fetched whole into
 #     target/grammar-src/<language>-<rev>/ and reused from there;
+#   - registry = "npm" + package + version + sha256: that package tarball from
+#     registry.npmjs.org, checked against the hash before it's unpacked into
+#     target/grammar-src/npm/ (for a grammar whose repository doesn't commit
+#     its parser.c);
 #   - registry = "crates.io" + crate + version + sha256: that .crate from
 #     static.crates.io, checked against the hash before it's unpacked into
 #     target/grammar-src/.
@@ -225,6 +229,32 @@ fetch_crate() {
   echo "$dir"
 }
 
+# Downloads npm's tarball of `package` `version`, checks its SHA-256, and
+# unpacks it into a directory it prints (the tarball's package/). A complete
+# unpack is reused.
+fetch_npm() {
+  local package=$1 version=$2 expected=$3 dir temp url
+  dir=$fetched/npm/$package-$version
+  if [ "$(cat "$dir/.fetched" 2>/dev/null)" != "$expected" ]; then
+    url=${NPM_REGISTRY_URL:-https://registry.npmjs.org}/$package/-/$package-$version.tgz
+    echo "downloading $url" >&2
+    temp=$fetched/npm/.$package-$version.$$.tmp
+    rm -rf "$temp" "$dir"
+    mkdir -p "$temp"
+    curl -fsSL -o "$temp/package.tgz" "$url" || { rm -rf "$temp"; die "couldn't download $url"; }
+    if [ "$(sha256 "$temp/package.tgz")" != "$expected" ]; then
+      rm -rf "$temp"
+      die "$url doesn't have its SHA-256 $expected"
+    fi
+    tar -xzf "$temp/package.tgz" -C "$temp" || { rm -rf "$temp"; die "couldn't unpack $url"; }
+    [ -d "$temp/package" ] || { rm -rf "$temp"; die "$url has no package/"; }
+    echo "$expected" >"$temp/package/.fetched"
+    mv "$temp/package" "$dir"
+    rm -rf "$temp"
+  fi
+  echo "$dir"
+}
+
 # The directory with `language`'s parser.c, fetching its source if need be;
 # the second line says where it came from.
 source_dir() {
@@ -251,16 +281,24 @@ source_dir() {
     echo "$PWD/$root/$src"
     echo "$root"
   elif has "$source" registry; then
-    [ "$(field "$source" registry)" = crates.io ] ||
-      die "$source's registry isn't \"crates.io\""
-    crate=$(field "$source" crate)
+    local registry expected
+    registry=$(field "$source" registry)
+    case $registry in
+    crates.io | npm) ;;
+    *) die "$source's registry isn't \"crates.io\" or \"npm\"" ;;
+    esac
     version=$(field "$source" version)
-    local expected
     expected=$(field "$source" sha256)
     [[ $expected =~ ^[0-9a-f]{64}$ ]] || die "$source's sha256 isn't 64 hex digits"
-    root=$(fetch_crate "$crate" "$version" "$expected")
+    if [ "$registry" = npm ]; then
+      crate=$(field "$source" package)
+      root=$(fetch_npm "$crate" "$version" "$expected") || exit 1
+    else
+      crate=$(field "$source" crate)
+      root=$(fetch_crate "$crate" "$version" "$expected") || exit 1
+    fi
     echo "$root/$src"
-    echo "crates.io $crate $version"
+    echo "$registry $crate $version"
   else
     crate=$(field "$source" crate)
     version=$(field "$source" version)
@@ -295,6 +333,9 @@ patch_source() {
     ) <"$patch" || die "$language: the patch $patch doesn't apply to the source ($from)"
   done <<<"$list"
 }
+
+# scripts/test-build-grammar-wasm.sh sources this file for the functions above.
+[ -z "${BUILD_GRAMMAR_WASM_FUNCTIONS_ONLY:-}" ] || return 0
 
 # Compiles one language from `dir`, writing the module only once it's whole,
 # and beside it `<wasm>.abi`: parser.c's LANGUAGE_VERSION, the tree-sitter ABI

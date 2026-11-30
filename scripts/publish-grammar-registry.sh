@@ -135,8 +135,10 @@ notes() {
     pin="$(source_value git "$file") at $(source_value rev "$file")"
   elif [ -n "$(source_value crate "$file")" ]; then
     pin="the crate $(source_value crate "$file") $(source_value version "$file")"
+  elif [ -n "$(source_value package "$file")" ]; then
+    pin="the npm package $(source_value package "$file") $(source_value version "$file")"
   else
-    die "$1: $file names no git or crate"
+    die "$1: $file names no git, crate or package"
   fi
   printf 'Grammar source: %s.\nBuilt from Tenmoku commit %s.\n' "$pin" "$commit"
 }

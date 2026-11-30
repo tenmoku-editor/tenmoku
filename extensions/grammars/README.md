@@ -114,6 +114,26 @@ The script downloads `https://static.crates.io/crates/<crate>/<crate>-<version>.
 and checks its SHA-256 before it unpacks it. crates.io's API lists each
 version's `checksum`, which is this hash; check it against your own download.
 
+An npm package, for a grammar whose repository doesn't commit its
+`parser.c` but whose published package carries it (tree-sitter-vba):
+
+```toml
+registry = "npm"
+package = "tree-sitter-vba"
+version = "0.14.5"
+# The package tarball's SHA-256.
+sha256 = "bef4d31018598e68001b7000b6499ccbaa8838c005fddcb431aade0b0b2bfce5"
+# Relative to the package's root.
+src = "vba/src"
+grammar = "vba"
+```
+
+The script downloads `https://registry.npmjs.org/<package>/-/<package>-<version>.tgz`
+and checks its SHA-256 before it unpacks it (npm's tarballs hold one top-level
+`package/` directory, which `src` is relative to). Check the hash against your
+own download; `npm view <package>@<version> dist.integrity` is the same
+tarball's SHA-512.
+
 The first eight languages have a third form, `crate` and `version` with no
 `registry`: the crate `Cargo.lock` pins, whose source cargo has, so their
 wasm is the grammar fe-syntax links natively. Use it only for a language
