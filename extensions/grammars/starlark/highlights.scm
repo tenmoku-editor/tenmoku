@@ -32,7 +32,7 @@
 
 ((attribute
     attribute: (identifier) @field)
- (#match? @field "^([A-Z])@!.*$"))
+ (#not-match? @field "^[A-Z]"))
 
 ((identifier) @type.builtin
  (#any-of? @type.builtin
@@ -80,6 +80,14 @@
 ((decorator
   (identifier) @attribute.builtin)
  (#any-of? @attribute.builtin "classmethod" "property"))
+
+;; Generic calls come first so the builtin and constructor patterns below win
+(call
+  function: (identifier) @function.call)
+
+(call
+  function: (attribute
+              attribute: (identifier) @method.call))
 
 ;; Builtin functions
 ((call
@@ -256,13 +264,6 @@
   (#eq? @_func "struct"))
 
 ;; Function calls
-
-(call
-  function: (identifier) @function.call)
-
-(call
-  function: (attribute
-              attribute: (identifier) @method.call))
 
 ((call
    function: (identifier) @constructor)
