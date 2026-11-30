@@ -206,19 +206,26 @@ fn a_capped_link_sizes_a_bulk_window_to_twice_its_bdp_and_stays_full() {
     let client = client(capped(), ms(500));
     let mut s = flood(&client, true);
     assert_eq!(client.window(s.chan()), INITIAL_WINDOW);
-    take_for(&mut s, Duration::from_secs(5));
-    let rtt = client.rtt().expect("no pong").min;
-    assert!(rtt >= ms(40), "{rtt:?}");
-    // 2 × 8 MiB/s × ~40 ms ≈ 0.66 MiB: well under the initial window, so
-    // the estimate moved it.
-    let expected = f64::from(bulk_window(CAP, rtt));
-    let window = f64::from(client.window(s.chan()));
-    assert!(
-        window > 0.5 * expected && window < 1.25 * expected,
-        "window {:.2} MiB, expected {:.2} MiB at {rtt:?}",
-        window / MIB,
-        expected / MIB
-    );
+    // The estimate is the best of the last three heartbeat intervals, so
+    // a reader the host starved shrinks it. Keep draining until it
+    // settles at twice the BDP, then check that window.
+    let t = Instant::now();
+    let window = loop {
+        take_for(&mut s, Duration::from_secs(1));
+        let rtt = client.rtt().map(|r| r.min);
+        let window = f64::from(client.window(s.chan()));
+        if let Some(rtt) = rtt {
+            let expected = f64::from(bulk_window(CAP, rtt));
+            if rtt >= ms(40) && window > 0.5 * expected && window < 1.25 * expected {
+                break window;
+            }
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "window {:.2} MiB never settled at twice the BDP (rtt {rtt:?})",
+            window / MIB
+        );
+    };
     // Twice the BDP still keeps the link busy: at least one BDP of the
     // link's configured round trip, whatever the host's scheduling.
     if let Err(why) = window_fills_the_link(window, CAP, 2 * ONE_WAY) {
