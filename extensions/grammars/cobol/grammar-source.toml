@@ -1,0 +1,4 @@
+git = "https://github.com/yutaro-sakamoto/tree-sitter-cobol"
+rev = "550020ddf42ef9b718ad897868a9308d2afcda35"
+src = "src"
+grammar = "COBOL"

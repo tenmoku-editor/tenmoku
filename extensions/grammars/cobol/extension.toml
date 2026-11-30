@@ -1,0 +1,20 @@
+id = "tenmoku.grammar_cobol"
+name = "COBOL syntax"
+version = "0.0.1"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "cobol"
+wasm = "tree-sitter-COBOL.wasm"
+# Fixed format only (sequence area in columns 1-6, the indicator in column 7,
+# text past column 72 ignored): free-format source (>>SOURCE FORMAT FREE,
+# statements from column 1) reads as one error. A copybook (.cpy) of data
+# items alone, with no program around it, reads as an error too.
+extensions = ["cob", "cbl", "cobol", "cpy", "ccp"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+earlier_patterns_win = false
+line_comment = "*>"
