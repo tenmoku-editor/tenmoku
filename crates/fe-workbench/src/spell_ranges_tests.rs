@@ -657,6 +657,37 @@ fn markdown_asks_for_its_grammars_when_they_are_not_compiled() {
     assert_eq!(found(&syntax, &buffer, &ALL, 0..9), ["Some words"]);
 }
 
+/// How long [`settled`] asks for. Each ask takes milliseconds at most.
+const SETTLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// What `ask` answers about `buffer`'s `syntax`, once highlighting has had the
+/// time a machine under load may not give it, which `ask` says with `None`. A
+/// range cut short gets more time the next time it's asked for, but only up to
+/// a cap, past which what was found is kept as it is, so after that `buffer` is
+/// parsed anew. Nothing is compiled here.
+fn settled<T>(
+    syntax: &mut Syntax,
+    buffer: &Buffer,
+    mut ask: impl FnMut(&Syntax) -> Option<T>,
+) -> T {
+    let started = Instant::now();
+    loop {
+        // One for each budget, from the first to the cap.
+        for _ in 0..4 {
+            if let Some(answer) = ask(syntax) {
+                return answer;
+            }
+        }
+        assert!(
+            started.elapsed() < SETTLE_LIMIT,
+            "highlighting never had the time to answer"
+        );
+        let language = syntax.language();
+        *syntax = Syntax::new(language, buffer.current());
+        syntax.finish(syntax.parse_job().run());
+    }
+}
+
 #[test]
 fn completeness_covers_what_was_asked_past_the_rows() {
     // As below: a test run by nextest has its own process.
@@ -670,21 +701,35 @@ fn completeness_covers_what_was_asked_past_the_rows() {
     let text = buffer.text();
 
     // Row 1 alone finishes, but a row more is asked for, which holds the doc
-    // comment whose language is missing.
+    // comment whose language is missing. Running out of time leaves either
+    // unfinished too, so ask until row 1 has finished and the wider query has
+    // got as far as the language.
     let row = text.row_start(1)..text.row_start(2);
-    assert!(syntax.checked_highlights(row).complete);
-    let row_one = checked_spellable_ranges(Some(&syntax), text, &ALL, 1..2);
+    let row_one = settled(&mut syntax, &buffer, |syntax| {
+        if !syntax.checked_highlights(row.clone()).complete {
+            return None;
+        }
+        // Row 1 alone doesn't reach the doc comment.
+        assert!(!syntax.take_missing_languages().contains(&"rustdoc"));
+        let row_one = checked_spellable_ranges(Some(syntax), text, &ALL, 1..2);
+        let missing = syntax.take_missing_languages();
+        missing.contains(&"rustdoc").then_some(row_one)
+    });
     assert!(!row_one.complete, "unfinished past the rows");
     assert!(row_one.ranges.is_empty());
 
     // The doc comment's block Markdown, and the inline Markdown it holds.
     language_by_name("rustdoc").unwrap();
     language_by_name("rustdoc_inline").unwrap();
-    syntax.take_missing_languages();
-    let row_one = checked_spellable_ranges(Some(&syntax), text, &ALL, 1..2);
-    assert!(row_one.complete);
+    let complete = |syntax: &mut Syntax, rows: Range<u32>| {
+        settled(syntax, &buffer, |syntax| {
+            let found = checked_spellable_ranges(Some(syntax), text, &ALL, rows.clone());
+            found.complete.then_some(found)
+        })
+    };
+    let row_one = complete(&mut syntax, 1..2);
     assert!(row_one.ranges.is_empty(), "code is no words");
-    assert!(checked_spellable_ranges(Some(&syntax), text, &ALL, 0..1).complete);
+    complete(&mut syntax, 0..1);
 
     // No highlights asked for is nothing unfinished.
     let plain = checked_spellable_ranges(None, text, &[], 0..1);
