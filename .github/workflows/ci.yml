@@ -101,13 +101,13 @@ jobs:
             /usr/share/swift
           sudo docker image prune --all --force || true
           df -h /
-      - name: Install GPUI's libraries, and Xvfb and xdotool for the launch
+      - name: Install GPUI's libraries, Xvfb and xdotool for the launch, and sshd for the remote e2e
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libfontconfig-dev libfreetype-dev libssl-dev libx11-xcb-dev \
             libxcb1-dev libxcb-xkb-dev libasound2-dev libzstd-dev clang cmake \
-            mesa-vulkan-drivers xvfb xdotool tmux
+            mesa-vulkan-drivers xvfb xdotool tmux openssh-server
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -119,6 +119,15 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo nextest run --workspace --profile ci
+      # The real-ssh end-to-end test (crates/fe-remote-client/tests/real_sshd.rs,
+      # docs/decisions/j8wvgszah0-remote-development.md § 13 phase 4). The run above skips it
+      # for want of a destination; scripts/ci-sshd.sh starts a throwaway sshd on 127.0.0.1,
+      # builds the server from this checkout and exports what the test needs. Here, right
+      # after Test, because the step below deletes the test executables.
+      - name: Remote development over a real sshd
+        run: |
+          scripts/ci-sshd.sh cargo nextest run -p fe-remote-client \
+            -E 'binary(real_sshd)' --profile ci --no-fail-fast
       # Test has passed: its test executables and incremental dirs are dead
       # weight, and kiln's stand-alone build needs the room. Rlibs, build
       # scripts and proc-macros (all with extensions or under build/) stay for
