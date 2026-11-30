@@ -2,13 +2,20 @@
 //! <command>` when an agent's and read-only, writable when a terminal
 //! lane's own.
 
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
 use fe_config::themes;
 use fe_editor::lane::LaneId;
 use fe_terminal_view::{TerminalOptions, TerminalView};
 use fe_ui::{ActiveTheme as _, IconRef, Theme, ThemeData};
 use gpui::{Entity, Focusable as _, Hsla, TestAppContext, VisualTestContext};
 
-use super::terminal_tabs_tests::{draw, opened, sessions, started, terminal, toggle, until};
+use super::terminal_tabs_tests::{
+    draw, opened, sessions, started, terminal, toggle, until, until_tabs,
+};
 use crate::{Workbench, tests::posix_sh};
 
 fn lane(number: u32) -> LaneId {
@@ -121,10 +128,10 @@ fn an_agents_terminal_is_silver_blue_named_for_its_lane_and_takes_no_typing(
     type_in(&view, "hello", cx);
     cx.simulate_keystrokes("a b c");
     until(cx, "ready", |cx| screen(&view, cx).contains("ready"));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    while std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
         draw(cx);
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10));
     }
     let text = screen(&view, cx);
     assert!(!text.contains("got:") && !text.contains("hello"), "{text}");
@@ -150,10 +157,36 @@ fn a_terminal_lanes_own_tab_is_silver_blue_and_writable(cx: &mut TestAppContext)
     assert!(matches!(icon, IconRef::Tinted(_, "agent.base")), "{icon:?}");
     assert!(!view.read_with(cx, |view, _| view.is_read_only()));
     // It takes typing: the program answers the line.
-    type_in(&view, "hello", cx);
-    until(cx, "the program's answer", |cx| {
-        screen(&view, cx).contains("got:hello")
-    });
+    if !cfg!(windows) {
+        type_in(&view, "hello", cx);
+        until(cx, "the program's answer", |cx| {
+            screen(&view, cx).contains("got:hello")
+        });
+        return;
+    }
+    // On Windows, keys sent before the shell reads its console may be lost,
+    // so wait for it to say it's ready, then type the line each second until
+    // answered.
+    let lines = |cx: &mut VisualTestContext| -> Vec<String> {
+        screen(&view, cx).lines().map(str::to_owned).collect()
+    };
+    let shows =
+        |want: &'static str| move |lines: &[String]| lines.iter().any(|line| line.contains(want));
+    until_tabs(cx, "ready", lines, shows("ready"));
+    let typed = Cell::new(None::<Instant>);
+    until_tabs(
+        cx,
+        "the program's answer",
+        |cx| {
+            if (typed.get()).is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                type_in(&view, "hello", cx);
+                typed.set(Some(Instant::now()));
+                draw(cx);
+            }
+            lines(cx)
+        },
+        shows("got:hello"),
+    );
 }
 
 #[gpui::test]
