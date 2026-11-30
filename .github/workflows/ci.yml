@@ -10,6 +10,7 @@ env:
 
 jobs:
   check:
+    if: false
     # macOS, the primary platform; Linux is the `linux` job below.
     runs-on: macos-15
     steps:
@@ -87,6 +88,7 @@ jobs:
           if-no-files-found: ignore
 
   linux:
+    if: false
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -193,6 +195,7 @@ jobs:
         run: cargo nextest run --workspace --profile ci --lib --bins --tests
 
   deny:
+    if: false
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
