@@ -21,13 +21,15 @@
 //!   publishes it (after the language server's wait too). A popover showing
 //!   one is closed, by the frame hook ([`Workbench::sweep_debug_hover`]),
 //!   once its stop is over. A command's answer is dropped if the buffer or
-//!   the selection changed meanwhile or a later command has asked.
+//!   the selection changed meanwhile, a later command has asked (even one
+//!   with nothing to evaluate), or `escape` was pressed, as it closes the
+//!   editor's own popover ([`PendingCommand`]).
 //! - **Text is shown as the adapter gave it**, each part in a fence longer
 //!   than any run of backticks in it.
 //! - **Commands.** `debug.hover` shows the value under the caret in a
 //!   popover, `debug.evaluate` the selection's (or the caret's word's).
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use fe_buffer::{BufferId, Version};
 use fe_dap::{
@@ -35,7 +37,7 @@ use fe_dap::{
     protocol::{EvaluateArguments, EvaluateBody, Variable, VariablesBody},
 };
 use fe_gpui::HoverContent;
-use gpui::{AsyncApp, Context, Entity, WeakEntity};
+use gpui::{AsyncApp, Context, Entity, Subscription, Task, WeakEntity};
 use kiln::core::path_util::canonical_or_self;
 use kiln_l10n::{tr, verbatim};
 
@@ -44,6 +46,14 @@ use crate::{
     debug_panel::frame_path,
     workbench::toast::{self, Toast},
 };
+
+/// A `debug.hover` or `debug.evaluate` waiting for its answer. Dropping it
+/// cancels the command; `escape`, pressed anywhere as for the editor's
+/// popover, and the next command drop it.
+pub(crate) struct PendingCommand {
+    _task: Task<()>,
+    _escape: Subscription,
+}
 
 /// The most children a popover lists.
 pub(crate) const CHILD_CAP: usize = 20;
@@ -399,6 +409,8 @@ impl Workbench {
     /// identifier, or of the selection if `selection` and there is one, in a
     /// popover at the caret.
     pub fn debug_show_value(&mut self, selection: bool, cx: &mut Context<Self>) {
+        // A later command replaces the one waiting, refused or not.
+        self.hover_host().debug_command.borrow_mut().take();
         let Some(editor) = self.active_editor(cx).cloned() else {
             return toast::show(cx, Toast::info(tr!("workbench-debug-no-file")));
         };
@@ -459,7 +471,18 @@ impl Workbench {
                 })
                 .ok();
         });
-        // A later command replaces this one, which drops it unanswered.
-        *self.hover_host().debug_command.borrow_mut() = Some(task);
+        // Ahead of the key's dispatch, which a bound escape stops.
+        let host = Rc::downgrade(self.hover_host());
+        let escape = cx.intercept_keystrokes(move |event, _, _| {
+            if event.keystroke.key == "escape"
+                && let Some(host) = host.upgrade()
+            {
+                host.debug_command.borrow_mut().take();
+            }
+        });
+        *self.hover_host().debug_command.borrow_mut() = Some(PendingCommand {
+            _task: task,
+            _escape: escape,
+        });
     }
 }

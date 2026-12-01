@@ -2860,8 +2860,9 @@ pub(crate) struct LspHover {
     /// swept each frame, closing a popover whose stop is over
     /// ([`crate::debug_hover`]).
     pub(crate) debug_shown: Rc<RefCell<Vec<(BufferId, crate::debug_hover::StopId)>>>,
-    /// The `debug.hover` or `debug.evaluate` under way: the next replaces it.
-    pub(crate) debug_command: RefCell<Option<gpui::Task<()>>>,
+    /// The `debug.hover` or `debug.evaluate` under way: the next command or
+    /// `escape` drops it.
+    pub(crate) debug_command: RefCell<Option<crate::debug_hover::PendingCommand>>,
     /// A test's stand-in for the language server's answer.
     #[cfg(test)]
     pub(crate) server: RefCell<Option<Rc<dyn Fn() -> fe_gpui::HoverFuture>>>,
