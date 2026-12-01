@@ -42,6 +42,22 @@ fn a_bundle_without_an_icon_resource_gets_the_icon() {
 }
 
 #[test]
+fn the_configured_icon_must_exist() {
+    let commented =
+        "<plist><dict><!-- <key>CFBundleIconFile</key><string>Tenmoku</string> --></dict></plist>";
+    let exe = layout("commented", "Tenmoku.app", Some(commented), true);
+    assert!(should_set_icon(&exe));
+    let missing =
+        "<plist><dict><key>CFBundleIconFile</key><string>MissingIcon</string></dict></plist>";
+    let exe = layout("missing", "Tenmoku.app", Some(missing), true);
+    assert!(should_set_icon(&exe));
+    let with_ext =
+        "<plist><dict><key>CFBundleIconFile</key>\n<string>Tenmoku.icns</string></dict></plist>";
+    let exe = layout("ext", "Tenmoku.app", Some(with_ext), true);
+    assert!(!should_set_icon(&exe));
+}
+
+#[test]
 fn an_unrelated_app_directory_gets_the_icon() {
     assert!(should_set_icon(Path::new(
         "/code/project.app/target/debug/tenmoku"

@@ -10,7 +10,7 @@ const ICON_PNG: &[u8] = include_bytes!("../assets/icon/fastedit-1024.png");
 
 /// Whether the Dock icon needs setting for the executable at `exe`. Inside a
 /// real `.app` bundle (`X.app/Contents/MacOS/exe`, an `Info.plist` naming
-/// `CFBundleIconFile`, and `Resources/Tenmoku.icns`) the Dock already shows
+/// `CFBundleIconFile` whose named `.icns` exists in `Resources`) the Dock already shows
 /// the bundle's icon, and `setApplicationIconImage` there only makes AppKit
 /// render a 32 MB CG Image bitmap (T1907). Anything else, an unrelated `.app`
 /// ancestor included, gets the icon set.
@@ -28,13 +28,42 @@ pub(crate) fn should_set_icon(exe: &std::path::Path) -> bool {
         .parent()
         .and_then(|app| app.extension())
         .is_some_and(|ext| ext == "app");
-    let names_icon = std::fs::read_to_string(contents.join(verbatim!("Info.plist")))
-        .is_ok_and(|plist| plist.contains("CFBundleIconFile"));
-    let bundle_icon = contents
-        .join(verbatim!("Resources"))
-        .join(verbatim!("Tenmoku.icns"))
-        .is_file();
-    !(is_app && names_icon && bundle_icon)
+    let resources = contents.join(verbatim!("Resources"));
+    let bundle_icon = std::fs::read_to_string(contents.join(verbatim!("Info.plist")))
+        .ok()
+        .and_then(|plist| icon_file_name(&plist))
+        .is_some_and(|name| icon_resource_exists(&resources, &name));
+    !(is_app && bundle_icon)
+}
+
+/// The `CFBundleIconFile` value of an XML `Info.plist`, ignoring comments.
+fn icon_file_name(plist: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut rest = plist;
+    while let Some(start) = rest.find("<!--") {
+        text.push_str(&rest[..start]);
+        rest = &rest[start..];
+        rest = &rest[rest.find("-->").map_or(rest.len(), |end| end + 3)..];
+    }
+    text.push_str(rest);
+    let after =
+        &text[text.find("<key>CFBundleIconFile</key>")? + "<key>CFBundleIconFile</key>".len()..];
+    let value = after.trim_start().strip_prefix("<string>")?;
+    let name = value[..value.find("</string>")?].trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Whether the icon `name` (with or without `.icns`) is a file in `resources`.
+fn icon_resource_exists(resources: &std::path::Path, name: &str) -> bool {
+    if name.contains(['/', '\\']) || name == ".." {
+        return false;
+    }
+    let file = if name.ends_with(".icns") {
+        name.to_owned()
+    } else {
+        format!("{name}{}", verbatim!(".icns"))
+    };
+    resources.join(file).is_file()
 }
 
 /// Sets the Dock icon of an unbundled run. Call on the main thread once the
