@@ -66,6 +66,14 @@
 (assignment_expression
   (variable) @property)
 
+; Calls and arguments
+; -------------------
+
+; First, so a field type that is a call (Unsupported("circle")) keeps the
+; column_type captures below: the last matching pattern wins.
+(call_expression
+  (identifier) @function)
+
 ; Fields
 ; ------
 
@@ -91,14 +99,11 @@
 
 (maybe) @punctuation.special
 
-; Calls and arguments
-; -------------------
+; Arguments
+; ---------
 
 (member_expression
   (property_identifier) @property)
-
-(call_expression
-  (identifier) @function)
 
 (type_expression
   .

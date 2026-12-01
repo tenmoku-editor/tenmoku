@@ -21,6 +21,7 @@ model User {
   posts     Post[]
   profile   Profile?
   address   Address?
+  location  Unsupported("circle")?
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt
 

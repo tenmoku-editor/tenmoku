@@ -5,6 +5,18 @@
 # victorhqc/tree-sitter-prisma (MIT) is the grammar nvim-treesitter, Helix and
 # Zed use. Its committed parser.c is LANGUAGE_VERSION 15; it has no external
 # scanner.
+#
+# Known limits of this pin, which is the head of upstream main; it is
+# deliberately not forked or patched (T498, from the review of T1900):
+# - Decimal literals: the number rule takes digits only and the
+#   member-expression rule cannot consume a '.' after a number, so
+#   `rating Float @default(4.5)` gives an ERROR node in the attribute. The
+#   sample uses @default(0).
+# - Empty line comments: developer_comment is seq('//', /[^/].*/), so a bare
+#   '//' takes the newline and the next line; `//\nmodel User {}` loses the
+#   model, and a bare '//' at end of file is not a comment.
+# The parse trees were not captured (no tree-sitter CLI available).
+# Revisit both when upstream fixes them or the grammar is forked.
 git = "https://github.com/victorhqc/tree-sitter-prisma"
 # The full 40-hex commit: the head of main, v1.6.0.
 rev = "3556b2c1f20ec9ac91e92d32c43d9d2a0ca3cc49"
