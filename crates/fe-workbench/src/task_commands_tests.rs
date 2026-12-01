@@ -100,6 +100,12 @@ fn terminal(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Entity
 }
 
 impl Project<'_> {
+    /// Allows the task the consent prompt asks about.
+    fn allow(&mut self) {
+        self.cx.simulate_prompt_answer("Allow");
+        draw(self.cx);
+    }
+
     fn write(&self, file: &str, text: &str) {
         let path = self.dir.path().join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -440,6 +446,8 @@ fn run_build_task_uses_the_default(cx: &mut TestAppContext) {
     );
     project.run("tasks.run_build");
     assert!(project.picker().is_none());
+    // Written since the folder was trusted: it asks first.
+    project.allow();
     assert_eq!(project.tabs(), ["all"]);
 
     // Cargo's, with none in the file.
@@ -471,6 +479,7 @@ fn run_build_task_uses_the_default(cx: &mut TestAppContext) {
     project.cx.simulate_keystrokes("enter");
     draw(project.cx);
     assert!(project.picker().is_none());
+    project.allow();
     assert_eq!(project.last_task().as_deref(), Some("two"));
 
     // And with no build task at all, it says that.

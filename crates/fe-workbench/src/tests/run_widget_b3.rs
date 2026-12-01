@@ -198,6 +198,13 @@ fn command(id: &str, cx: &mut VisualTestContext) {
     draw(cx);
 }
 
+/// Allows the task the consent prompt asks about: one written since the
+/// folder was trusted.
+fn allow(cx: &mut VisualTestContext) {
+    cx.simulate_prompt_answer("Allow");
+    draw(cx);
+}
+
 fn tasks_file(dir: &Path, text: &str) {
     fs::create_dir_all(dir.join(".tenmoku")).unwrap();
     fs::write(dir.join(".tenmoku/tasks.toml"), text).unwrap();
@@ -296,6 +303,7 @@ fn task_definitions_changing_show(cx: &mut TestAppContext) {
         &format!("{TASKS}\n[[task]]\nlabel = \"gamma\"\ncommand = \"echo edited\"\n"),
     );
     click("icon-button:title-run-play", cx);
+    allow(cx);
     let task = last_task(&workbench, cx);
     assert_eq!(
         task.command,
@@ -484,5 +492,6 @@ fn editing_the_directory_keeps_the_run(cx: &mut TestAppContext) {
     assert_eq!(session_count(&workbench, cx), 0);
     redraw(cx);
     click("icon-button:title-run-play", cx);
+    allow(cx);
     assert_eq!(last_task(&workbench, cx).cwd, dir.path().join("sub"));
 }

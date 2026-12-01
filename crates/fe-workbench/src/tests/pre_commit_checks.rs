@@ -488,6 +488,42 @@ fn restaging_new_text_under_the_same_status_starts_over(cx: &mut TestAppContext)
     assert_eq!(project.checks()[0], row("fmt", Running));
 }
 
+/// A check whose task was rewritten since the folder was trusted doesn't
+/// run, and says so, without asking; allowing the task, as running it asks,
+/// starts the checks over.
+#[gpui::test]
+fn a_changed_check_waits_for_consent_and_never_prompts(cx: &mut TestAppContext) {
+    let mut project = open(cx, &["fmt", "lint"], true);
+    let tasks = TASKS.replacen("command = \"true\"", "command = \"false\"", 1);
+    fs::write(project.dir.path().join(crate::task_defs::TASKS_FILE), tasks).unwrap();
+    project.stage("a.txt");
+    project.wait(SETTLE + Duration::from_millis(100));
+    assert!(!project.cx.has_pending_prompt());
+    assert_eq!(project.started(), ["lint"], "the unchanged one runs");
+    let waits = "Not run: run this task yourself to allow it";
+    assert_eq!(project.drawn()[0], ("fmt".to_owned(), waits.to_owned()));
+    project.end(0, RunEnd::Passed);
+
+    let terminal = (project.workbench).read_with(project.cx, |w, _| w.terminal().clone());
+    terminal.update(project.cx, |terminal, _| terminal.fake_sessions = true);
+    let run = RunCommand(
+        Invocation::of("tasks.run")
+            .unwrap()
+            .context(ContextStack::new().with(ContextFrame::new("workbench"))),
+    );
+    (project.cx).update(|window, cx| window.dispatch_action(Box::new(run), cx));
+    draw(project.cx);
+    project.cx.simulate_input("fmt");
+    draw(project.cx);
+    project.cx.simulate_keystrokes("enter");
+    draw(project.cx);
+    project.cx.simulate_prompt_answer("Allow");
+    draw(project.cx);
+    project.wait(SETTLE + Duration::from_millis(100));
+    // A new round, with the task now run.
+    assert_eq!(project.started(), ["lint", "fmt"]);
+}
+
 #[gpui::test]
 fn a_task_in_a_folder_not_trusted_is_skipped_and_the_next_runs(cx: &mut TestAppContext) {
     let mut project = open(cx, &["inside", "fmt"], true);
@@ -506,6 +542,14 @@ fn a_task_in_a_folder_not_trusted_is_skipped_and_the_next_runs(cx: &mut TestAppC
     project
         .cx
         .update(|_, cx| kiln_shell::trust::decide(&sub, false, cx));
+    // Trusted again, the folder consents to the new task.
+    for trusted in [false, true] {
+        let workbench = project.workbench.clone();
+        workbench.update(project.cx, |workbench, cx| {
+            workbench.set_root_trust(trusted, cx)
+        });
+        draw(project.cx);
+    }
 
     project.stage("a.txt");
     project.wait(SETTLE + Duration::from_millis(100));

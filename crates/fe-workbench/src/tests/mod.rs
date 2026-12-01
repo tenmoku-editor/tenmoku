@@ -197,6 +197,7 @@ mod references_panel;
 mod remote_no_ai;
 mod remote_pty_window;
 mod restore_lsp_clean;
+mod run_consent;
 mod run_process;
 mod run_widget_b3;
 mod run_widget_debug;

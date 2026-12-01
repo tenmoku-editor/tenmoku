@@ -4,7 +4,8 @@
 //! card D4). This is the data model only; nothing here starts a session or
 //! runs a build, and a configuration comes from the project, so whoever
 //! starts one has to hold the folder's trust first, detected ones too (a
-//! cargo build runs build scripts).
+//! cargo build runs build scripts), and, for a launch file's, the user's
+//! consent to what it runs ([`crate::run_consent`]).
 //!
 //! [`load`] reads through [`ProjectFiles`], as [`task_defs`](crate::task_defs)
 //! does, so no test needs a real project.
@@ -359,13 +360,32 @@ impl LaunchDiagnostic {
     }
 }
 
+/// The configurations the two launch files have, one the other shadows
+/// too: what's consented to as a folder is trusted
+/// ([`crate::run_consent`]).
+pub(crate) fn file_entries(
+    files: &dyn ProjectFiles,
+    root: &Path,
+    adapters: &Registry,
+) -> Vec<LaunchConfig> {
+    let project = Project::new(files, root, adapters);
+    let mut diagnostics = Vec::new();
+    let mut configs = file_configs(&project, &mut diagnostics);
+    configs.extend(launch_json::configs(&project, &mut diagnostics));
+    configs
+}
+
 /// The project's launch configurations, in order, and what was wrong with
 /// its launch files.
 pub fn load(project: &Project<'_>) -> (Vec<LaunchConfig>, Vec<LaunchDiagnostic>) {
     let mut diagnostics = Vec::new();
     let mut configs = file_configs(project, &mut diagnostics);
     let mut names: HashSet<String> = configs.iter().map(|config| config.name.clone()).collect();
-    for config in launch_json::configs(project, &mut diagnostics) {
+    let json = launch_json::configs(project, &mut diagnostics);
+    // What's read from the files is consented to before it starts.
+    crate::run_consent::note_launches(project.root, &configs);
+    crate::run_consent::note_launches(project.root, &json);
+    for config in json {
         if names.contains(&config.name) {
             diagnostics.push(LaunchDiagnostic::entry(
                 LAUNCH_JSON,

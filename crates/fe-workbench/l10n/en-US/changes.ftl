@@ -138,5 +138,9 @@ workbench-changes-check-running = Running
 workbench-changes-check-passed = Passed
 workbench-changes-check-failed = Failed
 workbench-changes-check-cancelled = Cancelled
+# A check whose task is new or changed since the folder was trusted waits
+# until the user allows it, which running the task asks.
+workbench-changes-check-needs-consent = Not run: run this task yourself to allow it
+workbench-changes-check-refused = Not run: you didn't allow this task
 # The link that shows the check's run in the Runs panel.
 workbench-changes-check-show-run = Show Run

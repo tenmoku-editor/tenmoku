@@ -16,6 +16,10 @@
 //! ([`crate::lsp_consent::project`]), a server's command, its Python
 //! environment or the files a server runs, is asked about the same way,
 //! worded for the file, and only in a window whose root has that file.
+//!
+//! So is a project's task or launch configuration that a start waits on
+//! ([`crate::run_consent`]), in the window that started it, active or not,
+//! ahead of the servers: the user is waiting for it.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -30,6 +34,7 @@ use crate::lsp_consent::project::{
     PendingProjectConsent, ProjectConsent, ServerChange, Subject, decline_project_server,
     grant_project_server, pending_project_consents,
 };
+use crate::run_consent::{self, Question, RunConsent, Runs};
 use crate::{
     ExtensionConsent, Invocation, PendingConsent, Workbench, decline_extension_server,
     grant_extension_server, pending_extension_consents,
@@ -50,11 +55,13 @@ const DONT_ALLOW: usize = 1;
 /// project settings file and its name.
 pub(crate) type ServerKey = (PathBuf, String);
 
-/// A server waiting for consent: an extension's or a project file's.
+/// What waits for consent: an extension's server, a project file's, or a
+/// start of a project's task or launch configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Waiting {
     Extension(Box<PendingConsent>),
     Project(PendingProjectConsent),
+    Run(Box<Question>),
 }
 
 impl Waiting {
@@ -62,6 +69,7 @@ impl Waiting {
         match self {
             Self::Extension(pending) => server_key(pending),
             Self::Project(pending) => pending.key(),
+            Self::Run(question) => question.key(),
         }
     }
 }
@@ -79,7 +87,7 @@ impl Global for Asking {}
 
 /// A workbench's follow of the pending consents.
 pub(crate) struct ConsentPrompt {
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl ConsentPrompt {
@@ -100,20 +108,26 @@ impl ConsentPrompt {
                 let project = workbench.lsp_project_path();
                 ask_in(window, cx, Ask::Undecided, project.as_deref());
             });
+        cx.default_global::<RunConsent>();
+        let run_waiting = cx.observe_global_in::<RunConsent>(window, |workbench, window, cx| {
+            let project = workbench.lsp_project_path();
+            ask_in(window, cx, Ask::Undecided, project.as_deref());
+        });
         cx.defer_in(window, |workbench, window, cx| {
             let project = workbench.lsp_project_path();
             ask_in(window, cx, Ask::Undecided, project.as_deref());
         });
         Self {
-            _subscriptions: [activation, changed, project_changed],
+            _subscriptions: [activation, changed, project_changed, run_waiting],
         }
     }
 }
 
 /// Which servers a window asks about, one after another.
 pub(crate) enum Ask {
-    /// Each waiting for a first decision, while the window is active: the
-    /// extensions', then the window's project file's.
+    /// Each waiting for a first decision: the window's held starts, then,
+    /// while the window is active, the extensions' servers and the window's
+    /// project file's.
     Undecided,
     /// These, in order, each while it waits, undecided or declined: the
     /// extensions list's, for one extension.
@@ -144,7 +158,7 @@ pub(crate) fn ask_in(
 pub(crate) fn next_to_ask(window: &Window, cx: &mut App, ask: &mut Ask) -> Option<PendingConsent> {
     match next_waiting(window, cx, ask, None)? {
         Waiting::Extension(pending) => Some(*pending),
-        Waiting::Project(_) => None,
+        Waiting::Project(_) | Waiting::Run(_) => None,
     }
 }
 
@@ -164,9 +178,6 @@ fn next_waiting(
     ask: &mut Ask,
     project: Option<&Path>,
 ) -> Option<Waiting> {
-    if matches!(ask, Ask::Undecided) && !window.is_window_active() {
-        return None;
-    }
     let open: Vec<WindowId> = cx
         .windows()
         .iter()
@@ -180,6 +191,16 @@ fn next_waiting(
         return None;
     }
     let asked: HashSet<ServerKey> = asking.0.keys().cloned().collect();
+    // A held start is this window's own, whether or not it's active; a
+    // server is asked about in the active one.
+    if matches!(ask, Ask::Undecided) {
+        if let Some(question) = run_consent::waiting(me, &asked, cx) {
+            return Some(Waiting::Run(Box::new(question)));
+        }
+        if !window.is_window_active() {
+            return None;
+        }
+    }
     let waiting = pending_extension_consents(cx);
     let free = |pending: &&PendingConsent| !asked.contains(&server_key(pending));
     let next = match ask {
@@ -221,6 +242,7 @@ fn ask_waiting(
     let (question, detail) = match &pending {
         Waiting::Extension(pending) => consent_prompt_text(pending),
         Waiting::Project(pending) => project_prompt_text(pending),
+        Waiting::Run(question) => run_prompt_text(question),
     };
     let buttons = buttons();
     let answer = window.prompt(
@@ -249,6 +271,12 @@ fn ask_waiting(
                     }
                     (Some(DONT_ALLOW), Waiting::Project(pending)) => {
                         decline_project_server(cx, pending).ok()
+                    }
+                    (Some(ALLOW), Waiting::Run(question)) => {
+                        run_consent::decide(cx, question, true).ok()
+                    }
+                    (Some(DONT_ALLOW), Waiting::Run(question)) => {
+                        run_consent::decide(cx, question, false).ok()
                     }
                     _ => return,
                 };
@@ -340,7 +368,12 @@ fn lines_text(
             .to_string(),
         );
     }
-    lines.iter().map(|line| format!("  {}\n", line)).collect()
+    lines.iter().map(|line| indented(line)).collect()
+}
+
+/// `line` of what runs, indented, as a prompt lists it.
+fn indented(line: &str) -> String {
+    format!("  {}\n", line)
 }
 
 /// The question and the detail the prompt shows for what a project
@@ -405,6 +438,116 @@ pub(crate) fn project_prompt_text(pending: &PendingProjectConsent) -> (String, S
         }
     };
     (question.into(), format!("{}\n\n{}", detail, footer))
+}
+
+/// The question and the detail the prompt shows for a held start of a
+/// project's task or launch configuration, as [`consent_prompt_text`] does
+/// for an extension's server.
+pub(crate) fn run_prompt_text(question: &Question) -> (String, String) {
+    let subject = &question.subject;
+    let file = shown(&question.folder.join(subject.file).display().to_string());
+    let name = shown(&subject.name);
+    let asked = if subject.runs.adapter.is_some() {
+        tr!(
+            "workbench-extensions-run-consent-launch-question",
+            file = file,
+            name = name
+        )
+    } else {
+        tr!(
+            "workbench-extensions-run-consent-task-question",
+            file = file,
+            name = name
+        )
+    };
+    let mut detail = tr!("workbench-extensions-run-consent-header").to_string();
+    detail.push_str("\n\n");
+    if let Some(previous) = &question.previous {
+        push_before(&mut detail, &runs_text(previous));
+    }
+    detail.push_str(&runs_text(&subject.runs));
+    if let Some(program) = &subject.runs.program {
+        let runs = ProjectInvocation {
+            command: Some(shown(program)),
+            ..ProjectInvocation::default()
+        };
+        push_interpreter(&mut detail, &runs);
+    }
+    let footer = tr!("workbench-extensions-lsp-consent-project-footer");
+    (asked.into(), format!("{}\n\n{}", detail, footer))
+}
+
+/// `text` from a project's file as a prompt shows it: no character of it
+/// can start a line of its own, or reorder one.
+fn shown(text: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    text.chars()
+        .map(|c| match hidden(c) {
+            true => c.escape_default().to_string(),
+            false => c.to_string(),
+        })
+        .collect()
+}
+
+/// All of what `runs` says an entry runs, a line each.
+fn runs_text(runs: &Runs) -> String {
+    let program = runs.program.as_deref().map(|program| {
+        let command = shown(program);
+        tr!("workbench-extensions-lsp-consent-runs", command = command)
+    });
+    // What it starts with: a shell line, a program, or a configuration's
+    // adapter, then its program.
+    let mut head = Vec::new();
+    if let Some(line) = &runs.shell {
+        let command = shown(line);
+        head.push(tr!(
+            "workbench-extensions-run-consent-shell",
+            command = command
+        ));
+    }
+    if let Some(adapter) = &runs.adapter {
+        let adapter = shown(adapter);
+        head.push(tr!(
+            "workbench-extensions-run-consent-adapter",
+            adapter = adapter
+        ));
+    }
+    head.extend(program);
+    if runs.attach {
+        head.push(tr!("workbench-extensions-run-consent-attach"));
+    }
+    let args: Vec<String> = runs.args.iter().map(|arg| shown(arg)).collect();
+    let env: BTreeMap<String, String> = runs
+        .env
+        .iter()
+        .map(|(name, value)| (shown(name), shown(value)))
+        .collect();
+    let last = head.pop().unwrap_or_default();
+    let mut text: String = head.iter().map(|line| indented(line)).collect();
+    text.push_str(&lines_text(last, &args, &env));
+    let folder = match runs.cwd.as_str() {
+        "" => ".".to_owned(),
+        cwd => shown(cwd),
+    };
+    let folder = tr!("workbench-extensions-run-consent-folder", folder = folder);
+    text.push_str(&indented(&folder));
+    if let Some(task) = &runs.pre_launch_task {
+        let task = shown(task);
+        let line = tr!("workbench-extensions-run-consent-pre-launch", task = task);
+        text.push_str(&indented(&line));
+    }
+    if let Some(settings) = &runs.adapter_args {
+        let settings = shown(settings);
+        let line = tr!(
+            "workbench-extensions-run-consent-adapter-settings",
+            settings = settings
+        );
+        text.push_str(&indented(&line));
+    }
+    text
 }
 
 /// A project file's server's changed command, arguments or environment.

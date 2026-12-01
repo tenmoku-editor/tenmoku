@@ -45,6 +45,9 @@
 //! [`ExtensionConsent`] is a [`Global`] that changes with each of these, so
 //! a view can follow it with `cx.observe_global::<ExtensionConsent>`.
 //!
+//! The file also keeps the decisions on what a project's task and launch
+//! files run ([`crate::run_consent`]), by folder.
+//!
 //! The same file keeps the decisions on the language servers a project's
 //! settings file runs ([`project`]): its `[lsp.servers.<name>]` command,
 //! arguments and environment, its `lsp.python_environment`, and the content
@@ -83,7 +86,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use self::lsp_consent_snapshot::{Hold, Snapshots};
-use crate::lsp::hand_extension_servers;
+use crate::{lsp::hand_extension_servers, run_consent::FolderRecord};
 
 #[path = "lsp_consent_snapshot.rs"]
 mod lsp_consent_snapshot;
@@ -600,6 +603,9 @@ struct ConsentFile {
     /// The project settings files whose servers were decided on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     project: Vec<ProjectRecord>,
+    /// The folders whose tasks and launch configurations were decided on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folder: Vec<FolderRecord>,
 }
 
 /// What a project settings file's server runs, as the effective settings
@@ -780,6 +786,69 @@ impl ConsentStore {
         self.update(|file| file.project.retain(|record| !forget(&record.file)))
     }
 
+    /// The record of the canonical `folder`'s tasks and launch
+    /// configurations: `None` if it has none; why if the file can't be read
+    /// or parsed.
+    pub(crate) fn folder(&self, folder: &Path) -> Result<Option<FolderRecord>, String> {
+        Ok(self
+            .read_file()?
+            .folder
+            .into_iter()
+            .find(|record| record.folder == folder))
+    }
+
+    /// Makes `first` its folder's record unless there's one by now, as
+    /// [`ConsentStore::record`] writes: returns the folder's record.
+    pub(crate) fn first_folder(&self, first: FolderRecord) -> io::Result<FolderRecord> {
+        let mut kept = first.clone();
+        self.update(|file| {
+            match file
+                .folder
+                .iter()
+                .find(|record| record.folder == first.folder)
+            {
+                Some(record) => kept = record.clone(),
+                None => file.folder.push(first),
+            }
+        })?;
+        Ok(kept)
+    }
+
+    /// Lays the decisions `changes` holds over its folder's record
+    /// ([`FolderRecord::lay_over`]), making the record if there's none, as
+    /// [`ConsentStore::record`] writes.
+    pub(crate) fn record_folder(&self, changes: FolderRecord) -> io::Result<()> {
+        self.update(|file| {
+            let at = match file
+                .folder
+                .iter()
+                .position(|record| record.folder == changes.folder)
+            {
+                Some(at) => at,
+                None => {
+                    file.folder.push(FolderRecord {
+                        folder: changes.folder.clone(),
+                        ..FolderRecord::default()
+                    });
+                    file.folder.len() - 1
+                }
+            };
+            file.folder[at].lay_over(changes);
+        })
+    }
+
+    /// Removes the records of the folders `forget` picks, as
+    /// [`ConsentStore::record`] writes; writes nothing if there are none.
+    pub(crate) fn forget_folders(&self, forget: impl Fn(&Path) -> bool) -> io::Result<()> {
+        if !self
+            .read_file()
+            .is_ok_and(|file| file.folder.iter().any(|record| forget(&record.folder)))
+        {
+            return Ok(());
+        }
+        self.update(|file| file.folder.retain(|record| !forget(&record.folder)))
+    }
+
     /// The whole file, empty if it's missing; why if it can't be read or
     /// parsed.
     fn read_file(&self) -> Result<ConsentFile, String> {
@@ -803,6 +872,7 @@ impl ConsentStore {
             let mut file = self.read_file().map_err(io::Error::other)?;
             change(&mut file);
             file.project.sort_by(|a, b| a.file.cmp(&b.file));
+            file.folder.sort_by(|a, b| a.folder.cmp(&b.folder));
             let text = toml::to_string(&file).map_err(io::Error::other)?;
             write(&self.path, format!("{HEADER}{text}").as_bytes())
         })?

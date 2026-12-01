@@ -686,6 +686,9 @@ fn tasks_do_not_wait_for_the_configurations(cx: &mut TestAppContext) {
         ]
     );
     click(&mut debug, "icon-button:title-run-play");
+    // Written since the folder was trusted: it asks first.
+    debug.cx.simulate_prompt_answer("Allow");
+    debug.cx.run_until_parked();
     let terminal = debug
         .cx
         .update(|_, cx| debug.workbench.read(cx).terminal().clone());

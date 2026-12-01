@@ -122,6 +122,7 @@ mod quickfix;
 mod quickfix_commands;
 mod quickfix_fill;
 mod references_panel;
+mod run_consent;
 pub mod run_process;
 mod run_widget_debug;
 pub mod runs;
@@ -267,6 +268,7 @@ pub fn init(cx: &mut App) {
     lane_marks::init(cx);
     debug_breakpoints::init(cx);
     debug_session::init(cx);
+    run_consent::init(cx);
     debug_runs::init(cx);
     debug_gutter::init(cx);
     debug_panel::init(cx);

@@ -1,7 +1,8 @@
 //! What a project can run: the tasks its `.tenmoku/tasks.toml` defines and
 //! the ones its build files imply. This is the data model only; nothing here
 //! runs a task, and a task's command comes from the project, so whoever runs
-//! one has to hold the folder's trust first.
+//! one has to hold the folder's trust first, and, for a tasks file's, the
+//! user's consent to what it runs ([`crate::run_consent`]).
 //!
 //! [`load`] reads through [`ProjectFiles`], so no test needs a real project.
 //!
@@ -283,7 +284,15 @@ pub fn load(files: &dyn ProjectFiles, root: &Path) -> (Vec<Task>, Vec<TaskDiagno
             .filter(|task| !labels.contains(&task.label)),
     );
     choose_defaults(&mut tasks, &mut diagnostics);
+    // What's read from the file is consented to before it runs.
+    crate::run_consent::note_tasks(root, &tasks);
     (tasks, diagnostics)
+}
+
+/// The tasks file's usable entries, reading nothing else: what's consented
+/// to as a folder is trusted ([`crate::run_consent`]).
+pub(crate) fn file_entries(files: &dyn ProjectFiles, root: &Path) -> Vec<Task> {
+    file_tasks(files, root, &mut Vec::new())
 }
 
 /// The tasks file's usable entries: none if it isn't there.

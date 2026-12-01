@@ -473,6 +473,7 @@ pub(super) fn reset(cx: &mut App) {
     state.pending.clear();
     *lock(&state.consented) = Consented::default();
     state.decisions += 1;
+    crate::run_consent::reset(cx);
 }
 
 /// How many decisions have been made: a workbench applies its project
@@ -808,7 +809,8 @@ pub(crate) fn forget_untrusted_soon(cx: &mut App) {
 /// Forgets the records, here and in the consent file, and the pending
 /// servers, of the project files whose folders the user decided aren't
 /// trusted, theirs or an ancestor's decision: trusting one again consents
-/// to what its servers run then.
+/// to what its servers run then. Those folders' task and launch records go
+/// too ([`crate::run_consent::forget_untrusted`]).
 pub(crate) fn forget_untrusted(cx: &mut App) {
     cx.default_global::<ProjectConsent>().forget_due = false;
     let decided = kiln_shell::trust::decisions(cx);
@@ -837,6 +839,9 @@ pub(crate) fn forget_untrusted(cx: &mut App) {
             consent.display()
         );
     }
+    let decided = kiln_shell::trust::decisions(cx);
+    let folders = move |folder: &Path| decided(folder) == Some(false);
+    crate::run_consent::forget_untrusted(&folders, cx);
 }
 
 /// Lets `pending`'s servers run exactly what it shows, from now on and in

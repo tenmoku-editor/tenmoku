@@ -113,6 +113,25 @@ workbench-extensions-lsp-consent-project-files-header =
 workbench-extensions-lsp-consent-changed-file = Changed file: { $path }
 workbench-extensions-lsp-consent-project-footer = It runs with your permissions, outside any sandbox. Don't Allow keeps it from running and isn't asked again until it changes.
 
+## A project's task or launch configuration's consent prompt
+## (lsp_consent_prompt.rs), with the lines above. `$file` is the file it's
+## in, such as /work/app/.tenmoku/tasks.toml, and `$name` its label or name.
+
+workbench-extensions-run-consent-task-question = Allow { $file } to run the task { $name }?
+workbench-extensions-run-consent-launch-question = Allow { $file } to start the launch configuration { $name }?
+workbench-extensions-run-consent-header = It's new or changed since you trusted this folder.
+# A task's line, run by the shell.
+workbench-extensions-run-consent-shell = Runs in the shell: { $command }
+workbench-extensions-run-consent-adapter = Debug adapter: { $adapter }
+workbench-extensions-run-consent-attach = Attaches to a running program.
+# The folder it runs in, from the project's own.
+workbench-extensions-run-consent-folder = Folder: { $folder }
+workbench-extensions-run-consent-pre-launch = Runs this task first: { $task }
+# The settings passed to the debug adapter, as JSON.
+workbench-extensions-run-consent-adapter-settings = Adapter settings: { $settings }
+# A start refused because the user chose Don't Allow for it as it is now.
+workbench-extensions-run-consent-declined = { $name } didn't run: you didn't allow it as it is now.
+
 ## The code plugins in Extensions: Show Installed, revoking and
 ## uninstalling them (plugin_manage.rs)
 

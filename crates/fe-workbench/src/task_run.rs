@@ -39,11 +39,13 @@ use fe_editor::diagnostics::{Problem, Severity};
 use fe_terminal_view::{TerminalView, TerminalViewEvent};
 use fe_text::Text;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Subscription, Window};
+use kiln::core::trust::canonical;
 use kiln_l10n::tr;
 
 use crate::{
     Workbench,
     dock::problems_panel::{ColumnUnit, SourceProblem, byte_column, read_text},
+    run_consent::{self, Gate},
     runs::{MAX_FINISHED, RunEnd, RunId, RunKind, RunSummary, Runs},
     task_defs::{Group, Task},
     task_problems::{self, Matcher, TaskProblem},
@@ -372,7 +374,9 @@ impl Workbench {
     /// Runs `task` and shows the terminal dock with it, focused there as a
     /// new terminal is, and remembers it as the last task. A task's command
     /// comes from the project, so one in a root that isn't trusted is refused
-    /// with a toast offering to trust it.
+    /// with a toast offering to trust it, and a tasks file's runs only as
+    /// the user consented to it, asked first if they haven't
+    /// ([`crate::run_consent`]).
     pub fn run_task(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
         self.run_task_then(task, None, window, cx);
     }
@@ -393,7 +397,9 @@ impl Workbench {
     /// [`Workbench::run_task`], then once its session exits, hands `reading`
     /// its exit code and the lines of all its output that `keep` keeps; or
     /// `None` if its tab closes or reruns first. Nothing if it doesn't
-    /// start: whether it started.
+    /// start: whether it started. One that must first ask for consent
+    /// doesn't, whatever the answer: a caller asks before (the debugger
+    /// does).
     pub(crate) fn run_task_reading(
         &mut self,
         task: Task,
@@ -420,6 +426,27 @@ impl Workbench {
                 .action(tr!("workbench-lsp-tasks-trust-folder"), trust);
             toast::show(cx, toast);
             return false;
+        }
+        if let Some(root) = self.root().map(ToOwned::to_owned) {
+            let folder = canonical(&root);
+            let subject = run_consent::task_subject(&task, &[&folder, &root]);
+            match run_consent::gate(&folder, subject.as_slice(), cx) {
+                Gate::Run => {}
+                Gate::Refused(name) => {
+                    toast::show(cx, run_consent::refused_toast(&name));
+                    return false;
+                }
+                Gate::Ask(question) => {
+                    // Nothing reading its exit is left to hear it.
+                    let retries = reading.is_none();
+                    question.hold(window, cx, move |workbench, allowed, window, cx| {
+                        if allowed && retries && workbench.root() == Some(root.as_path()) {
+                            workbench.run_task_with(task, heard, None, window, cx);
+                        }
+                    });
+                    return false;
+                }
+            }
         }
         let terminal = self.terminal().clone();
         let before: Vec<EntityId> = (terminal.read(cx).views()).map(Entity::entity_id).collect();

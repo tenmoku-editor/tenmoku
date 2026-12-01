@@ -52,12 +52,14 @@ use gpui::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     Task, WeakEntity, Window, div, px, svg,
 };
+use kiln::core::trust::canonical;
 use kiln_l10n::tr;
 
 use crate::{
     GitPanel, TrustChanged, Workbench,
     dock::DockOp,
     git::GitState,
+    run_consent::{self, Gate, RunConsent},
     run_process::{LineSink, RunProcess, RunSpec, RunUpdate, Stream},
     runs::{RunId, RunKind, RunStatus, Runs, RunsEvent},
     task_commands::Files,
@@ -84,6 +86,11 @@ pub(crate) enum CheckStatus {
     Failed,
     /// Its run was stopped from elsewhere.
     Cancelled,
+    /// Its task is new or changed since the folder was trusted: it doesn't
+    /// run until the user allows it, which running the task asks.
+    NeedsConsent,
+    /// The user refused its task as it is.
+    Refused,
 }
 
 impl CheckStatus {
@@ -98,6 +105,8 @@ impl CheckStatus {
             Self::Passed => tr!("workbench-changes-check-passed"),
             Self::Failed => tr!("workbench-changes-check-failed"),
             Self::Cancelled => tr!("workbench-changes-check-cancelled"),
+            Self::NeedsConsent => tr!("workbench-changes-check-needs-consent"),
+            Self::Refused => tr!("workbench-changes-check-refused"),
         }
     }
 
@@ -107,9 +116,12 @@ impl CheckStatus {
             Self::Passed => Icon::Check,
             Self::Failed => Icon::X,
             Self::Pending => Icon::CircleDot,
-            Self::NothingStaged | Self::Untrusted | Self::Unavailable | Self::Cancelled => {
-                Icon::Minus
-            }
+            Self::NothingStaged
+            | Self::Untrusted
+            | Self::Unavailable
+            | Self::Cancelled
+            | Self::NeedsConsent
+            | Self::Refused => Icon::Minus,
         }
     }
 }
@@ -195,6 +207,10 @@ pub(crate) struct PreCommitChecks {
     trust_followed: Option<Subscription>,
     /// Following the settings files, from the first listing on.
     settings_followed: Option<Subscription>,
+    /// Following the decisions on tasks ([`run_consent`]), likewise, and
+    /// how many there were when last looked.
+    consent_followed: Option<Subscription>,
+    decisions: u64,
     /// The workbench's runs, and following them, once a check has started.
     runs: Option<Entity<Runs>>,
     _runs: Option<Subscription>,
@@ -218,6 +234,8 @@ impl PreCommitChecks {
             workbench: None,
             trust_followed: None,
             settings_followed: None,
+            consent_followed: None,
+            decisions: 0,
             runs: None,
             _runs: None,
             #[cfg(test)]
@@ -244,6 +262,7 @@ impl PreCommitChecks {
     ) {
         self.git = git;
         self.follow_settings(cx);
+        self.follow_consent(cx);
         let reading = identify(self.root.clone(), files, cx);
         self.identifying = Some(cx.spawn(async move |panel, cx| {
             let staged = reading.await;
@@ -285,6 +304,32 @@ impl PreCommitChecks {
             }
         });
         self.settings_followed = Some(followed);
+    }
+
+    /// Follows the decisions on tasks, from the first listing on: one made
+    /// while a check waits for it, or is refused, starts over.
+    fn follow_consent(&mut self, cx: &mut Context<GitPanel>) {
+        if self.consent_followed.is_some() {
+            return;
+        }
+        self.decisions = run_consent::decisions(cx);
+        let followed = cx.observe_global::<RunConsent>(|panel, cx| {
+            let checks = &mut panel.pre_commit;
+            let decisions = run_consent::decisions(cx);
+            if std::mem::replace(&mut checks.decisions, decisions) == decisions {
+                return;
+            }
+            let held = |check: &Check| {
+                matches!(
+                    check.status,
+                    CheckStatus::NeedsConsent | CheckStatus::Refused
+                )
+            };
+            if checks.checks.iter().any(held) {
+                checks.restart_if_listed(cx);
+            }
+        });
+        self.consent_followed = Some(followed);
     }
 
     /// The workbench, following its trust from the first time it's asked
@@ -405,6 +450,18 @@ impl PreCommitChecks {
             self.current = None;
             return;
         };
+        // Never asked about here: it runs once consented to.
+        match self.consent(&task, cx) {
+            Gate::Run => {}
+            Gate::Refused(_) => {
+                self.checks[at].status = CheckStatus::Refused;
+                return self.next(at + 1, cx);
+            }
+            Gate::Ask(_) => {
+                self.checks[at].status = CheckStatus::NeedsConsent;
+                return self.next(at + 1, cx);
+            }
+        }
         self.checks[at].status = CheckStatus::Running;
         #[cfg(test)]
         if let Some(fake) = cx.try_global::<FakeCheckRunner>().cloned() {
@@ -469,6 +526,16 @@ impl PreCommitChecks {
             });
             kept.ok();
         }));
+    }
+
+    /// Whether `task`, a check's, may run now.
+    fn consent(&self, task: &ProjectTask, cx: &mut Context<GitPanel>) -> Gate {
+        let Some(root) = &self.root else {
+            return Gate::Run;
+        };
+        let folder = canonical(root);
+        let subject = run_consent::task_subject(task, &[&folder, root]);
+        run_consent::gate(&folder, subject.as_slice(), cx)
     }
 
     /// Run `id` changed: if it's the running check's and it's ended, the

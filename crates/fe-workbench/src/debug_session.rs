@@ -101,6 +101,7 @@ use crate::{
         self, LaunchConfig, PreLaunch, Program,
         variables::{ActiveFile, Values},
     },
+    run_consent::{self, Gate},
     task_commands::project_files,
     task_defs::{self, Group, Task as ProjectTask, TaskCommand},
     task_run::TaskExit,
@@ -885,6 +886,14 @@ fn announce(cx: &mut App, text: impl Into<gpui::SharedString>) {
     fe_ui::announce(cx, text, fe_ui::Politeness::Polite);
 }
 
+/// The adapters a configuration may name, with no user settings: what the
+/// consent to a folder's launch files reads them with
+/// ([`crate::run_consent`]).
+pub(crate) fn launch_registry(cx: &App) -> fe_dap::Registry {
+    let DebugHost { specs, login, .. } = debug_host(cx);
+    launch::registry(&specs, &DebugSettings::default(), login)
+}
+
 /// The task a detected Cargo configuration's build runs as: `argv` in the
 /// root, a build, its rendered diagnostics matched as cargo's are.
 fn cargo_build_task(argv: &[String], root: &Path) -> ProjectTask {
@@ -1064,9 +1073,8 @@ impl Workbench {
                 }
                 let Listing { configs, tasks, .. } = listing;
                 match configs.into_iter().find(|config| config.name == name) {
-                    Some(mut config) => {
-                        config.args.extend(args);
-                        workbench.start_config(id, config, tasks, window, cx);
+                    Some(config) => {
+                        workbench.start_config(id, config, args, tasks, window, cx);
                     }
                     None => {
                         debugger.update(cx, |debugger, cx| debugger.give_up(id, cx));
@@ -1114,7 +1122,7 @@ impl Workbench {
     /// asked for, if it did, go after the configuration's.
     pub(crate) fn start_debug_configuration(
         &mut self,
-        mut config: LaunchConfig,
+        config: LaunchConfig,
         tasks: Vec<ProjectTask>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1127,18 +1135,22 @@ impl Workbench {
             return toast::show(cx, untrusted_toast());
         }
         let args = args.unwrap_or_default();
-        config.args.extend(args.iter().cloned());
         let id = debugger.update(cx, |debugger, cx| {
-            debugger.begin_start(&config.name, args, cx)
+            debugger.begin_start(&config.name, args.clone(), cx)
         });
-        self.start_config(id, config, tasks, window, cx);
+        self.start_config(id, config, args, tasks, window, cx);
     }
 
-    /// Start `id` of `config`: its pre-launch step, then its launch.
+    /// Start `id` of `config`, as read, with the extra arguments `args`
+    /// after its own: its pre-launch step, then its launch. A launch file's
+    /// configuration, and a tasks file's pre-launch task, start only as the
+    /// user consented to them, asked first if they haven't
+    /// ([`crate::run_consent`]).
     fn start_config(
         &mut self,
         id: u64,
-        config: LaunchConfig,
+        mut config: LaunchConfig,
+        args: Vec<String>,
         tasks: Vec<ProjectTask>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1163,6 +1175,35 @@ impl Workbench {
         if !config.can_start() {
             return give_up(cannot(config.blockers.join("; ")), cx);
         }
+        let roots = [root.as_path(), self.root().unwrap_or(&root)];
+        let first = match &config.pre_launch {
+            Some(PreLaunch::Task(label)) => tasks.iter().find(|task| task.label == *label),
+            _ => None,
+        };
+        let subjects: Vec<_> = run_consent::launch_subject(&config, &roots)
+            .into_iter()
+            .chain(first.and_then(|task| run_consent::task_subject(task, &roots)))
+            .collect();
+        match run_consent::gate(&root, &subjects, cx) {
+            Gate::Run => {}
+            Gate::Refused(name) => return give_up(run_consent::refused_toast(&name), cx),
+            Gate::Ask(question) => {
+                return question.hold(window, cx, move |workbench, allowed, window, cx| {
+                    let Some(debugger) = workbench.debugger(cx) else {
+                        return;
+                    };
+                    if !debugger.read(cx).is_starting(id) {
+                        return;
+                    }
+                    if allowed && workbench.root().map(canonical) == Some(root) {
+                        workbench.start_config(id, config, args, tasks, window, cx);
+                    } else {
+                        debugger.update(cx, |debugger, cx| debugger.give_up(id, cx));
+                    }
+                });
+            }
+        }
+        config.args.extend(args);
         let (task, bin) = match &config.pre_launch {
             None => return self.launch_debug(id, config, None, cx),
             Some(PreLaunch::Task(label)) => {
