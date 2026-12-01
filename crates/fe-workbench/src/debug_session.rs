@@ -5,7 +5,17 @@
 //!
 //! - **One [`Debugger`] per window**, made with its workbench ([`init`]) and
 //!   found through [`Workbench::debugger`] or [`debugger_of`]. It holds the
-//!   window's session, one at a time: starting another stops it.
+//!   window's start's session, one at a time (starting another stops it),
+//!   and the child sessions its adapter asks for (`startDebugging`, D23),
+//!   started beside it on the same host, theirs too.
+//! - **The UI follows one session** ([`Debugger::focus_session`]): every
+//!   accessor that says "the session", and every [`DebuggerEvent`], is of
+//!   that one; a switch tells its state, stop and breakpoints afresh, and
+//!   [`SessionsEvent`] tells the switch and the others' output. It moves
+//!   on `debug.show_session`'s pick, when a session stops while the one
+//!   followed isn't stopped, and to a child's parent when the child ends.
+//!   Stopping a session stops its children; a session's end does too, and
+//!   a child that ended goes. See `docs/decisions/5tg8kxgysv-multiple-debug-sessions.md`.
 //! - **Commands** (`workbench_commands.rs`): `debug.start` shows the
 //!   configuration picker ([`picker`]), or continues a stopped session;
 //!   `debug.stop` ends the session (or a start under way); `debug.rerun_last`
@@ -77,9 +87,9 @@ use std::{
 use fe_buffer::Buffer;
 use fe_config::debug_settings::DebugSettings;
 use fe_dap::{
-    AdapterLauncher, AdapterSpec, Clock, Control, Controls, DapEvent, Disabled, EndReason, Epoch,
-    HostOs, LocalLauncher, LogEntry, RequestError, Resume, Session, SessionError, SessionState,
-    SystemClock, TerminalReply, TerminalStarted, Timeouts,
+    AdapterLauncher, AdapterSpec, ChildReply, Clock, Control, Controls, DapEvent, Disabled,
+    EndReason, Epoch, HostOs, LocalLauncher, LogEntry, RequestError, Resume, Session, SessionError,
+    SessionOptions, SessionState, SystemClock, TerminalReply, TerminalStarted, Timeouts,
     protocol::{
         Breakpoint as AdapterBreakpoint, BreakpointBody, BreakpointsBody,
         ExceptionBreakpointsFilter, OutputBody, SetBreakpointsArguments,
@@ -265,6 +275,33 @@ pub enum DebuggerEvent {
     Breakpoints(PathBuf),
 }
 
+/// What a [`Debugger`] tells of its several sessions (D23), beside the
+/// [`DebuggerEvent`]s, which are all of the session the UI follows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionsEvent {
+    /// The UI follows session `to` now, instead of `from`. The
+    /// [`DebuggerEvent`]s that follow tell where `to` is: its state, its
+    /// stop if it's stopped, and its files' breakpoints.
+    Focused { from: Option<u64>, to: u64 },
+    /// Output of session `id`, which the UI doesn't follow.
+    Output { id: u64, body: Box<OutputBody> },
+    /// Session `id`, a child that ended, is gone: nothing more comes of it.
+    Retired(u64),
+}
+
+/// One of the window's sessions, as the session picker lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionInfo {
+    pub id: u64,
+    pub parent: Option<u64>,
+    /// How many parents it has: 0 for the start's.
+    pub depth: usize,
+    pub name: String,
+    pub state: SessionState,
+    /// Whether the UI follows it.
+    pub focused: bool,
+}
+
 /// A start under way: its configuration read, its pre-launch build, or its
 /// configuration resolved.
 struct Starting {
@@ -278,6 +315,8 @@ struct FileSend {
     /// Which send it is: 0 for the session's own, as it configured.
     generation: u64,
     lines: Vec<u32>,
+    /// The store's change of the file it carries ([`Running::changes`]).
+    change: u64,
 }
 
 /// Run to cursor's hidden breakpoint (§5): sent with its file's set until
@@ -301,10 +340,13 @@ pub(crate) struct OneShot {
     pub(crate) failed: bool,
 }
 
-/// The window's session.
+/// One of the window's sessions.
 struct Running {
     id: u64,
-    /// Its configuration's name.
+    /// The session whose adapter asked for it (`startDebugging`, D23), if
+    /// it's a child.
+    parent: Option<u64>,
+    /// Its configuration's name: a child's own `name`, if it gives one.
     name: String,
     /// Its adapter's name, which the exception filters chosen are kept by.
     adapter: String,
@@ -329,9 +371,16 @@ struct Running {
     unconfirmed: BTreeSet<PathBuf>,
     /// The number the next send gets.
     next_send: u64,
-    /// By canonical path: the generation of the send whose reply last set
-    /// the file's verification. A `breakpoint` event answers no send.
+    /// By canonical path: the store's change of the file that the send
+    /// whose reply last set its verification carried. A `breakpoint` event
+    /// answers no send.
     answered: BTreeMap<PathBuf, u64>,
+    /// By canonical path: how many times the store has said the file
+    /// changed since the start's session began; a child counts on from its
+    /// parent's count. One change is the same number in every session, so
+    /// the gutter's wait for one is answered by whichever session the UI
+    /// follows (D23).
+    changes: BTreeMap<PathBuf, u64>,
     /// Files whose breakpoints changed before the session was configured:
     /// sent once it is.
     pending: BTreeSet<PathBuf>,
@@ -355,7 +404,13 @@ pub struct Debugger {
     settings: DebugSettings,
     next_id: u64,
     starting: Option<Starting>,
-    session: Option<Running>,
+    /// The window's sessions (D23): a start's, then the children its
+    /// adapter asks for, each after its parent. A start replaces them all,
+    /// and a child goes once it has ended.
+    sessions: Vec<Running>,
+    /// The session the UI follows: the start's, until another is picked
+    /// (`debug.show_session`), or stops while it doesn't.
+    focused: Option<u64>,
     /// The configuration last started, by name, for `debug.rerun_last`.
     last: Option<String>,
     /// java-debug's jar, for jdtls (D21b).
@@ -375,12 +430,143 @@ pub struct Debugger {
 }
 
 impl EventEmitter<DebuggerEvent> for Debugger {}
+impl EventEmitter<SessionsEvent> for Debugger {}
 
 impl Debugger {
+    /// The session the UI follows ([`Debugger::focus_session`]): the
+    /// session of the accessors below, which say "the session".
+    fn focused(&self) -> Option<&Running> {
+        let id = self.focused?;
+        self.sessions.iter().find(|running| running.id == id)
+    }
+
+    fn focused_mut(&mut self) -> Option<&mut Running> {
+        let id = self.focused?;
+        self.current(id)
+    }
+
+    /// Session `id`, if it's one of the window's.
+    fn running(&self, id: u64) -> Option<&Running> {
+        self.sessions.iter().find(|running| running.id == id)
+    }
+
+    /// The window's sessions, each after its parent, the start's first;
+    /// none once a start replaces them.
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        let mut listed = Vec::new();
+        self.list_children(None, 0, &mut listed);
+        listed
+    }
+
+    fn list_children(&self, parent: Option<u64>, depth: usize, listed: &mut Vec<SessionInfo>) {
+        for running in self.sessions.iter().filter(|r| r.parent == parent) {
+            listed.push(SessionInfo {
+                id: running.id,
+                parent,
+                depth,
+                name: running.name.clone(),
+                state: running.state.clone(),
+                focused: self.focused == Some(running.id),
+            });
+            self.list_children(Some(running.id), depth + 1, listed);
+        }
+    }
+
+    /// Session `id` and its children's, their children's and so on.
+    fn tree(&self, id: u64) -> Vec<u64> {
+        let mut tree = vec![id];
+        let mut at = 0;
+        while at < tree.len() {
+            let parent = tree[at];
+            let children = self.sessions.iter().filter(|r| r.parent == Some(parent));
+            tree.extend(children.map(|running| running.id));
+            at += 1;
+        }
+        tree
+    }
+
+    /// Has the UI follow session `id` (`debug.show_session`): the toolbar,
+    /// the run widget, the gutter, Call Stack, Variables and the console.
+    /// Whether it's one of the window's.
+    pub fn focus_session(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        if self.running(id).is_none() {
+            return false;
+        }
+        if self.focused == Some(id) {
+            return true;
+        }
+        let from = self.focused.replace(id);
+        // Every file either session has said something of is drawn again.
+        let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
+        for running in [from, Some(id)].into_iter().flatten() {
+            if let Some(running) = self.running(running) {
+                paths.extend(running.verification.keys().cloned());
+            }
+        }
+        cx.emit(SessionsEvent::Focused { from, to: id });
+        if let Some(running) = self.running(id) {
+            cx.emit(DebuggerEvent::State(running.state.clone()));
+        }
+        if let Some(stop) = self.stop_location().cloned() {
+            cx.emit(DebuggerEvent::Stopped(stop));
+        }
+        for path in paths {
+            cx.emit(DebuggerEvent::Breakpoints(path));
+        }
+        cx.notify();
+        true
+    }
+
+    /// What the UI follows instead of a session going, from its parent
+    /// `parent` up: the nearest live one, else the start's.
+    fn fallback(&self, parent: u64) -> Option<u64> {
+        let mut at = self.running(parent);
+        while let Some(running) = at {
+            if running.live() {
+                return Some(running.id);
+            }
+            at = running.parent.and_then(|parent| self.running(parent));
+        }
+        self.root_session_id()
+    }
+
+    /// Drops session `id`, a child that ended (D23): its children become
+    /// its parent's, the UI follows another if it followed it, and
+    /// [`SessionsEvent::Retired`] says it's gone.
+    fn retire(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(at) = self.sessions.iter().position(|running| running.id == id) else {
+            return;
+        };
+        let Some(parent) = self.sessions[at].parent else {
+            // The start's session stays, ended.
+            return;
+        };
+        for running in &mut self.sessions {
+            if running.parent == Some(id) {
+                running.parent = Some(parent);
+            }
+        }
+        if self.focused == Some(id)
+            && let Some(to) = self.fallback(parent)
+        {
+            self.focus_session(to, cx);
+        }
+        self.sessions.remove(at);
+        cx.emit(SessionsEvent::Retired(id));
+        cx.notify();
+    }
+
+    /// Tells `event` of session `id`, if the UI follows it.
+    fn tell(&self, id: u64, event: DebuggerEvent, cx: &mut Context<Self>) {
+        if self.focused == Some(id) {
+            cx.emit(event);
+        }
+    }
+
     /// The session's state: the last one's once it has ended, `None` if
     /// none has started.
     pub fn state(&self) -> Option<SessionState> {
-        self.session.as_ref().map(|running| running.state.clone())
+        self.focused().map(|running| running.state.clone())
     }
 
     /// The configuration of the start under way, if one is.
@@ -390,7 +576,7 @@ impl Debugger {
 
     /// Whether a session is starting or hasn't ended.
     pub fn is_active(&self) -> bool {
-        self.starting.is_some() || (self.session.as_ref()).is_some_and(|running| !running.ended())
+        self.starting.is_some() || self.focused().is_some_and(|running| !running.ended())
     }
 
     /// Which controls are enabled now and why the others aren't: from the
@@ -403,7 +589,7 @@ impl Debugger {
                 ..Controls::none(Disabled::Starting)
             };
         }
-        match &self.session {
+        match self.focused() {
             Some(running) if !running.ended() => running.session.controls(),
             _ => Controls::none(Disabled::Ended),
         }
@@ -411,7 +597,7 @@ impl Debugger {
 
     /// Where the program is stopped, while it is.
     pub fn stop_location(&self) -> Option<&StopLocation> {
-        let running = self.session.as_ref()?;
+        let running = self.focused()?;
         let stop = running.stop.as_ref()?;
         let current = running.state == SessionState::Stopped && running.live();
         (current && stop.epoch == running.session.epoch()).then_some(stop)
@@ -420,7 +606,7 @@ impl Debugger {
     /// What the adapter said of the breakpoints of the file at canonical
     /// `path`, by line, this session.
     pub fn verification(&self, path: &Path) -> &[Verification] {
-        (self.session.as_ref())
+        (self.focused())
             .and_then(|running| running.verification.get(path))
             .map_or(&[], Vec::as_slice)
     }
@@ -429,28 +615,30 @@ impl Debugger {
     /// canonical `path` this session (0 is the session's own, as it
     /// configured).
     pub fn send_generation(&self, path: &Path) -> Option<u64> {
-        (self.session.as_ref())
+        (self.focused())
             .and_then(|running| running.sent.get(path))
             .map(|send| send.generation)
     }
 
-    /// The generation of the send that will carry the file's latest change:
-    /// a file whose change waits for the session to be configured gets the
-    /// next one, else the last sent. Its reply, or a later one, answers
-    /// the change; an earlier send's doesn't.
+    /// The store's change of the file that the send that will carry its
+    /// latest change carries: a file whose change waits for the session to
+    /// be configured gets the latest, else the last sent's. Its reply, or
+    /// a later one, answers the change; an earlier send's doesn't. Changes
+    /// are counted alike in every session ([`Running::changes`]), so a
+    /// wait for one is answered by the session the UI follows, whichever.
     pub fn awaited_generation(&self, path: &Path) -> Option<u64> {
-        let running = self.session.as_ref()?;
+        let running = self.focused()?;
         if running.pending.contains(path) {
-            return Some(running.next_send);
+            return Some(running.changes.get(path).copied().unwrap_or(0));
         }
-        running.sent.get(path).map(|send| send.generation)
+        running.sent.get(path).map(|send| send.change)
     }
 
-    /// The generation of the send whose reply the file's
-    /// [`verification`](Self::verification) is, if any: a `breakpoint`
-    /// event changes the verification but answers no send.
+    /// The store's change of the file that the send whose reply the file's
+    /// [`verification`](Self::verification) is carried, if any: a
+    /// `breakpoint` event changes the verification but answers no send.
     pub fn answered_generation(&self, path: &Path) -> Option<u64> {
-        (self.session.as_ref())
+        (self.focused())
             .and_then(|running| running.answered.get(path))
             .copied()
     }
@@ -458,23 +646,33 @@ impl Debugger {
     /// The session's number in the window, or the last one's: a restart
     /// keeps it.
     pub fn session_id(&self) -> Option<u64> {
-        self.session.as_ref().map(|running| running.id)
+        self.focused().map(|running| running.id)
+    }
+
+    /// The number of the start's session, whose children the others are,
+    /// or the last one's.
+    pub fn root_session_id(&self) -> Option<u64> {
+        let root = self
+            .sessions
+            .iter()
+            .find(|running| running.parent.is_none());
+        root.map(|running| running.id)
     }
 
     /// The configuration of the session, or of the last one.
     pub fn configuration(&self) -> Option<&str> {
-        self.session.as_ref().map(|running| running.name.as_str())
+        self.focused().map(|running| running.name.as_str())
     }
 
     /// The session, or the last one, for requests of the cards after this
     /// one (D8's steps, D9's panels).
     pub fn session(&self) -> Option<&Session> {
-        self.session.as_ref().map(|running| &running.session)
+        self.focused().map(|running| &running.session)
     }
 
     /// The session's protocol log, or the last one's.
     pub fn log(&self) -> Vec<LogEntry> {
-        (self.session.as_ref()).map_or_else(Vec::new, |running| running.session.log())
+        (self.focused()).map_or_else(Vec::new, |running| running.session.log())
     }
 
     /// The `[debug]` settings the next session starts with.
@@ -488,7 +686,7 @@ impl Debugger {
     /// Q4): resuming or uncertain, Linux's menu bar and fullscreen keep
     /// them.
     pub fn is_paused(&self) -> bool {
-        (self.session.as_ref()).is_some_and(|running| {
+        (self.focused()).is_some_and(|running| {
             running.live()
                 && running.state == SessionState::Stopped
                 && running.session.controls().step.is_enabled()
@@ -513,7 +711,7 @@ impl Debugger {
     /// Run to cursor's hidden breakpoint, while it's set: its file and line
     /// on disk.
     pub fn run_to_cursor_target(&self) -> Option<(&Path, u32)> {
-        let one_shot = self.session.as_ref()?.one_shot.as_ref()?;
+        let one_shot = self.focused()?.one_shot.as_ref()?;
         Some((one_shot.path.as_path(), one_shot.line))
     }
 
@@ -522,7 +720,7 @@ impl Debugger {
     /// window ([`Debugger::set_exception_filter`]), else as the adapter's
     /// default has it. Empty with no session yet.
     pub fn exception_filters(&self) -> Vec<(ExceptionBreakpointsFilter, bool)> {
-        let Some(running) = self.session.as_ref() else {
+        let Some(running) = self.focused() else {
             return Vec::new();
         };
         let offered = (running.session.capabilities())
@@ -542,29 +740,35 @@ impl Debugger {
 
     /// Turns the exception filter `filter` on or off for the session's
     /// adapter, its sessions from now on, and sends the filters on again
-    /// in a `setExceptionBreakpoints` (which replaces the set) while the
-    /// session hasn't ended.
+    /// in a `setExceptionBreakpoints` (which replaces the set) to each of
+    /// the adapter's sessions that hasn't ended.
     pub fn set_exception_filter(&mut self, filter: &str, on: bool, cx: &mut Context<Self>) {
         let filters: Vec<String> = (self.exception_filters().into_iter())
             .filter(|(offered, was)| if offered.filter == filter { on } else { *was })
             .map(|(offered, _)| offered.filter)
             .collect();
-        let Some(running) = self.session.as_ref() else {
+        let Some(adapter) = self.focused().map(|running| running.adapter.clone()) else {
             return;
         };
-        // Every later configuration of this session sends them too: an
-        // emulated restart launches the adapter afresh.
-        running.session.set_exception_filters(filters.clone());
-        self.chosen_filters.insert(running.adapter.clone(), filters);
-        self.send_exception_filters(cx);
+        let mut sessions = Vec::new();
+        for running in self.sessions.iter().filter(|r| r.adapter == adapter) {
+            // Every later configuration of the session sends them too: an
+            // emulated restart launches the adapter afresh.
+            running.session.set_exception_filters(filters.clone());
+            sessions.push(running.id);
+        }
+        self.chosen_filters.insert(adapter, filters);
+        for id in sessions {
+            self.send_exception_filters(id, cx);
+        }
         cx.notify();
     }
 
-    /// Sends the exception filters chosen for the session's adapter, if
+    /// Sends the exception filters chosen for session `id`'s adapter, if
     /// any were and the session is live: after a toggle, and after a
     /// native restart (an emulated one configures with them itself).
-    fn send_exception_filters(&mut self, cx: &mut Context<Self>) {
-        let Some(running) = self.session.as_ref().filter(|running| running.live()) else {
+    fn send_exception_filters(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(running) = self.running(id).filter(|running| running.live()) else {
             return;
         };
         let Some(filters) = self.chosen_filters.get(&running.adapter).cloned() else {
@@ -587,7 +791,7 @@ impl Debugger {
     }
 
     fn current(&mut self, id: u64) -> Option<&mut Running> {
-        self.session.as_mut().filter(|running| running.id == id)
+        self.sessions.iter_mut().find(|running| running.id == id)
     }
 
     /// Whether start `id` is the one under way.
@@ -596,11 +800,11 @@ impl Debugger {
     }
 
     /// Begins a start of the configuration `name` with the extra
-    /// arguments `args`, giving up any other and stopping the session: its
-    /// number. They're the configuration's from now on, for its reruns.
+    /// arguments `args`, giving up any other and stopping the sessions:
+    /// its number. They're the configuration's from now on, for its reruns.
     fn begin_start(&mut self, name: &str, args: Vec<String>, cx: &mut Context<Self>) -> u64 {
         self.give_up_start(cx);
-        self.stop_session(cx);
+        self.stop_all(cx);
         self.next_id += 1;
         self.last = Some(name.to_owned());
         match args.is_empty() {
@@ -640,11 +844,41 @@ impl Debugger {
         }
     }
 
-    /// Stops the session, if it hasn't ended: from now on nothing it asks
+    /// Stops the session the UI follows and its children (`debug.stop`).
+    /// Whether one hadn't ended.
+    fn stop_focused(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.focused {
+            Some(id) => self.stop_tree(id, cx),
+            None => false,
+        }
+    }
+
+    /// Stops every session: a start replaces them, or the folder's trust or
+    /// root went.
+    fn stop_all(&mut self, cx: &mut Context<Self>) -> bool {
+        let ids: Vec<u64> = self.sessions.iter().map(|running| running.id).collect();
+        let mut stopped = false;
+        for id in ids {
+            stopped |= self.stop_one(id, cx);
+        }
+        stopped
+    }
+
+    /// Stops session `id` and its children, their children and so on
+    /// (D23): whether one hadn't ended.
+    fn stop_tree(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        let mut stopped = false;
+        for id in self.tree(id) {
+            stopped |= self.stop_one(id, cx);
+        }
+        stopped
+    }
+
+    /// Stops session `id`, if it hasn't ended: from now on nothing it asks
     /// for runs, and its debuggee tabs whose process hasn't started close.
-    /// Whether there was one.
-    fn stop_session(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(running) = self.session.as_mut().filter(|running| !running.ended()) else {
+    /// Whether it hadn't.
+    fn stop_one(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        let Some(running) = self.current(id).filter(|running| !running.ended()) else {
             return false;
         };
         running.stopping = true;
@@ -699,15 +933,15 @@ impl Running {
     }
 
     /// The verification of a `setBreakpoints` reply for `path`, sent on
-    /// `lines`.
+    /// `lines` carrying the store's `change` of it.
     fn verify(
         &mut self,
         path: PathBuf,
-        generation: u64,
+        change: u64,
         lines: &[u32],
         answered: Vec<AdapterBreakpoint>,
     ) {
-        self.answered.insert(path.clone(), generation);
+        self.answered.insert(path.clone(), change);
         let verification = (lines.iter().zip(answered))
             .map(|(&line, answer)| Verification {
                 line,
@@ -836,7 +1070,8 @@ pub(crate) fn init(cx: &mut App) {
             settings,
             next_id: 0,
             starting: None,
-            session: None,
+            sessions: Vec::new(),
+            focused: None,
             last: None,
             java: crate::debug_java::JavaJar::default(),
             extra_args: HashMap::new(),
@@ -975,7 +1210,7 @@ impl Workbench {
             return;
         };
         let resumed = debugger.update(cx, |debugger, _| {
-            let running = debugger.session.as_ref().filter(|running| running.live())?;
+            let running = debugger.focused().filter(|running| running.live())?;
             let paused = matches!(
                 running.state,
                 SessionState::Stopped | SessionState::Uncertain
@@ -990,14 +1225,15 @@ impl Workbench {
         self.show_debug_picker(reading, window, cx);
     }
 
-    /// `debug.stop`: ends the session, or gives up a start under way.
+    /// `debug.stop`: ends the session the UI follows and its children, or
+    /// gives up a start under way.
     pub(crate) fn debug_stop(&mut self, cx: &mut Context<Self>) {
         let Some(debugger) = self.debugger(cx) else {
             return;
         };
         let stopped = debugger.update(cx, |debugger, cx| {
             let gave_up = debugger.give_up_start(cx);
-            debugger.stop_session(cx) || gave_up
+            debugger.stop_focused(cx) || gave_up
         });
         if !stopped {
             toast::show(cx, Toast::info(tr!("workbench-debug-not-running")));
@@ -1095,7 +1331,7 @@ impl Workbench {
             return;
         };
         let debugger = debugger.read(cx);
-        if debugger.session.is_none() {
+        if debugger.sessions.is_empty() {
             return toast::show(cx, Toast::info(tr!("workbench-debug-none-run")));
         }
         let mut text = String::new();
@@ -1393,7 +1629,7 @@ impl Workbench {
             debugger.update(cx, |debugger, cx| debugger.give_up(id, cx));
             toast::show(cx, toast);
         };
-        let mut options = match options {
+        let options = match options {
             Ok(options) => options,
             Err(why) => {
                 let message = tr!("workbench-debug-cant-start", name = name.as_str());
@@ -1404,6 +1640,52 @@ impl Workbench {
         if !self.root_trusted() || self.root().map(canonical).as_ref() != Some(&root) {
             return give_up(untrusted_toast(), cx);
         }
+        let running = self.launch_session(
+            id,
+            None,
+            name.clone(),
+            root,
+            BTreeMap::new(),
+            options,
+            host,
+            &settings,
+            cx,
+        );
+        let running = match running {
+            Ok(running) => running,
+            Err(error) => {
+                let message = tr!("workbench-debug-cant-start", name = name.as_str());
+                return give_up(Toast::error(message).detail(error.to_string()), cx);
+            }
+        };
+        debugger.update(cx, |debugger, cx| {
+            // The start becomes the session: no StartGivenUp. It replaces
+            // the sessions there were, stopped as it began.
+            debugger.starting = None;
+            debugger.sessions = vec![running];
+            debugger.focused = Some(id);
+            cx.emit(DebuggerEvent::State(SessionState::Launching));
+        });
+    }
+
+    /// Starts session `id` from `options`, a child of `parent` if it has
+    /// one, counting the store's changes on from `changes`: with the exception filters chosen for its adapter, and the
+    /// root's breakpoints as the store has them now and followed from now
+    /// on, its events handed to the workbench.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_session(
+        &mut self,
+        id: u64,
+        parent: Option<u64>,
+        name: String,
+        root: PathBuf,
+        changes: BTreeMap<PathBuf, u64>,
+        mut options: SessionOptions,
+        host: DebugHost,
+        settings: &DebugSettings,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<Running> {
+        let debugger = self.debugger(cx).ok_or(std::io::ErrorKind::NotFound)?;
         // The exception filters chosen for its adapter, if any were.
         let chosen = (debugger.read(cx).chosen_filters)
             .get(&options.adapter.name)
@@ -1417,29 +1699,25 @@ impl Workbench {
         let sent = (options.breakpoints.iter())
             .map(|(path, breakpoints)| {
                 let lines = breakpoints.iter().map(|b| b.line as u32).collect();
+                let path = PathBuf::from(path);
+                let change = changes.get(&path).copied().unwrap_or(0);
                 let send = FileSend {
                     generation: 0,
                     lines,
+                    change,
                 };
-                (PathBuf::from(path), send)
+                (path, send)
             })
             .collect();
         let adapter = options.adapter.clone();
         let adapter_name = adapter.name.clone();
         let (events, mut received) = mpsc::unbounded();
-        let launcher = host.launcher(&settings);
+        let launcher = host.launcher(settings);
         let session = Session::start(options, launcher, host.clock.clone(), {
             move |event| {
                 let _ = events.unbounded_send(event);
             }
-        });
-        let session = match session {
-            Ok(session) => session,
-            Err(error) => {
-                let message = tr!("workbench-debug-cant-start", name = name.as_str());
-                return give_up(Toast::error(message).detail(error.to_string()), cx);
-            }
-        };
+        })?;
         let window = debugger.read(cx).window;
         let pump = cx.spawn(async move |workbench, cx| {
             while let Some(event) = received.next().await {
@@ -1458,33 +1736,96 @@ impl Workbench {
                 workbench.debug_breakpoints_changed(id, event, cx);
             })
         });
-        debugger.update(cx, |debugger, cx| {
-            // The start becomes the session: no StartGivenUp.
-            debugger.starting = None;
-            debugger.session = Some(Running {
-                id,
-                name,
-                adapter: adapter_name,
-                root,
-                session,
-                state: SessionState::Launching,
-                stopping: false,
-                stop: None,
-                verification: BTreeMap::new(),
-                sent,
-                one_shot: None,
-                unconfirmed: BTreeSet::new(),
-                next_send: 1,
-                answered: BTreeMap::new(),
-                pending: BTreeSet::new(),
-                unstarted: Vec::new(),
-                seen_epoch: Epoch::default(),
-                navigation: None,
-                _pump: pump,
-                _store: subscription,
-                store,
+        Ok(Running {
+            id,
+            parent,
+            name,
+            adapter: adapter_name,
+            root,
+            session,
+            state: SessionState::Launching,
+            stopping: false,
+            stop: None,
+            verification: BTreeMap::new(),
+            sent,
+            one_shot: None,
+            unconfirmed: BTreeSet::new(),
+            next_send: 1,
+            answered: BTreeMap::new(),
+            changes,
+            pending: BTreeSet::new(),
+            unstarted: Vec::new(),
+            seen_epoch: Epoch::default(),
+            navigation: None,
+            _pump: pump,
+            _store: subscription,
+            store,
+        })
+    }
+
+    /// Session `parent`'s adapter asks for a child session
+    /// (`startDebugging`, D23): it starts beside it, with the root's
+    /// breakpoints, while `parent` is live and the folder trusted, and the
+    /// adapter is answered once it has. It's named by its configuration's
+    /// `name`, else as its parent's child.
+    fn start_child(
+        &mut self,
+        parent: u64,
+        options: SessionOptions,
+        reply: ChildReply,
+        host: &DebugHost,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(debugger) = self.debugger(cx) else {
+            return reply.failed(tr!("workbench-debug-session-over"));
+        };
+        let live = (debugger.read(cx).running(parent))
+            .filter(|running| running.live())
+            .map(|running| {
+                let changes = running.changes.clone();
+                (running.name.clone(), running.root.clone(), changes)
             });
-            cx.emit(DebuggerEvent::State(SessionState::Launching));
+        let Some((parent_name, root, changes)) = live else {
+            return reply.failed(tr!("workbench-debug-session-over"));
+        };
+        if !self.root_trusted() || self.root().map(canonical).as_ref() != Some(&root) {
+            return reply.failed(tr!("workbench-debug-untrusted"));
+        }
+        let name = (options.arguments.get("name"))
+            .and_then(|name| name.as_str())
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let name = tr!(
+                    "workbench-debug-child-session",
+                    parent = parent_name.as_str()
+                );
+                name.to_string()
+            });
+        let (id, settings) = debugger.update(cx, |debugger, _| {
+            debugger.next_id += 1;
+            (debugger.next_id, debugger.settings.clone())
+        });
+        let host = host.clone();
+        let running = self.launch_session(
+            id,
+            Some(parent),
+            name,
+            root,
+            changes,
+            options,
+            host,
+            &settings,
+            cx,
+        );
+        let running = match running {
+            Ok(running) => running,
+            Err(error) => return reply.failed(error.to_string()),
+        };
+        reply.started();
+        debugger.update(cx, |debugger, cx| {
+            debugger.sessions.push(running);
+            cx.notify();
         });
     }
 
@@ -1496,7 +1837,7 @@ impl Workbench {
         };
         debugger.update(cx, |debugger, cx| {
             debugger.give_up_start(cx);
-            debugger.stop_session(cx);
+            debugger.stop_all(cx);
         });
     }
 
@@ -1513,10 +1854,15 @@ impl Workbench {
         let Some(debugger) = self.debugger(cx) else {
             return;
         };
-        let current = (debugger.read(cx).session.as_ref()).is_some_and(|running| running.id == id);
-        if !current {
-            if let DapEvent::RunInTerminal { reply, .. } = event {
-                reply.failed(tr!("workbench-debug-session-over"));
+        if debugger.read(cx).running(id).is_none() {
+            match event {
+                DapEvent::RunInTerminal { reply, .. } => {
+                    reply.failed(tr!("workbench-debug-session-over"))
+                }
+                DapEvent::StartDebugging { reply, .. } => {
+                    reply.failed(tr!("workbench-debug-session-over"))
+                }
+                _ => {}
             }
             return;
         }
@@ -1536,8 +1882,8 @@ impl Workbench {
         }
         if retired && !told {
             debugger.update(cx, |debugger, cx| {
-                if let Some(running) = debugger.current(id) {
-                    cx.emit(DebuggerEvent::State(running.state.clone()));
+                if let Some(running) = debugger.running(id) {
+                    debugger.tell(id, DebuggerEvent::State(running.state.clone()), cx);
                 }
             });
         }
@@ -1591,7 +1937,7 @@ impl Workbench {
             }
             DapEvent::Breakpoint(body) => debugger.update(cx, |debugger, cx| {
                 if let Some(path) = debugger.current(id).and_then(|r| r.breakpoint_event(body)) {
-                    cx.emit(DebuggerEvent::Breakpoints(path));
+                    debugger.tell(id, DebuggerEvent::Breakpoints(path), cx);
                 }
             }),
             DapEvent::Frames {
@@ -1601,7 +1947,13 @@ impl Workbench {
                 ..
             } => self.debug_frames(id, epoch, thread_id, frames, window, cx),
             DapEvent::Output(body) => {
-                debugger.update(cx, |_, cx| cx.emit(DebuggerEvent::Output(body)));
+                debugger.update(cx, |debugger, cx| match debugger.focused == Some(id) {
+                    true => cx.emit(DebuggerEvent::Output(body)),
+                    false => cx.emit(SessionsEvent::Output {
+                        id,
+                        body: Box::new(body),
+                    }),
+                })
             }
             DapEvent::Failed(error) => self.request_failed(id, &error, cx),
             DapEvent::RunInTerminal {
@@ -1619,6 +1971,9 @@ impl Workbench {
                 };
                 self.run_debuggee(id, debuggee, reply, window, cx);
             }
+            DapEvent::StartDebugging { options, reply } => {
+                self.start_child(id, *options, reply, host, cx);
+            }
             _ => {}
         }
     }
@@ -1630,8 +1985,8 @@ impl Workbench {
         let Some(debugger) = self.debugger(cx) else {
             return;
         };
-        let name = (debugger.read(cx).session.as_ref())
-            .filter(|running| running.id == id && running.live())
+        let name = (debugger.read(cx).running(id))
+            .filter(|running| running.live())
             .map(|running| running.name.clone());
         let Some(name) = name else {
             return;
@@ -1642,7 +1997,11 @@ impl Workbench {
         }
     }
 
-    /// Session `id` moved to `state`.
+    /// Session `id` moved to `state`. It's told, and announced, while the
+    /// UI follows it; a stop while the session followed isn't stopped has
+    /// the UI follow it from then on (D23). Its children are stopped once
+    /// it ends, and a child that ended goes, the UI following its parent
+    /// instead if it followed it.
     fn debug_state(
         &mut self,
         id: u64,
@@ -1654,10 +2013,8 @@ impl Workbench {
         let Some(debugger) = self.debugger(cx) else {
             return;
         };
-        let (was, flush) = debugger.update(cx, |debugger, cx| {
-            let Some(running) = debugger.current(id) else {
-                return (None, Vec::new());
-            };
+        let changed = debugger.update(cx, |debugger, cx| {
+            let running = debugger.current(id)?;
             let was = std::mem::replace(&mut running.state, state.clone());
             if state != SessionState::Stopped {
                 running.stop = None;
@@ -1675,11 +2032,48 @@ impl Workbench {
                 running.pending.clear();
                 unstarted = std::mem::take(&mut running.unstarted);
             }
+            let (name, parent) = (running.name.clone(), running.parent);
+            // A child we stopped may lose its adapter as it goes (its
+            // parent's, over TCP): that's no news.
+            let quiet = parent.is_some() && running.stopping;
             debugger.close_tabs(unstarted, cx);
-            cx.emit(DebuggerEvent::State(state.clone()));
-            (Some(was), flush)
+            let focused = debugger.focused == Some(id);
+            let follow = state == SessionState::Stopped
+                && !focused
+                && (debugger.focused()).is_none_or(|followed| {
+                    !followed.live() || followed.state != SessionState::Stopped
+                });
+            // Its children go with it: as it ends, and as it restarts,
+            // which launches its adapter afresh or has it start the
+            // program again, asking for children anew.
+            let restarting = matches!(state, SessionState::Restarting)
+                || (state == SessionState::Launching && was != SessionState::Launching);
+            if state.is_ended() || restarting {
+                for child in debugger.tree(id).into_iter().skip(1) {
+                    debugger.stop_one(child, cx);
+                }
+            }
+            match parent {
+                // A child that ended goes: the UI follows its parent, or
+                // the nearest of its ancestors still live, instead.
+                Some(parent) if state.is_ended() => {
+                    if focused && let Some(to) = debugger.fallback(parent) {
+                        debugger.focus_session(to, cx);
+                    }
+                    // Not from within its own events' pump.
+                    let this = cx.entity().downgrade();
+                    cx.defer(move |cx| {
+                        this.update(cx, |debugger, cx| debugger.retire(id, cx)).ok();
+                    });
+                }
+                _ if follow => {
+                    debugger.focus_session(id, cx);
+                }
+                _ => debugger.tell(id, DebuggerEvent::State(state.clone()), cx),
+            }
+            Some((was, flush, name, focused || follow, quiet))
         });
-        let Some(was) = was else {
+        let Some((was, flush, name, focused, quiet)) = changed else {
             return;
         };
         for path in flush {
@@ -1690,16 +2084,19 @@ impl Workbench {
         let restarted = was == SessionState::Restarting
             && matches!(state, SessionState::Running | SessionState::Stopped);
         if restarted {
-            debugger.update(cx, |debugger, cx| debugger.send_exception_filters(cx));
+            debugger.update(cx, |debugger, cx| debugger.send_exception_filters(id, cx));
         }
         match &state {
-            SessionState::Running if was != SessionState::Running => {
+            SessionState::Running if was != SessionState::Running && focused => {
                 announce(cx, tr!("workbench-debug-running"));
             }
             SessionState::Ended(ended) if !was.is_ended() => {
-                announce(cx, tr!("workbench-debug-session-ended"));
+                if focused {
+                    announce(cx, tr!("workbench-debug-session-ended"));
+                }
                 match &ended.reason {
-                    EndReason::Failed(error) => self.debug_failed(id, error, adapter, host, cx),
+                    EndReason::Failed(error) => self.debug_failed(&name, error, adapter, host, cx),
+                    EndReason::AdapterExited(_) if quiet => {}
                     EndReason::AdapterExited(_) => {
                         let message = tr!(
                             "workbench-debug-adapter-exited",
@@ -1714,23 +2111,16 @@ impl Workbench {
         }
     }
 
-    /// Says why session `id` failed: in Tenmoku's words for a ptrace or
-    /// signing refusal.
+    /// Says why the session `name` failed: in Tenmoku's words for a ptrace
+    /// or signing refusal.
     fn debug_failed(
         &mut self,
-        id: u64,
+        name: &str,
         error: &SessionError,
         adapter: &AdapterSpec,
         host: &DebugHost,
         cx: &mut Context<Self>,
     ) {
-        let name = (self.debugger(cx))
-            .and_then(|debugger| {
-                let debugger = debugger.read(cx);
-                let running = debugger.session.as_ref().filter(|r| r.id == id)?;
-                Some(running.name.clone())
-            })
-            .unwrap_or_default();
         let said = match error {
             SessionError::Launch(why) => Some(why.as_str()),
             SessionError::StartFailed(Some(why)) | SessionError::InitializeFailed(Some(why)) => {
@@ -1740,7 +2130,7 @@ impl Workbench {
         };
         let scope = host.ptrace_scope.clone();
         let refusal = said.and_then(|said| launch::refusal(said, adapter, host.os, || scope()));
-        let message = tr!("workbench-debug-session-failed", name = name.as_str());
+        let message = tr!("workbench-debug-session-failed", name = name);
         let toast = match refusal {
             Some(refusal) => Toast::error(refusal.message()).detail(error.to_string()),
             None => Toast::error(message).detail(error.to_string()),
@@ -1748,8 +2138,9 @@ impl Workbench {
         toast::show(cx, toast);
     }
 
-    /// A stop's first frames: opens the top frame's file at its row and
-    /// says so, if the stop is still the session's.
+    /// A stop's first frames: kept as the session's place, if the stop is
+    /// still its; and while the UI follows it, told, its file opened at
+    /// its row and said.
     fn debug_frames(
         &mut self,
         id: u64,
@@ -1783,8 +2174,9 @@ impl Workbench {
                 return None;
             }
             running.stop = Some(location.clone());
-            cx.emit(DebuggerEvent::Stopped(location));
-            Some(())
+            let focused = debugger.focused == Some(id);
+            debugger.tell(id, DebuggerEvent::Stopped(location), cx);
+            focused.then_some(())
         });
         if shown.is_none() {
             return;
@@ -1909,7 +2301,7 @@ impl Workbench {
         let Some(debugger) = self.debugger(cx) else {
             return;
         };
-        let Some(id) = debugger.read(cx).session.as_ref().map(|running| running.id) else {
+        let Some(id) = debugger.read(cx).focused else {
             return;
         };
         if !self.stop_is_current(id, epoch, cx) {
@@ -1925,13 +2317,14 @@ impl Workbench {
         }
     }
 
-    /// Whether session `id` is live and stopped at `epoch`, its place shown.
+    /// Whether session `id` is the one the UI follows, live and stopped at
+    /// `epoch`, its place shown.
     fn stop_is_current(&self, id: u64, epoch: Epoch, cx: &Context<Self>) -> bool {
         let Some(debugger) = self.debugger(cx) else {
             return false;
         };
         let debugger = debugger.read(cx);
-        (debugger.session.as_ref()).is_some_and(|running| {
+        (debugger.focused()).is_some_and(|running| {
             running.id == id
                 && running.live()
                 && running.state == SessionState::Stopped
@@ -1959,8 +2352,8 @@ impl Workbench {
         let Some(debugger) = self.debugger(cx) else {
             return reply.failed(tr!("workbench-debug-session-over"));
         };
-        let live = (debugger.read(cx).session.as_ref())
-            .filter(|running| running.id == id && running.live())
+        let live = (debugger.read(cx).running(id))
+            .filter(|running| running.live())
             .map(|running| (running.name.clone(), running.root.clone()));
         let Some((name, root)) = live else {
             return reply.failed(tr!("workbench-debug-session-over"));
@@ -1996,8 +2389,8 @@ impl Workbench {
             loop {
                 let checked = workbench.update(cx, |workbench, cx| {
                     let debugger = workbench.debugger(cx)?;
-                    let live = (debugger.read(cx).session.as_ref())
-                        .is_some_and(|running| running.id == id && running.live());
+                    let live =
+                        (debugger.read(cx).running(id)).is_some_and(|running| running.live());
                     let tab = terminal.upgrade().zip(view.upgrade());
                     // Whether its process has started, live session or not:
                     // a started one keeps its tab.
@@ -2057,6 +2450,13 @@ impl Workbench {
             BreakpointEvent::Changed(path) | BreakpointEvent::Saved(path) => path.clone(),
             BreakpointEvent::Moved(_) => return,
         };
+        if let Some(debugger) = self.debugger(cx) {
+            debugger.update(cx, |debugger, _| {
+                if let Some(running) = debugger.current(id) {
+                    *running.changes.entry(path.clone()).or_default() += 1;
+                }
+            });
+        }
         self.breakpoints_due(id, path, cx);
     }
 
@@ -2095,13 +2495,13 @@ impl Workbench {
         };
         let stale = debugger.update(cx, |debugger, cx| {
             let running = debugger.current(id)?;
-            let lines = match running.sent.get(&path) {
-                Some(send) if send.generation == 0 => send.lines.clone(),
-                None => Vec::new(),
+            let (lines, change) = match running.sent.get(&path) {
+                Some(send) if send.generation == 0 => (send.lines.clone(), send.change),
+                None => (Vec::new(), running.changes.get(&path).copied().unwrap_or(0)),
                 Some(_) => return Some(true),
             };
-            running.verify(path.clone(), 0, &lines, breakpoints);
-            cx.emit(DebuggerEvent::Breakpoints(path.clone()));
+            running.verify(path.clone(), change, &lines, breakpoints);
+            debugger.tell(id, DebuggerEvent::Breakpoints(path.clone()), cx);
             Some(false)
         });
         if stale == Some(true) {
@@ -2151,9 +2551,11 @@ impl Workbench {
             let generation = running.next_send;
             running.next_send += 1;
             let with_one_shot = one_shot.is_some();
+            let change = running.changes.get(path).copied().unwrap_or(0);
             let send = FileSend {
                 generation,
                 lines: lines.clone(),
+                change,
             };
             running.sent.insert(path.to_owned(), send);
             let arguments = SetBreakpointsArguments {
@@ -2170,9 +2572,9 @@ impl Workbench {
             let reply = running
                 .session
                 .request::<request::SetBreakpoints>(&arguments);
-            Some((reply, lines, generation, hidden, with_one_shot))
+            Some((reply, lines, generation, change, hidden, with_one_shot))
         });
-        let Some((reply, lines, generation, hidden, with_one_shot)) = pending else {
+        let Some((reply, lines, generation, change, hidden, with_one_shot)) = pending else {
             return false;
         };
         let path = path.to_owned();
@@ -2230,8 +2632,8 @@ impl Workbench {
                             lines.remove(at);
                             answered.remove(at);
                         }
-                        running.verify(path.clone(), generation, &lines, answered);
-                        cx.emit(DebuggerEvent::Breakpoints(path));
+                        running.verify(path.clone(), change, &lines, answered);
+                        debugger.tell(id, DebuggerEvent::Breakpoints(path), cx);
                     });
                     if let Some(then) = then {
                         then(workbench, true, cx);

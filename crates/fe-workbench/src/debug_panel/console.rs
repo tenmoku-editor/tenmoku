@@ -21,6 +21,9 @@
 //! - **History.** Up and down in the input recall what was evaluated, the
 //!   newest first; down past the newest gives back what was being typed.
 //! - **Each session** starts with an empty console; the history stays.
+//!   With several (a start's and its children, D23) the console is the
+//!   session the UI follows: another's output and evaluations are put
+//!   away until it's followed again.
 //! - **Keys.** Tab goes from the row of tabs to the output list and the
 //!   input; in the list up and down select a row, right and left expand
 //!   and collapse a result, enter toggles it; escape in the input goes back
@@ -252,6 +255,71 @@ fn value_of(body: &EvaluateBody, live: bool) -> Value {
     }
 }
 
+/// A session's entries while another's show (D23).
+#[derive(Default)]
+struct Transcript {
+    entries: VecDeque<Entry>,
+    open: Option<Category>,
+    tasks: HashMap<u64, Task<()>>,
+}
+
+/// `body`'s lines appended to `entries`, the first continuing the last
+/// row if `open` says its category left that line open: whether there
+/// were any (telemetry and empty output have none).
+fn append_output(
+    entries: &mut VecDeque<Entry>,
+    open: &mut Option<Category>,
+    body: &OutputBody,
+) -> bool {
+    let Some(category) = Category::of(body.category.as_deref()) else {
+        return false;
+    };
+    let text = body.output.replace("\r\n", "\n");
+    if text.is_empty() {
+        return false;
+    }
+    let ends = text.ends_with('\n');
+    let lines = text.strip_suffix('\n').unwrap_or(&text);
+    for (ix, line) in lines.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let continued = (ix == 0 && *open == Some(category))
+            .then(|| entries.back_mut())
+            .flatten();
+        match continued {
+            Some(Entry::Output { text, .. }) => text.push_str(line),
+            _ => entries.push_back(Entry::Output {
+                category,
+                text: line.to_owned(),
+            }),
+        }
+    }
+    *open = (!ends).then_some(category);
+    true
+}
+
+/// An evaluation's `value` once `reply` came: what it reads out as.
+fn settle(
+    value: &mut Fetch<Box<EvaluateBody>>,
+    reply: Result<EvaluateBody, fe_dap::RequestError>,
+) -> SharedString {
+    match reply {
+        Ok(body) => {
+            let said = result_name(&value_of(&body, false));
+            *value = Fetch::Ready(Box::new(body));
+            said
+        }
+        Err(error) => {
+            let error = failure(&error);
+            let said = tr!(
+                "workbench-debug-console-failed-name",
+                error = error.as_ref()
+            );
+            *value = Fetch::Failed(error);
+            said
+        }
+    }
+}
+
 /// The console: its entries, its input and its history.
 pub(crate) struct Console {
     entries: VecDeque<Entry>,
@@ -267,6 +335,8 @@ pub(crate) struct Console {
     next_id: u64,
     /// The evaluations under way, by id: given up with their entry.
     tasks: HashMap<u64, Task<()>>,
+    /// The other sessions' entries, by session.
+    put_away: HashMap<u64, Transcript>,
     pub(super) scroll: UniformListScrollHandle,
     _submitted: Subscription,
 }
@@ -294,6 +364,7 @@ impl Console {
             draft: String::new(),
             next_id: 0,
             tasks: HashMap::new(),
+            put_away: HashMap::new(),
             scroll: UniformListScrollHandle::new(),
             _submitted: submitted,
         }
@@ -304,6 +375,42 @@ impl Console {
         self.entries.clear();
         self.tasks.clear();
         self.open = None;
+        self.put_away.clear();
+    }
+
+    /// Shows session `to`'s entries, putting `from`'s away.
+    pub(super) fn follow(&mut self, from: Option<u64>, to: u64) {
+        let shown = Transcript {
+            entries: std::mem::take(&mut self.entries),
+            open: self.open.take(),
+            tasks: std::mem::take(&mut self.tasks),
+        };
+        if let Some(from) = from {
+            self.put_away.insert(from, shown);
+        }
+        let Transcript {
+            entries,
+            open,
+            tasks,
+        } = self.put_away.remove(&to).unwrap_or_default();
+        (self.entries, self.open, self.tasks) = (entries, open, tasks);
+    }
+
+    /// Drops session `id`'s entries, put away, and its evaluations under
+    /// way: it's gone.
+    pub(super) fn retire(&mut self, id: u64) {
+        self.put_away.remove(&id);
+    }
+
+    /// Session `id`'s output, while its entries are put away.
+    pub(super) fn put_away_output(&mut self, id: u64, body: &OutputBody) {
+        let transcript = self.put_away.entry(id).or_default();
+        append_output(&mut transcript.entries, &mut transcript.open, body);
+        while transcript.entries.len() > MAX_ENTRIES {
+            if let Some(Entry::Evaluation { id, .. }) = transcript.entries.pop_front() {
+                transcript.tasks.remove(&id);
+            }
+        }
     }
 
     /// The history, oldest first.
@@ -331,6 +438,12 @@ impl DebugPanel {
         self.console.history()
     }
 
+    /// The sessions whose entries are put away.
+    #[cfg(test)]
+    pub(crate) fn console_put_away(&self) -> Vec<u64> {
+        self.console.put_away.keys().copied().collect()
+    }
+
     /// Whether the session is one to evaluate in: started and not ended.
     /// The input shows only then.
     pub(super) fn console_live(&self, cx: &App) -> bool {
@@ -344,30 +457,11 @@ impl DebugPanel {
     /// the last row if that line was left open by its category. The list
     /// follows its end if it was there.
     pub(crate) fn console_output(&mut self, body: &OutputBody, cx: &mut Context<Self>) {
-        let Some(category) = Category::of(body.category.as_deref()) else {
-            return;
-        };
-        let text = body.output.replace("\r\n", "\n");
-        if text.is_empty() {
-            return;
-        }
         let follow = self.console.scroll.is_scrolled_to_end().unwrap_or(true);
-        let ends = text.ends_with('\n');
-        let lines = text.strip_suffix('\n').unwrap_or(&text);
-        for (ix, line) in lines.split('\n').enumerate() {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let open = (ix == 0 && self.console.open == Some(category))
-                .then(|| self.console.entries.back_mut())
-                .flatten();
-            match open {
-                Some(Entry::Output { text, .. }) => text.push_str(line),
-                _ => self.console.entries.push_back(Entry::Output {
-                    category,
-                    text: line.to_owned(),
-                }),
-            }
+        let console = &mut self.console;
+        if !append_output(&mut console.entries, &mut console.open, body) {
+            return;
         }
-        self.console.open = (!ends).then_some(category);
         let gone = self.trim_console();
         if follow {
             self.console.scroll.scroll_to_bottom();
@@ -490,32 +584,30 @@ impl DebugPanel {
         cx: &mut Context<Self>,
     ) {
         self.console.tasks.remove(&id);
+        let is_it =
+            |entry: &Entry| matches!(entry, Entry::Evaluation { id: have, .. } if *have == id);
+        if !self.console.entries.iter().any(is_it) {
+            // Another session's, its entries put away (D23): kept, unsaid.
+            for transcript in self.console.put_away.values_mut() {
+                transcript.tasks.remove(&id);
+                let entry = transcript.entries.iter_mut().find(|entry| is_it(entry));
+                if let Some(Entry::Evaluation { value, .. }) = entry {
+                    settle(value, reply);
+                    return;
+                }
+            }
+            return;
+        }
         let current = self.live_session(cx).map(|(current, _)| current);
         let follow = self.console.scroll.is_scrolled_to_end().unwrap_or(true);
-        let entry = (self.console.entries.iter_mut())
-            .find(|entry| matches!(entry, Entry::Evaluation { id: have, .. } if *have == id));
+        let entry = self.console.entries.iter_mut().find(|entry| is_it(entry));
         let Some(Entry::Evaluation { value, epoch, .. }) = entry else {
             return;
         };
         // Evaluated in the stop shown, it may have changed the program's
         // data there.
         let in_stop = epoch.is_some() && *epoch == current;
-        let said = match reply {
-            Ok(body) => {
-                let said = result_name(&value_of(&body, false));
-                *value = Fetch::Ready(Box::new(body));
-                said
-            }
-            Err(error) => {
-                let error = failure(&error);
-                let said = tr!(
-                    "workbench-debug-console-failed-name",
-                    error = error.as_ref()
-                );
-                *value = Fetch::Failed(error);
-                said
-            }
-        };
+        let said = settle(value, reply);
         fe_ui::announce(cx, said, fe_ui::Politeness::Polite);
         match in_stop {
             true => self.refresh_stop_data(cx),

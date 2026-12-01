@@ -47,8 +47,16 @@
 //! and nothing waits for its reply after.
 //!
 //! **Reverse requests:** `runInTerminal` reaches the sink as
-//! [`DapEvent::RunInTerminal`], whose [`TerminalReply`] answers it;
-//! `startDebugging` is refused, since child sessions aren't supported.
+//! [`DapEvent::RunInTerminal`], whose [`TerminalReply`] answers it.
+//! `startDebugging` (js-debug's child sessions, card D23; the client says
+//! `supportsStartDebuggingRequest`) reaches it as
+//! [`DapEvent::StartDebugging`]: the [`SessionOptions`] of the child, this
+//! session's with the child's configuration as its arguments, and over
+//! TCP the port this session's adapter listens on
+//! ([`AdapterTransport::Port`](crate::AdapterTransport::Port)). The host
+//! starts the child as a session of its own, and its [`ChildReply`]
+//! answers the request. Each session is independent: stopping one stops
+//! none of its children, which the host does.
 //!
 //! **Stops and resumes** (§2 items 4-5, §13 F2 and F11; card D2b). The
 //! [`Epoch`] names the current suspension: a `stopped` event, a
@@ -437,9 +445,33 @@ pub enum DapEvent {
         title: Option<String>,
         reply: TerminalReply,
     },
+    /// The adapter asks for a child session (`startDebugging`). Start it
+    /// from `options`, on this session's launcher and clock, and answer
+    /// with `reply`; dropping it answers a failure.
+    StartDebugging {
+        /// The child's configuration as its `arguments`, and its `request`.
+        options: Box<SessionOptions>,
+        reply: ChildReply,
+    },
     /// Any other event: `invalidated`, `process`, progress, or the
     /// adapter's own.
     Other(EventMessage),
+}
+
+/// Answers one `startDebugging`. Dropped unanswered, it answers a failure.
+#[derive(Debug)]
+pub struct ChildReply(pub(crate) oneshot::Sender<Result<(), String>>);
+
+impl ChildReply {
+    /// The child session started.
+    pub fn started(self) {
+        let _ = self.0.send(Ok(()));
+    }
+
+    /// It couldn't start: the adapter gets `message`.
+    pub fn failed(self, message: impl Into<String>) {
+        let _ = self.0.send(Err(message.into()));
+    }
 }
 
 /// What a terminal started for `runInTerminal`.

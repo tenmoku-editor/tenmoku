@@ -243,14 +243,22 @@ fn a_dropped_terminal_reply_answers_a_failure() {
     );
 }
 
+/// A host that drops a `startDebugging` (one that doesn't handle child
+/// sessions) refuses it.
 #[test]
-fn start_debugging_is_answered_with_an_error() {
+fn a_dropped_start_debugging_is_refused() {
     let script = Script {
         start_debugging: true,
         ..Script::default()
     };
     let mut harness = start(script, options_with_breakpoint());
     let fake = harness.fake(0);
+    harness.wait("startDebugging", |events| {
+        (events.iter()).any(|event| matches!(event, DapEvent::StartDebugging { .. }))
+    });
+    harness
+        .events
+        .retain(|event| !matches!(event, DapEvent::StartDebugging { .. }));
     let response = wait_client_response(&fake, "startDebugging");
     assert!(!response.success);
     assert_eq!(

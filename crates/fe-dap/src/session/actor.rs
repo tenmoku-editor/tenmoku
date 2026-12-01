@@ -26,18 +26,18 @@ use kiln_l10n::{tr, verbatim};
 use serde_json::{Value, json};
 
 use super::{
-    Command, DapEvent, EndReason, Ended, Epoch, Outgoing, RequestError, SessionError,
+    ChildReply, Command, DapEvent, EndReason, Ended, Epoch, Outgoing, RequestError, SessionError,
     SessionOptions, SessionState, Shared, StartRequest, TerminalReply, TerminalStarted, lock,
     to_value,
 };
 use crate::clock::Clock;
-use crate::launcher::{AdapterIo, AdapterLauncher, ExitInfo, LaunchCancel};
+use crate::launcher::{AdapterIo, AdapterLauncher, AdapterTransport, ExitInfo, LaunchCancel};
 use crate::protocol::{
     BreakpointsBody, CancelArguments, Capabilities, CapabilitiesBody, ContinuedBody,
     DisconnectArguments, Empty, EventMessage, ExitedBody, InitializeArguments, Message, Object,
     OutputBody, Request, RequestMessage, ResponseMessage, RestartArguments, RunInTerminalArguments,
     RunInTerminalBody, SetBreakpointsArguments, SetExceptionBreakpointsArguments, Source,
-    StoppedBody, TerminateArguments, Thread, ThreadBody, ThreadsBody, event, request,
+    StoppedBody, TerminateArguments, Thread, ThreadBody, ThreadsBody, event, request, reverse,
 };
 use crate::transport::{FrameReader, FrameWriter};
 
@@ -208,11 +208,9 @@ enum Outcome {
     End(EndReason),
 }
 
-type TerminalAnswer = (
-    i64,
-    String,
-    Result<Result<TerminalStarted, String>, oneshot::Canceled>,
-);
+/// A reverse request's answer, as the host gave it: its `seq`, its
+/// command, and its body or why it failed.
+type ReverseAnswer = (i64, String, Result<Value, String>);
 
 /// One adapter's worth of state.
 #[derive(Default)]
@@ -234,8 +232,11 @@ struct Generation {
     shutdown: Option<Shutdown>,
     /// Kill the adapter before the next wait.
     kill: bool,
-    /// `runInTerminal` replies to come.
-    terminals: FuturesUnordered<Pin<Box<dyn Future<Output = TerminalAnswer> + Send>>>,
+    /// The host's answers to come: `runInTerminal`'s and `startDebugging`'s.
+    replies: FuturesUnordered<Pin<Box<dyn Future<Output = ReverseAnswer> + Send>>>,
+    /// The port connected to, over TCP: a child session's adapter is
+    /// reached on it.
+    port: Option<u16>,
 }
 
 /// What woke the loop.
@@ -243,7 +244,7 @@ enum Input {
     Message(Result<Option<Message>, crate::TransportError>),
     Command(Option<Command>),
     Timer(Timer),
-    Terminal(TerminalAnswer),
+    Reply(ReverseAnswer),
     Stderr(Option<Vec<u8>>),
     Stdout(Option<Vec<u8>>),
     /// The writer stopped: the stream failed.
@@ -464,9 +465,10 @@ impl Actor {
             output,
             stderr,
             stdout,
+            port,
             mut process,
-            ..
         } = io;
+        self.g.port = port;
         let (out, bodies) = mpsc::unbounded();
         self.g.out = Some(out);
         let mut writer = pin!(write_all(FrameWriter::new(input), bodies).fuse());
@@ -501,7 +503,7 @@ impl Actor {
                 let commands = &mut self.commands;
                 let commands_closed = self.commands_closed;
                 let timers = &mut self.g.timers;
-                let terminals = &mut self.g.terminals;
+                let replies = &mut self.g.replies;
                 poll_fn(|cx| {
                     if let Poll::Ready(timer) = timers.poll(cx) {
                         return Poll::Ready(Input::Timer(timer));
@@ -512,8 +514,8 @@ impl Actor {
                             1 if !commands_closed => {
                                 commands.poll_next_unpin(cx).map(Input::Command)
                             }
-                            2 => match terminals.poll_next_unpin(cx) {
-                                Poll::Ready(Some(answer)) => Poll::Ready(Input::Terminal(answer)),
+                            2 => match replies.poll_next_unpin(cx) {
+                                Poll::Ready(Some(answer)) => Poll::Ready(Input::Reply(answer)),
                                 _ => Poll::Pending,
                             },
                             3 => err_chunk.as_mut().poll(cx).map(Input::Stderr),
@@ -546,9 +548,7 @@ impl Actor {
                     self.stop();
                 }
                 Input::Timer(timer) => self.timer(timer),
-                Input::Terminal((seq, command, answer)) => {
-                    self.terminal_answered(seq, command, answer)
-                }
+                Input::Reply((seq, command, answer)) => self.reverse_answered(seq, command, answer),
                 Input::Stderr(Some(bytes)) => {
                     let at = self.elapsed();
                     lock(&self.shared.log).stderr(at, &bytes);
@@ -657,7 +657,7 @@ impl Actor {
         }
         self.g.out = None;
         self.g.timers = Timers::default();
-        self.g.terminals = FuturesUnordered::new();
+        self.g.replies = FuturesUnordered::new();
         if !self.threads.is_empty() {
             self.set_threads(Vec::new());
         }
@@ -687,7 +687,7 @@ impl Actor {
             supports_run_in_terminal_request: Some(true),
             supports_progress_reporting: Some(true),
             supports_invalidated_event: Some(true),
-            supports_start_debugging_request: Some(false),
+            supports_start_debugging_request: Some(true),
             ..Default::default()
         };
         self.send(
@@ -1158,12 +1158,16 @@ impl Actor {
                         Ok(arguments) => arguments,
                         Err(err) => return self.respond(&request, Err(err.to_string())),
                     };
-                let (reply, answer) = oneshot::channel();
-                let seq = request.seq;
-                let command = request.command.clone();
-                self.g
-                    .terminals
-                    .push(Box::pin(async move { (seq, command, answer.await) }));
+                let (reply, answer) = oneshot::channel::<Result<TerminalStarted, String>>();
+                let dropped = tr!("dap-run-in-terminal-dropped").to_string();
+                self.await_reply(&request, async move {
+                    let started = answer.await.unwrap_or(Err(dropped))?;
+                    Ok(to_value(&RunInTerminalBody {
+                        process_id: started.process_id,
+                        shell_process_id: started.shell_process_id,
+                        ..Default::default()
+                    }))
+                });
                 self.emit(DapEvent::RunInTerminal {
                     args: arguments.args,
                     cwd: arguments.cwd,
@@ -1173,12 +1177,39 @@ impl Actor {
                     reply: TerminalReply(reply),
                 });
             }
-            // Child sessions (js-debug's) aren't supported in v1 (§2).
+            // A child session (js-debug's, card D23): the host starts it.
             "startDebugging" => {
-                self.respond(
-                    &request,
-                    Err(tr!("dap-start-debugging-refused").to_string()),
-                );
+                // fe-dap's catalogue is the D1 cards': its messages are
+                // reused here, "the debug session is ending" and "X isn't
+                // supported", and a host that drops the request (doesn't
+                // handle it) answers "child sessions are not supported".
+                if self.g.shutdown.is_some() {
+                    return self
+                        .respond(&request, Err(tr!("dap-run-in-terminal-ending").to_string()));
+                }
+                let arguments = match request.arguments::<reverse::StartDebugging>() {
+                    Ok(arguments) => arguments,
+                    Err(err) => return self.respond(&request, Err(err.to_string())),
+                };
+                let start = match arguments.request.as_str() {
+                    "launch" => StartRequest::Launch,
+                    "attach" => StartRequest::Attach,
+                    other => {
+                        let message = tr!("dap-reverse-unsupported", command = other);
+                        return self.respond(&request, Err(message.to_string()));
+                    }
+                };
+                let options = self.child_options(arguments.configuration, start);
+                let (reply, answer) = oneshot::channel::<Result<(), String>>();
+                let dropped = tr!("dap-start-debugging-refused").to_string();
+                self.await_reply(&request, async move {
+                    answer.await.unwrap_or(Err(dropped))?;
+                    Ok(Value::Object(Object::new()))
+                });
+                self.emit(DapEvent::StartDebugging {
+                    options: Box::new(options),
+                    reply: ChildReply(reply),
+                });
             }
             command => {
                 let message = tr!("dap-reverse-unsupported", command = command).to_string();
@@ -1187,27 +1218,49 @@ impl Actor {
         }
     }
 
-    fn terminal_answered(
+    /// Answers reverse request `request` once `answer`, the host's,
+    /// resolves.
+    fn await_reply(
         &mut self,
-        seq: i64,
-        command: String,
-        answer: Result<Result<TerminalStarted, String>, oneshot::Canceled>,
+        request: &RequestMessage,
+        answer: impl Future<Output = Result<Value, String>> + Send + 'static,
     ) {
+        let (seq, command) = (request.seq, request.command.clone());
+        (self.g.replies).push(Box::pin(async move { (seq, command, answer.await) }));
+    }
+
+    fn reverse_answered(&mut self, seq: i64, command: String, answer: Result<Value, String>) {
         let request = RequestMessage {
             seq,
             command,
             ..Default::default()
         };
-        let result = match answer {
-            Ok(Ok(started)) => Ok(to_value(&RunInTerminalBody {
-                process_id: started.process_id,
-                shell_process_id: started.shell_process_id,
-                ..Default::default()
-            })),
-            Ok(Err(message)) => Err(message),
-            Err(oneshot::Canceled) => Err(tr!("dap-run-in-terminal-dropped").to_string()),
-        };
-        self.respond(&request, result);
+        self.respond(&request, answer);
+    }
+
+    /// What a child session the adapter asks for starts from: this
+    /// session's options, with the child's `configuration` as its `launch`
+    /// or `attach` arguments, verbatim. A TCP adapter's child connects to
+    /// the port this session's adapter listens on, as js-debug's do; a
+    /// stdio adapter's runs an adapter of its own.
+    fn child_options(&self, configuration: Object, request: StartRequest) -> SessionOptions {
+        let mut adapter = self.options.adapter.clone();
+        if let (AdapterTransport::Tcp, Some(port)) = (adapter.transport, self.g.port) {
+            adapter.transport = AdapterTransport::Port(port);
+        }
+        let chosen = lock(&self.shared.exception_filters).clone();
+        SessionOptions {
+            adapter,
+            cwd: self.options.cwd.clone(),
+            request,
+            arguments: configuration,
+            breakpoints: self.options.breakpoints.clone(),
+            exception_filters: chosen.or_else(|| self.options.exception_filters.clone()),
+            log: self.options.log,
+            expansions: self.options.expansions.clone(),
+            stack_proves_stop: self.options.stack_proves_stop,
+            timeouts: self.options.timeouts,
+        }
     }
 
     // The host's commands.

@@ -74,6 +74,38 @@ use crate::transport::{FrameReader, FrameWriter};
 /// The fake program's one thread.
 pub const THREAD_ID: i64 = 1;
 
+/// The `__pendingTargetId` of the child configuration a fake's
+/// `startDebugging` asks for; a child's child's is `fake-child-2`, and so
+/// on down.
+pub const CHILD_TARGET: &str = "fake-child";
+
+/// The child configuration's `name`; a child's child's is `child 2`, and so
+/// on down.
+pub const CHILD_NAME: &str = "child";
+
+/// The `__pendingTargetId` and `name` of a child `depth` levels down
+/// (from 1).
+fn child_configuration(depth: usize) -> (String, String) {
+    match depth {
+        1 => (CHILD_TARGET.to_owned(), CHILD_NAME.to_owned()),
+        _ => (
+            format!("{CHILD_TARGET}-{depth}"),
+            format!("{CHILD_NAME} {depth}"),
+        ),
+    }
+}
+
+/// How many levels down the child of `target` is.
+fn child_depth(target: &str) -> usize {
+    match target.strip_prefix(CHILD_TARGET) {
+        Some("") => 1,
+        Some(rest) => (rest.strip_prefix('-'))
+            .and_then(|depth| depth.parse().ok())
+            .unwrap_or(1),
+        None => 1,
+    }
+}
+
 /// How the fake behaves. Every field has a default, so a script names only
 /// what a test changes (also in JSON, for `fe-dap-fake`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -115,8 +147,17 @@ pub struct Script {
     /// `launch` first asks the client to `runInTerminal` the program, and
     /// is answered after the client's reply.
     pub run_in_terminal: bool,
-    /// Sends a `startDebugging` request after answering `launch`.
+    /// Sends a `startDebugging` request after answering `launch`, for a
+    /// child configuration naming `__pendingTargetId` [`CHILD_TARGET`], as
+    /// js-debug does. A fake launched with that configuration is the child
+    /// and asks for none.
     pub start_debugging: bool,
+    /// The script a child fake follows from its `launch` on (its
+    /// capabilities are the ones it answered `initialize` with): a fake
+    /// launched with a configuration naming `__pendingTargetId`; a child's
+    /// child follows this one's `child`, and so on. `None`: this one, and
+    /// it asks for no child.
+    pub child: Option<Box<Script>>,
     /// Keeps running after `disconnect`, and after its input closes, until
     /// killed: a mute adapter.
     pub lingers: bool,
@@ -163,6 +204,7 @@ impl Default for Script {
             output: Vec::new(),
             run_in_terminal: false,
             start_debugging: false,
+            child: None,
             lingers: false,
         }
     }
@@ -812,6 +854,10 @@ struct Adapter<W> {
     launch: Option<RequestMessage>,
     terminal_request: Option<i64>,
     launched: bool,
+    /// How many levels down a child this fake is: 0 for none.
+    depth: usize,
+    /// A child with no script of its own: it asks for no child itself.
+    childless: bool,
     configured: bool,
     started: bool,
     /// `terminate` or `disconnect` came: nothing starts the program after.
@@ -846,6 +892,8 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
             launch: None,
             terminal_request: None,
             launched: false,
+            depth: 0,
+            childless: false,
             configured: false,
             started: false,
             terminated: false,
@@ -1212,6 +1260,7 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 }
             }
             "launch" | "attach" => {
+                self.become_child(&request);
                 if self.script.run_in_terminal {
                     let arguments: Object =
                         request.arguments::<request::Launch>().unwrap_or_default();
@@ -1394,6 +1443,30 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         }
     }
 
+    /// A `launch` (or `attach`) naming `__pendingTargetId` makes this fake
+    /// a child, following [`Script::child`] as many levels down as it is,
+    /// as far as there are scripts.
+    fn become_child(&mut self, request: &RequestMessage) {
+        let target = (request.arguments.as_ref())
+            .and_then(|arguments| arguments.get("__pendingTargetId"))
+            .and_then(Value::as_str);
+        let Some(target) = target else {
+            return;
+        };
+        self.depth = child_depth(target);
+        let capabilities = std::mem::take(&mut self.script.capabilities);
+        for _ in 0..self.depth {
+            match self.script.child.take() {
+                Some(child) => self.script = *child,
+                None => {
+                    self.childless = true;
+                    break;
+                }
+            }
+        }
+        self.script.capabilities = capabilities;
+    }
+
     /// Answers `launch` (or holds its answer) as [`Startup`] says.
     async fn proceed_with_launch(&mut self) {
         let Some(launch) = self.launch.clone() else {
@@ -1430,9 +1503,13 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         self.launched = true;
         self.respond::<request::Launch>(launch, &Empty::default())
             .await;
-        if self.script.start_debugging {
+        if self.script.start_debugging && !self.childless {
+            let (target, name) = child_configuration(self.depth + 1);
             let child = StartDebuggingArguments {
-                configuration: Object::from_iter([("name".to_owned(), json!("child"))]),
+                configuration: Object::from_iter([
+                    ("name".to_owned(), json!(name)),
+                    ("__pendingTargetId".to_owned(), json!(target)),
+                ]),
                 request: "launch".into(),
                 ..Default::default()
             };

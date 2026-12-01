@@ -20,8 +20,11 @@
 //!   shell would, quotes kept together), then shows `debug.start`'s
 //!   configuration picker: the configuration picked starts with them after
 //!   its own, and its reruns add them again.
-//! - **Show session** lists the window's session, the one there is in v1,
-//!   with its state; picking it shows where it's stopped.
+//! - **Show session** lists the window's sessions (D23: a start's, then
+//!   the children its adapter asked for, each indented under its parent)
+//!   with their states, the one the UI follows marked; picking one has the
+//!   UI follow it (toolbar, run widget, gutter, Call Stack, Variables and
+//!   console) and shows where it's stopped.
 //! - **The breakpoint commands** act at the active editor's caret, through
 //!   the root's [`BreakpointStore`], which sends the file's set again while
 //!   a session runs.
@@ -34,7 +37,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement as _,
     ParentElement as _, SharedString, Styled as _, WeakEntity, Window, div,
 };
-use kiln_l10n::{text, tr};
+use kiln_l10n::{text, tr, verbatim};
 use kiln_shell::{ModalId, picker::joined_label};
 
 use super::{Debugger, OneShot, SentThen, canonical};
@@ -54,7 +57,7 @@ impl Workbench {
     /// none.
     fn live_debugger(&self, cx: &mut Context<Self>) -> Option<Entity<Debugger>> {
         let debugger = self.debugger(cx)?;
-        let live = (debugger.read(cx).session.as_ref()).is_some_and(|running| running.live());
+        let live = (debugger.read(cx).focused()).is_some_and(|running| running.live());
         if !live {
             toast::show(cx, Toast::info(tr!("workbench-debug-not-running")));
             return None;
@@ -68,7 +71,7 @@ impl Workbench {
             return;
         };
         let resumed = debugger.update(cx, |debugger, _| {
-            (debugger.session.as_ref()).is_some_and(|running| running.session.resume(resume, None))
+            (debugger.focused()).is_some_and(|running| running.session.resume(resume, None))
         });
         if resumed {
             cx.notify();
@@ -81,7 +84,7 @@ impl Workbench {
             return;
         };
         debugger.update(cx, |debugger, _| {
-            if let Some(running) = debugger.session.as_ref() {
+            if let Some(running) = debugger.focused() {
                 running.session.pause(None);
             }
         });
@@ -94,7 +97,7 @@ impl Workbench {
             return;
         };
         debugger.update(cx, |debugger, _| {
-            if let Some(running) = debugger.session.as_ref()
+            if let Some(running) = debugger.focused()
                 && running.session.controls().restart.is_enabled()
             {
                 running.session.restart();
@@ -133,7 +136,7 @@ impl Workbench {
         };
         let line = store.read(cx).lines_on_disk_in(&path, buffer, &[row])[0];
         let armed = debugger.update(cx, |debugger, _| {
-            let running = debugger.session.as_mut().filter(|running| running.live())?;
+            let running = debugger.focused_mut().filter(|running| running.live())?;
             if !running.session.controls().continue_.is_enabled() {
                 return None;
             }
@@ -315,35 +318,23 @@ impl Workbench {
         self.show_debug_picker(reading, window, cx);
     }
 
-    /// `debug.show_session`: the picker of the window's sessions, the one
-    /// there is.
+    /// `debug.show_session`: the picker of the window's sessions.
     pub(crate) fn debug_show_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(debugger) = self.debugger(cx) else {
             return;
         };
-        let row = {
-            let debugger = debugger.read(cx);
-            let name = (debugger.starting()).or_else(|| {
-                debugger
-                    .is_active()
-                    .then(|| debugger.configuration())
-                    .flatten()
-            });
-            name.map(|name| SessionRow {
-                name: name.to_owned(),
-                status: session_status(debugger),
-            })
-        };
-        let Some(row) = row else {
+        let rows = session_rows(debugger.read(cx));
+        if rows.is_empty() {
             return toast::show(cx, Toast::info(tr!("workbench-debug-not-running")));
-        };
+        }
         let modals = self.shell().read(cx).modals().clone();
         modals.update(cx, |layer, cx| layer.dismiss_modal(window, cx));
+        let shown = (0..rows.len()).collect();
         let delegate = SessionPicker {
             workbench: cx.entity().downgrade(),
             previous_focus: window.focused(cx),
-            row,
-            shown: true,
+            rows,
+            shown,
         };
         let placeholder = text!("workbench-debug-session-placeholder");
         let picker = cx.new(|cx| Picker::new(delegate, placeholder, fe_ui::ui_theme(cx), cx));
@@ -351,6 +342,31 @@ impl Workbench {
         (self.shell().clone()).update(cx, |shell, cx| {
             shell.show_modal(SESSION_PICKER, picker, window, cx);
         });
+    }
+
+    /// Has the UI follow session `id`, if it's still one of the window's
+    /// (none: the start under way's row), and opens the file it's stopped
+    /// in at its line, if it is.
+    /// The switch is said: where it's stopped, or that it runs.
+    fn pick_session(&mut self, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(id), Some(debugger)) = (id, self.debugger(cx)) {
+            let said = debugger.update(cx, |debugger, cx| {
+                debugger.focus_session(id, cx);
+                let line = debugger.stop_location().map(|stop| stop.row + 1);
+                match (debugger.state()?, line) {
+                    (_, Some(line)) => Some(tr!("workbench-debug-stopped-at-line", line = line)),
+                    (
+                        SessionState::Running | SessionState::Resuming | SessionState::Uncertain,
+                        None,
+                    ) => Some(tr!("workbench-debug-running")),
+                    _ => None,
+                }
+            });
+            if let Some(said) = said {
+                fe_ui::announce(cx, said, fe_ui::Politeness::Polite);
+            }
+        }
+        self.show_stopped_place(window, cx);
     }
 
     /// Opens the file the session is stopped in at its line, if it is.
@@ -403,6 +419,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut App,
     ) {
+        Self::confirm_debug_command_picker_row(workbench, 0, window, cx);
+    }
+
+    /// Picks row `ix` of `workbench`'s modal showing, as
+    /// [`Workbench::confirm_debug_command_picker`] picks the first.
+    pub(crate) fn confirm_debug_command_picker_row(
+        workbench: &Entity<Workbench>,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let layer = workbench.read(cx).shell().read(cx).modals().read(cx);
         let (Some(id), Some(view)) = (layer.modal(), layer.modal_view().cloned()) else {
             return;
@@ -410,26 +437,52 @@ impl Workbench {
         if id == ARGS_PICKER
             && let Ok(picker) = view.clone().downcast::<Picker<ArgsPrompt>>()
         {
-            picker.update(cx, |picker, cx| picker.confirm(0, window, cx));
+            picker.update(cx, |picker, cx| picker.confirm(ix, window, cx));
         } else if id == SESSION_PICKER
             && let Ok(picker) = view.downcast::<Picker<SessionPicker>>()
         {
-            picker.update(cx, |picker, cx| picker.confirm(0, window, cx));
+            picker.update(cx, |picker, cx| picker.confirm(ix, window, cx));
         }
     }
 }
 
 /// A session's state, as its row in the session picker and its toolbar
 /// label say it.
-fn session_status(debugger: &Debugger) -> SharedString {
-    match debugger.state() {
-        _ if debugger.starting().is_some() => tr!("workbench-debug-run-starting"),
-        Some(SessionState::Launching | SessionState::Initializing | SessionState::Configuring) => {
+fn session_status(state: &SessionState) -> SharedString {
+    match state {
+        SessionState::Launching | SessionState::Initializing | SessionState::Configuring => {
             tr!("workbench-debug-run-starting")
         }
-        Some(SessionState::Stopped) => tr!("workbench-debug-run-stopped"),
+        SessionState::Stopped => tr!("workbench-debug-run-stopped"),
         _ => tr!("workbench-debug-run-running"),
     }
+}
+
+/// The session picker's rows: the start under way's, or each session that
+/// hasn't ended, each after its parent; none with neither.
+fn session_rows(debugger: &Debugger) -> Vec<SessionRow> {
+    if let Some(name) = debugger.starting() {
+        return vec![SessionRow {
+            id: None,
+            name: name.to_owned(),
+            status: tr!("workbench-debug-run-starting"),
+            depth: 0,
+            focused: true,
+        }];
+    }
+    if !debugger.is_active() {
+        return Vec::new();
+    }
+    (debugger.sessions().into_iter())
+        .filter(|session| !session.state.is_ended())
+        .map(|session| SessionRow {
+            id: Some(session.id),
+            name: session.name,
+            status: session_status(&session.state),
+            depth: session.depth,
+            focused: session.focused,
+        })
+        .collect()
 }
 
 /// Why typed arguments can't be split yet.
@@ -575,19 +628,44 @@ impl PickerDelegate for ArgsPrompt {
     }
 }
 
-/// The session picker's row.
+/// A row of the session picker.
 struct SessionRow {
+    /// `None` for the start under way's.
+    id: Option<u64>,
     name: String,
     status: SharedString,
+    /// How many parents it has.
+    depth: usize,
+    /// Whether the UI follows it.
+    focused: bool,
 }
 
-/// `debug.show_session`'s picker: one row in v1, the window's session.
+impl SessionRow {
+    /// Its accessible name: its name, its state, and whether the UI
+    /// follows it, when there are others to follow.
+    fn label(&self, alone: bool) -> SharedString {
+        let status = self.status.as_ref();
+        match self.focused && !alone {
+            true => joined_label([
+                self.name.as_str(),
+                status,
+                tr!("workbench-debug-session-followed").as_ref(),
+            ]),
+            false => joined_label([self.name.as_str(), status]),
+        }
+    }
+}
+
+/// How far a child session's row is indented, per parent.
+const SESSION_INDENT: gpui::Pixels = gpui::px(12.);
+
+/// `debug.show_session`'s picker: the window's sessions.
 struct SessionPicker {
     workbench: WeakEntity<Workbench>,
     previous_focus: Option<FocusHandle>,
-    row: SessionRow,
-    /// Whether the query matches it.
-    shown: bool,
+    rows: Vec<SessionRow>,
+    /// The rows the query matches, by index.
+    shown: Vec<usize>,
 }
 
 impl SessionPicker {
@@ -601,48 +679,65 @@ impl SessionPicker {
 impl PickerDelegate for SessionPicker {
     fn update_matches(&mut self, query: String, cx: &mut Context<Picker<Self>>) {
         let query = query.to_lowercase();
-        self.shown = self.row.name.to_lowercase().contains(query.trim());
+        self.shown = (self.rows.iter().enumerate())
+            .filter(|(_, row)| row.name.to_lowercase().contains(query.trim()))
+            .map(|(ix, _)| ix)
+            .collect();
         cx.notify();
         let picker = cx.entity();
         cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
     }
 
     fn match_count(&self) -> usize {
-        usize::from(self.shown)
+        self.shown.len()
     }
 
-    fn match_id(&self, _: usize) -> SharedString {
-        "debug-session-0".into()
+    fn match_id(&self, ix: usize) -> SharedString {
+        let id = self.rows[self.shown[ix]].id.unwrap_or_default();
+        format!("{}{id}", verbatim!("debug-session-")).into()
     }
 
-    fn render_match(&self, _: usize, _: bool, cx: &App) -> AnyElement {
+    fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
+        let row = &self.rows[self.shown[ix]];
+        let followed = (row.focused && self.rows.len() > 1).then(|| {
+            div()
+                .flex_none()
+                .text_color(ui.muted_text)
+                .child(tr!("workbench-debug-session-followed"))
+        });
         div()
             .flex()
             .flex_1()
             .min_w_0()
             .gap_2()
+            .pl(SESSION_INDENT * row.depth as f32)
             .whitespace_nowrap()
-            .child(div().flex_none().child(self.row.name.clone()))
+            .child(div().flex_none().child(row.name.clone()))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
                     .text_color(ui.muted_text)
-                    .child(self.row.status.clone()),
+                    .child(row.status.clone()),
             )
+            .children(followed)
             .into_any_element()
     }
 
-    fn match_label(&self, _: usize, _: &App) -> SharedString {
-        joined_label([self.row.name.as_str(), self.row.status.as_ref()])
+    fn match_label(&self, ix: usize, _: &App) -> SharedString {
+        self.rows[self.shown[ix]].label(self.rows.len() == 1)
     }
 
-    /// Shows where the session is stopped, if it is.
-    fn confirm(&mut self, _: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
+    /// Has the UI follow the session, and shows where it's stopped, if it
+    /// is.
+    fn confirm(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
+        let Some(id) = self.shown.get(ix).map(|&row| self.rows[row].id) else {
+            return false;
+        };
         self.restore_focus(window, cx);
         if let Some(workbench) = self.workbench.upgrade() {
-            workbench.update(cx, |workbench, cx| workbench.show_stopped_place(window, cx));
+            workbench.update(cx, |workbench, cx| workbench.pick_session(id, window, cx));
         }
         true
     }

@@ -7,6 +7,7 @@ mod fake;
 mod launcher;
 mod protocol;
 mod registry;
+mod session_children;
 mod session_controls;
 mod session_fairness;
 mod session_harness;

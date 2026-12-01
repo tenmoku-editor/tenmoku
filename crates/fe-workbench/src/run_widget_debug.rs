@@ -26,7 +26,9 @@
 //!   as the floating toolbar (`debug_toolbar.rs`, D8) has them where
 //!   there's no title bar: the label names the configuration with the
 //!   session's state icon (a spinner while it runs, `pause` while
-//!   stopped), and opens the session menu ([`show_session_menu`]); then
+//!   stopped), and opens the session menu ([`show_session_menu`]: Switch
+//!   Session… while there are several sessions, D23, then Show Debugger,
+//!   Show Adapter Log and Choose Task or Configuration…); then
 //!   Continue or Pause (both while uncertain), Step Over, Step Into, Step
 //!   Out, 6 px, Restart and Stop, each dispatching its `debug.*` command
 //!   and enabled as the session's control-state query says. The toolbar
@@ -639,6 +641,8 @@ pub(crate) fn show_run_picker(
 /// An item of the session menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuItem {
+    /// `debug.show_session`'s picker, while there are several sessions.
+    Switch,
     ShowDebugger,
     ShowLog,
     Choose,
@@ -649,6 +653,7 @@ impl MenuItem {
 
     fn title(self) -> SharedString {
         match self {
+            Self::Switch => tr!("workbench-debug-run-switch-session"),
             Self::ShowDebugger => tr!("workbench-debug-run-show-debugger"),
             Self::ShowLog => tr!("workbench-debug-run-show-log"),
             Self::Choose => tr!("workbench-debug-run-choose"),
@@ -657,6 +662,7 @@ impl MenuItem {
 
     fn id(self) -> &'static str {
         match self {
+            Self::Switch => "run-session-switch",
             Self::ShowDebugger => "run-session-show-debugger",
             Self::ShowLog => "run-session-show-log",
             Self::Choose => "run-session-choose",
@@ -664,10 +670,13 @@ impl MenuItem {
     }
 }
 
-/// The session menu (D0): Show Debugger, Show Adapter Log, and Choose Task
+/// The session menu (D0): Switch Session… while there are several
+/// sessions (D23), then Show Debugger, Show Adapter Log, and Choose Task
 /// or Configuration…, which `choose` opens.
 pub(crate) struct SessionMenu {
     workbench: WeakEntity<Workbench>,
+    /// Its items, and those the query matches.
+    all: Vec<MenuItem>,
     items: Vec<MenuItem>,
     choose: OnPick,
     previous_focus: Option<FocusHandle>,
@@ -690,7 +699,7 @@ impl SessionMenu {
 impl PickerDelegate for SessionMenu {
     fn update_matches(&mut self, query: String, cx: &mut Context<Picker<Self>>) {
         let query = query.to_lowercase();
-        self.items = (MenuItem::ALL.into_iter())
+        self.items = (self.all.iter().copied())
             .filter(|item| item.title().to_lowercase().contains(&query))
             .collect();
         cx.notify();
@@ -721,6 +730,12 @@ impl PickerDelegate for SessionMenu {
         let item = self.items[ix];
         self.restore_focus(window, cx);
         match item {
+            MenuItem::Switch => {
+                // After this menu is gone from the modal layer.
+                window.defer(cx, |window, cx| {
+                    dispatch("debug.show_session", Value::Null, window, cx);
+                });
+            }
             MenuItem::ShowDebugger => {
                 // `debug.show_panels` toggles: shown already, it stays.
                 let shown = (self.workbench.upgrade()).is_some_and(|workbench| {
@@ -757,9 +772,17 @@ pub(crate) fn show_session_menu(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let several = (crate::debug_session::debugger_of(workbench, cx)).is_some_and(|debugger| {
+        let sessions = debugger.read(cx).sessions();
+        (sessions.iter().filter(|session| !session.state.is_ended())).count() > 1
+    });
+    let all: Vec<MenuItem> = (several.then_some(MenuItem::Switch).into_iter())
+        .chain(MenuItem::ALL)
+        .collect();
     let delegate = SessionMenu {
         workbench: workbench.downgrade(),
-        items: MenuItem::ALL.to_vec(),
+        items: all.clone(),
+        all,
         choose,
         previous_focus: window.focused(cx),
     };

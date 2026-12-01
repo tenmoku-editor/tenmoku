@@ -22,7 +22,9 @@
 //!   the redacted protocol log ([`log`]); and its stops and resumes (§2
 //!   items 4-5, §13 F2 and F11; card D2b): stop [`Epoch`]s, lazily fetched
 //!   [`StopData`], the resume guard, Uncertain and its probe, Pause, and
-//!   the [`Controls`] a host's toolbar reads.
+//!   the [`Controls`] a host's toolbar reads; and the child sessions an
+//!   adapter asks for with `startDebugging` (card D23), which the host
+//!   starts.
 //! - [`Breakpoint`]: a source breakpoint as the user set it (§5, card
 //!   D5), which a host's store keeps and persists.
 //! - `fake` (feature `test-support`): a scripted in-process adapter, and
@@ -60,8 +62,8 @@ pub use log::{EnvExpansion, LogEntry, LogMode};
 pub use protocol::Message;
 pub use registry::{Adapter, Context, HostOs, Registry, Runner, Source, Status, SystemRunner};
 pub use session::{
-    Control, Controls, DapEvent, Disabled, EndReason, Ended, Epoch, FRAME_PAGE, PendingRequest,
-    RequestError, Resume, Session, SessionError, SessionOptions, SessionState, StartRequest,
-    StopData, StopRef, TerminalReply, TerminalStarted, Timeouts,
+    ChildReply, Control, Controls, DapEvent, Disabled, EndReason, Ended, Epoch, FRAME_PAGE,
+    PendingRequest, RequestError, Resume, Session, SessionError, SessionOptions, SessionState,
+    StartRequest, StopData, StopRef, TerminalReply, TerminalStarted, Timeouts,
 };
 pub use transport::{FrameReader, FrameWriter, MAX_BODY, ProtocolError, TransportError};

@@ -67,6 +67,16 @@ pub(super) struct Harness {
 pub(super) fn start(script: Script, options: SessionOptions) -> Harness {
     let launcher = Arc::new(FakeLauncher::new(script));
     let clock = Arc::new(ManualClock::new());
+    start_beside(options, launcher, clock)
+}
+
+/// A session from `options` on `launcher` and `clock`, another session's
+/// perhaps: a child session's.
+pub(super) fn start_beside(
+    options: SessionOptions,
+    launcher: Arc<FakeLauncher>,
+    clock: Arc<ManualClock>,
+) -> Harness {
     let (sender, receiver) = channel();
     let session = Session::start(options, launcher.clone(), clock.clone(), move |event| {
         let _ = sender.send(event);

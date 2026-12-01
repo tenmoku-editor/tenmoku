@@ -243,6 +243,11 @@ workbench-debug-args-unclosed = Close the quote to start debugging
 workbench-debug-args-trailing-escape = Finish the escape at the end, or remove the backslash, to start debugging
 # Show Session's picker, over the window's sessions.
 workbench-debug-session-placeholder = Debug sessions
+# Marks the row of the session the toolbar, the panels and the console
+# follow, when there are several (a start's and its child sessions).
+workbench-debug-session-followed = current
+# A child session's name, when the adapter that asked for it gave none.
+workbench-debug-child-session = { $parent } (child)
 
 ## The floating debug toolbar (debug_toolbar.rs): its buttons' names, each
 ## its tooltip too, then its session label's accessible name.
@@ -366,6 +371,9 @@ workbench-debug-run-session-menu = Session Menu
 workbench-debug-run-session-placeholder = Debug session
 workbench-debug-run-show-debugger = Show Debugger
 workbench-debug-run-show-log = Show Adapter Log
+# The session menu's item for Show Session's picker, while there are
+# several sessions (a start's and its child sessions).
+workbench-debug-run-switch-session = Switch Session…
 
 ## The Debug tool window's Console tab (debug_panel/console.rs, card D10).
 

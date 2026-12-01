@@ -69,7 +69,7 @@ use kiln_shell::PanelId;
 use crate::{
     Workbench,
     debug_breakpoints::BreakpointStore,
-    debug_session::{Debugger, DebuggerEvent, debugger_of},
+    debug_session::{Debugger, DebuggerEvent, SessionsEvent, debugger_of},
 };
 use fe_dap::SessionState;
 
@@ -322,7 +322,10 @@ impl DebugPanel {
         let events = cx.subscribe(debugger, |panel, _, event: &DebuggerEvent, cx| {
             panel.debugger_event(event, cx)
         });
-        self._subscriptions.push(events);
+        let sessions = cx.subscribe(debugger, |panel, _, event: &SessionsEvent, cx| {
+            panel.sessions_event(event, cx)
+        });
+        self._subscriptions.extend([events, sessions]);
     }
 
     /// Follows the store of `root`, or none, and its watches.
@@ -376,6 +379,24 @@ impl DebugPanel {
         }
         self.leave_hidden_part(cx);
         cx.notify();
+    }
+
+    /// The UI follows another session (D23): the stop shown, its, comes
+    /// with the [`DebuggerEvent`]s that follow, and the console shows its
+    /// output and evaluations, the other's put away. Another session's
+    /// output is kept for when it's followed.
+    fn sessions_event(&mut self, event: &SessionsEvent, cx: &mut Context<Self>) {
+        match event {
+            SessionsEvent::Focused { from, to } => {
+                self.stop = None;
+                self.console.follow(*from, *to);
+                self.selected.remove(&Part::Console);
+                self.leave_hidden_part(cx);
+                cx.notify();
+            }
+            SessionsEvent::Output { id, body } => self.console.put_away_output(*id, body),
+            SessionsEvent::Retired(id) => self.console.retire(*id),
+        }
     }
 
     /// Adds the watch `expression`, kept in the root's state file, and
@@ -963,7 +984,8 @@ impl Workbench {
 
     /// A session of the window's debugger began, or changed state: the
     /// rail's Debug button joins on the first, the tool window shows once
-    /// per session, and the button's dot follows its stops.
+    /// per start's session (not for its children, D23), and the button's
+    /// dot follows the stops of the session the UI follows.
     fn follow_debugger(
         &mut self,
         event: &DebuggerEvent,
@@ -973,7 +995,7 @@ impl Workbench {
         let DebuggerEvent::State(state) = event else {
             return;
         };
-        let session = (self.debugger(cx)).and_then(|debugger| debugger.read(cx).session_id());
+        let session = (self.debugger(cx)).and_then(|debugger| debugger.read(cx).root_session_id());
         let began = *state == SessionState::Launching
             && session.is_some_and(|id| {
                 (self.debug_panel.clone()).update(cx, |panel, cx| panel.session_began(id, cx))
