@@ -181,7 +181,7 @@ pub use manager::{
 };
 pub use navigation::LspNavigation;
 pub use python_env::{PythonEnv, PythonEnvChoice, find_python_env, python_env, serves_python};
-pub use registry::{BundlesRefused, extension_spec, server_root};
+pub use registry::{BundlesRefused, effective_spec, extension_spec, server_root};
 pub use requests::{ORPHANS_MAX, Reply};
 pub use semantic_tokens::{SemanticToken, SemanticTokens};
 pub use signature_help::{Signature, SignatureContext, SignatureHelp, SignatureTrigger};

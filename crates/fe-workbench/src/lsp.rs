@@ -141,7 +141,7 @@ use fe_lsp::{
 use gpui::{App, AppContext as _, Context, Global, Subscription, Task, WeakEntity, Window};
 
 use crate::diagnostic_owner::{DiagnosticIdentity, DiagnosticOwner};
-use crate::lsp_consent::ConsentGate;
+use crate::lsp_consent::{ConsentGate, consent_file, project as project_consent};
 use crate::open::settings_path;
 use crate::workbench::toast::{self, Toast, notification_inbox::NotificationSource};
 use crate::{RootChanged, RootClosed, TrustChanged, Workbench};
@@ -253,13 +253,22 @@ pub(crate) struct Layers {
 }
 
 impl Layers {
-    /// The project's table over the user's, over the defaults.
-    fn apply(&self) -> LspSettings {
-        let user = match &self.user {
+    /// The user's table over the defaults.
+    fn user_settings(&self) -> LspSettings {
+        match &self.user {
             Some(user) => user.apply(&LspSettings::default()),
             None => LspSettings::default(),
-        };
-        self.project.apply(&user)
+        }
+    }
+
+    /// The project's table alone, over the defaults: what it sets itself.
+    fn project_settings(&self) -> LspSettings {
+        self.project.apply(&LspSettings::default())
+    }
+
+    /// The project's table over the user's, over the defaults.
+    fn apply(&self) -> LspSettings {
+        self.project.apply(&self.user_settings())
     }
 }
 
@@ -540,6 +549,9 @@ pub(crate) struct Lsp {
     /// Bumped with each read of the trusted settings and each trust
     /// change, so a superseded read is dropped.
     trusted_read: u64,
+    /// The project servers' decisions last applied
+    /// ([`crate::lsp_consent::project::decisions`]).
+    project_decisions: u64,
     /// The manager has the trusted settings and lets servers start.
     gate_open: bool,
     /// Reads the trusted settings.
@@ -816,6 +828,7 @@ impl Lsp {
             project_path: None,
             user: None,
             trusted_read: 0,
+            project_decisions: 0,
             gate_open: false,
             _trusted: None,
             _project_changes: None,
@@ -1186,6 +1199,8 @@ impl Workbench {
         // Any folder's decision: a file's marker root outside the root may
         // be in it.
         let decisions = kiln_shell::trust::observe(cx, |workbench, cx| {
+            // A folder untrusted loses its project file's record.
+            project_consent::forget_untrusted_soon(cx);
             workbench.set_lsp_trust(cx);
             cx.notify();
         });
@@ -1193,6 +1208,19 @@ impl Workbench {
             workbench.new_lsp_manager(cx);
             cx.notify();
         });
+        // A decision on a project file's server: the trusted settings are
+        // applied again, read again with it.
+        cx.default_global::<project_consent::ProjectConsent>();
+        let project_decided =
+            cx.observe_global::<project_consent::ProjectConsent>(|workbench, cx| {
+                let decisions = project_consent::decisions(cx);
+                if workbench.lsp.project_decisions != decisions {
+                    workbench.lsp.project_decisions = decisions;
+                    if workbench.root_trusted() {
+                        workbench.read_trusted_settings(cx);
+                    }
+                }
+            });
         // The root's servers shut down; the new manager has no root.
         let closed_root = cx.subscribe_self(|workbench, _: &RootClosed, cx| {
             workbench.new_lsp_manager(cx);
@@ -1220,9 +1248,15 @@ impl Workbench {
             self.lsp.settings = settings.0.clone();
         }
         self.lsp._tasks.push(applied);
-        self.lsp
-            ._subscriptions
-            .extend([trust, decisions, root, closed_root, closed, released]);
+        self.lsp._subscriptions.extend([
+            trust,
+            decisions,
+            root,
+            project_decided,
+            closed_root,
+            closed,
+            released,
+        ]);
         self.new_lsp_manager(cx);
     }
 
@@ -1283,6 +1317,8 @@ impl Workbench {
         lsp.root = None;
         lsp._root = None;
         lsp.project = None;
+        // Its pending servers stay listed: another window may have the
+        // root. This one asks about none until its root is trusted.
         lsp.project_path = None;
         lsp.gate_open = false;
         lsp._project_changes = None;
@@ -1333,7 +1369,11 @@ impl Workbench {
             let path = fe_config::project_settings_path(root);
             lsp.project = Some(Arc::new(Mutex::new(LspLayer::project(path.clone()))));
             lsp.project_path = Some(path);
+            // Its record goes if it's untrusted: a decision made while no
+            // window had it, or in another session.
+            project_consent::forget_untrusted_soon(cx);
         }
+        let lsp = &mut self.lsp;
         lsp.user = settings_path(cx).map(|path| user_layer(cx, path));
         let host = cx.try_global::<Launcher>().map(|host| host.0.clone());
         #[cfg(test)]
@@ -1341,7 +1381,7 @@ impl Workbench {
             lsp.local = host.is_none();
         }
         let host = host.unwrap_or_else(|| Arc::new(LocalLauncher));
-        let gate = Arc::new(ConsentGate::new(cx, host));
+        let gate = Arc::new(ConsentGate::new(cx, host).for_project(lsp.project_path.clone()));
         lsp.gate = Some(gate.clone());
         let launcher: Arc<dyn ServerLauncher> = gate;
         let (sender, generation) = (lsp.sender.clone(), lsp.generation);
@@ -1551,6 +1591,7 @@ impl Workbench {
         lsp.trusted_read += 1;
         let (read, generation) = (lsp.trusted_read, lsp.generation);
         let user = lsp.user.clone();
+        let consent = consent_file(cx);
         let layers = cx.background_spawn(async move {
             let user = user.map(|user| {
                 let mut user = lock(&user);
@@ -1559,33 +1600,58 @@ impl Workbench {
             });
             let mut project = lock(&project);
             project.read();
-            Layers {
+            let loaded = project_consent::load(consent.as_deref(), project.path());
+            let layers = Layers {
                 user,
                 project: project.clone(),
-            }
+            };
+            (layers, loaded)
         });
         lsp._trusted = Some(cx.spawn(async move |workbench, cx| {
-            let layers = layers.await;
+            let (layers, loaded) = layers.await;
             workbench
                 .update(cx, |workbench, cx| {
-                    workbench.apply_trusted_settings(read, generation, &layers, cx)
+                    workbench.apply_trusted_settings_with(
+                        read,
+                        generation,
+                        &layers,
+                        Some(loaded),
+                        cx,
+                    )
                 })
                 .ok();
         }));
     }
 
-    /// Applies the trusted settings, `layers`' project laid over its user,
-    /// from read `read` for manager `generation`, if they're still
-    /// current, and lets servers start for the root.
-    ///
-    /// Opening the gate, the documents opened while it was shut are opened
-    /// again at the next frame: a document keeps the size limit it was
-    /// opened under, and the trusted settings may set another.
+    /// As [`Self::apply_trusted_settings_with`], reading the project
+    /// file's consent record here.
+    #[cfg(test)]
     fn apply_trusted_settings(
         &mut self,
         read: u64,
         generation: u64,
         layers: &Layers,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_trusted_settings_with(read, generation, layers, None, cx);
+    }
+
+    /// Applies the trusted settings, `layers`' project laid over its user,
+    /// from read `read` for manager `generation`, if they're still
+    /// current, and lets servers start for the root. The project file's
+    /// servers that run what the user hasn't consented to are withheld
+    /// ([`project_consent::withhold`]), by its consent record as the read
+    /// found it (`loaded`), read here if it's `None`.
+    ///
+    /// Opening the gate, the documents opened while it was shut are opened
+    /// again at the next frame: a document keeps the size limit it was
+    /// opened under, and the trusted settings may set another.
+    fn apply_trusted_settings_with(
+        &mut self,
+        read: u64,
+        generation: u64,
+        layers: &Layers,
+        loaded: Option<project_consent::Loaded>,
         cx: &mut Context<Self>,
     ) {
         let lsp = &mut self.lsp;
@@ -1595,7 +1661,19 @@ impl Workbench {
         let Some(manager) = lsp.manager.clone() else {
             return;
         };
-        let settings = layers.apply();
+        let file = layers.project.path().to_owned();
+        let loaded =
+            loaded.unwrap_or_else(|| project_consent::load(consent_file(cx).as_deref(), &file));
+        let settings = project_consent::withhold(
+            cx,
+            &file,
+            &layers.user_settings(),
+            &layers.project_settings(),
+            layers.apply(),
+            loaded,
+        );
+        let lsp = &mut self.lsp;
+        lsp.project_decisions = project_consent::decisions(cx);
         let mut manager = lock(&manager);
         if !lsp.gate_open {
             for &buffer in lsp.documents.keys() {
@@ -3180,6 +3258,18 @@ pub(crate) fn init(cx: &mut App) {
         async {}
     })
     .detach();
+}
+
+impl Workbench {
+    /// The root's project settings file, while the root is trusted: what
+    /// its servers' consents are keyed by, and which of them the window
+    /// asks about.
+    pub(crate) fn lsp_project_path(&self) -> Option<PathBuf> {
+        self.lsp
+            .project_path
+            .clone()
+            .filter(|_| self.root_trusted())
+    }
 }
 
 #[cfg(test)]

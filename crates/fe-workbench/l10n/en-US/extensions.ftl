@@ -90,6 +90,20 @@ workbench-extensions-lsp-consent-runs = Runs: { $command }
 workbench-extensions-lsp-consent-argument = Argument: { $arg }
 workbench-extensions-lsp-consent-environment = Environment: { $name }={ $value }
 
+## A project settings file's language server's consent prompt
+## (lsp_consent_prompt.rs), with the lines above. `$file` is the project's
+## settings file, such as /work/app/.tenmoku/settings.toml.
+
+workbench-extensions-lsp-consent-project-question = Allow { $file } to run a language server?
+workbench-extensions-lsp-consent-project-header =
+    Language server: { $server }
+    The project's settings changed what it runs after you trusted this folder.
+workbench-extensions-lsp-consent-project-changed =
+    You allowed it to run something else before.
+    Before:
+# The server's command isn't set: it runs the program it runs by default.
+workbench-extensions-lsp-consent-runs-usual = Runs: { $server }'s usual program
+
 ## The code plugins in Extensions: Show Installed, revoking and
 ## uninstalling them (plugin_manage.rs)
 

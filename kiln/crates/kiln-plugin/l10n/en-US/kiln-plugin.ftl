@@ -36,6 +36,7 @@ kiln-plugin-capability-lsp = send requests to the language server { $server }
 
 kiln-plugin-warning-sends-code = It can read your code and send it to { $hosts }.
 kiln-plugin-warning-sends-anywhere = Extreme: with net:* it can send your code anywhere, to any host on the internet.
+kiln-plugin-warning-changes-what-runs = It can change files the editor runs programs from: project settings, tasks, launch configurations and git hooks.
 kiln-plugin-warning-outside-sandbox = It runs { $programs } outside the sandbox, with your permissions.
 kiln-plugin-warning-near-wildcard = { $program } is near-wildcard: it can run any code, so granting it is almost process.spawn:*.
 kiln-plugin-warning-runs-any-program = Extreme: with process.spawn:* it can run any program as you, outside the sandbox.

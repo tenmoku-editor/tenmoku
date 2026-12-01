@@ -66,6 +66,11 @@ pub enum Warning {
     SendsCode { hosts: Vec<String> },
     /// `net:*`, extreme: it can send your code to any host.
     SendsAnywhere,
+    /// Any `fs.write:<scope>` grant: it can change files the editor runs
+    /// programs from (project settings, tasks, launch configurations, git
+    /// hooks). Not extreme: the editor asks before it runs a project
+    /// settings file's changed language server command.
+    ChangesWhatRuns,
     /// `process.spawn:<program>` grants: these programs run outside the
     /// sandbox, with your permissions.
     OutsideSandbox { programs: Vec<String> },
@@ -91,6 +96,7 @@ impl fmt::Display for Warning {
                 tr!("kiln-plugin-warning-sends-code", hosts = and_list(hosts))
             }
             Self::SendsAnywhere => tr!("kiln-plugin-warning-sends-anywhere"),
+            Self::ChangesWhatRuns => tr!("kiln-plugin-warning-changes-what-runs"),
             Self::OutsideSandbox { programs } => tr!(
                 "kiln-plugin-warning-outside-sandbox",
                 programs = and_list(programs)
@@ -107,7 +113,8 @@ impl fmt::Display for Warning {
 ///
 /// Reading code (`buffer.read`, `fs.read`) with named hosts can send it to
 /// them; `net:*` can send it anywhere, read grant or not, and stands in for
-/// the named hosts. Named programs run outside the sandbox, and an
+/// the named hosts. Writing files (`fs.write`, any scope) can change what
+/// the editor runs. Named programs run outside the sandbox, and an
 /// interpreter among them can run anything; `process.spawn:*` can run any
 /// program, and stands in for them.
 pub fn combination_warnings(grants: &Grants) -> Vec<Warning> {
@@ -127,6 +134,12 @@ pub fn combination_warnings(grants: &Grants) -> Vec<Warning> {
         warnings.push(Warning::SendsCode {
             hosts: net.hosts.iter().map(|host| (*host).to_owned()).collect(),
         });
+    }
+    if grants
+        .iter()
+        .any(|capability| matches!(capability, Capability::FsWrite(_)))
+    {
+        warnings.push(Warning::ChangesWhatRuns);
     }
     if !spawns_any {
         let programs: Vec<String> = grants

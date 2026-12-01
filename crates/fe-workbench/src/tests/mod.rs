@@ -141,6 +141,7 @@ mod lsp_hover;
 mod lsp_message_request;
 mod lsp_message_tone;
 mod lsp_nav;
+mod lsp_project_command_consent;
 mod lsp_quit;
 mod lsp_rename_add_ons;
 mod lsp_resolve_retry;

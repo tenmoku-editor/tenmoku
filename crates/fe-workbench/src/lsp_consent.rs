@@ -44,6 +44,18 @@
 //!
 //! [`ExtensionConsent`] is a [`Global`] that changes with each of these, so
 //! a view can follow it with `cx.observe_global::<ExtensionConsent>`.
+//!
+//! The same file keeps the decisions on the language servers a project's
+//! settings file runs ([`project`]): its `[lsp.servers.<name>]` command,
+//! arguments and environment. Those are withheld before they reach the
+//! manager, in the workbench's trusted settings: a [`ConsentGate`] never
+//! sees a project file's spec that wasn't consented to, so its no-grant
+//! branch launches only the user's and the built-ins' specs, and specs the
+//! user consented to. A consented project spec for an extension's server
+//! whose settings make it find another executable than the grant's (a
+//! `PATH` in its environment) runs that executable, for that root's
+//! manager alone ([`project::approves`]); its arguments are still bound to
+//! the package's snapshot.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -74,6 +86,8 @@ mod lsp_consent_snapshot;
 #[cfg(test)]
 #[path = "lsp_consent_snapshot_tests.rs"]
 mod lsp_consent_snapshot_tests;
+#[path = "lsp_project_consent.rs"]
+pub(crate) mod project;
 
 /// The consent file's name in the state directory.
 pub const CONSENT_FILE: &str = "extensions-lsp-consent.toml";
@@ -506,6 +520,41 @@ pub(crate) type Key = (PathBuf, String);
 struct ConsentFile {
     #[serde(default)]
     server: Vec<Entry>,
+    /// The project settings files whose servers were decided on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    project: Vec<ProjectRecord>,
+}
+
+/// What a project settings file's server runs, as the effective settings
+/// have it: its command, arguments and environment, each as set, or unset.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProjectInvocation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) env: Option<BTreeMap<String, String>>,
+}
+
+/// The last decision on one of a project file's servers, and what it was
+/// for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProjectEntry {
+    pub(crate) name: String,
+    pub(crate) decision: Decision,
+    pub(crate) invocation: ProjectInvocation,
+}
+
+/// A project settings file, seen trusted, and the decisions on its servers.
+/// Its being here at all says its servers were consented to when its folder
+/// was trusted: one added after asks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProjectRecord {
+    /// The project settings file, under its folder's canonical path.
+    pub(crate) file: PathBuf,
+    #[serde(default)]
+    pub(crate) server: Vec<ProjectEntry>,
 }
 
 /// The consent file at a path.
@@ -530,13 +579,8 @@ impl ConsentStore {
     /// The decisions in the file, none if it's missing; why if it can't be
     /// read or parsed.
     pub(crate) fn read(&self) -> Result<BTreeMap<Key, Entry>, String> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(error) => return Err(self.unreadable(&error)),
-        };
-        let file: ConsentFile = toml::from_str(&text).map_err(|error| self.unreadable(&error))?;
-        Ok(file
+        Ok(self
+            .read_file()?
             .server
             .into_iter()
             .map(|entry| (entry.key(), entry))
@@ -557,12 +601,94 @@ impl ConsentStore {
     /// another writer's too: the file is read again and written under a
     /// lock, through a temporary file renamed over it.
     pub(crate) fn record(&self, entry: Entry) -> io::Result<()> {
-        locked(&self.path, || {
-            let mut entries = self.load();
+        self.update(|file| {
+            let mut entries: BTreeMap<Key, Entry> = std::mem::take(&mut file.server)
+                .into_iter()
+                .map(|entry| (entry.key(), entry))
+                .collect();
             entries.insert(entry.key(), entry);
-            let file = ConsentFile {
-                server: entries.into_values().collect(),
+            file.server = entries.into_values().collect();
+        })
+    }
+
+    /// The record of the project settings file `project`: `None` if it has
+    /// none; why if the file can't be read or parsed.
+    pub(crate) fn project(&self, project: &Path) -> Result<Option<ProjectRecord>, String> {
+        Ok(self
+            .read_file()?
+            .project
+            .into_iter()
+            .find(|record| record.file == project))
+    }
+
+    /// Records `entries` over the last of their servers of the project
+    /// settings file `project`, making its record if it has none (even with
+    /// no entries), and keeping everything else, as [`ConsentStore::record`]
+    /// does.
+    pub(crate) fn record_project(
+        &self,
+        project: &Path,
+        entries: Vec<ProjectEntry>,
+    ) -> io::Result<()> {
+        self.update(|file| {
+            let at = match file
+                .project
+                .iter()
+                .position(|record| record.file == project)
+            {
+                Some(at) => at,
+                None => {
+                    file.project.push(ProjectRecord {
+                        file: project.to_owned(),
+                        server: Vec::new(),
+                    });
+                    file.project.len() - 1
+                }
             };
+            let record = &mut file.project[at];
+            for entry in entries {
+                record.server.retain(|old| old.name != entry.name);
+                record.server.push(entry);
+            }
+            record.server.sort_by(|a, b| a.name.cmp(&b.name));
+        })
+    }
+
+    /// Removes the records of the project settings files `forget` picks, as
+    /// [`ConsentStore::record`] writes; writes nothing if there are none.
+    pub(crate) fn forget_projects(&self, forget: impl Fn(&Path) -> bool) -> io::Result<()> {
+        if !self
+            .read_file()
+            .is_ok_and(|file| file.project.iter().any(|record| forget(&record.file)))
+        {
+            return Ok(());
+        }
+        self.update(|file| file.project.retain(|record| !forget(&record.file)))
+    }
+
+    /// The whole file, empty if it's missing; why if it can't be read or
+    /// parsed.
+    fn read_file(&self) -> Result<ConsentFile, String> {
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ConsentFile::default());
+            }
+            Err(error) => return Err(self.unreadable(&error)),
+        };
+        toml::from_str(&text).map_err(|error| self.unreadable(&error))
+    }
+
+    /// Changes the file with `change`, under a lock, read again first, then
+    /// written through a temporary file renamed over it. A file that's
+    /// there but can't be read is left as it is, and why is returned:
+    /// writing over it would lose the project files' records, and a
+    /// project file with none consents to whatever it runs.
+    fn update(&self, change: impl FnOnce(&mut ConsentFile)) -> io::Result<()> {
+        locked(&self.path, || {
+            let mut file = self.read_file().map_err(io::Error::other)?;
+            change(&mut file);
+            file.project.sort_by(|a, b| a.file.cmp(&b.file));
             let text = toml::to_string(&file).map_err(io::Error::other)?;
             write(&self.path, format!("{HEADER}{text}").as_bytes())
         })?
@@ -718,7 +844,14 @@ pub fn set_extension_consent_file(cx: &mut App, path: PathBuf) {
     let state = cx.default_global::<ExtensionConsent>();
     state.file = Some(path);
     state.decided.clear();
+    project::reset(cx);
     evaluate(cx);
+}
+
+/// The consent file decisions are read from and written to, if there's one
+/// ([`set_extension_consent_file`]).
+pub(crate) fn consent_file(cx: &App) -> Option<PathBuf> {
+    cx.try_global::<ExtensionConsent>()?.file.clone()
 }
 
 /// The language servers extensions contribute, in extension order. Each
@@ -1127,6 +1260,11 @@ pub(crate) struct ConsentGate {
     attempts: Arc<Mutex<Attempts>>,
     wake: async_channel::Sender<()>,
     snapshots: Snapshots,
+    /// What trusted project files' servers were consented to run.
+    project: project::Approved,
+    /// The project settings file of the root its manager's settings are
+    /// read from, if any: the only one whose consents it looks up.
+    project_file: Option<PathBuf>,
 }
 
 /// The last launch checked of each server at each root.
@@ -1166,6 +1304,18 @@ impl ConsentGate {
             attempts: Arc::default(),
             wake: wake(cx),
             snapshots: cx.default_global::<ExtensionConsent>().snapshots.clone(),
+            project: project::approved(cx),
+            project_file: None,
+        }
+    }
+
+    /// This gate, for a manager whose settings are read from the project
+    /// settings file `file`: a consented project `PATH` for an extension's
+    /// server ([`project::approves`]) holds for its launches.
+    pub(crate) fn for_project(self, file: Option<PathBuf>) -> Self {
+        Self {
+            project_file: file,
+            ..self
         }
     }
 
@@ -1266,9 +1416,30 @@ impl ServerLauncher for ConsentGate {
             return self.inner.launch(spec, root, cancel);
         };
         let granted_command = &grant.invocation.command;
+        // The root's project settings give it another `PATH` to look its
+        // executable up on than the grant's, as the user consented to: the
+        // executable is the one found now, wherever it is, and the rest is
+        // bound to the package's snapshot as ever. Settings that leave the
+        // lookup as granted leave the executable bound as granted.
+        let path = |spec: &ServerSpec| {
+            spec.env
+                .iter()
+                .rev()
+                .find(|(name, _)| name == "PATH")
+                .map(|(_, path)| path.clone())
+        };
+        // A `PATH` it sets itself: settings that only drop the grant's (an
+        // `env` table without one replaces the extension's) don't count.
+        let overridden = path(spec).is_some()
+            && path(spec) != path(&grant.spec)
+            && self
+                .project_file
+                .as_deref()
+                .is_some_and(|file| project::approves(&self.project, file, spec, &grant.spec));
         // An executable the package holds runs from its snapshot as granted,
         // whether or not the live one is still there to look up.
-        let in_package = granted_command.is_absolute() && granted_command.starts_with(&grant.dir);
+        let in_package =
+            !overridden && granted_command.is_absolute() && granted_command.starts_with(&grant.dir);
         let resolved = if in_package {
             None
         } else {
@@ -1281,7 +1452,10 @@ impl ServerLauncher for ConsentGate {
             Err(error)
         };
         // Any other executable resolves as it did when it was granted.
-        if !in_package && resolved.as_deref().unwrap_or(&spec.command) != granted_command {
+        if !in_package
+            && !overridden
+            && resolved.as_deref().unwrap_or(&spec.command) != granted_command
+        {
             return refuse(
                 self,
                 io::Error::new(

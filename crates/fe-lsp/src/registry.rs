@@ -436,18 +436,46 @@ impl Registry {
         if let Some(host) = self.host.iter().find(|spec| spec.name == name) {
             return Some(host.clone());
         }
-        let base = builtins
-            .iter()
-            .chain(extension.iter().copied())
-            .find(|spec| spec.name == name)
-            .cloned();
-        match (base, settings) {
-            (Some(base), Some(settings)) => Some(apply(base, settings)),
-            (Some(base), None) => Some(base),
-            (None, Some(settings)) => extension_spec(name, settings),
-            (None, None) => None,
-        }
+        composed(name, settings, builtins, extension)
     }
+}
+
+/// The spec `name` runs with `settings`: the built-in's or extension's of
+/// that name, from `builtins` then `extension`, with them laid over it, or
+/// one they define on their own ([`extension_spec`]). `None` with neither,
+/// or no command.
+fn composed(
+    name: &str,
+    settings: Option<&LspServerSettings>,
+    builtins: &[ServerSpec],
+    extension: &[&ServerSpec],
+) -> Option<ServerSpec> {
+    let base = builtins
+        .iter()
+        .chain(extension.iter().copied())
+        .find(|spec| spec.name == name)
+        .cloned();
+    match (base, settings) {
+        (Some(base), Some(settings)) => Some(apply(base, settings)),
+        (Some(base), None) => Some(base),
+        (None, Some(settings)) => extension_spec(name, settings),
+        (None, None) => None,
+    }
+}
+
+/// What the server `name` runs with `settings`, as a manager composes it:
+/// the built-in of that name, else the first of `extension` (the
+/// extensions' specs), with `settings` laid over it, or the server they
+/// define on their own. `None` with neither, or no command. For showing
+/// what a server runs: whether it's turned off or chosen doesn't count,
+/// and a spec the host registers, which wins over all of them, isn't here.
+pub fn effective_spec(
+    name: &str,
+    settings: Option<&LspServerSettings>,
+    extension: &[ServerSpec],
+) -> Option<ServerSpec> {
+    let extension: Vec<&ServerSpec> = extension.iter().collect();
+    composed(name, settings, &builtin_specs(), &extension)
 }
 
 /// Whether `spec` may run among `specs`: unless it's an add-on that runs

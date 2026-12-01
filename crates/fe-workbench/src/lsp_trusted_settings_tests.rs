@@ -275,12 +275,18 @@ fn project_file_edits_reach_servers_without_a_reload(cx: &mut TestAppContext) {
     });
     assert_eq!(s.fake.launches(), 1);
 
-    // Its command: the server is launched again with it.
+    // Its command, written while the root isn't trusted: trusting it
+    // again launches the server with it. (A command changed while it's
+    // trusted waits for consent.)
+    s.set_trust(false);
+    s.fake.wait_for_at(1, "shutdown, exit", |records| {
+        records.iter().any(|r| r.is_notification("exit"))
+    });
     write_project(
         &s.root,
         &project(r#"["edited"]"#).replace("ra-project", "ra-next"),
     );
-    project_changed(&mut s);
+    s.set_trust(true);
     s.until("a relaunch", |s| s.fake.launches() == 2);
     s.fake.wait_initialized_at(2);
     assert_eq!(command(&s.fake, 2), PathBuf::from("ra-next"));
@@ -356,9 +362,12 @@ fn removed_disabling_flags_stop_applying(cx: &mut TestAppContext) {
     // trusted settings don't come from it: once the file stops setting
     // them, they're gone, with no host reload to say so.
     let mut s = Lsp::untrusted(cx);
+    // The command is there when the root is trusted: a command written
+    // after that waits for consent.
     write_project(
         &s.root,
-        "lsp.enabled = false\n[lsp.servers.rust-analyzer]\nenabled = false\n",
+        "lsp.enabled = false\n[lsp.servers.rust-analyzer]\nenabled = false\n\
+         command = \"ra-project\"\n",
     );
     reload(&mut s);
     s.open("src/main.rs");
