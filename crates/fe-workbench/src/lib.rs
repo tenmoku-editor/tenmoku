@@ -117,6 +117,7 @@ mod plugin_prompt;
 mod pre_commit_checks;
 mod preserve_case;
 mod process_group;
+mod process_picker;
 mod project_panel;
 mod quick_open;
 mod quickfix;

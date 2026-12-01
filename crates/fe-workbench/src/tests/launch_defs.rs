@@ -13,8 +13,8 @@ use serde_json::{Map, Value, json};
 
 use crate::launch_defs::variables::{self, ActiveFile, Values};
 use crate::launch_defs::{
-    AdapterRef, Console, Cwd, LAUNCH_FILE, LAUNCH_JSON, LaunchConfig, LaunchDiagnostic, PreLaunch,
-    Program, Project, ProjectFiles, Request, Source, load,
+    AdapterRef, Console, Cwd, LAUNCH_FILE, LAUNCH_JSON, LaunchConfig, LaunchDiagnostic, Pid,
+    PreLaunch, Program, Project, ProjectFiles, Request, Source, load,
 };
 use crate::task_defs;
 
@@ -625,11 +625,12 @@ fn an_unknown_key_is_reported_and_the_entry_kept() {
         diagnostics_for(&diagnostics, "typo"),
         [entry_message(LAUNCH_FILE, "typo", &unknown)]
     );
-    // Attach's keys are known: only the attach itself is reported.
-    let attach = tr!("workbench-debug-launch-attach-unsupported").to_string();
+    // Attach's keys are known: only attaching by host and port is
+    // reported, which is later.
+    let remote = tr!("workbench-debug-launch-attach-remote").to_string();
     assert_eq!(
         diagnostics_for(&diagnostics, "attach keys"),
-        [cannot_start(LAUNCH_FILE, "attach keys", &attach)]
+        [cannot_start(LAUNCH_FILE, "attach keys", &remote)]
     );
 }
 
@@ -660,40 +661,128 @@ fn a_later_repeated_name_is_left_out() {
     );
 }
 
+/// D20: an attach starts by its `pid`, or `"pick"` (launch.json's
+/// `processId` and `${command:pickProcess}`); one with no process, by host
+/// and port, or under the java adapter can't start; and a key the request
+/// doesn't read is reported.
 #[test]
-fn an_attach_entry_is_listed_and_cannot_start() {
+fn an_attach_entry_starts_by_its_pid_or_a_pick() {
     let (configs, diagnostics) = launch_file(
         r#"
         [[launch]]
-        name = "attach to server"
+        name = "by pid"
         adapter = "lldb-dap"
         request = "attach"
         pid = 1234
+        program = "target/debug/server"
+
+        [[launch]]
+        name = "picked"
+        adapter = "lldb-dap"
+        request = "attach"
+        pid = "pick"
+        args = ["--ignored"]
+
+        [[launch]]
+        name = "no pid"
+        adapter = "lldb-dap"
+        request = "attach"
+
+        [[launch]]
+        name = "launch with pid"
+        adapter = "lldb-dap"
+        pid = 7
+
+        [[launch]]
+        name = "bad pid"
+        adapter = "lldb-dap"
+        request = "attach"
+        pid = 0
         "#,
     )
     .load();
-    let attach = config(&configs, "attach to server");
-    assert_eq!(attach.request, Request::Attach);
-    let reason = tr!("workbench-debug-launch-attach-unsupported").to_string();
-    assert_eq!(reason, "attach isn't supported yet");
-    assert_eq!(attach.blockers, std::slice::from_ref(&reason));
-    assert!(!attach.can_start());
     assert_eq!(
-        messages(&diagnostics),
-        [cannot_start(LAUNCH_FILE, "attach to server", &reason)]
+        names(&configs),
+        ["by pid", "picked", "no pid", "launch with pid"]
+    );
+    let by_pid = config(&configs, "by pid");
+    assert_eq!(by_pid.request, Request::Attach(Some(Pid::Id(1234))));
+    assert!(by_pid.can_start());
+    assert_eq!(
+        diagnostics_for(&diagnostics, "by pid"),
+        Vec::<String>::new()
+    );
+    let picked = config(&configs, "picked");
+    assert_eq!(picked.request, Request::Attach(Some(Pid::Pick)));
+    assert!(picked.can_start());
+    let ignored = tr!("workbench-debug-launch-launch-key", key = "args").to_string();
+    assert_eq!(
+        diagnostics_for(&diagnostics, "picked"),
+        [entry_message(LAUNCH_FILE, "picked", &ignored)]
+    );
+    let no_pid = tr!(
+        "workbench-debug-launch-attach-no-pid",
+        key = "pid",
+        pick = "\"pick\""
+    )
+    .to_string();
+    assert_eq!(
+        config(&configs, "no pid").blockers,
+        std::slice::from_ref(&no_pid)
+    );
+    assert_eq!(
+        diagnostics_for(&diagnostics, "no pid"),
+        [cannot_start(LAUNCH_FILE, "no pid", &no_pid)]
+    );
+    let launch = config(&configs, "launch with pid");
+    assert_eq!(launch.request, Request::Launch);
+    assert!(launch.can_start());
+    let ignored = tr!("workbench-debug-launch-attach-key", key = "pid").to_string();
+    assert_eq!(
+        diagnostics_for(&diagnostics, "launch with pid"),
+        [entry_message(LAUNCH_FILE, "launch with pid", &ignored)]
+    );
+    let bad = tr!("workbench-debug-launch-bad-pid", key = "pid").to_string();
+    assert_eq!(
+        diagnostics_for(&diagnostics, "bad pid"),
+        [left_out(LAUNCH_FILE, "bad pid", &bad)]
     );
 
-    // The same from launch.json.
-    let (configs, _) = launch_json(
+    // From launch.json: `processId` (or `pid`) is typed for an attach,
+    // and passed through as written for a launch.
+    let (configs, diagnostics) = launch_json(
         r#"{ "configurations": [
-            { "name": "attach", "type": "python", "request": "attach", "processId": "${command:pickProcess}" }
+            { "name": "pick", "type": "python", "request": "attach", "processId": "${command:pickProcess}" },
+            { "name": "pid", "type": "lldb-dap", "request": "attach", "pid": "99" },
+            { "name": "none", "type": "python", "request": "attach", "connect": { "port": 5678 } },
+            { "name": "java", "type": "java", "request": "attach", "hostName": "localhost", "port": 5005 },
+            { "name": "launch", "type": "python", "request": "launch", "processId": 5 }
         ] }"#,
     )
     .load();
-    let attach = config(&configs, "attach");
-    assert_eq!(attach.request, Request::Attach);
-    assert!(attach.blockers.contains(&reason), "{:?}", attach.blockers);
-    assert!(!attach.can_start());
+    let pick = config(&configs, "pick");
+    assert_eq!(pick.request, Request::Attach(Some(Pid::Pick)));
+    assert!(pick.can_start(), "{:?}", pick.blockers);
+    assert!(!pick.adapter_args.contains_key("processId"));
+    assert_eq!(
+        config(&configs, "pid").request,
+        Request::Attach(Some(Pid::Id(99)))
+    );
+    let no_pid = tr!(
+        "workbench-debug-launch-attach-no-pid",
+        key = "processId",
+        pick = "${command:pickProcess}"
+    )
+    .to_string();
+    assert_eq!(config(&configs, "none").blockers, [no_pid]);
+    let java = tr!("workbench-debug-launch-attach-java").to_string();
+    assert_eq!(config(&configs, "java").blockers, [java]);
+    let launch = config(&configs, "launch");
+    assert_eq!(launch.request, Request::Launch);
+    assert_eq!(launch.adapter_args["processId"], 5);
+    for name in ["pick", "pid", "launch"] {
+        assert_eq!(diagnostics_for(&diagnostics, name), Vec::<String>::new());
+    }
 }
 
 #[test]

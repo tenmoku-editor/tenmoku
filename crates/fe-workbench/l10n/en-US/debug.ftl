@@ -51,13 +51,25 @@ workbench-debug-launch-unknown-console = unknown console `{ $console }`, not int
 workbench-debug-launch-cwd-outside = cwd `{ $cwd }` is outside the project root
 workbench-debug-launch-env-bad-name = `{ $name }` can't name an environment variable
 workbench-debug-launch-env-not-string = env `{ $name }` isn't a string
+# An attach's process: $key is `pid` or launch.json's `processId`.
+workbench-debug-launch-bad-pid = `{ $key }` isn't a process id or a pick
+# A key that's only an attach's, on a launch: $key is pid, host or port.
+workbench-debug-launch-attach-key = `{ $key }` is for an attach, so a launch ignores it
+# A key that's only a launch's, on an attach: $key is args, env, console,
+# or stop_on_entry (stopOnEntry in launch.json).
+workbench-debug-launch-launch-key = `{ $key }` is for a launch, so an attach ignores it
 
 ## Why a listed configuration can't start (launch_defs.rs).
 
 # A configuration that's listed but can't start: $problem is why, one of
 # the messages below.
 workbench-debug-launch-cannot-start = { $problem }, so it can't be started
-workbench-debug-launch-attach-unsupported = attach isn't supported yet
+# An attach that names no process: $key is `pid` (launch.toml) or
+# `processId` (launch.json), $pick what picks one: "pick" or
+# ${command:pickProcess}.
+workbench-debug-launch-attach-no-pid = attach needs `{ $key }`: a process id, or { $pick } to pick one
+workbench-debug-launch-attach-remote = attaching by host and port isn't supported yet
+workbench-debug-launch-attach-java = the java adapter attaches by host and port, which isn't supported yet
 # $kind is a launch.json configuration's `type`, as written.
 workbench-debug-launch-no-adapter-for-type = no adapter for type `{ $kind }`
 # $adapter is a launch file configuration's `adapter`, as written.
@@ -117,6 +129,12 @@ workbench-debug-adapter-exited = The debug adapter { $adapter } exited
 # Yama's kernel.yama.ptrace_scope, as /proc/sys/kernel/yama/ptrace_scope has it.
 workbench-debug-ptrace-refused = Linux didn't let the debugger trace the program: kernel.yama.ptrace_scope is { $scope }. At 1 a debugger can launch programs; 2 needs CAP_SYS_PTRACE, and 3 forbids tracing.
 workbench-debug-ptrace-refused-unknown = Linux didn't let the debugger trace the program, which kernel.yama.ptrace_scope may forbid.
+# Linux refused to let the debug adapter attach to process $pid. $scope is
+# as above.
+workbench-debug-attach-ptrace-refused = Linux didn't let the debugger attach to process { $pid }: kernel.yama.ptrace_scope is { $scope }. At 1 a debugger can attach only to programs it launched, so attaching to another needs ptrace_scope 0 or CAP_SYS_PTRACE; 2 needs CAP_SYS_PTRACE, and 3 forbids tracing.
+workbench-debug-attach-ptrace-refused-unknown = Linux didn't let the debugger attach to process { $pid }, which kernel.yama.ptrace_scope may forbid: at 1 a debugger can attach only to programs it launched.
+# An attach starting with no process picked.
+workbench-debug-attach-no-process = no process to attach to was picked
 # macOS refused to let the debug adapter attach to the program.
 workbench-debug-signing-refused = macOS didn't let the debugger attach to the program: one built with the hardened runtime needs the com.apple.security.get-task-allow entitlement, as Xcode's Debug configurations add.
 # What the adapter is told when its runInTerminal asks, on Windows, for
@@ -150,6 +168,18 @@ workbench-debug-debuggee-rerun-session = Rerun Debug Session
 # a breakpoint update. The toast's detail says why. $name is the
 # configuration's.
 workbench-debug-request-failed = The debug session { $name } couldn't do what was asked
+
+## The process picker (process_picker.rs), which an attach with
+## pid = "pick" shows as it starts.
+
+workbench-debug-process-picker-title = Attach to Process
+workbench-debug-process-picker-placeholder = Pick a process to attach to…
+workbench-debug-process-picker-reading = Reading processes…
+workbench-debug-process-picker-none = No processes of yours to attach to
+# The system's list of processes couldn't be read: $error says why.
+workbench-debug-process-picker-failed = Couldn't list processes: { $error }
+# A process's id, as a screen reader reads its row.
+workbench-debug-process-picker-pid = process { $pid }
 
 ## The configuration picker (debug_session/picker.rs).
 

@@ -32,6 +32,11 @@
 //!   configurations are listed but never started: the toast reads "Trust
 //!   this folder to debug its programs", with Trust Folder.
 //!   Untrusting the folder, or changing the root, stops the session.
+//! - **Attach** (D20). An attach configuration attaches to its `pid`; one
+//!   whose pid is `"pick"` shows the process picker
+//!   ([`crate::process_picker`]) first, as the start's first step: picking
+//!   a process carries the start on with its id, and dismissing the picker
+//!   gives the start up. Each start picks afresh, reruns too.
 //! - **Pre-launch** (§7). A `pre_launch_task` runs through
 //!   [`Workbench::run_task_reading`] (its tab, its matcher into Problems),
 //!   and the session starts only if it exits 0; a detected Cargo
@@ -62,7 +67,8 @@
 //!   "Stopped at line N"; "Running" and "Session ended" are said too.
 //! - **Failures** a launch's adapter reports in its own terse words get
 //!   Tenmoku's: a ptrace refusal on Linux names `kernel.yama.ptrace_scope`
-//!   and its value, read through [`DebugHost::ptrace_scope`]; a signing
+//!   and its value, read through [`DebugHost::ptrace_scope`], and for an
+//!   attach the process and what a scope of 1 forbids; a signing
 //!   refusal on macOS says what the program needs (§10). A request that
 //!   fails while the session carries on (a Continue, a breakpoint update) is
 //!   said in a toast too.
@@ -108,7 +114,7 @@ use crate::{
     RootChanged, TerminalPanel, TrustChanged, Workbench,
     debug_breakpoints::{BreakpointEvent, BreakpointStore},
     launch_defs::{
-        self, LaunchConfig, PreLaunch, Program,
+        self, LaunchConfig, Pid, PreLaunch, Program, Request,
         variables::{ActiveFile, Values},
     },
     run_consent::{self, Gate},
@@ -348,6 +354,8 @@ struct Running {
     parent: Option<u64>,
     /// Its configuration's name: a child's own `name`, if it gives one.
     name: String,
+    /// The process it attached to, if it's an attach.
+    attach: Option<u32>,
     /// Its adapter's name, which the exception filters chosen are kept by.
     adapter: String,
     /// The canonical root it debugs.
@@ -1411,6 +1419,9 @@ impl Workbench {
         if !config.can_start() {
             return give_up(cannot(config.blockers.join("; ")), cx);
         }
+        if config.request == Request::Attach(Some(Pid::Pick)) {
+            return self.pick_attach_process(id, config, args, tasks, window, cx);
+        }
         let roots = [root.as_path(), self.root().unwrap_or(&root)];
         let first = match &config.pre_launch {
             Some(PreLaunch::Task(label)) => tasks.iter().find(|task| task.label == *label),
@@ -1480,6 +1491,58 @@ impl Workbench {
         if !started {
             debugger.update(cx, |debugger, cx| debugger.give_up(id, cx));
         }
+    }
+
+    /// Shows the process picker for start `id` of `config`, an attach whose
+    /// pid is a pick, once the picker it may have been started from has
+    /// gone: a process picked carries the start on, attaching to it, and
+    /// the picker dismissed gives the start up.
+    fn pick_attach_process(
+        &mut self,
+        id: u64,
+        config: LaunchConfig,
+        args: Vec<String>,
+        tasks: Vec<ProjectTask>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workbench = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let Some(this) = workbench.upgrade() else {
+                return;
+            };
+            let picked = workbench.clone();
+            let on_pick = move |pid: u32, window: &mut Window, cx: &mut App| {
+                let config = LaunchConfig {
+                    request: Request::Attach(Some(Pid::Id(pid))),
+                    ..config
+                };
+                let started = picked.update(cx, |workbench, cx| {
+                    let starting = (workbench.debugger(cx))
+                        .is_some_and(|debugger| debugger.read(cx).is_starting(id));
+                    if starting {
+                        workbench.start_config(id, config, args, tasks, window, cx);
+                    }
+                });
+                started.ok();
+            };
+            let dismissed = workbench.clone();
+            let on_dismiss = move |_: &mut Window, cx: &mut App| {
+                let given_up = dismissed.update(cx, |workbench, cx| {
+                    if let Some(debugger) = workbench.debugger(cx) {
+                        debugger.update(cx, |debugger, cx| debugger.give_up(id, cx));
+                    }
+                });
+                given_up.ok();
+            };
+            this.update(cx, |workbench, cx| {
+                let starting = (workbench.debugger(cx))
+                    .is_some_and(|debugger| debugger.read(cx).is_starting(id));
+                if starting {
+                    workbench.show_process_picker(on_pick, on_dismiss, window, cx);
+                }
+            });
+        });
     }
 
     /// The pre-launch task `label` of start `id` exited, or (`None`) its tab
@@ -1591,11 +1654,16 @@ impl Workbench {
             };
             launch::session_options_with(resolve, java)
         });
+        let attach = match config.request {
+            Request::Attach(Some(Pid::Id(pid))) => Some(pid),
+            Request::Attach(_) | Request::Launch => None,
+        };
         let work = cx.spawn(async move |workbench, cx| {
             let options = resolving.await;
             let resolved = Resolved {
                 id,
                 name: config.name,
+                attach,
                 root,
                 options,
                 host,
@@ -1614,6 +1682,7 @@ impl Workbench {
         let Resolved {
             id,
             name,
+            attach,
             root,
             options,
             host,
@@ -1652,7 +1721,7 @@ impl Workbench {
             cx,
         );
         let running = match running {
-            Ok(running) => running,
+            Ok(running) => Running { attach, ..running },
             Err(error) => {
                 let message = tr!("workbench-debug-cant-start", name = name.as_str());
                 return give_up(Toast::error(message).detail(error.to_string()), cx);
@@ -1740,6 +1809,8 @@ impl Workbench {
             id,
             parent,
             name,
+            // Set by the start, for an attach.
+            attach: None,
             adapter: adapter_name,
             root,
             session,
@@ -2032,7 +2103,7 @@ impl Workbench {
                 running.pending.clear();
                 unstarted = std::mem::take(&mut running.unstarted);
             }
-            let (name, parent) = (running.name.clone(), running.parent);
+            let (name, parent, attach) = (running.name.clone(), running.parent, running.attach);
             // A child we stopped may lose its adapter as it goes (its
             // parent's, over TCP): that's no news.
             let quiet = parent.is_some() && running.stopping;
@@ -2071,9 +2142,9 @@ impl Workbench {
                 }
                 _ => debugger.tell(id, DebuggerEvent::State(state.clone()), cx),
             }
-            Some((was, flush, name, focused || follow, quiet))
+            Some((was, flush, name, attach, focused || follow, quiet))
         });
-        let Some((was, flush, name, focused, quiet)) = changed else {
+        let Some((was, flush, name, attach, focused, quiet)) = changed else {
             return;
         };
         for path in flush {
@@ -2095,7 +2166,9 @@ impl Workbench {
                     announce(cx, tr!("workbench-debug-session-ended"));
                 }
                 match &ended.reason {
-                    EndReason::Failed(error) => self.debug_failed(&name, error, adapter, host, cx),
+                    EndReason::Failed(error) => {
+                        self.debug_failed(&name, attach, error, adapter, host, cx)
+                    }
                     EndReason::AdapterExited(_) if quiet => {}
                     EndReason::AdapterExited(_) => {
                         let message = tr!(
@@ -2112,10 +2185,12 @@ impl Workbench {
     }
 
     /// Says why the session `name` failed: in Tenmoku's words for a ptrace
-    /// or signing refusal.
+    /// or signing refusal, an attach's to process `attach`.
+    #[allow(clippy::too_many_arguments)]
     fn debug_failed(
         &mut self,
         name: &str,
+        attach: Option<u32>,
         error: &SessionError,
         adapter: &AdapterSpec,
         host: &DebugHost,
@@ -2129,7 +2204,10 @@ impl Workbench {
             _ => None,
         };
         let scope = host.ptrace_scope.clone();
-        let refusal = said.and_then(|said| launch::refusal(said, adapter, host.os, || scope()));
+        let refusal = said.and_then(|said| match attach {
+            Some(pid) => launch::attach_refusal(said, adapter, host.os, pid, || scope()),
+            None => launch::refusal(said, adapter, host.os, || scope()),
+        });
         let message = tr!("workbench-debug-session-failed", name = name);
         let toast = match refusal {
             Some(refusal) => Toast::error(refusal.message()).detail(error.to_string()),
@@ -2661,6 +2739,8 @@ impl Global for StopOpenGate {}
 struct Resolved {
     id: u64,
     name: String,
+    /// The process it attaches to, if it's an attach.
+    attach: Option<u32>,
     root: PathBuf,
     options: Result<fe_dap::SessionOptions, String>,
     host: DebugHost,

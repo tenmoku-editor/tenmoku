@@ -8,16 +8,21 @@ use kiln_l10n::tr;
 use serde_json::{Map, Value};
 
 use super::{
-    Keys, LAUNCH_JSON, LaunchConfig, LaunchDiagnostic, Project, Source, entry_name, parse_common,
-    problem, read,
+    Keys, LAUNCH_JSON, LaunchConfig, LaunchDiagnostic, Project, Request, Source, entry_name,
+    parse_common, problem, read,
 };
 
 const JSON_KEYS: Keys = Keys {
     adapter: "type",
     stop_on_entry: "stopOnEntry",
     pre_launch_task: "preLaunchTask",
+    pid: &PID_KEYS,
     source: Source::LaunchJson,
 };
+
+/// An attach's process, by VS Code's adapters' names for it: typed fields
+/// for an attach, passed through as written for a launch.
+const PID_KEYS: [&str; 2] = ["processId", "pid"];
 
 /// The keys that are typed fields, not passed through.
 const TYPED: [&str; 9] = [
@@ -122,9 +127,13 @@ pub(super) fn configs(
         };
         match parse_common(&entry, &JSON_KEYS, project) {
             Ok(mut config) => {
+                let attach = matches!(config.request, Request::Attach(_));
                 config.adapter_args = entry
                     .into_iter()
-                    .filter(|(key, _)| !TYPED.contains(&key.as_str()))
+                    .filter(|(key, _)| {
+                        !TYPED.contains(&key.as_str())
+                            && !(attach && PID_KEYS.contains(&key.as_str()))
+                    })
                     .collect();
                 if let Some(args) = string_args {
                     config.adapter_args.insert("args".to_owned(), args);

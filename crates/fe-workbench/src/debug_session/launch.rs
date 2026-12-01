@@ -2,7 +2,8 @@
 //! (docs/decisions/r1b9dw3g0g-debugger.md §4 "Building the launch
 //! arguments"), cargo's artifact message read for a detected Cargo
 //! configuration's program (§7), and the failures a toast explains in
-//! words of its own (§10): ptrace on Linux, signing on macOS.
+//! words of its own (§10): ptrace on Linux, for a launch or an attach
+//! (D20), and signing on macOS.
 //!
 //! Nothing here touches the workbench: [`session_options`] runs off the
 //! main thread, as it may look adapters up on the login shell's `PATH` and
@@ -25,7 +26,7 @@ use serde_json::{Map, Value};
 
 use crate::debug_java::{JavaLaunch, joined_args};
 use crate::launch_defs::{
-    AdapterRef, Console, Cwd, LaunchConfig, Program,
+    AdapterRef, Console, Cwd, LaunchConfig, Pid, Program, Request,
     variables::{self, Values},
 };
 
@@ -83,12 +84,14 @@ pub(crate) struct Resolve {
 
 /// The session `resolve` starts: its adapter found, its variables expanded
 /// and its launch arguments built (the adapter's defaults, the typed fields
-/// by the adapter's own keys, then `adapter_args` as written).
+/// by the adapter's own keys, then `adapter_args` as written). An attach's
+/// are its process, by the adapter's key for it ([`pid_key`]), and its
+/// `program` if it has one; launch's other fields aren't passed.
 ///
 /// # Errors
 ///
-/// In words, for a toast: no adapter, an adapter not found, or a variable
-/// that can't expand.
+/// In words, for a toast: no adapter, an adapter not found, a variable
+/// that can't expand, or an attach whose process wasn't picked.
 #[cfg(all(test, unix))]
 pub(crate) fn session_options(resolve: Resolve) -> Result<SessionOptions, String> {
     session_options_with(resolve, None)
@@ -113,6 +116,14 @@ pub(crate) fn session_options_with(
         breakpoints,
     } = resolve;
     let expand = |text: &str| variables::expand(text, &values);
+    let attach = match config.request {
+        Request::Launch => None,
+        Request::Attach(Some(Pid::Id(pid))) => Some(pid),
+        // Picked before it resolves, and refused unless it names one.
+        Request::Attach(Some(Pid::Pick) | None) => {
+            return Err(tr!("workbench-debug-attach-no-process").into());
+        }
+    };
     let cwd = match &config.cwd {
         Cwd::At(cwd) => cwd.clone(),
         // Checked now, as only a start can expand it: it can't leave the
@@ -181,13 +192,6 @@ pub(crate) fn session_options_with(
         }
         (None, None) => None,
     };
-    let args = (config.args.iter())
-        .map(|arg| expand(arg))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut env = Map::new();
-    for (name, value) in &config.env {
-        env.insert(name.clone(), Value::String(expand(value)?));
-    }
     let mut adapter_args = Value::Object(config.adapter_args.clone());
     expand_strings(&mut adapter_args, &values)?;
 
@@ -196,22 +200,40 @@ pub(crate) fn session_options_with(
     if let Some(program) = program {
         arguments.insert("program".into(), Value::String(program));
     }
-    let args = match java {
-        Some(_) => Value::String(joined_args(&args)),
-        None => Value::Array(args.into_iter().map(Value::String).collect()),
-    };
-    arguments.insert("args".into(), args);
-    let cwd_text = cwd.to_string_lossy().into_owned();
-    arguments.insert("cwd".into(), Value::String(cwd_text));
-    if !env.is_empty() {
-        arguments.insert("env".into(), Value::Object(env));
-    }
-    arguments.insert("stopOnEntry".into(), Value::Bool(config.stop_on_entry));
-    if let Some((key, value)) = config
-        .console
-        .and_then(|console| console_key(&spec, console))
-    {
-        arguments.insert(key.into(), value);
+    match attach {
+        Some(pid) => {
+            arguments.insert(pid_key(&spec).into(), Value::from(pid));
+            // delve attaches to a local process in its `local` mode.
+            if spec.name == DELVE {
+                arguments.insert("mode".into(), Value::String("local".into()));
+            }
+        }
+        None => {
+            let args = (config.args.iter())
+                .map(|arg| expand(arg))
+                .collect::<Result<Vec<_>, _>>()?;
+            let args = match java {
+                Some(_) => Value::String(joined_args(&args)),
+                None => Value::Array(args.into_iter().map(Value::String).collect()),
+            };
+            arguments.insert("args".into(), args);
+            let cwd_text = cwd.to_string_lossy().into_owned();
+            arguments.insert("cwd".into(), Value::String(cwd_text));
+            let mut env = Map::new();
+            for (name, value) in &config.env {
+                env.insert(name.clone(), Value::String(expand(value)?));
+            }
+            if !env.is_empty() {
+                arguments.insert("env".into(), Value::Object(env));
+            }
+            arguments.insert("stopOnEntry".into(), Value::Bool(config.stop_on_entry));
+            if let Some((key, value)) = config
+                .console
+                .and_then(|console| console_key(&spec, console))
+            {
+                arguments.insert(key.into(), value);
+            }
+        }
     }
     if !spec.init_commands.is_empty() {
         let mut commands = match arguments.remove("initCommands") {
@@ -244,7 +266,10 @@ pub(crate) fn session_options_with(
     Ok(SessionOptions {
         adapter: spec,
         cwd,
-        request: StartRequest::Launch,
+        request: match attach {
+            Some(_) => StartRequest::Attach,
+            None => StartRequest::Launch,
+        },
         arguments,
         breakpoints,
         exception_filters: None,
@@ -257,6 +282,18 @@ pub(crate) fn session_options_with(
         stack_proves_stop: false,
         timeouts: super::timeouts(&settings),
     })
+}
+
+/// The built-in Go adapter's name.
+const DELVE: &str = "delve";
+
+/// The key `spec`'s adapter reads an attach's process id from: debugpy's
+/// and delve's `processId`, else `pid` (lldb-dap's and codelldb's).
+fn pid_key(spec: &AdapterSpec) -> &'static str {
+    match spec.name.as_str() {
+        "debugpy" | DELVE => "processId",
+        _ => "pid",
+    }
 }
 
 /// The language `config` debugs, as far as it says or the project shows: its
@@ -453,6 +490,9 @@ pub(crate) enum Refusal {
     /// Linux refused to let the adapter trace the program: Yama's
     /// `kernel.yama.ptrace_scope`, with its value if it could be read.
     Ptrace(Option<String>),
+    /// … to attach to process `pid`, which a scope of 1 forbids for a
+    /// process the debugger didn't launch.
+    AttachPtrace { pid: u32, scope: Option<String> },
     /// macOS refused to let the adapter attach: a hardened-runtime program
     /// without `com.apple.security.get-task-allow`.
     Signing,
@@ -466,6 +506,20 @@ impl Refusal {
                 tr!("workbench-debug-ptrace-refused", scope = scope.as_str()).into()
             }
             Refusal::Ptrace(None) => tr!("workbench-debug-ptrace-refused-unknown").into(),
+            Refusal::AttachPtrace {
+                pid,
+                scope: Some(scope),
+            } => tr!(
+                "workbench-debug-attach-ptrace-refused",
+                pid = pid.to_string(),
+                scope = scope.as_str()
+            )
+            .into(),
+            Refusal::AttachPtrace { pid, scope: None } => tr!(
+                "workbench-debug-attach-ptrace-refused-unknown",
+                pid = pid.to_string()
+            )
+            .into(),
             Refusal::Signing => tr!("workbench-debug-signing-refused").into(),
         }
     }
@@ -484,8 +538,7 @@ pub(crate) fn refusal(
     let lower = message.to_lowercase();
     let native = ["lldb-dap", "codelldb", "delve"].contains(&adapter.name.as_str())
         || (adapter.languages.iter()).any(|language| ["rust", "c", "cpp"].contains(&&**language));
-    let permission = lower.contains(verbatim!("operation not permitted"))
-        || lower.contains(verbatim!("permission denied"));
+    let permission = is_permission_error(&lower);
     match os {
         HostOs::Linux if lower.contains("ptrace") || (native && permission) => {
             let scope = scope().map(|scope| scope.trim().to_owned());
@@ -500,6 +553,32 @@ pub(crate) fn refusal(
         }
         _ => None,
     }
+}
+
+/// Whether `lower`, a lowercased message, is the system refusing
+/// permission.
+fn is_permission_error(lower: &str) -> bool {
+    lower.contains(verbatim!("operation not permitted"))
+        || lower.contains(verbatim!("permission denied"))
+}
+
+/// As [`refusal`], for a failed attach to process `pid`: on Linux any
+/// adapter's ptrace or permission error is a ptrace refusal, as attaching
+/// is tracing (debugpy's attach by pid traces through gdb).
+pub(crate) fn attach_refusal(
+    message: &str,
+    adapter: &AdapterSpec,
+    os: HostOs,
+    pid: u32,
+    scope: impl FnOnce() -> Option<String>,
+) -> Option<Refusal> {
+    let lower = message.to_lowercase();
+    if os == HostOs::Linux && (lower.contains("ptrace") || is_permission_error(&lower)) {
+        let scope = scope().map(|scope| scope.trim().to_owned());
+        let scope = scope.filter(|scope| !scope.is_empty());
+        return Some(Refusal::AttachPtrace { pid, scope });
+    }
+    refusal(message, adapter, os, scope)
 }
 
 /// The ptrace scope as the system has it.

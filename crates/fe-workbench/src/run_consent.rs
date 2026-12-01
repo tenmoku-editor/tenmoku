@@ -321,7 +321,7 @@ fn launch_entry(file: &'static str, config: &LaunchConfig, roots: &[&Path]) -> S
             args: config.args.clone(),
             cwd,
             adapter: Some(adapter.clone()),
-            attach: config.request == Request::Attach,
+            attach: matches!(config.request, Request::Attach(_)),
             pre_launch_task,
             adapter_args,
             env: config.env.clone(),

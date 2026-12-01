@@ -76,6 +76,11 @@ text = "debug-row-{}"
 reason = "A launch configuration row's element id"
 
 [[literal]]
+file = "src/process_picker.rs"
+text = "process-row-{}"
+reason = "A process row's element id"
+
+[[literal]]
 file = "src/task_commands.rs"
 text = "{} · {command}"
 reason = "A task row's detail: its source (a file or tool name) and its command line, joined by a middle dot"

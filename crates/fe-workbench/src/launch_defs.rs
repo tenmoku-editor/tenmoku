@@ -16,7 +16,7 @@
 //! [[launch]]
 //! name = "server"                    # required, unique in the file
 //! adapter = "lldb-dap"               # an adapter's name or a VS Code `type`
-//! request = "launch"                 # the default; "attach" is listed, not started
+//! request = "launch"                 # the default, or "attach"
 //! program = "${workspaceFolder}/target/debug/server"
 //! args = ["--port", "8080"]          # an array only, never a shell string
 //! cwd = "crates/server"              # relative to the root, the default
@@ -37,17 +37,27 @@
 //! words alone: `..` can't climb past the root, but a symlink inside the
 //! project isn't followed. A `cwd` with a variable other than a leading
 //! `${workspaceFolder}` is checked when it starts ([`Cwd::Expand`]).
-//! `pid`, `host` and `port` are attach's keys: recognised, and left for
-//! card D20.
+//!
+//! # Attach
+//!
+//! `request = "attach"` attaches to a running process (card D20) by its
+//! `pid`: a process id, or `"pick"` to pick one of the user's processes
+//! as it starts ([`Pid`]). An attach passes the adapter its `program`, if
+//! given (an LLDB adapter loads its symbols), and `adapter_args`; `args`,
+//! `env`, `console` and `stop_on_entry` are launch's, and reported as
+//! ignored when an attach has them, as `pid`, `host` and `port` are when a
+//! launch does. Attaching by `host` and `port` (remote debugging) is
+//! later: such an entry is listed and can't start.
 //!
 //! # Listed but not startable
 //!
 //! Some configurations are listed with the reasons they can't start
-//! ([`LaunchConfig::blockers`]), each also a diagnostic: an `attach`
-//! request (until D20); an adapter, or a `launch.json` `type`, that fe-dap's
-//! [`Registry`] doesn't know; a pre-launch task that isn't one of the
-//! project's; and a variable that isn't one of §4's ([`variables`]), such as
-//! `${command:…}` and `${input:…}`.
+//! ([`LaunchConfig::blockers`]), each also a diagnostic: an `attach` with
+//! no pid, by host and port, or under the `java` adapter (java-debug
+//! attaches by host and port only); an adapter, or a `launch.json` `type`,
+//! that fe-dap's [`Registry`] doesn't know; a pre-launch task that isn't one
+//! of the project's; and a variable that isn't one of §4's ([`variables`]),
+//! such as `${command:…}` and `${input:…}`.
 //!
 //! # `.vscode/launch.json`
 //!
@@ -56,7 +66,9 @@
 //! and a name the launch file has is the launch file's. `type` names the
 //! adapter through fe-dap's aliases; `request`, `program`, `args`, `cwd`,
 //! `env`, `stopOnEntry` and `preLaunchTask` are the typed fields, and every
-//! other key goes to [`LaunchConfig::adapter_args`] as written. The sub-object
+//! other key goes to [`LaunchConfig::adapter_args`] as written, but for an
+//! attach's process: `processId` (or `pid`), whose
+//! `${command:pickProcess}` picks one as `pid = "pick"` does. The sub-object
 //! for this OS (`osx`, `linux` or `windows`) is laid over the configuration,
 //! objects in it merged key by key, as VS Code does. `compounds`,
 //! `serverReadyAction`, `postDebugTask` and `presentation` are ignored, with
@@ -103,7 +115,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use fe_dap::{HostOs, Registry};
+use fe_dap::{HostOs, Registry, registry::JAVA};
 use kiln::core::path_util::resolve_beneath;
 use kiln_l10n::tr;
 use serde_json::{Map, Value};
@@ -134,11 +146,14 @@ const ENTRY_KEYS: [&str; 14] = [
     "pre_launch_task",
     "console",
     "adapter_args",
-    // Attach's, for D20.
+    // Attach's.
     "pid",
     "host",
     "port",
 ];
+
+/// The launch file's keys only an attach reads.
+const ATTACH_KEYS: [&str; 3] = ["pid", "host", "port"];
 
 /// What [`load`] reads and checks against.
 #[derive(Clone, Copy)]
@@ -276,8 +291,19 @@ pub enum AdapterRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Launch,
-    /// Listed, not started, until D20.
-    Attach,
+    /// To a running process: `None` when the configuration names none, and
+    /// so can't start.
+    Attach(Option<Pid>),
+}
+
+/// The process an attach attaches to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pid {
+    /// By its id.
+    Id(u32),
+    /// One the user picks from their processes as it starts: `pid =
+    /// "pick"`, or `launch.json`'s `${command:pickProcess}`.
+    Pick,
 }
 
 /// What it debugs.
@@ -445,7 +471,18 @@ fn file_configs(
             }
         }
         match parse_file_entry(&typed, entry.get("adapter_args"), project) {
-            Ok(config) if names.insert(config.name.clone()) => configs.push(config),
+            Ok(config) if names.insert(config.name.clone()) => {
+                if config.request == Request::Launch {
+                    for key in ATTACH_KEYS
+                        .into_iter()
+                        .filter(|key| typed.get(key).is_some())
+                    {
+                        diagnostics
+                            .push(report(tr!("workbench-debug-launch-attach-key", key = key)));
+                    }
+                }
+                configs.push(config);
+            }
             Ok(_) => diagnostics.push(report(tr!("workbench-debug-launch-repeated-name"))),
             Err(problem) => {
                 diagnostics.push(report(tr!(
@@ -521,6 +558,13 @@ fn parse_file_entry(
             )));
         }
     };
+    if matches!(config.request, Request::Attach(_))
+        && (entry.contains_key("host") || entry.contains_key("port"))
+    {
+        config
+            .blockers
+            .push(tr!("workbench-debug-launch-attach-remote").into());
+    }
     Ok(config)
 }
 
@@ -529,6 +573,8 @@ struct Keys {
     adapter: &'static str,
     stop_on_entry: &'static str,
     pre_launch_task: &'static str,
+    /// An attach's process, by the first of these it has.
+    pid: &'static [&'static str],
     source: Source,
 }
 
@@ -536,6 +582,7 @@ const FILE_KEYS: Keys = Keys {
     adapter: "adapter",
     stop_on_entry: "stop_on_entry",
     pre_launch_task: "pre_launch_task",
+    pid: &["pid"],
     source: Source::File,
 };
 
@@ -565,7 +612,13 @@ fn parse_common(
     let request = match entry.get("request") {
         None => Request::Launch,
         Some(Value::String(request)) if request == "launch" => Request::Launch,
-        Some(Value::String(request)) if request == "attach" => Request::Attach,
+        Some(Value::String(request)) if request == "attach" => {
+            let pid = (keys.pid.iter())
+                .find_map(|&key| Some((key, entry.get(key)?)))
+                .map(|(key, pid)| parse_pid(pid, key))
+                .transpose()?;
+            Request::Attach(pid)
+        }
         Some(Value::String(request)) => {
             return Err(problem(tr!(
                 "workbench-debug-launch-unknown-request",
@@ -630,6 +683,24 @@ fn parse_common(
         adapter_args: Map::new(),
         blockers: Vec::new(),
     })
+}
+
+/// An attach's `key`: a process id, as a number or in words, or a pick.
+fn parse_pid(pid: &Value, key: &str) -> Result<Pid, String> {
+    let id = |id: Option<u64>| {
+        id.filter(|&id| id > 0)
+            .and_then(|id| u32::try_from(id).ok())
+            .map(Pid::Id)
+    };
+    match pid {
+        Value::Number(number) => id(number.as_u64()),
+        Value::String(text) => match text.trim() {
+            "pick" | "${command:pickProcess}" | "${command:pickMyProcess}" => Some(Pid::Pick),
+            text => id(text.parse().ok()),
+        },
+        _ => None,
+    }
+    .ok_or_else(|| problem(tr!("workbench-debug-launch-bad-pid", key = key)))
 }
 
 /// An entry's problem, as `parse_common` says it.
@@ -764,9 +835,48 @@ fn block(
     project: &Project<'_>,
     diagnostics: &mut Vec<LaunchDiagnostic>,
 ) {
-    let mut blockers: Vec<String> = Vec::new();
-    if config.request == Request::Attach {
-        blockers.push(tr!("workbench-debug-launch-attach-unsupported").into());
+    // Those its parse found.
+    let mut blockers = std::mem::take(&mut config.blockers);
+    let file = config.source.file();
+    if let Request::Attach(pid) = config.request {
+        let (key, pick) = match config.source {
+            Source::LaunchJson => ("processId", "${command:pickProcess}"),
+            Source::File | Source::Detected => ("pid", "\"pick\""),
+        };
+        let java =
+            matches!(&config.adapter, AdapterRef::Named { name: Some(name), .. } if name == JAVA);
+        if java {
+            blockers.push(tr!("workbench-debug-launch-attach-java").into());
+        } else if pid.is_none() && blockers.is_empty() {
+            // Unless it's by host and port, which its parse refused.
+            blockers.push(
+                tr!(
+                    "workbench-debug-launch-attach-no-pid",
+                    key = key,
+                    pick = pick
+                )
+                .into(),
+            );
+        }
+        // Launch's fields, which an attach doesn't pass.
+        let (stop_on_entry, console) = match config.source {
+            Source::LaunchJson => ("stopOnEntry", None),
+            Source::File | Source::Detected => ("stop_on_entry", Some("console")),
+        };
+        let ignored = [
+            ("args", !config.args.is_empty()),
+            ("env", !config.env.is_empty()),
+            (stop_on_entry, config.stop_on_entry),
+        ]
+        .into_iter()
+        .chain(console.map(|key| (key, config.console.is_some())));
+        for (key, _) in ignored.filter(|(_, given)| *given) {
+            diagnostics.push(LaunchDiagnostic::entry(
+                file,
+                &config.name,
+                tr!("workbench-debug-launch-launch-key", key = key),
+            ));
+        }
     }
     if let AdapterRef::Named {
         written,
@@ -821,7 +931,6 @@ fn block(
             }
         }
     }
-    let file = config.source.file();
     for reason in &blockers {
         diagnostics.push(LaunchDiagnostic::entry(
             file,
