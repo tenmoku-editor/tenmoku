@@ -123,6 +123,19 @@ pub struct ServerSpec {
 }
 
 impl ServerSpec {
+    /// The names of the built-in servers of Python's ([`serves_python`]),
+    /// which run in a Python environment: a host's consent to a project's
+    /// `lsp.python_environment` covers them.
+    ///
+    /// [`serves_python`]: crate::serves_python
+    pub fn builtin_python_names() -> Vec<String> {
+        crate::registry::builtin_specs()
+            .into_iter()
+            .filter(python_env::serves_python)
+            .map(|spec| spec.name)
+            .collect()
+    }
+
     /// A spec running `command` with no arguments, environment, languages
     /// or settings, and the default modes.
     pub fn new(name: impl Into<String>, command: impl Into<PathBuf>) -> Self {
@@ -689,6 +702,16 @@ impl LoginPath {
                 }
             })
             .as_deref()
+    }
+
+    /// The program a [`LocalLauncher`] looking bare commands up on this
+    /// path runs for `spec` at `root`: a Python server's looked for in its
+    /// environment's bin first (python_env.rs), then as
+    /// [`resolve`](Self::resolve) has it. `None` for a bare command not
+    /// found. A host that checks what a launch would run asks this. May
+    /// block, as a launch may.
+    pub fn program(&self, spec: &ServerSpec, root: &Path) -> Option<PathBuf> {
+        resolve_local(spec, root, self).program
     }
 
     /// What to run for `command`, started in `cwd`, as a shell started

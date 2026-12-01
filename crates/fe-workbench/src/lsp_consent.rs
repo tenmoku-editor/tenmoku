@@ -47,15 +47,19 @@
 //!
 //! The same file keeps the decisions on the language servers a project's
 //! settings file runs ([`project`]): its `[lsp.servers.<name>]` command,
-//! arguments and environment. Those are withheld before they reach the
-//! manager, in the workbench's trusted settings: a [`ConsentGate`] never
-//! sees a project file's spec that wasn't consented to, so its no-grant
-//! branch launches only the user's and the built-ins' specs, and specs the
-//! user consented to. A consented project spec for an extension's server
-//! whose settings make it find another executable than the grant's (a
-//! `PATH` in its environment) runs that executable, for that root's
-//! manager alone ([`project::approves`]); its arguments are still bound to
-//! the package's snapshot.
+//! arguments and environment, its `lsp.python_environment`, and the content
+//! of the workspace files those servers run. Settings are withheld before
+//! they reach the manager, in the workbench's trusted settings: a
+//! [`ConsentGate`] never sees a project file's spec that wasn't consented
+//! to, so its no-grant branch launches only the user's and the built-ins'
+//! specs, and specs the user consented to. The files can change with no
+//! settings read, so the gate checks them at each launch, of either branch
+//! ([`project::runs_consented_files`]), and refuses one that runs a changed
+//! file. A consented project spec for an extension's server whose settings
+//! make it find another executable than the grant's (a `PATH` in its
+//! environment) runs that executable, for that root's manager alone
+//! ([`project::approves`]); its arguments are still bound to the package's
+//! snapshot.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -277,9 +281,10 @@ fn os_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
 /// changes it. `node_modules` and the like are included, as they run too.
 /// A symlink is never followed: its target's bytes are hashed, so one
 /// pointing out of `dir` can't pull in anything outside, and a loop can't
-/// hang the walk. [`PACKAGE_INCOMPLETE`] if anything can't be read, or the
-/// package is past [`PACKAGE_MAX_FILES`] or [`PACKAGE_MAX_BYTES`]. Reads the
-/// whole package: call it off the main thread.
+/// hang the walk ([`workspace_tree_hash`] follows some).
+/// [`PACKAGE_INCOMPLETE`] if anything can't be read, or the package is past
+/// [`PACKAGE_MAX_FILES`] or [`PACKAGE_MAX_BYTES`]. Reads the whole package:
+/// call it off the main thread.
 pub(crate) fn package_hash(dir: &Path) -> String {
     package_hash_limited(
         dir,
@@ -296,8 +301,49 @@ pub(crate) fn package_hash_limited(
     max_bytes: u64,
     max_file_bytes: u64,
 ) -> String {
-    package_hash_of(dir, max_entries, max_bytes, max_file_bytes)
+    package_hash_of(dir, &Walk::PACKAGE, max_entries, max_bytes, max_file_bytes)
         .unwrap_or_else(|_| PACKAGE_INCOMPLETE.to_owned())
+}
+
+/// What a walk of a tree reads beside what [`package_hash`] does.
+struct Walk<'a> {
+    /// Each directory of this name is left out, and what's under it.
+    skip: Option<&'a str>,
+    /// Whether to read, too, what a symlink resolving to this path leads
+    /// to; `None` reads no link's.
+    follow: Option<&'a dyn Fn(&Path) -> bool>,
+}
+
+impl Walk<'_> {
+    /// A package's: everything under it, and nothing a link leads to.
+    const PACKAGE: Self = Self {
+        skip: None,
+        follow: None,
+    };
+}
+
+/// [`package_hash`] of the canonical directory `dir` as what runs it sees
+/// it: where each symlink resolves to is hashed too, and, for one `follow`
+/// takes, the content there, each directory walked once however many links
+/// lead to it. Each directory named `skip` is left out, and what's under it:
+/// one a run writes to, such as `__pycache__`.
+pub(crate) fn workspace_tree_hash(
+    dir: &Path,
+    skip: &str,
+    follow: &dyn Fn(&Path) -> bool,
+) -> String {
+    let walk = Walk {
+        skip: Some(skip),
+        follow: Some(follow),
+    };
+    package_hash_of(
+        dir,
+        &walk,
+        PACKAGE_MAX_FILES,
+        PACKAGE_MAX_BYTES,
+        PACKAGE_MAX_FILE_BYTES,
+    )
+    .unwrap_or_else(|_| PACKAGE_INCOMPLETE.to_owned())
 }
 
 /// [`package_hash`], or why the package can't be read whole: the path and
@@ -305,6 +351,7 @@ pub(crate) fn package_hash_limited(
 pub(crate) fn package_hash_or_why(dir: &Path) -> io::Result<String> {
     package_hash_of(
         dir,
+        &Walk::PACKAGE,
         PACKAGE_MAX_FILES,
         PACKAGE_MAX_BYTES,
         PACKAGE_MAX_FILE_BYTES,
@@ -321,6 +368,7 @@ pub(crate) fn on_path(path: &Path, error: io::Error) -> io::Error {
 
 fn package_hash_of(
     dir: &Path,
+    walk: &Walk<'_>,
     max_entries: usize,
     max_bytes: u64,
     max_file_bytes: u64,
@@ -329,6 +377,8 @@ fn package_hash_of(
     let mut hasher = Sha256::new();
     let (mut seen, mut bytes) = (0usize, 0u64);
     let mut stack = vec![(dir.to_path_buf(), PathBuf::new())];
+    // The directories links led to, so a loop of links ends.
+    let mut followed = HashSet::from([dir.to_path_buf()]);
     while let Some((path, rel)) = stack.pop() {
         let mut entries = fs::read_dir(&path)
             .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
@@ -346,19 +396,46 @@ fn package_hash_of(
                     verbatim!("past the most entries a package may have"),
                 ));
             }
-            let at = entry.path();
+            let mut at = entry.path();
             let rel = rel.join(entry.file_name());
             let rel_bytes = os_bytes(rel.as_os_str());
-            let meta = fs::symlink_metadata(&at).map_err(|error| on_path(&at, error))?;
-            let kind = meta.file_type();
-            if kind.is_symlink() {
+            let mut meta = fs::symlink_metadata(&at).map_err(|error| on_path(&at, error))?;
+            let skipped = walk.skip.is_some_and(|skip| entry.file_name() == skip);
+            if meta.file_type().is_symlink() {
                 let target = fs::read_link(&at).map_err(|error| on_path(&at, error))?;
                 feed(
                     &mut hasher,
                     b'l',
                     &[&rel_bytes, &os_bytes(target.as_os_str())],
                 );
-            } else if kind.is_dir() {
+                // One that resolves to nothing has no more to read.
+                let Some(follow) = walk.follow else {
+                    continue;
+                };
+                let Ok(real) = dunce::canonicalize(&at) else {
+                    continue;
+                };
+                feed(
+                    &mut hasher,
+                    b'r',
+                    &[&rel_bytes, &os_bytes(real.as_os_str())],
+                );
+                if !follow(&real) {
+                    continue;
+                }
+                meta = fs::metadata(&real).map_err(|error| on_path(&real, error))?;
+                at = real;
+                // Only a directory that's walked counts as followed: one
+                // left out here is still read through another link to it.
+                if meta.is_dir() && (skipped || !followed.insert(at.clone())) {
+                    continue;
+                }
+            }
+            let kind = meta.file_type();
+            if kind.is_dir() {
+                if skipped {
+                    continue;
+                }
                 feed(&mut hasher, b'd', &[&rel_bytes]);
                 subdirs.push((at, rel));
             } else if kind.is_file() {
@@ -454,7 +531,7 @@ fn name_in_package(live: &Path, name: &str, alias: bool) -> Option<PathBuf> {
 }
 
 /// The SHA-256 of the file at `path`, in hex.
-fn hash_file(path: &Path) -> Option<String> {
+pub(crate) fn hash_file(path: &Path) -> Option<String> {
     hash_file_or_why(path).ok()
 }
 
@@ -546,6 +623,28 @@ pub(crate) struct ProjectEntry {
     pub(crate) invocation: ProjectInvocation,
 }
 
+/// The workspace files a server's launch runs, by path as named: each one's
+/// content hash, then its canonical path.
+pub(crate) type RunFiles = BTreeMap<String, String>;
+
+/// The last decision on a project file's `lsp.python_environment`, and the
+/// environment it was for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EnvironmentEntry {
+    pub(crate) decision: Decision,
+    pub(crate) environment: String,
+}
+
+/// The last decision on the workspace files a project's server runs, and
+/// what they held.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FilesEntry {
+    pub(crate) name: String,
+    pub(crate) decision: Decision,
+    #[serde(default)]
+    pub(crate) files: RunFiles,
+}
+
 /// A project settings file, seen trusted, and the decisions on its servers.
 /// Its being here at all says its servers were consented to when its folder
 /// was trusted: one added after asks.
@@ -553,8 +652,32 @@ pub(crate) struct ProjectEntry {
 pub(crate) struct ProjectRecord {
     /// The project settings file, under its folder's canonical path.
     pub(crate) file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) python_environment: Option<EnvironmentEntry>,
     #[serde(default)]
     pub(crate) server: Vec<ProjectEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) run: Vec<FilesEntry>,
+}
+
+impl ProjectRecord {
+    /// This, with each decision `later` holds over this one's on the same
+    /// thing.
+    pub(crate) fn lay_over(&mut self, later: ProjectRecord) {
+        if later.python_environment.is_some() {
+            self.python_environment = later.python_environment;
+        }
+        for entry in later.server {
+            self.server.retain(|old| old.name != entry.name);
+            self.server.push(entry);
+        }
+        self.server.sort_by(|a, b| a.name.cmp(&b.name));
+        for entry in later.run {
+            self.run.retain(|old| old.name != entry.name);
+            self.run.push(entry);
+        }
+        self.run.sort_by(|a, b| a.name.cmp(&b.name));
+    }
 }
 
 /// The consent file at a path.
@@ -621,36 +744,27 @@ impl ConsentStore {
             .find(|record| record.file == project))
     }
 
-    /// Records `entries` over the last of their servers of the project
-    /// settings file `project`, making its record if it has none (even with
-    /// no entries), and keeping everything else, as [`ConsentStore::record`]
-    /// does.
-    pub(crate) fn record_project(
-        &self,
-        project: &Path,
-        entries: Vec<ProjectEntry>,
-    ) -> io::Result<()> {
+    /// Lays the decisions `changes` holds over its project settings file's
+    /// record ([`ProjectRecord::lay_over`]), making the record if there's
+    /// none (even with no decisions), and keeping everything else, as
+    /// [`ConsentStore::record`] does.
+    pub(crate) fn record_project(&self, changes: ProjectRecord) -> io::Result<()> {
         self.update(|file| {
             let at = match file
                 .project
                 .iter()
-                .position(|record| record.file == project)
+                .position(|record| record.file == changes.file)
             {
                 Some(at) => at,
                 None => {
                     file.project.push(ProjectRecord {
-                        file: project.to_owned(),
-                        server: Vec::new(),
+                        file: changes.file.clone(),
+                        ..ProjectRecord::default()
                     });
                     file.project.len() - 1
                 }
             };
-            let record = &mut file.project[at];
-            for entry in entries {
-                record.server.retain(|old| old.name != entry.name);
-                record.server.push(entry);
-            }
-            record.server.sort_by(|a, b| a.name.cmp(&b.name));
+            file.project[at].lay_over(changes);
         })
     }
 
@@ -1319,6 +1433,29 @@ impl ConsentGate {
         }
     }
 
+    /// Refuses a launch of `spec` at `root` that would run a workspace file
+    /// other than as the user consented to, for a server whose files the
+    /// project settings' consents cover ([`project::runs_consented_files`]).
+    fn check_files(&self, spec: &ServerSpec, root: &Path) -> io::Result<()> {
+        let consented = self
+            .project_file
+            .as_deref()
+            .is_none_or(|file| project::runs_consented_files(&self.project, file, spec, root));
+        if consented {
+            return Ok(());
+        }
+        // Read again, the change is asked about.
+        self.wake.try_send(()).ok();
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            tr!(
+                "workbench-extensions-lsp-consent-files-changed",
+                server = spec.name.as_str()
+            )
+            .to_string(),
+        ))
+    }
+
     /// The server and root of each last launch to make again under the
     /// grants as they are now ([`Attempt::stale`]). Each is taken as
     /// checked against those grants, not running, so it's given once.
@@ -1392,7 +1529,10 @@ fn wake(cx: &mut App) -> async_channel::Sender<()> {
     let task = cx.spawn(async move |cx| {
         while woken.recv().await.is_ok() {
             while woken.try_recv().is_ok() {}
-            cx.update(evaluate);
+            cx.update(|cx| {
+                project::read_refused(cx);
+                evaluate(cx);
+            });
         }
     });
     let state = cx.global_mut::<ExtensionConsent>();
@@ -1413,6 +1553,7 @@ impl ServerLauncher for ConsentGate {
             .filter(|grant| grant.spec.command == spec.command && grant.spec.args == spec.args)
             .cloned();
         let Some(grant) = grant else {
+            self.check_files(spec, root)?;
             return self.inner.launch(spec, root, cancel);
         };
         let granted_command = &grant.invocation.command;
@@ -1546,7 +1687,10 @@ impl ServerLauncher for ConsentGate {
                 .collect(),
             ..spec.clone()
         };
-        let mut io = match self.inner.launch(&bound, root, cancel) {
+        let launched = self
+            .check_files(&bound, root)
+            .and_then(|()| self.inner.launch(&bound, root, cancel));
+        let mut io = match launched {
             Ok(io) => io,
             Err(error) => {
                 self.record(&spec.name, root, grant.invocation, None, cancel);

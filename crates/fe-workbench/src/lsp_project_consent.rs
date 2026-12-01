@@ -1,12 +1,17 @@
 //! Consent for the language servers a project's settings file runs
 //! (security review F2): a `[lsp.servers.<name>]` table in a trusted root's
 //! `.tenmoku/settings.toml` whose `command`, `args` or `env` makes what the
-//! server runs other than the user's settings and the built-ins would.
+//! server runs other than the user's settings and the built-ins would; its
+//! `lsp.python_environment`, which picks where Python's servers' programs
+//! are found; and the content of the workspace files such a server runs
+//! (run_files.rs), which a write under the root changes with no settings
+//! change at all.
 //!
 //! - **Trusting the folder consents to what's there.** The first trusted
 //!   read of a project file that has no record in the consent file
 //!   ([`super::CONSENT_FILE`]) grants each of its servers what it runs then,
-//!   and makes the file's record, even with no servers. A folder is first
+//!   its Python environment and the files those run, and makes the file's
+//!   record, even with no servers. A folder is first
 //!   trusted with no record: one the user decides isn't trusted, or under
 //!   a folder they decide isn't, loses its record as the decision is made
 //!   or as a window next opens a root ([`forget_untrusted`]), so trusting
@@ -20,6 +25,17 @@
 //!   [pending](pending_project_consents), asked about in the root's windows
 //!   ([`crate::lsp_consent_prompt`]). Allowing it grants that and starts it;
 //!   Don't Allow keeps it from running, unasked until it changes again.
+//! - **So does a changed environment.** A project `lsp.python_environment`
+//!   other than the user's, with no grant, is pending likewise: Python's
+//!   servers run in the one granted before, or, if none was, don't run until
+//!   it's allowed.
+//! - **So does a changed file.** For each server with a consented command,
+//!   arguments or environment, and for each of Python's in a consented
+//!   environment, the files it runs are read at each trusted read, and again
+//!   by the launch gate at each launch ([`runs_consented_files`]). One that
+//!   differs from what was consented to keeps the server from starting until
+//!   it's allowed. A record made before files were kept holds none, so its
+//!   servers ask once for any file they run.
 //! - Settings that don't change what runs (`enabled`, `languages`,
 //!   initialization options, root markers…) apply as they are.
 //!
@@ -33,7 +49,7 @@
 //! it.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -41,18 +57,62 @@ use std::{
 
 use fe_config::{
     project_settings_path,
-    settings::{LspServerSettings, LspSettings},
+    settings::{LspServerSettings, LspSettings, PythonServer},
 };
 use fe_lsp::ServerSpec;
 use gpui::{App, BorrowAppContext as _, Global};
 
-use super::{ConsentStore, Decision, Invocation, ProjectEntry, ProjectInvocation, consent_file};
+use super::{
+    ConsentStore, Decision, EnvironmentEntry, FilesEntry, Invocation, ProjectEntry,
+    ProjectInvocation, ProjectRecord, RunFiles, consent_file,
+};
 
-/// A project file's server waiting for the user's decision.
+#[path = "lsp_project_consent/run_files.rs"]
+mod run_files;
+#[cfg(test)]
+#[path = "lsp_project_consent/what_runs.rs"]
+mod what_runs;
+
+/// What a project file waits for the user's decision on.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PendingProjectConsent {
     /// The project settings file, as the record is keyed.
     pub(crate) file: PathBuf,
+    pub(crate) subject: Subject,
+    /// The user declined this very thing: it isn't asked about again.
+    pub(crate) declined: bool,
+}
+
+/// What's asked about.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Subject {
+    /// A server's command, arguments or environment.
+    Server(Box<ServerChange>),
+    /// The `lsp.python_environment` the file sets.
+    Environment {
+        environment: String,
+        /// The one granted before, which Python's servers run in until the
+        /// user decides.
+        previous: Option<String>,
+        /// What each of Python's servers would run from the workspace in
+        /// it: consented to with it.
+        files: BTreeMap<String, RunFiles>,
+    },
+    /// The workspace files a server runs.
+    Files {
+        server: String,
+        /// What it runs in all, as the prompt shows it.
+        runs: ProjectInvocation,
+        /// What it would run from the workspace now: the consent is to this.
+        files: RunFiles,
+        /// Those that differ from what was consented to.
+        changed: Vec<String>,
+    },
+}
+
+/// A server's command, arguments or environment waiting for consent.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ServerChange {
     /// The server's name.
     pub(crate) server: String,
     /// What the settings make it run: the consent is to this.
@@ -65,14 +125,23 @@ pub(crate) struct PendingProjectConsent {
     pub(crate) runs: ProjectInvocation,
     /// `previous` in all, likewise.
     pub(crate) ran: Option<ProjectInvocation>,
-    /// The user declined this very invocation: it isn't asked about again.
-    pub(crate) declined: bool,
+    /// What it would run from the workspace: consented to with it.
+    pub(crate) files: RunFiles,
 }
+
+/// The name an environment's question goes by, where a server's goes by the
+/// server's.
+const ENVIRONMENT_KEY: &str = "lsp.python_environment";
 
 impl PendingProjectConsent {
     /// Its file and server, as the prompt keys what it asks about.
     pub(crate) fn key(&self) -> (PathBuf, String) {
-        (self.file.clone(), self.server.clone())
+        let name = match &self.subject {
+            Subject::Server(change) => &change.server,
+            Subject::Environment { .. } => ENVIRONMENT_KEY,
+            Subject::Files { server, .. } => server,
+        };
+        (self.file.clone(), name.to_owned())
     }
 }
 
@@ -128,46 +197,176 @@ impl ProjectInvocation {
     }
 }
 
-/// A project file's record as a read found it in the consent file.
-pub(crate) type Loaded = Result<Option<Vec<ProjectEntry>>, String>;
+/// What a trusted read found beside the settings: the project file's record
+/// in the consent file, and what its servers would run from the workspace.
+pub(crate) struct Loaded {
+    record: Result<Option<ProjectRecord>, String>,
+    /// By server, for every server the settings may run.
+    files: BTreeMap<String, RunFiles>,
+}
 
-/// Reads `project`'s record from the consent file, if there's one: blocking,
-/// so off the main thread.
-pub(crate) fn load(consent: Option<&Path>, project: &Path) -> Loaded {
-    let Some(consent) = consent else {
-        return Ok(None);
-    };
-    ConsentStore::new(consent)
-        .project(project)
-        .map(|record| record.map(|record| record.server))
+/// What a trusted read needs of the app to find a [`Loaded`] off the main
+/// thread.
+pub(crate) struct Scan {
+    consent: Option<PathBuf>,
+    extensions: Vec<ServerSpec>,
+    consented: Arc<Mutex<Consented>>,
+}
+
+/// The app as a trusted read needs it ([`Scan::load`]).
+pub(crate) fn scan(cx: &mut App) -> Scan {
+    Scan {
+        consent: consent_file(cx),
+        extensions: crate::extension_servers(cx),
+        consented: cx.default_global::<ProjectConsent>().consented.clone(),
+    }
+}
+
+impl Scan {
+    /// Reads `project`'s record from the consent file, if there's one, and
+    /// the workspace files each server of `merged`, the trusted settings,
+    /// would run: at the project's folder, and wherever else a launch found
+    /// a server running other files. Blocking, so off the main thread.
+    pub(crate) fn load(&self, project: &Path, merged: &LspSettings) -> Loaded {
+        let record = match &self.consent {
+            Some(consent) => ConsentStore::new(consent).project(project),
+            None => Ok(None),
+        };
+        let mut names: BTreeSet<String> = merged.servers.keys().cloned().collect();
+        if merged.python_environment.is_some() {
+            names.extend(python_servers(merged, &self.extensions));
+        }
+        let folder = folder_of(project);
+        let (mut roots, found, checked) = {
+            let consented = lock(&self.consented);
+            (
+                consented.folders(),
+                consented.refused.get(project).cloned().unwrap_or_default(),
+                consented.files.get(project).cloned().unwrap_or_default(),
+            )
+        };
+        let recorded = record.as_ref().ok().and_then(Option::as_ref);
+        // The folders the gates count a launch's files under.
+        roots.extend(folder.map(Path::to_owned));
+        roots.extend(found.values().flatten().cloned());
+        let files = names
+            .into_iter()
+            .filter_map(|name| {
+                let spec = spec_of(&name, merged, &self.extensions)?;
+                // The files decided on before are looked at again, whatever
+                // they hold now.
+                let tracked: BTreeSet<String> = recorded
+                    .into_iter()
+                    .flat_map(|record| &record.run)
+                    .filter(|entry| entry.name == name)
+                    .chain(checked.get(&name))
+                    .flat_map(|entry| entry.files.keys().cloned())
+                    .collect();
+                let mut files = RunFiles::new();
+                let elsewhere = found.get(&name).into_iter().flatten();
+                for root in folder.into_iter().chain(elsewhere.map(PathBuf::as_path)) {
+                    files.extend(run_files::run_files(&spec, root, &roots, &tracked));
+                }
+                Some((name, files))
+            })
+            .collect();
+        Loaded { record, files }
+    }
+}
+
+/// The server `name` as `settings` have a manager run it.
+fn spec_of(name: &str, settings: &LspSettings, extensions: &[ServerSpec]) -> Option<ServerSpec> {
+    let mut spec = fe_lsp::effective_spec(name, settings.servers.get(name), extensions)?;
+    if fe_lsp::serves_python(&spec) && spec.python_environment.is_none() {
+        spec.python_environment = settings.python_environment.as_ref().map(PathBuf::from);
+    }
+    Some(spec)
+}
+
+/// The names of Python's servers under `settings`: the built-ins', the
+/// extensions' and the settings' own.
+fn python_servers(settings: &LspSettings, extensions: &[ServerSpec]) -> BTreeSet<String> {
+    ServerSpec::builtin_python_names()
+        .into_iter()
+        .chain(extensions.iter().map(|spec| spec.name.clone()))
+        .chain(settings.servers.keys().cloned())
+        .filter(|name| {
+            spec_of(name, settings, extensions).is_some_and(|spec| fe_lsp::serves_python(&spec))
+        })
+        .collect()
+}
+
+/// The folder whose project settings file is `file`.
+fn folder_of(file: &Path) -> Option<&Path> {
+    file.ancestors()
+        .find(|folder| project_settings_path(folder) == file)
 }
 
 /// This session's project records and decisions, over the consent file's,
-/// and the servers waiting. Changes with each, so a view can observe it.
+/// and what's waiting. Changes with each, so a view can observe it.
 #[derive(Default)]
 pub(crate) struct ProjectConsent {
-    /// Each project file's record this session: its servers' decisions by
-    /// name, over the file's. A file here has a record.
-    session: HashMap<PathBuf, BTreeMap<String, ProjectEntry>>,
+    /// Each project file's record this session: its decisions, over the
+    /// file's. A file here has a record.
+    session: HashMap<PathBuf, ProjectRecord>,
     /// The project files seen with a record this session: one whose record
     /// then goes from the consent file still has one.
     seen: HashSet<PathBuf>,
     pending: Vec<PendingProjectConsent>,
-    /// Bumped with each decision, so the workbenches apply them.
+    /// Bumped with each decision, and each launch refused for a changed
+    /// file, so the workbenches read their settings again.
     decisions: u64,
     /// [`forget_untrusted`] is to run once the current update is done.
     forget_due: bool,
-    approved: Approved,
+    consented: Approved,
 }
 
-/// What each trusted project file's settings consented to make its
-/// servers run, by file and server, as the settings set it: shared with
-/// the launch gates ([`approves`]).
-pub(crate) type Approved = Arc<Mutex<HashMap<PathBuf, BTreeMap<String, ProjectInvocation>>>>;
+/// What the launch gates check against, for each trusted project file.
+#[derive(Default)]
+pub(crate) struct Consented {
+    /// What its settings consented to make its servers run, by server, as
+    /// the settings set it.
+    invocations: HashMap<PathBuf, BTreeMap<String, ProjectInvocation>>,
+    /// The servers whose launches' workspace files are checked, with the
+    /// last decision on them.
+    files: HashMap<PathBuf, BTreeMap<String, FilesEntry>>,
+    /// The roots a launch was refused at for its files, by server, for the
+    /// next read to look at.
+    refused: HashMap<PathBuf, BTreeMap<String, BTreeSet<PathBuf>>>,
+    /// A launch was refused since the settings were last read for one.
+    read_due: bool,
+}
+
+impl Consented {
+    /// The trusted folders read this session: the workspace a plugin with
+    /// `fs.write` may reach.
+    fn folders(&self) -> Vec<PathBuf> {
+        self.invocations
+            .keys()
+            .filter_map(|file| folder_of(file))
+            .map(Path::to_owned)
+            .collect()
+    }
+}
+
+/// The project files' consents, as the launch gates have them.
+pub(crate) type Approved = Arc<Mutex<Consented>>;
 
 /// The project files' consents the launch gates check against.
 pub(crate) fn approved(cx: &mut App) -> Approved {
-    cx.default_global::<ProjectConsent>().approved.clone()
+    cx.default_global::<ProjectConsent>().consented.clone()
+}
+
+/// Has the workbenches read their trusted settings again, which asks about
+/// the change, if a launch was refused for its files since they last were:
+/// for the app, as a launch gate wakes it.
+pub(super) fn read_refused(cx: &mut App) {
+    let due = cx
+        .try_global::<ProjectConsent>()
+        .is_some_and(|state| std::mem::take(&mut lock(&state.consented).read_due));
+    if due {
+        cx.update_global::<ProjectConsent, _>(|state, _| state.decisions += 1);
+    }
 }
 
 /// Whether `spec`, an extension's server whose spec as granted is `base`,
@@ -183,6 +382,7 @@ pub(crate) fn approves(
     base: &ServerSpec,
 ) -> bool {
     let Some(consented) = lock(approved)
+        .invocations
         .get(file)
         .and_then(|servers| servers.get(&spec.name).cloned())
     else {
@@ -194,6 +394,69 @@ pub(crate) fn approves(
         env: Some(spec.env.iter().cloned().collect()),
     };
     consented.over(&spec.name, std::slice::from_ref(base)) == runs
+}
+
+/// Whether a launch of `spec` at `root`, by a manager reading the project
+/// settings file `file`, runs only workspace files as consented to: always,
+/// for a server whose files aren't checked. If not, the app is to be woken,
+/// for [`read_refused`]. Blocking: reads those files.
+pub(crate) fn runs_consented_files(
+    approved: &Approved,
+    file: &Path,
+    spec: &ServerSpec,
+    root: &Path,
+) -> bool {
+    let (entry, mut roots) = {
+        let consented = lock(approved);
+        let entry = consented
+            .files
+            .get(file)
+            .and_then(|servers| servers.get(&spec.name));
+        let Some(entry) = entry else {
+            return true;
+        };
+        let mut roots = consented.folders();
+        // The roots the settings reads count too, so both read the same.
+        let refused = consented.refused.get(file).into_iter();
+        roots.extend(refused.flat_map(BTreeMap::values).flatten().cloned());
+        (entry.clone(), roots)
+    };
+    roots.push(root.to_owned());
+    let tracked = entry.files.keys().cloned().collect();
+    let now = run_files::run_files(spec, root, &roots, &tracked);
+    if changed(&granted(Some(&entry)), &now).is_empty() {
+        return true;
+    }
+    let mut consented = lock(approved);
+    consented
+        .refused
+        .entry(file.to_owned())
+        .or_default()
+        .entry(spec.name.clone())
+        .or_default()
+        .insert(root.to_owned());
+    consented.read_due = true;
+    false
+}
+
+/// The files `entry`, the last decision on a server's, allows: none for a
+/// declined one, or none at all.
+fn granted(entry: Option<&FilesEntry>) -> RunFiles {
+    entry
+        .filter(|entry| entry.decision == Decision::Granted)
+        .map(|entry| entry.files.clone())
+        .unwrap_or_default()
+}
+
+/// The files of `now` that aren't as `granted` has them. One that can't be
+/// read whole never is.
+fn changed(granted: &RunFiles, now: &RunFiles) -> Vec<String> {
+    now.iter()
+        .filter(|(path, content)| {
+            granted.get(*path) != Some(content) || run_files::incomplete(content)
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -208,7 +471,7 @@ pub(super) fn reset(cx: &mut App) {
     state.session.clear();
     state.seen.clear();
     state.pending.clear();
-    lock(&state.approved).clear();
+    *lock(&state.consented) = Consented::default();
     state.decisions += 1;
 }
 
@@ -228,13 +491,15 @@ pub(crate) fn pending_project_consents(cx: &App) -> Vec<PendingProjectConsent> {
 
 /// `merged`, the trusted settings of the root whose project settings file
 /// is `file` (its table, `project` over the defaults alone, laid over
-/// `user`, the user's alone), with each server the project file makes run
-/// something not granted withheld: run as granted, or not at all. `loaded`
-/// is the file's record as read. A file with no record has its servers
-/// granted, each whose command, arguments or environment it sets even if
-/// the user's set the same, and gets one. Lists the withheld servers as
-/// pending, in place of the file's last, and what the others run as
-/// [approved](approves).
+/// `user`, the user's alone), with what the project file makes run that
+/// isn't granted withheld: a server's command run as granted, or not at all;
+/// its Python environment the granted one, or Python's servers off; and a
+/// server running a changed file off. `loaded` is the file's record and the
+/// servers' files as read. A file with no record has everything granted,
+/// each server whose command, arguments or environment it sets even if the
+/// user's set the same, and gets one. Lists what's withheld as pending, in
+/// place of the file's last, and what the others run as consented to
+/// ([`approves`], [`runs_consented_files`]).
 pub(crate) fn withhold(
     cx: &mut App,
     file: &Path,
@@ -246,24 +511,24 @@ pub(crate) fn withhold(
     let consent = consent_file(cx);
     let extensions = crate::extension_servers(cx);
     let state = cx.default_global::<ProjectConsent>();
-    let on_disk = loaded.unwrap_or_else(|error| {
+    let empty = || ProjectRecord {
+        file: file.to_owned(),
+        ..ProjectRecord::default()
+    };
+    let Loaded {
+        record: on_disk,
+        mut files,
+    } = loaded;
+    let on_disk = on_disk.unwrap_or_else(|error| {
         log::warn!("{error}; asking about the project's language servers again");
-        Some(Vec::new())
+        Some(empty())
     });
     let seen = on_disk.is_some() || state.session.contains_key(file) || state.seen.contains(file);
     state.seen.insert(file.to_owned());
-    let session = state.session.get(file);
-    let mut entries: BTreeMap<String, ProjectEntry> = on_disk
-        .into_iter()
-        .flatten()
-        .map(|entry| (entry.name.clone(), entry))
-        .collect();
-    entries.extend(
-        session
-            .into_iter()
-            .flatten()
-            .map(|(name, entry)| (name.clone(), entry.clone())),
-    );
+    let mut record = on_disk.unwrap_or_else(empty);
+    if let Some(session) = state.session.get(file) {
+        record.lay_over(session.clone());
+    }
     let default = LspServerSettings::default();
     let theirs = |name: &str| ProjectInvocation::of(user.servers.get(name).unwrap_or(&default));
     // What the project file sets itself, even as the user's settings do.
@@ -278,31 +543,64 @@ pub(crate) fn withhold(
         .iter()
         .map(|(name, server)| (name.clone(), ProjectInvocation::of(server)))
         .collect();
-    let approved = state.approved.clone();
-    let mut consented: BTreeMap<String, ProjectInvocation> = BTreeMap::new();
+    let python = python_servers(&merged, &extensions);
+    // Whether the project file makes the environment other than the user's.
+    let moved = merged.python_environment != user.python_environment;
+    let consented = state.consented.clone();
     if !seen {
         let granted: Vec<ProjectEntry> = ours
             .into_iter()
             .filter(|(name, ours)| *ours != theirs(name) || sets(name))
-            .inspect(|(name, ours)| {
-                consented.insert(name.clone(), ours.clone());
-            })
             .map(|(name, invocation)| ProjectEntry {
                 name,
                 decision: Decision::Granted,
                 invocation,
             })
             .collect();
-        state.session.insert(
-            file.to_owned(),
-            granted
+        let environment = merged
+            .python_environment
+            .clone()
+            .filter(|_| moved || project.python_environment.is_some());
+        let mut checked: BTreeSet<String> =
+            granted.iter().map(|entry| entry.name.clone()).collect();
+        if environment.is_some() {
+            checked.extend(python);
+        }
+        let first = ProjectRecord {
+            file: file.to_owned(),
+            python_environment: environment.map(|environment| EnvironmentEntry {
+                decision: Decision::Granted,
+                environment,
+            }),
+            run: checked
+                .into_iter()
+                .map(|name| FilesEntry {
+                    files: files.remove(&name).unwrap_or_default(),
+                    name,
+                    decision: Decision::Granted,
+                })
+                .collect(),
+            server: granted,
+        };
+        {
+            let mut consented = lock(&consented);
+            let invocations = first
+                .server
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.invocation.clone()))
+                .collect();
+            consented.invocations.insert(file.to_owned(), invocations);
+            let run = first
+                .run
                 .iter()
                 .map(|entry| (entry.name.clone(), entry.clone()))
-                .collect(),
-        );
+                .collect();
+            consented.files.insert(file.to_owned(), run);
+        }
+        state.session.insert(file.to_owned(), first.clone());
         state.pending.retain(|pending| pending.file != file);
         if let Some(consent) = consent
-            && let Err(error) = ConsentStore::new(&consent).record_project(file, granted)
+            && let Err(error) = ConsentStore::new(&consent).record_project(first)
         {
             log::error!(
                 "can't record {}'s language servers in {}: {error}",
@@ -310,57 +608,177 @@ pub(crate) fn withhold(
                 consent.display()
             );
         }
-        lock(&approved).insert(file.to_owned(), consented);
         cx.update_global::<ProjectConsent, _>(|_, _| {});
         return merged;
     }
+    let mut pending = Vec::new();
+    let mut ask = |subject: Subject, declined: bool| {
+        pending.push(PendingProjectConsent {
+            file: file.to_owned(),
+            subject,
+            declined,
+        });
+    };
+    // The environment: whether Python's servers run in one consented to,
+    // wait for one, or can't run at all meanwhile.
+    let mut environment_consented = false;
+    let mut environment_waits = false;
+    let mut python_off = false;
+    if let Some(environment) = merged.python_environment.clone() {
+        let entry = record.python_environment.as_ref();
+        let granted = entry
+            .filter(|entry| entry.decision == Decision::Granted)
+            .map(|entry| entry.environment.clone());
+        if granted.as_ref() == Some(&environment) {
+            environment_consented = true;
+        } else if moved {
+            environment_waits = true;
+            let declined = entry.is_some_and(|entry| {
+                entry.environment == environment && entry.decision == Decision::Declined
+            });
+            let theirs = python
+                .iter()
+                .filter_map(|name| Some((name.clone(), files.get(name)?.clone())))
+                .collect();
+            ask(
+                Subject::Environment {
+                    environment,
+                    previous: granted.clone(),
+                    files: theirs,
+                },
+                declined,
+            );
+            if granted.is_some() {
+                environment_consented = true;
+                merged.python_environment = granted;
+            } else {
+                python_off = true;
+                merged.python_environment = user.python_environment.clone();
+            }
+        }
+    }
     // What runs as granted holds for the launches, asked about or not.
+    let mut invocations: BTreeMap<String, ProjectInvocation> = BTreeMap::new();
+    let granted_command = |name: &str| {
+        record
+            .server
+            .iter()
+            .find(|entry| entry.name == name && entry.decision == Decision::Granted)
+    };
     for (name, ours) in &ours {
-        if entries
-            .get(name)
-            .is_some_and(|entry| entry.decision == Decision::Granted && entry.invocation == *ours)
-        {
-            consented.insert(name.clone(), ours.clone());
+        if granted_command(name).is_some_and(|entry| entry.invocation == *ours) {
+            invocations.insert(name.clone(), ours.clone());
         }
     }
     // Later, only a server the project file makes run other than the
     // user's settings would is asked about.
-    let project: Vec<(String, ProjectInvocation)> = ours
-        .into_iter()
-        .filter(|(name, ours)| *ours != theirs(name))
-        .collect();
-    let mut pending = Vec::new();
-    for (name, ours) in project {
-        let ask = |previous: Option<ProjectInvocation>, declined: bool| PendingProjectConsent {
-            file: file.to_owned(),
-            server: name.clone(),
-            invocation: ours.clone(),
-            runs: ours.over(&name, &extensions),
-            ran: previous
-                .as_ref()
-                .map(|previous| previous.over(&name, &extensions)),
-            previous,
-            declined,
-        };
-        let server = merged.servers.get_mut(&name).expect("listed");
-        match entries.get(&name) {
-            Some(entry) if entry.invocation == ours && entry.decision == Decision::Granted => {}
-            Some(entry) if entry.decision == Decision::Granted => {
-                pending.push(ask(Some(entry.invocation.clone()), false));
-                entry.invocation.set(server);
-                consented.insert(name.clone(), entry.invocation.clone());
+    let mut waiting: HashSet<String> = HashSet::new();
+    for (name, ours) in ours {
+        if ours == theirs(&name) {
+            continue;
+        }
+        let entry = record.server.iter().find(|entry| entry.name == name);
+        let previous = match entry {
+            Some(entry) if entry.invocation == ours && entry.decision == Decision::Granted => {
+                continue;
             }
-            entry => {
-                let declined = entry.is_some_and(|entry| {
-                    entry.invocation == ours && entry.decision == Decision::Declined
-                });
-                pending.push(ask(None, declined));
+            Some(entry) if entry.decision == Decision::Granted => Some(entry.invocation.clone()),
+            _ => None,
+        };
+        let declined = entry
+            .is_some_and(|entry| entry.invocation == ours && entry.decision == Decision::Declined);
+        let server = merged.servers.get_mut(&name).expect("listed");
+        match &previous {
+            Some(previous) => {
+                previous.set(server);
+                invocations.insert(name.clone(), previous.clone());
+            }
+            None => {
                 theirs(&name).set(server);
                 server.enabled = false;
             }
         }
+        waiting.insert(name.clone());
+        ask(
+            Subject::Server(Box::new(ServerChange {
+                runs: ours.over(&name, &extensions),
+                ran: previous
+                    .as_ref()
+                    .map(|previous| previous.over(&name, &extensions)),
+                files: files.get(&name).cloned().unwrap_or_default(),
+                server: name,
+                invocation: ours,
+                previous,
+            })),
+            declined,
+        );
     }
-    lock(&approved).insert(file.to_owned(), consented);
+    // The files: those of the servers consented to, and of Python's in a
+    // consented environment. Of the built-ins to choose Python's server
+    // from, only the chosen one runs, so only it is asked about.
+    let chosen = merged.chosen_python_server();
+    let unchosen = |name: &str| {
+        PythonServer::ALL
+            .into_iter()
+            .any(|server| server != chosen && server.name() == name)
+    };
+    let mut checked: BTreeSet<String> = invocations.keys().cloned().collect();
+    if environment_consented {
+        checked.extend(python.iter().cloned());
+    }
+    let mut run: BTreeMap<String, FilesEntry> = BTreeMap::new();
+    for name in checked {
+        let entry = record.run.iter().find(|entry| entry.name == name);
+        let granted = granted(entry);
+        let decided = entry.cloned().unwrap_or_else(|| FilesEntry {
+            name: name.clone(),
+            decision: Decision::Granted,
+            files: RunFiles::new(),
+        });
+        run.insert(name.clone(), decided);
+        // One waiting for its command or environment is asked about those
+        // first, its files with them.
+        if waiting.contains(&name)
+            || (environment_waits && python.contains(&name))
+            || unchosen(&name)
+        {
+            continue;
+        }
+        let now = files.remove(&name).unwrap_or_default();
+        let differ = changed(&granted, &now);
+        let settings = merged.servers.get(&name);
+        if differ.is_empty() || settings.is_some_and(|server| !server.enabled) {
+            continue;
+        }
+        // Allowing one that can't be read whole wouldn't start it, so it's
+        // asked once.
+        let declined = entry.is_some_and(|entry| {
+            entry.files == now
+                && (entry.decision == Decision::Declined
+                    || now.values().any(|content| run_files::incomplete(content)))
+        });
+        let invocation = settings.map(ProjectInvocation::of).unwrap_or_default();
+        ask(
+            Subject::Files {
+                runs: invocation.over(&name, &extensions),
+                server: name.clone(),
+                files: now,
+                changed: differ,
+            },
+            declined,
+        );
+        merged.servers.entry(name).or_default().enabled = false;
+    }
+    if python_off {
+        for name in python {
+            merged.servers.entry(name).or_default().enabled = false;
+        }
+    }
+    {
+        let mut consented = lock(&consented);
+        consented.invocations.insert(file.to_owned(), invocations);
+        consented.files.insert(file.to_owned(), run);
+    }
     let state = cx.global_mut::<ProjectConsent>();
     let mut all: Vec<PendingProjectConsent> = state
         .pending
@@ -394,16 +812,18 @@ pub(crate) fn forget_untrusted_soon(cx: &mut App) {
 pub(crate) fn forget_untrusted(cx: &mut App) {
     cx.default_global::<ProjectConsent>().forget_due = false;
     let decided = kiln_shell::trust::decisions(cx);
-    let untrusted = move |file: &Path| {
-        file.ancestors()
-            .find(|root| project_settings_path(root) == file)
-            .is_some_and(|root| decided(root) == Some(false))
-    };
+    let untrusted =
+        move |file: &Path| folder_of(file).is_some_and(|root| decided(root) == Some(false));
     let consent = consent_file(cx);
     let state = cx.default_global::<ProjectConsent>();
     state.session.retain(|file, _| !untrusted(file));
     state.seen.retain(|file| !untrusted(file));
-    lock(&state.approved).retain(|file, _| !untrusted(file));
+    {
+        let mut consented = lock(&state.consented);
+        consented.invocations.retain(|file, _| !untrusted(file));
+        consented.files.retain(|file, _| !untrusted(file));
+        consented.refused.retain(|file, _| !untrusted(file));
+    }
     let waiting = state.pending.len();
     state.pending.retain(|pending| !untrusted(&pending.file));
     if state.pending.len() != waiting {
@@ -419,8 +839,8 @@ pub(crate) fn forget_untrusted(cx: &mut App) {
     }
 }
 
-/// Lets `pending`'s server run exactly what it shows, from now on and in
-/// later sessions; the workbenches then start it. Written to the consent
+/// Lets `pending`'s servers run exactly what it shows, from now on and in
+/// later sessions; the workbenches then start them. Written to the consent
 /// file before this returns, and holds for the session even if that write
 /// fails, which is returned.
 pub(crate) fn grant_project_server(
@@ -430,7 +850,7 @@ pub(crate) fn grant_project_server(
     decide(cx, pending, Decision::Granted)
 }
 
-/// Keeps `pending`'s server from running what it shows, and from being
+/// Keeps `pending`'s servers from running what it shows, and it from being
 /// asked about again until that changes. Written as
 /// [`grant_project_server`] writes.
 pub(crate) fn decline_project_server(
@@ -440,30 +860,77 @@ pub(crate) fn decline_project_server(
     decide(cx, pending, Decision::Declined)
 }
 
-fn decide(cx: &mut App, pending: &PendingProjectConsent, decision: Decision) -> io::Result<()> {
-    let entry = ProjectEntry {
-        name: pending.server.clone(),
-        decision,
-        invocation: pending.invocation.clone(),
+/// What `decision` on `pending` adds to its project file's record. Allowing
+/// a command or an environment allows the files it runs, as they were when
+/// it was asked about.
+fn decisions_of(pending: &PendingProjectConsent, decision: Decision) -> ProjectRecord {
+    let mut changes = ProjectRecord {
+        file: pending.file.clone(),
+        ..ProjectRecord::default()
     };
+    let files = |name: &str, files: &RunFiles| FilesEntry {
+        name: name.to_owned(),
+        decision,
+        files: files.clone(),
+    };
+    match &pending.subject {
+        Subject::Server(change) => {
+            changes.server.push(ProjectEntry {
+                name: change.server.clone(),
+                decision,
+                invocation: change.invocation.clone(),
+            });
+            if decision == Decision::Granted {
+                changes.run.push(files(&change.server, &change.files));
+            }
+        }
+        Subject::Environment {
+            environment,
+            files: servers,
+            ..
+        } => {
+            changes.python_environment = Some(EnvironmentEntry {
+                decision,
+                environment: environment.clone(),
+            });
+            if decision == Decision::Granted {
+                changes
+                    .run
+                    .extend(servers.iter().map(|(name, theirs)| files(name, theirs)));
+            }
+        }
+        Subject::Files {
+            server,
+            files: theirs,
+            ..
+        } => changes.run.push(files(server, theirs)),
+    }
+    changes
+}
+
+fn decide(cx: &mut App, pending: &PendingProjectConsent, decision: Decision) -> io::Result<()> {
+    let changes = decisions_of(pending, decision);
     let consent = consent_file(cx);
     cx.update_global::<ProjectConsent, _>(|state, _| {
         state
             .session
             .entry(pending.file.clone())
-            .or_default()
-            .insert(entry.name.clone(), entry.clone());
+            .or_insert_with(|| ProjectRecord {
+                file: pending.file.clone(),
+                ..ProjectRecord::default()
+            })
+            .lay_over(changes.clone());
         state.pending.retain(|other| other.key() != pending.key());
         state.decisions += 1;
     });
     match consent {
         Some(consent) => ConsentStore::new(&consent)
-            .record_project(&pending.file, vec![entry])
+            .record_project(changes)
             .inspect_err(|error| {
                 log::error!(
-                    "can't record the decision on {}'s language server {} in {}: {error}",
+                    "can't record the decision on {}'s {} in {}: {error}",
                     pending.file.display(),
-                    pending.server,
+                    pending.key().1,
                     consent.display()
                 );
             }),
@@ -484,10 +951,16 @@ mod tests {
     use fe_lsp::ServerSpec;
     use gpui::TestAppContext;
 
-    use super::{PendingProjectConsent, ProjectInvocation, pending_project_consents};
+    use super::{
+        PendingProjectConsent, ProjectInvocation, ServerChange, Subject, pending_project_consents,
+    };
     use crate::{
-        CONSENT_FILE, lsp::hand_extension_servers, lsp_consent::ConsentStore,
-        lsp_consent_prompt::project_prompt_text, set_extension_consent_file, tests::lsp::Lsp,
+        CONSENT_FILE,
+        lsp::hand_extension_servers,
+        lsp_consent::{ConsentStore, ProjectRecord},
+        lsp_consent_prompt::project_prompt_text,
+        set_extension_consent_file,
+        tests::lsp::Lsp,
         trust::decide,
     };
 
@@ -508,6 +981,14 @@ mod tests {
 
     fn pending(s: &mut Lsp) -> Vec<PendingProjectConsent> {
         s.cx.update(|_, cx| pending_project_consents(cx))
+    }
+
+    /// The command change `pending` asks about.
+    fn change(pending: &PendingProjectConsent) -> &ServerChange {
+        match &pending.subject {
+            Subject::Server(change) => change,
+            other => panic!("not a command change: {other:?}"),
+        }
     }
 
     /// Closes `s`'s folder, as File > Close Folder does.
@@ -594,11 +1075,14 @@ mod tests {
             pending(&mut u),
             [PendingProjectConsent {
                 file,
-                server: "rust-analyzer".into(),
-                invocation: runs("ra-planted"),
-                previous: Some(runs("ra-project")),
-                runs: in_all("ra-planted"),
-                ran: Some(in_all("ra-project")),
+                subject: Subject::Server(Box::new(ServerChange {
+                    server: "rust-analyzer".into(),
+                    invocation: runs("ra-planted"),
+                    previous: Some(runs("ra-project")),
+                    runs: in_all("ra-planted"),
+                    ran: Some(in_all("ra-project")),
+                    files: Default::default(),
+                })),
                 declined: false,
             }]
         );
@@ -616,7 +1100,10 @@ mod tests {
         write_project(&s, "ra-next", "");
         project_changed(&mut s);
         s.until("the change pending", |s| !pending(s).is_empty());
-        assert_eq!(pending(&mut s)[0].previous, Some(runs("ra-project")));
+        assert_eq!(
+            change(&pending(&mut s)[0]).previous,
+            Some(runs("ra-project"))
+        );
         // What was granted keeps running, unrestarted.
         assert_eq!(s.fake.launches(), 1);
 
@@ -717,7 +1204,10 @@ mod tests {
         let other = s.path("elsewhere/.tenmoku/settings.toml");
         assert!(
             ConsentStore::new(&consent)
-                .record_project(&other, Vec::new())
+                .record_project(ProjectRecord {
+                    file: other,
+                    ..ProjectRecord::default()
+                })
                 .is_err()
         );
         assert_eq!(fs::read_to_string(&consent).unwrap(), corrupt);
@@ -759,7 +1249,7 @@ mod tests {
             None
         );
         assert_eq!(pending(&mut s).len(), 1);
-        assert_eq!(pending(&mut s)[0].invocation, runs("ra-next"));
+        assert_eq!(change(&pending(&mut s)[0]).invocation, runs("ra-next"));
     }
 
     #[gpui::test]
@@ -777,7 +1267,7 @@ mod tests {
         let detail = |s: &mut Lsp| {
             let waiting = pending(s);
             assert_eq!(waiting.len(), 1, "{waiting:?}");
-            assert_eq!(waiting[0].runs.command.as_deref(), Some("node"));
+            assert_eq!(change(&waiting[0]).runs.command.as_deref(), Some("node"));
             project_prompt_text(&waiting[0]).1
         };
 
@@ -802,7 +1292,7 @@ mod tests {
         s.until("the env pending", |s| {
             pending(s)
                 .first()
-                .is_some_and(|p| p.invocation.env.is_some())
+                .is_some_and(|p| change(p).invocation.env.is_some())
         });
         let shown = detail(&mut s);
         for expected in [

@@ -141,7 +141,7 @@ use fe_lsp::{
 use gpui::{App, AppContext as _, Context, Global, Subscription, Task, WeakEntity, Window};
 
 use crate::diagnostic_owner::{DiagnosticIdentity, DiagnosticOwner};
-use crate::lsp_consent::{ConsentGate, consent_file, project as project_consent};
+use crate::lsp_consent::{ConsentGate, project as project_consent};
 use crate::open::settings_path;
 use crate::workbench::toast::{self, Toast, notification_inbox::NotificationSource};
 use crate::{RootChanged, RootClosed, TrustChanged, Workbench};
@@ -1591,7 +1591,7 @@ impl Workbench {
         lsp.trusted_read += 1;
         let (read, generation) = (lsp.trusted_read, lsp.generation);
         let user = lsp.user.clone();
-        let consent = consent_file(cx);
+        let scan = project_consent::scan(cx);
         let layers = cx.background_spawn(async move {
             let user = user.map(|user| {
                 let mut user = lock(&user);
@@ -1600,11 +1600,12 @@ impl Workbench {
             });
             let mut project = lock(&project);
             project.read();
-            let loaded = project_consent::load(consent.as_deref(), project.path());
             let layers = Layers {
                 user,
                 project: project.clone(),
             };
+            // The files the servers would run are read here too.
+            let loaded = scan.load(project.path(), &layers.apply());
             (layers, loaded)
         });
         lsp._trusted = Some(cx.spawn(async move |workbench, cx| {
@@ -1624,7 +1625,7 @@ impl Workbench {
     }
 
     /// As [`Self::apply_trusted_settings_with`], reading the project
-    /// file's consent record here.
+    /// file's consent record, and the files its servers run, here.
     #[cfg(test)]
     fn apply_trusted_settings(
         &mut self,
@@ -1640,8 +1641,8 @@ impl Workbench {
     /// from read `read` for manager `generation`, if they're still
     /// current, and lets servers start for the root. The project file's
     /// servers that run what the user hasn't consented to are withheld
-    /// ([`project_consent::withhold`]), by its consent record as the read
-    /// found it (`loaded`), read here if it's `None`.
+    /// ([`project_consent::withhold`]), by its consent record and the files
+    /// as the read found them (`loaded`), read here if it's `None`.
     ///
     /// Opening the gate, the documents opened while it was shut are opened
     /// again at the next frame: a document keeps the size limit it was
@@ -1663,7 +1664,7 @@ impl Workbench {
         };
         let file = layers.project.path().to_owned();
         let loaded =
-            loaded.unwrap_or_else(|| project_consent::load(consent_file(cx).as_deref(), &file));
+            loaded.unwrap_or_else(|| project_consent::scan(cx).load(&file, &layers.apply()));
         let settings = project_consent::withhold(
             cx,
             &file,

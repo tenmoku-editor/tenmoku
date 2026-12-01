@@ -103,6 +103,15 @@ workbench-extensions-lsp-consent-project-changed =
     Before:
 # The server's command isn't set: it runs the program it runs by default.
 workbench-extensions-lsp-consent-runs-usual = Runs: { $server }'s usual program
+workbench-extensions-lsp-consent-project-environment-header =
+    The project's settings changed the Python environment its language servers run in after you trusted this folder.
+# `$environment` is the setting's value, such as `tools/venv`.
+workbench-extensions-lsp-consent-python-environment = Python environment: { $environment }
+workbench-extensions-lsp-consent-project-files-header =
+    Language server: { $server }
+    The file it runs changed since you allowed it.
+workbench-extensions-lsp-consent-changed-file = Changed file: { $path }
+workbench-extensions-lsp-consent-project-footer = It runs with your permissions, outside any sandbox. Don't Allow keeps it from running and isn't asked again until it changes.
 
 ## The code plugins in Extensions: Show Installed, revoking and
 ## uninstalling them (plugin_manage.rs)
@@ -321,6 +330,7 @@ workbench-extensions-grammar-failed-offline = Couldn't install { $name } syntax:
 
 workbench-extensions-lsp-consent-unreadable = can't read { $path }: { $error }
 workbench-extensions-lsp-consent-changed-since = { $server } isn't started: what it runs changed since you allowed it
+workbench-extensions-lsp-consent-files-changed = { $server } isn't started: a file it runs changed since you allowed it
 workbench-extensions-lsp-consent-snapshot-missing = { $server } isn't started: the copy of the package you allowed is missing or changed
 workbench-extensions-lsp-consent-not-found = { $command } not found
 

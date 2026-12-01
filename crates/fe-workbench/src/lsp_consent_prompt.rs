@@ -12,9 +12,10 @@
 //! about again until its invocation changes, unless the extensions list
 //! asks.
 //!
-//! A project settings file's server that waits for consent
-//! ([`crate::lsp_consent::project`]) is asked about the same way, worded
-//! for the file, and only in a window whose root has that file.
+//! What a project settings file waits for consent to
+//! ([`crate::lsp_consent::project`]), a server's command, its Python
+//! environment or the files a server runs, is asked about the same way,
+//! worded for the file, and only in a window whose root has that file.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -24,9 +25,10 @@ use std::{
 use gpui::{App, Context, Global, PromptLevel, SharedString, Subscription, Window, WindowId};
 use kiln_l10n::tr;
 
+use crate::lsp_consent::ProjectInvocation;
 use crate::lsp_consent::project::{
-    PendingProjectConsent, ProjectConsent, decline_project_server, grant_project_server,
-    pending_project_consents,
+    PendingProjectConsent, ProjectConsent, ServerChange, Subject, decline_project_server,
+    grant_project_server, pending_project_consents,
 };
 use crate::{
     ExtensionConsent, Invocation, PendingConsent, Workbench, decline_extension_server,
@@ -51,7 +53,7 @@ pub(crate) type ServerKey = (PathBuf, String);
 /// A server waiting for consent: an extension's or a project file's.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Waiting {
-    Extension(PendingConsent),
+    Extension(Box<PendingConsent>),
     Project(PendingProjectConsent),
 }
 
@@ -141,7 +143,7 @@ pub(crate) fn ask_in(
 /// as [`ask_in`] chooses, taken from `ask`.
 pub(crate) fn next_to_ask(window: &Window, cx: &mut App, ask: &mut Ask) -> Option<PendingConsent> {
     match next_waiting(window, cx, ask, None)? {
-        Waiting::Extension(pending) => Some(pending),
+        Waiting::Extension(pending) => Some(*pending),
         Waiting::Project(_) => None,
     }
 }
@@ -149,7 +151,8 @@ pub(crate) fn next_to_ask(window: &Window, cx: &mut App, ask: &mut Ask) -> Optio
 /// Asks in `window` about `pending`, which [`next_to_ask`] gave, then about
 /// the rest of `ask` once it's answered.
 pub(crate) fn ask_about(window: &mut Window, cx: &mut App, pending: PendingConsent, ask: Ask) {
-    ask_waiting(window, cx, Waiting::Extension(pending), ask, None);
+    let pending = Waiting::Extension(Box::new(pending));
+    ask_waiting(window, cx, pending, ask, None);
 }
 
 /// The next server of `ask` that `window`, whose root's project settings
@@ -188,7 +191,7 @@ fn next_waiting(
             .find_map(|key| waiting.iter().filter(free).find(|p| server_key(p) == key)),
     };
     if let Some(next) = next {
-        return Some(Waiting::Extension(next.clone()));
+        return Some(Waiting::Extension(Box::new(next.clone())));
     }
     if !matches!(ask, Ask::Undecided) {
         return None;
@@ -340,59 +343,129 @@ fn lines_text(
     lines.iter().map(|line| format!("  {}\n", line)).collect()
 }
 
-/// The question and the detail the prompt shows for a project settings
-/// file's `pending` server, as [`consent_prompt_text`] does for an
-/// extension's.
+/// The question and the detail the prompt shows for what a project
+/// settings file's `pending` asks, as [`consent_prompt_text`] does for an
+/// extension's server.
 pub(crate) fn project_prompt_text(pending: &PendingProjectConsent) -> (String, String) {
     let question = tr!(
         "workbench-extensions-lsp-consent-project-question",
         file = pending.file.display().to_string()
     );
+    let (detail, footer) = match &pending.subject {
+        Subject::Server(change) => (
+            server_change_text(change),
+            tr!("workbench-extensions-lsp-consent-footer"),
+        ),
+        Subject::Environment {
+            environment,
+            previous,
+            ..
+        } => {
+            let line = |environment: &str| {
+                let line = tr!(
+                    "workbench-extensions-lsp-consent-python-environment",
+                    environment = environment
+                );
+                format!("  {}\n", line)
+            };
+            let mut detail =
+                tr!("workbench-extensions-lsp-consent-project-environment-header").to_string();
+            detail.push_str("\n\n");
+            if let Some(previous) = previous {
+                push_before(&mut detail, &line(previous));
+            }
+            detail.push_str(&line(environment));
+            (
+                detail,
+                tr!("workbench-extensions-lsp-consent-project-footer"),
+            )
+        }
+        Subject::Files {
+            server,
+            runs,
+            changed,
+            ..
+        } => {
+            let mut detail = tr!(
+                "workbench-extensions-lsp-consent-project-files-header",
+                server = server.as_str()
+            )
+            .to_string();
+            detail.push_str("\n\n");
+            detail.push_str(&project_invocation_text(server, runs));
+            for path in changed {
+                let line = tr!("workbench-extensions-lsp-consent-changed-file", path = path);
+                detail.push_str(&format!("  {}\n", line));
+            }
+            push_interpreter(&mut detail, runs);
+            (
+                detail,
+                tr!("workbench-extensions-lsp-consent-project-footer"),
+            )
+        }
+    };
+    (question.into(), format!("{}\n\n{}", detail, footer))
+}
+
+/// A project file's server's changed command, arguments or environment.
+fn server_change_text(change: &ServerChange) -> String {
     let mut detail = tr!(
         "workbench-extensions-lsp-consent-project-header",
-        server = pending.server.as_str()
+        server = change.server.as_str()
     )
     .to_string();
     detail.push_str("\n\n");
     // What it runs in all (`runs`, `ran`): the settings over its built-in
-    // or extension server. Only a server with neither has no command.
-    let text = |invocation: &crate::lsp_consent::ProjectInvocation| {
-        let runs = match &invocation.command {
-            Some(command) => tr!("workbench-extensions-lsp-consent-runs", command = command),
-            None => tr!(
-                "workbench-extensions-lsp-consent-runs-usual",
-                server = pending.server.as_str()
-            ),
-        };
-        lines_text(
-            runs,
-            invocation.args.as_deref().unwrap_or_default(),
-            &invocation.env.clone().unwrap_or_default(),
-        )
+    // or extension server.
+    if let Some(ran) = &change.ran {
+        push_before(&mut detail, &project_invocation_text(&change.server, ran));
+    }
+    detail.push_str(&project_invocation_text(&change.server, &change.runs));
+    push_interpreter(&mut detail, &change.runs);
+    detail
+}
+
+/// What was allowed before, `before`, ahead of what's asked now.
+fn push_before(detail: &mut String, before: &str) {
+    detail.push_str(&tr!("workbench-extensions-lsp-consent-project-changed"));
+    detail.push('\n');
+    detail.push_str(before);
+    detail.push('\n');
+    detail.push_str(&tr!("workbench-extensions-lsp-consent-now"));
+    detail.push('\n');
+}
+
+/// What `server` runs as `invocation`, a line each. Only a server with no
+/// built-in or extension server has no command.
+fn project_invocation_text(server: &str, invocation: &ProjectInvocation) -> String {
+    let runs = match &invocation.command {
+        Some(command) => tr!("workbench-extensions-lsp-consent-runs", command = command),
+        None => tr!(
+            "workbench-extensions-lsp-consent-runs-usual",
+            server = server
+        ),
     };
-    if let Some(ran) = &pending.ran {
-        detail.push_str(&tr!("workbench-extensions-lsp-consent-project-changed"));
-        detail.push('\n');
-        detail.push_str(&text(ran));
-        detail.push('\n');
-        detail.push_str(&tr!("workbench-extensions-lsp-consent-now"));
-        detail.push('\n');
+    lines_text(
+        runs,
+        invocation.args.as_deref().unwrap_or_default(),
+        &invocation.env.clone().unwrap_or_default(),
+    )
+}
+
+/// The warning for a `runs` that's an interpreter.
+fn push_interpreter(detail: &mut String, runs: &ProjectInvocation) {
+    if !runs.runs_arbitrary_code() {
+        return;
     }
-    detail.push_str(&text(&pending.runs));
-    if pending.runs.runs_arbitrary_code() {
-        let command = Path::new(pending.runs.command.as_deref().unwrap_or_default());
-        let program = command
-            .file_name()
-            .map_or_else(|| command.to_string_lossy(), |name| name.to_string_lossy());
-        detail.push('\n');
-        detail.push_str(&tr!(
-            "workbench-extensions-lsp-consent-interpreter",
-            program = program
-        ));
-    }
-    detail.push_str("\n\n");
-    detail.push_str(&tr!("workbench-extensions-lsp-consent-footer"));
-    (question.into(), detail)
+    let command = Path::new(runs.command.as_deref().unwrap_or_default());
+    let program = command
+        .file_name()
+        .map_or_else(|| command.to_string_lossy(), |name| name.to_string_lossy());
+    detail.push('\n');
+    detail.push_str(&tr!(
+        "workbench-extensions-lsp-consent-interpreter",
+        program = program
+    ));
 }
 
 #[cfg(test)]
