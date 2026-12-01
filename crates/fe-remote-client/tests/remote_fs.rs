@@ -5,12 +5,13 @@
 
 #![cfg(unix)]
 
+mod common;
+
+use common::Served;
+
 use fe_host::{DiskStamp, FsHost, ListRequest, LocalFs, TrashRecord, WriteError, WriteExpect};
 use fe_project::LocalTreeFs;
-use fe_remote_client::{Conn, Connection, LinkError, RemoteHost};
-use fe_remote_proto::testing::{Latency, delayed};
-use fe_remote_proto::window::INITIAL_WINDOW;
-use fe_remote_proto::{Config as MuxConfig, Link, Location, Mux, PathBytes};
+use fe_remote_client::{Conn, LinkError, RemoteHost};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt as _;
@@ -21,55 +22,11 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
-use tenmoku_server::{Config, Hosts};
+use tenmoku_server::Hosts;
 
 /// The latency the parity tests run at: enough to be a network, little
 /// enough for many calls.
 const ONE_WAY: Duration = Duration::from_millis(2);
-
-/// A session served in this process for `hosts`, its client's link
-/// delayed by `one_way` each way. `cut` drops the link.
-struct Served {
-    connection: Connection,
-    cut: UnixStream,
-}
-
-impl Served {
-    fn new(hosts: Hosts, one_way: Duration) -> Served {
-        Served::wrapped(hosts, one_way, |link| link)
-    }
-
-    /// As [`Served::new`], with the client's delayed link passed through
-    /// `wrap`.
-    fn wrapped(hosts: Hosts, one_way: Duration, wrap: impl FnOnce(Link) -> Link) -> Served {
-        let (client, server) = UnixStream::pair().unwrap();
-        let config = Config {
-            hosts: Arc::new(move || hosts.clone()),
-            ..Config::default()
-        };
-        let server = tenmoku_server::socket_link(server).unwrap();
-        thread::spawn(move || tenmoku_server::serve(server, config));
-        let cut = client.try_clone().unwrap();
-        let link = delayed(
-            tenmoku_server::socket_link(client).unwrap(),
-            Latency::one_way(one_way),
-        );
-        let config = MuxConfig {
-            heartbeat: None,
-            window: INITIAL_WINDOW,
-            ..MuxConfig::default()
-        };
-        let location = Location {
-            destination: "test".into(),
-            path: PathBytes(b"/".to_vec()),
-        };
-        let (mux, welcome) = Mux::client(wrap(link), config, location, None).unwrap();
-        Served {
-            connection: Connection::over(mux, welcome),
-            cut,
-        }
-    }
-}
 
 /// A remote host over a session of this machine's hosts.
 fn remote() -> RemoteHost {

@@ -8,11 +8,14 @@ pub mod fake_ssh;
 
 use fe_remote_client::testing::{self, ChildTransport};
 use fe_remote_client::{Answer, Archive, Connector, Probe, Release, ServerSource, State};
-use fe_remote_proto::BUILD;
+use fe_remote_proto::testing::{Latency, delayed};
+use fe_remote_proto::window::INITIAL_WINDOW;
+use fe_remote_proto::{BUILD, Config as MuxConfig, Link, Location, Mux, PathBytes};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_fe-remote-client-fixture"))
@@ -217,4 +220,63 @@ pub fn uploading(total: u64) -> Vec<State> {
         states.push(State::Uploading { sent, total });
     }
     states
+}
+
+/// A session served in this process for `hosts`, and the client end of its
+/// link to `cut`.
+#[cfg(unix)]
+pub struct Served {
+    pub connection: fe_remote_client::Connection,
+    pub cut: std::os::unix::net::UnixStream,
+}
+
+#[cfg(unix)]
+impl Served {
+    /// The client's link delayed by `one_way` each way, on a quiet mux.
+    pub fn new(hosts: tenmoku_server::Hosts, one_way: Duration) -> Served {
+        Served::wrapped(hosts, one_way, |link| link)
+    }
+
+    /// As [`Served::new`], with the client's delayed link passed through
+    /// `wrap`.
+    pub fn wrapped(
+        hosts: tenmoku_server::Hosts,
+        one_way: Duration,
+        wrap: impl FnOnce(Link) -> Link,
+    ) -> Served {
+        let config = MuxConfig {
+            heartbeat: None,
+            window: INITIAL_WINDOW,
+            ..MuxConfig::default()
+        };
+        Served::with(hosts, config, |link| {
+            wrap(delayed(link, Latency::one_way(one_way)))
+        })
+    }
+
+    /// The client's mux as `config` says, over its link as `shape` leaves it.
+    pub fn with(
+        hosts: tenmoku_server::Hosts,
+        config: MuxConfig,
+        shape: impl FnOnce(Link) -> Link,
+    ) -> Served {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server_config = tenmoku_server::Config {
+            hosts: Arc::new(move || hosts.clone()),
+            ..tenmoku_server::Config::default()
+        };
+        let server = tenmoku_server::socket_link(server).unwrap();
+        std::thread::spawn(move || tenmoku_server::serve(server, server_config));
+        let cut = client.try_clone().unwrap();
+        let link = shape(tenmoku_server::socket_link(client).unwrap());
+        let location = Location {
+            destination: "test".into(),
+            path: PathBytes(b"/".to_vec()),
+        };
+        let (mux, welcome) = Mux::client(link, config, location, None).unwrap();
+        Served {
+            connection: fe_remote_client::Connection::over(mux, welcome),
+            cut,
+        }
+    }
 }

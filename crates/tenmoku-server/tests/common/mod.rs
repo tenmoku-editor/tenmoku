@@ -16,6 +16,18 @@ use tenmoku_server::{Config, Daemon, Paths};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_tenmoku-server");
 
+/// Kills the daemon a test's attach started, whatever the test's outcome.
+pub struct KillDaemon(pub Option<u32>);
+
+impl Drop for KillDaemon {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: kill has no memory preconditions.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
 /// A runtime dir and a home of the test's own, in `/tmp` so a socket's
 /// path stays well under the limit and never falls back to the shared
 /// `/tmp/tenmoku-server-<uid>/`.

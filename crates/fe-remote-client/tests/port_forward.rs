@@ -11,14 +11,18 @@
 
 #![cfg(unix)]
 
+mod common;
+
+use common::Served;
+
 use fe_remote_client::{Conn, Connection, Forward, ForwardSource, Forwards, PortSpec};
 use fe_remote_proto::clock::{Clock, ManualClock};
 use fe_remote_proto::heartbeat::HEARTBEAT;
 use fe_remote_proto::testing;
 use fe_remote_proto::window::{INITIAL_WINDOW, MIN_WINDOW};
 use fe_remote_proto::{
-    CHUNK, Config as MuxConfig, ControlOp, Event, Incoming, IoError, Link, Location, Lost, Mux,
-    OpenTarget, Opened, PathBytes, Status, Stream, chan,
+    CHUNK, Config as MuxConfig, ControlOp, Event, Incoming, IoError, Link, Lost, Mux, OpenTarget,
+    Opened, Status, Stream, chan,
 };
 use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
@@ -27,32 +31,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-use tenmoku_server::Config;
+use tenmoku_server::Hosts;
 
 /// How long [`eventually`] waits: far past anything a passing run needs.
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
-/// A session served in this process, and the end of its link to cut.
-struct Served {
-    connection: Connection,
-    cut: UnixStream,
-}
-
 fn serve(config: MuxConfig) -> Served {
-    let (client, server) = UnixStream::pair().unwrap();
-    let server = tenmoku_server::socket_link(server).unwrap();
-    thread::spawn(move || tenmoku_server::serve(server, Config::default()));
-    let cut = client.try_clone().unwrap();
-    let location = Location {
-        destination: "test".into(),
-        path: PathBytes(b"/".to_vec()),
-    };
-    let link = tenmoku_server::socket_link(client).unwrap();
-    let (mux, welcome) = Mux::client(link, config, location, None).unwrap();
-    Served {
-        connection: Connection::over(mux, welcome),
-        cut,
-    }
+    Served::with(Hosts::local(), config, |link| link)
 }
 
 fn quiet() -> MuxConfig {
@@ -779,7 +764,8 @@ fn an_error_from_the_host_ends_a_connection_short_of_credit() {
     assert_eq!(last_word(&mut host), Status::Cancelled);
 }
 
-/// A listener on a port, and the port above it, free now. Both ports sit
+/// A listener on a port, and the port above it, free now, and the one above
+/// that free too, for a fallback to land on. All three sit
 /// below 32768, outside the ephemeral ranges of Linux (32768-60999) and macOS
 /// (49152-65535, handed out in ascending order, so a freed port above ours
 /// would be taken by the next connection). Each call steps a process-wide
@@ -801,15 +787,19 @@ fn adjacent_pair() -> (TcpListener, u16) {
         }
         let step = NEXT.fetch_add(2, Ordering::Relaxed);
         let port = BASE + step % SPAN;
-        if port + 1 >= BASE + SPAN {
+        if port + 2 >= BASE + SPAN {
             continue;
         }
         let Ok(low) = TcpListener::bind(("127.0.0.1", port)) else {
             continue;
         };
-        if TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
-            return (low, port + 1);
-        }
+        let (Ok(_above), Ok(_fallback)) = (
+            TcpListener::bind(("127.0.0.1", port + 1)),
+            TcpListener::bind(("127.0.0.1", port + 2)),
+        ) else {
+            continue;
+        };
+        return (low, port + 1);
     }
 }
 

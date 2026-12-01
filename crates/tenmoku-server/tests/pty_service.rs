@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{Host, client_config};
+use common::{Host, KillDaemon, client_config};
 use fe_remote_proto::{
     ControlOp, Event, IoError, IoKind, Link, Mux, OpenTarget, Opened, PathBytes, PtyIn, PtyOpen,
     PtyOut, PtySize, Status, Stream, chan,
@@ -371,18 +371,6 @@ fn output_past_the_channels_window_arrives_whole_and_in_order() {
         assert_eq!(*line, format!("line {i} of the flood"));
     }
     assert_eq!(lines[100_000], "end");
-}
-
-/// Kills the daemon a test's `--stdio` started, whatever the outcome.
-struct KillDaemon(Option<u32>);
-
-impl Drop for KillDaemon {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            // SAFETY: kill has no memory preconditions.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-        }
-    }
 }
 
 #[test]

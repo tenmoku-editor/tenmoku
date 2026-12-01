@@ -7,7 +7,9 @@
 
 mod common;
 
-use common::{Host, client_config, exists, handshake, lock_held, run_daemon, socket_link};
+use common::{
+    Host, KillDaemon, client_config, exists, handshake, lock_held, run_daemon, socket_link,
+};
 use fe_remote_proto::{BUILD, Link, SessionToken};
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
@@ -17,18 +19,6 @@ use std::time::Duration;
 use tenmoku_server::{Config, GRACE, LINGER, Paths, TERM_WAIT, TornDown};
 
 const MS: Duration = Duration::from_millis(1);
-
-/// Kills the daemon a test's attach started, whatever the test's outcome.
-struct KillDaemon(Option<u32>);
-
-impl Drop for KillDaemon {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            // SAFETY: kill has no memory preconditions.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-        }
-    }
-}
 
 fn alive(pid: u32) -> bool {
     // SAFETY: kill has no memory preconditions; signal 0 only checks.

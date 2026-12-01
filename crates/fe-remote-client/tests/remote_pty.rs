@@ -8,11 +8,10 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use fe_host::{PtyControl, PtyEnds, PtyHost, PtySize, PtyStream};
-use fe_remote_client::{Conn, Connection, RemoteHost};
-use fe_remote_proto::testing::{Latency, delayed};
-use fe_remote_proto::window::INITIAL_WINDOW;
-use fe_remote_proto::{Config as MuxConfig, Location, Mux, PathBytes};
+use fe_remote_client::{Conn, RemoteHost};
 use fe_terminal::{GridSize, Terminal, TerminalEvent, TerminalOptions};
 use std::collections::HashMap;
 use std::io::{self, Read as _, Write as _};
@@ -24,7 +23,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
-use tenmoku_server::Config;
+use tenmoku_server::Hosts;
 
 /// Each way: a keystroke's echo takes a round trip.
 const ONE_WAY: Duration = Duration::from_millis(10);
@@ -46,26 +45,12 @@ struct Served {
 }
 
 fn served() -> Served {
-    let (client, server) = UnixStream::pair().unwrap();
-    let server = tenmoku_server::socket_link(server).unwrap();
-    thread::spawn(move || tenmoku_server::serve(server, Config::default()));
-    let cut = client.try_clone().unwrap();
-    let link = delayed(
-        tenmoku_server::socket_link(client).unwrap(),
-        Latency::one_way(ONE_WAY),
-    );
-    let config = MuxConfig {
-        heartbeat: None,
-        window: INITIAL_WINDOW,
-        ..MuxConfig::default()
-    };
-    let location = Location {
-        destination: "test".into(),
-        path: PathBytes(b"/".to_vec()),
-    };
-    let (mux, welcome) = Mux::client(link, config, location, None).unwrap();
-    let remote = RemoteHost::new(Conn::new(Connection::over(mux, welcome)));
-    Served { remote, cut }
+    let served = common::Served::new(Hosts::local(), ONE_WAY);
+    let remote = RemoteHost::new(Conn::new(served.connection));
+    Served {
+        remote,
+        cut: served.cut,
+    }
 }
 
 /// A project folder, by its canonical path.
