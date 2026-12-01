@@ -376,6 +376,7 @@ impl State {
             slots: Slots::default(),
             history: Rc::new(RefCell::new(History::in_memory())),
             loaded: Rc::default(),
+            targeted: Rc::default(),
             reads: Rc::default(),
             targets: Rc::default(),
             manifests: Rc::default(),
@@ -394,6 +395,9 @@ struct State {
     history: Shared,
     /// The root `history` was read for.
     loaded: Rc<RefCell<Option<std::path::PathBuf>>>,
+    /// The root `targets` were read for: only a trusted root's are read, as
+    /// `cargo metadata` can run what the folder says (its toolchain file).
+    targeted: Rc<RefCell<Option<std::path::PathBuf>>>,
     /// How many reads have been started: only the latest one's result is
     /// kept, so a slow older read can't put back what a newer one replaced.
     reads: Rc<std::cell::Cell<u64>>,
@@ -503,8 +507,14 @@ fn sync(workbench: &mut Workbench, again: &State, cx: &mut Context<Workbench>) {
     let root = workbench.root().map(std::path::Path::to_owned);
     if *again.loaded.borrow() != root {
         load_history(workbench, again, cx);
+    }
+    let trusted_root = root.clone().filter(|_| workbench.root_trusted());
+    if *again.targeted.borrow() != trusted_root {
+        // Another root, or this one's trust changed: no targets until it's
+        // trusted, and read again each time it is.
+        *again.targeted.borrow_mut() = trusted_root.clone();
         load_targets(workbench, again, true, cx);
-    } else if root.is_some() && changed(&again.manifests.borrow()) {
+    } else if trusted_root.is_some() && changed(&again.manifests.borrow()) {
         // A manifest changed: members or targets were added or removed.
         load_targets(workbench, again, false, cx);
     }
@@ -574,7 +584,8 @@ fn load_targets(
     new_root: bool,
     cx: &mut Context<Workbench>,
 ) {
-    let root = workbench.root().map(Path::to_owned);
+    // Nothing runs in a root that isn't trusted.
+    let root = (workbench.root().filter(|_| workbench.root_trusted())).map(Path::to_owned);
     let asked = {
         let mut targets = state.targets.borrow_mut();
         // Another root's targets are no use; a manifest's change keeps
