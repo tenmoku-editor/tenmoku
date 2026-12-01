@@ -29,7 +29,7 @@ use crate::{
     pane_toolbar::ToolbarRequest,
     picker::Picker,
     plugin_panel::PluginPanel,
-    terminal_panel::{RenameTerminal, TERMINAL, TerminalPanel, TerminalPanelEvent},
+    terminal_panel::{PickProfile, RenameTerminal, TERMINAL, TerminalPanel, TerminalPanelEvent},
     workbench::Palette,
 };
 use fe_command::Value;
@@ -203,6 +203,11 @@ impl Workbench {
                     output,
                     code,
                 } => workbench.ask_about_block(&command, &output, code, window, cx),
+                // Detection found more, for an open picker of them and the
+                // sessions waiting for them.
+                TerminalPanelEvent::ProfilesChanged => {
+                    workbench.settle_waiting_terminals(window, cx)
+                }
             },
         );
         // A tool window dropped on it, from the sidebar's rail, moves.
@@ -220,11 +225,14 @@ impl Workbench {
         );
         // Each foot button is lit while the bottom dock shows its tool
         // window, in any of its groups.
+        // The terminal hidden drops the sessions asked for in it that
+        // wait for detection: none starts when it next shows.
         let shown = cx.observe(dock, |workbench, dock, cx| {
             let shown = dock.read(cx).dock().shown_panels();
             workbench
                 .dock
                 .update(cx, |dock, cx| dock.light_foot(shown, cx));
+            workbench.drop_hidden_terminal_requests(cx);
         });
         [exited, hid, shown]
     }
@@ -302,14 +310,37 @@ impl Workbench {
     /// Hides the sidebar if it shows the tool window `panel`, as its
     /// lit button does. Focus in it stays: the caller moves it.
     fn hide_sidebar_tool(&mut self, panel: PanelId, cx: &mut Context<Self>) -> bool {
-        self.dock.update(cx, |dock, cx| {
+        let hid = self.dock.update(cx, |dock, cx| {
             let shown = dock.state().rail_highlighted() == Some(panel);
             if shown {
                 dock.dock_mut().set_visible(false);
                 cx.notify();
             }
             shown
-        })
+        });
+        self.drop_hidden_terminal_requests(cx);
+        hid
+    }
+
+    /// As detection lands, the sessions waiting for it start if the
+    /// terminal shows. Hidden since they were asked for, by any of the ways
+    /// a tool window hides, they're dropped: none starts when it next
+    /// shows ([`TerminalPanel::start_waiting`]).
+    fn settle_waiting_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.tool_shown(TERMINAL, cx);
+        self.terminal.update(cx, |terminal, cx| match shown {
+            true => terminal.start_waiting(window, cx),
+            false => terminal.cancel_waiting(cx),
+        });
+    }
+
+    /// Drops the sessions waiting for detection if the terminal they were
+    /// asked for in doesn't show ([`TerminalPanel::cancel_waiting`]).
+    fn drop_hidden_terminal_requests(&mut self, cx: &mut Context<Self>) {
+        if self.terminal.read(cx).has_waiting() && !self.tool_shown(TERMINAL, cx) {
+            self.terminal
+                .update(cx, |terminal, cx| terminal.cancel_waiting(cx));
+        }
     }
 
     /// Moves each tool window registered in the dock its place isn't to
@@ -690,6 +721,51 @@ impl Workbench {
         self.terminal
             .update(cx, |terminal, cx| terminal.add(window, cx));
         self.show_terminal_dock(window, cx);
+    }
+
+    /// `terminal.new_with_profile`: with `profile`, shows the bottom dock with
+    /// a new session of the profile it names, focused, as `terminal.new`
+    /// does with the default one; an unknown name is a toast and starts
+    /// nothing. Without, asks which profile. A remote window has no
+    /// profiles: either way, a toast says so and nothing starts.
+    pub(crate) fn new_terminal_with_profile(
+        &mut self,
+        profile: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal.read(cx).is_remote() {
+            let notice = toast::Toast::info(kiln_l10n::tr!("workbench-terminal-profile-remote"));
+            return toast::show(cx, notice);
+        }
+        let Some(profile) = profile else {
+            return self.ask_terminal_profile(window, cx);
+        };
+        let started = self.terminal.update(cx, |terminal, cx| {
+            terminal.add_profile(&profile, window, cx)
+        });
+        if started {
+            self.show_terminal_dock(window, cx);
+        }
+    }
+
+    /// Asks which profile to start a terminal from: Enter starts it, as
+    /// `terminal.new_with_profile` with its name does, and Escape starts
+    /// nothing.
+    fn ask_terminal_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_palette(window, cx);
+        let (workbench, terminal) = (cx.entity().downgrade(), self.terminal.clone());
+        let picker = cx.new(|cx| {
+            let delegate = PickProfile::new(workbench, &terminal, cx);
+            Picker::new(
+                delegate,
+                text!("workbench-terminal-profile-placeholder"),
+                fe_ui::ui_theme(cx),
+                cx,
+            )
+        });
+        picker.update(cx, |picker, cx| picker.show(window, cx));
+        self.show_palette(Palette::Rename, picker, window, cx);
     }
 
     /// `terminal.close`: drops the active session.
