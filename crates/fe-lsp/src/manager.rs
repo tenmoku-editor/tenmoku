@@ -1558,6 +1558,21 @@ impl LspManager {
         lock(latest).as_ref().map(|(_, status)| status.clone())
     }
 
+    /// What to install for server `name`, an add-on that stopped with
+    /// `status` because its command wasn't found: its spec's `package`, else
+    /// its name. `None` for a primary, an add-on that stopped for any other
+    /// reason, or a status that isn't a stop.
+    pub fn missing_add_on(&self, name: &str, status: &ServerStatus) -> Option<String> {
+        let ServerStatus::Stopped(Some(why)) = status else {
+            return None;
+        };
+        let specs = self.registry.specs();
+        let spec = specs.iter().find(|spec| spec.name == name && spec.add_on)?;
+        let not_found = tr!("lsp-server-not-found", name = name).to_string();
+        why.starts_with(&not_found)
+            .then(|| spec.package.clone().unwrap_or_else(|| name.to_owned()))
+    }
+
     /// The running servers' open work-done progress (`$/progress`), oldest
     /// server first, each server's oldest begun first: as of the latest
     /// [`LspEvent::Progress`] each sent, which the sink hears after it's

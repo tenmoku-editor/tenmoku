@@ -152,6 +152,22 @@ workbench-lsp-log-empty =
     Root: { $root }
     Status: { $status }
 workbench-lsp-status-tooltip = Show Language Server Log
+# Follows the lead's status text when an add-on that started has stopped
+# with an error. $name is the add-on's.
+workbench-lsp-status-add-on-stopped = { $name } stopped
+# One line of the status item's hover list. $name is a server's, $state its
+# state.
+workbench-lsp-status-hover-line = { $name } — { $state }
+workbench-lsp-status-hover-ready = ready
+workbench-lsp-status-hover-unstarted = not started
+# The hover list's title.
+workbench-lsp-status-hover-title = Language servers
+# Shown once per add-on when its command isn't installed. $name is the
+# add-on's, $package the package that provides it.
+workbench-lsp-add-on-missing = { $name } isn't installed
+workbench-lsp-add-on-missing-detail = Install { $package } to enable it.
+# The placeholder of the picker of the servers whose log can be shown.
+workbench-lsp-log-picker-placeholder = Show the log of a language server
 workbench-lsp-status-untrusted = { $name }: folder not trusted
 # $root is the folder the server would start in.
 workbench-lsp-status-untrusted-detail = { $root } isn't inside a trusted folder, so its language servers don't start

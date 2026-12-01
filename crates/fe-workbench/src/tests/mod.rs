@@ -167,6 +167,7 @@ mod lsp_quit;
 mod lsp_rename_add_ons;
 mod lsp_resolve_retry;
 mod lsp_resolve_retry_pending;
+mod lsp_status_add_ons;
 mod lsp_symlinks;
 mod m3_signoff;
 mod memory_report;

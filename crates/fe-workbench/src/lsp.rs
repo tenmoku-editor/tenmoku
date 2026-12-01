@@ -525,6 +525,8 @@ pub(crate) struct Lsp {
     health: HashMap<ServerId, (ServerHealth, Option<String>)>,
     /// The log tab open for each server name and root.
     log_tabs: HashMap<(String, PathBuf), WeakEntity<fe_gpui::EditorView>>,
+    /// The add-ons whose missing command a toast named, once per session.
+    toasted_add_ons: std::collections::HashSet<String>,
     /// Each server's diagnostics for files it doesn't have open, by the
     /// file's resolved path, as it sent them, until it sends none for the
     /// file, restarts or stops: the Problems panel lists them while no
@@ -821,6 +823,7 @@ impl Lsp {
             messages: HashMap::new(),
             health: HashMap::new(),
             log_tabs: HashMap::new(),
+            toasted_add_ons: Default::default(),
             file_diagnostics: HashMap::new(),
             unopened: Default::default(),
             settings: LspSettings::default(),
@@ -913,6 +916,96 @@ impl Lsp {
     /// server it's placed on.
     pub(crate) fn lead(&self, buffer: BufferId) -> Option<&RouteServer> {
         self.route(buffer).first()
+    }
+
+    /// `lead`, the item for `buffer`'s lead, with each add-on that started
+    /// and then stopped with an error named after its text, in the error
+    /// tone, and the servers' states in its hover list. An add-on that was
+    /// never found shows nothing.
+    fn with_add_ons(
+        &self,
+        buffer: Option<BufferId>,
+        lead: Option<(String, StatusTone, ItemTooltip)>,
+    ) -> Option<(String, StatusTone, ItemTooltip)> {
+        let route = self.route(buffer?);
+        let manager = self.manager.as_ref()?;
+        let mut failed = Vec::new();
+        let mut lines = Vec::new();
+        let mut lead = lead;
+        for (ix, entry) in route.iter().enumerate() {
+            let status = self.entry_status(entry);
+            let state = match status.as_ref() {
+                Some(status) => match status_text(&entry.name, status, None::<&str>) {
+                    Some((text, _)) => text,
+                    None => tr!("workbench-lsp-status-hover-ready").into(),
+                },
+                None => tr!("workbench-lsp-status-hover-unstarted").into(),
+            };
+            lines.push(tr!(
+                "workbench-lsp-status-hover-line",
+                name = &entry.name,
+                state = state
+            ));
+            let Some(status) = status else {
+                continue;
+            };
+            if !(entry.add_on && matches!(status, ServerStatus::Stopped(Some(_)))) {
+                continue;
+            }
+            if lock(manager).missing_add_on(&entry.name, &status).is_some() {
+                // Shown in its log and by one toast, never as status text,
+                // even for a language with no primary.
+                if ix == 0 {
+                    lead = None;
+                }
+            } else {
+                failed.push(
+                    tr!("workbench-lsp-status-add-on-stopped", name = &entry.name).to_string(),
+                );
+            }
+        }
+        if failed.is_empty() && route.len() < 2 {
+            return lead;
+        }
+        let (mut text, tone, tooltip) = match lead {
+            Some(lead) => lead,
+            None if failed.is_empty() => return None,
+            None => (String::new(), StatusTone::Error, ItemTooltip::Log),
+        };
+        let tone = if failed.is_empty() {
+            tone
+        } else {
+            StatusTone::Error
+        };
+        for failure in failed {
+            if !text.is_empty() {
+                text.push_str(" · ");
+            }
+            text.push_str(&failure);
+        }
+        let list = std::iter::once(tr!("workbench-lsp-status-hover-title").to_string())
+            .chain(lines.iter().map(ToString::to_string))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tooltip = match tooltip {
+            ItemTooltip::Log => ItemTooltip::PythonEnv(list),
+            ItemTooltip::PythonEnv(tip) => {
+                ItemTooltip::PythonEnv([tip, list].join(verbatim!("\n")))
+            }
+            ItemTooltip::Untrusted(tip) => {
+                ItemTooltip::Untrusted([tip, list].join(verbatim!("\n")))
+            }
+        };
+        Some((text, tone, tooltip))
+    }
+
+    /// The status of `entry`'s server: its instance's if it's placed, else
+    /// the latest of its name and root, if one ever started.
+    fn entry_status(&self, entry: &RouteServer) -> Option<ServerStatus> {
+        if let Some(id) = entry.placed {
+            return self.servers.get(&id).map(|(_, status)| status.clone());
+        }
+        lock(self.manager.as_ref()?).status_at(&entry.name, &entry.root)
     }
 
     /// The active editor's lead's instance, name and status, if it went to
@@ -2174,6 +2267,22 @@ impl Workbench {
                 if ended || matches!(status, ServerStatus::Starting) {
                     lsp.health.remove(&server);
                 }
+                let missing = lsp
+                    .manager
+                    .as_ref()
+                    .and_then(|manager| lock(manager).missing_add_on(&name, &status));
+                if let Some(package) = missing
+                    && lsp.toasted_add_ons.insert(name.clone())
+                {
+                    toast::show(
+                        cx,
+                        Toast::info(tr!("workbench-lsp-add-on-missing", name = &name)).detail(tr!(
+                            "workbench-lsp-add-on-missing-detail",
+                            package = package
+                        )),
+                    );
+                }
+                let lsp = &mut self.lsp;
                 lsp.servers.insert(server, (name, status));
                 // Whether a rename can be asked of it may have changed.
                 self.forget_find_renames(cx);
@@ -2461,6 +2570,26 @@ impl Workbench {
         self.show_lsp_status(cx);
     }
 
+    /// Gives the active editor's server named `name` `status`, as its events
+    /// would, and updates the item.
+    #[cfg(test)]
+    pub(crate) fn force_named_status(
+        &mut self,
+        name: &str,
+        status: ServerStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let buffer = self
+            .active_editor(cx)
+            .map(|editor| editor.read(cx).model().buffer().id());
+        let server = (self.lsp.route(buffer.expect("an editor")).iter())
+            .find(|entry| entry.name == name)
+            .and_then(|entry| entry.placed)
+            .expect("the server is placed");
+        self.lsp.servers.get_mut(&server).unwrap().1 = status;
+        self.show_lsp_status(cx);
+    }
+
     /// The code actions client of the servers `buffer` is open on, if it's
     /// on any, or of the external sources (plugins) that provide actions
     /// for it: their actions are merged in fe-lsp.
@@ -2483,19 +2612,22 @@ impl Workbench {
         let lsp = &self.lsp;
         // An untrusted folder says so, over a server it stopped.
         let shown = match self.untrusted_root(buffer, cx) {
-            Some((name, root)) => Some(untrusted_status(&name, &root)),
-            None => lsp.server(buffer).and_then(|(server, name, status)| {
-                // What the server says beats where it is in its life: its
-                // message first, then its health, `Ready` included.
-                let said = (lsp.messages.get(&server).cloned())
-                    .or_else(|| health_said(name, lsp.health.get(&server)));
-                let said = said.as_ref();
-                match lsp.python_env(buffer, server) {
-                    Some(env) => Some(python_status(name, &env, status, said)),
-                    None => status_text(name, status, said)
-                        .map(|(text, tone)| (text, tone, ItemTooltip::Log)),
-                }
-            }),
+            Some((name, root)) => lsp.with_add_ons(buffer, Some(untrusted_status(&name, &root))),
+            None => {
+                let lead = lsp.server(buffer).and_then(|(server, name, status)| {
+                    // What the server says beats where it is in its life: its
+                    // message first, then its health, `Ready` included.
+                    let said = (lsp.messages.get(&server).cloned())
+                        .or_else(|| health_said(name, lsp.health.get(&server)));
+                    let said = said.as_ref();
+                    match lsp.python_env(buffer, server) {
+                        Some(env) => Some(python_status(name, &env, status, said)),
+                        None => status_text(name, status, said)
+                            .map(|(text, tone)| (text, tone, ItemTooltip::Log)),
+                    }
+                });
+                lsp.with_add_ons(buffer, lead)
+            }
         };
         if shown == self.lsp.shown {
             return;
@@ -2531,34 +2663,126 @@ impl Workbench {
         Some((name, root))
     }
 
-    /// Restarts the active editor's server, or opens its log in a tab if
-    /// `log`.
+    /// Restarts the active editor's servers, or shows a server's log in a
+    /// tab if `log`: the one server, or a picker of them.
     pub(crate) fn run_server_op(&mut self, log: bool, window: &mut Window, cx: &mut Context<Self>) {
         let buffer = self
             .active_editor(cx)
             .map(|editor| editor.read(cx).model().buffer().id());
-        let lsp = &mut self.lsp;
-        // The folder the server runs in: the window root, or a marker root
-        // outside it.
-        let root = buffer
-            .and_then(|buffer| lsp.documents.get(&buffer)?.root.clone())
-            .or_else(|| lsp.root.clone());
-        let (Some((server, name, status)), Some(root)) = (lsp.server(buffer), root) else {
-            return;
-        };
-        let (name, status) = (name.to_owned(), status.clone());
-        let message = lsp.messages.get(&server).cloned();
-        if !log {
-            return self.restart_server(server, name, root, cx);
+        let lsp = &self.lsp;
+        // The document's configured servers by name and root, the lead
+        // first, each with its instance if it was placed; for a document
+        // with none, the window root's.
+        let mut servers: Vec<(Option<ServerId>, String, PathBuf)> = buffer
+            .map(|buffer| lsp.route(buffer))
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| (entry.placed, entry.name.clone(), entry.root.clone()))
+            .collect();
+        if servers.is_empty() {
+            let root = buffer
+                .and_then(|buffer| lsp.documents.get(&buffer)?.root.clone())
+                .or_else(|| lsp.root.clone());
+            if let (Some((server, name, _)), Some(root)) = (lsp.server(buffer), root) {
+                servers.push((Some(server), name.to_owned(), root));
+            }
         }
+        if !log {
+            for (server, name, root) in servers {
+                self.restart_entry(server, name, root, cx);
+            }
+            return;
+        }
+        match servers.as_slice() {
+            [] => {}
+            [(server, name, root)] => {
+                let (name, root) = (name.clone(), root.clone());
+                self.show_server_log(*server, name, root, window, cx);
+            }
+            _ => self.pick_server_log(servers, window, cx),
+        }
+    }
+
+    /// Shows the log of server `name` at `root`, `server` if it was placed.
+    fn show_server_log(
+        &mut self,
+        server: Option<ServerId>,
+        name: String,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lsp = &self.lsp;
         let Some(manager) = lsp.manager.clone() else {
             return;
         };
-        let status = status_text(&name, &status, message.as_ref())
-            .map_or_else(String::new, |(text, _)| text);
+        let status = server.and_then(|server| {
+            let (_, status) = lsp.servers.get(&server)?;
+            let message = lsp.messages.get(&server);
+            status_text(&name, status, message)
+        });
+        let status = status.map_or_else(String::new, |(text, _)| text);
         let output = lock(&manager).log(&name, &root);
         let text = log_text(&name, &root, &status, &output);
         self.show_log_tab(name, root, &text, window, cx);
+    }
+
+    /// Lists `servers` in a picker, each opening its log.
+    fn pick_server_log(
+        &mut self,
+        servers: Vec<(Option<ServerId>, String, PathBuf)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let states = servers
+            .iter()
+            .map(|(server, name, root)| {
+                let entry = RouteServer {
+                    name: name.clone(),
+                    root: root.clone(),
+                    add_on: false,
+                    placed: *server,
+                };
+                let state = match self.lsp.entry_status(&entry) {
+                    Some(status) => match status_text(name, &status, None::<&str>) {
+                        Some((text, _)) => text,
+                        None => tr!("workbench-lsp-status-hover-ready").into(),
+                    },
+                    None => tr!("workbench-lsp-status-hover-unstarted").into(),
+                };
+                tr!(
+                    "workbench-lsp-status-hover-line",
+                    name = name,
+                    state = state
+                )
+                .to_string()
+            })
+            .collect();
+        let delegate = LogPicker {
+            matches: (0..servers.len()).collect(),
+            states,
+            servers,
+            workbench: cx.entity().downgrade(),
+        };
+        self.dismiss_palette(window, cx);
+        let placeholder = kiln_l10n::text!("workbench-lsp-log-picker-placeholder");
+        let picker =
+            cx.new(|cx| crate::picker::Picker::new(delegate, placeholder, fe_ui::ui_theme(cx), cx));
+        picker.update(cx, |picker, cx| picker.show(window, cx));
+        (self.shell().clone()).update(cx, |shell, cx| {
+            shell.show_modal(LOG_PICKER, picker, window, cx)
+        });
+    }
+
+    /// The log picker showing, if one is.
+    #[cfg(test)]
+    pub(crate) fn log_picker(
+        &self,
+        cx: &App,
+    ) -> Option<gpui::Entity<crate::picker::Picker<LogPicker>>> {
+        let layer = self.shell().read(cx).modals().read(cx);
+        layer.modal().filter(|id| *id == LOG_PICKER)?;
+        layer.modal_view()?.clone().downcast().ok()
     }
 
     /// Shows `text`, the log of server `name` running at `root`, in a
@@ -2627,6 +2851,19 @@ impl Workbench {
         root: PathBuf,
         cx: &mut Context<Self>,
     ) {
+        self.restart_entry(Some(server), name, root, cx);
+    }
+
+    /// As [`restart_server`](Self::restart_server) for a configured server
+    /// by name and root, `server` if it was placed: one never placed (its
+    /// root untrusted, say) is asked of the manager too.
+    fn restart_entry(
+        &mut self,
+        server: Option<ServerId>,
+        name: String,
+        root: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
         let lsp = &mut self.lsp;
         let Some(manager) = lsp.manager.clone() else {
             return;
@@ -2639,7 +2876,9 @@ impl Workbench {
                     .insert(restarted, (name.clone(), ServerStatus::Starting));
                 let documents = lsp.documents.values_mut();
                 for entry in documents.flat_map(|document| &mut document.route) {
-                    if entry.placed == Some(server) {
+                    if (server.is_some() && entry.placed == server)
+                        || (entry.name == name && entry.root == root)
+                    {
                         entry.placed = Some(restarted);
                     }
                 }
@@ -3438,4 +3677,78 @@ impl Workbench {
     pub(crate) fn hover_host(&self) -> &Rc<LspHover> {
         &self.lsp.hover
     }
+}
+
+/// The modal layer's id for the log picker.
+const LOG_PICKER: kiln_shell::ModalId = kiln_shell::ModalId("lsp_log");
+
+/// The picker of a document's servers, whose pick shows a log.
+pub(crate) struct LogPicker {
+    /// Each server's instance if it was placed, name and root.
+    servers: Vec<(Option<ServerId>, String, PathBuf)>,
+    /// Each row's label: its server's name and state.
+    states: Vec<String>,
+    matches: Vec<usize>,
+    workbench: WeakEntity<Workbench>,
+}
+
+#[cfg(test)]
+impl LogPicker {
+    /// The names of the servers listed, in order.
+    pub(crate) fn names(&self) -> Vec<String> {
+        (self.matches.iter())
+            .map(|&row| self.states[row].clone())
+            .collect()
+    }
+}
+
+impl crate::picker::PickerDelegate for LogPicker {
+    fn update_matches(&mut self, query: String, cx: &mut Context<crate::picker::Picker<Self>>) {
+        let query = query.to_lowercase();
+        self.matches = (0..self.servers.len())
+            .filter(|&row| self.servers[row].1.to_lowercase().contains(&query))
+            .collect();
+        cx.notify();
+        let picker = cx.entity();
+        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
+    }
+
+    fn match_count(&self) -> usize {
+        self.matches.len()
+    }
+
+    fn match_id(&self, ix: usize) -> gpui::SharedString {
+        self.states[self.matches[ix]].clone().into()
+    }
+
+    fn render_match(&self, ix: usize, _: bool, _: &App) -> gpui::AnyElement {
+        use gpui::{IntoElement as _, ParentElement as _};
+        gpui::div()
+            .child(self.states[self.matches[ix]].clone())
+            .into_any_element()
+    }
+
+    fn match_label(&self, ix: usize, _: &App) -> gpui::SharedString {
+        self.match_id(ix)
+    }
+
+    fn confirm(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<crate::picker::Picker<Self>>,
+    ) -> bool {
+        let (server, name, root) = self.servers[self.matches[ix]].clone();
+        let workbench = self.workbench.clone();
+        window.defer(cx, move |window, cx| {
+            workbench
+                .update(cx, |workbench, cx| {
+                    workbench.show_server_log(server, name, root, window, cx)
+                })
+                .ok();
+        });
+        true
+    }
+
+    fn dismissed(&mut self, _: &mut Window, _: &mut Context<crate::picker::Picker<Self>>) {}
 }
