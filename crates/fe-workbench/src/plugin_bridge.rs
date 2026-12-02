@@ -1,6 +1,7 @@
 //! What a loaded plugin reaches of the editor: the open buffers, through
-//! fe-plugin's [`BufferAccess`], and the editor's commands, through
-//! kiln-plugin's [`Dispatcher`].
+//! fe-plugin's [`BufferAccess`], a place to open in a window, through its
+//! [`Navigator`], and the editor's commands, through kiln-plugin's
+//! [`Dispatcher`].
 //!
 //! - **Buffer ids.** Each open buffer has one `u64` id, the same in every
 //!   split and window showing it, kept while any of them is open and never
@@ -20,6 +21,11 @@
 //!   once the buffer has moved past the version the plugin named; a
 //!   proposal is shown in an editor of the buffer, the active window's if
 //!   one, for the user to accept or reject.
+//! - **Navigation.** A plugin's `open`, once fe-plugin has admitted it
+//!   ([`fe_plugin::navigation`]), opens in a window of the trusted root it
+//!   is inside, the active one if it is one, which comes to the front with
+//!   the file's tab focused and its range selected, as a jump to a
+//!   definition does: back returns from it.
 //! - **Commands.** A plugin's invocation (actor `Host("<id>")`, source
 //!   `Script`) of an editor command runs on the active editor of the
 //!   active window as a [`RunCommand`]. The editor's registry authorizes it
@@ -52,8 +58,16 @@ use fe_command::{
 };
 use fe_editor::commands::Editor;
 use fe_gpui::{EditorView, commands::RunCommand};
-use fe_plugin::editor::{BufferAccess, BufferText, Proposal};
-use gpui::{AnyWindowHandle, App, Entity, Focusable as _, Global};
+use fe_plugin::{
+    editor::{BufferAccess, BufferText, Proposal},
+    fastedit::editor::language::Position,
+    navigation::{Destination, Navigator},
+};
+use fe_text::Point;
+use gpui::{
+    AnyWindowHandle, App, Context, Entity, Focusable as _, Global, Subscription, Window,
+    WindowHandle,
+};
 use kiln_l10n::{tr, verbatim};
 use kiln_plugin::{
     bindings::Error,
@@ -63,6 +77,7 @@ use kiln_plugin::{
 
 use crate::{
     Workbench,
+    pane::{Pane, Reveal},
     plugin_access::{self, Forward, WorkbenchCommands},
 };
 
@@ -121,6 +136,21 @@ impl Bridge {
             fallback,
             cancelled: Some(cancelled),
         })
+    }
+
+    /// The editors a plugin's `open` reaches, waited for as
+    /// [`Self::buffers`] waits.
+    pub(crate) fn navigator(
+        &self,
+        deadline: CallDeadline,
+        fallback: Duration,
+    ) -> Box<dyn Navigator> {
+        Box::new(Editors(Buffers {
+            bridge: self.clone(),
+            deadline,
+            fallback,
+            cancelled: None,
+        }))
     }
 
     /// Open buffer `buffer` as plugins know it, if it is still at
@@ -633,6 +663,130 @@ impl Buffers {
             None => (self.bridge).on_main_unless(deadline, None, move |_, cx| job(cx)),
         }
     }
+}
+
+/// One plugin's way to the windows' editors, waiting for the main thread as
+/// its buffers do.
+struct Editors(Buffers);
+
+impl Navigator for Editors {
+    fn trusted_roots(&mut self) -> Result<Vec<PathBuf>, Error> {
+        self.0.on_main(|cx| {
+            (crate::plugin_host::open_roots(cx).into_iter())
+                .filter_map(|(root, trusted)| trusted.then_some(root))
+                .collect()
+        })
+    }
+
+    fn open(&mut self, destination: Destination) -> Result<(), Error> {
+        self.0.on_main(move |cx| open(destination, cx))?
+    }
+}
+
+/// Opens `destination` in a window of its root, trusted still: the active
+/// one if it is one.
+fn open(destination: Destination, cx: &mut App) -> Result<(), Error> {
+    let active = cx.active_window().map(|window| window.window_id());
+    let mut windows: Vec<WindowHandle<Workbench>> = (cx.windows().into_iter())
+        .filter_map(|window| window.downcast::<Workbench>())
+        .filter(|window| {
+            window.read(cx).is_ok_and(|workbench| {
+                workbench.root_trusted() && workbench.root() == Some(destination.root.as_path())
+            })
+        })
+        .collect();
+    windows.sort_by_key(|window| Some(window.window_id()) != active);
+    // Its windows closed, or trusted no more, since it was admitted.
+    let gone = || Error::Denied(tr!("workbench-extensions-bridge-window-closed").into());
+    let window = windows.first().ok_or_else(gone)?;
+    (window.update(cx, |workbench, window, cx| {
+        window.activate_window();
+        jump(workbench, &destination, window, cx);
+    }))
+    .map_err(|_| gone())
+}
+
+/// Opens `destination`'s file in `workbench`'s active pane, focused, with its
+/// range selected, recording where the caret was for back to return to.
+fn jump(
+    workbench: &mut Workbench,
+    destination: &Destination,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let Destination {
+        path, start, end, ..
+    } = destination.clone();
+    // A go-to-definition still running would jump away again.
+    workbench.nav_state.goto.next();
+    workbench.push_history(cx);
+    // A range over rows is selected from the file's text, once there is one:
+    // until then, the caret at its start.
+    let last = if start.line == end.line { end } else { start };
+    let reveal = Reveal {
+        row: start.line,
+        columns: start.byte as usize..last.byte as usize,
+        within_row: true,
+    };
+    let pane = workbench.pane().clone();
+    let serial = pane.update(cx, |pane, cx| {
+        pane.open_at(path.clone(), Some(reveal), window, cx);
+        pane.open_serial()
+    });
+    if start.line == end.line || extend(&pane, serial, &path, start, end, cx) {
+        return;
+    }
+    let waiting: Rc<RefCell<Option<Subscription>>> = Rc::default();
+    let held = waiting.clone();
+    let subscription = cx.observe(&pane, move |_, pane, cx| {
+        if extend(&pane, serial, &path, start, end, cx) {
+            held.borrow_mut().take();
+        }
+    });
+    *waiting.borrow_mut() = Some(subscription);
+}
+
+/// Selects all of `start..end`, a range over rows, once open `serial` of
+/// `pane`, of `path`, has revealed its start: in the editor it revealed it
+/// in, whichever pane is active by then. Not if another open in the pane has
+/// superseded it, or the caret has moved since. True once there is nothing
+/// left to wait for.
+fn extend(
+    pane: &Entity<Pane>,
+    serial: u64,
+    path: &Path,
+    start: Position,
+    end: Position,
+    cx: &mut App,
+) -> bool {
+    let pane = pane.read(cx);
+    if pane.open_serial() != serial {
+        return true;
+    }
+    if pane.is_opening(path) {
+        return false;
+    }
+    // None if the read failed, or the file is shown in a viewer.
+    let Some(revealed) = pane.revealed().filter(|revealed| revealed.serial == serial) else {
+        return true;
+    };
+    let editor = (pane.tabs().iter())
+        .filter_map(|tab| tab.editor())
+        .find(|editor| editor.entity_id() == revealed.editor)
+        .cloned();
+    let Some(editor) = editor else {
+        return true;
+    };
+    if editor.read(cx).model().primary_selection() != revealed.selection {
+        return true;
+    }
+    editor.update(cx, |editor, cx| {
+        let text = editor.model().text();
+        let offset = |at: Position| text.point_to_offset(Point::new(at.line, at.byte));
+        let range = offset(start)..offset(end);
+        editor.select_and_reveal(range, cx);
+    });
+    true
 }
 
 impl BufferAccess for Buffers {

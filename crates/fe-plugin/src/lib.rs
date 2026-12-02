@@ -17,8 +17,8 @@
 //! over the current types. [`check`] checks a component against the world of the minor it needs.
 //!
 //! [`HostState`] wraps that state with one `State` per editor slice, each defined in its module
-//! (`editor`, `decorations`, `diagnostics`, `formatting`, `language`, `lsp`, `panels`,
-//! `status`) beside its `Host` impl. A slice whose card has not landed
+//! (`editor`, `decorations`, `diagnostics`, `formatting`, `language`, `lsp`, `navigation`,
+//! `panels`, `status`) beside its `Host` impl. A slice whose card has not landed
 //! answers every call with [`kiln_plugin::bindings::unimplemented`].
 
 pub mod decorations;
@@ -27,6 +27,7 @@ pub mod editor;
 pub mod formatting;
 pub mod language;
 pub mod lsp;
+pub mod navigation;
 pub mod net;
 pub mod panels;
 pub mod status;
@@ -132,6 +133,7 @@ pub struct HostState {
     pub formatting: formatting::State,
     pub language: language::State,
     pub lsp: lsp::State,
+    pub navigation: navigation::State,
     pub panels: panels::State,
     pub status: status::State,
 }
@@ -145,6 +147,7 @@ pub fn add_to_linker(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     fastedit::editor::formatting::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)?;
     fastedit::editor::language::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)?;
     fastedit::editor::lsp::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)?;
+    fastedit::editor::navigation::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)?;
     fastedit::editor::panels::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)?;
     fastedit::editor::status::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)
 }

@@ -1,0 +1,20 @@
+package fastedit:editor@1.1.0;
+
+/// Opening a place in an editor, for a plugin whose rows or commands name places in the code.
+interface navigation {
+    use kiln:extension/types@1.1.0.{error};
+    use language.{location};
+
+    /// Opens `location` in an editor and selects its range, as Go to Definition does.
+    ///
+    /// It works only during a call that delivers a user's act: a panel's `activated` or
+    /// `submitted` event, a command the user ran, or a status item's click; and once per such
+    /// act. At any other time (an event handler, a job, a tick), and for a second `open`, it is
+    /// `denied`.
+    ///
+    /// `location.path` is a guest path. It must name a file inside an open, trusted root, once
+    /// its links are followed, and the plugin needs `fs.read:workspace`; else `denied`. A
+    /// relative path, one with a `.` or `..` part, and a range that ends before it starts are
+    /// `invalid-argument`. A position past its line or the text stops at the end of it.
+    open: func(location: location) -> result<_, error>;
+}

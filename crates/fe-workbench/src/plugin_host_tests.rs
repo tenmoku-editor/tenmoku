@@ -17,7 +17,7 @@ use std::{
 };
 
 use fe_command::{
-    ContextFrame, ContextStack, Invocation, Value,
+    Actor, ContextFrame, ContextStack, Invocation, Source, Value,
     capability::{Capability, Grants},
 };
 use fe_config::SettingsStore;
@@ -33,6 +33,7 @@ use kiln_plugin::{
     grants::{GrantStore, resolve_program},
     limits::CALL_DEADLINE,
     manifest::{ExtensionOrigin, PluginManifest},
+    paths::{self, Rules},
     runner::{Call, Reply},
 };
 
@@ -41,7 +42,10 @@ use super::{
     pending_plugin_grants, plugin_kind, plugin_states, prompt_finished, reevaluate,
     set_plugin_dirs, set_plugins, set_preview, set_workspace_roots, start_ticker, unload_plugin,
 };
-use crate::{Launch, PluginAsk, Workbench};
+use crate::{
+    Launch, PluginAsk, Workbench,
+    plugin_panel::{self, PanelEvent},
+};
 
 /// Registers `acme.tool.hello` (with args), `acme.tool.spin`, which never
 /// returns, and `acme.tool.invoke`.
@@ -55,8 +59,8 @@ const LOOP_FOREVER: &str =
 const TOOL: &str = "acme.tool";
 
 /// A test's plugins: its state, cache and extensions directories.
-struct Plugins {
-    dir: tempfile::TempDir,
+pub(crate) struct Plugins {
+    pub(crate) dir: tempfile::TempDir,
 }
 
 impl Plugins {
@@ -77,7 +81,13 @@ impl Plugins {
 
     /// Plugin `id` at `version`, its component `wat`, asking for
     /// `capabilities`, written to its own extension directory.
-    fn install(&self, id: &str, version: &str, wat: &str, capabilities: &[&str]) -> Found {
+    pub(crate) fn install(
+        &self,
+        id: &str,
+        version: &str,
+        wat: &str,
+        capabilities: &[&str],
+    ) -> Found {
         let dir = self.dir.path().join("extensions").join(id);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("plugin.wasm"), wat).unwrap();
@@ -99,7 +109,7 @@ impl Plugins {
     }
 
     /// Grants plugin `id` at `version` `capabilities`, as Allow would.
-    fn grant(&self, id: &str, version: (u32, u32, u32), capabilities: &[&str]) {
+    pub(crate) fn grant(&self, id: &str, version: (u32, u32, u32), capabilities: &[&str]) {
         self.store()
             .grant(id, version, &grants(capabilities), &[], false)
             .unwrap();
@@ -133,7 +143,7 @@ fn found(dir: &Path) -> Found {
 
 /// The app with the workbench's commands, and the plugin host keeping its
 /// files in a directory of the test's, with the preview on.
-fn start(cx: &mut TestAppContext) -> Plugins {
+pub(crate) fn start(cx: &mut TestAppContext) -> Plugins {
     // Loading runs under the call deadline too: a starved thread can push
     // instantiate and init past the real 100 ms and stop the plugin for good.
     start_with_call_deadline(cx, Duration::from_secs(30))
@@ -183,7 +193,7 @@ fn draw(vcx: &mut VisualTestContext) {
 }
 
 /// Runs until `done`: plugins load and stop on their own threads.
-fn until(cx: &mut TestAppContext, what: &str, done: impl Fn(&App) -> bool) {
+pub(crate) fn until(cx: &mut TestAppContext, what: &str, done: impl Fn(&App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         cx.run_until_parked();
@@ -206,7 +216,7 @@ fn state(id: &str, cx: &App) -> Option<PluginState> {
         .map(|info| info.state)
 }
 
-fn running(id: &'static str) -> impl Fn(&App) -> bool {
+pub(crate) fn running(id: &'static str) -> impl Fn(&App) -> bool {
     move |cx| state(id, cx) == Some(PluginState::Running)
 }
 
@@ -1676,4 +1686,308 @@ fn settings_state_serves_interactive_and_worker_stores_alike() {
     assert_eq!(jobs(&mut host, Some(guest(trusted.path()))), 9);
     assert_eq!(jobs(&mut host, Some(guest(untrusted.path()))), 2);
     assert!(host.get(Some(guest(&trusted.path().join("nope")))).is_err());
+}
+
+/// A plugin, `acme.nav`, whose `panel-handler.on-event` opens the file the
+/// event names, at its start, and whose command `acme.nav.open` opens the
+/// one its args name (without args, no file) at a range that ends before it
+/// starts, which `open` refuses, but only after it has admitted the user's
+/// act. Each logs `opened` or why not.
+pub(crate) const NAVIGATOR: &str = r#"
+(component $C
+  (import "kiln:extension/types@1.0.0" (instance $types
+    (type $range (record (field "start" u64) (field "end" u64)))
+    (export "range" (type (eq $range)))
+    (type $error (variant
+      (case "unimplemented" string)
+      (case "denied" string)
+      (case "not-found" string)
+      (case "invalid-argument" string)
+      (case "conflict" string)
+      (case "failed" string)))
+    (export "error" (type (eq $error)))))
+  (alias export $types "range" (type $range))
+  (alias export $types "error" (type $error))
+
+  (import "kiln:extension/log@1.0.0" (instance $log
+    (type $level (enum "trace" "debug" "info" "warn" "error"))
+    (export "level" (type $level' (eq $level)))
+    (export "log" (func (param "level" $level') (param "message" string)))))
+
+  (import "kiln:extension/commands@1.0.0" (instance $commands
+    (alias outer $C $error (type $error))
+    (type $command (record
+      (field "id" string)
+      (field "title" string)
+      (field "args-schema" (option string))
+      (field "when" (option string))
+      (field "mutates-buffer" bool)))
+    (export "command" (type $command' (eq $command)))
+    (export "register" (func (param "command" $command') (result (result (error $error)))))))
+
+  (import "fastedit:editor/navigation@1.1.0" (instance $navigation
+    (alias outer $C $error (type $error))
+    (type $position (record (field "line" u32) (field "byte" u32)))
+    (export "position" (type $position' (eq $position)))
+    (type $location (record
+      (field "path" string) (field "start" $position') (field "end" $position')))
+    (export "location" (type $location' (eq $location)))
+    (export "open" (func (param "location" $location') (result (result (error $error)))))))
+
+  (import "kiln:extension/events@1.0.0" (instance $events
+    (alias outer $C $range (type $range))
+    (type $buffer-opened (record
+      (field "buffer" u64)
+      (field "version" u64)
+      (field "path" (option string))
+      (field "language" (option string))))
+    (export "buffer-opened" (type $buffer-opened' (eq $buffer-opened)))
+    (type $buffer-changed (record
+      (field "buffer" u64) (field "version" u64) (field "ranges" (list $range))))
+    (export "buffer-changed" (type $buffer-changed' (eq $buffer-changed)))
+    (type $buffer-saved (record
+      (field "buffer" u64) (field "version" u64) (field "path" string)))
+    (export "buffer-saved" (type $buffer-saved' (eq $buffer-saved)))
+    (type $selection-changed (record
+      (field "buffer" u64) (field "version" u64) (field "ranges" (list $range))))
+    (export "selection-changed" (type $selection-changed' (eq $selection-changed)))
+    (type $event (variant
+      (case "buffer-opened" $buffer-opened')
+      (case "buffer-changed" $buffer-changed')
+      (case "buffer-saved" $buffer-saved')
+      (case "buffer-closed" u64)
+      (case "focus-changed" (option u64))
+      (case "selection-changed" $selection-changed')
+      (case "config-reloaded")
+      (case "lagged" u64)))
+    (export "event" (type (eq $event)))))
+  (alias export $events "event" (type $event))
+
+  (core module $libc
+    (memory (export "memory") 1)
+    (global $heap (mut i32) (i32.const 1024))
+    (func (export "realloc") (param i32 i32) (param $align i32) (param $size i32) (result i32)
+      (local $p i32)
+      (local.set $p
+        (i32.and
+          (i32.add (global.get $heap) (i32.sub (local.get $align) (i32.const 1)))
+          (i32.sub (i32.const 0) (local.get $align))))
+      (global.set $heap (i32.add (local.get $p) (local.get $size)))
+      (local.get $p)))
+  (core instance $libc (instantiate $libc))
+  (alias core export $libc "memory" (core memory $memory))
+  (alias core export $libc "realloc" (core func $realloc))
+
+  (alias export $log "log" (func $log-log))
+  (alias export $commands "register" (func $commands-register))
+  (alias export $navigation "open" (func $navigation-open))
+  (core func $log (canon lower (func $log-log) (memory $memory)))
+  (core func $register (canon lower (func $commands-register) (memory $memory) (realloc $realloc)))
+  (core func $open (canon lower (func $navigation-open) (memory $memory) (realloc $realloc)))
+  (core instance $host
+    (export "log" (func $log))
+    (export "register" (func $register))
+    (export "open" (func $open)))
+
+  (core module $main
+    (import "libc" "memory" (memory 1))
+    (import "host" "log" (func $log (param i32 i32 i32)))
+    (import "host" "register" (func $register (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+    (import "host" "open" (func $open (param i32 i32 i32 i32 i32 i32 i32)))
+
+    (data (i32.const 256) "acme.nav.open")
+    (data (i32.const 272) "Open")
+    (data (i32.const 288) "{\"type\":\"object\"}")
+    (data (i32.const 320) "opened")
+
+    ;; Opens the file at the path, from byte `start` of its first line to its
+    ;; start, and logs `opened`, or why not.
+    (func $go (param $path i32) (param $len i32) (param $start i32)
+      (call $open (local.get $path) (local.get $len)
+        (i32.const 0) (local.get $start) (i32.const 0) (i32.const 0) (i32.const 64))
+      (if (i32.load8_u (i32.const 64))
+        (then (call $log (i32.const 2) (i32.load (i32.const 72)) (i32.load (i32.const 76))))
+        (else (call $log (i32.const 2) (i32.const 320) (i32.const 6)))))
+
+    (func (export "init") (result i32)
+      (call $register
+        (i32.const 256) (i32.const 13) (i32.const 272) (i32.const 4)
+        (i32.const 1) (i32.const 288) (i32.const 17)
+        (i32.const 0) (i32.const 0) (i32.const 0)
+        (i32.const 0) (i32.const 64))
+      (i32.const 64))
+    (func (export "shutdown"))
+    ;; The args are `{"p":"<path>"}`, or `{}`, taken whole as the path.
+    (func (export "run-command") (param i32 i32) (param $args i32) (param $args-len i32) (result i32)
+      (if (i32.lt_u (local.get $args-len) (i32.const 8))
+        (then (call $go (local.get $args) (local.get $args-len) (i32.const 1)))
+        (else (call $go
+          (i32.add (local.get $args) (i32.const 6))
+          (i32.sub (local.get $args-len) (i32.const 8))
+          (i32.const 1))))
+      (i32.store8 (i32.const 0) (i32.const 0))
+      (i32.const 0))
+    (func (export "handle-events") (param i32 i32))
+    ;; The panel's name, the event's case and its payload, flat: the cases sent
+    ;; here all start with a string, taken as the path.
+    (func (export "on-event")
+      (param i32 i32 i32) (param $path i32) (param $len i32) (param i32 i32 i32 i32)
+      (call $go (local.get $path) (local.get $len) (i32.const 0))))
+  (core instance $main (instantiate $main
+    (with "libc" (instance $libc))
+    (with "host" (instance $host))))
+
+  (func (export "init") (result (result (error $error)))
+    (canon lift (core func $main "init") (memory $memory)))
+  (func (export "shutdown")
+    (canon lift (core func $main "shutdown")))
+
+  (func $run-command (param "id" string) (param "args" string) (result (result (error $error)))
+    (canon lift (core func $main "run-command") (memory $memory) (realloc $realloc)))
+  (instance $command-handler (export "run-command" (func $run-command)))
+  (export "kiln:extension/command-handler@1.0.0" (instance $command-handler))
+
+  (func $handle-events (param "events" (list $event))
+    (canon lift (core func $main "handle-events") (memory $memory) (realloc $realloc)))
+  (instance $event-handler (export "handle-events" (func $handle-events)))
+  (export "kiln:extension/event-handler@1.0.0" (instance $event-handler))
+
+  (type $key-event' (record
+    (field "key" string)
+    (field "shift" bool)
+    (field "ctrl" bool)
+    (field "alt" bool)
+    (field "secondary" bool)))
+  (export $key-event "key-event" (type $key-event'))
+  (type $panel-event' (variant
+    (case "activated" string)
+    (case "toggled" (tuple string bool))
+    (case "input" (tuple string string))
+    (case "submitted" (tuple string string))
+    (case "selected" (tuple string (list string)))
+    (case "expanded" (tuple string bool))
+    (case "shown")
+    (case "hidden")
+    (case "key" $key-event)
+    (case "tick" u32)))
+  (export $panel-event "panel-event" (type $panel-event'))
+  (func $on-event (param "panel" string) (param "event" $panel-event)
+    (canon lift (core func $main "on-event") (memory $memory) (realloc $realloc)))
+  (instance $panel-handler (export "on-event" (func $on-event)))
+  (export "fastedit:editor/panel-handler@1.1.0" (instance $panel-handler)))
+"#;
+
+/// The plugin [`NAVIGATOR`]'s id.
+pub(crate) const NAV: &str = "acme.nav";
+
+/// What [`NAVIGATOR`] logs next, once `act` has had it called.
+pub(crate) fn answered(
+    vcx: &mut VisualTestContext,
+    act: impl FnOnce(&mut VisualTestContext),
+) -> String {
+    let before = logged(vcx).len();
+    act(vcx);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        vcx.run_until_parked();
+        if let Some(line) = logged(vcx).get(before) {
+            return line.rsplit(": ").next().unwrap().to_owned();
+        }
+        assert!(Instant::now() < deadline, "the plugin logged nothing");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[gpui::test]
+fn only_a_users_act_lets_a_plugin_open_a_file(cx: &mut TestAppContext) {
+    const CAPABILITIES: &[&str] = &["commands", "fs.read:workspace"];
+    const REFUSED: &str = "open needs a user action";
+    // What the command's `open` is refused for once its act is admitted. Its
+    // call runs on the test's thread, as the test's background tasks do, so
+    // it can't wait for the main thread to open anything.
+    const ADMITTED: &str = "the range ends before it starts";
+    let plugins = start(cx);
+    let root = plugins.dir.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    let files: Vec<PathBuf> = (0..4).map(|n| root.join(format!("{n}.txt"))).collect();
+    for file in &files {
+        fs::write(file, "text\n").unwrap();
+    }
+    let launch = Launch {
+        root: Some(root),
+        file: None,
+    };
+    let (workbench, vcx) = cx.add_window_view(move |window, cx| {
+        let theme = EditorTheme::default_dark(cx);
+        Workbench::new(launch, theme, EditorSettings::default(), window, cx)
+    });
+    vcx.update(|window, cx| {
+        window.activate_window();
+        window.focus(&workbench.focus_handle(cx), cx);
+        workbench.update(cx, |workbench, cx| workbench.set_root_trust(true, cx));
+    });
+    draw(vcx);
+    plugins.grant(NAV, (1, 0, 0), CAPABILITIES);
+    let navigator = plugins.install(NAV, "1.0.0", NAVIGATOR, CAPABILITIES);
+    vcx.update(|_, cx| set_plugins(cx, vec![navigator]));
+    until(vcx, "the plugin to run", running(NAV));
+
+    let guest = |file: &Path| paths::to_guest(file.to_str().unwrap(), Rules::HOST).unwrap();
+    let opened = |vcx: &mut VisualTestContext| {
+        draw(vcx);
+        workbench.read_with(vcx, |workbench, cx| {
+            let editor = workbench.active_editor(cx)?;
+            editor.read(cx).model().path().map(Path::to_owned)
+        })
+    };
+    let command = |vcx: &mut VisualTestContext, actor: Actor, source: Source, file: &Path| {
+        let invocation = Invocation::new("acme.nav.open".parse().unwrap())
+            .args(serde_json::json!({ "p": guest(file) }))
+            .actor(actor)
+            .source(source);
+        answered(vcx, |vcx| {
+            vcx.update(|window, cx| {
+                window.dispatch_action(RunCommand(invocation).boxed_clone(), cx)
+            });
+        })
+    };
+    let event = |vcx: &mut VisualTestContext, event: PanelEvent| {
+        answered(vcx, |_| {
+            plugin_panel::events().push(NAV, "acme.nav.panel", event);
+        })
+    };
+
+    // Another's run of the command, and the plugin's own but not a click,
+    // are no user's act.
+    let agent = Actor::Ai {
+        agent: "agent".into(),
+        session: "1".into(),
+    };
+    for (actor, source) in [
+        (agent, Source::Script),
+        (Actor::Host(NAV.into()), Source::Script),
+    ] {
+        assert_eq!(command(vcx, actor, source, &files[0]), REFUSED);
+    }
+    // The user's run is one, and a click on the plugin's status item.
+    let clicked = Actor::Host(NAV.into());
+    for (actor, source) in [(Actor::User, Source::Palette), (clicked, Source::Mouse)] {
+        assert_eq!(command(vcx, actor, source, &files[0]), ADMITTED);
+    }
+    assert_eq!(opened(vcx), None);
+    // A panel's `activated` and `submitted` open the file.
+    let activated = PanelEvent::Activated(guest(&files[2]));
+    assert_eq!(event(vcx, activated), "opened");
+    assert_eq!(opened(vcx).as_ref(), Some(&files[2]));
+    let submitted = PanelEvent::Submitted(guest(&files[3]), String::new());
+    assert_eq!(event(vcx, submitted), "opened");
+    assert_eq!(opened(vcx).as_ref(), Some(&files[3]));
+    // No other event does, those after an act's among them.
+    for other in [
+        PanelEvent::Toggled(guest(&files[0]), true),
+        PanelEvent::Input(guest(&files[0]), String::new()),
+    ] {
+        assert_eq!(event(vcx, other), REFUSED);
+    }
+    assert_eq!(opened(vcx).as_ref(), Some(&files[3]));
 }

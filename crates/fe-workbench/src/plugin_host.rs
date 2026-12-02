@@ -77,10 +77,11 @@ use std::{
 };
 
 use fe_command::{
-    CommandId, CommandMeta, ContextPredicate, DispatchError, Invocation, Value,
+    Actor, CommandId, CommandMeta, ContextPredicate, DispatchError, Invocation, Source, Value,
     capability::Capability,
 };
 use fe_plugin::fastedit::editor::language;
+use fe_plugin::navigation::UserAct;
 use fe_plugin::net::FeNet;
 use fe_plugin::panels::RunTicket;
 use futures::{
@@ -470,6 +471,17 @@ pub fn reevaluate(cx: &mut App) {
 /// registry refuses one. A call that unloads the plugin stops it, with its
 /// diagnostic.
 pub(crate) fn dispatch(run: &fe_gpui::commands::RunCommand, cx: &mut App) -> bool {
+    dispatch_sharing(run, None, cx)
+}
+
+/// [`dispatch`], of a command run by a user's act that also reaches the
+/// plugin another way (a panel button's press, as `activated`): both calls
+/// share `shared`, which opens one place between them.
+pub(crate) fn dispatch_sharing(
+    run: &fe_gpui::commands::RunCommand,
+    shared: Option<UserAct>,
+    cx: &mut App,
+) -> bool {
     let Some(host) = cx.try_global::<PluginHost>() else {
         return false;
     };
@@ -502,10 +514,15 @@ pub(crate) fn dispatch(run: &fe_gpui::commands::RunCommand, cx: &mut App) -> boo
         false => args.to_string(),
     };
     let ticket = plugin_panel::views().user_run(&id, command.id().as_str(), &handed);
+    // And, if it is a user's act, open one place (`navigation.open`).
+    let act = users_act(&run.0, &id).then(|| shared.unwrap_or_default());
     let window = kiln::platform::command_actions::dispatch_window(cx).or(cx.active_window());
-    let run_ticket = ticket.ticket();
+    let this_run = ThisRun {
+        ticket: ticket.ticket(),
+        act,
+    };
     let ran = cx.background_spawn(async move {
-        let ran = UserRunTicket::during(run_ticket, || command.run(&args));
+        let ran = UserRunGuard::during(this_run, || command.run(&args));
         let stopped = match lock(&plugin).state() {
             kiln_plugin::runner::PluginState::Unloaded(diagnostic) => Some(diagnostic.clone()),
             kiln_plugin::runner::PluginState::Running => None,
@@ -533,34 +550,53 @@ pub(crate) fn dispatch(run: &fe_gpui::commands::RunCommand, cx: &mut App) -> boo
     true
 }
 
-// The ticket of the user's run of a plugin command this thread is running
-// (`dispatch`), for `HostedPlugin::call` to hand the plugin's thread with
-// that run's `run-command` call: kiln's `PluginCommand::run` makes the
-// call, and has no room for it.
-thread_local! {
-    static USER_RUN: Cell<Option<RunTicket>> = const { Cell::new(None) };
+/// Whether running `invocation`, of one of plugin `plugin`'s commands, is a
+/// user's act: the user ran it, or clicked the plugin's own status item,
+/// which runs as the plugin, from the mouse.
+fn users_act(invocation: &Invocation, plugin: &str) -> bool {
+    match &invocation.actor {
+        Actor::User => true,
+        Actor::Host(actor) => actor == plugin && invocation.source == Source::Mouse,
+        Actor::Ai { .. } | Actor::Lsp | Actor::Format => false,
+    }
 }
 
-/// [`USER_RUN`] while a user's run is being made.
-struct UserRunTicket;
+/// A run of a plugin's command that [`dispatch`] makes.
+pub(crate) struct ThisRun {
+    /// Its `panels.reveal` ticket.
+    ticket: RunTicket,
+    /// The user's act it delivers, if it is one ([`users_act`]).
+    act: Option<UserAct>,
+}
 
-impl UserRunTicket {
-    /// Runs `run` with `ticket` as this thread's user run: the first
-    /// `run-command` call it makes takes it, and nothing after it.
-    fn during<R>(ticket: RunTicket, run: impl FnOnce() -> R) -> R {
-        USER_RUN.set(Some(ticket));
-        let _cleared = UserRunTicket;
+// The run of a plugin command this thread is making (`dispatch`), for
+// `HostedPlugin::call` to hand the plugin's thread with that run's
+// `run-command` call: kiln's `PluginCommand::run` makes the call, and has
+// no room for it.
+thread_local! {
+    static USER_RUN: Cell<Option<ThisRun>> = const { Cell::new(None) };
+}
+
+/// [`USER_RUN`] while a run is being made.
+struct UserRunGuard;
+
+impl UserRunGuard {
+    /// Runs `run` with `this` as this thread's run: the first `run-command`
+    /// call it makes takes it, and nothing after it.
+    fn during<R>(this: ThisRun, run: impl FnOnce() -> R) -> R {
+        USER_RUN.set(Some(this));
+        let _cleared = UserRunGuard;
         run()
     }
 
-    /// The ticket of the user's run this thread is making, if it is
-    /// making one and no call took it yet.
-    fn take() -> Option<RunTicket> {
+    /// The run this thread is making, if it is making one and no call took
+    /// it yet.
+    fn take() -> Option<ThisRun> {
         USER_RUN.take()
     }
 }
 
-impl Drop for UserRunTicket {
+impl Drop for UserRunGuard {
     fn drop(&mut self) {
         USER_RUN.set(None);
     }
@@ -2414,6 +2450,11 @@ impl LoadContext {
             diagnostics: self.paint.diagnostics(id, grants, checked),
             formatting: formatters,
             language,
+            navigation: fe_plugin::navigation::State::new(
+                grants,
+                self.bridge
+                    .navigator(deadline.clone(), limits.call_deadline),
+            ),
             status: self.paint.status(id, grants),
             panels: {
                 let declared: Vec<String> = (artifact.manifest.panels.iter())
@@ -2569,6 +2610,8 @@ impl LoadContext {
                     .unwrap_or_default(),
                 formatting: fe_plugin::formatting::State::default(),
                 language: fe_plugin::language::State::default(),
+                // A job delivers no user's act: it opens nothing.
+                navigation: fe_plugin::navigation::State::worker(&grants),
                 // A job may fill the load's panels as it works.
                 panels: (shared.panels.as_ref())
                     .map(fe_plugin::panels::State::worker)
@@ -3085,9 +3128,9 @@ struct Channel {
 
 /// What a plugin's thread is handed.
 pub(crate) enum Work {
-    /// A call, whose reply it sends back, with the ticket of the user's
-    /// run it makes, if it is one ([`dispatch`]).
-    Call(Call, Option<RunTicket>),
+    /// A call, whose reply it sends back, with the run of a command it
+    /// makes, if it is one [`dispatch`] makes.
+    Call(Call, Option<ThisRun>),
     /// Events wait in its inbox.
     Events,
     /// Its jobs' ends wait for delivery to `job-finished`.
@@ -3303,15 +3346,15 @@ impl HostedPlugin {
     /// Runs `call` on the plugin's thread. One that fails unloads it first,
     /// and tells the host it stopped ([`Inbox::stop`]).
     fn call(&mut self, call: Call) -> Result<Reply, CallError> {
-        // The user's run this thread makes, if this is its call.
-        let ticket = match &call {
-            Call::RunCommand { .. } => UserRunTicket::take(),
+        // The run this thread makes, if this is its call.
+        let this_run = match &call {
+            Call::RunCommand { .. } => UserRunGuard::take(),
             Call::HandleEvents(_) => None,
         };
         let Some(channel) = &self.channel else {
             return Err(CallError::Unloaded);
         };
-        let replied = match channel.calls.send(Work::Call(call, ticket)) {
+        let replied = match channel.calls.send(Work::Call(call, this_run)) {
             Ok(()) => channel.replies.recv().ok(),
             Err(_) => None,
         };
@@ -3467,7 +3510,7 @@ impl Drop for HostedPlugin {
 /// notes that the store entered an import, for a worker's slice.
 fn linker(engine: &PluginEngine, runs_jobs: bool) -> wasmtime::Result<Linker<Data>> {
     use fe_plugin::fastedit::editor::{
-        buffer, decorations, diagnostics, formatting, language, lsp, panels, status,
+        buffer, decorations, diagnostics, formatting, language, lsp, navigation, panels, status,
     };
     let mut linker = Linker::<Data>::new(engine.engine());
     wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
@@ -3492,6 +3535,7 @@ fn linker(engine: &PluginEngine, runs_jobs: bool) -> wasmtime::Result<Linker<Dat
     formatting::add_to_linker::<_, HasSelf<fe_plugin::HostState>>(&mut linker, imported)?;
     language::add_to_linker::<_, HasSelf<fe_plugin::HostState>>(&mut linker, imported)?;
     lsp::add_to_linker::<_, HasSelf<fe_plugin::HostState>>(&mut linker, imported)?;
+    navigation::add_to_linker::<_, HasSelf<fe_plugin::HostState>>(&mut linker, imported)?;
     // The panels the docks draw, which a panel polls: nothing to repaint.
     panels::add_to_linker::<_, HasSelf<fe_plugin::HostState>>(&mut linker, imported)?;
     status::add_to_linker::<_, HasSelf<fe_plugin::HostState>>(&mut linker, |data| {
@@ -3887,8 +3931,8 @@ impl Guest {
                 },
             };
             match work {
-                Work::Call(call, ticket) => {
-                    let reply = self.call(&exports, call, ticket);
+                Work::Call(call, this_run) => {
+                    let reply = self.call(&exports, call, this_run);
                     let failed = reply.is_err();
                     if replies.send(reply).is_err() || failed {
                         return;
@@ -3952,16 +3996,22 @@ impl Guest {
         &mut self,
         exports: &Exports,
         call: Call,
-        ticket: Option<RunTicket>,
+        this_run: Option<ThisRun>,
     ) -> Result<Reply, Diagnostic> {
-        // The one call that may reveal a panel: the user's run of this
-        // command, handed the ticket the host took for it ([`dispatch`]).
+        // The one call that may reveal a panel: the run of this command,
+        // handed the ticket the host took for it ([`dispatch`]). If it is a
+        // user's act, it may open a place too.
         let command = match &call {
             Call::RunCommand { id, args } => Some((id.clone(), args.clone())),
             Call::HandleEvents(_) => None,
         };
         if let Some((id, args)) = &command {
-            (self.store.data_mut().host.panels).begin_command(ticket, id, args);
+            let host = &mut self.store.data_mut().host;
+            let ticket = this_run.as_ref().map(|run| run.ticket);
+            host.panels.begin_command(ticket, id, args);
+            if let Some(act) = this_run.as_ref().and_then(|run| run.act.as_ref()) {
+                host.navigation.begin_user_action(act);
+            }
         }
         let replied = self.guarded(async |store| match call {
             Call::RunCommand { id, args } => exports
@@ -3976,7 +4026,9 @@ impl Guest {
                 .map(|()| Reply::HandleEvents),
         });
         if command.is_some() {
-            self.store.data_mut().host.panels.end_command();
+            let host = &mut self.store.data_mut().host;
+            host.panels.end_command();
+            host.navigation.end_user_action();
         }
         replied
     }
@@ -4140,8 +4192,8 @@ impl Guest {
         let Some(on_event) = &exports.on_event else {
             return Ok(false);
         };
-        let queued = plugin_panel::events().take(&self.id, DELIVERED_PER_BATCH);
-        for QueuedEvent { panel, event } in queued {
+        let queued = plugin_panel::events().take_acting(&self.id, DELIVERED_PER_BATCH);
+        for (QueuedEvent { panel, event }, act) in queued {
             // A tick's runtime hears when its call is back, however it
             // ended: until then the panel's next tick is dropped, so ticks
             // never overlap. One past its deadline unloads the plugin, as
@@ -4152,12 +4204,24 @@ impl Guest {
             if tick.is_some() && !plugin_panel::events().tick_is_current(&self.id, &panel) {
                 continue;
             }
+            // A row or button the user opened, or text they submitted: the
+            // call may open one place (`navigation.open`), unless the act's
+            // other call, a button's command, has.
+            if matches!(event, PanelEvent::Activated(_) | PanelEvent::Submitted(..)) {
+                let act = act.unwrap_or_default();
+                self.store
+                    .data_mut()
+                    .host
+                    .navigation
+                    .begin_user_action(&act);
+            }
             let event = WirePanelEvent::from(event);
             let delivered = self.guarded(async |store| {
                 on_event
                     .call_async(store, (panel.clone(), event.clone()))
                     .await
             });
+            self.store.data_mut().host.navigation.end_user_action();
             if let Some(tick) = tick {
                 plugin_panel::events().delivered(&self.id, &panel, &tick);
             }
@@ -4404,7 +4468,7 @@ mod plugin_host_paint_tests;
 
 #[cfg(test)]
 #[path = "plugin_host_tests.rs"]
-mod plugin_host_tests;
+pub(crate) mod plugin_host_tests;
 
 #[cfg(test)]
 #[path = "plugin_bindings_tests.rs"]

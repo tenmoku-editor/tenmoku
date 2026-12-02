@@ -78,6 +78,7 @@ use std::time::{Duration, Instant};
 use fe_command::Invocation;
 use fe_gpui::commands::RunCommand;
 use fe_plugin::fastedit::editor::panels::{Node, NodeKind};
+use fe_plugin::navigation::UserAct;
 pub(crate) use fe_plugin::panels::{
     Delivery, KeyEvent, MIN_UPDATE_INTERVAL, PanelRuntime, PanelState, PanelViews, Skipped, Tone,
     View,
@@ -183,7 +184,9 @@ pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct Queue {
-    events: VecDeque<QueuedEvent>,
+    /// Each with the user's act it delivers, if another call delivers it too
+    /// ([`PanelEvents::push_acting`]).
+    events: VecDeque<(QueuedEvent, Option<UserAct>)>,
     dropped: u64,
     waker: Option<Waker>,
     /// The load's realtime panels: their ticks in the plugin.
@@ -205,23 +208,27 @@ impl Queue {
     }
 
     /// Queues `event`, dropping the oldest if full; whether it did.
-    fn enqueue(&mut self, panel: &str, event: PanelEvent) -> bool {
+    fn enqueue(&mut self, panel: &str, event: PanelEvent, act: Option<UserAct>) -> bool {
         let dropped = self.events.len() >= MAX_QUEUED_EVENTS;
         if dropped {
             // A tick dropped never reaches the plugin: the next may go.
-            if let Some(QueuedEvent {
-                panel,
-                event: PanelEvent::Tick(_),
-            }) = self.events.pop_front()
+            if let Some((
+                QueuedEvent {
+                    panel,
+                    event: PanelEvent::Tick(_),
+                },
+                _,
+            )) = self.events.pop_front()
             {
                 self.release_tick(&panel);
             }
             self.dropped += 1;
         }
-        self.events.push_back(QueuedEvent {
+        let queued = QueuedEvent {
             panel: panel.to_owned(),
             event,
-        });
+        };
+        self.events.push_back((queued, act));
         dropped
     }
 }
@@ -258,10 +265,22 @@ impl PanelEvents {
     /// Queues `event` of plugin `plugin`'s panel `panel`. Whether that
     /// dropped the oldest queued event, the queue being full.
     pub fn push(&self, plugin: &str, panel: &str, event: PanelEvent) -> bool {
+        self.push_acting(plugin, panel, event, None)
+    }
+
+    /// [`push`](Self::push), of an event of a user's act that reaches the
+    /// plugin another way too: `act`, which both calls share.
+    pub(crate) fn push_acting(
+        &self,
+        plugin: &str,
+        panel: &str,
+        event: PanelEvent,
+        act: Option<UserAct>,
+    ) -> bool {
         let (dropped, waker) = {
             let mut shared = self.lock();
             let queue = shared.entry(plugin.to_owned()).or_default();
-            (queue.enqueue(panel, event), queue.waker.clone())
+            (queue.enqueue(panel, event, act), queue.waker.clone())
         };
         // Outside the lock: a waker may take the events at once.
         if let Some(waker) = waker {
@@ -302,6 +321,18 @@ impl PanelEvents {
     /// Takes up to `max` of plugin `plugin`'s events, oldest first, for the
     /// host to deliver.
     pub fn take(&self, plugin: &str, max: usize) -> Vec<QueuedEvent> {
+        (self.take_acting(plugin, max).into_iter())
+            .map(|(queued, _)| queued)
+            .collect()
+    }
+
+    /// [`take`](Self::take), each with the act it was queued with
+    /// ([`push_acting`](Self::push_acting)).
+    pub(crate) fn take_acting(
+        &self,
+        plugin: &str,
+        max: usize,
+    ) -> Vec<(QueuedEvent, Option<UserAct>)> {
         let mut shared = self.lock();
         let Some(queue) = shared.get_mut(plugin) else {
             return Vec::new();
@@ -367,7 +398,7 @@ impl PanelEvents {
             }
             // Noted before the host can take it.
             queue.in_flight.insert(panel.to_owned(), session);
-            queue.enqueue(panel, PanelEvent::Tick(ms));
+            queue.enqueue(panel, PanelEvent::Tick(ms), None);
             queue.waker.clone()
         };
         if let Some(waker) = waker {
@@ -405,7 +436,7 @@ impl PanelEvents {
             return;
         }
         let before = queue.events.len();
-        (queue.events).retain(|queued| {
+        (queue.events).retain(|(queued, _)| {
             !(queued.panel == panel && matches!(queued.event, PanelEvent::Tick(_)))
         });
         if queue.events.len() != before {
@@ -1106,7 +1137,12 @@ impl PluginPanel {
 
     /// Queues `event` for the plugin.
     fn send(&self, event: PanelEvent) {
-        if self.events.push(&self.plugin, &self.panel, event) {
+        self.send_acting(event, None);
+    }
+
+    /// [`Self::send`], of an event of `act` ([`PanelEvents::push_acting`]).
+    fn send_acting(&self, event: PanelEvent, act: Option<UserAct>) {
+        if (self.events).push_acting(&self.plugin, &self.panel, event, act) {
             log::debug!(
                 "plugin {}: panel events dropped, {} so far",
                 self.plugin,
@@ -1538,9 +1574,11 @@ impl PluginPanel {
     }
 
     /// The button `id` was pressed: tells the plugin, and runs its command
-    /// if it is one of the plugin's own, as the palette would.
+    /// if it is one of the plugin's own, as the palette would. The one press
+    /// opens one place between the two calls (`navigation.open`).
     fn press(&mut self, id: &str, command: Option<String>, cx: &mut Context<Self>) {
-        self.send(PanelEvent::Activated(id.to_owned()));
+        let act = UserAct::default();
+        self.send_acting(PanelEvent::Activated(id.to_owned()), Some(act.clone()));
         let Some(command) = command else {
             return;
         };
@@ -1563,7 +1601,7 @@ impl PluginPanel {
             );
             return;
         }
-        plugin_host::dispatch(&RunCommand(invocation), cx);
+        plugin_host::dispatch_sharing(&RunCommand(invocation), Some(act), cx);
     }
 
     /// The toggle `id` was switched to `on`.

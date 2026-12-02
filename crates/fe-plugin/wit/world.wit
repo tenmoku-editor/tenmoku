@@ -15,6 +15,7 @@ world editor-extension {
     import formatting;
     import language;
     import lsp;
+    import navigation;
     import panels;
     import status;
 }

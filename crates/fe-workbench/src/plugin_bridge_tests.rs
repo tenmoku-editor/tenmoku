@@ -19,6 +19,10 @@ use fe_command::{
 };
 use fe_editor::EditorModel;
 use fe_gpui::{DiffView, EditorSettings, EditorTheme, EditorView};
+use fe_plugin::{
+    fastedit::editor::language::{Location, Position},
+    navigation::{self, Destination},
+};
 use gpui::{AppContext as _, Entity, Focusable as _, TestAppContext, WindowHandle};
 use kiln::core::{
     ApiVersion,
@@ -26,8 +30,10 @@ use kiln::core::{
 };
 use kiln_plugin::{
     bindings::Error,
+    commands::CommandHost,
     grants::GrantStore,
     manifest::{ExtensionOrigin, PluginManifest},
+    paths::{self, Rules},
     runner::{Call, Reply},
 };
 
@@ -644,4 +650,186 @@ fn a_program_run_leaves_the_call_its_time_on_the_buffers(cx: &mut TestAppContext
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(call.join().unwrap().as_deref(), Some("alpha\n"));
+}
+
+/// A workbench on the trusted root `root`, active and drawn.
+fn trusted_window(cx: &mut TestAppContext, root: &Path) -> WindowHandle<Workbench> {
+    let launch = Launch {
+        root: Some(root.to_owned()),
+        file: None,
+    };
+    let window = cx.add_window(move |window, cx| {
+        let theme = EditorTheme::default_dark(cx);
+        Workbench::new(launch, theme, EditorSettings::default(), window, cx)
+    });
+    window
+        .update(cx, |workbench, window, cx| {
+            window.activate_window();
+            window.focus(&workbench.focus_handle(cx), cx);
+            workbench.set_root_trust(true, cx);
+        })
+        .unwrap();
+    draw(cx, window);
+    window
+}
+
+/// A user's act in a plugin granted `fs.read:workspace`, on a thread of its
+/// own: opens `path` at `start..end`, the main thread served meanwhile.
+fn navigate(
+    cx: &mut TestAppContext,
+    bridge: &Bridge,
+    path: &Path,
+    start: (u32, u32),
+    end: (u32, u32),
+) -> Result<(), Error> {
+    let grants: Grants = [Capability::parse("fs.read:workspace").unwrap()]
+        .into_iter()
+        .collect();
+    let navigator = bridge.navigator(CallDeadline::default(), Duration::from_secs(30));
+    let mut state = navigation::State::new(&grants, navigator);
+    let position = |(line, byte)| Position { line, byte };
+    let location = Location {
+        path: paths::to_guest(path.to_str().unwrap(), Rules::HOST).unwrap(),
+        start: position(start),
+        end: position(end),
+    };
+    let thread = std::thread::spawn(move || {
+        state.begin_user_action(&navigation::UserAct::default());
+        state.open(&location)
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !thread.is_finished() {
+        assert!(Instant::now() < deadline, "open didn't return");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    thread.join().unwrap()
+}
+
+/// The path of `window`'s active editor, what it has selected, and whether it
+/// has the focus.
+fn shown(cx: &mut TestAppContext, window: WindowHandle<Workbench>) -> (PathBuf, String, bool) {
+    draw(cx, window);
+    window
+        .update(cx, |workbench, window, cx| {
+            let editor = workbench.active_editor(cx).unwrap().clone();
+            let focused = editor.focus_handle(cx).is_focused(window);
+            let model = editor.read(cx).model();
+            let range = model.primary_selection().range.clone();
+            let selected = model.buffer().text().to_string()[range].to_owned();
+            (model.path().unwrap().to_owned(), selected, focused)
+        })
+        .unwrap()
+}
+
+#[gpui::test]
+fn bridge_open_focuses_the_tab(cx: &mut TestAppContext) {
+    let dir = start(cx, "alpha\n", false);
+    let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+    for (root, name, text) in [
+        (&one, "a.txt", "alpha beta\n"),
+        (&two, "b.txt", "gamma delta\nepsilon zeta\n"),
+        (&two, "c.txt", "eta theta\niota\n"),
+    ] {
+        fs::create_dir_all(root).unwrap();
+        fs::write(root.join(name), text).unwrap();
+    }
+    let (bridge, jobs) = Bridge::new();
+    let policy = CommandHost::new([], bridge.dispatcher());
+    cx.update(|cx| serve(jobs, &policy, cx));
+    let behind = trusted_window(cx, &two);
+    let front = trusted_window(cx, &one);
+    let active = |cx: &mut TestAppContext| cx.update(|cx| cx.active_window().unwrap().window_id());
+    assert_eq!(active(cx), front.window_id());
+
+    // A file of the window behind opens there, not in the active one, which
+    // that window becomes, with the range selected and the tab focused.
+    let b = two.join("b.txt");
+    navigate(cx, &bridge, &b, (0, 6), (0, 11)).unwrap();
+    assert_eq!(active(cx), behind.window_id());
+    assert_eq!(shown(cx, behind), (b.clone(), "delta".to_owned(), true));
+    assert!(editors(cx, front).is_empty());
+
+    // A range over rows, in a file still to be read, and again once it is
+    // open, from another tab.
+    let c = two.join("c.txt");
+    for _ in 0..2 {
+        navigate(cx, &bridge, &c, (0, 4), (1, 4)).unwrap();
+        assert_eq!(
+            shown(cx, behind),
+            (c.clone(), "theta\niota".to_owned(), true)
+        );
+        navigate(cx, &bridge, &b, (1, 0), (1, 7)).unwrap();
+        assert_eq!(shown(cx, behind), (b.clone(), "epsilon".to_owned(), true));
+    }
+    assert_eq!(editors(cx, behind).len(), 2);
+
+    // A position past the text stops at its end.
+    navigate(cx, &bridge, &b, (1, 8), (9, 9)).unwrap();
+    assert_eq!(shown(cx, behind).1, "zeta\n");
+
+    // A root no longer trusted opens nothing.
+    front
+        .update(cx, |workbench, _, cx| workbench.set_root_trust(false, cx))
+        .unwrap();
+    draw(cx, front);
+    let refused = navigate(cx, &bridge, &one.join("a.txt"), (0, 0), (0, 5));
+    assert!(matches!(refused, Err(Error::Denied(_))), "{refused:?}");
+    assert!(editors(cx, front).is_empty());
+    assert_eq!(active(cx), behind.window_id());
+}
+
+#[gpui::test]
+fn bridge_open_keeps_a_later_selection_over_a_pending_range(cx: &mut TestAppContext) {
+    let dir = start(cx, "alpha\n", false);
+    let root = dir.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(root.join(name), "eta theta\niota kappa\n").unwrap();
+    }
+    let window = trusted_window(cx, &root);
+    // Opens `name` at `start..end` on the main thread, its read left pending.
+    let jump_to = |cx: &mut TestAppContext, name: &str, start: (u32, u32), end: (u32, u32)| {
+        let position = |(line, byte)| Position { line, byte };
+        let destination = Destination {
+            root: root.clone(),
+            path: root.join(name),
+            start: position(start),
+            end: position(end),
+        };
+        cx.update(|cx| super::open(destination, cx)).unwrap();
+    };
+
+    // A range over rows, then one within a row of the same file before it is
+    // read: the later one stays.
+    jump_to(cx, "a.txt", (0, 4), (1, 4));
+    jump_to(cx, "a.txt", (1, 5), (1, 10));
+    assert_eq!(shown(cx, window).1, "kappa");
+
+    // The pane split while a range over rows waits for its file: it is
+    // selected in the pane it opened in, and the other keeps what it shows.
+    jump_to(cx, "b.txt", (0, 4), (1, 4));
+    window
+        .update(cx, |_, window, cx| {
+            let invocation = Invocation::of("pane.split_right")
+                .unwrap()
+                .context(ContextStack::new().with(ContextFrame::new("workbench")));
+            window.dispatch_action(Box::new(fe_gpui::commands::RunCommand(invocation)), cx);
+        })
+        .unwrap();
+    draw(cx, window);
+    let selected: Vec<(PathBuf, String)> = (editors(cx, window).iter())
+        .map(|editor| {
+            editor.read_with(cx, |editor, _| {
+                let model = editor.model();
+                let range = model.primary_selection().range.clone();
+                let selected = model.buffer().text().to_string()[range].to_owned();
+                (model.path().unwrap().to_owned(), selected)
+            })
+        })
+        .collect();
+    let ranged = (root.join("b.txt"), "theta\niota".to_owned());
+    assert!(selected.contains(&ranged), "{selected:?}");
+    let others = selected.iter().filter(|shown| **shown == ranged).count();
+    assert_eq!(others, 1, "{selected:?}");
 }

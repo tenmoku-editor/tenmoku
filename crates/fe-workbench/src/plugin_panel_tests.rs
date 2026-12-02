@@ -20,6 +20,8 @@ use kiln_l10n::tr;
 use kiln_plugin::manifest::{PanelDecl, PanelLocation};
 use kiln_shell::DockView as _;
 
+use fe_plugin::navigation::UserAct;
+
 use super::{
     INPUT_DEBOUNCE, MAX_QUEUED_EVENTS, PanelEvent, PanelEvents, PanelViews, PluginPanel,
     QueuedEvent, Tone, View, element_id, panel_id, role_of, tone_color,
@@ -1983,4 +1985,92 @@ fn a_list_made_single_select_keeps_one_selected_row(cx: &mut TestAppContext) {
         drain(&events),
         [PanelEvent::Selected("list".into(), vec!["b".into()])]
     );
+}
+
+/// A button's press reaches its plugin twice, as `activated` and as the
+/// button's command, and opens one place between them (`navigation.open`).
+#[gpui::test]
+fn one_press_of_a_button_opens_one_place(cx: &mut TestAppContext) {
+    use crate::plugin_host::plugin_host_tests::{NAV, NAVIGATOR, answered, running, start, until};
+    // An id of its own: the panels' events are the process's, and another
+    // test loads the plugin under its own.
+    const ID: &str = "acme.btn";
+    const CAPABILITIES: &[&str] = &["commands", "fs.read:workspace"];
+    const COMMAND: &str = "acme.btn.open";
+    // What the command's `open` is refused for once its act is admitted: its
+    // call runs on the test's thread, so it can't wait for the main thread
+    // to open anything.
+    const ADMITTED: &str = "the range ends before it starts";
+    const USED: &str = "open already used by this user action";
+    let plugins = start(cx);
+    let root = plugins.dir.path().join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("a.txt");
+    std::fs::write(&file, "text\n").unwrap();
+    let workbench = cx.add_window({
+        let launch = crate::Launch {
+            root: Some(root),
+            file: None,
+        };
+        move |window, cx| {
+            let theme = fe_gpui::EditorTheme::default_dark(cx);
+            let settings = fe_gpui::EditorSettings::default();
+            crate::Workbench::new(launch, theme, settings, window, cx)
+        }
+    });
+    workbench
+        .update(cx, |workbench, _, cx| workbench.set_root_trust(true, cx))
+        .unwrap();
+    cx.run_until_parked();
+    plugins.grant(ID, (1, 0, 0), CAPABILITIES);
+    let wat = NAVIGATOR.replace(NAV, ID);
+    let navigator = plugins.install(ID, "1.0.0", &wat, CAPABILITIES);
+    cx.update(|cx| crate::plugin_host::set_plugins(cx, vec![navigator]));
+    until(cx, "the plugin to run", running(ID));
+
+    // A panel of the plugin's whose events wait here, for the test to hand
+    // on, and a button of it whose id is the file, as `activated` names it.
+    let events = PanelEvents::new();
+    let (panel, cx) = cx.add_window_view({
+        let events = events.clone();
+        move |_, cx| PluginPanel::new(ID, &decl(), PanelViews::new(), events, cx)
+    });
+    let button =
+        kiln_plugin::paths::to_guest(file.to_str().unwrap(), kiln_plugin::paths::Rules::HOST)
+            .unwrap();
+    // Presses it, and before the command has run does `first` with the
+    // `activated` event's act: the event, its act, and what the command's
+    // `open` was answered.
+    let pressed = |cx: &mut VisualTestContext, first: &dyn Fn(&UserAct)| {
+        let mut queued = None;
+        let command = answered(cx, |cx| {
+            panel.update(cx, |panel, cx| {
+                panel.press(&button, Some(COMMAND.into()), cx)
+            });
+            let (event, act) = events.take_acting(ID, usize::MAX).pop().unwrap();
+            let act = act.expect("the press's act");
+            first(&act);
+            queued = Some((event.event, act));
+        });
+        let (event, act) = queued.unwrap();
+        (event, act, command)
+    };
+    // Hands the plugin `event` of `act`: what its `open` was answered.
+    let handed = |cx: &mut VisualTestContext, event: PanelEvent, act: UserAct| {
+        answered(cx, |_| {
+            super::events().push_acting(ID, PANEL, event, Some(act));
+        })
+    };
+
+    // The command's call admitted and nothing opened, `activated` opens.
+    let (event, act, command) = pressed(cx, &|_| {});
+    assert_eq!(command, ADMITTED);
+    assert!(!act.is_spent());
+    assert_eq!(handed(cx, event.clone(), act.clone()), "opened");
+    assert!(act.is_spent());
+    // The press's open spent, neither call opens again.
+    assert_eq!(handed(cx, event, act), USED);
+    let (event, act, command) = pressed(cx, &|act| assert!(act.spend()));
+    assert_eq!(command, USED);
+    assert_eq!(handed(cx, event, act), USED);
 }
