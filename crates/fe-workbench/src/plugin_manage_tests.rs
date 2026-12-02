@@ -48,6 +48,7 @@ use crate::{
     plugin_host::{Found, PluginHost, prompt_finished, set_plugins, set_preview},
     plugin_kind, plugin_states, reevaluate, set_extension_servers, set_plugin_dirs,
     set_plugin_extensions,
+    test_support_window::registry_window,
     tests::open_root,
     unload_plugin,
 };
@@ -1279,40 +1280,6 @@ fn the_registry_prompt_shows_the_listed_capabilities() {
     };
     let (_, detail) = registry_prompt_text(&nothing, None);
     assert!(detail.contains("It may ask to:\n  nothing"), "{detail}");
-}
-
-/// The app with the workbench's commands, installing into `extensions`, and
-/// a workbench focused in a window of its own.
-fn registry_window<'a>(
-    cx: &'a mut TestAppContext,
-    extensions: &Path,
-) -> (Entity<Workbench>, &'a mut VisualTestContext) {
-    let extensions = extensions.to_owned();
-    cx.update(|cx| {
-        fe_gpui::init(cx);
-        crate::init(cx);
-        crate::extension_install::set_extensions_dir(cx, extensions);
-    });
-    let launch = crate::Launch {
-        root: None,
-        file: None,
-    };
-    let (workbench, vcx) = cx.add_window_view(move |window, cx| {
-        let theme = fe_gpui::EditorTheme::default_dark(cx);
-        Workbench::new(
-            launch,
-            theme,
-            fe_gpui::EditorSettings::default(),
-            window,
-            cx,
-        )
-    });
-    vcx.update(|window, cx| {
-        window.activate_window();
-        window.focus(&workbench.focus_handle(cx), cx);
-    });
-    vcx.run_until_parked();
-    (workbench, vcx)
 }
 
 /// A registry install asks first, showing what the signed entry lists;

@@ -78,6 +78,8 @@ embed-resource = "3"
 
 [dev-dependencies]
 fe-command.workspace = true
+# A Workbench window for the registry command's test.
+fe-workbench = { workspace = true, features = ["test-support"] }
 # The tests' trashes go to a test trash, never the user's Trash.
 fe-project = { workspace = true, features = ["test-support"] }
 fe-lsp = { workspace = true, features = ["test-support"] }

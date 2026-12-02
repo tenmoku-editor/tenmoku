@@ -162,6 +162,8 @@ mod test_lens;
 mod test_run_view;
 pub mod test_runnables;
 pub mod test_runner;
+#[cfg(any(test, feature = "test-support"))]
+mod test_support_window;
 mod theme_picker;
 mod title_bar;
 pub mod todo_comments;
@@ -234,6 +236,8 @@ pub use search_panel::SearchPanel;
 pub use setup_launch::{SetupLaunch, begin_setup, offer_setup, offer_whats_new};
 pub use status_bar::{StatusBar, StatusItem, StatusSide};
 pub use terminal_panel::TerminalPanel;
+#[cfg(feature = "test-support")]
+pub use test_support_window::registry_window;
 pub use title_bar::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHT_INSET, TRAFFIC_LIGHTS, titlebar_options};
 pub use trust::{TrustChanged, set_trust_file};
 pub use workbench::{

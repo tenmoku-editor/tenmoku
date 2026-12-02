@@ -105,6 +105,9 @@ flate2.workspace = true
 
 # Languages that are extensions by default (T427); their tests run with these.
 [features]
+# What another crate's tests need to open a Workbench window
+# (src/test_support_window.rs). Never on in a release build.
+test-support = ["gpui/test-support"]
 cpp = ["fe-syntax/cpp"]
 csharp = ["fe-syntax/csharp"]
 kotlin = ["fe-syntax/kotlin"]

@@ -286,6 +286,16 @@ where
 /// each request with a client that reaches only the hosts grammar downloads
 /// do ([`crate::grammar_install::grants`]).
 pub(crate) fn set(registry: Registry, cx: &mut App) {
+    set_with(
+        registry,
+        || Client::new(&crate::grammar_install::grants()),
+        cx,
+    );
+}
+
+/// [`set`], each request with a client `client` makes: a test's reaches a
+/// loopback registry.
+pub(crate) fn set_with(registry: Registry, client: fn() -> Client, cx: &mut App) {
     let registry = Arc::new(registry);
     let listing_from = registry.clone();
     let all_from = registry.clone();
@@ -293,7 +303,7 @@ pub(crate) fn set(registry: Registry, cx: &mut App) {
         let (registry, id) = (listing_from.clone(), id.to_owned());
         let timers = cx.background_executor().clone();
         cx.background_spawn(async move {
-            let client = Client::new(&crate::grammar_install::grants());
+            let client = client();
             let client = &client;
             listing(
                 &registry,
@@ -311,7 +321,7 @@ pub(crate) fn set(registry: Registry, cx: &mut App) {
         let registry = all_from.clone();
         let timers = cx.background_executor().clone();
         cx.background_spawn(async move {
-            let client = Client::new(&crate::grammar_install::grants());
+            let client = client();
             let client = &client;
             listing_all(
                 &registry,
@@ -328,7 +338,7 @@ pub(crate) fn set(registry: Registry, cx: &mut App) {
         move |entry: &PluginEntry, extensions_dir: PathBuf, reserved: Vec<String>, cx: &mut App| {
             let (registry, entry) = (registry.clone(), entry.clone());
             cx.background_spawn(async move {
-                let client = Client::new(&crate::grammar_install::grants());
+                let client = client();
                 let client = &client;
                 install(
                     &registry,

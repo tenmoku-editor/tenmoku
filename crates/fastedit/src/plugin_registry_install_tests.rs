@@ -1,8 +1,8 @@
 //! [`crate::plugin_registry_install`] against a fake registry on loopback:
 //! an HTTP server serving a signed index, its signature and plugin archives
 //! the test made, fetched through [`fe_net::grammar_fetch::fetch_bounded`] as
-//! the app fetches them. Keys are made for each test; nothing leaves the
-//! machine.
+//! the app fetches them. One test runs the workbench's command through the
+//! app's hooks. Keys are made for each test; nothing leaves the machine.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -12,9 +12,11 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
+use fe_command::{ContextFrame, ContextStack, Invocation};
+use fe_gpui::commands::RunCommand;
 use fe_net::sha256_hex;
 use fe_net::{Client, GrammarFetchError};
 use fe_registry::{
@@ -23,11 +25,12 @@ use fe_registry::{
 };
 use fe_workbench::{InstallError, Installed};
 use futures::executor::block_on;
+use gpui::TestAppContext;
 use kiln::command::{Capability, Grants};
 
 use crate::{
     grammar_registry::Cache,
-    plugin_registry_install::{Registry, install, listing, listing_all},
+    plugin_registry_install::{Registry, install, listing, listing_all, set_with},
     update_signature::{self, PrivateKey, PublicKey},
 };
 
@@ -761,4 +764,46 @@ fn an_index_committed_during_the_download_is_checked_before_placing() {
         assert!(is_empty(&extensions));
     }
     assert_eq!(server.downloads().len(), 2);
+}
+
+/// 'Extensions: Install Plugin from Registry…' with the app's own hooks: the
+/// picker lists what the fake registry serves, and the plugin picked is read
+/// again and asked about. Cancel downloads nothing.
+#[gpui::test]
+fn the_registry_command_asks_to_install_through_the_apps_hooks(cx: &mut TestAppContext) {
+    let (public, private) = keys();
+    let (archive, entries) = plugin_zip(&["buffer.read"]);
+    let listed_entry = entry(&archive, entries, &["buffer.read"]);
+    let server = serving(5, &listed_entry, &archive, &private);
+    let state = tempfile::tempdir().unwrap();
+    let registry = server.registry(state.path(), &public);
+    let extensions = state.path().join("extensions");
+    // The fetches are real sockets, on threads the scheduler doesn't drive.
+    cx.executor().allow_parking();
+    let (_workbench, vcx) = fe_workbench::registry_window(cx, &extensions);
+    vcx.update(|_, cx| set_with(registry, loopback, cx));
+
+    let run = RunCommand(
+        Invocation::of("workbench.install_plugin_from_registry")
+            .unwrap()
+            .context(ContextStack::new().with(ContextFrame::new("workbench"))),
+    );
+    vcx.update(|window, cx| window.dispatch_action(Box::new(run), cx));
+    // Enter picks once the picker has the listing; until then it does
+    // nothing.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !vcx.has_pending_prompt() {
+        assert!(Instant::now() < deadline, "no install prompt");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.simulate_keystrokes("enter");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let (question, detail) = vcx.pending_prompt().expect("the install prompt");
+    assert_eq!(question, "Install the plugin Tool 1.0.0 from the registry?");
+    assert!(detail.contains(ID), "{detail}");
+    vcx.simulate_prompt_answer("Cancel");
+    vcx.run_until_parked();
+    assert!(server.downloads().is_empty());
+    assert!(is_empty(&extensions));
 }

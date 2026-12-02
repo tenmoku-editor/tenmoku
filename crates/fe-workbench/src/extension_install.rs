@@ -1451,7 +1451,7 @@ pub(crate) fn extensions_dir(cx: &mut App) -> Option<PathBuf> {
 }
 
 /// Has installs go to `dir`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn set_extensions_dir(cx: &mut App, dir: PathBuf) {
     cx.default_global::<Installs>().dir = Some(Some(dir));
 }
