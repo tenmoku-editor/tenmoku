@@ -361,6 +361,9 @@ pub(crate) enum TaskRun {
     Failed,
 }
 
+/// Tells whether the terminal shows ([`TerminalPanel::set_shown_by`]).
+type ShownBy = Box<dyn Fn(&App) -> bool>;
+
 /// A session asked for while detection ran ([`TerminalPanel::waiting`]).
 struct Waiting {
     dir: Option<PathBuf>,
@@ -482,6 +485,8 @@ pub struct TerminalPanel {
     /// Bumped as the sessions asked for that haven't started are dropped
     /// ([`Self::cancel_waiting`]), so a look that lands after starts none.
     asked: u64,
+    /// Whether the terminal shows, as the workbench tells ([`Self::shown`]).
+    shown_by: Option<ShownBy>,
     /// The `+` caret's menu of profiles, while it's open.
     profile_menu: Option<ProfileMenu>,
     /// Where the panel's own strip last drew the caret, in the window.
@@ -570,6 +575,7 @@ impl TerminalPanel {
             waiting: Vec::new(),
             resolving: 0,
             asked: 0,
+            shown_by: None,
             profile_menu: None,
             caret_bounds: Rc::default(),
             #[cfg(test)]
@@ -843,18 +849,20 @@ impl TerminalPanel {
         // or closed meanwhile ([`Self::cancel_waiting`]).
         self.resolving += 1;
         let asked = self.asked;
-        let look = cx.background_spawn({
-            let own = own.clone();
-            async move { profiles::is_dir_within(&own) }
-        });
+        let timeout = cx.background_executor().timer(profiles::FILE_TIMEOUT);
         cx.spawn_in(window, async move |panel, cx| {
-            let is_dir = look.await;
+            let is_dir = profiles::is_dir_before(&own, timeout).await;
             panel
                 .update_in(cx, |panel, window, cx| {
                     if panel.asked != asked {
                         return;
                     }
                     panel.resolving -= 1;
+                    // Hidden without the workbench having dropped it (a
+                    // dock that changed with no notice): no session starts.
+                    if !panel.shown(cx) {
+                        return;
+                    }
                     let dir = if is_dir { own } else { dir };
                     let options = profile.options_in(dir, scrollback);
                     panel.add_session(options, label, window, cx);
@@ -894,6 +902,12 @@ impl TerminalPanel {
         !self.waiting.is_empty() || self.resolving > 0
     }
 
+    /// Whether the terminal shows, in whichever dock holds it: as far as
+    /// the panel knows, it does until the workbench says ([`Self::shown_by`]).
+    fn shown(&self, cx: &App) -> bool {
+        self.shown_by.as_ref().is_none_or(|shown| shown(cx))
+    }
+
     /// Drops the sessions asked for that haven't started
     /// ([`Self::has_waiting`]): the terminal they were asked for in is
     /// hidden or closed, so none starts later.
@@ -902,6 +916,12 @@ impl TerminalPanel {
             self.drop_waiting();
             cx.notify();
         }
+    }
+
+    /// Has the panel ask `shown` whether the terminal shows, before a
+    /// session whose folder was looked at starts.
+    pub(crate) fn set_shown_by(&mut self, shown: impl Fn(&App) -> bool + 'static) {
+        self.shown_by = Some(Box::new(shown));
     }
 
     fn drop_waiting(&mut self) {

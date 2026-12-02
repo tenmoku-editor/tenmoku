@@ -93,7 +93,9 @@ module docs are the reference); the panel side is `TerminalPanel` in
   detection is done having found nothing.
 - **A waiting session belongs to the shown terminal.** Hiding the terminal
   (any way a tool window hides: the bottom dock's observer, the sidebar's
-  hide, and, as a backstop, a stage landing while it's hidden), closing its
+  hide, the sidebar dock's observer, so every sidebar visibility or
+  selection transition (another tool window replacing the terminal) cancels,
+  and, as a backstop, a stage landing while it's hidden), closing its
   last session, or `terminal.close` with only waiting sessions drops them
   (`TerminalPanel::cancel_waiting`), so none starts when the terminal next
   shows; showing it again starts the shell as ever.
@@ -131,11 +133,13 @@ module docs are the reference); the panel side is `TerminalPanel` in
   `TerminalOptions` (shell, env, cwd) the session runs; `session.rs` and the
   console-title handling are untouched (Mac T1974 owns them). A profile's own
   `cwd` wins if it's a directory. The panel looks at that folder off the UI
-  thread (`cx.background_spawn` of `profiles::is_dir_within`, a look on a
-  thread of its own bounded by `FILE_TIMEOUT`, false past it), so a stalled
-  network drive can't freeze the window; the session starts once it's
-  known (`Profile::options_in`, which looks at nothing), unless the
-  terminal was hidden or closed meanwhile (an `asked` counter). A tab is named after its profile until its
+  thread and holds no executor worker for it: `profiles::is_dir_before`
+  runs the look on a thread of its own and awaits its answer through a
+  channel, raced against an executor timer of `FILE_TIMEOUT` (false past
+  it), so a stalled network drive can't freeze the window or occupy a
+  worker; the session starts once it's known (`Profile::options_in`, which
+  looks at nothing), unless the terminal was hidden or closed meanwhile (an
+  `asked` counter) or doesn't show, in either dock, when the look lands. A tab is named after its profile until its
   program sets a title; with no profile it's `Terminal <n>` as before.
 - **WSL working folder.** `wsl_cwd` maps `C:\a\b` to `/mnt/c/a/b`, and
   `\\wsl$\<distro>\x` or `\\wsl.localhost\<distro>\x` to `/x` *for that distro

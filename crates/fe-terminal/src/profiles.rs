@@ -22,10 +22,12 @@
 
 use std::{
     collections::BTreeMap,
+    future::Future,
     io::Read as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, MutexGuard},
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -596,11 +598,51 @@ fn within<T: Send + 'static>(
     look: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
     let (sent, answer) = std::sync::mpsc::channel();
+    on_look_thread(move || _ = sent.send(look()))?;
+    answer.recv_timeout(timeout).ok()
+}
+
+/// Runs `work`, which blocks, on a thread of its own: `None` without one.
+fn on_look_thread(work: impl FnOnce() + Send + 'static) -> Option<()> {
     std::thread::Builder::new()
         .name("terminal-profiles-look".to_owned())
-        .spawn(move || _ = sent.send(look()))
-        .ok()?;
-    answer.recv_timeout(timeout).ok()
+        .spawn(work)
+        .ok()
+        .map(drop)
+}
+
+/// [`is_dir_within`] without waiting on a thread: the look runs on a
+/// thread of its own, its answer is awaited, and `timeout`, a timer of the
+/// caller's executor, ends the wait with false. Nothing blocks the polling
+/// thread, so no executor worker is held by a stalled folder.
+pub async fn is_dir_before(dir: &Path, timeout: impl Future<Output = ()>) -> bool {
+    let dir = dir.to_owned();
+    look_before(timeout, move || dir.is_dir())
+        .await
+        .unwrap_or(false)
+}
+
+/// What `look` gives, run on a thread of its own, if it gives it before
+/// `timeout` is ready: `None` past that, or without a thread to run it on.
+/// The async form of `within`.
+pub async fn look_before<T: Send + 'static>(
+    timeout: impl Future<Output = ()>,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sent, answer) = async_channel::bounded(1);
+    on_look_thread(move || _ = sent.send_blocking(look()))?;
+    let mut answer = std::pin::pin!(answer.recv());
+    let mut timeout = std::pin::pin!(timeout);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(found) = answer.as_mut().poll(cx) {
+            return Poll::Ready(found.ok());
+        }
+        match timeout.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// Runs `program` with `args`, its stdin and stderr closed, and gives its
@@ -736,5 +778,54 @@ fn land(found: Detected) {
     }
     if !found.done {
         detection().watchers.extend(watchers);
+    }
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+    /// The async look leaves its future pending while the folder hasn't
+    /// answered, without blocking the thread that polls it, and gives false
+    /// (none) once the timeout is ready.
+    #[test]
+    fn an_async_look_that_hasnt_answered_stays_pending_until_the_timeout() {
+        use std::{
+            future::Future as _,
+            sync::{Arc, atomic::AtomicBool, atomic::Ordering},
+            task::{Context, Poll, Waker},
+        };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timeout = {
+            let timed_out = timed_out.clone();
+            std::future::poll_fn(move |_| match timed_out.load(Ordering::SeqCst) {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            })
+        };
+        let mut look = std::pin::pin!(look_before(timeout, move || {
+            held.recv().ok();
+            true
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        let start = std::time::Instant::now();
+        for _ in 0..3 {
+            assert_eq!(look.as_mut().poll(&mut cx), Poll::Pending);
+        }
+        assert!(start.elapsed() < FILE_TIMEOUT / 2, "polling blocked");
+        timed_out.store(true, Ordering::SeqCst);
+        assert_eq!(look.as_mut().poll(&mut cx), Poll::Ready(None));
+        drop(release);
+
+        // A look that answers in time gives its answer.
+        let dir = tempfile::tempdir().unwrap();
+        let mut real = std::pin::pin!(is_dir_before(dir.path(), std::future::pending()));
+        let answer = loop {
+            if let Poll::Ready(answer) = real.as_mut().poll(&mut cx) {
+                break answer;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(answer);
     }
 }

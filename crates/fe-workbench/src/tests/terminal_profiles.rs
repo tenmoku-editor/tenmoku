@@ -5,6 +5,8 @@
 
 use std::{collections::BTreeMap, fs};
 
+mod sidebar;
+
 use fe_buffer::Buffer;
 use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_config::{TerminalProfileSettings, TerminalSettings};
@@ -18,10 +20,39 @@ use kiln_shell::DockView as _;
 
 use crate::{
     Launch, TerminalPanel, Workbench,
-    terminal_panel::terminal_tabs_tests::{dock_shown, draw, drawn_tabs, terminal, toggle},
+    terminal_panel::terminal_tabs_tests::{
+        dock_shown, draw as draw_once, drawn_tabs, terminal, toggle as toggle_once,
+    },
     tests::{open, toasts},
     workbench::Palette,
 };
+
+/// Draws, then waits (a moment at most, as a session waiting for detection
+/// stays) for the looks at a profile's folder to answer: each
+/// runs on a thread of its own, so the answer arrives in real time.
+fn draw(cx: &mut VisualTestContext) {
+    draw_once(cx);
+    for _ in 0..100 {
+        let Some(panel) = cx.update(|window, cx| {
+            window
+                .root::<Workbench>()
+                .flatten()
+                .map(|w| w.read(cx).terminal().clone())
+        }) else {
+            return;
+        };
+        if !panel.read_with(cx, |panel, _| panel.has_waiting()) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        draw_once(cx);
+    }
+}
+
+fn toggle(cx: &mut VisualTestContext) {
+    toggle_once(cx);
+    draw(cx);
+}
 
 /// The profiles "found" on the test's machine.
 fn found() -> Vec<Profile> {
@@ -76,6 +107,9 @@ fn opened(
 fn undetected(
     cx: &mut TestAppContext,
 ) -> (Entity<Workbench>, &mut VisualTestContext, tempfile::TempDir) {
+    // A profile's folder is looked at on a thread of its own, whose answer
+    // wakes the panel from there.
+    cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.rs");
     fs::write(&path, "fn a() {}\n").unwrap();

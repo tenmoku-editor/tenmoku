@@ -175,6 +175,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> [Subscription; 3] {
+        let workbench = cx.weak_entity();
+        terminal.update(cx, |terminal, _| {
+            terminal.set_shown_by(move |cx| {
+                (workbench.upgrade())
+                    .is_none_or(|workbench| workbench.read(cx).tool_shown(TERMINAL, cx))
+            })
+        });
         let exited = cx.subscribe_in(
             terminal,
             window,
@@ -336,7 +343,7 @@ impl Workbench {
 
     /// Drops the sessions waiting for detection if the terminal they were
     /// asked for in doesn't show ([`TerminalPanel::cancel_waiting`]).
-    fn drop_hidden_terminal_requests(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn drop_hidden_terminal_requests(&mut self, cx: &mut Context<Self>) {
         if self.terminal.read(cx).has_waiting() && !self.tool_shown(TERMINAL, cx) {
             self.terminal
                 .update(cx, |terminal, cx| terminal.cancel_waiting(cx));

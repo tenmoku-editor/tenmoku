@@ -831,6 +831,9 @@ impl Workbench {
         let docks = [
             cx.observe(&dock, |workbench, _, cx| {
                 workbench.settle_placements(cx);
+                // The terminal replaced or hidden in the sidebar drops the
+                // sessions waiting for it.
+                workbench.drop_hidden_terminal_requests(cx);
                 workbench.layout_keys_changed(cx)
             }),
             cx.observe(&terminal_dock, |workbench, _, cx| {
