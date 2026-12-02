@@ -4,22 +4,27 @@
 //! `git ls-files` and a fetch's `git rev-parse` go through it. And a run
 //! whose program has closed its output still ends at its deadline.
 
+use std::{ffi::OsString, fs, path::Path};
+
+#[cfg(unix)]
 use std::{
-    ffi::OsString,
-    fs,
-    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
 
-use fe_gpui::{EditorView, set_vim_enabled};
+use fe_gpui::EditorView;
+#[cfg(unix)]
+use fe_gpui::set_vim_enabled;
+#[cfg(unix)]
 use fe_host::{ErrPipe, Pipe, ProcSpec, ProcStdio, ProcessHost as _};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
 use super::{draw, git, open_with_hosts, posix_sh, process_host::Spawns, run_command};
+#[cfg(unix)]
+use crate::external_format::{Capped, Stop, run_capped};
 use crate::{
     Launch, Workbench,
-    external_format::{Capped, RunOutput, RunSpec, Stop, run_capped},
+    external_format::{RunOutput, RunSpec},
 };
 
 /// A trusted window on a repository whose `a.rs` is `a\nb\n` in HEAD and
@@ -96,7 +101,8 @@ fn the_windows_format_runner_runs_on_its_host(cx: &mut TestAppContext) {
 #[cfg(unix)]
 #[gpui::test]
 fn a_vim_filter_runs_on_the_windows_host(cx: &mut TestAppContext) {
-    // Woken once the filter's program has been waited for, on its thread.
+    // Woken once a program has been waited for, on its thread: the filter's,
+    // or another the window started first (`cargo metadata`).
     let (waited, wait) = mpsc::channel();
     let spawns = Spawns::after_wait(move || {
         let _ = waited.send(());
@@ -109,11 +115,17 @@ fn a_vim_filter_runs_on_the_windows_host(cx: &mut TestAppContext) {
     cx.simulate_input(".!echo filtered");
     cx.simulate_keystrokes("enter");
     draw(cx);
-    wait.recv_timeout(Duration::from_secs(60))
-        .expect("the filter ran");
     let filter = ["-c", "echo filtered"].map(OsString::from);
-    let argv = spawns.argv();
-    assert!(argv.iter().any(|argv| argv[1..] == filter), "{argv:?}");
+    let ran = |spawns: &Spawns| spawns.argv().iter().any(|argv| argv[1..] == filter);
+    // The filter is spawned before its wait returns, so it is seen by the
+    // time its own wake arrives.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ran(&spawns) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        wait.recv_timeout(left).unwrap_or_else(|_| {
+            panic!("the filter never ran: {:?}", spawns.argv());
+        });
+    }
     // Its output lands in the text once the app hears of it.
     let give_up = Instant::now() + Duration::from_secs(60);
     while editor.read_with(cx, |editor, _| editor.model().text().to_string()) != "filtered\nc\n" {

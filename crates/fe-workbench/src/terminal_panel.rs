@@ -2210,6 +2210,7 @@ fn task_options_for(task: &Task, scrollback: usize, remote: bool) -> io::Result<
         ));
     }
     let shell = match &task.command {
+        TaskCommand::Shell(line) if remote => posix_sh_c(line),
         TaskCommand::Shell(line) => sh_c(line),
         TaskCommand::Argv(argv) => {
             let Some((program, args)) = argv.split_first() else {
@@ -2307,11 +2308,17 @@ fn without_env(
     Ok((verbatim!("/usr/bin/env").to_owned(), argv))
 }
 
-/// `/bin/sh -c line`.
-#[cfg(not(windows))]
-fn sh_c(line: &str) -> (String, Vec<String>) {
+/// `/bin/sh -c line`, on every client OS: what a remote window runs, since
+/// its hosts are POSIX.
+fn posix_sh_c(line: &str) -> (String, Vec<String>) {
     let args = vec!["-c".to_owned(), line.to_owned()];
     ("/bin/sh".to_owned(), args)
+}
+
+/// The local shell's `-c line`.
+#[cfg(not(windows))]
+fn sh_c(line: &str) -> (String, Vec<String>) {
+    posix_sh_c(line)
 }
 
 /// On Windows, Windows PowerShell's `-Command line`: the shell every

@@ -422,7 +422,7 @@ pub(crate) enum Outcome {
 }
 
 /// [`run_on`] this machine, as a local window's host runs it.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn run(run: Run) -> Outcome {
     run_on(&*crate::local_hosts().process, run)
 }

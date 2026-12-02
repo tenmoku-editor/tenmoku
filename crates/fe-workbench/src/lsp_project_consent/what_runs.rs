@@ -20,6 +20,13 @@ fn write(root: &Path, name: &str, text: &str) {
     fs::write(path, text).unwrap();
 }
 
+/// `name` under `root` as production spells it: one native separator
+/// throughout, where `root.join("a/b")` is mixed on Windows.
+fn native(root: &Path, name: &str) -> PathBuf {
+    name.split('/')
+        .fold(root.to_owned(), |path, part| path.join(part))
+}
+
 fn write_project(s: &Lsp, text: &str) {
     write(&s.root, ".tenmoku/settings.toml", text);
 }
@@ -138,7 +145,7 @@ fn a_file_changed_before_the_first_launch_is_refused_and_asked_about(cx: &mut Te
     let Subject::Files { changed, .. } = &waiting[0].subject else {
         panic!("{waiting:?}");
     };
-    let file = s.root.join("tools/ls");
+    let file = native(&s.root, "tools/ls");
     assert_eq!(changed, &[file.to_string_lossy().into_owned()]);
     s.cx.simulate_prompt_answer("Don't Allow");
     s.draw();
@@ -354,7 +361,7 @@ fn a_python_server_s_environment_interpreter_is_run_too() {
     let read = || run(&spec, &root);
     let first = read();
     assert!(
-        first.contains_key(&*root.join(&python).to_string_lossy()),
+        first.contains_key(&*native(&root, &python).to_string_lossy()),
         "{first:?}"
     );
     write(&root, &python, "two\n");
