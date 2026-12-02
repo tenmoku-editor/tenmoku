@@ -188,6 +188,39 @@ fn the_settings_model_shows_what_the_store_loads() {
 }
 
 #[test]
+fn the_settings_editor_has_no_row_for_project_permissions() {
+    use fe_config::{SettingsModel, settings_schema};
+    let reserved = "[agents.project_permissions]\nread = \"deny\"\ncommands_deny = [\"rm\"]\n";
+    let reserved_key =
+        |key: &[String]| key.starts_with(&["agents".into(), "project_permissions".into()]);
+
+    for (user, project) in [(Some(reserved), None), (None, Some(reserved))] {
+        let model = SettingsModel::new(user, project);
+        assert_eq!(model.errors(), [] as [String; 0]);
+        assert!(!model.entries().iter().any(|e| reserved_key(&e.key)));
+        assert!(!model.groups().iter().any(|g| reserved_key(&g.key)));
+        for query in ["@modified", "@user", "@workspace", "project_permissions"] {
+            assert!(model.search(query).is_empty(), "{query}");
+        }
+        for entry in model.entries() {
+            if entry.key[0] == "agents" {
+                assert_eq!(
+                    model.value(entry).value,
+                    entry.default,
+                    "{}",
+                    entry.key_path()
+                );
+            }
+        }
+    }
+
+    let schema = settings_schema();
+    let text = schema.to_string();
+    assert!(!text.contains("\"project_permissions\""), "{text}");
+    assert!(schema["$defs"].get("ProjectPermissions").is_none());
+}
+
+#[test]
 fn a_user_set_project_permissions_is_dropped_with_a_warning() {
     let store = load(
         "[agents.project_permissions]\nread = \"deny\"\ncommands_deny = [\"rm\"]\n",

@@ -38,7 +38,10 @@ pub struct AgentSettings {
     pub permissions: AgentPermissions,
     /// Permissions a project file asked for: each can only tighten what
     /// `permissions` allows, so the effective level is the stricter of the
-    /// two. A project file's `agents.permissions` is moved here.
+    /// two. A project file's `agents.permissions` is moved here. No file
+    /// may set it, so [`settings_schema`](crate::settings_schema) leaves it
+    /// out.
+    #[serde(skip_serializing_if = "ProjectPermissions::is_empty")]
     pub project_permissions: ProjectPermissions,
     /// The Claude Code agent. A project file can't set any of it.
     pub claude_code: ClaudeCodeSettings,
@@ -188,6 +191,13 @@ pub struct ProjectPermissions {
     pub commands_deny: Vec<String>,
 }
 
+impl ProjectPermissions {
+    /// Whether no project asked for anything.
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// `agents.claude_code`: the programs Tenmoku runs for the Claude Code agent.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -299,6 +309,27 @@ fn budget<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::E
         ));
     }
     Ok(tokens)
+}
+
+/// Takes `agents.project_permissions`, which no file may set, out of
+/// `schema`, the settings' own: its property and its definition. What lists
+/// the settings, as the Settings editor does, then has no row for it.
+pub(crate) fn hide_project_permissions(schema: &mut serde_json::Value) {
+    for (table, hidden) in [
+        (
+            kiln_l10n::verbatim!("/$defs/AgentSettings/properties"),
+            "project_permissions",
+        ),
+        ("/$defs", kiln_l10n::verbatim!("ProjectPermissions")),
+    ] {
+        if let Some(table) = schema
+            .pointer_mut(table)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            // Not `remove`, which can reorder the keys.
+            table.retain(|key, _| key != hidden);
+        }
+    }
 }
 
 /// The warning for an `agents.project_permissions` set in any file, in

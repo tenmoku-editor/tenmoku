@@ -20,7 +20,8 @@ use toml::{
 };
 
 use crate::agent_settings::{
-    PROJECT_AGENTS, PROJECT_PERMISSIONS_SET, drop_project_permissions, narrow_agents,
+    PROJECT_AGENTS, PROJECT_PERMISSIONS_SET, drop_project_permissions, hide_project_permissions,
+    narrow_agents,
 };
 use crate::debug_settings::{PROJECT_DEBUG, narrow_debug};
 use crate::{
@@ -2012,11 +2013,16 @@ pub enum LspReadiness {
 }
 
 /// The JSON schema of `settings.toml`, which `settings.schema.json` holds,
-/// with its keys sorted.
+/// with its keys sorted. It leaves out `agents.project_permissions`, which
+/// no file may set.
 pub fn settings_schema() -> serde_json::Value {
-    serde_json::Value::clone(&SCHEMA)
+    let mut schema = serde_json::Value::clone(&SCHEMA);
+    hide_project_permissions(&mut schema);
+    schema
 }
 
+/// The schema of all of [`Settings`], which the store checks files against:
+/// a project's narrowed table holds `agents.project_permissions`.
 static SCHEMA: LazyLock<Arc<serde_json::Value>> =
     LazyLock::new(|| Arc::new(sorted(schemars::schema_for!(Settings).to_value())));
 

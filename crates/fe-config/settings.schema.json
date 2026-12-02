@@ -144,14 +144,6 @@
           },
           "description": "What an agent may do without asking, by kind of action."
         },
-        "project_permissions": {
-          "$ref": "#/$defs/ProjectPermissions",
-          "default": {
-            "commands_ask": [],
-            "commands_deny": []
-          },
-          "description": "Permissions a project file asked for: each can only tighten what\n`permissions` allows, so the effective level is the stricter of the\ntwo. A project file's `agents.permissions` is moved here."
-        },
         "task_budget": {
           "anyOf": [
             {
@@ -1547,94 +1539,6 @@
       ],
       "description": "One forwarded port: `3000`, or `\"5432:15432\"` for the host's port and the\nlocal one."
     },
-    "ProjectPermissions": {
-      "description": "`agents.project_permissions`: what a project file asks for. A level here\nonly takes effect if it is stricter than the user's.",
-      "properties": {
-        "commands_ask": {
-          "default": [],
-          "description": "Command patterns that always ask, added to yours.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "commands_deny": {
-          "default": [],
-          "description": "Command patterns that never run, added to yours.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "fetch": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentLevel"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Fetching from the network."
-        },
-        "other": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentLevel"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Any other action."
-        },
-        "propose_edit": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentLevel"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Proposing an edit."
-        },
-        "read": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentLevel"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Reading files in the folder."
-        },
-        "run_command": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentLevel"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Running a command."
-        },
-        "search": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AgentLevel"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Searching the folder."
-        }
-      },
-      "type": "object"
-    },
     "PythonServer": {
       "description": "The built-in server for Python.",
       "oneOf": [
@@ -2505,10 +2409,6 @@
           "read": "allow",
           "run_command": "ask",
           "search": "allow"
-        },
-        "project_permissions": {
-          "commands_ask": [],
-          "commands_deny": []
         },
         "task_budget": 0,
         "tool_loop": true,

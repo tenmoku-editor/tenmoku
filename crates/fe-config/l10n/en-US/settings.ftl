@@ -7,7 +7,6 @@
 settings-group-agents = Agents
 settings-group-claude_code = Claude Code
 settings-group-permissions = Permissions
-settings-group-project_permissions = Project Permissions
 settings-group-chat = Chat
 settings-group-debug = Debug
 settings-group-timeouts = Timeouts
@@ -86,45 +85,6 @@ settings-agents-permissions-run_command = Running a command.
     .deny = Never.
 
 settings-agents-permissions-search = Searching the folder.
-    .allow = Do it without asking.
-    .ask = Ask first.
-    .deny = Never.
-
-settings-agents-project_permissions =
-    Permissions a project file asked for: each can only tighten what
-    `permissions` allows, so the effective level is the stricter of the
-    two. A project file's `agents.permissions` is moved here.
-
-settings-agents-project_permissions-commands_ask = Command patterns that always ask, added to yours.
-
-settings-agents-project_permissions-commands_deny = Command patterns that never run, added to yours.
-
-settings-agents-project_permissions-fetch = Fetching from the network.
-    .allow = Do it without asking.
-    .ask = Ask first.
-    .deny = Never.
-
-settings-agents-project_permissions-other = Any other action.
-    .allow = Do it without asking.
-    .ask = Ask first.
-    .deny = Never.
-
-settings-agents-project_permissions-propose_edit = Proposing an edit.
-    .allow = Do it without asking.
-    .ask = Ask first.
-    .deny = Never.
-
-settings-agents-project_permissions-read = Reading files in the folder.
-    .allow = Do it without asking.
-    .ask = Ask first.
-    .deny = Never.
-
-settings-agents-project_permissions-run_command = Running a command.
-    .allow = Do it without asking.
-    .ask = Ask first.
-    .deny = Never.
-
-settings-agents-project_permissions-search = Searching the folder.
     .allow = Do it without asking.
     .ask = Ask first.
     .deny = Never.
