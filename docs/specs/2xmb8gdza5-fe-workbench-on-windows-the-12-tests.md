@@ -1,7 +1,7 @@
 ---
 task_uid: "01m8t8fz6fateht32xmb8gdza5"
 task: "T2266"
-rev: 1
+rev: 2
 type: "chore"
 complexity: "s"
 criteria:
@@ -93,3 +93,17 @@ it), because both test modules are already declared there. Prove the fix
 with a draft PR from a `ci/*` branch, as T1967 did: cite its run id. On the
 Mac gate, `cargo nextest run -p fe-workbench` for these modules passes with
 no Unix expectation changes.
+
+## Respec r2: T2060's Windows Clippy and Linux test failures
+
+Run 46820265251 showed the Windows job fails at Clippy before Test, on code
+from T2060 (8b7bf59b5): unused imports on Windows in
+`crates/fe-workbench/src/tests/process_host_tools.rs` (lines 11-22) and an
+unused `run` in `crates/fe-workbench/src/vim_filter.rs:426`. Both files are now
+in scope. Gate the Windows-unused imports and function with `cfg` (or move them
+into the cfg'd blocks that use them); no `allow(unused)` blanket. The Linux Test
+step also failed on
+`tests::process_host_tools::a_vim_filter_runs_on_the_windows_host`
+(process_host_tools.rs:116): find out why and fix it in these two files, or
+block with the cause if the fix lies elsewhere. Windows Clippy and Test, and
+Linux Test for that test, must pass on the same draft PR run.
