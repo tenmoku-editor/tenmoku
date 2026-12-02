@@ -411,6 +411,8 @@ pub struct Workbench {
     pub(crate) spelling: crate::spell_squiggles::Spelling,
     /// The keyword badges in its editors.
     pub(crate) todos: crate::todo_comments::Todos,
+    /// The faint ground behind embedded languages in its editors.
+    pub(crate) embedded_shading: crate::embedded_shading::EmbeddedShading,
     /// The checks of the open ignore files.
     pub(crate) ignore_diagnostics: crate::ignore_diagnostics::IgnoreDiagnostics,
     /// Zen Mode: see [`zen_mode`].
@@ -975,6 +977,7 @@ impl Workbench {
             link_epoch: 0,
             spelling,
             todos,
+            embedded_shading: Default::default(),
             ignore_diagnostics: Default::default(),
             zen: zen_mode::ZenMode::new(cx),
             setup: None,
@@ -1313,6 +1316,11 @@ impl Render for Workbench {
         }
         if self.todos.is_active() {
             cx.defer_in(window, |workbench, _, cx| workbench.sync_todo_comments(cx));
+        }
+        if self.embedded_shading.needs_sync() {
+            cx.defer_in(window, |workbench, _, cx| {
+                workbench.sync_embedded_shading(cx)
+            });
         }
         let name = title_bar::window_name(self.location.as_ref(), self.root.as_deref());
         self.shell.update(cx, |shell, cx| {

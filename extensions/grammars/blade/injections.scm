@@ -146,3 +146,25 @@
   (#match? @_tag "^x-[a-z]+")
   (#match? @_attr "^:[a-z]+")
   (#set! injection.language "php_only"))
+
+; Ours (T476): Blade's own code, the template islands shaded among its HTML
+; (`@template.island`, which injecting ignores): {{ }}, {!! !!} and
+; @php ... @endphp, and directives with their parameters. The HTML between
+; them is `@template.text`: every form it takes at the top of a document,
+; elements, <script> and <style>, text, the doctype, entities and comments,
+; so a page of any of them has its islands.
+(php_statement) @template.island
+(directive) @template.island
+(directive_start) @template.island
+(directive_end) @template.island
+(conditional_keyword) @template.island
+(parameter) @template.island
+"(" @template.island
+")" @template.island
+(element) @template.text
+(script_element) @template.text
+(style_element) @template.text
+(text) @template.text
+(doctype) @template.text
+(entity) @template.text
+(comment) @template.text

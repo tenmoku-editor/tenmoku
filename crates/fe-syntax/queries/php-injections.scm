@@ -23,6 +23,14 @@
 ; only when its content has no backslash, as only then does the host text equal
 ; the regex text; `'\\d'` is two source characters. A double-quoted string
 ; with an interpolation stays plain.
+;
+; Template islands (T476), our own captures, which injecting ignores: the
+; whole program is `@template.island` and its HTML `@template.text`, which
+; is cut out of it, so what's left is the code from each `<?php` (or `<?=`)
+; to its `?>`, its blank rows and indentation too, shaded among the HTML
+; around it, as in `<?php if ($x): ?> <p> <?php endif ?>`. Outside the
+; HTML, a PHP file is all PHP, so this is exact however the code nests. A
+; file of code alone, with no text but blanks, has no islands.
 
 ((comment) @injection.content
   (#set! injection.language "phpdoc"))
@@ -54,3 +62,6 @@
   (#not-match? @injection.content "\\\\")
   (#set! injection.language "regex")
   (#set! injection.trim-delimiters))
+
+(program) @template.island
+(text) @template.text

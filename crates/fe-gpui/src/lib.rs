@@ -322,6 +322,10 @@ pub struct EditorTheme {
     pub debug_breakpoint_disabled: Hsla,
     /// The frame arrows and the current line's band's edge: the accent.
     pub debug_frame_arrow: Hsla,
+    /// Behind code in another language than the text around it: its
+    /// faint ground,
+    /// [`Tint::Embedded`](fe_editor::decorations::Tint::Embedded)'s.
+    pub embedded_background: Hsla,
 }
 
 impl EditorTheme {

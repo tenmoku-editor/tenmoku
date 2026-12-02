@@ -97,13 +97,14 @@ pub(super) fn tint_color(theme: &EditorTheme, tint: Tint) -> Hsla {
         Tint::Agent => theme.agent_lane,
         Tint::DebugCurrent => theme.debug_current_line,
         Tint::DebugFrame => theme.debug_frame_line,
+        Tint::Embedded => theme.embedded_background,
     }
 }
 
 /// A diff tint's own colour as a row's band or a word's highlight, painted
 /// as the theme has it, unfaded: the words' over their row's are what set
-/// them apart. So is the agent's band, its soft ground (`agent_row`), and
-/// the debugger's two, opaque. `None` for any other tint or kind.
+/// them apart. So is the agent's band, its soft ground (`agent_row`), the
+/// debugger's two, opaque, and embedded code's ground, band or highlight. `None` for any other tint or kind.
 pub(super) fn diff_color(theme: &EditorTheme, tint: Tint, kind: &DecorationKind) -> Option<Hsla> {
     match (tint, kind) {
         (Tint::DiffAdded, DecorationKind::RowBackground) => Some(theme.diff_added_row),
@@ -115,6 +116,11 @@ pub(super) fn diff_color(theme: &EditorTheme, tint: Tint, kind: &DecorationKind)
         // The debugger's bands are opaque, in place of the cursor line.
         (Tint::DebugCurrent, DecorationKind::RowBackground) => Some(theme.debug_current_line),
         (Tint::DebugFrame, DecorationKind::RowBackground) => Some(theme.debug_frame_line),
+        // Embedded code's ground, band and highlight alike, so a fragment's
+        // rows are one colour.
+        (Tint::Embedded, DecorationKind::RowBackground | DecorationKind::Highlight) => {
+            Some(theme.embedded_background)
+        }
         _ => None,
     }
 }

@@ -57,6 +57,11 @@ pub enum Tint {
     /// A caller frame selected in a stopped session's call stack: as a
     /// row's band, as [`Tint::DebugCurrent`]'s, its edge in muted text.
     DebugFrame,
+    /// Code in another language than the text around it, as a Markdown
+    /// fence's or a template's islands: a very faint ground of its own, as a
+    /// highlight over a row's text or a row's band, unfaded, so the rows of
+    /// a fragment read as one block.
+    Embedded,
 }
 
 /// A mark in the gutter.

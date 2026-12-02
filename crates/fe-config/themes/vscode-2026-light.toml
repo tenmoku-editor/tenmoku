@@ -159,6 +159,9 @@ debug_frame_line = "#fafafa"
 debug_breakpoint = "#ad0707"
 debug_breakpoint_disabled = "#787878"
 debug_frame_arrow = "#0069CC"
+# Behind injected code and template islands (editor.shade_embedded): the
+# foreground at 5%, so a change of language shows and its text keeps its contrast.
+embedded_background = "#2020200d"
 # Test coverage beside the change bar: the type teal, the error red, the warning yellow darkened to 3:1; covered is
 # not the git green, and each clears 3:1 on the editor.
 coverage_covered = "#267F99"

@@ -16,7 +16,7 @@ use crate::{
     Highlight, HighlightSpan, Language,
     brackets::Paired,
     highlight::{Capture, Highlights, Painted, flatten, highlighted},
-    injection::{self, Layers},
+    injection::{self, Layers, TextSearch},
     outline::ScopeIndex,
     runtime::ThreadParser,
 };
@@ -101,6 +101,12 @@ struct Cache {
     cut_short: VecDeque<(Range<usize>, u32)>,
     /// Kept across edits, which are applied to them as to the tree.
     layers: Layers,
+    /// How far [`Syntax::embedded_regions`] has looked for a template
+    /// language's text in the tree ([`injection::Islands::search_text`]).
+    /// An answer holds until the next parse, as an edit doesn't change it
+    /// until the reparse it brings; a search under way starts again after an
+    /// edit, which can move what it has looked through.
+    template_text: TextSearch,
 }
 
 impl Cache {
@@ -113,6 +119,7 @@ impl Cache {
     fn clear(&mut self) {
         self.forget_ranges();
         self.layers.clear();
+        self.template_text = TextSearch::default();
     }
 }
 
@@ -202,6 +209,9 @@ impl Syntax {
         let cache = self.cache.get_mut();
         if snapshot.id() != self.snapshot.id() || snapshot.version() != version {
             cache.forget_ranges();
+            if matches!(cache.template_text, TextSearch::Searching { .. }) {
+                cache.template_text = TextSearch::default();
+            }
             self.wide_brackets.get_mut().clear();
             *self.section_scopes.get_mut() = None;
         }
@@ -364,6 +374,7 @@ impl Syntax {
             tree.edit(&edit);
         }
         self.cache.get_mut().forget_ranges();
+        self.cache.get_mut().template_text = TextSearch::default();
         if parsed.window.is_some() {
             self.window = Some((included_range(&tree), tree));
             self.window_parsed = Some(version);
@@ -672,6 +683,93 @@ impl Syntax {
     /// children. Nothing is parsed here.
     pub fn injected_nodes(&self, range: Range<usize>) -> Vec<crate::InjectedNode> {
         self.cache.borrow().layers.nodes(&range)
+    }
+
+    /// The bytes in `range` that are in another language than the text
+    /// around them, by language, to shade: those of the injected layers kept,
+    /// as [`Syntax::injected_nodes`] reads them, but for those that aren't a
+    /// change of language, such as a Markdown paragraph's inline markup, a
+    /// doc comment's or a regex. Or, for a template language, which captures
+    /// its islands in its injections query as `@template.island`, the
+    /// islands, as the language's own region, and not its layers: its HTML is
+    /// the page. Each region's ranges are cut to `range`. Nothing is parsed
+    /// here; a template language's islands are queried within
+    /// [`QUERY_BUDGET`], as is the search, from the tree's start, for its
+    /// template text that comes first. See
+    /// [`Syntax::checked_embedded_regions`].
+    pub fn embedded_regions(&self, range: Range<usize>) -> Vec<crate::EmbeddedRegion> {
+        self.checked_embedded_regions(range).regions
+    }
+
+    /// [`Syntax::embedded_regions`], saying whether they're all there are. A
+    /// template language's islands aren't while the search for its text has
+    /// further to go, or when their query ran out of time: then there are
+    /// none, rather than an island over text not yet found in it, and the
+    /// next call goes on where this one stopped.
+    pub fn checked_embedded_regions(&self, range: Range<usize>) -> crate::EmbeddedRegions {
+        let none = |complete| crate::EmbeddedRegions {
+            regions: Vec::new(),
+            complete,
+        };
+        if self.failed.get() {
+            return none(true);
+        }
+        let text = self.snapshot.text();
+        let range = range.start.min(text.len())..range.end.min(text.len());
+        let Some(islands) =
+            (self.language.injections.as_ref()).and_then(|query| query.islands.as_ref())
+        else {
+            return crate::EmbeddedRegions {
+                regions: self.cache.borrow().layers.regions(&range),
+                complete: true,
+            };
+        };
+        let (tree, range) = match (&self.tree, &self.window) {
+            (Some(tree), _) => (tree, range),
+            (None, Some((window, tree))) => (
+                tree,
+                range.start.max(window.start)..range.end.min(window.end),
+            ),
+            (None, None) => return none(true),
+        };
+        if range.is_empty() {
+            return none(true);
+        }
+        let query = || {
+            let mut cache = self.cache.borrow_mut();
+            let deadline = Instant::now().checked_add(QUERY_BUDGET);
+            cache.template_text = islands.search_text(text, tree, cache.template_text, deadline);
+            match cache.template_text {
+                TextSearch::Found => {
+                    drop(cache);
+                    islands.find(text, tree, &range, Instant::now().checked_add(QUERY_BUDGET))
+                }
+                TextSearch::Absent => Some(Vec::new()),
+                TextSearch::Searching { .. } => None,
+            }
+        };
+        let Ok(ranges) = catch_unwind(AssertUnwindSafe(query)) else {
+            log::error!(
+                "{}: finding template islands panicked; showing plain text",
+                self.language.name()
+            );
+            self.failed.set(true);
+            return none(true);
+        };
+        let Some(ranges) = ranges else {
+            return none(false);
+        };
+        let regions = match ranges.is_empty() {
+            true => Vec::new(),
+            false => vec![crate::EmbeddedRegion {
+                language: self.language.name(),
+                ranges,
+            }],
+        };
+        crate::EmbeddedRegions {
+            regions,
+            complete: true,
+        }
     }
 
     /// The languages and ranges of the injected layers kept, sorted.

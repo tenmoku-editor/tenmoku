@@ -144,6 +144,7 @@ impl EditorTheme {
             debug_breakpoint: hsla(editor.debug_breakpoint),
             debug_breakpoint_disabled: hsla(editor.debug_breakpoint_disabled),
             debug_frame_arrow: hsla(editor.debug_frame_arrow),
+            embedded_background: hsla(editor.embedded_background),
         }
     }
 }

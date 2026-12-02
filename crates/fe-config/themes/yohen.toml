@@ -197,6 +197,9 @@ debug_frame_line = "#2a1a11"
 debug_breakpoint = "#f2716f"
 debug_breakpoint_disabled = "#827468"
 debug_frame_arrow = "#e0874c"
+# Behind injected code and template islands (editor.shade_embedded): the
+# foreground at 5%, so a change of language shows and its text keeps its contrast.
+embedded_background = "#ede4d60d"
 # Test coverage beside the change bar: seiji (the type colour), shinsha, kiseto; covered is
 # not the git green, and each clears 3:1 on the editor.
 coverage_covered = "#7fc9be"

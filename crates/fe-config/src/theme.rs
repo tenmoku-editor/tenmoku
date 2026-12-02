@@ -260,6 +260,12 @@ colors! {
         /// The frame arrows over the line numbers and the current line's
         /// band's edge: the accent. Falls back to `cursor`.
         debug_frame_arrow,
+        /// Behind code in another language than the text around it, with
+        /// `editor.shade_embedded`: an injected fragment, as a Markdown
+        /// fence's code or an HTML `<style>`'s, or a template language's
+        /// islands, as Blade's `{{ }}`. Very faint, the foreground at about
+        /// 5%, so the text on it keeps its contrast.
+        embedded_background,
         /// Behind the minimap.
         minimap_background,
         /// The minimap's slider over the visible rows.
@@ -615,7 +621,8 @@ impl EditorPalette {
     /// ([`EditorPalette::text_grounds`]), as the chrome's muted text is.
     /// First the backgrounds that colour lies on over another (the caret's
     /// line, the selection a completion row has, a diff's filler, sticky
-    /// scroll's hover) are brought down, by alpha, to where text can still
+    /// scroll's hover), and the embedded code's, which the code's text lies
+    /// on, are brought down, by alpha, to where text can still
     /// reach that on them ([`room_for_text`]), as the chrome's selected
     /// rows are: a mid-tone selection, as Monokai's, can't host it.
     pub fn high_contrast(&mut self) {
@@ -626,6 +633,11 @@ impl EditorPalette {
         editor.active_line = room_for_text(editor.active_line, &[background], HIGH_CONTRAST_TEXT);
         editor.selection = room_for_text(editor.selection, &[popover], HIGH_CONTRAST_TEXT);
         editor.diff_filler = room_for_text(editor.diff_filler, &[background], HIGH_CONTRAST_TEXT);
+        editor.embedded_background = room_for_text(
+            editor.embedded_background,
+            &[background],
+            HIGH_CONTRAST_TEXT,
+        );
         let filler = over(editor.diff_filler, background);
         editor.sticky_scroll_hover = room_for_text(
             editor.sticky_scroll_hover,
@@ -1026,6 +1038,7 @@ mod tests {
                 "selection",
                 "diff_filler",
                 "sticky_scroll_hover",
+                "embedded_background",
             ] {
                 let (before, after) = (editor(&normal, key), editor(&high, key));
                 assert_eq!(

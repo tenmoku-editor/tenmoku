@@ -68,7 +68,8 @@ use std::{
 
 use fe_buffer::Text;
 use tree_sitter::{
-    InputEdit, Node, Query, QueryCursorOptions, QueryError, StreamingIterator as _, Tree,
+    CaptureQuantifier, InputEdit, Node, Query, QueryCursor, QueryCursorOptions, QueryError,
+    StreamingIterator as _, Tree,
 };
 
 use crate::{
@@ -116,6 +117,71 @@ pub struct InjectedNode {
     pub range: Range<usize>,
     /// The index in the list of the node's parent, if it has one in the list.
     pub parent: Option<usize>,
+}
+
+/// Bytes in a language other than the text around them, as
+/// [`crate::Syntax::embedded_regions`] lists them: an injected layer's, such
+/// as a Markdown fence's code or an HTML `<style>`'s CSS, or a template
+/// language's islands, such as Blade's `{{ }}` and directives, between its
+/// HTML.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbeddedRegion {
+    /// The layer's language, or the template language's for its islands.
+    pub language: &'static str,
+    /// Sorted and apart, each cut to the range asked about.
+    pub ranges: Vec<Range<usize>>,
+}
+
+/// What [`crate::Syntax::checked_embedded_regions`] found, and whether
+/// it's all there is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmbeddedRegions {
+    pub regions: Vec<EmbeddedRegion>,
+    /// False when a template language's islands weren't all found in time:
+    /// the regions are then none, and asking again goes on looking.
+    pub complete: bool,
+}
+
+/// Injected languages that aren't a change of language to shade, wherever
+/// they're injected: decoration on the text around them, as a comment's
+/// doc markup, a regex or a format string's verbs are, or inline markup.
+const UNSHADED: &[&str] = &[
+    "comment",
+    "format-brace",
+    "format-py-percent",
+    "jsdoc",
+    "luadoc",
+    "markdown_inline",
+    "phpdoc",
+    "printf",
+    "printf-c",
+    "regex",
+    "rustdoc",
+    "rustdoc_inline",
+];
+
+/// Languages that are part of another's family, each with the language it's
+/// a part of: one injected into its family isn't a change of language.
+const FAMILIES: &[(&str, &str)] = &[
+    ("markdown_inline", "markdown"),
+    ("php_only", "php"),
+    ("rustdoc_inline", "rustdoc"),
+    ("tsx", "typescript"),
+];
+
+/// The language `name` is a part of, or itself.
+fn family(name: &str) -> &str {
+    (FAMILIES.iter())
+        .find(|(member, _)| *member == name)
+        .map_or(name, |(_, family)| family)
+}
+
+/// Whether a layer of `language` injected into text of `context`, the
+/// nearest language around it that's shaded or the host's, is shaded as
+/// embedded: not one of [`UNSHADED`], not in a comment, and not of
+/// `context`'s family.
+fn shades(context: &str, language: &str, in_comment: bool) -> bool {
+    !in_comment && !UNSHADED.contains(&language) && family(language) != family(context)
 }
 
 /// Adds `root` and, in order, its descendants that overlap `range`. Iterative,
@@ -185,6 +251,8 @@ struct Layer {
     edited: bool,
     /// The last [`Layers::pass`] that highlighted it.
     pass: u64,
+    /// Whether [`Layers::regions`] lists it ([`shades`]).
+    shaded: bool,
 }
 
 impl Layer {
@@ -241,6 +309,26 @@ impl Layers {
             );
         }
         nodes
+    }
+
+    /// The shaded layers kept ([`shades`]) with bytes in `range`, each with
+    /// those of its ranges, cut to `range`, sorted by where they start.
+    pub(crate) fn regions(&self, range: &Range<usize>) -> Vec<EmbeddedRegion> {
+        let mut regions: Vec<EmbeddedRegion> = (self.kept.iter())
+            .filter(|layer| layer.shaded)
+            .filter_map(|layer| {
+                let ranges: Vec<_> = (layer.ranges.iter())
+                    .filter(|bytes| overlaps(bytes, range))
+                    .map(|bytes| bytes.start.max(range.start)..bytes.end.min(range.end))
+                    .collect();
+                (!ranges.is_empty()).then(|| EmbeddedRegion {
+                    language: layer.language.name(),
+                    ranges,
+                })
+            })
+            .collect();
+        regions.sort_by_key(|region| region.ranges[0].start);
+        regions
     }
 
     /// The languages and ranges of the layers kept, sorted.
@@ -314,6 +402,26 @@ pub(crate) struct InjectionQuery {
     patterns: Vec<Pattern>,
     /// Each pattern's `injection.doc-prefix`, if it has one.
     doc_prefixes: Vec<Option<Box<str>>>,
+    /// The template islands, if the query captures any.
+    pub(crate) islands: Option<Islands>,
+}
+
+/// A template language's islands: the patterns of its injections query that
+/// capture `@template.island` or `@template.text`, which injecting ignores.
+///
+/// A template language, such as Blade, Twig or PHP, has its own code in
+/// islands among text in another language, HTML. It captures the islands'
+/// nodes as `@template.island`, and may capture the text's as
+/// `@template.text`: text inside an island, as PHP's HTML between `?>` and
+/// `<?php` inside an `if` block, is cut out of it, and text holding one, as
+/// Blade's HTML element around a `{{ }}`, is left as it is. With `@template.text`, a
+/// file whose text is only blanks has no islands: a PHP file of code alone
+/// is all one island, and nothing in it stands out. Without it, every file
+/// has its islands.
+pub(crate) struct Islands {
+    query: Query,
+    island: u32,
+    text: Option<u32>,
 }
 
 #[derive(Default)]
@@ -331,7 +439,38 @@ struct Pattern {
 
 impl InjectionQuery {
     pub(crate) fn new(grammar: &tree_sitter::Language, source: &str) -> Result<Self, QueryError> {
-        let query = Query::new(grammar, source)?;
+        let mut query = Query::new(grammar, source)?;
+        let island = query.capture_index_for_name("template.island");
+        let text = query.capture_index_for_name("template.text");
+        let uses = |ix: usize, capture: Option<u32>| {
+            capture.is_some_and(|capture| {
+                query.capture_quantifiers(ix)[capture as usize] != CaptureQuantifier::Zero
+            })
+        };
+        let template: Vec<bool> = (0..query.pattern_count())
+            .map(|ix| uses(ix, island) || uses(ix, text))
+            .collect();
+        let islands = match island {
+            Some(island) => {
+                let mut islands = Query::new(grammar, source)?;
+                for (ix, template) in template.iter().enumerate() {
+                    if !template {
+                        islands.disable_pattern(ix);
+                    }
+                }
+                Some(Islands {
+                    query: islands,
+                    island,
+                    text,
+                })
+            }
+            None => None,
+        };
+        for (ix, template) in template.iter().enumerate() {
+            if *template {
+                query.disable_pattern(ix);
+            }
+        }
         let patterns = (0..query.pattern_count())
             .map(|ix| {
                 let mut pattern = Pattern::default();
@@ -374,9 +513,283 @@ impl InjectionQuery {
             content: query.capture_index_for_name("injection.content"),
             language: query.capture_index_for_name("injection.language"),
             patterns,
+            islands,
             query,
         })
     }
+}
+
+/// How far the search for a template language's text has got
+/// ([`Islands::search_text`]), kept between calls so it can go on where it
+/// stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextSearch {
+    /// The bytes before `from` have none, and the next query looks through
+    /// `window` bytes more.
+    Searching { from: usize, window: usize },
+    /// Some was found, or the language captures none.
+    Found,
+    /// None, but blanks, in the whole tree.
+    Absent,
+}
+
+impl Default for TextSearch {
+    fn default() -> Self {
+        Self::Searching {
+            from: 0,
+            window: TEXT_WINDOW,
+        }
+    }
+}
+
+/// How many bytes [`Islands::search_text`] first looks through a query, and
+/// the least and most it narrows or widens to: narrower after a query that
+/// ran out of time, so the next can finish, wider after one that didn't.
+const TEXT_WINDOW: usize = 64 * 1024;
+const MIN_TEXT_WINDOW: usize = 4 * 1024;
+const MAX_TEXT_WINDOW: usize = 1024 * 1024;
+
+impl Islands {
+    /// The bytes of the islands in `tree` that `range` overlaps, less the
+    /// template text inside them, with those only spaces or tabs apart
+    /// joined, cut to `range`, sorted and apart. `None` if the query stopped
+    /// short, by `deadline` or [`MAX_INJECTIONS`]: an island found could hold
+    /// text not found yet, which mustn't be shaded as the island.
+    pub(crate) fn find(
+        &self,
+        text: &Text,
+        tree: &Tree,
+        range: &Range<usize>,
+        deadline: Option<Instant>,
+    ) -> Option<Vec<Range<usize>>> {
+        let (mut islands, mut cut) = (Vec::new(), Vec::new());
+        let mut found = 0;
+        let mut cursor = QueryCursor::new();
+        cursor.set_byte_range(range.clone());
+        let source = |node: Node| chunks(text, node.byte_range());
+        let mut progress = |_: &_| until(deadline);
+        let options = QueryCursorOptions::new().progress_callback(&mut progress);
+        let mut matches =
+            cursor.matches_with_options(&self.query, tree.root_node(), source, options);
+        let mut finished = false;
+        while found < MAX_INJECTIONS {
+            let Some(matched) = matches.next() else {
+                finished = true;
+                break;
+            };
+            found += 1;
+            for capture in matched.captures() {
+                let bytes = capture.node.byte_range();
+                if capture.index == self.island {
+                    islands.push(bytes);
+                } else if Some(capture.index) == self.text {
+                    cut.push(bytes);
+                }
+            }
+        }
+        // The matches end early once the deadline passes, as they do at the
+        // end.
+        if !finished || out_of_time(deadline) {
+            return None;
+        }
+        let islands = merge(islands);
+        // Only the text inside an island: an HTML element can hold one.
+        let cut: Vec<_> = (cut.into_iter())
+            .filter(|text| {
+                let at = islands.partition_point(|island| island.end < text.end);
+                (islands.get(at)).is_some_and(|island| island.start <= text.start)
+            })
+            .collect();
+        let islands = subtract(&islands, &merge(cut));
+        // Those with only spaces or tabs between them read as one, as a
+        // directive and its parameter: `@if ($x)`. Blanks next to text cut
+        // out, as the line break after `?>`, are the text's.
+        let mut joined: Vec<Range<usize>> = Vec::with_capacity(islands.len());
+        for island in islands {
+            let Some(island) = trim_blanks(text, island, deadline)? else {
+                continue;
+            };
+            match joined.last_mut() {
+                Some(last)
+                    if chunks(text, last.end..island.start)
+                        .all(|chunk| chunk.iter().all(|byte| matches!(byte, b' ' | b'\t'))) =>
+                {
+                    last.end = island.end;
+                }
+                _ => joined.push(island),
+            }
+        }
+        Some(
+            (joined.into_iter())
+                .filter(|bytes| overlaps(bytes, range))
+                .map(|bytes| bytes.start.max(range.start)..bytes.end.min(range.end))
+                .collect(),
+        )
+    }
+
+    /// Goes on with `search` for template text other than blanks in `tree`,
+    /// from its start, a window of bytes a query, until it finds some, has
+    /// looked through the whole tree, or `deadline` passes: then the search
+    /// so far, to go on with next time. A language that captures no text has
+    /// it [`TextSearch::Found`].
+    pub(crate) fn search_text(
+        &self,
+        text: &Text,
+        tree: &Tree,
+        search: TextSearch,
+        deadline: Option<Instant>,
+    ) -> TextSearch {
+        let Some(index) = self.text else {
+            return TextSearch::Found;
+        };
+        let TextSearch::Searching {
+            mut from,
+            mut window,
+        } = search
+        else {
+            return search;
+        };
+        let end = text.len().max(tree.root_node().end_byte());
+        while from < end {
+            if out_of_time(deadline) {
+                return TextSearch::Searching { from, window };
+            }
+            let bytes = from..from.saturating_add(window).min(end);
+            match self.text_in(text, tree, index, &bytes, deadline) {
+                Some(true) => return TextSearch::Found,
+                Some(false) => {
+                    from = bytes.end;
+                    window = (window * 2).min(MAX_TEXT_WINDOW);
+                }
+                None => {
+                    window = (window / 2).max(MIN_TEXT_WINDOW);
+                    return TextSearch::Searching { from, window };
+                }
+            }
+        }
+        TextSearch::Absent
+    }
+
+    /// Whether `bytes` of `tree` have template text, captured as `index`,
+    /// other than blanks; `None` if `deadline` passed before the query
+    /// finished. Only a capture's bytes in `bytes` are looked at, so a long
+    /// node isn't read again for each window it reaches into.
+    fn text_in(
+        &self,
+        text: &Text,
+        tree: &Tree,
+        index: u32,
+        bytes: &Range<usize>,
+        deadline: Option<Instant>,
+    ) -> Option<bool> {
+        let mut cursor = QueryCursor::new();
+        cursor.set_byte_range(bytes.clone());
+        let source = |node: Node| chunks(text, node.byte_range());
+        let mut progress = |_: &_| until(deadline);
+        let options = QueryCursorOptions::new().progress_callback(&mut progress);
+        let mut matches =
+            cursor.matches_with_options(&self.query, tree.root_node(), source, options);
+        let blank = |node: Node| {
+            let range = node.byte_range();
+            let range = range.start.max(bytes.start)..range.end.min(bytes.end);
+            chunks(text, range).all(|chunk| chunk.iter().all(u8::is_ascii_whitespace))
+        };
+        while let Some(matched) = matches.next() {
+            if (matched.captures().iter())
+                .any(|capture| capture.index == index && !blank(capture.node))
+            {
+                return Some(true);
+            }
+        }
+        (!out_of_time(deadline)).then_some(false)
+    }
+}
+
+/// How many bytes [`trim_blanks`] reads at a time, between deadline checks.
+const TRIM_STEP: usize = 4096;
+
+/// `range` without the ASCII whitespace at either end, `Some(None)` if
+/// that leaves nothing, and `None` if `deadline` passed first. The blanks
+/// are read a step at a time from each end, so a blank run, however long,
+/// costs its length, and never leaves blanks in the island on its way.
+fn trim_blanks(
+    text: &Text,
+    mut range: Range<usize>,
+    deadline: Option<Instant>,
+) -> Option<Option<Range<usize>>> {
+    'start: while range.start < range.end {
+        if out_of_time(deadline) {
+            return None;
+        }
+        let step = range.start..range.end.min(range.start.saturating_add(TRIM_STEP));
+        for chunk in chunks(text, step.clone()) {
+            match chunk.iter().position(|byte| !byte.is_ascii_whitespace()) {
+                Some(at) => {
+                    range.start += at;
+                    break 'start;
+                }
+                None => range.start += chunk.len(),
+            }
+        }
+        range.start = range.start.max(step.end);
+    }
+    while range.start < range.end {
+        if out_of_time(deadline) {
+            return None;
+        }
+        // From a char's start, as `chunks` reads it, so offsets line up.
+        let from = range.end.saturating_sub(TRIM_STEP).max(range.start);
+        let step = text
+            .clip_offset(from, fe_buffer::Bias::Left)
+            .max(range.start)..range.end;
+        let bytes: Vec<u8> = chunks(text, step.clone()).flatten().copied().collect();
+        match bytes.iter().rposition(|byte| !byte.is_ascii_whitespace()) {
+            Some(at) => {
+                range.end = step.start + at + 1;
+                break;
+            }
+            None => range.end = step.start,
+        }
+    }
+    Some((!range.is_empty()).then_some(range))
+}
+
+/// `ranges` sorted, with those that overlap or meet joined.
+fn merge(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges.into_iter().filter(|range| !range.is_empty()) {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// The bytes of `ranges` not in `cut`, both sorted and apart.
+fn subtract(ranges: &[Range<usize>], cut: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut left = Vec::new();
+    let mut next = 0;
+    for range in ranges {
+        let mut from = range.start;
+        // The cuts ending before this range ends can't reach a later one.
+        while next < cut.len() && cut[next].end <= from {
+            next += 1;
+        }
+        let mut at = next;
+        while at < cut.len() && cut[at].start < range.end {
+            if cut[at].start > from {
+                left.push(from..cut[at].start);
+            }
+            from = from.max(cut[at].end);
+            at += 1;
+        }
+        if from < range.end {
+            left.push(from..range.end);
+        }
+    }
+    left
 }
 
 /// The tree that layers are injected into.
@@ -428,7 +841,14 @@ pub(crate) fn paint(
         complete: true,
         skipped: false,
     };
-    let spans = painter.paint(host.language, host.tree, None, 1, spans);
+    let spans = painter.paint(
+        host.language,
+        host.tree,
+        None,
+        host.language.name(),
+        1,
+        spans,
+    );
     let (markup, complete, skipped) = (painter.markup, painter.complete, painter.skipped);
     layers.highlighted(range, complete, host.parsed);
     (spans, markup, complete, skipped)
@@ -439,6 +859,8 @@ pub(crate) fn paint(
 struct Injection {
     language: &'static Language,
     ranges: Vec<Range<usize>>,
+    /// Whether its content is a comment, or in one.
+    in_comment: bool,
 }
 
 struct Painter<'a> {
@@ -461,12 +883,15 @@ struct Painter<'a> {
 impl Painter<'_> {
     /// `spans` with the highlights of `tree`'s injections painted over them.
     /// `parent` is the ranges `tree` was parsed from if it's a layer itself,
-    /// at `depth - 1`.
+    /// at `depth - 1`. `context` is the language a layer injected here is
+    /// shaded against ([`shades`]): `tree`'s, or, if `tree` isn't shaded, the
+    /// one it was shaded against.
     fn paint(
         &mut self,
         language: &Language,
         tree: &Tree,
         parent: Option<&[Range<usize>]>,
+        context: &'static str,
         depth: usize,
         mut spans: Vec<Painted>,
     ) -> Vec<Painted> {
@@ -482,7 +907,9 @@ impl Painter<'_> {
                 self.complete = false;
                 break;
             }
-            let Some(layer) = self.layer(&injection) else {
+            let name = injection.language.name();
+            let shaded = shades(context, name, injection.in_comment);
+            let Some(layer) = self.layer(&injection, shaded) else {
                 continue;
             };
             let dialect = match injection.language.name() {
@@ -511,6 +938,7 @@ impl Painter<'_> {
                 injection.language,
                 &layer,
                 Some(&injection.ranges),
+                if shaded { name } else { context },
                 depth + 1,
                 own,
             );
@@ -719,7 +1147,14 @@ impl Painter<'_> {
                 .get(first)
                 .is_some_and(|range| range.start < self.range.end)
             {
-                injections.push(Injection { language, ranges });
+                let comment = |node: Node| node.kind().contains("comment");
+                let in_comment = (content.iter())
+                    .any(|node| comment(*node) || node.parent().is_some_and(comment));
+                injections.push(Injection {
+                    language,
+                    ranges,
+                    in_comment,
+                });
             }
         }
         // The query, too, may have stopped. Some injections may be missing:
@@ -734,7 +1169,7 @@ impl Painter<'_> {
     /// the same bytes and not edited since, else parsed, incrementally from a
     /// kept layer that an edit touched at the same place. `None` if looking
     /// for it or parsing it ran out of time.
-    fn layer(&mut self, injection: &Injection) -> Option<Tree> {
+    fn layer(&mut self, injection: &Injection, shaded: bool) -> Option<Tree> {
         let layers = &mut *self.layers;
         let deadline = self.deadline;
         let pass = layers.pass;
@@ -766,6 +1201,7 @@ impl Painter<'_> {
         if let Some(ix) = kept {
             let layer = &mut layers.kept[ix];
             layer.pass = pass;
+            layer.shaded = shaded;
             if exact.is_some() || !self.host_parsed {
                 return Some(layer.tree.clone());
             }
@@ -817,6 +1253,7 @@ impl Painter<'_> {
             tree: tree.clone(),
             edited: false,
             pass,
+            shaded,
         };
         match kept {
             Some(ix) => layers.kept[ix] = layer,
@@ -1348,3 +1785,140 @@ mod doc_prefix_tests;
 mod root_traversal_tests;
 #[cfg(test)]
 mod tests;
+
+/// Template islands cut short: never an island over text not yet found
+/// (T476 F3), and a search for the template's text that runs out of time
+/// goes on later rather than answering none (F2). HTML stands in for a
+/// template language: the whole document is the island and its text the
+/// template text, as PHP's query has it.
+#[cfg(all(test, feature = "html"))]
+mod island_tests {
+    use std::time::{Duration, Instant};
+
+    use fe_buffer::Text;
+    use tree_sitter::{Parser, Tree};
+
+    use super::{InjectionQuery, Islands, TextSearch};
+    use crate::syntax::{DEADLINE_AFTER, DEADLINE_CHECKS};
+
+    fn islands() -> Islands {
+        let grammar = &crate::language_by_name("html").unwrap().grammar;
+        let query = "(document) @template.island\n(text) @template.text\n";
+        (InjectionQuery::new(grammar, query).unwrap().islands).expect("islands")
+    }
+
+    fn parse(source: &str) -> (Text, Tree) {
+        let mut parser = Parser::new();
+        let grammar = &crate::language_by_name("html").unwrap().grammar;
+        parser.set_language(grammar).unwrap();
+        (Text::new(source), parser.parse(source, None).unwrap())
+    }
+
+    /// Runs `f` with every deadline passing after `after` checks.
+    fn with_deadline_after<T>(after: usize, f: impl FnOnce() -> T) -> T {
+        DEADLINE_CHECKS.set(0);
+        DEADLINE_AFTER.set(after);
+        let result = f();
+        DEADLINE_AFTER.set(usize::MAX);
+        result
+    }
+
+    fn far() -> Option<Instant> {
+        Instant::now().checked_add(Duration::from_secs(3600))
+    }
+
+    #[test]
+    fn islands_found_short_are_none_never_over_text() {
+        let source = "<p>one</p>\n<div>\n  <p>two</p>\n</div>\n<p>three</p>\n";
+        let (text, tree) = parse(source);
+        let islands = islands();
+        let whole = islands
+            .find(&text, &tree, &(0..source.len()), far())
+            .unwrap();
+        let shown: Vec<_> = whole.iter().map(|range| &source[range.clone()]).collect();
+        assert_eq!(
+            shown,
+            ["<p>", "</p>\n<div>\n  <p>", "</p>\n</div>\n<p>", "</p>"]
+        );
+        // However early the deadline passes: all of them, or none.
+        let mut cut_short = 0;
+        for after in 0..64 {
+            let found = with_deadline_after(after, || {
+                islands.find(&text, &tree, &(0..source.len()), far())
+            });
+            match found {
+                None => cut_short += 1,
+                Some(found) => assert_eq!(found, whole, "after {after} checks"),
+            }
+        }
+        assert!(cut_short > 0, "a deadline cut some short");
+    }
+
+    #[test]
+    fn long_blanks_next_to_text_are_trimmed_whole() {
+        // Far more blanks than one step reads, either side of the text.
+        let blanks = " \n".repeat(6000);
+        let source = format!("<p>{blanks}one{blanks}</p>\n");
+        let (text, tree) = parse(&source);
+        let islands = islands();
+        let found = islands
+            .find(&text, &tree, &(0..source.len()), far())
+            .unwrap();
+        let shown: Vec<_> = found.iter().map(|range| &source[range.clone()]).collect();
+        assert_eq!(shown, ["<p>", "</p>"]);
+        // Out of time partway through the blanks: none, never an island
+        // over some of them.
+        for after in 0..64 {
+            let found = with_deadline_after(after, || {
+                islands.find(&text, &tree, &(0..source.len()), far())
+            });
+            if let Some(found) = found {
+                let shown: Vec<_> = found.iter().map(|range| &source[range.clone()]).collect();
+                assert_eq!(shown, ["<p>", "</p>"], "after {after} checks");
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_search_out_of_time_goes_on_later() {
+        // The text comes after a run of elements with none.
+        let source = format!("{}<p>x</p>\n", "<br>\n".repeat(4000));
+        let (text, tree) = parse(&source);
+        let islands = islands();
+        assert_eq!(
+            islands.search_text(&text, &tree, TextSearch::default(), far()),
+            TextSearch::Found
+        );
+        // Out of time before the first capture: still searching, from where
+        // it stopped, never none.
+        let mut search = with_deadline_after(0, || {
+            islands.search_text(&text, &tree, TextSearch::default(), far())
+        });
+        assert!(matches!(search, TextSearch::Searching { .. }), "{search:?}");
+        // More time each try, till a window's query can finish.
+        let mut tries = 0;
+        for after in 1..1000 {
+            tries += 1;
+            search =
+                with_deadline_after(after, || islands.search_text(&text, &tree, search, far()));
+            assert_ne!(search, TextSearch::Absent, "after {after} checks");
+            if search == TextSearch::Found {
+                break;
+            }
+        }
+        assert_eq!(search, TextSearch::Found);
+        assert!(tries > 1, "it went on from where it stopped");
+
+        // Only blanks: none, once it has looked through it all.
+        let blank = "<br>\n  <hr>\n".repeat(4000);
+        let (text, tree) = parse(&blank);
+        let mut search = with_deadline_after(1, || {
+            islands.search_text(&text, &tree, TextSearch::default(), far())
+        });
+        assert!(matches!(search, TextSearch::Searching { .. }), "{search:?}");
+        while matches!(search, TextSearch::Searching { .. }) {
+            search = islands.search_text(&text, &tree, search, far());
+        }
+        assert_eq!(search, TextSearch::Absent);
+    }
+}
