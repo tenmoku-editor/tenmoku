@@ -606,6 +606,8 @@ mod spinner_tests;
 #[cfg(test)]
 mod start_page_tests;
 #[cfg(test)]
+mod structural_search_tests;
+#[cfg(test)]
 mod tab_index_commands_tests;
 #[cfg(test)]
 mod task_commands_tests;

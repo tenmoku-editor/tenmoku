@@ -2955,6 +2955,7 @@ dependencies = [
  "fe-remote-client",
  "fe-remote-proto",
  "fe-runlog",
+ "fe-structural",
  "fe-syntax",
  "fe-terminal-view",
  "fe-test-support",

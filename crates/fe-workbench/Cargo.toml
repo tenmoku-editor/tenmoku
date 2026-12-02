@@ -53,6 +53,8 @@ fe-nav.workspace = true
 fe-project.workspace = true
 # Test runs' output read into test events, and each test's history.
 fe-runlog = { path = "../fe-runlog" }
+# The Search panel's structural mode: its patterns and its project scan.
+fe-structural.workspace = true
 fe-syntax.workspace = true
 # A viewer's text, to put its caret on a revealed row.
 fe-text.workspace = true

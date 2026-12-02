@@ -734,6 +734,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `search.toggle_preserve_case` | Toggle Preserve Case | <kbd>⌥⌘P</kbd> | <kbd>Alt+P</kbd> |
 | `search.toggle_regex` | Toggle Regex | <kbd>⌥⌘R</kbd> | <kbd>Alt+R</kbd> |
 | `search.toggle_replace` | Toggle Replace | — | — |
+| `search.toggle_structural` | Toggle Structural Search | — | — |
 | `search.toggle_whole_word` | Toggle Whole Word | <kbd>⌥⌘W</kbd> | <kbd>Alt+W</kbd> |
 | `search.view_as_list` | View as List | — | — |
 | `search.view_as_tree` | View as Tree | — | — |

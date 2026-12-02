@@ -14,6 +14,13 @@ workbench-search-exclude-placeholder = files to exclude
 workbench-search-match-case = Match Case
 workbench-search-whole-word = Match Whole Word
 workbench-search-regex = Use Regular Expression
+# The braces toggle: the query is a structural pattern, code with
+# metavariables such as `$X`, matched against files' syntax trees.
+workbench-search-structural = Structural Search
+# The chip after the toggles with Structural on, naming the pattern's
+# language: its tooltip, and its menu's accessible name.
+workbench-search-language = Pattern Language
+workbench-search-language-menu = Pattern Language
 workbench-search-details = Toggle Search Details
 # The chevron at the left of the query that shows and hides the replace field.
 workbench-search-toggle-replace = Toggle Replace
@@ -130,3 +137,35 @@ workbench-search-why-invalid = it isn't valid { $label }: { $error }
 workbench-search-why-unwritable = it can't be written as { $label }: { $error }
 # `$why` is one of the reasons above, for a file replaced in its open editor.
 workbench-search-why-not-in-editor = { $why }: saved, but not in its editor
+
+## Structural search: a result row's extra lines, and why a pattern didn't compile
+
+# After a match row whose match runs on past its first line.
+workbench-search-more-lines =
+    { $lines ->
+        [one] +1 line
+       *[other] +{ $lines } lines
+    }
+# Under the pattern field: `$reason` is one of the reasons below, and `$line`
+# and `$column`, from 1, where in the pattern it went wrong.
+workbench-search-pattern-error = { $reason } (line { $line }, column { $column })
+workbench-search-pattern-empty = The pattern is empty
+# `$language` is the pattern's language, as its chip names it.
+workbench-search-pattern-syntax = The pattern doesn't parse as { $language }
+workbench-search-pattern-metavar-not-a-node = A metavariable here doesn't stand for one node
+workbench-search-pattern-mixed-metavar = A name is used both as $NAME and as $$$NAME
+workbench-search-pattern-unknown-constraint = This where line isn't a constraint
+workbench-search-pattern-unbound-metavar = This constraint names a metavariable the pattern doesn't have
+workbench-search-pattern-invalid-regex = This regex isn't a valid regular expression
+workbench-search-pattern-varying-repeats = Only one repeated name may follow a choice of $$$ metavariables
+workbench-search-pattern-parse-failed = { $language } couldn't parse the pattern
+workbench-search-pattern-no-language = { $language } isn't installed
+# The status line of a remote window's Search panel with Structural on:
+# structural search scans this machine's files, not the host's.
+workbench-search-structural-remote = Structural search isn't available in remote windows yet
+
+## Commands
+
+# Its title in the palette and the Keyboard Shortcuts editor; the other search
+# commands' are in commands.ftl.
+command-search-toggle_structural = Toggle Structural Search

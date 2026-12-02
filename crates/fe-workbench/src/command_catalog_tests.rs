@@ -699,6 +699,34 @@ fn the_preserve_case_commands_are_in_the_catalog() {
     );
 }
 
+/// The search panel's Structural toggle is a command, in the catalog with
+/// its title from search.ftl and the panel's context, and no default key
+/// binds it.
+#[test]
+fn structural_toggle_is_a_command_search_toggle_structural() {
+    let id = "search.toggle_structural";
+    let command = CommandId::parse(id).unwrap();
+    assert_eq!(
+        crate::command_catalog().check(&command, &Value::Null),
+        Ok(())
+    );
+    let registry = crate::search_panel::registry();
+    let meta = (registry.commands()).find(|meta| meta.id.as_str() == id);
+    let meta = meta.expect("search.toggle_structural");
+    assert_eq!(meta.title.to_string(), "Toggle Structural Search");
+    assert_eq!(
+        meta.context.as_ref().map(ToString::to_string).as_deref(),
+        Some("search_panel")
+    );
+    assert_eq!(
+        kiln_l10n::message("command-search-toggle_structural"),
+        "Toggle Structural Search"
+    );
+    for keymap in [fe_keymap::DEFAULT_MACOS, fe_keymap::DEFAULT_LINUX] {
+        assert!(!bound(keymap).iter().any(|(bound, _)| *bound == command));
+    }
+}
+
 /// The end of line commands are registered with these IDs and titles.
 #[test]
 fn the_end_of_line_commands_have_their_ids_and_titles() {

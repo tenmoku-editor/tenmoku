@@ -54,6 +54,10 @@
 //! line's lossy decoding, which is what the preview and the editor's text
 //! are made of, rather than in its bytes on disk as the search gives them:
 //! see [`decode_offsets`].
+//!
+//! Structural (`search.toggle_structural`, the braces toggle) takes the query
+//! as a pattern of fe-structural's instead, in a code field with a language
+//! chip, each row a match rather than a line: see [`structural_search`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -101,6 +105,7 @@ use crate::{
     workbench_commands::{ReplaceAllInFiles, ReplaceInFiles, invoked_in},
 };
 use search_replace::{Boundary, MakeEdits, Target};
+use structural_search::StructuralState;
 
 /// Project search in the sidebar: focused when shown, for its input.
 pub(crate) const SIDEBAR: crate::dock::SidebarPanel = crate::dock::SidebarPanel {
@@ -134,6 +139,8 @@ enum SearchOption {
     Regex,
     MatchCase,
     WholeWord,
+    /// The query is a structural pattern: [`structural_search`].
+    Structural,
 }
 
 enum Status {
@@ -257,6 +264,8 @@ pub struct SearchPanel {
     clears: u64,
     scroll: UniformListScrollHandle,
     toggles: ScrollHandle,
+    /// Structural search's toggle, pattern field and language.
+    structural: StructuralState,
     /// This panel, for the dock header's actions to reach it.
     this: WeakEntity<Self>,
     /// The row ranges the last frame built.
@@ -333,6 +342,7 @@ impl SearchPanel {
             clears: 0,
             scroll: UniformListScrollHandle::new(),
             toggles: ScrollHandle::new(),
+            structural: StructuralState::default(),
             this: cx.weak_entity(),
             #[cfg(test)]
             built: Vec::new(),
@@ -380,6 +390,15 @@ impl SearchPanel {
     /// The path filter the include and exclude fields make, as the host
     /// takes it, once it's checked here to parse as a [`PathFilter`].
     fn filter(&self, root: &Path, cx: &gpui::App) -> Result<SearchFilter, fe_project::GlobError> {
+        let (include, exclude) = self.globs(cx);
+        let include: Vec<&str> = include.iter().map(String::as_str).collect();
+        let exclude: Vec<&str> = exclude.iter().map(String::as_str).collect();
+        PathFilter::new(root, &include, &exclude)?;
+        Ok(SearchFilter::globs(&include, &exclude))
+    }
+
+    /// The include and exclude fields' globs, each comma-separated.
+    fn globs(&self, cx: &gpui::App) -> (Vec<String>, Vec<String>) {
         let globs = |input: &Entity<TextInput>| -> Vec<String> {
             input
                 .read(cx)
@@ -390,16 +409,16 @@ impl SearchPanel {
                 .map(str::to_owned)
                 .collect()
         };
-        let (include, exclude) = (globs(&self.include), globs(&self.exclude));
-        let include: Vec<&str> = include.iter().map(String::as_str).collect();
-        let exclude: Vec<&str> = exclude.iter().map(String::as_str).collect();
-        PathFilter::new(root, &include, &exclude)?;
-        Ok(SearchFilter::globs(&include, &exclude))
+        (globs(&self.include), globs(&self.exclude))
     }
 
     /// Cancels the running search and starts a new one for the query,
-    /// unless it's empty: that clears the results.
+    /// unless it's empty: that clears the results. With Structural on, the
+    /// query is the pattern ([`SearchPanel::run_structural`]).
     pub fn run(&mut self, cx: &mut Context<Self>) {
+        if self.structural.enabled {
+            return self.run_structural(cx);
+        }
         let generation = self.restart(cx);
         self.notice = None;
         let query = self.query(cx);
@@ -434,10 +453,24 @@ impl SearchPanel {
                 });
             })
         });
+        self.stream_results(generation, batches, search, Self::append, cx);
+    }
+
+    /// Runs `generation`'s search, `search`, to its end: each of its
+    /// `batches` handed to `append` as it comes, then its end to
+    /// [`SearchPanel::finished`].
+    fn stream_results<B: 'static>(
+        &mut self,
+        generation: u64,
+        batches: async_channel::Receiver<(u64, B)>,
+        search: Task<Result<SearchSummary, SearchFailed>>,
+        append: fn(&mut Self, u64, B, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) {
         self.running = Some(cx.spawn(async move |panel, cx| {
             // The channel closes once the search returns.
             while let Ok((generation, batch)) = batches.recv().await {
-                let appended = panel.update(cx, |panel, cx| panel.append(generation, batch, cx));
+                let appended = panel.update(cx, |panel, cx| append(panel, generation, batch, cx));
                 if appended.is_err() {
                     return;
                 }
@@ -461,6 +494,7 @@ impl SearchPanel {
         self.files.clear();
         self.collapsed.clear();
         self.collapsed_folders.clear();
+        self.structural.restarted();
         self.selected = None;
         self.rebuild_rows();
         self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
@@ -686,9 +720,9 @@ impl SearchPanel {
         cx.notify();
     }
 
-    /// Whether Refresh applies: unless the query is empty.
+    /// Whether Refresh applies: unless the query (or the pattern) is empty.
     fn can_refresh(&self, cx: &App) -> bool {
-        !self.input.read(cx).text().is_empty()
+        self.has_query(cx)
     }
 
     /// Reruns the query, with the options and filters as they are, unless
@@ -703,7 +737,9 @@ impl SearchPanel {
     /// empty and there are no results.
     fn can_clear(&self, cx: &App) -> bool {
         let fields = [&self.input, &self.replace, &self.include, &self.exclude];
-        !self.files.is_empty() || fields.iter().any(|input| !input.read(cx).text().is_empty())
+        !self.files.is_empty()
+            || self.has_query(cx)
+            || fields.iter().any(|input| !input.read(cx).text().is_empty())
     }
 
     /// Cancels the running search and empties the query, the replacement,
@@ -717,7 +753,8 @@ impl SearchPanel {
         for input in [&self.input, &self.replace, &self.include, &self.exclude] {
             input.update(cx, |input, cx| input.set_text("", cx));
         }
-        window.focus(&gpui::Focusable::focus_handle(&self.input, cx), cx);
+        self.clear_pattern(cx);
+        window.focus(&self.field_focus(cx), cx);
         cx.notify();
     }
 
@@ -758,15 +795,23 @@ impl SearchPanel {
         cx.notify();
     }
 
-    /// Flips `option`, and reruns the query unless it's empty.
+    /// Flips `option`, and reruns the query unless it's empty. Regex and
+    /// Whole Word turn Structural off ([`SearchPanel::set_structural`]).
     fn toggle(&mut self, option: SearchOption, cx: &mut Context<Self>) {
+        if option == SearchOption::Structural {
+            return self.set_structural(!self.structural.enabled, cx);
+        }
+        if option != SearchOption::MatchCase && self.structural.enabled {
+            self.leave_structural(cx);
+        }
         let flag = match option {
             SearchOption::Regex => &mut self.regex,
             SearchOption::MatchCase => &mut self.match_case,
             SearchOption::WholeWord => &mut self.whole_word,
+            SearchOption::Structural => return,
         };
         *flag = !*flag;
-        if !self.input.read(cx).text().is_empty() {
+        if self.has_query(cx) {
             self.run(cx);
         }
         cx.notify();
@@ -876,6 +921,7 @@ impl SearchPanel {
             Some(SearchOp::ToggleRegex) => Some(SearchOption::Regex),
             Some(SearchOp::ToggleCase) => Some(SearchOption::MatchCase),
             Some(SearchOp::ToggleWholeWord) => Some(SearchOption::WholeWord),
+            Some(SearchOp::ToggleStructural) => Some(SearchOption::Structural),
             Some(SearchOp::Submit) => {
                 return self
                     .focused_input(window, cx)
@@ -1187,7 +1233,7 @@ impl SearchPanel {
     /// `search.replace_in_file`: the selected file's Replace button, or its
     /// folder's, while the replace field shows them.
     fn replace_selected(&mut self, cx: &mut Context<Self>) {
-        if !self.replace_shown {
+        if !self.replace_offered() {
             return;
         }
         let layout = self.layout;
@@ -1341,10 +1387,12 @@ impl SearchPanel {
         }
     }
 
-    /// Down in the query moves to the results.
+    /// Down in the query moves to the results, in the pattern from its last
+    /// line ([`SearchPanel::down_leaves_field`]).
     fn on_query_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        if keystroke.key == "down" && !keystroke.modifiers.modified() && !self.rows.is_empty() {
+        let down = keystroke.key == "down" && !keystroke.modifiers.modified();
+        if down && !self.rows.is_empty() && self.down_leaves_field(cx) {
             self.focus_results(window, cx);
             cx.stop_propagation();
         }
@@ -1392,7 +1440,7 @@ impl SearchPanel {
                             on_replace: RowAction,
                             on_dismiss: RowAction,
                             cx: &mut Context<Self>| {
-                    let replace = self.replace_shown.then(|| {
+                    let replace = self.replace_offered().then(|| {
                         div()
                             .flex_none()
                             .debug_selector(move || format!("search-replace-file:{ix}"))
@@ -1488,8 +1536,8 @@ impl SearchPanel {
                             cx,
                         )
                     }
-                    ResultRow::Line(file, line) => {
-                        let line = &self.files[file].lines[line];
+                    ResultRow::Line(file, line_ix) => {
+                        let line = &self.files[file].lines[line_ix];
                         let indent = TREE_INDENT * depth.saturating_sub(1) as f32;
                         row.pl_6()
                             .when(tree, |row| row.pl(px(24.) + indent))
@@ -1509,6 +1557,7 @@ impl SearchPanel {
                                     .child(line.line_number.to_string()),
                             )
                             .child(line_label(line, ix, &ui, cx))
+                            .children(self.more_lines_label(file, line_ix, &ui))
                     }
                 }
                 .into_any_element()
@@ -2374,9 +2423,10 @@ impl Render for SearchPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         self.built.clear();
-        // Focusing the panel as a whole focuses its query.
-        if self.focus.is_focused(window) {
-            window.focus(&gpui::Focusable::focus_handle(&self.input, cx), cx);
+        // Focusing the panel as a whole focuses its query, as does focus
+        // left on the query field Structural swapped out.
+        if self.focus.is_focused(window) || self.field_swapped_out(window, cx) {
+            window.focus(&self.field_focus(cx), cx);
         }
         let ui = fe_ui::ui_theme(cx);
         let toggles = [
@@ -2397,6 +2447,12 @@ impl Render for SearchPanel {
                 Icon::WholeWord,
                 tr!("workbench-search-whole-word"),
                 self.whole_word,
+            ),
+            (
+                SearchOption::Structural,
+                Icon::Braces,
+                tr!("workbench-search-structural"),
+                self.structural.enabled,
             ),
         ]
         .map(|(option, icon, name, on)| {
@@ -2462,7 +2518,7 @@ impl Render for SearchPanel {
                     }
                 })),
             );
-        let replace = self.replace_shown.then(|| {
+        let replace = self.replace_offered().then(|| {
             let preserve_case = div()
                 .debug_selector(|| "search-preserve-case".into())
                 .child(
@@ -2559,24 +2615,13 @@ impl Render for SearchPanel {
                             .flex_1()
                             .min_w_0()
                             .on_key_down(cx.listener(Self::on_query_key))
-                            .child(field(
-                                "search-field",
-                                &self.input,
-                                vec![
-                                    div()
-                                        .id("search-options")
-                                        .flex()
-                                        .flex_none()
-                                        .gap_0p5()
-                                        .track_scroll(&self.toggles)
-                                        .children(toggles)
-                                        .into_any_element(),
-                                ],
-                                cx,
-                            )),
+                            .capture_action(cx.listener(Self::on_pattern_command))
+                            .child(self.query_field(toggles, cx)),
                     )
                     .child(details_toggle),
             )
+            .children(self.pattern_error(&ui))
+            .children(self.language_menu(window, cx))
             .children(replace)
             .when(self.details_shown, |panel| {
                 panel.child(
@@ -2642,6 +2687,8 @@ pub(crate) enum SearchOp {
     ToggleRegex,
     ToggleCase,
     ToggleWholeWord,
+    /// Structural on or off: [`structural_search`].
+    ToggleStructural,
     TogglePreserveCase,
     /// Enter in the search panel's input: [`TextInput::submit`].
     Submit,
@@ -2700,6 +2747,7 @@ pub(crate) fn registry() -> Registry<SearchCommands> {
         ("search.toggle_regex", search, ToggleRegex),
         ("search.toggle_case", search, ToggleCase),
         ("search.toggle_whole_word", search, ToggleWholeWord),
+        ("search.toggle_structural", search, ToggleStructural),
         ("search.toggle_preserve_case", search, TogglePreserveCase),
         ("search.toggle_replace", search, ToggleReplace),
         ("search.toggle_details", search, ToggleDetails),
@@ -2879,6 +2927,9 @@ impl SearchPanel {
 
 #[path = "search_replace.rs"]
 pub(crate) mod search_replace;
+
+#[path = "structural_search.rs"]
+pub(crate) mod structural_search;
 
 #[cfg(test)]
 #[path = "search_panel_filter_tests.rs"]
