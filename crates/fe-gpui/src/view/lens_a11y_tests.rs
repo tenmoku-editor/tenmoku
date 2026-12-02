@@ -199,7 +199,7 @@ fn a_hosts_text_block_lines_are_labels(cx: &mut TestAppContext) {
         ];
         view.set_blocks(blocks, cx);
     });
-    draw(cx);
+    park_then_draw(cx);
     let mut label = |line| node(&EditorView::host_line_id(7, line), cx);
     assert_eq!(
         label(0),
