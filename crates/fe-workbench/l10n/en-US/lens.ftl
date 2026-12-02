@@ -74,6 +74,16 @@ workbench-lens-notebook-more = { $count ->
 # An output row: the value of the cell's last expression, as Python's
 # repr gives it.
 workbench-lens-notebook-out = Out: { $repr }
+# An output row where an image was meant to be: it couldn't be decoded, or
+# is larger than 8192 by 8192 pixels.
+workbench-lens-notebook-image-failed = Image could not be shown
+# An output row where an image was: the kernel restarted, and its decoded
+# pixels were let go.
+workbench-lens-notebook-image-restarted = Image cleared by the kernel restart
+# An output row: an image the run sent past the 8 MiB each may be.
+workbench-lens-notebook-image-too-big = Image dropped: over 8 MiB
+# An output row: images the run sent past the 20 it may show.
+workbench-lens-notebook-image-too-many = Image dropped: more than 20 images in one run
 # The status bar's item while the active editor's file has a kernel.
 workbench-lens-notebook-kernel-idle = Kernel: idle
 workbench-lens-notebook-kernel-busy = Kernel: busy

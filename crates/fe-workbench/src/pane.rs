@@ -2981,6 +2981,7 @@ impl Render for Pane {
                     .child(self.state.record_content_bounds())
                     .child(body)
                     .children(crate::peek::layer(self))
+                    .children(crate::notebook_images::layer(self))
                     .children(drop_layer),
             )
             .children(self.state.drop_hint(cx))

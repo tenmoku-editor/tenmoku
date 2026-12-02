@@ -38,16 +38,21 @@ impl ServerLauncher for NoServers {
 
 /// A workbench on a temporary root holding `name` with `text`, opened,
 /// the root trusted if `trusted`.
-struct Fixture<'a> {
-    _root: tempfile::TempDir,
-    _state: tempfile::TempDir,
-    path: PathBuf,
-    workbench: Entity<Workbench>,
-    editor: Entity<EditorView>,
-    cx: &'a mut VisualTestContext,
+pub(crate) struct Fixture<'a> {
+    pub(crate) _root: tempfile::TempDir,
+    pub(crate) _state: tempfile::TempDir,
+    pub(crate) path: PathBuf,
+    pub(crate) workbench: Entity<Workbench>,
+    pub(crate) editor: Entity<EditorView>,
+    pub(crate) cx: &'a mut VisualTestContext,
 }
 
-fn open<'a>(cx: &'a mut TestAppContext, name: &str, text: &str, trusted: bool) -> Fixture<'a> {
+pub(crate) fn open<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+    text: &str,
+    trusted: bool,
+) -> Fixture<'a> {
     // The kernel answers from threads of its own.
     cx.executor().allow_parking();
     let root_dir = tempfile::tempdir().unwrap();
@@ -88,7 +93,7 @@ fn open<'a>(cx: &'a mut TestAppContext, name: &str, text: &str, trusted: bool) -
 
 /// Draws until `done` holds; panics after 30 s, naming `what`. A kernel
 /// starts in well under a second, but a loaded CI runner can be slow.
-fn until(
+pub(crate) fn until(
     cx: &mut VisualTestContext,
     what: &str,
     mut done: impl FnMut(&mut VisualTestContext) -> bool,
@@ -105,7 +110,7 @@ fn until(
 }
 
 /// Lets the text hold still long enough for the cells to be parsed again.
-fn settle(cx: &mut VisualTestContext) {
+pub(crate) fn settle(cx: &mut VisualTestContext) {
     cx.executor().advance_clock(Duration::from_millis(400));
     draw(cx);
 }
@@ -164,14 +169,14 @@ fn outputs(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<Block
 }
 
 /// Every output line in `editor`, in order.
-fn output_lines(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<String> {
+pub(crate) fn output_lines(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<String> {
     outputs(editor, cx)
         .into_iter()
         .flat_map(|(_, _, lines)| lines)
         .collect()
 }
 
-fn text(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
+pub(crate) fn text(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
     editor.read_with(cx, |editor, _| editor.model().text().to_string())
 }
 
@@ -185,7 +190,7 @@ fn caret_row(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> u32 {
     })
 }
 
-fn put_caret(editor: &Entity<EditorView>, row: u32, cx: &mut VisualTestContext) {
+pub(crate) fn put_caret(editor: &Entity<EditorView>, row: u32, cx: &mut VisualTestContext) {
     editor.update(cx, |editor, cx| {
         let at = editor.model().text().row_start(row);
         editor.select_and_reveal(at..at, cx);
@@ -201,7 +206,7 @@ fn flagged(cx: &mut VisualTestContext) -> bool {
 }
 
 /// Runs `id` as from the editor, with `row` if given.
-fn dispatch(id: &str, row: Option<u32>, cx: &mut VisualTestContext) {
+pub(crate) fn dispatch(id: &str, row: Option<u32>, cx: &mut VisualTestContext) {
     let mut invocation = Invocation::of(id).unwrap();
     if let Some(row) = row {
         invocation = invocation.args(Value::Object(
@@ -239,7 +244,7 @@ fn labels(cx: &mut VisualTestContext) -> Vec<String> {
 }
 
 /// Waits until the parse after the editor opened has gated it.
-fn gated(f: &mut Fixture) {
+pub(crate) fn gated(f: &mut Fixture) {
     let editor = f.editor.clone();
     until(f.cx, "the headers", |cx| !headers(&editor, cx).is_empty());
 }

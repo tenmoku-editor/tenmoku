@@ -36,6 +36,10 @@
 //!   does, ANSI escapes dropped; a result is `Out: <repr>`. A click on a
 //!   traceback row naming this file's line (`File "<path>", line N`) goes
 //!   there ([`click`]). A rerun replaces a cell's output as it starts.
+//! - **Images** ([`crate::notebook_images`]) sit among the text rows in
+//!   the order they came: a [`HostBlockKind::Reserve`] block each, which the
+//!   pane draws the picture over, or a text row where one can't be shown.
+//!   They go with the output they belong to, a restart's included.
 //! - **Documents and kernels.** A buffer's cells and outputs are its own
 //!   (a split shares them; a file open in two windows has a buffer in each);
 //!   the kernel is the file's, shared by all its documents.
@@ -81,6 +85,7 @@ use kiln_shell::StatusSide;
 use crate::{
     Workbench,
     notebook_cells::{self, CellKind},
+    notebook_images::{self as images, Admitted, Calibration, Look, OutImage, Why},
     notebook_kernel::{self, CellId, Failure, Kernel, KernelEvent, KernelSpec, StreamName},
     pane::{Pane, Tab},
     workbench::toast::{self, Toast},
@@ -239,6 +244,21 @@ pub(crate) fn sync(pane: &Pane, on: bool, cx: &mut Context<Pane>) {
     cx.defer(move |cx| hub.update(cx, |hub, cx| hub.sync(id, editors, on, active, cx)));
 }
 
+/// The image block `id` of `editor`, for the pane's layer.
+pub(crate) fn image(editor: EntityId, id: u64, cx: &App) -> Option<images::Shown> {
+    cx.try_global::<HubGlobal>()?.0.read(cx).image(editor, id)
+}
+
+/// The image layer measured `editor`'s line height and width.
+pub(crate) fn calibrate(editor: &Entity<EditorView>, calibration: Calibration, cx: &mut App) {
+    let Some(hub) = cx.try_global::<HubGlobal>().map(|hub| hub.0.clone()) else {
+        return;
+    };
+    hub.update(cx, |hub, cx| {
+        hub.calibrate(editor.entity_id(), calibration, cx)
+    });
+}
+
 /// A press at `position` in `editor`: on an output row naming a line of
 /// the editor's file, the caret goes to that line, and true. False
 /// elsewhere, which the editor takes as it would.
@@ -248,6 +268,9 @@ pub(crate) fn click(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
+    if images::copy(editor, position, cx) {
+        return true;
+    }
     let Some((id, line)) = editor.read(cx).host_line_at(position) else {
         return false;
     };
@@ -292,6 +315,9 @@ struct Hub {
     engines: HashMap<PathBuf, Engine>,
     /// Each pane's active editor, as last synced.
     panes: HashMap<EntityId, Option<EntityId>>,
+    /// Each editor's measured line height and width, as the image layer
+    /// last found them.
+    calibration: HashMap<EntityId, Calibration>,
     next_key: u64,
     next_run: CellId,
     next_batch: u64,
@@ -304,6 +330,8 @@ struct Hub {
 /// An editor followed.
 struct Watched {
     editor: WeakEntity<EditorView>,
+    /// The pane whose tab it is.
+    pane: EntityId,
     /// `editor.notebook_cells`, as its pane has it.
     on: bool,
     /// The document it's gated on, if it is.
@@ -438,6 +466,10 @@ struct Output {
     open: Option<(Kind, bool)>,
     /// An ANSI escape a stream chunk ended inside of.
     escape: String,
+    /// The images of the run, each after the lines `at` says.
+    images: Vec<OutImage>,
+    /// How many the kernel sent, those dropped too.
+    images_sent: usize,
 }
 
 struct OutLine {
@@ -538,6 +570,7 @@ impl Hub {
             docs: HashMap::new(),
             engines: HashMap::new(),
             panes: HashMap::new(),
+            calibration: HashMap::new(),
             next_key: 1,
             next_run: 1,
             next_batch: 1,
@@ -572,7 +605,11 @@ impl Hub {
     ) -> bool {
         self.panes.get(&pane) != Some(&active)
             || (editors.iter()).any(|editor| {
-                (self.editors.get(&editor.entity_id())).is_none_or(|watched| watched.on != on)
+                (self.editors.get(&editor.entity_id()))
+                    .is_none_or(|watched| watched.on != on || watched.pane != pane)
+            })
+            || (self.editors.iter()).any(|(id, watched)| {
+                watched.pane == pane && !editors.iter().any(|editor| editor.entity_id() == *id)
             })
     }
 
@@ -585,11 +622,25 @@ impl Hub {
         cx: &mut Context<Self>,
     ) {
         let moved = self.panes.insert(pane, active) != Some(active);
+        // A tab the pane let go of (closed, though the editor may be kept to
+        // reopen) takes its outputs, and their pictures, with it.
+        let gone: Vec<EntityId> = (self.editors.iter())
+            .filter(|(id, watched)| {
+                watched.pane == pane && !editors.iter().any(|editor| editor.entity_id() == **id)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            self.forget(id, cx);
+        }
         for editor in editors {
             let id = editor.entity_id();
             match self.editors.get_mut(&id) {
-                Some(watched) if watched.on == on => continue,
-                Some(watched) => watched.on = on,
+                Some(watched) if watched.on == on && watched.pane == pane => continue,
+                Some(watched) => {
+                    watched.on = on;
+                    watched.pane = pane;
+                }
                 None => {
                     let observed = cx.observe(&editor, |hub, editor, cx| {
                         hub.editor_changed(editor.entity_id(), cx)
@@ -599,6 +650,7 @@ impl Hub {
                     });
                     let watched = Watched {
                         editor: editor.downgrade(),
+                        pane,
                         on,
                         gated: None,
                         seen: None,
@@ -759,6 +811,7 @@ impl Hub {
             self.docs.remove(&key);
             self.prune_engines(cx);
         }
+        images::release(cx);
         self.refresh_status(cx);
     }
 
@@ -766,6 +819,8 @@ impl Hub {
     fn forget(&mut self, id: EntityId, cx: &mut Context<Self>) {
         self.ungate(id, cx);
         self.editors.remove(&id);
+        self.calibration.remove(&id);
+        images::release(cx);
     }
 
     /// The gated editors on `key`.
@@ -778,6 +833,7 @@ impl Hub {
 
     /// Shows `key`'s cells as they are now: headers, blocks and status.
     fn refresh(&mut self, key: DocKey, cx: &mut Context<Self>) {
+        images::release(cx);
         let Some(doc) = self.docs.get(&key) else {
             return;
         };
@@ -827,7 +883,8 @@ impl Hub {
                 continue;
             }
             watched.placed = Some(snapshot.version());
-            let blocks = doc.blocks(&snapshot);
+            let calibration = (self.calibration.get(&watched.editor.entity_id())).copied();
+            let blocks = doc.blocks(&snapshot, calibration.unwrap_or_default());
             editor.update(cx, |editor, cx| set_ours(editor, blocks, cx));
         }
     }
@@ -842,9 +899,59 @@ impl Hub {
         }
         let (cell, segment) = ((id - IDS) >> SEGMENT_BITS, id & ((1 << SEGMENT_BITS) - 1));
         let cell = doc.cells.iter().find(|state| state.key == cell)?;
-        let segments = cell.segments();
-        let shown = segments.get(segment as usize)?.1.get(line as usize)?;
-        shown.target
+        match cell.layout().get(segment as usize)? {
+            Piece::Text { lines, .. } => {
+                let at = lines.start + line as usize;
+                let line = cell.output.lines.get(..lines.end)?.get(at)?;
+                line.target.as_ref().map(|(row, _)| *row)
+            }
+            Piece::Image(_) => None,
+        }
+    }
+
+    /// The image block `id` of editor `editor` shows.
+    fn image(&self, editor: EntityId, id: u64) -> Option<images::Shown> {
+        let key = self.editors.get(&editor)?.gated?;
+        let doc = self.docs.get(&key)?;
+        if !is_ours(id) {
+            return None;
+        }
+        let (cell, segment) = ((id - IDS) >> SEGMENT_BITS, id & ((1 << SEGMENT_BITS) - 1));
+        let cell = doc.cells.iter().find(|state| state.key == cell)?;
+        match cell.layout().get(segment as usize)? {
+            Piece::Image(ix) => Some(cell.output.images.get(*ix)?.shown()),
+            Piece::Text { .. } => None,
+        }
+    }
+
+    /// Takes `calibration` as `editor`'s, placing its blocks again if it
+    /// changed what they measure.
+    fn calibrate(&mut self, editor: EntityId, calibration: Calibration, cx: &mut Context<Self>) {
+        let old = self.calibration.insert(editor, calibration);
+        if old.is_some_and(|old| !old.differs(&calibration)) {
+            return;
+        }
+        let Some(watched) = self.editors.get_mut(&editor) else {
+            return;
+        };
+        watched.placed = None;
+        if let Some(key) = watched.gated {
+            self.place(key, cx);
+        }
+    }
+
+    /// Image `id` was decoded, or couldn't be.
+    fn decoded(&mut self, id: u64, image: Option<Arc<gpui::RenderImage>>, cx: &mut Context<Self>) {
+        let found = self.docs.iter_mut().find_map(|(key, doc)| {
+            (doc.cells.iter_mut())
+                .flat_map(|cell| cell.output.images.iter_mut())
+                .find(|image| image.id == id)
+                .map(|found| (*key, found))
+        });
+        if let Some((key, found)) = found {
+            found.decoded(image);
+            self.refresh(key, cx);
+        }
     }
 
     /// Sets each known workbench's status item for its active editor's
@@ -1152,8 +1259,10 @@ impl Hub {
                 if state.ran.is_some() || !state.output.lines.is_empty() {
                     state.stale = true;
                 }
+                state.output.restarted();
             }
         }
+        images::release(cx);
         let path = path.to_owned();
         self.refresh_path(&path, cx);
     }
@@ -1287,6 +1396,7 @@ impl Hub {
         }
         let docs = &mut self.docs;
         let mut dispatch = false;
+        let mut decode = None;
         match event {
             KernelEvent::Ready { .. } => {}
             KernelEvent::Started { cell } => {
@@ -1311,6 +1421,15 @@ impl Hub {
             KernelEvent::ExecuteResult { cell, text } => {
                 if let Some(state) = taking(engine, docs, cell) {
                     state.output.result(&text);
+                }
+            }
+            KernelEvent::Image { cell, mime, data } => {
+                if mime == "image/png"
+                    && let Some(state) = taking(engine, docs, cell)
+                    && let Admitted::Decode(id) = state.output.image(data)
+                {
+                    let image = state.output.images.last().expect("just kept");
+                    decode = Some((id, image.bytes.clone()));
                 }
             }
             KernelEvent::Error {
@@ -1433,6 +1552,9 @@ impl Hub {
                 }
             }
         }
+        if let Some((id, bytes)) = decode {
+            self.decode(id, bytes, cx);
+        }
         if dispatch {
             self.dispatch(path, cx);
         }
@@ -1446,6 +1568,25 @@ impl Hub {
             });
         }
         self.refresh_path(path, cx);
+    }
+
+    /// Decodes image `id`'s `bytes` on the background executor, its task kept
+    /// by the image: dropped with it, which cancels the decode.
+    fn decode(&mut self, id: u64, bytes: Arc<Vec<u8>>, cx: &mut Context<Self>) {
+        let svg = cx.svg_renderer();
+        let task = cx.spawn(async move |hub, cx| {
+            let image = cx
+                .background_spawn(async move { images::decode(&bytes, svg) })
+                .await;
+            hub.update(cx, |hub, cx| hub.decoded(id, image, cx)).ok();
+        });
+        let image = (self.docs.values_mut())
+            .flat_map(|doc| doc.cells.iter_mut())
+            .flat_map(|cell| cell.output.images.iter_mut())
+            .find(|image| image.id == id);
+        if let Some(image) = image {
+            image.task = Some(task);
+        }
     }
 
     /// The caret to the first row of the cell after `at`, or, at the last
@@ -1512,7 +1653,7 @@ fn set_ours(editor: &mut EditorView, blocks: Vec<HostBlock>, cx: &mut Context<Ed
     editor.set_blocks(all, cx);
 }
 
-fn is_ours(id: u64) -> bool {
+pub(crate) fn is_ours(id: u64) -> bool {
     id >> 48 == IDS >> 48
 }
 
@@ -1746,29 +1887,56 @@ impl Doc {
 
     /// The output blocks of every cell, each after its cell's last row:
     /// above the next cell's marker row, or after the last row.
-    fn blocks(&self, snapshot: &BufferSnapshot) -> Vec<HostBlock> {
+    fn blocks(&self, snapshot: &BufferSnapshot, calibration: Calibration) -> Vec<HostBlock> {
         let text = snapshot.text();
         let mut blocks = Vec::new();
         for (ix, cell) in self.cells.iter().enumerate() {
-            if cell.output.lines.is_empty() {
+            if cell.output.lines.is_empty() && cell.output.images.is_empty() {
                 continue;
             }
             let next = (self.cells.get(ix + 1))
                 .and_then(|next| next.marker.as_ref())
                 .and_then(|marker| resolve(snapshot, marker));
             let above = next.map_or(text.row_count(), |offset| text.offset_to_point(offset).row);
-            for (segment, (tint, lines)) in cell.segments().into_iter().enumerate() {
-                let words = lines.iter().map(|line| line.words.clone()).collect();
-                let rows = lines.len() as u32;
+            for (segment, piece) in cell.layout().into_iter().enumerate() {
+                let id = block_id(cell.key, segment);
+                let (rows, kind) = match piece {
+                    Piece::Text { tint, lines, more } => {
+                        let lines = cell.shown(lines, more);
+                        let words = lines.iter().map(|line| line.words.clone()).collect();
+                        let rows = lines.len() as u32;
+                        let lines = lines.into_iter().map(|line| line.text).collect();
+                        (rows, HostBlockKind::Lines { lines, tint, words })
+                    }
+                    Piece::Image(ix) => {
+                        let image = &cell.output.images[ix];
+                        match image.look {
+                            Look::Failed(why) => {
+                                let text = match why {
+                                    Why::Broken => tr!("workbench-lens-notebook-image-failed"),
+                                    Why::Restarted => {
+                                        tr!("workbench-lens-notebook-image-restarted")
+                                    }
+                                };
+                                let kind = HostBlockKind::Lines {
+                                    lines: vec![text],
+                                    tint: Tint::Warning,
+                                    words: Vec::new(),
+                                };
+                                (1, kind)
+                            }
+                            _ => (
+                                images::rows(image.size, calibration),
+                                HostBlockKind::Reserve,
+                            ),
+                        }
+                    }
+                };
                 blocks.push(HostBlock {
                     above,
                     rows,
-                    kind: HostBlockKind::Lines {
-                        lines: lines.into_iter().map(|line| line.text).collect(),
-                        tint,
-                        words,
-                    },
-                    id: block_id(cell.key, segment),
+                    kind,
+                    id,
                 });
             }
         }
@@ -1791,7 +1959,6 @@ fn duration(took: Duration) -> SharedString {
 /// An output line as a block shows it.
 struct Shown {
     text: SharedString,
-    target: Option<u32>,
     words: Vec<Range<usize>>,
 }
 
@@ -1832,40 +1999,101 @@ impl CellState {
         }
     }
 
-    /// The output's lines shown, in runs of one tint: all of them, or at
-    /// most [`MAX_OUTPUT_ROWS`] rows, the last of which then says how many
-    /// more there are.
-    fn segments(&self) -> Vec<(Tint, Vec<Shown>)> {
+    /// The output's pieces, in the order they came: runs of lines of one
+    /// tint (all of the lines, or at most [`MAX_OUTPUT_ROWS`] rows of them,
+    /// the last of which then says how many more there are) and the images
+    /// between them. An image past the lines shown comes after them.
+    fn layout(&self) -> Vec<Piece> {
         let lines = &self.output.lines;
         let shown = match self.show_all || lines.len() <= MAX_OUTPUT_ROWS {
             true => lines.len(),
             false => MAX_OUTPUT_ROWS - 1,
         };
-        let mut segments: Vec<(Tint, Vec<Shown>)> = Vec::new();
-        for line in &lines[..shown] {
-            let tint = line.kind.tint();
-            let shown = Shown {
-                text: line.text.clone().into(),
-                target: line.target.as_ref().map(|(row, _)| *row),
-                words: line.target.iter().map(|(_, words)| words.clone()).collect(),
-            };
-            match segments.last_mut() {
-                Some((last, lines)) if *last == tint => lines.push(shown),
-                _ => segments.push((tint, vec![shown])),
+        let mut pieces: Vec<Piece> = Vec::new();
+        let text = |pieces: &mut Vec<Piece>, from: usize, to: usize| {
+            let mut start = from;
+            for ix in from..to {
+                let tint = lines[ix].kind.tint();
+                if ix > start && lines[ix - 1].kind.tint() != tint {
+                    pieces.push(Piece::Text {
+                        tint: lines[start].kind.tint(),
+                        lines: start..ix,
+                        more: 0,
+                    });
+                    start = ix;
+                }
+            }
+            if to > start {
+                pieces.push(Piece::Text {
+                    tint: lines[start].kind.tint(),
+                    lines: start..to,
+                    more: 0,
+                });
+            }
+        };
+        let mut cursor = 0;
+        for ix in 0..self.output.images.len() {
+            let to = self.output.images[ix].at.min(shown).max(cursor);
+            text(&mut pieces, cursor, to);
+            cursor = to;
+            pieces.push(Piece::Image(ix));
+        }
+        text(&mut pieces, cursor, shown);
+        let more = lines.len() - shown;
+        if more > 0 {
+            let last = pieces.iter_mut().rev().find_map(|piece| match piece {
+                Piece::Text { more, .. } => Some(more),
+                Piece::Image(_) => None,
+            });
+            if let Some(last) = last {
+                *last = more;
             }
         }
-        let more = lines.len() - shown;
-        if more > 0
-            && let Some((_, last)) = segments.last_mut()
-        {
-            last.push(Shown {
+        pieces
+    }
+
+    /// The lines `range` of the output as a block shows them, then, if
+    /// `more` isn't zero, the row saying how many more there are.
+    fn shown(&self, range: Range<usize>, more: usize) -> Vec<Shown> {
+        let mut shown: Vec<Shown> = self.output.lines[range]
+            .iter()
+            .map(|line| Shown {
+                text: line.text.clone().into(),
+                words: line.target.iter().map(|(_, words)| words.clone()).collect(),
+            })
+            .collect();
+        if more > 0 {
+            shown.push(Shown {
                 text: tr!("workbench-lens-notebook-more", count = more),
-                target: None,
                 words: Vec::new(),
             });
         }
-        segments
+        shown
     }
+
+    /// The text of [`Self::layout`], in runs of one tint.
+    #[cfg(test)]
+    fn segments(&self) -> Vec<(Tint, Vec<Shown>)> {
+        (self.layout().into_iter())
+            .filter_map(|piece| match piece {
+                Piece::Text { tint, lines, more } => Some((tint, self.shown(lines, more))),
+                Piece::Image(_) => None,
+            })
+            .collect()
+    }
+}
+
+/// A run of a cell's output: one block.
+enum Piece {
+    /// Output lines `lines` of one tint, and the row saying how many are
+    /// cut, after them, if `more` isn't zero.
+    Text {
+        tint: Tint,
+        lines: Range<usize>,
+        more: usize,
+    },
+    /// The cell's image of that index.
+    Image(usize),
 }
 
 /// The id of block `segment` of the output of the cell keyed `key`.
@@ -1921,6 +2149,39 @@ impl Output {
             });
             self.open = Some((kind, false));
         }
+    }
+
+    /// An image the kernel sent, as PNG `bytes`: kept after the lines so far
+    /// unless the run has sent too many or it's too big, which says so in a
+    /// row. [`Admitted::Decode`] if it's to be decoded.
+    fn image(&mut self, bytes: Vec<u8>) -> Admitted {
+        self.close();
+        self.images_sent += 1;
+        if self.images_sent > images::MAX_PER_RUN {
+            // Said once.
+            if self.images_sent == images::MAX_PER_RUN + 1 {
+                let note = tr!("workbench-lens-notebook-image-too-many");
+                self.push(note.to_string(), Kind::Stderr, None);
+            }
+            return Admitted::Shown;
+        }
+        if bytes.len() > images::MAX_BYTES {
+            let note = tr!("workbench-lens-notebook-image-too-big");
+            self.push(note.to_string(), Kind::Stderr, None);
+            return Admitted::Shown;
+        }
+        let image = OutImage::new(bytes, self.lines.len());
+        let admitted = match image.look {
+            Look::Decoding => Admitted::Decode(image.id),
+            _ => Admitted::Shown,
+        };
+        self.images.push(image);
+        admitted
+    }
+
+    /// The kernel restarted: the decoded pictures are let go.
+    fn restarted(&mut self) {
+        self.images.iter_mut().for_each(OutImage::restarted);
     }
 
     /// A cell's last expression's `repr`.
@@ -2110,6 +2371,17 @@ mod tests_support {
                 (block_id(cell.key, ix), tint, lines)
             })
             .collect()
+    }
+
+    /// For tests: an output given `sends` as images in turn, the lines
+    /// between them none: how many images it keeps, and its lines.
+    pub(crate) fn image_output(sends: Vec<Vec<u8>>) -> (usize, Vec<String>) {
+        let mut output = Output::default();
+        for bytes in sends {
+            output.image(bytes);
+        }
+        let lines = output.lines.iter().map(|line| line.text.clone()).collect();
+        (output.images.len(), lines)
     }
 
     /// For tests: the row and bytes a traceback row names in `path`.

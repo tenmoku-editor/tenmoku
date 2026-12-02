@@ -12,6 +12,8 @@
 # script's own last words, should it fail.
 
 import ast
+import base64
+import importlib.machinery
 import io
 import json
 import linecache
@@ -35,6 +37,14 @@ BATCH_SECONDS = 0.05
 CHUNK = 65536
 # The most a result's repr, an error's value or a traceback entry keeps.
 FIELD_CAP = OUTPUT_CAP
+
+# The most an image carries (its PNG bytes), and the most a cell run sends:
+# the editor holds what's drawn, so these bound its memory.
+IMAGE_CAP = 8 * 1024 * 1024
+IMAGES_PER_RUN = 20
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# Matplotlib backends that draw to a file, not a window.
+FILE_BACKENDS = ("agg", "cairo", "pdf", "pgf", "ps", "svg", "template")
 
 KERNEL_FILE = os.path.normcase(os.path.abspath(__file__))
 NO_INPUT = "input() is not supported in notebook cells: there is no stdin"
@@ -397,17 +407,167 @@ def error_message(cell, error):
     }
 
 
+class Images:
+    """A cell's images: `display` of PNG bytes, and matplotlib's figures.
+
+    Matplotlib is never imported here: its figures are looked for only if the
+    cell's own code put `matplotlib.pyplot` in `sys.modules`."""
+
+    def __init__(self, proto, batcher):
+        self.proto = proto
+        self.batcher = batcher
+        self.count = 0
+
+    def begin(self):
+        self.count = 0
+
+    def note(self, text):
+        self.batcher.write("stderr", text + "\n")
+        self.batcher.flush()
+
+    def send(self, png):
+        """Sends `png`, a cell's image, unless it's over a cap."""
+        cell = STATE.cell
+        if cell is None:
+            return
+        if self.count >= IMAGES_PER_RUN:
+            if self.count == IMAGES_PER_RUN:
+                self.count += 1
+                self.note("[image dropped: more than %d images in one run]" % IMAGES_PER_RUN)
+            return
+        self.count += 1
+        if len(png) > IMAGE_CAP:
+            self.note("[image dropped: %d bytes is over %d]" % (len(png), IMAGE_CAP))
+            return
+        # The text written before it goes first.
+        self.batcher.flush()
+        self.proto.send(
+            {
+                "id": cell,
+                "kind": "image",
+                "mime": "image/png",
+                "b64": base64.b64encode(png).decode("ascii"),
+            }
+        )
+
+    def display(self, obj):
+        """Shows `obj`: PNG bytes, or what has a `_repr_png_`, as an image;
+        anything else as a result, its repr."""
+        png = None
+        if isinstance(obj, (bytes, bytearray)) and bytes(obj[:8]) == PNG_SIGNATURE:
+            png = bytes(obj)
+        elif not isinstance(obj, type):
+            make = getattr(obj, "_repr_png_", None)
+            if callable(make):
+                made = make()
+                if isinstance(made, (bytes, bytearray)) and bytes(made[:8]) == PNG_SIGNATURE:
+                    png = bytes(made)
+        if png is not None:
+            self.send(png)
+            return
+        cell = STATE.cell
+        if cell is not None:
+            self.batcher.flush()
+            self.proto.send({"id": cell, "kind": "result", "text": clip(repr(obj), FIELD_CAP)})
+
+    def figures(self):
+        """Sends every open figure as a PNG and closes it, as Jupyter's
+        inline backend does: only if the cell imported matplotlib.pyplot."""
+        plt = sys.modules.get("matplotlib.pyplot")
+        if plt is None:
+            return
+        try:
+            numbers = list(plt.get_fignums())
+        except Exception:
+            return
+        for number in numbers:
+            try:
+                figure = plt.figure(number)
+                out = io.BytesIO()
+                figure.savefig(out, format="png", bbox_inches="tight")
+                data = out.getvalue()
+            except Exception as error:
+                self.note("[figure %s could not be drawn: %s]" % (number, clip(str(error), 200)))
+                data = None
+            finally:
+                try:
+                    plt.close(number)
+                except Exception:
+                    pass
+            if data is not None:
+                self.send(data)
+
+    def patch(self):
+        """Makes `plt.show()` send the figures at once, each time pyplot is loaded, a reload
+        included."""
+        plt = sys.modules.get("matplotlib.pyplot")
+        if plt is None:
+            return
+        images = self
+
+        def show(*args, **kwargs):
+            images.figures()
+
+        plt.show = show
+
+
+def choose_backend():
+    """Matplotlib draws to memory unless the user's environment names a
+    backend that is not interactive."""
+    chosen = os.environ.get("MPLBACKEND", "")
+    name = chosen.lower().rsplit(".", 1)[-1].replace("backend_", "")
+    if not chosen or not (name in FILE_BACKENDS or "inline" in name):
+        os.environ["MPLBACKEND"] = "agg"
+
+
 class Kernel:
     def __init__(self, proto, batcher, captures, file):
         self.proto = proto
         self.batcher = batcher
         self.captures = captures
+        self.images = Images(proto, batcher)
+        choose_backend()
         self.lines = Lines()
         self.module = types.ModuleType("__main__")
-        self.module.__dict__["__builtins__"] = __builtins__
         self.namespace = self.module.__dict__
+        self.namespace["display"] = self.images.display
+        self.hook_pyplot()
         self.place(file)
         sys.modules["__main__"] = self.module
+
+    def hook_pyplot(self):
+        """Makes `plt.show()` send figures however pyplot gets imported: a
+        finder that only wraps pyplot's own loading, found by the import
+        system when something imports it. Nothing is imported here."""
+        images = self.images
+
+        class Finder:
+            busy = False
+
+            def find_spec(self, name, path=None, target=None):
+                if name != "matplotlib.pyplot" or Finder.busy:
+                    return None
+                Finder.busy = True
+                try:
+                    spec = importlib.machinery.PathFinder.find_spec(name, path)
+                finally:
+                    Finder.busy = False
+                loader = getattr(spec, "loader", None)
+                run = getattr(loader, "exec_module", None)
+                if run is None:
+                    return spec
+
+                def exec_module(module):
+                    run(module)
+                    images.patch()
+
+                try:
+                    loader.exec_module = exec_module
+                except Exception:
+                    pass
+                return spec
+
+        sys.meta_path.insert(0, Finder())
 
     def place(self, file):
         self.namespace["__file__"] = file
@@ -427,6 +587,7 @@ class Kernel:
     def run(self, message):
         cell = message["id"]
         self.batcher.begin(cell)
+        self.images.begin()
         ok = True
         STATE.pending_interrupt = False
         # From here an interrupt is the cell's: `busy` tells the editor so,
@@ -455,12 +616,17 @@ class Kernel:
                 STATE.executing = False
             if value is not None:
                 self.namespace["_"] = value
+            self.images.figures()
             self.end_output()
             if text is not None:
                 self.proto.send({"id": cell, "kind": "result", "text": clip(text, FIELD_CAP)})
         except BaseException as error:  # noqa: B036 - a cell's SystemExit is its error too
             STATE.executing = False
             ok = False
+            try:
+                self.images.figures()
+            except BaseException:  # noqa: B036
+                pass
             self.end_output()
             self.proto.send(error_message(cell, error))
         self.proto.send({"id": cell, "kind": "done", "ok": ok})

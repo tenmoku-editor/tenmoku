@@ -32,12 +32,16 @@
 //! | from it, as a cell starts | `{"id":N,"kind":"busy"}` | `status` (`busy`) |
 //! | from it | `{"id":N,"kind":"stream","name":"stdout"\|"stderr","text":"..."}` | `stream` |
 //! | from it | `{"id":N,"kind":"result","text":"repr"}` | `execute_result` |
+//! | from it | `{"id":N,"kind":"image","mime":"image/png","b64":"..."}` | `display_data` |
 //! | from it | `{"id":N,"kind":"error","ename":"ValueError","evalue":"...","traceback":["File \"/abs/x.py\", line 14, in <module>", ...]}` | `error` |
 //! | from it | `{"id":N,"kind":"done","ok":true\|false}` | `execute_reply` |
 //!
 //! A `stream` written between cells, by a thread a cell started, has a null
-//! `id` ([`KernelEvent::Stream`]'s `cell` is `None`). `display_data` is the
-//! name images will use (a later card).
+//! `id` ([`KernelEvent::Stream`]'s `cell` is `None`). An `image` is a
+//! PNG (the only mime so far) that the cell displayed, or a matplotlib figure
+//! its end drew: the kernel sends at most [`MAX_IMAGES`] a run, each at most
+//! [`MAX_IMAGE`] bytes, and the base64 is decoded here, off the main thread;
+//! a message that isn't valid base64 ends the kernel like any bad one.
 //!
 //! # The kernel's side
 //!
@@ -143,6 +147,12 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// The longest line the kernel may send, in bytes: a longer one ends it.
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
+/// The most bytes of one image the kernel sends.
+pub const MAX_IMAGE: usize = 8 * 1024 * 1024;
+
+/// The most images the kernel sends for one cell run.
+pub const MAX_IMAGES: usize = 20;
+
 /// How many cells may wait while one runs.
 pub const QUEUE_CAP: usize = 256;
 
@@ -222,6 +232,12 @@ pub enum KernelEvent {
     },
     /// The `repr` of the cell's last expression's value.
     ExecuteResult { cell: CellId, text: String },
+    /// An image the cell displayed: its mime type and its bytes.
+    Image {
+        cell: CellId,
+        mime: String,
+        data: Vec<u8>,
+    },
     /// The exception that ended the cell: its type's name, its message and
     /// its traceback, the kernel's frames dropped, one entry per frame with
     /// the heading and the exception's lines.
@@ -378,6 +394,12 @@ enum Message {
         id: CellId,
         text: String,
     },
+    Image {
+        id: CellId,
+        mime: String,
+        #[serde(rename = "b64", deserialize_with = "base64_bytes")]
+        data: Vec<u8>,
+    },
     Error {
         id: CellId,
         ename: String,
@@ -388,6 +410,15 @@ enum Message {
         id: CellId,
         ok: bool,
     },
+}
+
+/// A base64 string as the bytes it says.
+fn base64_bytes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+    use base64::Engine as _;
+    let text = String::deserialize(deserializer)?;
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -497,6 +528,11 @@ impl Shared {
             Message::Result { id, text } if state.running == Some(id) => {
                 KernelEvent::ExecuteResult { cell: id, text }
             }
+            Message::Image { id, mime, data } if state.running == Some(id) => KernelEvent::Image {
+                cell: id,
+                mime,
+                data,
+            },
             Message::Error {
                 id,
                 ename,
@@ -516,6 +552,7 @@ impl Shared {
             }
             Message::Busy { .. }
             | Message::Result { .. }
+            | Message::Image { .. }
             | Message::Error { .. }
             | Message::Done { .. } => {
                 return false;
