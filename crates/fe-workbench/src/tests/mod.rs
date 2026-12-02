@@ -2,6 +2,25 @@
 //! the panel's rows and the pane's tabs, keys through the default keymap.
 //! Fixtures are `fe_project::fixture` trees in a temporary directory.
 
+std::thread_local! {
+    /// Whether this test's remote windows take this machine's trust.
+    static REMOTE_ROOTS_TRUSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Switches this test's remote windows to this machine's trust, as a local
+/// window's, so a test of what trust unlocks in one (tasks, terminal; D § 9)
+/// can set `set_root_trust(true)` there. A remote window is otherwise never
+/// trusted. Stands in for per-host trust until T2073 lands, which replaces
+/// it. Call before opening the window; it holds for the test's thread.
+pub(crate) fn trust_remote_roots_for_test() {
+    REMOTE_ROOTS_TRUSTED.with(|trusted| trusted.set(true));
+}
+
+/// Whether [`trust_remote_roots_for_test`] has been called on this thread.
+pub(crate) fn remote_roots_trusted_for_test() -> bool {
+    REMOTE_ROOTS_TRUSTED.with(|trusted| trusted.get())
+}
+
 /// What a rooted command such as `/usr/bin/node` runs as: itself, or on
 /// Windows that path on the current drive (see `fe_lsp::LoginPath::resolve`).
 pub(crate) fn rooted(command: impl AsRef<std::path::Path>) -> std::path::PathBuf {
@@ -199,6 +218,7 @@ mod references_panel;
 mod remote_no_ai;
 mod remote_pill;
 mod remote_pty_window;
+mod remote_trust_not_local;
 mod remote_window;
 mod restore_lsp_clean;
 mod run_consent;

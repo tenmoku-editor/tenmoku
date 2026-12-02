@@ -94,6 +94,9 @@ fn opened(
     Arc<Mutex<Vec<Opened>>>,
     tempfile::TempDir,
 ) {
+    // Tasks run only in a trusted root (D § 9), so this window's remote root
+    // takes the trust `set_root_trust` gives it.
+    super::trust_remote_roots_for_test();
     // The pty's threads wake the terminal's event task.
     cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();

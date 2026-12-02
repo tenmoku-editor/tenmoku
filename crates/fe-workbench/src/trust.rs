@@ -80,7 +80,25 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // T2073 (per-host trust) replaces this gate with the location key.
+        // Until then a remote root is never resolved: its path text would be
+        // read as a folder on this machine and inherit that folder's (or an
+        // ancestor's) decision, so it stays untrusted and never asks.
+        if self.is_remote_location() {
+            return;
+        }
         RootTrust::resolve(self, root, as_folder, window, cx);
+    }
+
+    /// Whether the window's trust is withheld: it is on a remote location
+    /// and, under test only, no test has switched remote roots to this
+    /// machine's trust ([`crate::tests::trust_remote_roots_for_test`]).
+    fn is_remote_location(&self) -> bool {
+        #[cfg(test)]
+        if crate::tests::remote_roots_trusted_for_test() {
+            return false;
+        }
+        (self.location.as_ref()).is_some_and(ProjectLocation::is_remote)
     }
 
     /// Whether the root is trusted to start language servers in: true only
@@ -95,6 +113,10 @@ impl Workbench {
     /// before the root is resolved applies once it is; with no root it
     /// does nothing.
     pub fn set_root_trust(&mut self, trusted: bool, cx: &mut Context<Self>) {
+        // T2073: no trust for a remote root until it is per host.
+        if self.is_remote_location() {
+            return;
+        }
         RootTrust::set_trusted(self, trusted, cx);
     }
 }
