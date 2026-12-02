@@ -76,6 +76,7 @@ fn open(
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(super::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -91,6 +92,7 @@ fn open(
         window.focus(&workbench.focus_handle(cx), cx);
     });
     draw(&mut vcx);
+    super::trust(&workbench, &mut vcx);
     vcx.update(|window, cx| {
         let run =
             fe_gpui::commands::RunCommand(fe_command::Invocation::of("git.log").unwrap().context(

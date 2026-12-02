@@ -157,6 +157,7 @@ fn open<'a>(
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(super::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -169,6 +170,7 @@ fn open<'a>(
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     workbench.update(cx, |workbench, cx| workbench.set_title_bar(true, cx));
     draw(cx);
+    super::trust(&workbench, cx);
     (workbench, cx)
 }
 
@@ -1049,8 +1051,10 @@ fn delete_asks_again_once_the_branch_has_moved(cx: &mut TestAppContext) {
     );
 }
 
+/// A new root revokes the old one's grant: a merge queued in it before the
+/// root changed runs no git once its turn comes.
 #[gpui::test]
-fn a_merge_landing_after_the_root_changed_reloads_the_open_files(cx: &mut TestAppContext) {
+fn a_merge_queued_before_the_root_changed_merges_nothing(cx: &mut TestAppContext) {
     let fixture = fixture();
     let work = &fixture.work;
     git(work, &["switch", "-q", "feat-login"]);
@@ -1069,6 +1073,7 @@ fn a_merge_landing_after_the_root_changed_reloads_the_open_files(cx: &mut TestAp
         editor.read_with(cx, |editor, _| editor.model().buffer().text().to_string())
     };
     assert_eq!(text(cx), "a.txt\n");
+    let before = head(work);
 
     // The merge is held while the root changes.
     cx.update(|_, cx| Workbench::hold_git_work(cx));
@@ -1087,8 +1092,8 @@ fn a_merge_landing_after_the_root_changed_reloads_the_open_files(cx: &mut TestAp
     });
     draw(cx);
     release(cx);
-    assert_eq!(head(work), git(work, &["rev-parse", "feat-login"]));
-    assert_eq!(text(cx), "login\n", "the kept tab reloads");
+    assert_eq!(head(work), before, "nothing merged");
+    assert_eq!(text(cx), "a.txt\n");
 }
 
 #[gpui::test]

@@ -186,7 +186,23 @@ fn set_clipboard(text: &str, cx: &mut VisualTestContext) {
     cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
 }
 
-/// A workbench on `root`, focused, vim off unless `vim`.
+/// Starts no language server: the root is trusted, for git, and its `.rs`
+/// files would start the real one, whose thread the test scheduler rejects.
+struct NoServers;
+
+impl fe_lsp::ServerLauncher for NoServers {
+    fn launch(
+        &self,
+        _: &fe_lsp::ServerSpec,
+        _: &Path,
+        _: &fe_lsp::LaunchCancel,
+    ) -> std::io::Result<fe_lsp::ServerIo> {
+        Err(std::io::Error::from(std::io::ErrorKind::Other))
+    }
+}
+
+/// A workbench on `root`, its root trusted so git reads it, focused, vim
+/// off unless `vim`.
 fn workbench<'a>(
     root: &Path,
     vim: bool,
@@ -198,6 +214,7 @@ fn workbench<'a>(
         fe_gpui::init(cx);
         fe_workbench::init(cx);
         fe_gpui::set_vim_enabled(cx, vim);
+        fe_workbench::set_server_launcher(cx, std::sync::Arc::new(NoServers));
     });
     let launch = Launch {
         root: Some(root.to_owned()),
@@ -212,6 +229,9 @@ fn workbench<'a>(
         window.activate_window();
         window.focus(&workbench.focus_handle(cx), cx);
     });
+    draw_refreshed(cx);
+    // Git reads nothing in a root until it's trusted.
+    workbench.update(cx, |workbench, cx| workbench.set_root_trust(true, cx));
     draw_refreshed(cx);
     (workbench, cx)
 }

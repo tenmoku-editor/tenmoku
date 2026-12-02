@@ -68,7 +68,7 @@ use std::{
 
 use fe_buffer::{Buffer, Origin, local_history::EntryId};
 use fe_editor::{EditorModel, row_changes::RowChange, text_diff::TextDiff};
-use fe_git::Repo;
+use fe_git::{Grant, Repo};
 use fe_gpui::{
     DiffSide, DiffView, EditorView,
     commands::EditorViewEvent,
@@ -85,7 +85,7 @@ use kiln_shell::{ItemHandle as _, PaneItem as _, PaneView as _};
 
 use super::{
     Palette, Workbench, active_diff_view,
-    git_commands::{self, GitCommand, GitOp, Owner},
+    git_commands::{self, GitCommand, GitOp, Owner, git_untrusted},
     git_stage,
     toast::{self, Toast},
     vim_host::{self, E37, NO_SHELL, RELOAD, message},
@@ -539,21 +539,21 @@ pub(super) fn changed_span(old: &str, new: &str) -> (Range<usize>, String) {
 /// doesn't have there, too large if its blob is as large as a file too
 /// large to edit, which is refused before it's read. The repository is found from the nearest folder of it that
 /// exists, so a file whose folder was deleted has one. Runs on the
-/// background executor.
-fn git_text(base: Base, path: &Path) -> Result<String, String> {
-    git_text_at(base, path, &git::resolve(path))
+/// background executor, git only while `grant` holds.
+fn git_text(base: Base, path: &Path, grant: &Grant) -> Result<String, String> {
+    git_text_at(base, path, &git::resolve(path), grant)
 }
 
 /// The text of `path` in `base` for a staged diff, whose sides are both
 /// git's: the entry git tracks at that name, a symlink's being its target's
 /// path, read as [`git_text`] reads. Runs on the background executor.
-fn staged_text(base: Base, path: &Path) -> Result<String, String> {
-    git_text_at(base, path, &link_path(path))
+fn staged_text(base: Base, path: &Path, grant: &Grant) -> Result<String, String> {
+    git_text_at(base, path, &link_path(path), grant)
 }
 
 /// [`git_text`] of `path`, found in git at `real`.
-fn git_text_at(base: Base, path: &Path, real: &Path) -> Result<String, String> {
-    let repo = repo_of(real)?;
+fn git_text_at(base: Base, path: &Path, real: &Path, grant: &Grant) -> Result<String, String> {
+    let repo = repo_of(real, grant)?;
     let size = match base {
         Base::Index => repo.index_blob_size(real),
         Base::Head | Base::Staged => repo.head_blob_size(real),
@@ -583,12 +583,12 @@ pub(super) fn link_path(path: &Path) -> PathBuf {
 
 /// The repository of the file at `real`, through symlinks, found from the
 /// nearest folder of it that exists, or the answer. Runs on the background
-/// executor.
-pub(super) fn repo_of(real: &Path) -> Result<Repo, String> {
+/// executor; its git runs only while `grant` holds.
+pub(super) fn repo_of(real: &Path, grant: &Grant) -> Result<Repo, String> {
     let Some(folder) = real.ancestors().skip(1).find(|folder| folder.is_dir()) else {
         return Err(no_repo().into());
     };
-    match Repo::discover(folder) {
+    match Repo::discover_with(folder, grant) {
         Ok(Some(repo)) => Ok(repo),
         Ok(None) => Err(no_repo().into()),
         Err(error) => Err(error.to_string()),
@@ -807,6 +807,18 @@ impl Workbench {
             Owner::DiffView(diff) if *owned == editor => diff.upgrade(),
             _ => None,
         })
+    }
+
+    /// Whether `editor` is a side of a diff that's no repository's: Compare
+    /// with Saved's, a local history entry's or `diff.compare_file`'s, with
+    /// no git base and no revision. Moving between its hunks runs no git.
+    pub(super) fn in_plain_diff(&self, editor: &Entity<EditorView>, cx: &mut App) -> bool {
+        let Some(diff) = self.diff_of(editor) else {
+            return false;
+        };
+        let view = diff.downgrade();
+        compared(&view, cx)
+            .is_some_and(|compared| compared.base.is_none() && compared.revision.is_none())
     }
 
     /// The editor of the file `editor` shows: itself, or a diff view's right
@@ -1062,6 +1074,10 @@ impl Workbench {
     }
 
     /// The same, shown only if `guard` says its ask still stands as it lands.
+    /// Nothing's read while the root isn't trusted, git being its own
+    /// program there, whatever asked (a change bar clicked in a diff that's
+    /// no repository's, a rebuild after the root was untrusted): one asked
+    /// for answers `Trust this folder to use git in it`.
     fn request_guarded_diff(
         &mut self,
         mut request: Request,
@@ -1069,6 +1085,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(trust) = self.git_trust(cx) else {
+            if request.asked {
+                self.fail_git_op(&request.op, git_untrusted(), cx);
+            }
+            return;
+        };
         let open = (request.replaces.is_none())
             .then(|| self.open_diff(&request.path, request.base, cx))
             .flatten();
@@ -1109,18 +1131,21 @@ impl Workbench {
         // An editor's buffer is there whether or not its file is.
         let live = request.live && model.is_some();
         let read = cx.background_spawn(async move {
+            if !trust.is_live() {
+                return Err(git_untrusted());
+            }
             let exists = staged || live || deleted.map_or_else(|| at.exists(), |deleted| !deleted);
             let disk = match exists && read_disk {
                 true => Some(read_file(&at)?),
                 false => None,
             };
             let index = match staged {
-                true => Some(staged_text(Base::Index, &at)?),
+                true => Some(staged_text(Base::Index, &at, &trust)?),
                 false => None,
             };
             let text = match staged {
-                true => staged_text(base, &at)?,
-                false => git_text(base, &at)?,
+                true => staged_text(base, &at, &trust)?,
+                false => git_text(base, &at, &trust)?,
             };
             Ok((text, exists, disk, index))
         });
@@ -1288,8 +1313,21 @@ impl Workbench {
     /// Reads each open git diff's git side again, and looks whether its file
     /// is there: what a git refresh calls. (Every one: staging changes no
     /// file's status, and a file deleted and restored between refreshes
-    /// changes none either.)
+    /// changes none either.) None while the root isn't trusted.
+    #[cfg(test)]
     pub(crate) fn refresh_git_diffs(&mut self, cx: &mut Context<Self>) {
+        if let Some(trust) = self.git_trust(cx) {
+            self.refresh_git_diffs_holding(trust, cx);
+        }
+    }
+
+    /// [`Self::refresh_git_diffs`], while `trust`, the root's, holds: what
+    /// the git state calls as it updates.
+    pub(crate) fn refresh_git_diffs_holding(
+        &mut self,
+        trust: git::GitTrust,
+        cx: &mut Context<Self>,
+    ) {
         state(cx).refreshes += 1;
         let views: Vec<WeakEntity<DiffView>> = (diff_views(cx).iter())
             .filter(|compared| compared.base.is_some())
@@ -1298,14 +1336,27 @@ impl Workbench {
         let views = (views.into_iter())
             .filter(|view| (view.upgrade()).is_some_and(|view| self.diff_tab(&view, cx).is_some()))
             .collect();
-        self.read_git_sides(views, cx);
+        self.read_sides_holding(views, trust, cx);
     }
 
     /// Reads `views`' git sides again in the background, and looks whether
     /// each one's file is there, as one read numbered per view: only a
     /// view's last read lands. A diff whose file was deleted or restored
     /// since, its working side clean, is rebuilt; another takes the text.
+    /// None while the root isn't trusted, nor once it's untrusted.
     fn read_git_sides(&mut self, views: Vec<WeakEntity<DiffView>>, cx: &mut Context<Self>) {
+        if let Some(trust) = self.git_trust(cx) {
+            self.read_sides_holding(views, trust, cx);
+        }
+    }
+
+    /// [`Self::read_git_sides`], while `trust` holds.
+    fn read_sides_holding(
+        &mut self,
+        views: Vec<WeakEntity<DiffView>>,
+        trust: git::GitTrust,
+        cx: &mut Context<Self>,
+    ) {
         // Each view, its read, its file and base, and whether it was deleted.
         let reads: Vec<(WeakEntity<DiffView>, u64, PathBuf, Base, bool)> = (views.into_iter())
             .filter_map(|view| {
@@ -1323,13 +1374,16 @@ impl Workbench {
             .collect();
         // A staged diff's sides are both git's: its file's always there.
         let found = cx.background_spawn(async move {
+            if !trust.is_live() {
+                return Vec::new();
+            }
             (files.iter())
                 .map(|(path, base)| match base {
                     Base::Staged => {
-                        let index = staged_text(Base::Index, path);
-                        (staged_text(*base, path), Some(index), true)
+                        let index = staged_text(Base::Index, path, &trust);
+                        (staged_text(*base, path, &trust), Some(index), true)
                     }
-                    _ => (git_text(*base, path), None, path.exists()),
+                    _ => (git_text(*base, path, &trust), None, path.exists()),
                 })
                 .collect::<Vec<_>>()
         });
@@ -1675,9 +1729,15 @@ impl Workbench {
         if let Some((diff, false)) = self.open_revision_diff(&path, &id, cx) {
             return self.show_diff(&diff, window, cx);
         }
+        let Some(trust) = self.git_trust(cx) else {
+            return self.fail_git_op(&op, git_untrusted(), cx);
+        };
         let landing = self.landing(&self.active.clone(), true, cx);
         let (commit, at) = (id.clone(), path.clone());
         let read = cx.background_spawn(async move {
+            if !trust.is_live() {
+                return Err(git_untrusted());
+            }
             let text = repo
                 .text_at(&commit, &at)
                 .map_err(|error| error.to_string())?;

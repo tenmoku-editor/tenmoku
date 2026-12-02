@@ -17,7 +17,7 @@ use gpui::{
 use kiln::core::theme::ThemeFile;
 use kiln_shell::{Icon, StatusItem as KilnItem, StatusTone};
 
-use super::open_root;
+use super::open_trusted_root;
 use crate::{
     StatusItem, StatusSide, Workbench,
     dock::problems_panel::{ITEM as ERRORS, WARNINGS_ITEM as WARNINGS},
@@ -75,7 +75,7 @@ fn opened(
     git(dir.path(), &["init", "-q"]);
     git(dir.path(), &["add", "a.rs"]);
     git(dir.path(), &["commit", "-q", "-m", "a"]);
-    let (workbench, cx) = open_root(cx, dir.path());
+    let (workbench, cx) = open_trusted_root(cx, dir.path());
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     use_yohen(cx);

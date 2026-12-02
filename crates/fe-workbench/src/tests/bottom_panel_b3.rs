@@ -21,7 +21,7 @@ use kiln_shell::{
     dock::{HIDE_BUTTON, MORE_BUTTON},
 };
 
-use super::open;
+use super::open_trusted;
 use crate::{Dock, DockPanel, Launch, Workbench, dock::DockOp};
 
 const PROBLEMS: PanelId = PanelId("problems");
@@ -41,7 +41,7 @@ fn opened(
         root: Some(dir.path().to_owned()),
         file: Some((path, Some(Buffer::new("fn a() {}\n").into()))),
     };
-    let (workbench, cx, _) = open(cx, launch);
+    let (workbench, cx, _) = open_trusted(cx, launch);
     let terminal = workbench.read_with(cx, |workbench, _| workbench.terminal().clone());
     terminal.update(cx, |terminal, _| terminal.fake_sessions = true);
     cx.update(|window, _| window.activate_window());

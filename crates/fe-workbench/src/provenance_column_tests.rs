@@ -187,11 +187,12 @@ fn git(dir: &Path, args: &[&str]) {
 
 #[gpui::test]
 fn provenance_and_blame_share_the_column(cx: &mut TestAppContext) {
-    let (dir, _workbench, tab, cx) = open_text(cx);
+    let (dir, workbench, tab, cx) = open_text(cx);
     cx.executor().allow_parking();
     git(dir.path(), &["init", "-q"]);
     git(dir.path(), &["add", "."]);
     git(dir.path(), &["commit", "-q", "-m", "first"]);
+    crate::tests::trust(&workbench, cx);
     edit(&tab, 4, "x", Origin::User, cx);
 
     run(TOGGLE, cx);

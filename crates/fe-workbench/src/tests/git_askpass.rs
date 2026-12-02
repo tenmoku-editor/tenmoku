@@ -179,6 +179,7 @@ fn window(
         }
         crate::set_git_askpass(cx, helper(), state.to_owned());
     });
+    cx.update(super::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -190,6 +191,7 @@ fn window(
     let workbench = window.root(cx).unwrap();
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
     activate(&workbench, &mut vcx);
+    super::trust(&workbench, &mut vcx);
     (workbench, vcx)
 }
 

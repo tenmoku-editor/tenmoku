@@ -92,6 +92,7 @@ fn window_on(
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(crate::tests::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -106,6 +107,7 @@ fn window_on(
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     let path = root.join(file);
     let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
     cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(path, window, cx)));

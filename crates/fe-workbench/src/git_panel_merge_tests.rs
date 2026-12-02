@@ -212,3 +212,32 @@ fn markers_back_before_the_save_are_not_staged_unasked(cx: &mut TestAppContext) 
         "{shown:?}"
     );
 }
+
+/// A staging asked for before the root was untrusted neither saves the
+/// file's editor nor stages it once its turn comes.
+#[gpui::test]
+fn a_queued_resolution_is_not_saved_once_the_root_is_untrusted(cx: &mut TestAppContext) {
+    let dir = conflicted();
+    let root = dir.path();
+    let (workbench, panel, cx) = open(cx, root);
+    let editor = open_file(&workbench, root, "a.rs", cx);
+    editor.update(cx, |editor, _| {
+        editor.model_mut().select_all();
+        editor.model_mut().insert("one\nboth\nthree\n");
+    });
+    draw(cx);
+    // Earlier git work holds the queue while the stage is asked for.
+    cx.update(|_, cx| Workbench::hold_git_work(cx));
+    click_button(&panel, Some(1), Group::Changes, Action::Stage, cx);
+    click_button(&panel, Some(0), Group::Merge, Action::Stage, cx);
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(cx.update(|_, cx| Workbench::git_work_held(cx)), 1);
+    workbench.update(cx, |workbench, cx| workbench.set_root_trust(false, cx));
+    draw(cx);
+    while cx.update(|_, cx| Workbench::git_work_held(cx)) > 0 {
+        cx.update(|_, cx| Workbench::release_git_work(0, cx));
+        draw(cx);
+    }
+    assert!(read(root, "a.rs").contains("<<<<<<<"), "not saved");
+    assert!(unmerged(root).contains("a.rs"), "nor staged");
+}

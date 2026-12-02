@@ -97,6 +97,8 @@ impl Repo {
     /// skipped, as in [`Repo::status`]. An intent-to-add file is
     /// `unstaged: Some(Added)`, as git status shows it.
     pub fn status_split(&self) -> Result<Vec<SplitStatus>, GitError> {
+        // It may run the repository's filter drivers.
+        self.workdir.check()?;
         let repo = self.repo.to_thread_local();
         let iter = repo
             .status(gix::progress::Discard)

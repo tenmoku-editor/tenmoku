@@ -6,6 +6,8 @@
 # The sidebar's Changes panel, and its view in Source Control.
 workbench-changes-title = Changes
 workbench-changes-not-a-repository = Not a git repository
+# In place of the list while the folder isn't trusted: git reads nothing there.
+workbench-changes-untrusted = Git is off until you trust this folder
 workbench-changes-none = No changes
 
 ## The groups' headers

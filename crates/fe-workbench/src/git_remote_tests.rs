@@ -129,6 +129,7 @@ fn window(cx: &mut TestAppContext, root: &Path) -> (Entity<Workbench>, VisualTes
 
 /// [`window`], in an app already set up.
 fn another_window(cx: &mut TestAppContext, root: &Path) -> (Entity<Workbench>, VisualTestContext) {
+    cx.update(crate::tests::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -143,6 +144,7 @@ fn another_window(cx: &mut TestAppContext, root: &Path) -> (Entity<Workbench>, V
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     let path = root.join("a.txt");
     if path.exists() {
         let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
@@ -692,10 +694,10 @@ fn pull_uses_fast_forward_only_by_default(cx: &mut TestAppContext) {
     assert_eq!(text(&editor, cx), "upstream\n");
 }
 
-/// A new root keeps the tabs but not the watcher, so a pull landing after one
-/// still reloads what it changed, and still says how it went.
+/// A new root revokes the old one's grant: a pull queued in it before the
+/// root changed runs no git once its turn comes, and says why.
 #[gpui::test]
-fn a_pull_landing_after_the_root_changed_reloads(cx: &mut TestAppContext) {
+fn a_pull_queued_before_the_root_changed_pulls_nothing(cx: &mut TestAppContext) {
     let fixture = fixture();
     let work = &fixture.work;
     let (workbench, mut cx) = window(cx, work);
@@ -703,6 +705,7 @@ fn a_pull_landing_after_the_root_changed_reloads(cx: &mut TestAppContext) {
     let editor = (workbench.read_with(cx, |workbench, cx| workbench.active_editor(cx).cloned()))
         .expect("a.txt is open");
     move_remote(&fixture, "upstream\n");
+    let before = head(work);
 
     cx.update(|_, cx| Workbench::hold_git_work(cx));
     run(&workbench, GitCommand::Pull, cx);
@@ -719,8 +722,10 @@ fn a_pull_landing_after_the_root_changed_reloads(cx: &mut TestAppContext) {
 
     cx.update(|_, cx| Workbench::release_git_work(0, cx));
     draw(cx);
-    assert_eq!(info(&workbench, cx), "Pulled");
-    assert_eq!(text(&editor, cx), "upstream\n");
+    let untrusted = kiln_l10n::tr!("workbench-git-untrusted").to_string();
+    assert_eq!(info(&workbench, cx), untrusted);
+    assert_eq!(head(work), before, "nothing pulled");
+    assert_eq!(text(&editor, cx), "one\n");
 }
 
 /// A fetch moves the remote-tracking branch and nothing else, and leaves
@@ -771,4 +776,56 @@ fn outside_a_repository_answers(cx: &mut TestAppContext) {
             "{command:?}"
         );
     }
+}
+
+/// A force-push said yes to, or a push waiting its turn, once the root's
+/// untrusted pushes nothing: git there being the folder's own program to
+/// run (T787).
+#[gpui::test]
+fn an_untrusted_root_pushes_nothing_asked_before(cx: &mut TestAppContext) {
+    let fixture = fixture();
+    let (work, origin) = (&fixture.work, &fixture.origin);
+    let (workbench, mut cx) = window(cx, work);
+    let cx = &mut cx;
+    let pushed = head(work);
+    let trust_it = "Trust this folder to use git in it";
+    let set_trust = |trusted: bool, cx: &mut VisualTestContext| {
+        workbench.update(cx, |workbench, cx| workbench.set_root_trust(trusted, cx));
+        draw(cx);
+    };
+
+    git(work, &["commit", "-q", "--amend", "-m", "rewritten"]);
+    run(&workbench, GitCommand::PushForceWithLease, cx);
+    let (choices, _) = question(&workbench, cx);
+    set_trust(false, cx);
+    choices.choose(0);
+    draw(cx);
+    assert_eq!(
+        commit_of(origin, "main"),
+        pushed,
+        "nothing was force-pushed"
+    );
+    let shown = toasts(&workbench, cx);
+    assert!(
+        shown.contains(&(Level::Info, trust_it.to_owned())),
+        "{shown:?}"
+    );
+
+    // A push held behind the work before it.
+    set_trust(true, cx);
+    git(work, &["reset", "-q", "--hard", &pushed]);
+    fs::write(work.join("a.txt"), "two\n").unwrap();
+    commit(work, "two");
+    cx.update(|_, cx| Workbench::hold_git_work(cx));
+    run(&workbench, GitCommand::Push, cx);
+    assert_eq!(cx.update(|_, cx| Workbench::git_work_held(cx)), 1);
+    set_trust(false, cx);
+    cx.update(|_, cx| Workbench::release_git_work(0, cx));
+    draw(cx);
+    assert_eq!(commit_of(origin, "main"), pushed, "nothing was pushed");
+    let shown = toasts(&workbench, cx);
+    assert!(
+        shown.contains(&(Level::Info, trust_it.to_owned())),
+        "{shown:?}"
+    );
 }

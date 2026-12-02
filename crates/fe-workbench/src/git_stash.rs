@@ -34,7 +34,7 @@ use std::{
     rc::Rc,
 };
 
-use fe_git::{GitError, Repo, StashEntry, StashError};
+use fe_git::{GitError, Grant, Repo, StashEntry, StashError};
 use fe_ui::ui_theme;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, FocusHandle, Focusable as _,
@@ -49,7 +49,7 @@ use super::{
         git_stage,
         toast::{self, Toast},
     },
-    GitCommand, GitOp,
+    GitCommand, GitOp, git_untrusted,
 };
 use crate::{
     RootChanged, Workbench,
@@ -104,7 +104,7 @@ pub(super) fn run(
     cx: &mut Context<Workbench>,
 ) {
     let changes = workbench.dock.read(cx).changes().clone();
-    let origin = workbench.stash_origin();
+    let origin = workbench.stash_origin(cx);
     let Some(origin) = origin.filter(|_| !changes.read(cx).not_a_repository()) else {
         return workbench.fail_git_op(&op, no_repo().into(), cx);
     };
@@ -116,12 +116,14 @@ pub(super) fn run(
     }
 }
 
-/// The root a stash command started in, and the git state that root's,
-/// which a new root replaces.
+/// The root a stash command started in, the git state that root's, which
+/// a new root replaces, and the root's grant as it started, which all its
+/// git runs under, a picker answered later included.
 #[derive(Clone, Debug)]
 struct Origin {
     root: PathBuf,
     git: EntityId,
+    grant: Grant,
 }
 
 /// What's done to a picked entry.
@@ -165,15 +167,19 @@ enum Outcome {
     NoRepo,
     /// The entry picked isn't at its index any more.
     Moved,
+    /// The root was untrusted before its turn came: nothing ran.
+    Untrusted,
     Failed(StashError),
 }
 
 impl Workbench {
-    /// The root stash commands start in now, if there's one.
-    fn stash_origin(&self) -> Option<Origin> {
+    /// The root stash commands start in now, if there's one and it's
+    /// trusted.
+    fn stash_origin(&self, cx: &App) -> Option<Origin> {
         Some(Origin {
             root: self.root()?.to_owned(),
             git: self.git.entity_id(),
+            grant: self.git_trust(cx)?,
         })
     }
 
@@ -262,9 +268,9 @@ impl Workbench {
                 }
             }
         });
-        let root = origin.root.clone();
+        let (root, grant) = (origin.root.clone(), origin.grant.clone());
         let load = cx.background_spawn(async move {
-            match Repo::discover(&root)? {
+            match Repo::discover_with(&root, &grant)? {
                 Some(repo) => repo.stash_list().map(Some),
                 None => Ok(None),
             }
@@ -354,7 +360,10 @@ impl Workbench {
 
     /// Runs `work` in `origin`'s repository in the background, in its
     /// turn among the work that changes a repository; then reads git
-    /// again and checks the open files. Nothing if the root's changed.
+    /// again and checks the open files. Nothing if the root's changed, and
+    /// nothing but saying so if the grant it started under (a picker kept
+    /// open since) was revoked, as it starts or by the work's turn: fe-git
+    /// checks it before each git too.
     fn start_stash(
         &mut self,
         origin: Origin,
@@ -364,6 +373,10 @@ impl Workbench {
     ) {
         if !self.is_stash_origin(&origin) {
             return log::info!("not running {work:?}: the root changed");
+        }
+        let trust = origin.grant.clone();
+        if !trust.is_live() {
+            return toast::show(cx, Toast::info(git_untrusted()));
         }
         let workbench = cx.weak_entity();
         let window = window.window_handle();
@@ -375,7 +388,10 @@ impl Workbench {
             let outcome = cx.background_spawn(async move {
                 #[cfg(test)]
                 gate.await;
-                run_stash(&root, &run)
+                if !trust.is_live() {
+                    return Outcome::Untrusted;
+                }
+                run_stash(&root, &run, &trust)
             });
             cx.spawn(async move |cx| {
                 let outcome = outcome.await;
@@ -406,6 +422,7 @@ impl Workbench {
         let error = match outcome {
             Outcome::NoRepo => return toast::show(cx, Toast::info(no_repo())),
             Outcome::Moved => return toast::show(cx, Toast::info(stash_changed())),
+            Outcome::Untrusted => return toast::show(cx, Toast::info(git_untrusted())),
             Outcome::Done => None,
             Outcome::Failed(error) => Some(error),
         };
@@ -443,10 +460,11 @@ impl Workbench {
 
 /// Runs `work` in the repository containing `root`. Runs on the
 /// background executor, and blocks until git exits.
-fn run_stash(root: &Path, work: &Work) -> Outcome {
-    let repo = match Repo::discover(root) {
+fn run_stash(root: &Path, work: &Work, grant: &Grant) -> Outcome {
+    let repo = match Repo::discover_with(root, grant) {
         Ok(Some(repo)) => repo,
         Ok(None) => return Outcome::NoRepo,
+        Err(GitError::Revoked) => return Outcome::Untrusted,
         Err(error) => return Outcome::Failed(error.into()),
     };
     let ran = match work {

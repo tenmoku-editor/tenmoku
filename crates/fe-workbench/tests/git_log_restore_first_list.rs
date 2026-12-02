@@ -1,6 +1,7 @@
 //! A restored session with the Git Log shown lists the repository of its
 //! active file, which is read in the background after the first draw,
-//! not the root's, and in a window with no root not "Not in a git
+//! not the root's, once its root is trusted. A window with no root has no
+//! root to trust, so it lists nothing and says so, not "Not in a git
 //! repository".
 
 use std::{
@@ -14,7 +15,7 @@ use std::{
 use fe_command::{ContextFrame, ContextStack, Invocation, Value};
 use fe_gpui::{EditorSettings, EditorTheme, commands::RunCommand};
 use fe_test_support::draw;
-use fe_workbench::{Launch, Workbench, loader};
+use fe_workbench::{ConfigDirOverride, Launch, Workbench, loader};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -70,6 +71,10 @@ fn repository(dir: &Path, file: &str, summary: &str) -> PathBuf {
     dir.join(file)
 }
 
+/// What the Git Log says in a window whose root isn't trusted, or that has
+/// none.
+const TRUST_IT: &str = "Trust this folder to use git in it";
+
 fn run(id: &str, cx: &mut VisualTestContext) {
     let run = RunCommand(
         Invocation::of(id)
@@ -118,14 +123,26 @@ fn window(
     });
     // Drawn at once: the restored file is still being read.
     vcx.update(|window, cx| window.draw(cx).clear(cx));
+    // Git reads only in a trusted root.
+    if root.is_some() {
+        workbench.update(&mut vcx, |workbench, cx| workbench.set_root_trust(true, cx));
+    }
     (workbench, vcx)
 }
 
 /// The saved layout of a window on `root` with `file` open and the Git
-/// Log shown.
-fn saved(root: Option<&Path>, file: &Path, cx: &mut TestAppContext) -> Value {
+/// Log shown. Git runs only in a trusted root ([`window`] trusts it), so a
+/// rootless one is saved from a window on the file's folder, with
+/// language servers off (`config`, the user config folder, turns them off).
+fn saved(root: Option<&Path>, file: &Path, config: &Path, cx: &mut TestAppContext) -> Value {
+    fs::create_dir_all(config).unwrap();
+    fs::write(config.join("settings.toml"), "[lsp]\nenabled = false\n").unwrap();
+    let config = config.to_owned();
+    cx.update(|cx| cx.set_global(ConfigDirOverride(Some(config))));
+    let root = root.or(file.parent());
     let (workbench, mut vcx) = window(root, None, Some(file), cx);
     let cx = &mut vcx;
+    draw(cx);
     run("git.log", cx);
     wait(&workbench, cx, |_, _| true);
     workbench.read_with(cx, |workbench, cx| workbench.layout_entry(cx))
@@ -143,8 +160,7 @@ fn wait(
         let listing = workbench
             .read_with(cx, |workbench, cx| workbench.git_log_listing(cx))
             .expect("the dock has its Git Log");
-        let ready =
-            !listing.0.is_empty() || listing.1.as_deref() == Some("Not in a git repository");
+        let ready = !listing.0.is_empty() || listing.1.is_some();
         if (ready && done(&listing.0, listing.1.as_deref())) || Instant::now() > until {
             return listing;
         }
@@ -160,10 +176,10 @@ fn a_restored_session_lists_its_active_files_repository(cx: &mut TestAppContext)
     let root = dir.path().join("root");
     repository(&root, "r.rs", "root commit");
     let file = repository(&root.join("inner"), "i.rs", "inner commit");
-    let entry = saved(Some(&root), &file, cx);
+    let entry = saved(Some(&root), &file, &dir.path().join("config"), cx);
 
     let (workbench, mut vcx) = window(Some(&root), Some(&entry), None, &mut app);
-    let (summaries, message) = wait(&workbench, &mut vcx, |_, _| true);
+    let (summaries, message) = wait(&workbench, &mut vcx, |summaries, _| !summaries.is_empty());
     assert_eq!(message, None);
     assert!(
         summaries.iter().any(|text| text.contains("inner commit")),
@@ -178,15 +194,14 @@ fn a_rootless_restored_session_never_says_not_a_repository(cx: &mut TestAppConte
     let mut app = cx.clone();
     let dir = tempfile::tempdir().unwrap();
     let file = repository(&dir.path().join("lone"), "l.rs", "lone commit");
-    let entry = saved(None, &file, cx);
+    let entry = saved(None, &file, &dir.path().join("config"), cx);
 
+    // No root to trust: git reads nothing, and it says so.
     let (workbench, mut vcx) = window(None, Some(&entry), None, &mut app);
-    let (summaries, message) = wait(&workbench, &mut vcx, |_, _| true);
-    assert_eq!(message, None);
-    assert!(
-        summaries.iter().any(|text| text.contains("lone commit")),
-        "{summaries:?}"
-    );
+    let trust_it = |_: &[String], message: Option<&str>| message == Some(TRUST_IT);
+    let (summaries, message) = wait(&workbench, &mut vcx, trust_it);
+    assert_eq!(message.as_deref(), Some(TRUST_IT));
+    assert!(summaries.is_empty(), "{summaries:?}");
 }
 
 #[gpui::test]
@@ -194,14 +209,18 @@ fn an_unresolved_active_file_ends_at_not_a_repository(cx: &mut TestAppContext) {
     let _serial = serially();
     let mut app = cx.clone();
     let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
     // A layout with the Git Log shown whose file is gone by the restore.
-    let file = dir.path().join("gone.rs");
+    let file = root.join("gone.rs");
     fs::write(&file, "text\n").unwrap();
-    let entry = saved(None, &file, cx);
+    let entry = saved(Some(&root), &file, &dir.path().join("config"), cx);
     fs::remove_file(&file).unwrap();
 
-    let (workbench, mut vcx) = window(None, Some(&entry), None, &mut app);
-    let (summaries, message) = wait(&workbench, &mut vcx, |_, _| true);
+    let (workbench, mut vcx) = window(Some(&root), Some(&entry), None, &mut app);
+    let not_repository =
+        |_: &[String], message: Option<&str>| message == Some("Not in a git repository");
+    let (summaries, message) = wait(&workbench, &mut vcx, not_repository);
     assert!(summaries.is_empty());
     assert_eq!(message.as_deref(), Some("Not in a git repository"));
 }

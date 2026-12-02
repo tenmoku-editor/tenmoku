@@ -52,7 +52,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use fe_git::{Askpass, Head, PullMode, RemoteError, Repo};
+use fe_git::{Askpass, GitError, Grant, Head, PullMode, RemoteError, Repo};
 use fe_host::{ErrPipe, LocalProcess, Pipe, ProcSpec, ProcStdio, ProcessHost, ProcessIo};
 use gpui::{App, AppContext as _, AsyncApp, Context, EntityId, Global, SharedString, Window};
 use kiln_l10n::{tr, verbatim};
@@ -62,7 +62,7 @@ use super::{
         git_stage,
         toast::{self, Toast},
     },
-    GitCommand, GitOp, git_auto_fetch,
+    GitCommand, GitOp, git_auto_fetch, git_untrusted,
 };
 use crate::{Workbench, git_askpass};
 
@@ -102,13 +102,17 @@ pub(super) fn run(
     let Some(root) = workbench.root().map(Path::to_owned) else {
         return workbench.fail_git_op(&op, no_repo().into(), cx);
     };
+    let Some(grant) = workbench.git_trust(cx) else {
+        return workbench.fail_git_op(&op, git_untrusted(), cx);
+    };
     let origin = Origin {
         root,
         git: workbench.git.entity_id(),
+        grant,
     };
-    let (root, command) = (origin.root.clone(), op.command);
+    let (root, command, grant) = (origin.root.clone(), op.command, origin.grant.clone());
     let host = workbench.hosts.process.clone();
-    let found = cx.background_spawn(async move { find(&*host, &root, command) });
+    let found = cx.background_spawn(async move { find(&*host, &root, command, &grant) });
     cx.spawn_in(window, async move |workbench, cx| {
         let found = found.await;
         workbench
@@ -120,12 +124,14 @@ pub(super) fn run(
     .detach();
 }
 
-/// The root a command started in, and the git state that root's, which a new
-/// root replaces.
+/// The root a command started in, the git state that root's, which a new
+/// root replaces, and the root's grant as it started, which all its git
+/// runs under, a force-push's yes given later included.
 #[derive(Clone, Debug)]
 struct Origin {
     root: PathBuf,
     git: EntityId,
+    grant: Grant,
 }
 
 /// What a force-push does, as its question is asked about.
@@ -164,6 +170,8 @@ enum Outcome {
     /// It ran; what its toast says.
     Done(String),
     NoRepo,
+    /// The root was untrusted before it ran: nothing ran.
+    Untrusted,
     Failed(RemoteError),
 }
 
@@ -274,7 +282,10 @@ impl Workbench {
     }
 
     /// Runs `command` in `origin`'s repository in the background, unless the
-    /// root's changed or one's running there already.
+    /// root's changed or one's running there already. Not if the root isn't
+    /// trusted now (a force-push confirmed after it was untrusted) nor once
+    /// a background fetch it waits for is done, if it isn't by then: it says
+    /// so.
     fn start_remote(
         &mut self,
         origin: Origin,
@@ -286,6 +297,10 @@ impl Workbench {
     ) {
         if self.git.entity_id() != origin.git {
             return log::info!("not running {command:?}: the root changed");
+        }
+        let trust = origin.grant.clone();
+        if !trust.is_live() {
+            return toast::show(cx, Toast::info(git_untrusted()));
         }
         let Some(claim) = claim(&repository, cx) else {
             return toast::show(cx, Toast::info(already_running()));
@@ -306,8 +321,11 @@ impl Workbench {
                 background.await;
                 #[cfg(test)]
                 gate.await;
+                if !trust.is_live() {
+                    return Outcome::Untrusted;
+                }
                 let Some(askpass) = askpass else {
-                    return run_remote(&*host, &root, command, confirmed.as_ref(), None);
+                    return run_remote(&*host, &root, command, confirmed.as_ref(), None, &trust);
                 };
                 // It may wait on the user for as long as they take, which
                 // a thread of the background pool shouldn't.
@@ -315,8 +333,14 @@ impl Workbench {
                 let ran = std::thread::Builder::new()
                     .name(format!("git {}", verb(command)))
                     .spawn(move || {
-                        let outcome =
-                            run_remote(&*host, &root, command, confirmed.as_ref(), Some(askpass));
+                        let outcome = run_remote(
+                            &*host,
+                            &root,
+                            command,
+                            confirmed.as_ref(),
+                            Some(askpass),
+                            &trust,
+                        );
                         done.send(outcome).ok();
                     });
                 match ran {
@@ -372,14 +396,15 @@ impl Workbench {
 }
 
 /// The repository containing `root`, if there's one, and what `command` needs
-/// to know of it before it starts, git run on `host`. Runs on the background
-/// executor, and blocks until git exits.
+/// to know of it before it starts, git run on `host` under `grant`. Runs on
+/// the background executor, and blocks until git exits.
 fn find(
     host: &dyn ProcessHost,
     root: &Path,
     command: GitCommand,
+    grant: &Grant,
 ) -> Result<Option<Found>, RemoteError> {
-    let Some(repo) = Repo::discover(root)? else {
+    let Some(repo) = Repo::discover_with(root, grant)? else {
         return Ok(None);
     };
     let repository = repository_on(host, &repo)?;
@@ -504,10 +529,12 @@ fn run_remote(
     command: GitCommand,
     confirmed: Option<&Target>,
     askpass: Option<Askpass>,
+    grant: &Grant,
 ) -> Outcome {
-    let mut repo = match Repo::discover(root) {
+    let mut repo = match Repo::discover_with(root, grant) {
         Ok(Some(repo)) => repo,
         Ok(None) => return Outcome::NoRepo,
+        Err(GitError::Revoked) => return Outcome::Untrusted,
         Err(error) => return Outcome::Failed(error.into()),
     };
     repo.set_askpass(askpass);
@@ -526,6 +553,8 @@ fn run_remote(
     };
     match ran {
         Ok(done) => Outcome::Done(done),
+        // Revoked between two of its git runs: the rest didn't run.
+        Err(RemoteError::Git(GitError::Revoked)) => Outcome::Untrusted,
         Err(error) => Outcome::Failed(error),
     }
 }
@@ -689,6 +718,8 @@ fn git_run(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> Result<Output, RemoteError> {
+    // Nothing once the grant the repository was opened with is revoked.
+    repo.check_grant()?;
     let quiet = [("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C")];
     git_cli(host, repo.workdir(), args, &[&quiet[..], envs].concat())
         .map_err(|error| failed(&tr!("workbench-git-error", error = error.to_string())))
@@ -762,8 +793,10 @@ pub(crate) fn git_read(repo: &Repo, args: &[&str]) -> Result<String, RemoteError
 }
 
 /// What `git args`, run on `host`, prints in `repo`'s working tree, trimmed,
-/// for what fe-git doesn't offer. Blocks until `git` exits.
+/// for what fe-git doesn't offer; nothing once the grant the repository was
+/// opened with is revoked. Blocks until `git` exits.
 fn git_read_on(host: &dyn ProcessHost, repo: &Repo, args: &[&str]) -> Result<String, RemoteError> {
+    repo.check_grant()?;
     let output = git_cli(host, repo.workdir(), args, &[])
         .map_err(|error| failed(&tr!("workbench-git-error", error = error.to_string())))?;
     if !output.status.success() {
@@ -805,6 +838,7 @@ fn told(command: GitCommand, outcome: Outcome, root: &Path) -> Toast {
     match outcome {
         Outcome::Done(done) => Toast::info(done),
         Outcome::NoRepo => Toast::info(no_repo()),
+        Outcome::Untrusted => Toast::info(git_untrusted()),
         Outcome::Failed(error) => failure(command, error, root),
     }
 }

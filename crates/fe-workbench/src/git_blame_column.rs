@@ -23,6 +23,8 @@
 //!   editor becomes active if HEAD moved. Each blame lands in the buffer's
 //!   last blame, which line blame shares, and replaces the annotations;
 //!   rows edited since the last one are blank until the next lands.
+//! - **Trust.** They go when the window's root is untrusted
+//!   ([`untrusted`]), and read nothing while it isn't trusted.
 
 use std::{
     collections::HashMap,
@@ -33,7 +35,7 @@ use std::{
 };
 
 use fe_buffer::{BufferId, Version};
-use fe_git::{BlameRun, CommitInfo};
+use fe_git::{BlameRun, CommitInfo, Grant};
 use fe_gpui::{EditorView, GutterAnnotation, GutterAnnotations};
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Subscription, Task, WeakEntity};
 use kiln_l10n::tr;
@@ -170,6 +172,18 @@ pub(super) fn landed(workbench: &Workbench, buffer: BufferId, cx: &mut App) {
     }
 }
 
+/// Window `workbench`'s root was untrusted: its editors' annotations go,
+/// and the work for them stops.
+pub(super) fn untrusted(workbench: EntityId, cx: &mut App) {
+    let ids: Vec<EntityId> = (state(cx).columns.iter())
+        .filter(|(_, column)| column.workbench.entity_id() == workbench)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        remove(id, cx);
+    }
+}
+
 /// Takes `column`'s annotations off its editor.
 fn unshow(column: Column, cx: &mut App) {
     if let Some(editor) = column.editor.upgrade() {
@@ -216,6 +230,9 @@ fn look(workbench: &mut Workbench, id: EntityId, cx: &mut Context<Workbench>) {
 /// shows its buffer's blame if it's of the version it has now, or blames
 /// that version, once its edits have rested.
 fn follow(workbench: &mut Workbench, id: EntityId, cx: &mut Context<Workbench>) {
+    if !workbench.root_trusted() {
+        return remove(id, cx);
+    }
     let Some(editor) = (state(cx).columns.get(&id)).and_then(|column| column.editor.upgrade())
     else {
         return;
@@ -252,11 +269,21 @@ fn follow(workbench: &mut Workbench, id: EntityId, cx: &mut Context<Workbench>) 
         return;
     }
     let delay = if edited { EDIT_REST } else { Duration::ZERO };
-    start(id, &editor, delay, cx);
+    let Some(grant) = workbench.git_trust(cx) else {
+        return;
+    };
+    start(id, &editor, delay, grant, cx);
 }
 
-/// Blames editor `id`'s buffer once `delay` is up, as it is then.
-fn start(id: EntityId, editor: &Entity<EditorView>, delay: Duration, cx: &mut Context<Workbench>) {
+/// Blames editor `id`'s buffer once `delay` is up, as it is then, its git
+/// run under `grant`, the root's as it was asked.
+fn start(
+    id: EntityId,
+    editor: &Entity<EditorView>,
+    delay: Duration,
+    grant: Grant,
+    cx: &mut Context<Workbench>,
+) {
     let model = editor.read(cx).model();
     let Some(path) = model.path().map(Path::to_owned) else {
         return;
@@ -275,7 +302,7 @@ fn start(id: EntityId, editor: &Entity<EditorView>, delay: Duration, cx: &mut Co
             return;
         };
         let at = path.clone();
-        let (head, found) = cx.background_spawn(async move { blame(&at, &text) }).await;
+        let (head, found) = (cx.background_spawn(async move { blame(&at, &text, &grant) })).await;
         (workbench.update(cx, |workbench, cx| {
             if let Some(column) = state(cx).columns.get_mut(&id) {
                 column.blaming = None;
@@ -437,7 +464,11 @@ pub(super) fn label(commit: &CommitInfo, now: i64) -> String {
 /// for its file, and blames its buffer again if HEAD moved since its last
 /// blame, or if that found nothing to show. The read lands only if the
 /// editor is still annotated, its buffer unchanged and no blame is pending.
-fn check_head(_: &mut Workbench, id: EntityId, cx: &mut Context<Workbench>) {
+/// Nothing while the root isn't trusted.
+fn check_head(workbench: &mut Workbench, id: EntityId, cx: &mut Context<Workbench>) {
+    let Some(grant) = workbench.git_trust(cx) else {
+        return;
+    };
     let Some(column) = state(cx).columns.get_mut(&id) else {
         return;
     };
@@ -458,7 +489,8 @@ fn check_head(_: &mut Workbench, id: EntityId, cx: &mut Context<Workbench>) {
         return;
     };
     let at = path.clone();
-    let read = cx.background_spawn(async move { repo(&at).ok()?.0.head_id() });
+    let reading = grant.clone();
+    let read = cx.background_spawn(async move { repo(&at, &reading).ok()?.0.head_id() });
     let task = cx.spawn(async move |workbench, cx| {
         let now = read.await;
         if now == head && !found_none {
@@ -476,7 +508,7 @@ fn check_head(_: &mut Workbench, id: EntityId, cx: &mut Context<Workbench>) {
             let model = editor.read(cx).model();
             let still = model.buffer().id() == buffer && model.buffer().version() == version;
             if still && !line_blaming(buffer, &path, version, cx) {
-                start(id, &editor, Duration::ZERO, cx);
+                start(id, &editor, Duration::ZERO, grant, cx);
             }
         }))
         .ok();

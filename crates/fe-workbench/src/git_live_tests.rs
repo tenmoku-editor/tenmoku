@@ -77,6 +77,7 @@ fn open<'a>(
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(crate::tests::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -87,6 +88,7 @@ fn open<'a>(
     });
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     (workbench, cx)
 }
 
@@ -382,6 +384,7 @@ fn a_refresh_for_a_root_replaced_is_never_shown(cx: &mut TestAppContext) {
         workbench.set_root(root, window, cx)
     });
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     // Even kept alive, it lands nothing.
     old.update(cx, |git, _| git.release_runs());
     draw(cx);

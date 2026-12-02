@@ -36,6 +36,7 @@ use super::{
     Workbench, git_blame, git_branch, git_commit, git_diff, git_stage,
     toast::{self, Toast},
 };
+use crate::git::GitTrust;
 
 #[path = "commit_rows.rs"]
 mod commit_rows;
@@ -49,6 +50,12 @@ pub(crate) mod git_log;
 pub(crate) mod git_remote;
 #[path = "git_stash.rs"]
 pub(crate) mod git_stash;
+
+/// What a git command, or Go to Tracked File, answers in a root that
+/// isn't trusted.
+pub(crate) fn git_untrusted() -> String {
+    tr!("workbench-git-untrusted").to_string()
+}
 
 /// A git or diff command: each is a typed command of the workbench's, a
 /// method in `workbench_commands.rs` with its id and title.
@@ -341,10 +348,38 @@ impl Workbench {
         self.run_git_op(op, window, cx);
     }
 
-    /// Hands `op` to its feature's module.
+    /// Hands `op` to its feature's module; unless the root isn't trusted
+    /// and it [needs it](Self::needs_trust), git there being the folder's
+    /// own program to run (its `.git/config` may name filter drivers, an
+    /// fsmonitor or an ssh command): then it runs nothing and answers
+    /// `Trust this folder to use git in it`.
+    /// Whether `op` is git's, so needs the root trusted: all but
+    /// `diff.compare_file` (`:diffsplit`), which compares two files, and
+    /// `git.next_change`/`git.previous_change` in a side of a diff that's
+    /// no repository's, as Compare with Saved's, which move between its
+    /// hunks.
+    fn needs_trust(&self, op: &GitOp, cx: &mut App) -> bool {
+        match op.command {
+            CompareFile => false,
+            NextChange | PreviousChange => {
+                !(op.editor.as_ref()).is_some_and(|editor| self.in_plain_diff(editor, cx))
+            }
+            _ => true,
+        }
+    }
+
+    /// The trust for git work taken up now to hold, checked again just
+    /// before it runs git: none while the root isn't trusted.
+    pub(crate) fn git_trust(&self, cx: &App) -> Option<GitTrust> {
+        self.git.read(cx).trust()
+    }
+
     pub(super) fn run_git_op(&mut self, op: GitOp, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(test)]
         self.git_routed.push(Routed::Op(op.clone()));
+        if !self.root_trusted() && self.needs_trust(&op, cx) {
+            return self.fail_git_op(&op, git_untrusted(), cx);
+        }
         match op.command.feature() {
             Feature::Diff => git_diff::run(self, op, window, cx),
             Feature::Stage => git_stage::run(self, op, window, cx),

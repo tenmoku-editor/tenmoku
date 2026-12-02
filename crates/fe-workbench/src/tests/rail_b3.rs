@@ -16,7 +16,7 @@ use fe_ui::{BadgeTone, Icon, RAIL_WIDTH, RailButton};
 use gpui::{Bounds, Entity, Focusable as _, Pixels, TestAppContext, VisualTestContext, px};
 use kiln_shell::{DockPosition, PanelId, dock::RailBadge};
 
-use super::open;
+use super::open_trusted;
 use crate::{Dock, DockPanel, Launch, Workbench, dock::DockOp};
 
 /// A workbench on a temporary project showing `a.rs`, focused as the app
@@ -34,7 +34,7 @@ fn opened(
         root: Some(dir.path().to_owned()),
         file: Some((path, Some(Buffer::new(&text).into()))),
     };
-    let (workbench, cx, _) = open(cx, launch);
+    let (workbench, cx, _) = open_trusted(cx, launch);
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
     (workbench, cx, dir)

@@ -6,6 +6,14 @@
 //! a tool window of the bottom panel (`dock::GIT_LOG_BUTTON`), which they
 //! show focused. The repository is the active file's, else the root's.
 //!
+//! Nothing is read while the window's root isn't trusted
+//! ([`Workbench::root_trusted`]): `git.log` answers so, as every git
+//! command does, and the panel, shown by its tab or a restored layout,
+//! says "Trust this folder to use git in it" in place of the list.
+//! Untrusting the root drops the list and its repository, so neither
+//! filtering nor paging reads anything; trusting it lists the panel again
+//! once it's drawn.
+//!
 //! The list is read on the background executor a page of [`PAGE`] commits
 //! at a time: the first when the command runs, the next once the selection
 //! or the rows drawn come within [`NEAR`] rows of the end, laid out with
@@ -92,7 +100,7 @@ use std::{
 };
 
 use fe_git::{
-    ChangeKind, CommitFile, CommitInfo, CommitStats, FileCommit, Head, LogCommit, LogFilter,
+    ChangeKind, CommitFile, CommitInfo, CommitStats, FileCommit, Grant, Head, LogCommit, LogFilter,
     LogScope, RefKind, RefLabel, Repo,
     graph::{GraphLayout, GraphRow},
 };
@@ -1249,14 +1257,14 @@ type Found = Result<Option<(Arc<Repo>, Head, Arc<[String]>, Vec<LogCommit>)>, St
 
 /// The repository of `at`, a file or folder, where its HEAD is, the
 /// commits its `scope` log starts from now and the first page of the log's
-/// commits `filter` matches, or none outside a repository. Runs on the
-/// background executor.
-fn read_first(at: &Path, scope: LogScope, filter: &LogFilter) -> Found {
+/// commits `filter` matches, or none outside a repository, its git run
+/// under `grant`. Runs on the background executor.
+fn read_first(at: &Path, scope: LogScope, filter: &LogFilter, grant: &Grant) -> Found {
     let real = git::resolve(at);
     let Some(folder) = real.ancestors().find(|folder| folder.is_dir()) else {
         return Ok(None);
     };
-    let Some(repo) = Repo::discover(folder).map_err(|error| error.to_string())? else {
+    let Some(repo) = Repo::discover_with(folder, grant).map_err(|error| error.to_string())? else {
         return Ok(None);
     };
     let head = repo.current_branch().map_err(|error| error.to_string())?;
@@ -1281,8 +1289,13 @@ impl Workbench {
         };
         let panel =
             (self.dock.read(cx).git_log().cloned()).expect("the dock has its Git Log panel");
+        let Some(grant) = self.git_trust(cx) else {
+            return self.fail_git_op(&op, super::git_untrusted(), cx);
+        };
         let root = self.root.clone();
-        panel.update(cx, |panel, cx| panel.list(at, root, scope, Some(op), cx));
+        panel.update(cx, |panel, cx| {
+            panel.list(at, root, scope, Some(op), grant, cx)
+        });
         self.run_dock_op(DockOp::ShowGitLog, window, cx);
     }
 
@@ -1290,6 +1303,9 @@ impl Workbench {
     /// in `panel`, if nothing has listed it since it was asked to. Without
     /// a command, so outside a repository it says so without a toast.
     fn list_first_git_log(&mut self, panel: &Entity<GitLogPanel>, cx: &mut Context<Self>) {
+        let Some(grant) = self.git_trust(cx) else {
+            return panel.update(cx, |panel, cx| panel.set_untrusted(true, cx));
+        };
         if self.restoring {
             // The restored active file isn't in yet: ask again, once the
             // workbench has taken up the restored layout.
@@ -1301,17 +1317,24 @@ impl Workbench {
         let at = path.or_else(|| self.root.clone());
         let root = self.root.clone();
         panel.update(cx, |panel, cx| {
-            if panel.read != 0 {
+            if panel.listed() {
                 return;
             }
             match at {
-                Some(at) => panel.list(at, root, LogScope::Head, None, cx),
+                Some(at) => panel.list(at, root, LogScope::Head, None, grant, cx),
                 None => {
                     panel.not_repository = true;
                     cx.notify();
                 }
             }
         });
+    }
+
+    /// The root trusted, or untrusted: see the module docs.
+    pub(crate) fn git_log_trust_changed(&mut self, trusted: bool, cx: &mut Context<Self>) {
+        if let Some(panel) = self.dock.read(cx).git_log().cloned() {
+            panel.update(cx, |panel, cx| panel.set_untrusted(!trusted, cx));
+        }
     }
 
     /// The Git Log panel, for the UI audit's captures
@@ -1352,6 +1375,12 @@ pub struct GitLogPanel {
     head: Option<Head>,
     /// Whether the list was asked for outside a repository.
     not_repository: bool,
+    /// Whether the root isn't trusted, so nothing's listed.
+    untrusted: bool,
+    /// The root's grant as it was last listed, which its git reads run
+    /// under: the repository read keeps it, and a filter typed before it
+    /// landed lists under it.
+    grant: Option<Grant>,
     /// The repository the list is read from.
     repo: Option<Arc<Repo>>,
     /// The commits its pages are read from.
@@ -1429,6 +1458,8 @@ impl GitLogPanel {
             scope: LogScope::Head,
             head: None,
             not_repository: false,
+            untrusted: false,
+            grant: None,
             repo: None,
             tips: Arc::from([]),
             commits: Vec::new(),
@@ -1494,25 +1525,63 @@ impl GitLogPanel {
         root: Option<PathBuf>,
         scope: LogScope,
         op: Option<GitOp>,
+        grant: Grant,
         cx: &mut Context<Self>,
     ) {
         self.read += 1;
         let read = self.read;
+        self.grant = Some(grant.clone());
         self.scope = scope;
         self.head = None;
         self.not_repository = false;
+        self.untrusted = false;
         self.repo = None;
         self.tips = Arc::from([]);
         self.root = root;
         self.at = Some(at.clone());
         self.clear_rows();
         let filter = self.filter.clone();
-        let found = cx.background_spawn(async move { read_first(&at, scope, &filter) });
+        let found = cx.background_spawn(async move { read_first(&at, scope, &filter, &grant) });
         cx.spawn(async move |panel, cx| {
             let found = found.await;
             (panel.update(cx, |panel, cx| panel.land(read, found, op, cx))).ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Whether something has listed it (or said it's outside a repository)
+    /// since it was first shown, or the root was last untrusted.
+    fn listed(&self) -> bool {
+        self.at.is_some() || self.not_repository
+    }
+
+    /// Untrusted, forgets the list and its repository, so nothing reads
+    /// more of it, and says to trust the folder; trusted again, lists once
+    /// it's drawn, as when it was first shown.
+    fn set_untrusted(&mut self, untrusted: bool, cx: &mut Context<Self>) {
+        if !untrusted {
+            if self.untrusted {
+                self.untrusted = false;
+                self.first_asked = false;
+                cx.notify();
+            }
+            return;
+        }
+        // Lands nothing read before, nor a filter's read waiting.
+        self.grant = None;
+        self.read += 1;
+        self.filter_edits += 1;
+        self.clear_rows();
+        self.tail = Tail::None;
+        self.head = None;
+        self.not_repository = false;
+        self.repo = None;
+        self.tips = Arc::from([]);
+        self.at = None;
+        self.untrusted = true;
+        // Asked again once trusted ([`Self::set_untrusted`]).
+        self.first_asked = true;
         cx.notify();
     }
 
@@ -1568,8 +1637,8 @@ impl GitLogPanel {
     /// asked for.
     fn refilter(&mut self, cx: &mut Context<Self>) {
         let (Some(repo), Some(head)) = (self.repo.clone(), self.head.clone()) else {
-            if let Some(at) = self.at.clone() {
-                self.list(at, self.root.clone(), self.scope, None, cx);
+            if let (Some(at), Some(grant)) = (self.at.clone(), self.grant.clone()) {
+                self.list(at, self.root.clone(), self.scope, None, grant, cx);
             }
             return;
         };
@@ -2082,7 +2151,7 @@ impl GitLogPanel {
     /// Asks the workbench to list HEAD's log, once, if the panel is drawn
     /// before anything has listed it: a rail click only shows it.
     fn ask_for_first_list(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.read != 0 || self.first_asked {
+        if self.listed() || self.first_asked {
             return;
         }
         let Some(workbench) = self.workbench.upgrade() else {
@@ -2105,7 +2174,9 @@ impl GitLogPanel {
 
     /// What shows in place of the list, if anything.
     fn message(&self) -> Option<SharedString> {
-        if self.not_repository {
+        if self.untrusted {
+            Some(tr!("workbench-git-untrusted"))
+        } else if self.not_repository {
             Some(tr!("workbench-git-not-a-repository"))
         } else if self.commits.is_empty() && self.tail == Tail::None && !self.filter.is_empty() {
             Some(tr!("workbench-git-log-no-matches"))

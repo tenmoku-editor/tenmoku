@@ -119,6 +119,7 @@ pub(super) fn window(
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(crate::tests::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -133,6 +134,7 @@ pub(super) fn window(
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     cx.update(|_, cx| fe_gpui::set_vim_enabled(cx, true));
     send("git.log", cx);
     // The log in the bottom panel (T1548) with the room Graph had in the

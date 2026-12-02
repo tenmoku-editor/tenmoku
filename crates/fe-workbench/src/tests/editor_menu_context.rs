@@ -586,8 +586,7 @@ fn git_blame_item_shows_in_a_repository_with_its_state(cx: &mut TestAppContext) 
             Some(fe_buffer::Buffer::new("alpha\nbeta\n").into()),
         )),
     };
-    let (workbench, cx, _) = open(cx, launch);
-    draw(cx);
+    let (workbench, cx, _) = super::open_trusted(cx, launch);
     let a = root.join("a.txt");
     for _ in 0..500 {
         let found = workbench.read_with(cx, |w, cx| w.in_git_repository(&a, cx));

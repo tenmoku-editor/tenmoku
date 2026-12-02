@@ -76,6 +76,7 @@ fn open_with_vim<'a>(
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(super::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -87,6 +88,7 @@ fn open_with_vim<'a>(
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
+    super::trust(&workbench, cx);
     cx.update(|_, cx| set_vim_enabled(cx, true));
     let issues = cx.update(|_, cx| set_vim_remaps(cx, &remaps, ","));
     assert_eq!(issues, []);

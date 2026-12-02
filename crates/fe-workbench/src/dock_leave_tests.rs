@@ -11,7 +11,7 @@ use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_gpui::{commands::RunCommand, set_vim_enabled};
 use gpui::{Entity, EntityId, FocusHandle, Focusable as _, TestAppContext, VisualTestContext};
 
-use crate::{Launch, Workbench, tests::open};
+use crate::{Launch, Workbench, tests::open_trusted};
 
 /// Runs `git` in `dir`, with the developer's own config shut out.
 fn git(dir: &Path, args: &[&str]) {
@@ -59,7 +59,7 @@ fn opened(
         root: Some(root.to_owned()),
         file: Some((path, Some(Buffer::new("package a\n\nvar x = 1\n").into()))),
     };
-    let (workbench, cx, _) = open(cx, launch);
+    let (workbench, cx, _) = open_trusted(cx, launch);
     // Focus listeners hear nothing until the window is active.
     cx.update(|window, _| window.activate_window());
     cx.update(|_, cx| set_vim_enabled(cx, true));

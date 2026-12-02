@@ -327,6 +327,7 @@ impl Bench {
             fe_gpui::init(cx);
             crate::init(cx);
             set_recent_file(cx, recent_file.to_owned());
+            super::no_servers(cx);
         });
         let launch = Launch {
             root: Some(root.to_owned()),
@@ -354,6 +355,8 @@ impl Bench {
             window.activate_window();
             window.focus(&workbench.focus_handle(cx), cx);
         });
+        // Git reads the root, for the tree's and the tabs' colours, once trusted.
+        bench.update(|workbench, _, cx| super::trust_root(workbench, cx));
         bench.draw();
         bench
     }

@@ -4,6 +4,7 @@ git-error = git: { $message }
 git-missing = git executable not found on PATH
 git-command-failed = git { $args } failed ({ $code }): { $stderr }
 git-outside-worktree = { $path } is outside the working tree
+git-revoked = git didn't run: the folder is no longer trusted
 git-invalid-path = { $path } is not a valid path
 git-is-directory = { $path } is a directory; discard its files
 git-head-unreadable = HEAD unreadable after commit

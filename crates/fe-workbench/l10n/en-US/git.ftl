@@ -20,6 +20,8 @@ workbench-git-conflict-incoming-side = { $name }: Incoming Changes
 ## Shared by the Git files
 
 workbench-git-not-a-repository = Not in a git repository
+# A git command, or Go to Tracked File, in a folder that isn't trusted.
+workbench-git-untrusted = Trust this folder to use git in it
 workbench-git-no-file-name = E32: No file name
 workbench-git-yes = Yes
 workbench-git-no = No

@@ -568,8 +568,11 @@ fn a_pinned_diff_rebuilt_in_place_keeps_its_pin(cx: &mut TestAppContext) {
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(crate::tests::no_servers);
     let (workbench, mut vcx) = window(&root, None, cx);
     let cx = &mut vcx;
+    // A git diff reads only in a trusted root.
+    crate::tests::trust(&workbench, cx);
     let pane = active_pane(&workbench, cx);
     for name in ["a.txt", "b.txt"] {
         let path = root.join(name);

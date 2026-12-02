@@ -154,6 +154,7 @@ fn window_with(
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(crate::tests::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -168,6 +169,7 @@ fn window_with(
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     if let Some(file) = file {
         open(&workbench, &root.join(file), cx);
     }

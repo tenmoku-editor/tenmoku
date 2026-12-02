@@ -81,6 +81,7 @@ fn open<'a>(
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(crate::tests::no_servers);
     let launch = Launch {
         root: root.map(Path::to_owned),
         file: None,
@@ -91,6 +92,7 @@ fn open<'a>(
     });
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     (workbench, cx)
 }
 
@@ -454,6 +456,7 @@ fn opening_another_folder_reads_its_repository(cx: &mut TestAppContext) {
         workbench.set_root(root, window, cx)
     });
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     let new = changes(&workbench, cx);
     assert_ne!(new, old);
     let dock = workbench.read_with(cx, |workbench, _| workbench.dock().clone());

@@ -13,7 +13,7 @@ use fe_gpui::commands::RunCommand;
 use fe_ui::{Icon, IconRef, IconSet, LucideIcons};
 use gpui::{Bounds, Focusable as _, Pixels, TestAppContext, VisualTestContext};
 
-use super::open_root;
+use super::open_trusted_root;
 use crate::{pane_toolbar::ToolbarRequest, workbench::recent_picker::set_recent_file};
 
 /// Answers every file with `file`, an open folder with `open` and a closed
@@ -152,7 +152,7 @@ fn every_surface(cx: &mut TestAppContext) {
     let recent_file = state.path().join("recent.toml");
     recent::record(&recent_file, Entry::File(&a)).unwrap();
 
-    let (workbench, cx) = open_root(cx, root);
+    let (workbench, cx) = open_trusted_root(cx, root);
     cx.update(|_, cx| set_recent_file(cx, recent_file));
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);

@@ -15,7 +15,7 @@ use super::{
     ChatPanel, KeyOrigin, KeySource, chat, composer_focused, dispatch, draw, opened, rail,
     scripted, shown,
 };
-use crate::{DockPanel, Launch, Workbench, tests::open};
+use crate::{DockPanel, Launch, Workbench, tests::open_trusted};
 use gpui::{Entity, Focusable as _, VisualTestContext};
 
 /// A store counting its reads.
@@ -109,7 +109,7 @@ fn opened_on_repo(
         root: Some(root.to_owned()),
         file: Some((root.join("a.rs"), Some(Buffer::new("fn a() {}\n").into()))),
     };
-    let (workbench, cx, _) = open(cx, launch);
+    let (workbench, cx, _) = open_trusted(cx, launch);
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);

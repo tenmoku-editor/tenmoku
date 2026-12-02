@@ -12,7 +12,7 @@ use gpui::{
     point, px,
 };
 
-use super::open_root;
+use super::{open_root, open_trusted_root};
 use crate::{
     TITLE_BAR_HEIGHT, TRAFFIC_LIGHT_INSET, Workbench,
     open::ConfigDirOverride,
@@ -106,7 +106,7 @@ fn opened_at<'a>(
     &'a mut VisualTestContext,
     Rc<RefCell<Vec<Invocation>>>,
 ) {
-    let (workbench, cx) = open_root(cx, &dir.join(name));
+    let (workbench, cx) = open_trusted_root(cx, &dir.join(name));
     let seen = Rc::new(RefCell::new(Vec::new()));
     cx.update(|window, cx| {
         cx.set_global(ConfigDirOverride(Some(dir.join("config"))));

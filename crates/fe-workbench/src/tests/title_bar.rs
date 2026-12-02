@@ -15,7 +15,7 @@ use kiln::{
 };
 use kiln_shell::StatusSide;
 
-use super::open_root;
+use super::open_trusted_root;
 use crate::{
     DockPanel, TITLE_BAR_HEIGHT, TRAFFIC_LIGHT_INSET, Workbench,
     lanes::{Tally, chat_lane},
@@ -41,7 +41,7 @@ fn opened<'a>(
     root: &Path,
     title_bar: bool,
 ) -> (Entity<Workbench>, &'a mut VisualTestContext) {
-    let (workbench, cx) = open_root(cx, root);
+    let (workbench, cx) = open_trusted_root(cx, root);
     let file = root.join("a.rs");
     std::fs::write(&file, "fn a() {}\n").unwrap();
     let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());

@@ -116,6 +116,7 @@ pub(super) fn window(
     cx: &mut TestAppContext,
     root: &Path,
 ) -> (Entity<Workbench>, VisualTestContext) {
+    cx.update(crate::tests::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -130,6 +131,7 @@ pub(super) fn window(
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     let path = root.join("a.txt");
     if path.exists() {
         let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());

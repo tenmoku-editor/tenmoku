@@ -84,6 +84,7 @@ fn open<'a>(
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(crate::tests::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -95,6 +96,7 @@ fn open<'a>(
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     dispatch("git.show_changes", cx);
     let panel = workbench.read_with(cx, |workbench, cx| {
         workbench.dock().read(cx).changes().clone()

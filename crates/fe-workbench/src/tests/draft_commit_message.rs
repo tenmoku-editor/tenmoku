@@ -103,6 +103,7 @@ fn setup_in(
         root: Some(dir.path().to_owned()),
         file: None,
     };
+    cx.update(super::no_servers);
     let (workbench, cx, _) = open(cx, launch);
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
@@ -283,7 +284,18 @@ fn disabled_with_a_reason_when_nothing_is_staged_or_chat_is_unavailable(cx: &mut
 
     let mut app = cx.cx.clone();
     let (s, cx) = setup(&mut app, true, false, true, vec![reply(DRAFT)]);
-    check(&s, "workbench-changes-draft-untrusted", cx);
+    // Git is off in an untrusted folder: the box doesn't show, and the
+    // command says why.
+    s.panel.read_with(cx, |panel, _| panel.take_drawn_draft());
+    draw(cx);
+    let none = s.panel.read_with(cx, |panel, _| panel.take_drawn_draft());
+    assert_eq!(none, None, "no box, no button");
+    dispatch("git.draft_commit_message", cx);
+    draw(cx);
+    assert_eq!(s.provider.requests().len(), 0);
+    assert_eq!(box_text(&s.commit_box, cx), "");
+    let untrusted = tr!("workbench-git-untrusted").to_string();
+    assert_eq!(toasts(&s.workbench, cx), [untrusted]);
     // Trusting the folder enables it.
     s.workbench
         .update(cx, |workbench, cx| workbench.set_root_trust(true, cx));

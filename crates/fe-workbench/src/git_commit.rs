@@ -61,7 +61,7 @@ use fe_chat::{
     run_commit_message,
 };
 use fe_editor::EditorModel;
-use fe_git::{ChangeKind, CommitError, GitError, Repo};
+use fe_git::{ChangeKind, CommitError, GitError, Grant, Repo};
 use fe_gpui::EditorView;
 use fe_vim::HostCommand;
 use futures::channel::oneshot;
@@ -73,7 +73,7 @@ use kiln_l10n::tr;
 
 use super::{
     Workbench,
-    git_commands::{self, GitCommand, GitOp, Owner},
+    git_commands::{self, GitCommand, GitOp, Owner, git_untrusted},
     git_stage,
 };
 use crate::{
@@ -289,21 +289,30 @@ impl Workbench {
         let Some(request) = changes.update(cx, |changes, cx| changes.begin_commit(push, cx)) else {
             return;
         };
-        self.run_commit(changes, request, false, window, cx);
+        let grant = self.git_trust(cx);
+        self.run_commit(changes, request, false, grant, window, cx);
     }
 
     /// Commits `request`, from `changes`' box, in the background, first
     /// staging every change if `stage_all`, in its turn among the work that
     /// changes a repository (`git_stage`), so it commits the index the
-    /// staging asked before it leaves; then shows how it went.
+    /// staging asked before it leaves; then shows how it went. It runs
+    /// under `grant`, the root's as it was asked (a question answered later
+    /// commits under the grant it was asked under), fe-git checking it
+    /// before each git: with none, or once it's revoked, the box is given
+    /// back and a toast says why.
     fn run_commit(
         &mut self,
         changes: Entity<GitPanel>,
         request: CommitRequest,
         stage_all: bool,
+        grant: Option<Grant>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(trust) = grant.filter(Grant::is_live) else {
+            return untrusted_commit(&changes, cx);
+        };
         let workbench = cx.weak_entity();
         let window = window.window_handle();
         git_stage::mutate(cx, move |cx| {
@@ -312,14 +321,21 @@ impl Workbench {
             let committed = cx.background_spawn(async move {
                 #[cfg(test)]
                 gate.await;
-                let committed = commit(&request, stage_all);
+                let committed = (trust.is_live())
+                    .then(|| commit(&request, stage_all, &trust))
+                    .filter(|committed| {
+                        !matches!(committed, Err(CommitError::Git(GitError::Revoked)))
+                    });
                 (request, committed)
             });
             cx.spawn(async move |cx| {
                 let (request, committed) = committed.await;
                 (cx.update_window(window, |_, window, cx| {
-                    (workbench.update(cx, |workbench, cx| {
-                        workbench.committed(changes, request, committed, window, cx)
+                    (workbench.update(cx, |workbench, cx| match committed {
+                        Some(committed) => {
+                            workbench.committed(changes, request, committed, window, cx)
+                        }
+                        None => untrusted_commit(&changes, cx),
                     }))
                     .ok();
                 }))
@@ -404,6 +420,8 @@ impl Workbench {
             PromptButton::ok(stage_all_and_commit()),
             PromptButton::cancel(tr!("workbench-changes-cancel")),
         ];
+        // The root's grant as it's asked, which the answer commits under.
+        let grant = self.git_trust(cx);
         let answer = window.prompt(
             PromptLevel::Warning,
             &tr!("workbench-changes-nothing-staged"),
@@ -419,7 +437,7 @@ impl Workbench {
                 let resumed = workbench.is_changes(&changes, cx)
                     && changes.update(cx, |changes, cx| changes.resume_commit(&request, cx));
                 if resumed {
-                    workbench.run_commit(changes, request, true, window, cx);
+                    workbench.run_commit(changes, request, true, grant, window, cx);
                 }
             }))
             .ok();
@@ -453,6 +471,10 @@ impl Workbench {
     /// why not, which a toast says. Untrusting the folder or changing the
     /// root drops the draft.
     pub(crate) fn draft_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A git command, answered as the others are in an untrusted root.
+        if !self.root_trusted() {
+            return toast::show(cx, Toast::info(git_untrusted()));
+        }
         let changes = self.dock.read(cx).changes().clone();
         if changes.read(cx).not_a_repository() {
             return toast::show(cx, Toast::info(no_repo().to_string()));
@@ -467,8 +489,12 @@ impl Workbench {
         let Some(repo_root) = changes.read(cx).repository_root() else {
             return;
         };
+        let Some(grant) = self.git_trust(cx) else {
+            return toast::show(cx, Toast::info(git_untrusted()));
+        };
         let root = self.root().map(Path::to_owned);
-        let read = cx.background_spawn(async move { staged_files(&repo_root, root.as_deref()) });
+        let read =
+            cx.background_spawn(async move { staged_files(&repo_root, root.as_deref(), &grant) });
         let panel = changes.downgrade();
         let task = cx.spawn_in(window, async move |workbench, cx| {
             run_draft(&workbench, &panel, read, cx).await;
@@ -640,8 +666,13 @@ enum Drafted {
 /// its diff, HEAD to index: [`StagedDiff::Denied`] where the chat, at
 /// `root`, never reads the file (`chat_context::refusal`). Runs on the
 /// background executor.
-fn staged_files(repo_root: &Path, root: Option<&Path>) -> Result<Vec<StagedFile>, GitError> {
-    let repo = Repo::discover(repo_root)?.ok_or_else(|| GitError::Io(no_repo().into()))?;
+fn staged_files(
+    repo_root: &Path,
+    root: Option<&Path>,
+    grant: &Grant,
+) -> Result<Vec<StagedFile>, GitError> {
+    let repo =
+        Repo::discover_with(repo_root, grant)?.ok_or_else(|| GitError::Io(no_repo().into()))?;
     let workdir = repo.workdir().to_owned();
     // Spelled alike, so a path in the repository is found under the root.
     let canonical = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_owned());
@@ -724,14 +755,21 @@ fn is_binary(patch: &str) -> bool {
 /// Commits `request`'s message in the repository containing its root,
 /// first staging every change if `stage_all`. Runs on the background
 /// executor.
-fn commit(request: &CommitRequest, stage_all: bool) -> Result<String, CommitError> {
+/// A commit from `changes`' box not made, the root not trusted: the box is
+/// given back as it was, and a toast says why.
+fn untrusted_commit(changes: &Entity<GitPanel>, cx: &mut App) {
+    changes.update(cx, |changes, cx| changes.commit_refused(false, cx));
+    toast::show(cx, Toast::info(git_untrusted()));
+}
+
+fn commit(request: &CommitRequest, stage_all: bool, grant: &Grant) -> Result<String, CommitError> {
     let CommitRequest {
         root,
         message,
         amend,
         ..
     } = request;
-    let repo = Repo::discover(root)?.ok_or_else(|| GitError::Io(no_repo().into()))?;
+    let repo = Repo::discover_with(root, grant)?.ok_or_else(|| GitError::Io(no_repo().into()))?;
     if stage_all {
         let changed: Vec<PathBuf> = (repo.status_split()?.into_iter())
             .filter(|status| status.unstaged.is_some())

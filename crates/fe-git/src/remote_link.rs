@@ -104,6 +104,7 @@ impl Repo {
     pub fn commit_web_url(&self, id: &str) -> Option<String> {
         // Reopen: the held repository keeps the config it was discovered with,
         // and remotes change under it.
+        self.workdir.check().ok()?;
         let repo = gix::open(self.repo.git_dir()).ok()?;
         let names: Vec<String> = repo
             .remote_names()

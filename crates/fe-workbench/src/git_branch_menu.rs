@@ -51,7 +51,7 @@
 
 use std::{cell::Cell, collections::HashSet, path::Path, rc::Rc};
 
-use fe_git::{Branch, BranchError, BranchRef, MergeError, Repo, Tag, Upstream};
+use fe_git::{Branch, BranchError, BranchRef, Grant, MergeError, Repo, Tag, Upstream};
 use fe_ui::{
     ActiveTheme as _, Icon, MenuEntry, MenuInput, MenuModifiers, PopupMenu, Role, States,
     TextInput, TextInputEvent,
@@ -438,8 +438,9 @@ impl Workbench {
         }
         let (root, merged) = (origin.root.clone(), source.clone());
         self.queue_branch_work(
-            move || {
-                let Some(repo) = Repo::discover(&root)? else {
+            origin.grant.clone(),
+            move |grant| {
+                let Some(repo) = Repo::discover_with(&root, grant)? else {
                     return Ok(None);
                 };
                 let into = repo.current_branch()?;
@@ -510,7 +511,8 @@ impl Workbench {
         let root = origin.root.clone();
         let (from, to) = (old.clone(), new.clone());
         self.queue_branch_work(
-            move || match Repo::discover(&root)? {
+            origin.grant.clone(),
+            move |grant| match Repo::discover_with(&root, grant)? {
                 Some(repo) => repo.rename_branch(&from, &to).map(Some),
                 None => Ok(None),
             },
@@ -555,7 +557,8 @@ impl Workbench {
         }
         let (root, deleted) = (origin.root.clone(), name.clone());
         self.queue_branch_work(
-            move || run_delete(&root, &deleted, confirmed.as_deref()),
+            origin.grant.clone(),
+            move |grant| run_delete(&root, &deleted, confirmed.as_deref(), grant),
             move |workbench, outcome, window, cx| {
                 workbench.deleted(origin, name, outcome, window, cx)
             },
@@ -642,8 +645,8 @@ enum Deleted {
 /// Deletes local branch `name` in the repository containing `root`; with
 /// `confirmed`, even if it isn't fully merged, if its tip is still that.
 /// Runs on the background executor, and blocks until git exits.
-fn run_delete(root: &Path, name: &str, confirmed: Option<&str>) -> Deleted {
-    let repo = match Repo::discover(root) {
+fn run_delete(root: &Path, name: &str, confirmed: Option<&str>, grant: &Grant) -> Deleted {
+    let repo = match Repo::discover_with(root, grant) {
         Ok(Some(repo)) => repo,
         Ok(None) => return Deleted::NoRepo,
         Err(error) => return Deleted::Failed(error.into()),

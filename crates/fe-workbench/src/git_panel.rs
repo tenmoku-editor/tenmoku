@@ -114,7 +114,7 @@ use std::{
 use fe_buffer::{HunkStatus, Origin, Version};
 use fe_command::{ContextFrame, Invocation, Source, Value};
 use fe_editor::lane::LaneId;
-use fe_git::{ChangeKind, FileStatus, GitError, Repo, SplitStatus};
+use fe_git::{ChangeKind, FileStatus, GitError, Grant, Repo, SplitStatus};
 use fe_gpui::{EditorView, commands::RunCommand};
 use fe_ui::{
     ActiveTheme as _, Button, Checkbox, FamilySlot, FontFamilies, Icon, IconButton, ROW_HEIGHT,
@@ -257,6 +257,8 @@ enum Status {
     /// Nothing has landed yet.
     Reading,
     NotARepository,
+    /// The root isn't trusted, so git reads nothing in it.
+    Untrusted,
     /// The error's message.
     Failed(String),
     Listed,
@@ -506,6 +508,9 @@ pub struct GitPanel {
     root: Option<PathBuf>,
     /// What reads the status.
     git: WeakEntity<GitState>,
+    /// The root's grant, as the git state last gave it, which the
+    /// pre-commit checks' read of what's staged runs git under.
+    grant: Option<Grant>,
     /// Where the root is in its repository, once found.
     located: Option<Located>,
     status: Status,
@@ -599,6 +604,7 @@ impl GitPanel {
         };
         Self {
             pre_commit: PreCommitChecks::new(root.clone()),
+            grant: None,
             root,
             git: WeakEntity::new_invalid(),
             located: None,
@@ -679,7 +685,7 @@ impl GitPanel {
     /// The sync header: the upstream and the counts, then Pull, Push (or
     /// Publish Branch) and Fetch. None outside a repository.
     fn render_sync(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.status == Status::NotARepository {
+        if self.git_off() {
             return None;
         }
         let sync = self.sync.as_ref()?;
@@ -806,7 +812,8 @@ impl GitPanel {
         let staged = (self.listed.iter())
             .filter_map(|status| Some((status.path.clone(), status.staged?)))
             .collect();
-        self.pre_commit.staged(staged, self.git.clone(), cx);
+        self.pre_commit
+            .staged(staged, self.git.clone(), self.grant.clone(), cx);
     }
 
     /// Replaces the list with `statuses`, the repository's, each a change
@@ -1186,6 +1193,7 @@ impl GitPanel {
         Some(match &self.status {
             Status::Reading => return None,
             Status::NotARepository => tr!("workbench-changes-not-a-repository").into(),
+            Status::Untrusted => tr!("workbench-changes-untrusted").into(),
             Status::Failed(message) => message.clone(),
             Status::Listed if self.entries.is_empty() && self.lanes.is_empty() => {
                 tr!("workbench-changes-none").into()
@@ -1856,6 +1864,41 @@ impl GitPanel {
         self.status == Status::NotARepository
     }
 
+    /// Whether there's no git to show: outside a repository, or in an
+    /// untrusted root.
+    fn git_off(&self) -> bool {
+        matches!(self.status, Status::NotARepository | Status::Untrusted)
+    }
+
+    /// Says git is off until the root's trusted, in place of the list,
+    /// which goes, and of the sync header and the commit box; or, `false`,
+    /// that it's being read again. A run in flight lands unshown.
+    /// The root's grant, from the git state as the root's trusted: what
+    /// the panel's own git reads run under.
+    pub(crate) fn set_grant(&mut self, grant: Option<Grant>) {
+        self.grant = grant;
+    }
+
+    pub(crate) fn set_untrusted(&mut self, untrusted: bool, cx: &mut Context<Self>) {
+        if self.root.is_none() {
+            return;
+        }
+        if !untrusted {
+            if self.status == Status::Untrusted {
+                self.status = Status::Reading;
+                cx.notify();
+            }
+            return;
+        }
+        self.shown = self.started;
+        self.running = None;
+        self.located = None;
+        self.sync = None;
+        self.status = Status::Untrusted;
+        self.clear(cx);
+        cx.notify();
+    }
+
     /// The commit message box, once the workbench has given it.
     pub(crate) fn commit_box(&self) -> Option<&Entity<EditorView>> {
         self.commit.as_ref().map(|commit| &commit.editor)
@@ -2151,9 +2194,13 @@ impl GitPanel {
         let Some(root) = root.filter(|_| text.trim().is_empty()) else {
             return;
         };
+        // The last commit's message is read only while the root's trusted.
+        let Some(trust) = (self.git.upgrade()).and_then(|git| git.read(cx).trust()) else {
+            return;
+        };
         let fill = commit.fills;
         let read = cx.background_spawn(async move {
-            let repo = Repo::discover(&root).ok().flatten()?;
+            let repo = Repo::discover_with(&root, &trust).ok().flatten()?;
             repo.head_message().ok().flatten()
         });
         cx.spawn_in(window, async move |panel, cx| {
@@ -2404,7 +2451,7 @@ impl GitPanel {
     /// message, its Amend checkbox and its Commit button with "and push";
     /// nothing without a repository.
     fn render_commit_box(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.status == Status::NotARepository {
+        if self.git_off() {
             return None;
         }
         let commit = self.commit.as_ref()?;
@@ -3432,7 +3479,7 @@ impl GitPanel {
     /// button's id, accessible name and whether it's on. None while it's
     /// hidden.
     pub(crate) fn sync_header(&self, cx: &App) -> Option<SyncHeader> {
-        if self.status == Status::NotARepository {
+        if self.git_off() {
             return None;
         }
         let sync = self.sync.as_ref()?;

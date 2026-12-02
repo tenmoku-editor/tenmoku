@@ -53,6 +53,8 @@ use fe_gpui::diff_view::{CONTEXT_ROWS, crumb};
 use gpui::{AppContext as _, Context, SharedString};
 use kiln_l10n::tr;
 
+use crate::{git::GitTrust, workbench::git_commands::git_untrusted};
+
 /// The sections' texts read at once.
 pub(crate) const READS: usize = 4;
 
@@ -423,14 +425,28 @@ pub(crate) struct CommitDiff {
     reading: usize,
     /// The last read's number: only the one a `Loading` names lands.
     requests: u64,
+    /// The root's trust as the diff opened: once it's revoked, or with
+    /// none, nothing more is read, git being the folder's own program.
+    trust: Option<GitTrust>,
     /// The sections whose reads were started, in order.
     #[cfg(test)]
     started: Vec<usize>,
 }
 
 impl CommitDiff {
-    /// The diff of `commit`, read from `repo`.
+    /// The diff of `commit`, read from `repo`, under test.
+    #[cfg(test)]
     pub(crate) fn new(repo: Arc<Repo>, commit: LogCommit, cx: &mut Context<Self>) -> Self {
+        Self::trusted(repo, commit, Some(GitTrust::new()), cx)
+    }
+
+    /// The diff of `commit`, read from `repo` while `trust` holds.
+    pub(crate) fn trusted(
+        repo: Arc<Repo>,
+        commit: LogCommit,
+        trust: Option<GitTrust>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut diff = Self {
             repo,
             commit,
@@ -442,11 +458,17 @@ impl CommitDiff {
             viewport: 0..0,
             reading: 0,
             requests: 0,
+            trust,
             #[cfg(test)]
             started: Vec::new(),
         };
         diff.load(cx);
         diff
+    }
+
+    /// Whether git may still be read: the root's trust holds.
+    fn trusted_now(&self) -> bool {
+        self.trust.as_ref().is_some_and(GitTrust::is_live)
     }
 
     /// Shows `commit` instead, read again; the sections collapsed stay so
@@ -471,12 +493,20 @@ impl CommitDiff {
         self.listing = Listing::Loading(request);
         self.sections.clear();
         self.relayout();
+        if !self.trusted_now() {
+            self.listing = Listing::Failed(git_untrusted());
+            return cx.notify();
+        }
         let (repo, id) = (self.repo.clone(), self.commit.commit.id.clone());
+        let trust = self.trust.clone();
         #[cfg(test)]
         let gate = crate::workbench::git_stage::test_gate(cx);
         let read = cx.background_spawn(async move {
             #[cfg(test)]
             gate.await;
+            if !trust.as_ref().is_some_and(GitTrust::is_live) {
+                return (Err(git_untrusted()), None);
+            }
             let files = (repo.commit_files(&id)).map_err(|error| error.to_string());
             (files, repo.commit_stats(&id).ok())
         });
@@ -566,8 +596,12 @@ impl CommitDiff {
         }
     }
 
-    /// Reads and diffs section `ix`'s texts on the background executor.
+    /// Reads and diffs section `ix`'s texts on the background executor:
+    /// not once the root's trust is revoked.
     fn read_texts(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if !self.trusted_now() {
+            return;
+        }
         self.requests += 1;
         let request = self.requests;
         self.reading += 1;
@@ -583,11 +617,15 @@ impl CommitDiff {
         let repo = self.repo.clone();
         let id = self.commit.commit.id.clone();
         let parent = self.commit.parents.first().cloned();
+        let trust = self.trust.clone();
         #[cfg(test)]
         let gate = crate::workbench::git_stage::test_gate(cx);
         let read = cx.background_spawn(async move {
             #[cfg(test)]
             gate.await;
+            if !trust.as_ref().is_some_and(GitTrust::is_live) {
+                return Err(git_untrusted());
+            }
             read(&repo, &id, parent.as_deref(), &file)
         });
         cx.spawn(async move |diff, cx| {

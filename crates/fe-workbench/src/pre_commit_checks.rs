@@ -45,7 +45,7 @@ use std::{
     time::Duration,
 };
 
-use fe_git::ChangeKind;
+use fe_git::{ChangeKind, Grant};
 use fe_ui::{ActiveTheme as _, FamilySlot, FontFamilies, Icon, Spinner};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -254,16 +254,19 @@ impl PreCommitChecks {
     /// if the set differs from the last, or if it's the first. A listing
     /// before that read lands replaces it. It may be listed as `git`
     /// updates, so nothing here reads it.
+    /// Git runs under `grant`, the root's: nothing's read without one, or
+    /// once it's revoked.
     pub(crate) fn staged(
         &mut self,
         files: StagedSet,
         git: WeakEntity<GitState>,
+        grant: Option<Grant>,
         cx: &mut Context<GitPanel>,
     ) {
         self.git = git;
         self.follow_settings(cx);
         self.follow_consent(cx);
-        let reading = identify(self.root.clone(), files, cx);
+        let reading = identify(self.root.clone(), files, grant, cx);
         self.identifying = Some(cx.spawn(async move |panel, cx| {
             let staged = reading.await;
             let read = panel.update(cx, |panel, cx| {
@@ -709,11 +712,16 @@ pub(crate) fn check_selector(what: &str, ix: usize) -> String {
 }
 
 /// Reads, off the main thread, what's staged of `files` in `root`'s
-/// repository: nothing with none, or no root.
-fn identify(root: Option<PathBuf>, files: StagedSet, cx: &App) -> Task<Staged> {
+/// repository: nothing with none, or no root, or no `grant` in force.
+fn identify(
+    root: Option<PathBuf>,
+    files: StagedSet,
+    grant: Option<Grant>,
+    cx: &App,
+) -> Task<Staged> {
     cx.background_spawn(async move {
-        let content = match root {
-            Some(root) if !files.is_empty() => staged_content(&root),
+        let content = match (root, grant) {
+            (Some(root), Some(grant)) if !files.is_empty() => staged_content(&root, &grant),
             _ => None,
         };
         Staged { files, content }
@@ -726,8 +734,10 @@ fn identify(root: Option<PathBuf>, files: StagedSet, cx: &App) -> Task<Staged> {
 /// (`git ls-files --stage`). None if git can't say. Blocks until git
 /// exits. It reads the index and objects only: no lock taken, no
 /// filesystem monitor run, whatever the repository's config says.
-fn staged_content(root: &Path) -> Option<Vec<u8>> {
+fn staged_content(root: &Path, grant: &Grant) -> Option<Vec<u8>> {
     let read = |args: &[&str]| {
+        // Nothing once the root's grant is revoked.
+        grant.check().ok()?;
         let output = crate::process_group::no_window(&mut Command::new("git"))
             .current_dir(root)
             .env("GIT_OPTIONAL_LOCKS", "0")

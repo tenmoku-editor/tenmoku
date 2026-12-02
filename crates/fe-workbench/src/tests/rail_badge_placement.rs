@@ -6,7 +6,7 @@ use std::{fs, process::Command};
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
 use kiln_shell::PanelId;
 
-use super::open;
+use super::open_trusted;
 use crate::Launch;
 
 fn git(dir: &std::path::Path, args: &[&str]) {
@@ -53,7 +53,7 @@ fn changes_badge_stays_inside_its_own_button(cx: &mut TestAppContext) {
         root: Some(root.to_owned()),
         file: None,
     };
-    let (workbench, cx, _) = open(cx, launch);
+    let (workbench, cx, _) = open_trusted(cx, launch);
     draw(cx);
     let dock = workbench.read_with(cx, |workbench, _| workbench.dock().clone());
     workbench.update(cx, |workbench, cx| {

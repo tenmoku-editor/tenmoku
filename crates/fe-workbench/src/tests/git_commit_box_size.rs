@@ -65,6 +65,7 @@ fn open<'a>(
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(super::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -76,6 +77,7 @@ fn open<'a>(
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
+    super::trust(&workbench, cx);
     let run = RunCommand(
         Invocation::of("git.show_changes")
             .unwrap()

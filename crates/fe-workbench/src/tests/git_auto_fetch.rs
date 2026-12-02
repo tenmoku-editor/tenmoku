@@ -31,9 +31,13 @@ use crate::{
 
 const MINUTE: Duration = Duration::from_secs(60);
 
+#[cfg(unix)]
+#[path = "git_auto_fetch/untrusted_root.rs"]
+mod untrusted_root;
+
 /// Runs `git` in `dir`, with the developer's own config shut out; its output,
 /// trimmed.
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(super) fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args([
             "-c",
@@ -148,6 +152,7 @@ fn window(cx: &mut TestAppContext, root: &Path) -> (Entity<Workbench>, VisualTes
 
 /// A window of a workbench rooted at `root`, if any, active and focused.
 fn open(cx: &mut TestAppContext, root: Option<&Path>) -> (Entity<Workbench>, VisualTestContext) {
+    cx.update(crate::tests::no_servers);
     let launch = Launch {
         root: root.map(Path::to_owned),
         file: None,
@@ -162,6 +167,7 @@ fn open(cx: &mut TestAppContext, root: Option<&Path>) -> (Entity<Workbench>, Vis
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     (workbench, vcx)
 }
 
@@ -766,4 +772,27 @@ fn any_window_becoming_active_wakes_it(cx: &mut TestAppContext) {
     draw(&mut vcx);
     assert_eq!(state(&fixture, &mut vcx).0, 1);
     assert_eq!(behind(&workbench, &mut vcx), 1);
+}
+
+/// A background fetch started before the root was untrusted, still waiting
+/// to run git, fetches nothing: the folder's git being its own program
+/// (T787).
+#[gpui::test]
+fn a_fetch_waiting_as_the_root_is_untrusted_fetches_nothing(cx: &mut TestAppContext) {
+    let fixture = fixture();
+    init(cx);
+    let (workbench, mut vcx) = window(cx, &fixture.work);
+    let vcx = &mut vcx;
+    let before = fixture.fetched();
+    fixture.move_remote("two\n");
+
+    vcx.update(|_, cx| Workbench::hold_git_work(cx));
+    pass(3 * MINUTE, vcx);
+    assert_eq!(state(&fixture, vcx).0, 1, "a fetch started");
+    assert_eq!(vcx.update(|_, cx| Workbench::git_work_held(cx)), 1);
+    workbench.update(vcx, |workbench, cx| workbench.set_root_trust(false, cx));
+    draw(vcx);
+    vcx.update(|_, cx| Workbench::release_git_work(0, cx));
+    draw(vcx);
+    assert_eq!(fixture.fetched(), before, "nothing was fetched");
 }

@@ -9,7 +9,7 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use crate::GitError;
+use crate::{GitError, Workdir};
 
 /// What a call to git is for: reads leave the index alone, so they must not
 /// take its optional locks and race a write running beside them.
@@ -23,7 +23,7 @@ pub(crate) enum Access {
 /// returns its stdout. A missing `git` is [`GitError::GitMissing`]; a non-zero
 /// exit is [`GitError::Command`].
 pub(crate) fn run(
-    workdir: &Path,
+    workdir: &Workdir,
     access: Access,
     args: &[OsString],
     stdin: Option<&[u8]>,
@@ -45,7 +45,7 @@ pub(crate) fn run(
 /// Like [`run`], with extra environment variables, and the whole [`Output`]
 /// returned whatever the exit status.
 pub(crate) fn run_raw(
-    workdir: &Path,
+    workdir: &Workdir,
     access: Access,
     args: &[OsString],
     stdin: Option<&[u8]>,
@@ -71,13 +71,15 @@ pub(crate) enum Start<'a> {
 
 /// Like [`run_raw`], started as `start` says.
 pub(crate) fn run_raw_with(
-    workdir: &Path,
+    workdir: &Workdir,
     access: Access,
     args: &[OsString],
     stdin: Option<&[u8]>,
     envs: &[(&str, &Path)],
     start: Start<'_>,
 ) -> Result<Output, GitError> {
+    // Nothing runs once the repository's grant is revoked.
+    workdir.check()?;
     let mut command = Command::new("git");
     // Paths are literal file names, never pathspec patterns. Not for
     // `stash`, which is never given paths: `push --include-untracked`
@@ -88,7 +90,7 @@ pub(crate) fn run_raw_with(
     }
     command
         .arg("-C")
-        .arg(workdir)
+        .arg(&**workdir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")

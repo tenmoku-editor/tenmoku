@@ -37,7 +37,7 @@ use std::{
 
 use fe_buffer::Buffer;
 use fe_editor::EditorModel;
-use fe_git::{FileCommit, Repo};
+use fe_git::{FileCommit, Grant, Repo};
 use fe_gpui::{DiffSide, DiffView};
 use fe_ui::ROW_HEIGHT;
 use gpui::{
@@ -53,8 +53,9 @@ use kiln_shell::PaneView as _;
 use super::{
     GitCommand, GitOp, Owner,
     commit_rows::{self, Key, ListKeys},
-    git_log,
+    git_log, git_untrusted,
 };
+use crate::workbench::toast::{self, Toast};
 use crate::{Pane, Workbench, dock::DockOp, git};
 
 /// A file's git history in the sidebar: on the rail once it has shown; focused
@@ -142,13 +143,15 @@ fn file_name(path: &Path) -> String {
 type Found = Result<Option<(Arc<Repo>, Vec<FileCommit>)>, String>;
 
 /// The repository of the file at `path` and the commits that changed it,
-/// or none outside a repository. Runs on the background executor.
-fn read_log(path: &Path) -> Found {
+/// or none outside a repository, its git run under `grant`, which the
+/// repository keeps for the commits opened from it. Runs on the background
+/// executor.
+fn read_log(path: &Path, grant: &Grant) -> Found {
     let real = git::resolve(path);
     let Some(folder) = real.ancestors().skip(1).find(|folder| folder.is_dir()) else {
         return Ok(None);
     };
-    let Some(repo) = Repo::discover(folder).map_err(|error| error.to_string())? else {
+    let Some(repo) = Repo::discover_with(folder, grant).map_err(|error| error.to_string())? else {
         return Ok(None);
     };
     let commits = (repo.file_log(&real, LIMIT)).map_err(|error| error.to_string())?;
@@ -250,8 +253,11 @@ impl Workbench {
                 panel
             }
         };
+        let Some(grant) = self.git_trust(cx) else {
+            return self.fail_git_op(&op, git_untrusted(), cx);
+        };
         let root = self.root.clone();
-        panel.update(cx, |panel, cx| panel.list(path, root, op, cx));
+        panel.update(cx, |panel, cx| panel.list(path, root, op, grant, cx));
         self.run_dock_op(DockOp::ShowHistory, window, cx);
     }
 
@@ -295,6 +301,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Read only while the root's trusted, git being its own program.
+        let Some(trust) = self.git_trust(cx) else {
+            return toast::show(cx, Toast::info(git_untrusted()));
+        };
         let me = cx.entity_id();
         // Asked for, even if it's open: an open still being read is no
         // longer the last.
@@ -340,7 +350,12 @@ impl Workbench {
             keep: !preview,
         });
         let at = commit.clone();
-        let read = cx.background_spawn(async move { read_change(&repo, &at) });
+        let read = cx.background_spawn(async move {
+            if !trust.is_live() {
+                return Err(git_untrusted());
+            }
+            read_change(&repo, &at)
+        });
         cx.spawn_in(window, async move |workbench, cx| {
             let read = read.await;
             (workbench.update_in(cx, |workbench, window, cx| {
@@ -504,7 +519,14 @@ impl HistoryPanel {
     /// Reads the history of the file at `path` on the background executor,
     /// showing it loading until it lands; `op` is answered if it's outside
     /// a repository.
-    fn list(&mut self, path: PathBuf, root: Option<PathBuf>, op: GitOp, cx: &mut Context<Self>) {
+    fn list(
+        &mut self,
+        path: PathBuf,
+        root: Option<PathBuf>,
+        op: GitOp,
+        grant: Grant,
+        cx: &mut Context<Self>,
+    ) {
         self.read += 1;
         let read = self.read;
         self.name = Some(file_name(&path));
@@ -513,7 +535,7 @@ impl HistoryPanel {
         self.repo = None;
         self.commits.clear();
         self.selected = None;
-        let found = cx.background_spawn(async move { read_log(&path) });
+        let found = cx.background_spawn(async move { read_log(&path, &grant) });
         cx.spawn(async move |panel, cx| {
             let found = found.await;
             (panel.update(cx, |panel, cx| panel.land(read, found, op, cx))).ok();

@@ -91,6 +91,7 @@ fn open(cx: &mut TestAppContext, root: &Path) -> (Entity<GitLogPanel>, VisualTes
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(super::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -106,6 +107,7 @@ fn open(cx: &mut TestAppContext, root: &Path) -> (Entity<GitLogPanel>, VisualTes
         window.focus(&workbench.focus_handle(cx), cx);
     });
     draw(&mut vcx);
+    super::trust(&workbench, &mut vcx);
     vcx.update(|window, cx| {
         let context = ContextStack::new().with(ContextFrame::new("workbench"));
         let run = RunCommand(Invocation::of("git.log_all").unwrap().context(context));

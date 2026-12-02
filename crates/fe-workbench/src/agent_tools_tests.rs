@@ -2399,6 +2399,7 @@ fn a_file_only_a_diff_shows_is_proposed_on_a_tab_the_review_reaches(cx: &mut Tes
     fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
     let path = root.join("a.txt");
     let (workbench, cx) = opened(cx, root);
+    crate::tests::trust(&workbench, cx);
     let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
     cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(path.clone(), window, cx)));
     cx.run_until_parked();

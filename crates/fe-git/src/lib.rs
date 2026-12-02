@@ -56,7 +56,11 @@ pub use stash::{StashEntry, StashError};
 pub use worktree::{RefNamespace, Revision, Worktree};
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gix::bstr::{BString, ByteSlice};
 use gix::status::index_worktree::Item as WorktreeItem;
@@ -85,6 +89,10 @@ pub enum GitError {
     OutsideWorktree(PathBuf),
     #[error("{}", kiln_l10n::tr!("git-error", message = .0.as_str()))]
     Io(String),
+    /// The [`Grant`] the repository was opened under was revoked: nothing
+    /// ran.
+    #[error("{}", kiln_l10n::tr!("git-revoked"))]
+    Revoked,
 }
 
 impl GitError {
@@ -117,17 +125,107 @@ pub struct FileStatus {
     pub kind: ChangeKind,
 }
 
+/// Leave to run git in a repository, until revoked: a repository's own
+/// config names programs git runs (filter drivers, an fsmonitor, an ssh
+/// command), so its owner decides whether it may. A [`Repo`] opened with one
+/// ([`Repo::discover_with`]) checks it just before each git it runs, the
+/// `git` executable or a gix status read (which runs filter drivers), so
+/// work holding the repository runs nothing once it's revoked, whatever
+/// thread it's on. Clones share it; a revoked grant never comes back.
+#[derive(Clone, Debug)]
+pub struct Grant(Arc<AtomicBool>);
+
+impl Grant {
+    /// A grant in force.
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    /// Revokes it, for every clone and every repository opened with it.
+    pub fn revoke(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether it's still in force.
+    pub fn is_live(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// [`GitError::Revoked`] once it's revoked.
+    pub fn check(&self) -> Result<(), GitError> {
+        match self.is_live() {
+            true => Ok(()),
+            false => Err(GitError::Revoked),
+        }
+    }
+}
+
+impl Default for Grant {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A repository's working tree, and the grant git runs there under, if it
+/// was opened with one: what every git run is given, so it checks the grant
+/// just before it starts.
+#[derive(Clone, Debug)]
+pub(crate) struct Workdir {
+    path: PathBuf,
+    grant: Option<Grant>,
+}
+
+impl Workdir {
+    /// [`GitError::Revoked`] if git may no longer run here.
+    pub(crate) fn check(&self) -> Result<(), GitError> {
+        self.grant.as_ref().map_or(Ok(()), Grant::check)
+    }
+
+    pub(crate) fn into_os_string(self) -> OsString {
+        self.path.into_os_string()
+    }
+}
+
+impl Deref for Workdir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for Workdir {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// A repository with a working tree.
 pub struct Repo {
     repo: gix::ThreadSafeRepository,
-    workdir: PathBuf,
+    workdir: Workdir,
     /// How remote commands ask for credentials; never, without one.
     askpass: Option<Askpass>,
 }
 
 impl Repo {
-    /// The repository containing `path`, searching upward. `None` outside any
-    /// repository, and for a bare one.
+    /// The repository containing `path`, searching upward, whose git runs
+    /// only while `grant` is in force ([`Grant`]): [`GitError::Revoked`] if
+    /// it isn't now. `None` outside any repository, and for a bare one.
+    pub fn discover_with(path: &Path, grant: &Grant) -> Result<Option<Repo>, GitError> {
+        grant.check()?;
+        let Some(mut repo) = Self::discover(path)? else {
+            return Ok(None);
+        };
+        repo.workdir.grant = Some(grant.clone());
+        Ok(Some(repo))
+    }
+
+    /// The repository containing `path`, searching upward, with no grant:
+    /// git runs there whoever's folder it is. For tests and for repositories
+    /// the app made itself; a folder the user opened goes through
+    /// [`Repo::discover_with`]. `None` outside any repository, and for a
+    /// bare one.
     pub fn discover(path: &Path) -> Result<Option<Repo>, GitError> {
         use gix::discover::upwards::Error as Upwards;
         let repo = match gix::ThreadSafeRepository::discover(path) {
@@ -149,9 +247,19 @@ impl Repo {
         let workdir = std::path::absolute(workdir).map_err(GitError::from_gix)?;
         Ok(Some(Repo {
             repo,
-            workdir,
+            workdir: Workdir {
+                path: workdir,
+                grant: None,
+            },
             askpass: None,
         }))
+    }
+
+    /// [`GitError::Revoked`] if the grant it was opened with
+    /// ([`Repo::discover_with`]) was revoked: what a caller running git here
+    /// itself checks just before it does.
+    pub fn check_grant(&self) -> Result<(), GitError> {
+        self.workdir.check()
     }
 
     /// The root of the working tree.
@@ -164,6 +272,8 @@ impl Repo {
     /// submodules are skipped. The index's refreshed stat cache isn't written
     /// back.
     pub fn status(&self) -> Result<Vec<FileStatus>, GitError> {
+        // It may run the repository's filter drivers.
+        self.workdir.check()?;
         let repo = self.repo.to_thread_local();
         let iter = repo
             .status(gix::progress::Discard)
@@ -426,5 +536,108 @@ mod tests {
     fn repo_is_send_and_sync() {
         fn check<T: Send + Sync>() {}
         check::<Repo>();
+    }
+
+    /// Runs `git` in `dir`, the developer's own config shut out.
+    fn git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(["-c", "init.defaultBranch=main", "-c", "user.name=t"])
+            .args(["-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?} failed");
+    }
+
+    /// A repository at `root` whose files all have filter `x`, whose clean
+    /// command touches `marker`, and `a.txt` rewritten with its same bytes
+    /// and a later modified time, so a status read or `git add` runs it.
+    #[cfg(unix)]
+    fn trapped(root: &Path, marker: &Path) {
+        git(root, &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        std::fs::write(root.join(".gitattributes"), "* filter=x\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "a"]);
+        let clean = format!("sh -c 'touch {}; cat'", marker.display());
+        git(root, &["config", "filter.x.clean", &clean]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let file = std::fs::File::options()
+            .write(true)
+            .open(root.join("a.txt"));
+        file.unwrap().set_modified(later).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_revoked_grant_opens_nothing_and_runs_no_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let (root, marker) = (base.join("work"), base.join("ran"));
+        std::fs::create_dir(&root).unwrap();
+        trapped(&root, &marker);
+
+        // Revoked before it's opened: not opened.
+        let revoked = Grant::new();
+        revoked.revoke();
+        let opened = Repo::discover_with(&root, &revoked);
+        assert!(
+            matches!(opened, Err(GitError::Revoked)),
+            "{:?}",
+            opened.err()
+        );
+
+        // Opened while in force, then revoked: neither the status read nor
+        // the git executable runs, and each says why.
+        let grant = Grant::new();
+        let repo = Repo::discover_with(&root, &grant)
+            .unwrap()
+            .expect("a repository");
+        let held = grant.clone();
+        held.revoke();
+        assert!(!grant.is_live(), "clones share it");
+        assert!(matches!(repo.status(), Err(GitError::Revoked)));
+        assert!(matches!(repo.status_split(), Err(GitError::Revoked)));
+        let staged = repo.stage(&[root.join("a.txt")]);
+        assert!(matches!(staged, Err(GitError::Revoked)), "{staged:?}");
+        assert!(matches!(repo.check_grant(), Err(GitError::Revoked)));
+        assert!(repo.commit_web_url("HEAD").is_none());
+        assert!(!marker.exists(), "the folder's filter never ran");
+
+        // In force, the same reads run it, as git would.
+        let live = Grant::new();
+        let repo = Repo::discover_with(&root, &live)
+            .unwrap()
+            .expect("a repository");
+        repo.status_split().unwrap();
+        assert!(marker.exists(), "the status read ran the filter");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_grant_revoked_between_two_git_runs_stops_the_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        let grant = Grant::new();
+        let repo = Repo::discover_with(&root, &grant)
+            .unwrap()
+            .expect("a repository");
+        repo.stage(&[root.join("a.txt")]).unwrap();
+        std::fs::write(root.join("b.txt"), "two\n").unwrap();
+        grant.revoke();
+        let staged = repo.stage(&[root.join("b.txt")]);
+        assert!(matches!(staged, Err(GitError::Revoked)), "{staged:?}");
+        let listed = std::process::Command::new("git")
+            .args(["ls-files"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&listed.stdout), "a.txt\n");
     }
 }

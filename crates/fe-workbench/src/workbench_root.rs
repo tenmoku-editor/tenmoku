@@ -18,8 +18,8 @@ use gpui::{App, AppContext as _, Context, Entity, EntityId, Focusable, Subscript
 
 use super::workbench_chrome::terminal_dir;
 use super::{
-    Launch, Palette, RootChanged, RootClosed, Workbench, git_blame, git_commands::git_auto_fetch,
-    recent_picker,
+    Launch, Palette, RootChanged, RootClosed, TrustChanged, Workbench, git_blame,
+    git_commands::git_auto_fetch, recent_picker,
 };
 use crate::{
     GitPanel, GitPanelEvent, Picker, ProjectPanel, QuickOpen, git::GitState,
@@ -33,7 +33,9 @@ struct InstalledIconTheme(IconTheme);
 impl gpui::Global for InstalledIconTheme {}
 
 impl Workbench {
-    /// The git state for `root`, which `changes` reads through.
+    /// The git state for `root`, which `changes` reads through. It follows
+    /// the root's trust from now on: untrusted, as a new root is until its
+    /// trust resolves, git reads nothing there and `changes` says so.
     pub(super) fn new_git(
         root: Option<PathBuf>,
         changes: &Entity<GitPanel>,
@@ -41,7 +43,31 @@ impl Workbench {
     ) -> Entity<GitState> {
         let workbench = cx.weak_entity();
         let git = cx.new(|cx| GitState::new(root, changes, workbench, cx));
-        changes.update(cx, |changes, _| changes.connect(git.downgrade()));
+        changes.update(cx, |changes, cx| {
+            changes.connect(git.downgrade());
+            changes.set_untrusted(true, cx);
+        });
+        let followed = git.downgrade();
+        let trust = cx.subscribe_self(move |workbench, TrustChanged(trusted), cx| {
+            let editors = workbench.open_editors(cx);
+            let dropped = followed.update(cx, |git, cx| git.set_trusted(*trusted, &editors, cx));
+            if dropped.unwrap_or(false) {
+                workbench.set_branch_item(None, cx);
+            }
+            // Git's other readers: line blame and blame annotations, and
+            // the Git Log panel. The branch pickers and Go to Tracked File
+            // check the trust themselves.
+            git_blame::trust_changed(workbench, *trusted, cx);
+            workbench.git_log_trust_changed(*trusted, cx);
+        });
+        // The window gone, git work that outlives it runs no more git.
+        let followed = git.downgrade();
+        let released = cx.on_release(move |_, cx| {
+            followed.update(cx, |git, _| git.close()).ok();
+        });
+        git.update(cx, |git, _| {
+            git.follow_trust(gpui::Subscription::join(trust, released))
+        });
         git
     }
 
@@ -279,7 +305,11 @@ impl Workbench {
         (self.terminal).update(cx, |terminal, _| terminal.set_cwd(cwd));
         self.root_subscription = Self::follow_root(&panel, window, cx);
         self.changes_subscription = Self::follow_changes(&changes, window, cx);
-        self.git.update(cx, |git, _| git.close());
+        // What git read of the old root goes with it: the kept tabs' change
+        // bars, and the branch item.
+        let editors = self.open_editors(cx);
+        self.git.update(cx, |git, cx| git.replaced(&editors, cx));
+        self.set_branch_item(None, cx);
         self.git = Self::new_git(root.clone(), &changes, cx);
         let search = self.dock.update(cx, |dock, cx| {
             dock.set_project(panel.clone(), cx);

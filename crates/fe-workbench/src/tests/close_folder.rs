@@ -11,7 +11,7 @@ use fe_gpui::commands::RunCommand;
 use fe_lsp::fake::Record;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
-use super::{lsp::Lsp, open_root};
+use super::{lsp::Lsp, open_trusted_root};
 use crate::{DockPanel, RootClosed, Workbench};
 
 /// A folder of `a.txt` and `b.txt`.
@@ -45,7 +45,7 @@ fn opened<'a>(
     root: &Path,
     names: &[&str],
 ) -> (Entity<Workbench>, &'a mut VisualTestContext) {
-    let (workbench, cx) = open_root(cx, root);
+    let (workbench, cx) = open_trusted_root(cx, root);
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);

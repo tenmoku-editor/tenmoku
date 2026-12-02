@@ -91,13 +91,13 @@ use kiln_l10n::tr;
 
 use super::{
     Workbench,
-    git_commands::{GitCommand, GitOp, git_remote::git_cli},
+    git_commands::{GitCommand, GitOp, git_remote::git_cli, git_untrusted},
     git_diff::{self, E21, no_file},
     toast::{self, Toast},
     vim_host,
 };
 use crate::{
-    git::{self, GitState},
+    git::{self, GitState, GitTrust},
     loader,
 };
 
@@ -416,6 +416,8 @@ impl Workbench {
         if paths.is_empty() {
             return;
         }
+        // The root's grant as it's asked, which the staging runs under.
+        let grant = self.git_trust(cx);
         let open = self.file_editors(cx);
         let mut editors: Vec<Pinned> = Vec::new();
         let texts: Vec<Option<String>> = (paths.iter())
@@ -453,7 +455,7 @@ impl Workbench {
             workbench
                 .update_in(cx, |workbench, window, cx| match read {
                     Ok((paths, unresolved)) => {
-                        workbench.confirm_stage_merge(paths, unresolved, editors, window, cx)
+                        workbench.confirm_stage_merge(paths, unresolved, editors, grant, window, cx)
                     }
                     Err(error) => toast::show(cx, Toast::warning(error)),
                 })
@@ -472,12 +474,14 @@ impl Workbench {
         paths: Vec<PathBuf>,
         unresolved: Vec<PathBuf>,
         editors: Vec<Pinned>,
+        grant: Option<GitTrust>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let handle = window.window_handle();
         let this = cx.weak_entity();
         let again = paths.clone();
+        let asked_under = grant.clone();
         let save = move |confirmed: Vec<PathBuf>| -> Option<Save> {
             Some(Box::new(move |cx: &mut App| {
                 // Each editor must still edit the buffer and file checked,
@@ -522,7 +526,14 @@ impl Workbench {
                     let unresolved = [asked, found].concat();
                     cx.update_window(handle, |_, window, cx| {
                         (this.update(cx, |workbench, cx| {
-                            workbench.confirm_stage_merge(paths, unresolved, pinned, window, cx)
+                            workbench.confirm_stage_merge(
+                                paths,
+                                unresolved,
+                                pinned,
+                                asked_under,
+                                window,
+                                cx,
+                            )
                         }))
                         .ok();
                     })
@@ -532,7 +543,7 @@ impl Workbench {
             }))
         };
         let question = match unresolved.as_slice() {
-            [] => return self.stage_checked(paths, Vec::new(), save(Vec::new()), cx),
+            [] => return self.stage_checked(paths, Vec::new(), save(Vec::new()), grant, cx),
             [path] => tr!("workbench-git-stage-confirm-merge", name = file_name(path)),
             files => tr!(
                 "workbench-git-stage-confirm-merge-many",
@@ -550,7 +561,8 @@ impl Workbench {
             }
             workbench
                 .update(cx, |workbench, cx| {
-                    workbench.stage_checked(paths, unresolved.clone(), save(unresolved), cx)
+                    let save = save(unresolved.clone());
+                    workbench.stage_checked(paths, unresolved, save, grant, cx)
                 })
                 .ok();
         })
@@ -566,13 +578,14 @@ impl Workbench {
         paths: Vec<PathBuf>,
         confirmed: Vec<PathBuf>,
         save: Option<Save>,
+        grant: Option<GitTrust>,
         cx: &mut Context<Self>,
     ) {
         let confirmed: Vec<PathBuf> = confirmed
             .iter()
             .map(|path| git_diff::link_path(path))
             .collect();
-        self.run_git(paths, None, save, cx, move |repo, paths| {
+        self.run_git(paths, None, save, grant, cx, move |repo, paths| {
             for path in paths {
                 if confirmed.contains(path) {
                     continue;
@@ -608,7 +621,8 @@ impl Workbench {
         before: Option<Save>,
         cx: &mut Context<Self>,
     ) {
-        self.run_git(paths, op, before, cx, move |repo, paths| {
+        let grant = self.git_trust(cx);
+        self.run_git(paths, op, before, grant, cx, move |repo, paths| {
             let staged = match stage {
                 true => repo.stage(paths),
                 false => repo.unstage(paths),
@@ -629,9 +643,15 @@ impl Workbench {
         if paths.is_empty() {
             return;
         }
+        // The root's grant as it's asked, which the question's answer
+        // discards under, whatever the root is by then.
+        let Some(grant) = self.git_trust(cx) else {
+            return self.report(Failed::Answer(git_untrusted()), op.as_ref(), cx);
+        };
+        let reading = grant.clone();
         let read = cx.background_spawn(async move {
             let real: Vec<PathBuf> = paths.iter().map(|path| git_diff::link_path(path)).collect();
-            let repo = git_diff::repo_of(&real[0]).map_err(Failed::Answer)?;
+            let repo = git_diff::repo_of(&real[0], &reading).map_err(Failed::Answer)?;
             classify(&repo, &real)
         });
         cx.spawn_in(window, async move |workbench, cx| {
@@ -642,7 +662,7 @@ impl Workbench {
                         let nothing = Failed::Answer(nothing_to_discard().into());
                         workbench.report(nothing, op.as_ref(), cx)
                     }
-                    Ok(files) => workbench.confirm_discard(files, op, window, cx),
+                    Ok(files) => workbench.confirm_discard(files, op, grant, window, cx),
                     Err(failed) => workbench.report(failed, op.as_ref(), cx),
                 })
                 .ok();
@@ -656,6 +676,7 @@ impl Workbench {
         &mut self,
         files: Vec<(PathBuf, Discard)>,
         op: Option<GitOp>,
+        grant: GitTrust,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -702,7 +723,7 @@ impl Workbench {
             let (paths, asked): (Vec<PathBuf>, Vec<Discard>) = files.into_iter().unzip();
             workbench
                 .update(cx, |workbench, cx| {
-                    workbench.run_git(paths, op, None, cx, move |repo, paths| {
+                    workbench.run_git(paths, op, None, Some(grant), cx, move |repo, paths| {
                         discard_as_asked(repo, paths, &asked)
                     })
                 })
@@ -716,27 +737,38 @@ impl Workbench {
     /// asked before is done and `before`, a save, has succeeded (a save
     /// that failed is the answer, and nothing runs); then shows a failure,
     /// and refreshes. Its place in the queue is taken now, whatever it
-    /// waits for.
+    /// waits for. It runs under `grant`, the root's as the work was asked
+    /// for (a question's answer runs under the grant it was asked under,
+    /// whatever the root is by then), the repository opened with it so
+    /// fe-git checks it before each git: with none, or once it's revoked,
+    /// nothing runs, and that is the answer.
     fn run_git(
         &mut self,
         paths: Vec<PathBuf>,
         op: Option<GitOp>,
         before: Option<Save>,
+        grant: Option<GitTrust>,
         cx: &mut Context<Self>,
         run: impl FnOnce(&Repo, &[PathBuf]) -> Result<(), Failed> + Send + 'static,
     ) {
         if paths.is_empty() {
             return;
         }
+        let Some(trust) = grant else {
+            return self.report(Failed::Answer(git_untrusted()), op.as_ref(), cx);
+        };
         let workbench = cx.weak_entity();
         mutate(cx, move |cx| {
-            // The save starts only now, once the work before it is done.
-            let saving = before.map(|save| save(cx));
+            // The save starts only now, once the work before it is done, and
+            // not once the grant is revoked.
+            let revoked = !trust.is_live();
+            let saving = before.filter(|_| !revoked).map(|save| save(cx));
             cx.spawn(async move |cx| {
                 let saved = match saving {
                     Some(saving) => saving.await,
                     None => None,
                 };
+                let saved = saved.or_else(|| (!trust.is_live()).then(git_untrusted));
                 if let Some(failed) = saved {
                     let failed = Failed::Answer(failed);
                     (workbench.update(cx, |workbench, cx| {
@@ -750,9 +782,12 @@ impl Workbench {
                 let ran = cx.background_spawn(async move {
                     #[cfg(test)]
                     gate.await;
+                    if !trust.is_live() {
+                        return Err(Failed::Answer(git_untrusted()));
+                    }
                     let real: Vec<PathBuf> =
                         paths.iter().map(|path| git_diff::link_path(path)).collect();
-                    let repo = git_diff::repo_of(&real[0]).map_err(Failed::Answer)?;
+                    let repo = git_diff::repo_of(&real[0], &trust).map_err(Failed::Answer)?;
                     run(&repo, &real)
                 });
                 let ran = ran.await;
@@ -843,6 +878,9 @@ impl Workbench {
         let Some(path) = editor.read(cx).model().path().map(Path::to_owned) else {
             return self.fail_git_op(&op, no_file().into(), cx);
         };
+        let Some(grant) = self.git_trust(cx) else {
+            return self.fail_git_op(&op, git_untrusted(), cx);
+        };
         let buffer = editor.read(cx).model().buffer().id();
         let reads = cx.default_global::<ResetReads>();
         reads.started += 1;
@@ -853,7 +891,7 @@ impl Workbench {
         let at = path.clone();
         let read = cx.background_spawn(async move {
             let real = git_diff::link_path(&at);
-            let repo = git_diff::repo_of(&real).map_err(Failed::Answer)?;
+            let repo = git_diff::repo_of(&real, &grant).map_err(Failed::Answer)?;
             let text = repo.index_text(&real).map_err(git_failed)?;
             #[cfg(test)]
             gate.await;
@@ -913,7 +951,8 @@ impl Workbench {
         // The file a symlink points to is the one the buffer has.
         let real = git::resolve(&path);
         let host = self.hosts.process.clone();
-        self.run_git(vec![real], Some(op), None, cx, move |repo, real| {
+        let grant = self.git_trust(cx);
+        self.run_git(vec![real], Some(op), None, grant, cx, move |repo, real| {
             let host = &*host;
             let (real, rela) = (&real[0], relative(repo, &real[0])?);
             let before = file_entry(host, repo, real, &rela)?;
@@ -947,7 +986,8 @@ impl Workbench {
         let staged = cx.default_global::<StagedChanges>().clone();
         let real = git::resolve(&path);
         let host = self.hosts.process.clone();
-        self.run_git(vec![real], Some(op), None, cx, move |repo, real| {
+        let grant = self.git_trust(cx);
+        self.run_git(vec![real], Some(op), None, grant, cx, move |repo, real| {
             let host = &*host;
             let (real, rela) = (&real[0], relative(repo, &real[0])?);
             let mut stacks = staged.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1011,9 +1051,11 @@ fn relative(repo: &Repo, real: &Path) -> Result<PathBuf, Failed> {
 }
 
 /// What `git args`, run on `host`, prints in `repo`'s working tree, its
-/// pathspecs taken literally, or what it said as it failed. Blocks until
-/// `git` exits.
+/// pathspecs taken literally, or what it said as it failed; nothing once
+/// the grant the repository was opened with is revoked. Blocks until `git`
+/// exits.
 fn git_output(host: &dyn ProcessHost, repo: &Repo, args: &[&OsStr]) -> Result<Vec<u8>, Failed> {
+    repo.check_grant().map_err(git_failed)?;
     let literal: &OsStr = "--literal-pathspecs".as_ref();
     let output =
         git_cli(host, repo.workdir(), &[&[literal], args].concat(), &[]).map_err(|error| {

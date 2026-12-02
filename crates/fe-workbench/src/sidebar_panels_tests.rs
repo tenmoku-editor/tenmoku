@@ -13,7 +13,7 @@ use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 use kiln_shell::PanelId;
 
 use super::{DockOp, DockPanel, PANELS, SidebarPanel, panel_icon};
-use crate::{Launch, Workbench, tests::open};
+use crate::{Launch, Workbench, tests::open_trusted};
 
 /// Each panel as it was before its module declared it, with B3's names
 /// and icons (T1540): its name, id, rail icon, show command and that
@@ -164,7 +164,7 @@ fn opened<'a>(
         root: Some(root.to_owned()),
         file: Some((root.join("a.rs"), Some(Buffer::new("fn a() {}\n").into()))),
     };
-    let (workbench, cx, _) = open(cx, launch);
+    let (workbench, cx, _) = open_trusted(cx, launch);
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
@@ -361,7 +361,7 @@ mod git_log_rail_tests {
     use kiln_shell::{DockView as _, PanelId};
 
     use super::{DockPanel, dispatch, draw, opened, rail, repo, shown};
-    use crate::{Launch, tests::open};
+    use crate::{Launch, tests::open_trusted};
 
     /// Clicks the rail button of `panel`.
     fn click(
@@ -461,7 +461,8 @@ mod git_log_rail_tests {
             root: Some(dir.path().to_owned()),
             file: None,
         };
-        let (workbench, cx, _) = open(cx, launch);
+        // Git reads only in a trusted root.
+        let (workbench, cx, _) = open_trusted(cx, launch);
         cx.update(|window: &mut Window, _| window.activate_window());
         draw(cx);
         // Shown by its tab, not its command, which would answer with a

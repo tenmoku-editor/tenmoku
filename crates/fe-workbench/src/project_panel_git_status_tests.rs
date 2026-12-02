@@ -48,6 +48,7 @@ fn open<'a>(
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(crate::tests::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -57,6 +58,7 @@ fn open<'a>(
         Workbench::new(launch, theme, EditorSettings::default(), window, cx)
     });
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     (workbench, cx)
 }
 
@@ -306,6 +308,9 @@ fn the_tree_opening_reads_nothing_more_once_something_has(cx: &mut TestAppContex
     git(dir.path(), &["init", "-q"]);
     let (workbench, cx) = open(cx, first.path());
     let root = dir.path().to_owned();
+    // Trusted already, so git reads it once its trust resolves.
+    let folder = dunce::canonicalize(&root).unwrap();
+    cx.update(|_, cx| crate::trust::decide(&folder, true, cx));
     let changes = workbench.update_in(cx, |workbench, window, cx| {
         workbench.set_root(root, window, cx);
         // Read before the new tree opens, as for an editor opened first.

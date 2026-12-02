@@ -122,6 +122,7 @@ fn open<'a>(cx: &'a mut TestAppContext, checks: &[&str], trusted: bool) -> Proje
     cx.update(|cx| {
         cx.set_global(TestFiles(Arc::new(Disk(dir.path().to_owned()))));
         cx.set_global(fake.clone());
+        super::no_servers(cx);
     });
     let (workbench, cx) = open_root(cx, dir.path());
     cx.update(|window, _| window.activate_window());
@@ -422,13 +423,12 @@ fn an_untrusted_root_runs_nothing(cx: &mut TestAppContext) {
     project.stage("a.txt");
     project.wait(SETTLE * 2);
     assert_eq!(project.started(), Vec::<String>::new());
-    use CheckStatus::*;
+    // Git is off, so nothing's listed staged for the checks to check.
+    let says = (project.panel).read_with(project.cx, |panel, _| panel.message_text());
     assert_eq!(
-        project.checks(),
-        [row("fmt", Untrusted), row("lint", Untrusted)]
+        says.as_deref(),
+        Some("Git is off until you trust this folder")
     );
-    let says = tr!("workbench-changes-check-untrusted").to_string();
-    assert_eq!(project.drawn()[0], ("fmt".to_owned(), says));
     let runs = project
         .workbench
         .read_with(project.cx, |w, _| w.runs().clone());

@@ -16,7 +16,7 @@ use kiln_shell::{DockView as _, PanelId};
 use serde_json::json;
 
 use super::{DockPanel, source_control::CHANGES};
-use crate::{Launch, Workbench, tests::open};
+use crate::{Launch, Workbench, tests::open_trusted};
 
 /// `git` in `dir`, with the developer's own config shut out.
 fn git(dir: &Path, args: &[&str]) {
@@ -64,7 +64,7 @@ fn opened<'a>(
         root: Some(root.to_owned()),
         file: Some((root.join("a.rs"), Some(Buffer::new("fn a() {}\n").into()))),
     };
-    let (workbench, cx, _) = open(cx, launch);
+    let (workbench, cx, _) = open_trusted(cx, launch);
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);

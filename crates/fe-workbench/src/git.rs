@@ -43,6 +43,19 @@
 //! HEAD; one that can't be read then either leaves the editor's as it was,
 //! and is read again at the next refresh.
 //!
+//! Nothing of this runs while the root isn't trusted
+//! ([`Workbench::root_trusted`]): git there is the folder's own program to
+//! run, as its `.git/config` may name filter drivers, an fsmonitor or an
+//! ssh command. Until then no repository is looked for, no status or HEAD
+//! read, no base read and no background fetch held, and a refresh asked for
+//! (the tree opening, the panel drawn, `git.refresh`, a watcher batch, an
+//! editor tracked) is only remembered. The Changes panel says git is off.
+//! Trusting the root refreshes at once; untrusting it drops what was read,
+//! as [`GitState::close`] does, and with it the Changes panel's list, the
+//! tree's colours, the change bars, the branch item and the background
+//! fetch. A root's trust resolves off the main thread, so even a trusted
+//! folder's status is first read once it has.
+//!
 //! Known limit: when the repository's `.git` is outside the project root
 //! (the root is a subdirectory of the working tree), its changes aren't
 //! watched, so a commit, checkout or `git add` shows only after the next
@@ -58,7 +71,7 @@ use std::{
     time::Duration,
 };
 
-use fe_git::{ChangeKind, GitError, Head, Repo, SplitStatus, Upstream};
+use fe_git::{ChangeKind, GitError, Grant, Head, Repo, SplitStatus, Upstream};
 use fe_gpui::{EditorView, commands::EditorViewEvent};
 use fe_project::FsChange;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Subscription, Task, WeakEntity};
@@ -269,6 +282,14 @@ enum Read {
 /// A base for an editor's file: the editor, the path it's for, the base.
 type Base = (EntityId, PathBuf, Read);
 
+/// The root's trust, as git work taken up while it was trusted holds it
+/// ([`GitState::trust`]): the [`Grant`] the root's repository is opened
+/// with ([`Repo::discover_with`]), so fe-git checks it just before each git
+/// it runs, on whichever thread. Revoked once the root's untrusted or
+/// replaced, so work queued, waiting or scheduled meanwhile runs no git; a
+/// new one is made each time it's trusted.
+pub(crate) type GitTrust = Grant;
+
 pub(crate) struct GitState {
     root: Option<PathBuf>,
     /// The root's Changes panel, which refreshes list in.
@@ -306,15 +327,23 @@ pub(crate) struct GitState {
     branch_listings: u64,
     /// The repository's background fetches, which go on while it's held.
     auto_fetch: Option<Rc<git_auto_fetch::Watch>>,
+    /// Whether the root is trusted, as the workbench last said: nothing
+    /// reads or runs git until it is.
+    trusted: bool,
+    /// The trust git work taken up now holds, while the root's trusted.
+    grant: Option<GitTrust>,
+    /// Hears the workbench's root trusted or untrusted.
+    _trust: Option<Subscription>,
     #[cfg(test)]
     test: std::rc::Rc<std::cell::RefCell<git_panel::TestHooks>>,
 }
 
 impl GitState {
     /// The state for `root`, listing in `changes` and giving `workbench`'s
-    /// editors their bases. Nothing runs until a refresh is asked for (the
-    /// workbench asks once the root's tree opens), the panel's drawn, an
-    /// editor's tracked or a batch comes.
+    /// editors their bases, untrusted until [`Self::set_trusted`] says
+    /// otherwise. Nothing runs until the root's trusted and a refresh is
+    /// asked for (the workbench asks once the root's tree opens), the
+    /// panel's drawn, an editor's tracked or a batch comes.
     pub(crate) fn new(
         root: Option<PathBuf>,
         changes: &Entity<GitPanel>,
@@ -339,20 +368,117 @@ impl GitState {
             asked: false,
             branch_listings: 0,
             auto_fetch: None,
+            trusted: false,
+            grant: None,
+            _trust: None,
             #[cfg(test)]
             test: changes.read(cx).test_hooks(),
         }
     }
 
-    /// Stops for good, the root replaced: what's running or due is
-    /// cancelled, and nothing runs again.
+    /// Follows `trust`, the workbench's subscription that hands this state
+    /// its root's trust ([`Self::set_trusted`]), for as long as it's held.
+    pub(crate) fn follow_trust(&mut self, trust: Subscription) {
+        self._trust = Some(trust);
+    }
+
+    /// The root has been trusted, or untrusted, `editors` open. Trusted,
+    /// it's read at once (the changes listed, the editors' bases, the
+    /// branch item and the background fetch, as set). Untrusted, what was
+    /// read goes, as on [`Self::close`], the root kept: the repository
+    /// found, the last snapshot, the editors' bases (their change bars),
+    /// any run running or due and the background fetch's watch; the Changes
+    /// panel says git is off and lists nothing, so the tree shows no
+    /// statuses. Whether it dropped what was read, which the workbench,
+    /// whose subscription calls this, then hides the branch item for.
+    pub(crate) fn set_trusted(
+        &mut self,
+        trusted: bool,
+        editors: &[Entity<EditorView>],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.root.is_none() || trusted == self.trusted {
+            return false;
+        }
+        self.trusted = trusted;
+        if trusted {
+            let grant = Grant::new();
+            self.grant = Some(grant.clone());
+            (self.changes)
+                .update(cx, |changes, cx| {
+                    changes.set_grant(Some(grant));
+                    changes.set_untrusted(false, cx)
+                })
+                .ok();
+            self.refresh(cx);
+            return false;
+        }
+        self.drop_read(editors, cx);
+        true
+    }
+
+    /// Drops what was read and cancels what runs or is due: see
+    /// [`Self::set_trusted`].
+    fn drop_read(&mut self, editors: &[Entity<EditorView>], cx: &mut Context<Self>) {
+        self.revoke();
+        self.debounce = None;
+        self.due = false;
+        self.running = None;
+        self.again = false;
+        self.asked = false;
+        self.auto_fetch = None;
+        self.repo = None;
+        self.no_repo = false;
+        self.snapshot = None;
+        self.failed.clear();
+        for (id, path) in std::mem::take(&mut self.based) {
+            let editor = editors.iter().find(|editor| editor.entity_id() == id);
+            let Some(editor) =
+                editor.filter(|editor| editor.read(cx).model().path() == Some(&path))
+            else {
+                continue;
+            };
+            editor.update(cx, |editor, cx| {
+                editor.model_mut().set_diff_base(None);
+                cx.notify();
+            });
+        }
+        (self.changes)
+            .update(cx, |changes, cx| changes.set_untrusted(true, cx))
+            .ok();
+    }
+
+    /// The root's replaced, `editors` open: what was read of it goes, the
+    /// editors' bases included, and it stops for good ([`Self::close`]).
+    pub(crate) fn replaced(&mut self, editors: &[Entity<EditorView>], cx: &mut Context<Self>) {
+        self.drop_read(editors, cx);
+        self.close();
+    }
+
+    /// Stops for good, the root replaced or the window gone: what's running
+    /// or due is cancelled, and nothing runs again.
     pub(crate) fn close(&mut self) {
+        self.revoke();
         self.root = None;
         self.debounce = None;
         self.due = false;
         self.running = None;
         self.again = false;
         self.auto_fetch = None;
+    }
+
+    /// The trust for git work taken up now to hold, checked again just
+    /// before it runs git ([`GitTrust::is_live`]): none while the root isn't
+    /// trusted.
+    pub(crate) fn trust(&self) -> Option<GitTrust> {
+        self.grant.clone()
+    }
+
+    /// Revokes the trust work taken up so far holds.
+    fn revoke(&mut self) {
+        if let Some(grant) = self.grant.take() {
+            grant.revoke();
+        }
     }
 
     /// The workbench whose editors are given bases.
@@ -380,7 +506,7 @@ impl GitState {
 
     /// A batch from the watcher: refreshes [`DEBOUNCE`] after the last.
     pub(crate) fn fs_changed(&mut self, changes: &[FsChange], cx: &mut Context<Self>) {
-        if self.root.is_none() || changes.is_empty() {
+        if self.root.is_none() || !self.trusted || changes.is_empty() {
             return;
         }
         // Replacing the timer cancels the one before.
@@ -397,9 +523,13 @@ impl GitState {
 
     /// Reads the status again, in the background: now if nothing's
     /// running, else once more after it lands. Touches neither the panel
-    /// nor the workbench until the run starts, so either may ask.
+    /// nor the workbench until the run starts, so either may ask. While
+    /// the root isn't trusted it reads nothing: trusting it refreshes.
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else {
+            return;
+        };
+        let Some(grant) = self.grant.clone().filter(|_| self.trusted) else {
             return;
         };
         self.asked = true;
@@ -418,7 +548,7 @@ impl GitState {
                 return;
             };
             let statuses = cx.background_executor().spawn(async move {
-                let statuses = read(&root, repo);
+                let statuses = read(&root, repo, &grant);
                 #[cfg(test)]
                 {
                     ran();
@@ -466,7 +596,7 @@ impl GitState {
                 self.bar_clicks.insert(editor.entity_id(), clicks);
             }
         }
-        if self.root.is_none() || self.running.is_some() {
+        if self.root.is_none() || !self.trusted || self.running.is_some() {
             return;
         }
         let wanted = self.wanted(editors, true, cx);
@@ -610,9 +740,12 @@ impl GitState {
             return;
         }
         self.auto_fetch = None;
-        if let (Some(repository), Some(root)) = (repository, self.root.clone()) {
+        if let (Some(repository), Some(root), Some(trust)) =
+            (repository, self.root.clone(), self.grant.clone())
+        {
             let (git, workbench) = (cx.weak_entity(), self.workbench.clone());
-            let watch = git_auto_fetch::watch(repository.to_owned(), root, git, workbench, cx);
+            let watch =
+                git_auto_fetch::watch(repository.to_owned(), root, trust, git, workbench, cx);
             self.auto_fetch = Some(watch);
         }
     }
@@ -620,8 +753,10 @@ impl GitState {
     /// Has the workbench read its diff views' git sides again: see the
     /// module docs.
     fn refresh_diffs(&self, cx: &mut App) {
-        if let Some(workbench) = self.workbench.upgrade() {
-            workbench.update(cx, |workbench, cx| workbench.refresh_git_diffs(cx));
+        if let (Some(workbench), Some(trust)) = (self.workbench.upgrade(), self.grant.clone()) {
+            workbench.update(cx, |workbench, cx| {
+                workbench.refresh_git_diffs_holding(trust, cx)
+            });
         }
     }
 
@@ -721,12 +856,13 @@ impl GitState {
 
 /// Finds the repository containing `root` unless `repo` is it, and reads
 /// its status, staged and unstaged apart, and HEAD's id. Runs on the
-/// background executor.
-fn read(root: &Path, repo: Option<Arc<Found>>) -> Statuses {
+/// background executor, git only while `grant` holds (one found earlier
+/// was opened with it too).
+fn read(root: &Path, repo: Option<Arc<Found>>, grant: &Grant) -> Statuses {
     let repo = match repo {
         Some(repo) => repo,
         None => {
-            let Some(repo) = Repo::discover(root)? else {
+            let Some(repo) = Repo::discover_with(root, grant)? else {
                 return Ok(None);
             };
             let Some(located) = git_panel::locate(root, repo.workdir()) else {

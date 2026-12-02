@@ -58,6 +58,7 @@ fn card(
         crate::init(cx);
         PaintedRuns::set(cx);
     });
+    cx.update(super::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -73,6 +74,7 @@ fn card(
         window.focus(&workbench.focus_handle(cx), cx);
     });
     draw(&mut vcx);
+    super::trust(&workbench, &mut vcx);
     vcx.update(|window, cx| {
         use fe_command::{ContextFrame, ContextStack, Invocation};
         let context = ContextStack::new().with(ContextFrame::new("workbench"));

@@ -1579,7 +1579,8 @@ impl Workbench {
             return view;
         }
         let workbench = cx.weak_entity();
-        let diff = cx.new(|cx| CommitDiff::new(repo, commit, cx));
+        let trust = self.git_trust(cx);
+        let diff = cx.new(|cx| CommitDiff::trusted(repo, commit, trust, cx));
         let view = cx.new(|cx| CommitDiffView::new(workbench, diff, cx));
         let pane = self.active.clone();
         let ix = pane.update(cx, |pane, cx| {

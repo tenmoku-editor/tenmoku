@@ -68,6 +68,7 @@ fn window(cx: &mut TestAppContext, root: &Path) -> (Entity<Workbench>, VisualTes
         fe_gpui::init(cx);
         crate::init(cx);
     });
+    cx.update(crate::tests::no_servers);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -82,6 +83,7 @@ fn window(cx: &mut TestAppContext, root: &Path) -> (Entity<Workbench>, VisualTes
     cx.update(|window, _| window.activate_window());
     cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
     draw(cx);
+    crate::tests::trust(&workbench, cx);
     let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
     let path = root.join("a.txt");
     cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(path, window, cx)));

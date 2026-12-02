@@ -440,8 +440,12 @@ fn ex(line: &str, cx: &mut VisualTestContext) {
 #[gpui::test]
 fn a_typed_git_failure_is_assertive(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let (_workbench, _editor, cx) = opened(dir.path(), cx);
+    let (workbench, _editor, cx) = opened(dir.path(), cx);
     cx.update(|_, cx| set_vim_enabled(cx, true));
+    // Git runs only in a trusted folder, whose settings file is then
+    // watched: the watcher's thread wakes the scheduler.
+    cx.executor().allow_parking();
+    workbench.update(cx, |workbench, cx| workbench.set_root_trust(true, cx));
     draw_twice(cx);
 
     // The folder is no repository: `answer_git_op` answers with a failure.

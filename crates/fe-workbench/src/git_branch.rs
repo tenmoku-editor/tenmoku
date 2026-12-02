@@ -57,19 +57,19 @@ use std::{
     rc::Rc,
 };
 
-use fe_git::{Branch, BranchRef, Head, Repo, SwitchError, Tag, Upstream};
+use fe_git::{Branch, BranchRef, Grant, Head, Repo, SwitchError, Tag, Upstream};
 use fe_ui::ui_theme;
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Entity, EntityId, FocusHandle,
     Focusable as _, IntoElement as _, ParentElement as _, PromptButton, PromptLevel, SharedString,
-    Styled as _, Subscription, WeakEntity, Window, div,
+    Styled as _, Subscription, Task, WeakEntity, Window, div,
 };
 use kiln_l10n::{text, tr};
 use kiln_shell::ModalEvent;
 
 use super::{
     Palette, RootChanged, Workbench,
-    git_commands::{GitCommand, GitOp},
+    git_commands::{GitCommand, GitOp, git_untrusted},
     git_stage,
     toast::{self, Toast},
 };
@@ -125,7 +125,7 @@ pub(super) fn run(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
-    let Some(origin) = workbench.origin() else {
+    let Some(origin) = workbench.origin(cx) else {
         return workbench.fail_git_op(&op, no_repo(), cx);
     };
     let name = op.args.trim().to_owned();
@@ -163,12 +163,14 @@ enum Shown {
     Menu,
 }
 
-/// The root a branch command started in, and the git state that root's,
-/// which a new root replaces.
+/// The root a branch command started in, the git state that root's, which
+/// a new root replaces, and the root's grant as it started, which all its
+/// git runs under, whenever a picker, menu or prompt is answered.
 #[derive(Clone, Debug)]
 struct Origin {
     root: PathBuf,
     git: EntityId,
+    grant: Grant,
 }
 
 /// The branch a switch goes to, or the commit it detaches at.
@@ -287,9 +289,9 @@ impl Workbench {
         // palette, the name's picker.
         let (superseded, watch) = self.watch_modals(cx);
         let listing = self.git.update(cx, |git, _| git.start_branch_listing());
-        let root = origin.root.clone();
+        let (root, grant) = (origin.root.clone(), origin.grant.clone());
         let load = cx.background_spawn(async move {
-            let Some(repo) = Repo::discover(&root)? else {
+            let Some(repo) = Repo::discover_with(&root, &grant)? else {
                 return Ok(None);
             };
             let branches = repo.branches()?;
@@ -456,17 +458,22 @@ impl Workbench {
         self.show_palette(Palette::Branch, picker, window, cx);
     }
 
-    /// The root branch commands start in now, if there's one.
-    fn origin(&self) -> Option<Origin> {
+    /// The root branch commands start in now, if there's one and it's
+    /// trusted.
+    fn origin(&self, cx: &App) -> Option<Origin> {
         Some(Origin {
             root: self.root()?.to_owned(),
             git: self.git.entity_id(),
+            grant: self.git_trust(cx)?,
         })
     }
 
-    /// Whether `origin` is still the root.
+    /// Whether `origin` is still the root, and its grant still holds: a
+    /// picker, menu or prompt kept open, or work queued, from before the
+    /// root was untrusted (trusted again since or not) starts and shows
+    /// nothing.
     fn is_current(&self, origin: &Origin) -> bool {
-        self.git.entity_id() == origin.git
+        self.git.entity_id() == origin.git && origin.grant.is_live()
     }
 
     /// Where focus goes back to once a branch picker shown now is done:
@@ -519,6 +526,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !origin.grant.is_live() {
+            return self.answer_branch(op.as_ref(), git_untrusted(), cx);
+        }
         if !self.is_current(&origin) {
             return log::info!("not switching to {}: the root changed", switch.name());
         }
@@ -527,7 +537,8 @@ impl Workbench {
         // Superseded once any modal shows, as a listing is.
         let (superseded, watch) = self.watch_modals(cx);
         self.queue_branch_work(
-            move || run_switch(&root, &run),
+            origin.grant.clone(),
+            move |grant| run_switch(&root, &run, grant),
             move |workbench, outcome, window, cx| {
                 drop(watch);
                 let superseded = superseded.get();
@@ -542,10 +553,13 @@ impl Workbench {
     /// executor once the work queued before it is done (`git_stage`'s
     /// queue, which pulls and commits take their turns in too), then
     /// `landed` with what it returned, in `window`, if it's still open; the
-    /// work queued after it waits until then.
+    /// work queued after it waits until then. It runs under `grant`, the
+    /// root's as it was asked, which it opens the repository with, so fe-git
+    /// checks it before each git: neither runs if it's revoked by its turn.
     fn queue_branch_work<T: Send + 'static>(
         &mut self,
-        work: impl FnOnce() -> T + Send + 'static,
+        grant: Grant,
+        work: impl FnOnce(&Grant) -> T + Send + 'static,
         landed: impl FnOnce(&mut Workbench, T, &mut Window, &mut Context<Workbench>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -553,12 +567,16 @@ impl Workbench {
         let workbench = cx.weak_entity();
         let window = window.window_handle();
         git_stage::mutate(cx, move |cx| {
+            if !grant.is_live() {
+                log::info!("not changing the branches: the root isn't trusted now");
+                return Task::ready(());
+            }
             #[cfg(test)]
             let gate = git_stage::test_gate(cx);
             let ran = cx.background_spawn(async move {
                 #[cfg(test)]
                 gate.await;
-                work()
+                work(&grant)
             });
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let ran = ran.await;
@@ -726,8 +744,8 @@ fn head_name(head: &Head) -> &str {
 
 /// Runs `switch` in the repository containing `root`. Runs on the
 /// background executor, and blocks until git exits.
-fn run_switch(root: &Path, switch: &Switch) -> Outcome {
-    let repo = match Repo::discover(root) {
+fn run_switch(root: &Path, switch: &Switch, grant: &Grant) -> Outcome {
+    let repo = match Repo::discover_with(root, grant) {
         Ok(Some(repo)) => repo,
         Ok(None) => return Outcome::NoRepo,
         Err(error) => return Outcome::Failed(error.into()),

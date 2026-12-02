@@ -49,14 +49,17 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use fe_git::{RemoteError, Repo};
+use fe_git::{GitError, RemoteError, Repo};
 use futures::{FutureExt as _, channel::oneshot, future::Shared};
 use gpui::{
     App, AppContext as _, AsyncApp, Entity, Global, Subscription, Task, WeakEntity, WindowId,
 };
 
 use super::git_remote;
-use crate::{Workbench, git::GitState};
+use crate::{
+    Workbench,
+    git::{GitState, GitTrust},
+};
 
 /// The longest a failing fetch waits before the next, unless the interval
 /// is longer.
@@ -72,6 +75,8 @@ pub(crate) struct Watch {
     repository: PathBuf,
     /// The root git's read in, which the fetch runs in.
     root: PathBuf,
+    /// The root's trust: a fetch scheduled before it was revoked skips it.
+    trust: GitTrust,
     git: WeakEntity<GitState>,
     /// Whose settings it follows.
     workbench: WeakEntity<Workbench>,
@@ -148,6 +153,7 @@ type Fetched = (Outcome, Option<RemoteError>, bool);
 pub(crate) fn watch(
     repository: PathBuf,
     root: PathBuf,
+    trust: GitTrust,
     git: WeakEntity<GitState>,
     workbench: WeakEntity<Workbench>,
     cx: &mut App,
@@ -157,6 +163,7 @@ pub(crate) fn watch(
     let watch = Rc::new(Watch {
         repository: repository.clone(),
         root,
+        trust,
         git,
         workbench,
     });
@@ -403,10 +410,16 @@ fn tick(repository: &Path, cx: &mut App) {
     }
     repo_loop.timer = None;
     // Each worktree's: they may track different remotes.
-    let mut roots: Vec<PathBuf> = Vec::new();
+    // Each root once, with every live watch's trust in it: it's fetched
+    // while any of them holds.
+    let mut roots: Vec<(PathBuf, Vec<GitTrust>)> = Vec::new();
     for watch in repo_loop.watches.iter().filter_map(Weak::upgrade) {
-        if !roots.contains(&watch.root) {
-            roots.push(watch.root.clone());
+        if !watch.trust.is_live() {
+            continue;
+        }
+        match roots.iter_mut().find(|(root, _)| *root == watch.root) {
+            Some((_, trusts)) => trusts.push(watch.trust.clone()),
+            None => roots.push((watch.root.clone(), vec![watch.trust.clone()])),
         }
     }
     let (done, fetching) = oneshot::channel();
@@ -436,11 +449,13 @@ fn tick(repository: &Path, cx: &mut App) {
 
 /// Fetches, never prompting, each remote that `git.fetch` in one of `roots`
 /// would, each once: what the one with the most to say found, and whether
-/// any was fetched. Blocks until git exits.
-fn fetch(roots: &[PathBuf]) -> Fetched {
+/// any was fetched. Blocks until git exits. A root none of whose trusts
+/// still holds is skipped, checked as it comes to its turn and again just
+/// before each git command in it.
+fn fetch(roots: &[(PathBuf, Vec<GitTrust>)]) -> Fetched {
     let mut remotes: Vec<String> = Vec::new();
     let found: Vec<(Outcome, Option<RemoteError>)> = (roots.iter())
-        .map(|root| fetch_in(root, &mut remotes))
+        .map(|(root, trusts)| fetch_in(root, trusts, &mut remotes, || ()))
         .collect();
     let any = found.iter().any(|(outcome, _)| *outcome == Outcome::Done);
     let (outcome, error) = (found.into_iter())
@@ -450,28 +465,57 @@ fn fetch(roots: &[PathBuf]) -> Fetched {
 }
 
 /// Fetches the remote `git.fetch` in `root` would, unless it's among
-/// `remotes`, those fetched already, which it's then added to.
-fn fetch_in(root: &Path, remotes: &mut Vec<String>) -> (Outcome, Option<RemoteError>) {
-    let failed = |error: RemoteError| match error {
-        RemoteError::Auth { .. } => (Outcome::Auth, Some(error)),
-        RemoteError::NoRemote => (Outcome::Nothing, None),
-        error => (Outcome::Failed, Some(error)),
-    };
-    let mut repo = match Repo::discover(root) {
-        Ok(Some(repo)) => repo,
-        Ok(None) => return (Outcome::Nothing, None),
-        Err(error) => return failed(error.into()),
+/// `remotes`, those fetched already, which it's then added to; nothing
+/// unless one of `trusts` holds. `found` is called once the remote is found,
+/// before it's fetched. The repository's opened with one trust that holds,
+/// which fe-git checks before each git command; if that one's revoked on the
+/// way (its window closed, say), it starts over with another that holds.
+fn fetch_in(
+    root: &Path,
+    trusts: &[GitTrust],
+    remotes: &mut Vec<String>,
+    mut found: impl FnMut(),
+) -> (Outcome, Option<RemoteError>) {
+    // Each turn ends it, or leaves one trust fewer that holds.
+    while let Some(grant) = trusts.iter().find(|trust| trust.is_live()) {
+        let fetched = match fetch_under(root, grant, remotes, &mut found) {
+            Err(RemoteError::Git(GitError::Revoked)) => continue,
+            fetched => fetched,
+        };
+        return match fetched {
+            Ok(outcome) => (outcome, None),
+            Err(RemoteError::NoRemote) => (Outcome::Nothing, None),
+            Err(error @ RemoteError::Auth { .. }) => (Outcome::Auth, Some(error)),
+            Err(error) => (Outcome::Failed, Some(error)),
+        };
+    }
+    (Outcome::Nothing, None)
+}
+
+/// [`fetch_in`], under `grant`: `GitError::Revoked` once it's revoked, the
+/// remote not added to `remotes` then.
+fn fetch_under(
+    root: &Path,
+    grant: &GitTrust,
+    remotes: &mut Vec<String>,
+    found: &mut impl FnMut(),
+) -> Result<Outcome, RemoteError> {
+    let Some(mut repo) = Repo::discover_with(root, grant)? else {
+        return Ok(Outcome::Nothing);
     };
     repo.set_askpass(None);
-    match repo.fetch_remote() {
-        Ok(Some(remote)) if !remotes.contains(&remote) => remotes.push(remote),
-        Ok(_) => return (Outcome::Nothing, None),
-        Err(error) => return failed(error),
+    let Some(remote) = repo
+        .fetch_remote()?
+        .filter(|remote| !remotes.contains(remote))
+    else {
+        return Ok(Outcome::Nothing);
+    };
+    found();
+    let fetched = repo.fetch(false);
+    if !matches!(fetched, Err(RemoteError::Git(GitError::Revoked))) {
+        remotes.push(remote);
     }
-    match repo.fetch(false) {
-        Ok(()) => (Outcome::Done, None),
-        Err(error) => failed(error),
-    }
+    fetched.map(|()| Outcome::Done)
 }
 
 /// `repository`'s background fetch number `serial` has run: reads git again
@@ -597,3 +641,49 @@ pub(crate) fn test_sleep(by: Duration, cx: &mut App) {
 #[cfg(test)]
 #[path = "tests/git_auto_fetch.rs"]
 mod git_auto_fetch_tests;
+
+#[cfg(test)]
+mod grant_tests {
+    use std::fs;
+
+    use super::{GitTrust, Outcome, fetch_in, git_auto_fetch_tests::git};
+
+    #[test]
+    fn a_grant_revoked_as_it_fetches_leaves_another_to_fetch_under() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let (up, work) = (base.join("up"), base.join("work"));
+        fs::create_dir(&up).unwrap();
+        git(&up, &["init", "-q"]);
+        fs::write(up.join("a.txt"), "one\n").unwrap();
+        git(&up, &["add", "."]);
+        git(&up, &["commit", "-q", "-m", "a"]);
+        git(&base, &["clone", "-q", "up", "work"]);
+        git(&up, &["commit", "-q", "--allow-empty", "-m", "b"]);
+        let tip = git(&up, &["rev-parse", "HEAD"]);
+        let tracked = || git(&work, &["rev-parse", "@{upstream}"]);
+        assert_ne!(tracked(), tip);
+
+        // Both revoked once the remote's found: nothing is fetched, and the
+        // remote isn't taken as fetched.
+        let trusts = [GitTrust::new(), GitTrust::new()];
+        let mut remotes = Vec::new();
+        let (outcome, error) = fetch_in(&work, &trusts, &mut remotes, || {
+            trusts.iter().for_each(GitTrust::revoke)
+        });
+        assert!(outcome == Outcome::Nothing && error.is_none(), "{error:?}");
+        assert!(remotes.is_empty(), "{remotes:?}");
+        assert_ne!(tracked(), tip);
+
+        // The first revoked then: it's fetched under the second.
+        let trusts = [GitTrust::new(), GitTrust::new()];
+        let mut found = 0;
+        let (outcome, error) = fetch_in(&work, &trusts, &mut remotes, || {
+            found += 1;
+            trusts[0].revoke();
+        });
+        assert!(outcome == Outcome::Done && error.is_none(), "{error:?}");
+        assert_eq!((found, remotes.len()), (2, 1));
+        assert_eq!(tracked(), tip);
+    }
+}

@@ -23,6 +23,12 @@
 //! other is blaming. A file outside a repository, untracked (in
 //! neither HEAD nor the index) or over 5 MiB has none, and shows nothing.
 //!
+//! Neither reads anything while the window's root isn't trusted
+//! ([`Workbench::root_trusted`]): git there is the folder's own program.
+//! Line blame stays on but shows nothing; untrusting the root stops its
+//! work and takes its annotation away, and the blame annotations' too
+//! ([`trust_changed`]); trusting it looks at the caret again.
+//!
 //! Each editor marked gets a provider of its own; a model split from it
 //! (another tab on its buffer, a diff's working side) copies the
 //! registration, which is removed from the window's other editors and
@@ -59,7 +65,7 @@ use fe_editor::{
     EditorModel,
     decorations::{Decoration, DecorationKind, DecorationProvider, ProviderId, Tint, overlaps},
 };
-use fe_git::{BlameRun, CommitInfo, Repo};
+use fe_git::{BlameRun, CommitInfo, Grant, Repo};
 use fe_gpui::{DiffSide, DiffView, EditorView, HoverContent};
 use fe_host::ProcessHost;
 use gpui::{
@@ -72,7 +78,7 @@ use kiln_shell::PaneView as _;
 
 use super::{
     Workbench,
-    git_commands::{GitCommand, GitOp, Owner, git_remote::git_cli},
+    git_commands::{GitCommand, GitOp, Owner, git_remote::git_cli, git_untrusted},
     git_diff,
 };
 use crate::{Pane, git};
@@ -340,6 +346,32 @@ pub(super) fn set_line_blame(workbench: &mut Workbench, on: bool, cx: &mut Conte
     look(workbench, cx);
 }
 
+/// The window's root trusted, or untrusted: see the module docs.
+pub(super) fn trust_changed(workbench: &mut Workbench, trusted: bool, cx: &mut Context<Workbench>) {
+    if trusted {
+        return look(workbench, cx);
+    }
+    let id = cx.entity_id();
+    stop(id, cx);
+    column::untrusted(id, cx);
+}
+
+/// Stops window `id`'s line blame's work and takes its annotation away,
+/// line blame staying on: the next look marks the active editor again.
+fn stop(id: EntityId, cx: &mut App) {
+    let Some(line) = line(id, cx) else {
+        return;
+    };
+    line.blaming = None;
+    line.rest = None;
+    line.head_check = None;
+    line.recheck = false;
+    line.seen = None;
+    line._marked = None;
+    let marked = line.marked.take();
+    unmark(marked, cx);
+}
+
 /// Takes the annotation off `marked`'s editor, and empties its provider
 /// for any copy of it elsewhere.
 fn unmark(marked: Option<Marked>, cx: &mut App) {
@@ -433,8 +465,12 @@ fn sweep(workbench: &Workbench, id: EntityId, cx: &mut App) {
 /// annotation hides until the caret has rested; on a new version of the
 /// buffer, it's blamed again, after an edit once the edits have rested. A
 /// newly marked editor's buffer blamed before has HEAD read again.
+/// Nothing while the root isn't trusted.
 fn look(workbench: &mut Workbench, cx: &mut Context<Workbench>) {
     let id = cx.entity_id();
+    if !workbench.root_trusted() {
+        return stop(id, cx);
+    }
     let active = workbench.active_editor(cx).cloned();
     let Some(line) = line(id, cx) else {
         return;
@@ -497,7 +533,10 @@ fn look(workbench: &mut Workbench, cx: &mut Context<Workbench>) {
         before.buffer == seen.buffer && before.path == seen.path && before.version != seen.version
     });
     let delay = if edited { EDIT_REST } else { Duration::ZERO };
-    start_blame(id, &editor, delay, cx);
+    let Some(grant) = workbench.git_trust(cx) else {
+        return;
+    };
+    start_blame(id, &editor, delay, grant, cx);
 }
 
 /// Whether a window's line blame is blaming `buffer`'s file `path` at
@@ -563,11 +602,13 @@ fn row_commit(runs: &[BlameRun], row: u32) -> Option<Option<Arc<CommitInfo>>> {
     Some(run.commit.clone())
 }
 
-/// Blames `editor`'s buffer once `delay` is up, as it is then.
+/// Blames `editor`'s buffer once `delay` is up, as it is then, its git
+/// run under `grant`, the root's as it was asked.
 fn start_blame(
     id: EntityId,
     editor: &Entity<EditorView>,
     delay: Duration,
+    grant: Grant,
     cx: &mut Context<Workbench>,
 ) {
     let model = editor.read(cx).model();
@@ -592,7 +633,7 @@ fn start_blame(
         #[cfg(test)]
         let hold = cx.update(|cx| state(cx).hold.take());
         let (head, found) = (cx.background_spawn(async move {
-            let blamed = blame(&at, &text);
+            let blamed = blame(&at, &text, &grant);
             #[cfg(test)]
             if let Some(hold) = hold {
                 hold.await.ok();
@@ -662,8 +703,12 @@ fn landed(
 /// marked editor's file, and blames its buffer again if HEAD moved since
 /// its last blame, or if that found nothing to show (the file may be
 /// tracked by now). The read lands only if the editor is still marked, its
-/// buffer unchanged and no blame is pending.
-fn check_head(_: &mut Workbench, cx: &mut Context<Workbench>) {
+/// buffer unchanged and no blame is pending. Nothing while the root isn't
+/// trusted.
+fn check_head(workbench: &mut Workbench, cx: &mut Context<Workbench>) {
+    if !workbench.root_trusted() {
+        return;
+    }
     let id = cx.entity_id();
     let Some(marked) = line(id, cx).and_then(|line| line.marked.clone()) else {
         return;
@@ -682,15 +727,22 @@ fn check_head(_: &mut Workbench, cx: &mut Context<Workbench>) {
         return;
     };
     let path = seen.path.clone();
-    let read = cx.background_spawn(async move { repo(&path).ok()?.0.head_id() });
+    let Some(grant) = workbench.git_trust(cx) else {
+        return;
+    };
+    let reading = grant.clone();
+    let read = cx.background_spawn(async move { repo(&path, &reading).ok()?.0.head_id() });
     let editor = marked.editor.clone();
     let task = cx.spawn(async move |workbench, cx| {
         let now = read.await;
         if now == head && !found_none {
             return;
         }
-        (workbench.update(cx, |_, cx| {
+        (workbench.update(cx, |workbench, cx| {
             let id = cx.entity_id();
+            let Some(grant) = workbench.git_trust(cx) else {
+                return;
+            };
             let Some(line) = line(id, cx) else {
                 return;
             };
@@ -702,7 +754,7 @@ fn check_head(_: &mut Workbench, cx: &mut Context<Workbench>) {
                 && self::seen(&editor, cx).is_some_and(|now| now.version == seen.version)
                 && !column::blaming(seen.buffer, &seen.path, seen.version, cx)
             {
-                start_blame(id, &editor, Duration::ZERO, cx);
+                start_blame(id, &editor, Duration::ZERO, grant, cx);
             }
         }))
         .ok();
@@ -713,13 +765,14 @@ fn check_head(_: &mut Workbench, cx: &mut Context<Workbench>) {
 }
 
 /// The repository `path` is in, found from the nearest folder of it that
-/// exists, and `path` through symlinks. Runs on the background executor.
-fn repo(path: &Path) -> Result<(Repo, PathBuf), String> {
+/// exists, and `path` through symlinks, its git run only while `grant`
+/// holds. Runs on the background executor.
+fn repo(path: &Path, grant: &Grant) -> Result<(Repo, PathBuf), String> {
     let real = git::resolve(path);
     let Some(folder) = real.ancestors().skip(1).find(|folder| folder.is_dir()) else {
         return Err(no_repo().to_string());
     };
-    match Repo::discover(folder) {
+    match Repo::discover_with(folder, grant) {
         Ok(Some(repo)) => Ok((repo, real)),
         Ok(None) => Err(no_repo().to_string()),
         Err(error) => Err(error.to_string()),
@@ -728,8 +781,8 @@ fn repo(path: &Path) -> Result<(Repo, PathBuf), String> {
 
 /// HEAD's id, and the blame of `text`, `path`'s buffer, or why it has
 /// none. Runs on the background executor.
-fn blame(path: &Path, text: &str) -> (Option<String>, Found) {
-    let (repo, real) = match repo(path) {
+fn blame(path: &Path, text: &str, grant: &Grant) -> (Option<String>, Found) {
+    let (repo, real) = match repo(path, grant) {
         Ok(found) => found,
         Err(answer) => return (None, Err(answer)),
     };
@@ -951,6 +1004,7 @@ fn stands(ask: &Ask, workbench: &Workbench, cx: &mut App) -> bool {
 /// background (a blame kept may be of an older HEAD), and keeps it.
 fn with_blame(
     ask: Ask,
+    grant: Grant,
     window: &mut Window,
     cx: &mut Context<Workbench>,
     then: impl FnOnce(&mut Workbench, Ask, &Found, &mut Window, &mut Context<Workbench>) + 'static,
@@ -958,7 +1012,7 @@ fn with_blame(
     let buffer = ask.editor.read(cx).model().buffer().id();
     let serial = next_serial(cx);
     let (path, text) = (ask.path.clone(), ask.text.clone());
-    let blamed = cx.background_spawn(async move { blame(&path, &text) });
+    let blamed = cx.background_spawn(async move { blame(&path, &text, &grant) });
     cx.spawn_in(window, async move |workbench, cx| {
         let (head, found) = blamed.await;
         (workbench.update_in(cx, |workbench, window, cx| {
@@ -988,6 +1042,9 @@ fn blame_line(
         Ok(ask) => ask,
         Err(answer) => return workbench.fail_git_op(&op, answer.to_string(), cx),
     };
+    let Some(grant) = workbench.git_trust(cx) else {
+        return workbench.fail_git_op(&op, git_untrusted(), cx);
+    };
     let then = move |workbench: &mut Workbench,
                      ask: Ask,
                      found: &Found,
@@ -1006,7 +1063,7 @@ fn blame_line(
         let content = popover(commit.as_deref(), now());
         (ask.editor).update(cx, |editor, cx| editor.show_popover(content, cx));
     };
-    with_blame(ask, window, cx, then);
+    with_blame(ask, grant, window, cx, then);
 }
 
 /// `git.open_line_commit`: the change the commit of `row`, or of the
@@ -1023,9 +1080,12 @@ fn open_line_commit(
         Ok(ask) => ask,
         Err(answer) => return workbench.fail_git_op(&op, answer.to_string(), cx),
     };
+    let Some(grant) = workbench.git_trust(cx) else {
+        return workbench.fail_git_op(&op, git_untrusted(), cx);
+    };
     let (path, text, row) = (ask.path.clone(), ask.text.clone(), ask.row);
     let host = workbench.hosts.process.clone();
-    let read = cx.background_spawn(async move { read_origin(&*host, &path, &text, row) });
+    let read = cx.background_spawn(async move { read_origin(&*host, &path, &text, row, &grant) });
     cx.spawn_in(window, async move |workbench, cx| {
         let read = read.await;
         (workbench.update_in(cx, |workbench, window, cx| {
@@ -1073,15 +1133,16 @@ struct Origin {
 /// texts at the origin's parent (empty if the commit added it) and at the
 /// commit; `None` for a row not committed yet, or a file not in HEAD; or
 /// the answer. The row is matched to HEAD's as [`Repo::blame`] matches
-/// them ([`head_row`]), and HEAD's row is traced, with git run on `host`.
-/// Runs on the background executor.
+/// them ([`head_row`]), and HEAD's row is traced, with git run on `host`
+/// under `grant`. Runs on the background executor.
 fn read_origin(
     host: &dyn ProcessHost,
     path: &Path,
     text: &str,
     row: u32,
+    grant: &Grant,
 ) -> Result<Option<(Origin, Texts)>, String> {
-    let (repo, real) = repo(path)?;
+    let (repo, real) = repo(path, grant)?;
     if text.len() > MAX_BYTES {
         return Err(too_large().to_string());
     }
@@ -1097,7 +1158,7 @@ fn read_origin(
     let Some(row) = head_row(&head, text, row) else {
         return Ok(None);
     };
-    let Some(origin) = blame_row(host, repo.workdir(), &real, row)? else {
+    let Some(origin) = blame_row(host, &repo, &real, row)? else {
         return Ok(None);
     };
     let at = |commit: &str, path: &Path| {
@@ -1183,13 +1244,16 @@ fn rows(data: &[u8]) -> Rows<'_> {
 
 /// The origin of row `row` of `real`'s blob in HEAD, in `workdir`, from
 /// `git blame --porcelain` run on `host`, which follows the row through
-/// renames and rows like it. Blocks until `git` exits.
+/// renames and rows like it; nothing once the grant `repo` was opened with
+/// is revoked. Blocks until `git` exits.
 fn blame_row(
     host: &dyn ProcessHost,
-    workdir: &Path,
+    repo: &Repo,
     real: &Path,
     row: u32,
 ) -> Result<Option<Origin>, String> {
+    repo.check_grant().map_err(|error| error.to_string())?;
+    let workdir = repo.workdir();
     let relative = real.strip_prefix(workdir).unwrap_or(real);
     let lines = format!("{0},{0}", row + 1);
     let args = ["blame", "--porcelain", "-L", &lines, "HEAD", "--"];

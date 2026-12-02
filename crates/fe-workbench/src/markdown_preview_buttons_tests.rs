@@ -21,7 +21,7 @@ use crate::{
     Launch, Pane, Workbench,
     loader::test_support,
     pane::Reveal,
-    tests::open,
+    tests::open_trusted,
     workbench_commands::markdown_preview::{DELAY, MarkdownPreview},
 };
 
@@ -67,7 +67,7 @@ fn open_in<'a>(
         root: Some(root.to_owned()),
         file: None,
     };
-    let (workbench, cx, _) = open(cx, launch);
+    let (workbench, cx, _) = open_trusted(cx, launch);
     (workbench, cx)
 }
 

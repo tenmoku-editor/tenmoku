@@ -361,8 +361,16 @@ fn render(
     let palette = use_settings(cx, parent.path(), theme, settings)?;
     let steps = (surface.steps)(&root);
     FAILED.with(|failed| failed.borrow_mut().take());
+    let git = surface.git;
     let image = capture_with(cx, &root, SCENE_SIZE, surface.open_demo, &palette, {
-        move |_, window, cx| chain(cx.entity(), steps.into(), window)
+        move |workbench, window, cx| {
+            // Git reads nothing in a folder until it's trusted: trusted
+            // once its canonical path is resolved, it's read at once.
+            if git {
+                workbench.set_root_trust(true, cx);
+            }
+            chain(cx.entity(), steps.into(), window)
+        }
     })?;
     if let Some(why) = FAILED.with(|failed| failed.borrow_mut().take()) {
         return Err(format!("{name}: {why}").into());

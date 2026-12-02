@@ -354,6 +354,76 @@ pub(crate) fn open_root<'a>(
     (workbench, cx)
 }
 
+/// A workbench rooted at `root`, its root trusted ([`trust`]), so git
+/// reads it, and starting no language server ([`no_servers`]).
+pub(crate) fn open_trusted_root<'a>(
+    cx: &'a mut TestAppContext,
+    root: &Path,
+) -> (Entity<Workbench>, &'a mut VisualTestContext) {
+    cx.update(no_servers);
+    let (workbench, cx) = open_root(cx, root);
+    trust(&workbench, cx);
+    (workbench, cx)
+}
+
+/// [`open`], its root trusted ([`trust`]), so git reads it, and starting
+/// no language server ([`no_servers`]).
+pub(crate) fn open_trusted(
+    cx: &mut TestAppContext,
+    launch: Launch,
+) -> (Entity<Workbench>, &mut VisualTestContext, usize) {
+    cx.update(no_servers);
+    let (workbench, cx, loaded) = open(cx, launch);
+    trust(&workbench, cx);
+    (workbench, cx, loaded)
+}
+
+/// Has the workbenches opened from now on start no language server, for a
+/// test that [`trust`]s its root and needs none: in a trusted root a `.rs`,
+/// `.py` or `.ts` file would start the real one, whose thread the test
+/// scheduler rejects (it says it's starting even if its launch is refused).
+/// Their user settings file turns `[lsp]` off, and is otherwise empty, as a
+/// test's user config is, and so do the settings they start a manager with
+/// (a file left open from a trusted root once another root replaced it
+/// gets one of its own). Call it before the workbench opens.
+pub(crate) fn no_servers(cx: &mut gpui::App) {
+    static CONFIG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let config = CONFIG.get_or_init(|| {
+        // One for every test process: written whole, then renamed into
+        // place, so another process never reads it half written.
+        let config = std::env::temp_dir().join("fe-workbench-tests-no-servers");
+        std::fs::create_dir_all(&config).unwrap();
+        let settings = config.join(fe_config::paths::SETTINGS_FILE);
+        let text = "[lsp]\nenabled = false\n";
+        if std::fs::read_to_string(&settings).ok().as_deref() != Some(text) {
+            let written = tempfile::NamedTempFile::new_in(&config).unwrap();
+            std::fs::write(written.path(), text).unwrap();
+            written.persist(&settings).unwrap();
+        }
+        config
+    });
+    cx.set_global(crate::open::ConfigDirOverride(Some(config.clone())));
+    let off = fe_config::settings::LspSettings {
+        enabled: false,
+        ..Default::default()
+    };
+    crate::set_lsp_settings(cx, off);
+}
+
+/// Trusts `workbench`'s root, as Trust This Folder does, then [`draw`]s,
+/// so git reads it: nothing git reads or runs in a root until it's
+/// trusted, and every root opens untrusted.
+pub(crate) fn trust(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| trust_root(workbench, cx));
+    draw(cx);
+}
+
+/// What [`trust`] does, for a test with its own app context: trusts the
+/// root, which git then reads once the app runs.
+pub(crate) fn trust_root(workbench: &Entity<Workbench>, cx: &mut gpui::App) {
+    workbench.update(cx, |workbench, cx| workbench.set_root_trust(true, cx));
+}
+
 /// Lets background work land, draws a frame, then lets what it started
 /// land too (the submodules' `super::draw`).
 pub(crate) use fe_test_support::draw;

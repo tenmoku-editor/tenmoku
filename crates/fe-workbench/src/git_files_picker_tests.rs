@@ -10,7 +10,7 @@ use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_gpui::commands::RunCommand;
 use gpui::{Entity, Focusable as _, SharedString, TestAppContext, VisualTestContext};
 
-use crate::{PickerDelegate as _, Workbench, tests::open_root, workbench::Palette};
+use crate::{PickerDelegate as _, Workbench, tests::open_trusted_root, workbench::Palette};
 
 fn git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -82,7 +82,7 @@ fn rows(
 #[gpui::test]
 fn lists_tracked_and_untracked_but_not_ignored(cx: &mut TestAppContext) {
     let dir = repo();
-    let (workbench, cx) = open_root(cx, dir.path());
+    let (workbench, cx) = open_trusted_root(cx, dir.path());
     show_files(&workbench, cx);
     assert_eq!(
         workbench.read_with(cx, |workbench, _| workbench.palette),
@@ -116,7 +116,7 @@ fn lists_tracked_and_untracked_but_not_ignored(cx: &mut TestAppContext) {
 #[gpui::test]
 fn lists_files_under_a_root_inside_the_repo(cx: &mut TestAppContext) {
     let dir = repo();
-    let (workbench, cx) = open_root(cx, &dir.path().join("src"));
+    let (workbench, cx) = open_trusted_root(cx, &dir.path().join("src"));
     show_files(&workbench, cx);
     assert_eq!(rows(&workbench, cx).0, ["tracked.rs"]);
 }
@@ -125,7 +125,7 @@ fn lists_files_under_a_root_inside_the_repo(cx: &mut TestAppContext) {
 fn outside_a_repo_says_so(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.txt"), "a\n").unwrap();
-    let (workbench, cx) = open_root(cx, dir.path());
+    let (workbench, cx) = open_trusted_root(cx, dir.path());
     show_files(&workbench, cx);
     let (labels, status) = rows(&workbench, cx);
     assert_eq!(labels, Vec::<String>::new());
@@ -135,7 +135,7 @@ fn outside_a_repo_says_so(cx: &mut TestAppContext) {
 #[gpui::test]
 fn picking_opens_the_file(cx: &mut TestAppContext) {
     let dir = repo();
-    let (workbench, cx) = open_root(cx, dir.path());
+    let (workbench, cx) = open_trusted_root(cx, dir.path());
     show_files(&workbench, cx);
     let ix = (rows(&workbench, cx).0.iter())
         .position(|label| label == "src/tracked.rs")
@@ -159,7 +159,7 @@ fn picking_opens_the_file(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_refresh_keeps_the_selected_file(cx: &mut TestAppContext) {
     let dir = repo();
-    let (workbench, cx) = open_root(cx, dir.path());
+    let (workbench, cx) = open_trusted_root(cx, dir.path());
     show_files(&workbench, cx);
     let picker = workbench.read_with(cx, |workbench, cx| workbench.git_files_picker(cx).unwrap());
     picker.update(cx, |picker, cx| picker.select(2, cx));
