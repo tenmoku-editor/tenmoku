@@ -58,11 +58,8 @@ added to the scope for this.
   menu_items}` with the `said` field, and notebook.rs's `kernel_*`,
   `any_kernel` and `tests_support` (`all(test, unix)`). No Unix behaviour
   change from the gates, and no `allow(dead_code)`.
-- Pending scope: a local Windows cross-clippy (`--target
-  x86_64-pc-windows-msvc --keep-going`, C compiler, archiver and rc stubbed)
-  leaves one error, `crates/fastedit/tests/location_handoff.rs:36` `SAID`
-  unused. `#[cfg(unix)]` on it makes the whole workspace clean (tried, then
-  reverted).
+- `SAID` in `crates/fastedit/tests/location_handoff.rs`, whose users are
+  `unix` and `linux` only, is gated `unix` (scope widened in revision 3).
 - T2064 F6 fixed: one task polls `gone` before the opening work
   (`opens::serve`). Regression:
   `tests::a_request_cancelled_before_it_is_served_opens_nothing`, which fails
@@ -82,4 +79,3 @@ added to the scope for this.
     `tenmoku-server/tests/pty_service.rs:84`. The F6 test's bare mux pair
     belongs in that consolidation too (like `fe-remote-client`'s
     `remote/open.rs` test `connected`).
-- C1 (draft PR from a `ci/*` branch) is still to do, after the scope widens.

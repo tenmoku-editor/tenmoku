@@ -33,6 +33,7 @@ use kiln::{command::Value, core::layout::LayoutStore};
 const NEON_APP: &str = "ssh://neon/home/me/src/app";
 
 /// What a launch would say of the location if it couldn't open it.
+#[cfg(unix)]
 const SAID: &str = "tenmoku: ssh://neon/home/me/src/app";
 
 fn neon_app() -> ProjectLocation {
