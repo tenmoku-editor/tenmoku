@@ -7,7 +7,10 @@
 //! the close. Pinned tabs stay open through each ([`Pane::is_pinned`]).
 //! File > Close Folder closes them all, pinned ones too, then the folder.
 
-use std::{cell::Cell, path::Path, rc::Rc};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui::{App, Context, Entity, Window};
 use kiln_shell::{
@@ -36,34 +39,33 @@ impl Workbench {
         } else {
             vec![self.pane().clone()]
         };
-        self.close_tabs(panes, false, |_, _, _| {}, window, cx);
+        self.close_tabs(panes, false, None, window, cx);
     }
 
     /// File > Close Folder: closes every tab of every pane, pinned ones
     /// included, asking as Close All Editors does, then leaves the window
     /// with no folder ([`Workbench::close_root`]). A Cancel keeps the
-    /// folder and every tab; so does the root changing while it asks. With
-    /// no folder open it does nothing.
+    /// folder and every tab; so does the root changing before it commits,
+    /// which closes no tab. The tabs and panes are those open when it
+    /// commits, not when it began, so one opened while it waited is asked
+    /// about and closed too. With no folder open it does nothing.
     pub fn close_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root().map(Path::to_owned) else {
             return;
         };
         let panes = self.panes(cx);
-        let then = move |workbench: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            if workbench.root() == Some(root.as_path()) {
-                workbench.close_root(window, cx);
-            }
-        };
-        self.close_tabs(panes, true, then, window, cx);
+        self.close_tabs(panes, true, Some(root), window, cx);
     }
 
     /// Closes the tabs of `panes`, the pinned ones too if `pinned`, once
-    /// they agree, then runs `then`; a Cancel stops both.
+    /// they agree; a Cancel stops it. With a `folder`, it closes every
+    /// tab of every pane open when it commits, if the root is still
+    /// `folder`, then the root ([`Workbench::close_root`]).
     fn close_tabs(
         &mut self,
         panes: Vec<Entity<Pane>>,
         pinned: bool,
-        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        folder: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -74,15 +76,18 @@ impl Workbench {
         );
         let ids: Vec<ItemId> = now.closing.iter().map(|item| item.id()).collect();
         let (live_ids, commit_ids, commit_weak) = (ids.clone(), ids.clone(), weak.clone());
+        let (live_folder, commit_folder) = (folder.clone(), folder.clone());
         let commit_workbench = workbench.clone();
-        // Whichever of the commit and the close now runs it.
-        type Then = Box<dyn FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
-        let then: Rc<Cell<Option<Then>>> = Rc::new(Cell::new(Some(Box::new(then))));
-        let commit_then = then.clone();
         let live: LiveItems = Rc::new(move |cx| {
             let workbench = workbench.upgrade()?;
+            let open = workbench.read(cx).panes(cx);
+            if let Some(folder) = &live_folder {
+                // Every pane and tab now, whatever the request began with.
+                let current = still(&workbench, folder, cx)?;
+                return Some(scope(&current, &open, true, cx));
+            }
             let panes: Vec<_> = weak.iter().filter_map(|pane| pane.upgrade()).collect();
-            let mut items = scope(&panes, &workbench.read(cx).panes(cx), pinned, cx);
+            let mut items = scope(&panes, &open, pinned, cx);
             items.closing.retain(|item| live_ids.contains(&item.id()));
             Some(items)
         });
@@ -90,20 +95,39 @@ impl Workbench {
             let Some(window) = window else {
                 return;
             };
-            for pane in commit_weak.iter().filter_map(|pane| pane.upgrade()) {
+            let (panes, ids) = match (&commit_folder, commit_workbench.upgrade()) {
+                (Some(folder), Some(workbench)) => {
+                    // A root changed meanwhile keeps every tab.
+                    let Some(panes) = still(&workbench, folder, cx) else {
+                        return;
+                    };
+                    let items = scope(&panes, &panes, true, cx).closing;
+                    (panes, items.iter().map(|item| item.id()).collect())
+                }
+                (Some(_), None) => return,
+                (None, _) => (
+                    commit_weak
+                        .iter()
+                        .filter_map(|pane| pane.upgrade())
+                        .collect(),
+                    commit_ids,
+                ),
+            };
+            for pane in panes {
                 pane.update(cx, |pane, cx| {
                     if pinned {
-                        pane.take_ids(&commit_ids, window, cx);
+                        pane.take_ids(&ids, window, cx);
                     } else {
                         // Not a tab pinned while the close was asking,
                         // which the live items left out too.
-                        pane.take_unpinned_ids(&commit_ids, window, cx);
+                        pane.take_unpinned_ids(&ids, window, cx);
                     }
                     cx.notify();
                 });
             }
-            if let Some(then) = commit_then.take() {
-                (commit_workbench.update(cx, |workbench, cx| then(workbench, window, cx))).ok();
+            if commit_folder.is_some() {
+                (commit_workbench.update(cx, |workbench, cx| workbench.close_root(window, cx)))
+                    .ok();
             }
         };
         let request =
@@ -116,14 +140,20 @@ impl Workbench {
                         cx.notify();
                     });
                 }
-                if let Some(then) = then.take() {
-                    then(self, window, cx);
+                if folder.is_some() {
+                    self.close_root(window, cx);
                 }
             }
             Closing::Refused => {}
             Closing::Later(closing) => closing.detach(),
         }
     }
+}
+
+/// The panes open in `workbench`, if its root is still `folder`.
+fn still(workbench: &Entity<Workbench>, folder: &Path, cx: &App) -> Option<Vec<Entity<Pane>>> {
+    let workbench = workbench.read(cx);
+    (workbench.root() == Some(folder)).then(|| workbench.panes(cx))
 }
 
 /// The items of `closing` panes, the pinned ones only if `pinned`, and

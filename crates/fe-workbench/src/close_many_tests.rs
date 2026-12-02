@@ -284,3 +284,55 @@ fn close_all(cx: &mut TestAppContext) {
     let reopened: Vec<_> = tabs(&workbench, cx).into_iter().flat_map(|p| p.0).collect();
     assert_eq!(reopened, ["b.txt"]);
 }
+
+#[gpui::test]
+fn close_folder_closes_a_tab_opened_while_it_asked(cx: &mut TestAppContext) {
+    let (dir, workbench, mut vcx) = opened(cx);
+    let cx = &mut vcx;
+    show(&workbench, "b.txt", cx);
+    change(&workbench, cx);
+    run("workbench.close_folder", cx);
+    assert_eq!(prompt(cx), Some("Discard unsaved changes to b.txt?".into()));
+
+    // A tab and a pane opened while it waits.
+    std::fs::write(dir.path().join("e.txt"), "one\n").unwrap();
+    run("pane.split_right", cx);
+    let pane = active_pane(&workbench, cx);
+    let path = dir.path().join("e.txt");
+    cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(path, window, cx)));
+    draw(cx);
+
+    answer("Discard", cx);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.root().is_none()));
+    let left: Vec<_> = tabs(&workbench, cx).into_iter().flat_map(|p| p.0).collect();
+    assert_eq!(left, Vec::<String>::new());
+}
+
+#[gpui::test]
+fn close_folder_closes_no_tab_when_the_root_changed_while_it_asked(cx: &mut TestAppContext) {
+    let (_dir, workbench, mut vcx) = opened(cx);
+    let cx = &mut vcx;
+    show(&workbench, "b.txt", cx);
+    change(&workbench, cx);
+    run("workbench.close_folder", cx);
+    assert!(prompt(cx).is_some());
+
+    let other = tempfile::tempdir().unwrap();
+    let other = dunce::canonicalize(other.path()).unwrap();
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_root(other.clone(), window, cx)
+        })
+    });
+    draw(cx);
+    let before = tabs(&workbench, cx);
+
+    if prompt(cx).is_some() {
+        answer("Discard", cx);
+    }
+    assert_eq!(
+        workbench.read_with(cx, |workbench, _| workbench.root().map(|p| p.to_owned())),
+        Some(other)
+    );
+    assert_eq!(tabs(&workbench, cx), before);
+}
