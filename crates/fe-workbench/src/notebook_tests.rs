@@ -437,9 +437,11 @@ fn shift_enter_runs_cell_and_advances(cx: &mut TestAppContext) {
     assert_eq!(caret_row(&editor, cx), 4);
 }
 
-const FOUR_CELLS: &str = "# %%\nimport time\norder = []\n\n\
-# %%\norder.append(2)\ntime.sleep(0.5)\n\n\
-# %%\norder.append(3)\ntime.sleep(0.3)\n\n\
+/// Cells 2 and 3 hold until the test creates `release` in the kernel's folder,
+/// so that no load can carry the run past the state the test is waiting to see.
+const FOUR_CELLS: &str = "# %%\nimport os, time\norder = []\n\n\
+# %%\norder.append(2)\nwhile not os.path.exists('release'): time.sleep(0.01)\n\n\
+# %%\norder.append(3)\nwhile not os.path.exists('release'): time.sleep(0.01)\n\n\
 # %%\norder.append(4)\nprint(order)\n";
 
 /// The state item a header shows after Run Cell and Run Below, if any.
@@ -481,6 +483,7 @@ fn run_below_queues_cells_in_order_and_shows_states(cx: &mut TestAppContext) {
         Some("Kernel: busy")
     );
     assert_eq!(state(&editor, rows[3], cx).as_deref(), Some("Queued"));
+    fs::write(f.path.parent().unwrap().join("release"), "").unwrap();
     until(cx, "the last cell's output", |cx| {
         output_lines(&editor, cx) == ["[2, 3, 4]"]
     });
@@ -1050,7 +1053,7 @@ fn kernels_take_the_windows_python_environment(cx: &mut TestAppContext) {
     assert_eq!(output_lines(&editor, cx), ["project"]);
 }
 
-const REVOKED: &str = "# %%\nimport os, time\nprint(os.getcwd(), flush=True)\ntime.sleep(0.5)\n\n\
+const REVOKED: &str = "# %%\nimport os, time\nprint(os.getcwd(), flush=True)\nwhile not os.path.exists('release'): time.sleep(0.01)\n\n\
 # %%\nopen('after.txt', 'w').write('ran')\n";
 
 /// Trust taken back stops the kernel: its waiting cells don't run, the
@@ -1100,6 +1103,8 @@ fn revoking_trust_stops_the_kernel(cx: &mut TestAppContext) {
     until(cx, "the nested headers", |cx| {
         headers(&shown, cx).len() == 2
     });
+    // Let this one finish: its run is waited for below.
+    fs::write(root.join("release"), "").unwrap();
     dispatch("notebook.run_cell", Some(0), cx);
     let cwd = |cx: &mut VisualTestContext| output_lines(&inner, cx).first().cloned();
     until(cx, "the cell's folder", |cx| cwd(cx).is_some());
@@ -1120,6 +1125,8 @@ fn revoking_trust_stops_the_kernel(cx: &mut TestAppContext) {
     // stops its kernel mid-batch, though the link's folder is still
     // trusted through the root.
     decide(&root, true, cx);
+    // The linked file's cell must hold again.
+    fs::remove_file(root.join("release")).unwrap();
     let outside = tempfile::tempdir().unwrap();
     let real = dunce::canonicalize(outside.path()).unwrap();
     decide(&real, true, cx);
