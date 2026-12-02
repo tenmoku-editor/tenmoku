@@ -69,7 +69,14 @@ fn opened(
 
 /// `root` on the ssh host `neon`.
 fn ssh(root: &Path) -> ProjectLocation {
-    ProjectLocation::parse(&format!("ssh://neon{}", root.display())).unwrap()
+    // The path part is POSIX: on Windows `/C:/Users/...`, not `C:\Users\...`.
+    let root = root.to_string_lossy().replace('\\', "/");
+    let root = if root.starts_with('/') {
+        root
+    } else {
+        format!("/{root}")
+    };
+    ProjectLocation::parse(&format!("ssh://neon{root}")).unwrap()
 }
 
 /// The ids of the commands the palette lists, opened where focus is.
