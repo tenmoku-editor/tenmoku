@@ -59,6 +59,9 @@ use crate::event::{
     LspError, LspEvent, ServerId, ServerProgress, ServerStatus, SharedLog, Unavailable,
     WorkProgress, not_open,
 };
+use crate::external::{
+    EXTERNAL_WAIT, ExternalDoc, ExternalFeature, ExternalSource, ExternalSources,
+};
 use crate::identity::{Generation, Identities, IncarnationId, SessionId};
 use crate::launcher::{Flag, LaunchCancel, ServerLauncher, ServerSpec};
 use crate::registry::{
@@ -228,6 +231,9 @@ pub struct LspManager {
     switch: Arc<Flag>,
     /// Shared with the [`KillSwitch`]es.
     threads: Threads,
+    /// Its own external sources, if given them: otherwise the process's
+    /// ([`crate::external::set_default_sources`]).
+    external: Option<Arc<dyn ExternalSources>>,
 }
 
 /// What the host's jdtls bundles reach
@@ -540,7 +546,43 @@ impl LspManager {
             trusted: Arc::new(|_| true),
             switch: Arc::default(),
             threads: Arc::default(),
+            external: None,
         }
+    }
+
+    /// Asks `sources` for completions, hovers and signature help, after
+    /// every server, instead of the process's
+    /// ([`crate::external::set_default_sources`]).
+    pub fn set_external_sources(&mut self, sources: Arc<dyn ExternalSources>) {
+        self.external = Some(sources);
+    }
+
+    /// The external sources of `feature` for open buffer `buffer`, in the
+    /// order they are asked: none for a buffer not open.
+    pub(crate) fn external_sources(
+        &self,
+        buffer: BufferId,
+        feature: ExternalFeature,
+    ) -> Vec<Arc<dyn ExternalSource>> {
+        let Some(sources) = (self.external.clone()).or_else(crate::external::default_sources)
+        else {
+            return Vec::new();
+        };
+        let Some(placed) = self.documents.get(&buffer) else {
+            return Vec::new();
+        };
+        let language = match &placed.kind {
+            Kind::Routed(route) => route.language.as_str(),
+            Kind::On(_) => placed.filtered_as.1.as_str(),
+        };
+        sources.sources(&ExternalDoc { buffer, language }, feature)
+    }
+
+    /// How long an external source's answer to `method` is waited for:
+    /// [`EXTERNAL_WAIT`], or the method's `lsp.timeouts` entry if shorter.
+    pub(crate) fn external_wait(&self, method: &str) -> Duration {
+        let timeout = timeout(method, &self.registry.settings().timeouts);
+        timeout.map_or(EXTERNAL_WAIT, |timeout| timeout.min(EXTERNAL_WAIT))
     }
 
     /// The switch that force-stops every server this manager starts, for a

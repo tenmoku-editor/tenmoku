@@ -16,7 +16,8 @@
 //!   is asked whatever it advertises, as ever). Their contents are joined
 //!   in server order (the lead first), a markdown rule apart, with
 //!   contents equal to an earlier server's dropped; the range is the first
-//!   server's that gives one.
+//!   server's that gives one. External sources ([`crate::external`]) come
+//!   after every server.
 //! - **Failures.** A timeout (3 s by default, `lsp.timeouts.hover`) is no
 //!   hover, as §3.5 says: silently nothing. Other failures are errors,
 //!   which a UI shows as nothing too. A server that fails or times out
@@ -34,8 +35,9 @@ use lsp_types::{
 
 use crate::document::Admitted;
 use crate::event::LspError;
+use crate::external::{ExternalAt, ExternalFeature};
 use crate::manager::LspManager;
-use crate::requests::{Gate, merged};
+use crate::requests::{Gate, merged, within};
 
 /// What a server says about the text at an offset.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,7 +81,7 @@ impl LspManager {
         version: Version,
         offset: usize,
     ) -> impl Future<Output = Result<Option<Hover>, LspError>> + Send + 'static + use<> {
-        let asks = self.ask_each::<HoverRequest, _>(
+        let mut asks = self.ask_each::<HoverRequest, _>(
             buffer,
             version,
             Gate::UnlessLoneLead,
@@ -91,6 +93,16 @@ impl LspManager {
             },
             |_, reply, admitted| reply.result.and_then(|hover| convert(hover, &admitted)),
         );
+        let wait = self.external_wait(<HoverRequest as lsp_types::request::Request>::METHOD);
+        let at = ExternalAt {
+            buffer,
+            version,
+            offset,
+        };
+        for source in self.external_sources(buffer, ExternalFeature::Hover) {
+            let asked = within(source.hover(at), Some(wait), &*self.clock, None);
+            asks.push(asked.map(|hover| Ok(hover.map(Some))).boxed());
+        }
         merged(asks).map(|answer| match answer {
             Ok(parts) => Ok(merge(parts.into_iter().flatten().flatten())),
             Err(LspError::Timeout) => Ok(None),

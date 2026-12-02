@@ -68,9 +68,10 @@ use lsp_types::{
 use crate::document::Admitted;
 use crate::encoding::{PositionEncoding, from_lsp};
 use crate::event::{LspError, ServerId};
+use crate::external::{ExternalAt, ExternalFeature, ExternalItem, ExternalList, ExternalSource};
 use crate::identity::{IncarnationId, SessionId};
 use crate::manager::LspManager;
-use crate::requests::{Gate, merged};
+use crate::requests::{Gate, merged, within};
 
 /// Why completions are asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,13 +124,52 @@ pub struct CompletionItem {
     /// with the same label from another server: for a menu to tell the two
     /// apart by, in the detail.
     pub server_name: Option<String>,
-    /// The server's item, to resolve, and the server, session and
-    /// document it came from: only that session can resolve it.
+    /// The server's item (an external source's, as a server's), to
+    /// resolve, and who offered it: only that session, or that source, can
+    /// resolve it.
     raw: Arc<lsp_types::CompletionItem>,
-    server: ServerId,
-    from: (BufferId, (SessionId, IncarnationId)),
-    /// What resolved edits are decoded against.
-    decoded: Decoded,
+    owner: Owner,
+}
+
+/// Who offered an item.
+#[derive(Clone, Debug, PartialEq)]
+enum Owner {
+    /// A server, with the session and document it came from, and what its
+    /// resolved edits are decoded against.
+    Server {
+        server: ServerId,
+        from: (BufferId, (SessionId, IncarnationId)),
+        decoded: Decoded,
+    },
+    /// An external source ([`crate::external`]), the `order`th asked.
+    External {
+        source: ExternalOwner,
+        item: ExternalItem,
+        order: usize,
+    },
+}
+
+/// An external source, compared by identity.
+#[derive(Clone)]
+struct ExternalOwner(Arc<dyn ExternalSource>);
+
+impl PartialEq for ExternalOwner {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for ExternalOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.name())
+    }
+}
+
+/// Who offered an item, as the merge tells offerers apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Origin {
+    Server(ServerId),
+    External(usize),
 }
 
 /// The text of the request's version and the session's encoding: what an
@@ -161,16 +201,74 @@ impl CompletionItem {
     /// The replace range of an insert/replace main edit, else the edit's
     /// own range.
     fn replace(&self) -> Range<usize> {
-        match &self.raw.text_edit {
-            Some(CompletionTextEdit::InsertAndReplace(edit)) => self.decoded.range(edit.replace),
+        match (&self.raw.text_edit, &self.owner) {
+            (Some(CompletionTextEdit::InsertAndReplace(edit)), Owner::Server { decoded, .. }) => {
+                decoded.range(edit.replace)
+            }
             _ => self.edit.range.clone(),
+        }
+    }
+
+    /// Who offers it.
+    fn origin(&self) -> Origin {
+        match &self.owner {
+            Owner::Server { server, .. } => Origin::Server(*server),
+            Owner::External { order, .. } => Origin::External(*order),
         }
     }
 
     /// The server that offers it.
     #[cfg(test)]
     pub(crate) fn server(&self) -> ServerId {
-        self.server
+        match &self.owner {
+            Owner::Server { server, .. } => *server,
+            Owner::External { .. } => panic!("{} is an external source's", self.label),
+        }
+    }
+
+    /// Whether an external source offers it.
+    pub fn is_external(&self) -> bool {
+        matches!(self.owner, Owner::External { .. })
+    }
+
+    /// An external source's `item`, the `order`th source asked, as one item
+    /// of a merged list.
+    fn external(item: ExternalItem, source: Arc<dyn ExternalSource>, order: usize) -> Self {
+        let raw = lsp_types::CompletionItem {
+            label: item.label.clone(),
+            filter_text: item.filter_text.clone(),
+            insert_text_format: Some(match item.snippet {
+                true => InsertTextFormat::SNIPPET,
+                false => InsertTextFormat::PLAIN_TEXT,
+            }),
+            command: (item.command.clone()).map(|command| lsp_types::Command {
+                title: String::new(),
+                command,
+                arguments: None,
+            }),
+            ..Default::default()
+        };
+        Self {
+            label: item.label.clone(),
+            label_detail: None,
+            label_description: None,
+            kind: item.kind,
+            detail: item.detail.clone(),
+            documentation: item.documentation.clone(),
+            filter_text: item.filter_text.clone(),
+            sort_text: item.sort_text.clone(),
+            edit: item.edit.clone(),
+            snippet: item.snippet,
+            additional_edits: item.additional_edits.clone(),
+            commit_characters: item.commit_characters.clone(),
+            server_name: None,
+            raw: Arc::new(raw),
+            owner: Owner::External {
+                source: ExternalOwner(source),
+                item,
+                order,
+            },
+        }
     }
 
     /// The item's command, to run after it is accepted: as resolved, if it
@@ -236,7 +334,11 @@ impl LspManager {
                 (server, all_commit_characters, !resolves)
             })
             .collect();
-        let names = self.server_names(buffer);
+        let mut names: Vec<(Origin, String)> = (self.server_names(buffer).into_iter())
+            .map(|(server, name)| (Origin::Server(server), name))
+            .collect();
+        let external = self.external_sources(buffer, ExternalFeature::Completion);
+        let wait = self.external_wait(<Completion as lsp_types::request::Request>::METHOD);
         let typed = match &trigger {
             CompletionTrigger::Character(c) => Some(c.clone()),
             _ => None,
@@ -249,6 +351,7 @@ impl LspManager {
                 None,
             ),
         };
+        let external_typed = typed.clone();
         // A typed trigger asks only the servers that list it.
         let provides = move |capabilities: &lsp_types::ServerCapabilities| {
             (capabilities.completion_provider.as_ref()).is_some_and(|provider| {
@@ -257,7 +360,7 @@ impl LspManager {
                 })
             })
         };
-        let asks = self.ask_each::<Completion, _>(
+        let mut asks = self.ask_each::<Completion, _>(
             buffer,
             version,
             Gate::UnlessLoneLead,
@@ -283,6 +386,35 @@ impl LspManager {
                 (list, final_items)
             },
         );
+        // External sources come after every server, in their order.
+        let at = ExternalAt {
+            buffer,
+            version,
+            offset,
+        };
+        for (order, source) in external.into_iter().enumerate() {
+            let listed =
+                (external_typed.as_ref()).is_none_or(|c| source.completion_triggers().contains(c));
+            if !listed {
+                continue;
+            }
+            names.push((Origin::External(order), source.name()));
+            let final_items = !source.resolves_completions();
+            let asked = source.complete(at, external_typed.clone());
+            let ask = within(asked, Some(wait), &*self.clock, None).map(move |list| {
+                Ok(list.map(|list: ExternalList| {
+                    let items = (list.items.into_iter())
+                        .map(|item| CompletionItem::external(item, source.clone(), order))
+                        .collect();
+                    let completions = Completions {
+                        items,
+                        is_incomplete: list.is_incomplete,
+                    };
+                    (Some(completions), final_items)
+                }))
+            });
+            asks.push(ask.boxed());
+        }
         merged(asks).map(move |answer| match answer {
             Ok(parts) => Ok(merge(parts.unwrap_or_default(), &names)),
             Err(LspError::Timeout) => Ok(None),
@@ -299,23 +431,52 @@ impl LspManager {
         &self,
         item: CompletionItem,
     ) -> impl Future<Output = Result<CompletionItem, LspError>> + Send + 'static + use<> {
-        let resolves = self.capabilities(item.server).is_some_and(|capabilities| {
+        let (server, from, decoded) = match &item.owner {
+            Owner::Server {
+                server,
+                from,
+                decoded,
+            } => (*server, *from, decoded.clone()),
+            Owner::External {
+                source,
+                item: offered,
+                order,
+            } => {
+                let (source, order) = (source.0.clone(), *order);
+                // Its items are final: nothing is asked.
+                if !source.resolves_completions() {
+                    return futures::future::ready(Ok(item)).boxed();
+                }
+                let wait = self
+                    .external_wait(<ResolveCompletionItem as lsp_types::request::Request>::METHOD);
+                let resolved = source.resolve(offered.clone());
+                let resolved = within(resolved.map(Some), Some(wait), &*self.clock, None);
+                return async move {
+                    let Some(resolved) = resolved.await else {
+                        return Ok(item);
+                    };
+                    let mut resolved = CompletionItem::external(resolved, source, order);
+                    // The main edit never changes.
+                    resolved.edit = item.edit.clone();
+                    resolved.server_name = item.server_name.clone();
+                    Ok(resolved)
+                }
+                .boxed();
+            }
+        };
+        let resolves = self.capabilities(server).is_some_and(|capabilities| {
             (capabilities.completion_provider)
                 .is_some_and(|provider| provider.resolve_provider == Some(true))
         });
         // Sent only while the session that gave the item has its document
         // open as it was then: data from an old session, or about an
         // earlier opening of the document, means nothing now.
-        let (buffer, identity) = item.from;
+        let (buffer, identity) = from;
         let reply = resolves.then(|| {
-            self.request_if::<ResolveCompletionItem>(
-                item.server,
-                (*item.raw).clone(),
-                move |opened| {
-                    (opened.documents.iter())
-                        .any(|document| document.buffer == buffer && document.identity == identity)
-                },
-            )
+            self.request_if::<ResolveCompletionItem>(server, (*item.raw).clone(), move |opened| {
+                (opened.documents.iter())
+                    .any(|document| document.buffer == buffer && document.identity == identity)
+            })
             .boxed()
         });
         async move {
@@ -334,7 +495,7 @@ impl LspManager {
                         item.detail = resolved.detail.clone();
                     }
                     if let Some(edits) = &resolved.additional_text_edits {
-                        item.additional_edits = item.decoded.edits(edits);
+                        item.additional_edits = decoded.edits(edits);
                     }
                     item.raw = Arc::new(resolved);
                     Ok(item)
@@ -343,6 +504,7 @@ impl LspManager {
                 Err(err) => Err(err),
             }
         }
+        .boxed()
     }
 
     /// Has `item`'s server run its command (`workspace/executeCommand`).
@@ -359,7 +521,15 @@ impl LspManager {
         let Some(command) = item.command() else {
             return async { Ok(()) }.boxed();
         };
-        let listed = self.capabilities(item.server).is_some_and(|capabilities| {
+        let (server, from) = match &item.owner {
+            Owner::Server { server, from, .. } => (*server, *from),
+            Owner::External {
+                source,
+                item: offered,
+                ..
+            } => return source.0.run_command(offered.clone()),
+        };
+        let listed = self.capabilities(server).is_some_and(|capabilities| {
             (capabilities.execute_command_provider.as_ref())
                 .is_some_and(|provider| provider.commands.contains(&command.command))
         });
@@ -374,8 +544,7 @@ impl LspManager {
             );
             return async move { Err(err) }.boxed();
         }
-        self.execute_command(item.server, command, item.from)
-            .boxed()
+        self.execute_command(server, command, from).boxed()
     }
 
     /// The characters that should ask the servers of open buffer `buffer`
@@ -390,6 +559,13 @@ impl LspManager {
                 .and_then(|provider| provider.trigger_characters)
                 .unwrap_or_default();
             for c in listed {
+                if !all.contains(&c) {
+                    all.push(c);
+                }
+            }
+        }
+        for source in self.external_sources(buffer, ExternalFeature::Completion) {
+            for c in source.completion_triggers() {
                 if !all.contains(&c) {
                     all.push(c);
                 }
@@ -417,7 +593,7 @@ const FEATURE: &str = "completion";
 /// `None` if no server gave a list.
 fn merge(
     parts: Vec<(Option<Completions>, bool)>,
-    names: &[(ServerId, String)],
+    names: &[(Origin, String)],
 ) -> Option<Completions> {
     if parts.iter().all(|(list, _)| list.is_none()) {
         return None;
@@ -435,7 +611,7 @@ fn merge(
                 let same = kept.entry(item.label.clone()).or_default();
                 let earlier = (same.iter()).any(|&at| {
                     let other: &CompletionItem = &items[at];
-                    other.server != item.server && equivalent(other, &item)
+                    other.origin() != item.origin() && equivalent(other, &item)
                 });
                 if earlier {
                     continue;
@@ -448,7 +624,7 @@ fn merge(
     name_twins(
         &mut items,
         |item| &item.label,
-        |item| item.server,
+        CompletionItem::origin,
         names,
         |item, name| {
             item.server_name = Some(name);
@@ -480,14 +656,14 @@ fn equivalent(a: &CompletionItem, b: &CompletionItem) -> bool {
 
 /// Gives each entry of `entries` that has a twin (an entry from another
 /// server with the same `key`) its server's name, through `set`.
-pub(crate) fn name_twins<T>(
+pub(crate) fn name_twins<T, S: Copy + PartialEq>(
     entries: &mut [T],
     key: impl Fn(&T) -> &str,
-    server: impl Fn(&T) -> ServerId,
-    names: &[(ServerId, String)],
+    server: impl Fn(&T) -> S,
+    names: &[(S, String)],
     mut set: impl FnMut(&mut T, String),
 ) {
-    let mut servers: std::collections::HashMap<&str, Vec<ServerId>> = Default::default();
+    let mut servers: std::collections::HashMap<&str, Vec<S>> = Default::default();
     for entry in entries.iter() {
         let found = servers.entry(key(entry)).or_default();
         if !found.contains(&server(entry)) {
@@ -569,9 +745,11 @@ fn convert(
                 commit_characters,
                 server_name: None,
                 raw: Arc::new(item),
-                server,
-                from: (at.document.buffer, at.document.identity),
-                decoded: decoded.clone(),
+                owner: Owner::Server {
+                    server,
+                    from: (at.document.buffer, at.document.identity),
+                    decoded: decoded.clone(),
+                },
             }
         })
         .collect();

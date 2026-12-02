@@ -1,0 +1,54 @@
+---
+task_uid: "01m71szpxvwpbmf6e8x3f42dqg"
+task: "T1710"
+rev: 5
+type: "feature"
+complexity: "m"
+criteria:
+  - id: "C1"
+    text: "`language` and `language-handler` exist for completion, resolve, hover and signature help; plugin providers join fe-lsp's merge as trailing add-ons through a non-LSP source trait (crates/fe-lsp/src/external.rs), owned by load generation, with coalescing and limits."
+    required: true
+    manual: false
+  - id: "C2"
+    text: "Edit spans are computed by the HOST: a plugin's completion item carries a replacement choice, and the host derives the range from its own word-at-caret logic; plugin-supplied ranges are accepted only if equal to the host's completion span or an empty range at the caret."
+    required: true
+    manual: false
+  - id: "C3"
+    text: "Without `buffer.write`: an item whose edit is the host's span or an empty range at the caret is kept; one whose edit covers the whole line containing the caret, the word after the caret, or any other range, or that has additional edits, is dropped. A resolved item that widens its edit or gains additional edits falls back to the item as answered. Tests in crates/fe-plugin/tests/language.rs: `language_edit_span_whole_line_dropped_without_write`, `language_edit_word_after_caret_dropped_without_write`, `language_host_span_kept_without_write`, `language_empty_range_at_caret_kept_without_write`, `language_additional_edits_dropped_without_write`, `language_resolve_widening_falls_back`."
+    required: true
+    manual: false
+  - id: "C4"
+    text: "In crates/fe-workbench/src/plugin_language_tests.rs: `plugin_items_merged_after_fake_server_items`, `final_item_deduped_against_equal_one`, `resolve_goes_to_the_plugin`, `reload_drops_follow_ups`."
+    required: true
+    manual: false
+  - id: "C5"
+    text: "Per-request limits are host-capped: item count, item size, in-flight requests per plugin (older ones coalesced)."
+    required: true
+    manual: false
+---
+
+# Language features I: completion, resolve, hover, signature help from plugins (A1, 4.1)
+
+# Language features I: completion, resolve, hover, signature help from plugins (A1, 4.1)
+
+Draft id A1 of the plugins stage 3 plan (docs/decisions/dqsjfernkt-plugins-stage-3.md, section 6). The design is approved by the user (2026-11-09); questions Q1 to Q7 follow the design's proposals.
+
+Section 4.1. Depends on A3 and A5 only to serialise crates/fe-plugin/{wit/world.wit,src/lib.rs}. The design also lists T1645-A6, T1645-A7 and T1645-W1 (fe-lsp add-on routing) as dependencies; those cards are not filed yet. Set EXT_DEPS in the script's header to their handles once filed; the card must not be made ready before then.
+
+Read the design sections named above before starting. Do not widen --scope; if a file outside it is needed, stop and say so.
+
+## Implementation notes
+
+- **WIT** (`crates/fe-plugin/wit/language.wit`). `language` (register/unregister, with `language` + `buffer.read`) is imported by the editor world. `language-handler` is exported only from a new world, `language-editor-extension`, which a plugin is checked against only if it has the `language` capability (`fe_plugin::check_language`, called from plugin_host.rs as `check_jobs` is). Existing plugins keep loading. A completion item carries `text` and a `replace` choice: `word` (the host's span), `caret`, or `range(r)`. WIT doesn't allow a type and a function with the same name, so the design's `hover` and `signature-help` records are named `hover-text` and `signatures`. Only A1's features (completion, hover, signature-help) are in `features`; A2 adds the rest.
+- **Host checks** (`crates/fe-plugin/src/language.rs`, `Languages`). The completion span is computed with fe-editor's `word_completion::word_at`, the menu's own word logic: from the start of the word touching the caret to the caret. Without `buffer.write`, an item is kept only if its edit is that span or empty at the caret, and it has no additional edits. With `buffer.write`, a named range must contain the caret, and additional edits must lie in the text, be in order, and not overlap the main edit. Resolve checks the resolved item again against the span the item was asked with. It then checks the item it would make: the original main edit with the resolved documentation, detail, additional edits, command and data, its edits apart from the main edit and all of it within the size limit. If either check fails, the item stays as answered: the main edit never changes, as in fe-lsp. fe-lsp doesn't ask a source that doesn't resolve its completions to resolve an item; its items are final. A command is kept only if it is one of the plugin's own (`<plugin>.`).
+- **Limits.** Per answer: 2,000 items (the list is cut), 64 KiB per item (the item is dropped), 64 KiB of hover markdown (cut on a char boundary), and 16 signatures. Each commit character and additional edit counts 32 bytes toward the item's 64 KiB beside its text, and a commit character must be exactly one character. A signature with a parameter outside its label is dropped. The plugin's chosen signature stays active where it lands; if it was dropped or out of range, the first kept signature is active with no active parameter (LSP's default). Each limit is logged once per load. Each plugin may register at most 16 providers.
+- **Coalescing** is per (plugin, provider, load, request kind): one call runs at a time, and a newer request replaces the one waiting, which answers nothing. A request takes its place in line (`Languages::queue`) on fe-lsp's thread when fe-lsp asks the source, before its worker thread or the buffer lookup runs, so a request made later always wins. Dropping the source's future cancels its request (a `Cancel` held by the future). fe-lsp drops it when its own wait (100 ms or `lsp.timeouts`, on its clock) runs out, or when the request itself is dropped. A cancelled request leaves the line at once, and isn't handed to the main thread (the bridge lookup takes the cancellation) or to the plugin. The wall-clock deadline for waiting in line and for the main thread is the plugins' call deadline, a backstop behind fe-lsp's.
+- **Ownership at the call.** The load is checked again once the plugin's handle is locked, since another provider's call may hold it. A reply that arrives after its load was withdrawn is dropped. An unload empties the plugin's slots, so requests waiting in its line return at once. A follow-up from an earlier load gets no place in line: its slot is keyed by its own load, so it can't replace a current load's request. `run_command` checks the load again under the plugin's lock too.
+- **Review round 1.** Regression tests for each finding, in fe-plugin's `tests/language.rs`: F1 `language_unload_while_waiting_for_the_plugin_asks_nothing` and `language_reply_dropped_when_unloaded_while_running`; F2 `language_stale_follow_up_leaves_new_load_waiting`; F3 `language_resolved_item_checked_as_assembled`; F5 `language_order_taken_when_queued`; F6 `language_cancelled_or_late_request_never_asked`; F7 `language_empty_collections_count_toward_size`; F8 `language_active_signature_follows_filtering`. In the workbench: F4 in `final_item_deduped_against_equal_one`, and F6's future drop in `dropped_request_never_reaches_the_plugin`.
+- **Owners.** Each item is owned by (plugin, provider, load). A new load (`State::new`), an unload (`withdraw`, `stopped_running`), and a failed call all drop the providers. Follow-ups from an earlier load reach nothing.
+- **fe-lsp** (`external.rs`). The `ExternalSource`/`ExternalSources` traits; process-wide default sources (`set_default_sources`) that a manager can override (`LspManager::set_external_sources`), since managers are built in lsp.rs. Completion now records each item's owner as an enum (`Owner::Server` or `Owner::External`), and `name_twins` is generic over the offerer key. A source's answer is waited for `min(100 ms, lsp.timeouts.<feature>)` on the manager's clock.
+- **Workbench.** `plugin_language.rs` is declared from plugin_host.rs with `#[path]`, so its test ids are `plugin_host::plugin_language::plugin_language_tests::*`. Each call reads the buffer's plugin id, version and text on the main thread through the new `Bridge::plugin_buffer`, then runs on its own thread. The plugin thread runs `Work::Language` calls, and `HostedPlugin::call_language` unloads the plugin on failure, as `call` does (that bookkeeping is now `HostedPlugin::failed`). The C4 tests use the real workbench and its fake rust server with a stand-in `LanguagePlugin`. No test component exports `language-handler`: fe-plugin's guest (`tests/guests/editor`) is outside this card's scope, so the wasm call path in plugin_host.rs runs only in the app.
+- **Reused:** fe-editor's `word_completion::word_at` for the span; fe-lsp's `merged`, `merge`/`equivalent` (dedupe), `first_that_answers` and `within`; the plugin host's `LateHandle` (it now also implements `LanguagePlugin`) and the bridge's `Handoff`.
+- **Existing flake:** `plugin_panel_tests::a_running_plugins_panel_shows_its_view_and_gets_its_events` fails when run beside the other `plugin_` tests, also at the base commit (3 of 3 runs). It passes on its own.
+- **Review round 2.** Ownership and cancellation now reach the guest. `LanguagePlugin::call_language` takes a `Wanted` check (not cancelled, within the deadline, load current) and answers `Ok(None)` for a call withdrawn on the way. `Languages` checks it after taking the language handle. `LateHandle` checks it after locking `HostedPlugin`, behind any other call. The plugin's thread checks it as the call's `Work::Language` turn comes, after any events or calls queued ahead of it, just before the export runs. An item's command takes the same path as `LanguageCall::RunCommand`, which the guest runs as its `run-command`, so `State::bind` takes only the language handle. Tests: fe-plugin `language_withdrawn_in_the_plugins_queue_never_runs` (cancel, deadline and unload while queued in the plugin). Workbench, with the real commands fixture running in the host: `withdrawn_while_waiting_for_the_hosted_plugin_runs_nothing` (the hosted plugin held; cancel, deadline, unload) and `a_call_is_checked_again_on_the_plugins_thread` (a command and a completion, withdrawn as their turn comes on the plugin's thread, never run).
+- **Follow-up: a shared test plugin installer.** `running_tool` in `plugin_language_tests.rs:386` writes an extension, grants it, and loads its manifest into a `Found`. That is the same steps as the installers in `plugin_lsp_tests.rs:372`, `plugin_host_tests.rs:76` with `found` at `:125`, `plugin_diagnostics_tests.rs:266`, `plugin_paint_tests.rs:112`, `plugin_jobs_tests.rs:466`, `plugin_format_tests.rs:169`, `plugin_bindings_tests.rs:167`, `plugin_host_paint_tests.rs:224` and `plugin_panel_realtime_tests.rs:847`. The shared home would be fe-workbench's test support (`src/tests/`), outside this card's scope.

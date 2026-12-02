@@ -13,9 +13,19 @@ world editor-extension {
     import decorations;
     import diagnostics;
     import formatting;
+    import language;
     import lsp;
     import panels;
     import status;
+}
+
+/// An editor plugin with the `language` capability: the editor world, exporting the handler
+/// the host asks for its providers' completions, hovers and signature help. A plugin with the
+/// capability is checked against this world too, so it exports the handler.
+world language-editor-extension {
+    include editor-extension;
+
+    export language-handler;
 }
 
 /// An editor plugin that runs background jobs: the editor world, with kiln's jobs interfaces, as

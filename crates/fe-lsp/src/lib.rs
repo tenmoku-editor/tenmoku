@@ -102,6 +102,7 @@ pub mod document_symbol;
 mod encoding;
 mod event;
 mod execute_command;
+pub mod external;
 mod file_operations;
 pub mod folding_range;
 pub mod formatting;

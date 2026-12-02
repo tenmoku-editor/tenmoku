@@ -1,0 +1,147 @@
+package fastedit:editor@1.1.0;
+
+/// Language features a plugin provides: completion, hover and signature help. A provider is
+/// asked as one more add-on language server of the document, after every server, in plugin id
+/// order; its answers are merged with theirs as an add-on's are. The host asks through
+/// `language-handler`, which a plugin with the `language` capability exports.
+///
+/// Every edit a provider hands over is a write. Without `buffer.write`, a completion item may
+/// replace only the host's completion span (the word before the caret, which the host finds
+/// in the buffer itself) or insert at the caret, and may have no additional edits: any other
+/// item is dropped. A resolved item is checked again; one that fails falls back to the item as
+/// answered.
+///
+/// The host caps each answer: 2,000 completion items, 64 KiB per item, 64 KiB of hover markdown
+/// and 16 signatures; past a cap the answer is cut. At most one call per provider and feature is
+/// under way: a newer request replaces the one waiting behind it. The host waits 100 ms for an
+/// answer, or less if the feature's `lsp.timeouts` entry is shorter, and leaves a late one out;
+/// a call past the plugin's call deadline unloads the plugin, as any call does.
+interface language {
+    use kiln:extension/types@1.1.0.{buffer-id, version, range, error, command-id};
+    use buffer.{text-edit};
+
+    /// What a provider answers.
+    flags features {
+        completion,
+        hover,
+        signature-help,
+    }
+
+    record provider {
+        /// The editor's names of the languages it serves, as a buffer snapshot's `language`.
+        languages: list<string>,
+        features: features,
+        /// Typed, these ask for completions.
+        completion-triggers: list<string>,
+        /// Typed, these ask for signature help.
+        signature-triggers: list<string>,
+        /// False: its completion items are final, never resolved, and may be merged with an
+        /// equal item a server offers.
+        resolves-completions: bool,
+    }
+
+    /// Adds or replaces this plugin's provider `id`. Needs `language` and `buffer.read`.
+    register: func(id: string, provider: provider) -> result<_, error>;
+
+    /// Removes this plugin's provider `id`; `not-found` if it has none.
+    unregister: func(id: string) -> result<_, error>;
+
+    /// Where a request is: a byte offset into a buffer at one version.
+    record at {
+        buffer: buffer-id,
+        version: version,
+        offset: u64,
+    }
+
+    enum completion-kind {
+        text,
+        method,
+        function,
+        field,
+        variable,
+        class,
+        module,
+        property,
+        keyword,
+        snippet,
+        color,
+        file,
+        folder,
+        constant,
+    }
+
+    /// What an item's text replaces. The host derives the range itself.
+    variant replace {
+        /// The host's completion span: the word before the caret.
+        word,
+        /// Nothing: the text goes in at the caret.
+        caret,
+        /// This range of the request's version. Without `buffer.write` it has to be the
+        /// host's completion span or empty at the caret, or the item is dropped.
+        range(range),
+    }
+
+    record completion-item {
+        label: string,
+        kind: completion-kind,
+        detail: option<string>,
+        /// Markdown, rendered as a server's is.
+        documentation: option<string>,
+        filter-text: option<string>,
+        sort-text: option<string>,
+        /// What accepting it inserts, over what `replace` says.
+        text: string,
+        replace: replace,
+        /// Edits elsewhere, such as an import. Each needs `buffer.write`.
+        additional-edits: list<text-edit>,
+        /// Whether `text` is a snippet, with tabstops and placeholders.
+        snippet: bool,
+        commit-characters: list<string>,
+        /// One of the plugin's own commands, run after the item is accepted.
+        command: option<command-id>,
+        /// Opaque to the host; handed back on resolve.
+        data: option<string>,
+    }
+
+    record completion-list {
+        /// Typing more should ask again.
+        incomplete: bool,
+        items: list<completion-item>,
+    }
+
+    record hover-text {
+        markdown: string,
+        range: option<range>,
+    }
+
+    record signature {
+        label: string,
+        documentation: option<string>,
+        /// Each parameter's byte range in `label`.
+        parameters: list<range>,
+    }
+
+    record signatures {
+        signatures: list<signature>,
+        active-signature: u32,
+        active-parameter: option<u32>,
+    }
+}
+
+/// Exported by a plugin with the `language` capability; every function is interactive tier.
+/// `provider` names one the plugin registered.
+interface language-handler {
+    use kiln:extension/types@1.1.0.{error};
+    use language.{at, completion-list, completion-item, hover-text, signatures};
+
+    /// The items `provider` offers at `at`; `trigger` is the character typed, if one asked.
+    complete: func(provider: string, at: at, trigger: option<string>) -> result<completion-list, error>;
+
+    /// `item`, one `provider` offered, with its documentation, detail and additional edits.
+    resolve-completion: func(provider: string, item: completion-item) -> result<completion-item, error>;
+
+    hover: func(provider: string, at: at) -> result<option<hover-text>, error>;
+
+    /// `trigger` is the character typed, if one asked.
+    signature-help: func(provider: string, at: at, trigger: option<string>) -> result<option<signatures>, error>;
+}

@@ -123,6 +123,26 @@ impl Bridge {
         })
     }
 
+    /// Open buffer `buffer` as plugins know it, if it is still at
+    /// `version`: its id and plugin version, and its text. Read on the main
+    /// thread, waited for until `deadline` or until `cancelled` ([`Handoff`]).
+    pub(crate) fn plugin_buffer(
+        &self,
+        buffer: BufferId,
+        version: Version,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<(u64, u64, fe_buffer::Text)> {
+        let found = self.on_main_unless(deadline, Some(cancelled), move |_, cx| {
+            let (id, plugin_version, editor) = (open_editors(cx).into_iter())
+                .find(|(.., editor)| editor.read(cx).model().buffer().id() == buffer)?;
+            let model = editor.read(cx).model();
+            let now = model.buffer();
+            (now.version() == version).then(|| (id, plugin_version, now.text().clone()))
+        });
+        found.ok().flatten()
+    }
+
     /// Runs `job` on the main thread and waits for what it returns, until
     /// `deadline` ([`Handoff`]).
     #[cfg(test)]

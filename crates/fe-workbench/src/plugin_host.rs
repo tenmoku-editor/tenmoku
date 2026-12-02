@@ -80,6 +80,7 @@ use fe_command::{
     CommandId, CommandMeta, ContextPredicate, DispatchError, Invocation, Value,
     capability::Capability,
 };
+use fe_plugin::fastedit::editor::language;
 use fe_plugin::net::FeNet;
 use fe_plugin::panels::RunTicket;
 use futures::{
@@ -1724,6 +1725,8 @@ fn withdraw(id: &str, host: &mut PluginHost) -> Option<Loaded> {
     // A request waiting on a language server is dropped now: the plugin's
     // mutex is held by the call that waits, so shutdown can't do it first.
     lsp_requests().unload(id);
+    // Its language providers go, and their items' follow-ups reach nothing.
+    languages().unload(id);
     Some(loaded)
 }
 
@@ -1790,6 +1793,8 @@ fn start_load(id: &str, cx: &mut App) {
             roots: cx.global::<PluginHost>().workspace.clone(),
         });
         crate::plugin_bridge::serve(jobs, &commands, cx);
+        let wait = cx.global::<PluginHost>().limits.call_deadline;
+        plugin_language::install(languages(), &bridge, wait);
         let host = cx.global_mut::<PluginHost>();
         host.commands = Some(commands);
         host.bridge = Some(bridge);
@@ -2399,12 +2404,16 @@ impl LoadContext {
         let bound = LateHandle::default();
         let formatters = formatting.state(id, grants, &self.commands);
         formatters.bind(bound.handle());
+        // So are its language providers.
+        let language = fe_plugin::language::State::new(id, grants, languages());
+        language.bind(Arc::new(Mutex::new(bound.clone())));
         let host = fe_plugin::HostState {
             kiln,
             editor: fe_plugin::editor::State::new(id, grants, &limits, buffers),
             decorations: self.paint.decorations(id, grants, shown),
             diagnostics: self.paint.diagnostics(id, grants, checked),
             formatting: formatters,
+            language,
             status: self.paint.status(id, grants),
             panels: {
                 let declared: Vec<String> = (artifact.manifest.panels.iter())
@@ -2476,6 +2485,7 @@ impl LoadContext {
             // panels' views and events too, kept for every load by id.
             self.paint.forget(id);
             formatting.forget(id);
+            languages().unload(id);
             plugin_panel::views().unload(id);
             plugin_panel::events().unload(id);
             failed(error.to_string())
@@ -2558,6 +2568,7 @@ impl LoadContext {
                     .map(|load| fe_plugin::diagnostics::State::worker(load, versions()))
                     .unwrap_or_default(),
                 formatting: fe_plugin::formatting::State::default(),
+                language: fe_plugin::language::State::default(),
                 // A job may fill the load's panels as it works.
                 panels: (shared.panels.as_ref())
                     .map(fe_plugin::panels::State::worker)
@@ -2603,6 +2614,13 @@ struct LoadShared {
 }
 
 /// Every plugin's waiting language-server requests, which the plugins' lsp slices share.
+pub(crate) fn languages() -> &'static fe_plugin::language::Languages {
+    static LANGUAGES: OnceLock<fe_plugin::language::Languages> = OnceLock::new();
+    LANGUAGES.get_or_init(|| {
+        fe_plugin::language::Languages::new(|plugin, message| log::warn!("{plugin}: {message}"))
+    })
+}
+
 pub(crate) fn lsp_requests() -> &'static fe_plugin::lsp::LspRequests {
     static REQUESTS: OnceLock<fe_plugin::lsp::LspRequests> = OnceLock::new();
     REQUESTS.get_or_init(fe_plugin::lsp::LspRequests::new)
@@ -3077,6 +3095,18 @@ pub(crate) enum Work {
     /// Its panels' events wait for delivery to `on-event`
     /// ([`plugin_panel::events`]).
     Panels,
+    /// A call into its `language-handler`, or of an item's command, whose
+    /// reply goes back on the channel it carries: none if it is no longer
+    /// wanted when its turn comes.
+    Language(Box<LanguageWork>),
+}
+
+/// A [`Work::Language`]: the call, whether it is still wanted, and where its
+/// reply goes.
+pub(crate) struct LanguageWork {
+    call: fe_plugin::language::LanguageCall,
+    wanted: fe_plugin::language::Wanted,
+    reply: SyncSender<Result<Option<fe_plugin::language::LanguageReply>, Diagnostic>>,
 }
 
 impl HostedPlugin {
@@ -3161,6 +3191,12 @@ impl HostedPlugin {
         if runs_jobs {
             fe_plugin::check_jobs(&pre).map_err(unlinked)?;
         }
+        // A plugin with the `language` capability exports its handler: a
+        // plugin without it needn't, so existing plugins keep loading.
+        let runs_language = world >= World::V1_1 && grants.allows(&Capability::Language);
+        if runs_language {
+            fe_plugin::check_language(&pre).map_err(unlinked)?;
+        }
         if cancel.load(Ordering::Acquire) {
             return Err(cancelled());
         }
@@ -3196,6 +3232,7 @@ impl HostedPlugin {
         let guest = Guest {
             id: id.to_owned(),
             world,
+            runs_language,
             limits,
             store: Store::new(engine.engine(), data),
             record,
@@ -3285,23 +3322,58 @@ impl HostedPlugin {
                 message: tr!("workbench-extensions-plugin-thread-stopped").into(),
             })
         });
-        replied.map_err(|diagnostic| {
-            log::warn!("{diagnostic}");
-            // Its jobs go with it.
-            if let Some(jobs) = &self.jobs {
-                jobs.detach();
-            }
-            // The host is told whoever called, a command or a formatter, and
-            // even once the caller stopped waiting: it stops the load.
-            self.inbox.stop(diagnostic.clone());
-            self.unwake_panels();
-            self.channel = None;
-            if let Some(thread) = self.thread.take() {
-                drop(thread.join());
-            }
-            self.state = kiln_plugin::runner::PluginState::Unloaded(diagnostic.clone());
-            CallError::Failed(diagnostic)
-        })
+        replied.map_err(|diagnostic| self.failed(diagnostic))
+    }
+
+    /// Runs `call` on the plugin's `language-handler` (or its command), on
+    /// its thread, unless `wanted` no longer holds when its turn comes there:
+    /// then `None`. One that fails unloads it, as [`Self::call`] does.
+    fn call_language(
+        &mut self,
+        call: fe_plugin::language::LanguageCall,
+        wanted: &fe_plugin::language::Wanted,
+    ) -> Result<Option<fe_plugin::language::LanguageReply>, CallError> {
+        let Some(channel) = &self.channel else {
+            return Err(CallError::Unloaded);
+        };
+        let (reply, replies) = mpsc::sync_channel(1);
+        let work = LanguageWork {
+            call,
+            wanted: wanted.clone(),
+            reply,
+        };
+        let replied = match channel.calls.send(Work::Language(Box::new(work))) {
+            Ok(()) => replies.recv().ok(),
+            Err(_) => None,
+        };
+        let replied = replied.unwrap_or_else(|| {
+            Err(Diagnostic {
+                plugin: self.id.clone(),
+                reason: Reason::Trap,
+                message: tr!("workbench-extensions-plugin-thread-stopped").into(),
+            })
+        });
+        replied.map_err(|diagnostic| self.failed(diagnostic))
+    }
+
+    /// Unloads the plugin, whose call failed for `diagnostic`.
+    fn failed(&mut self, diagnostic: Diagnostic) -> CallError {
+        log::warn!("{diagnostic}");
+        // Its jobs go with it.
+        if let Some(jobs) = &self.jobs {
+            jobs.detach();
+        }
+        // The host is told whoever called, a command, a formatter or a
+        // language provider, and even once the caller stopped waiting: it
+        // stops the load.
+        self.inbox.stop(diagnostic.clone());
+        self.unwake_panels();
+        self.channel = None;
+        if let Some(thread) = self.thread.take() {
+            drop(thread.join());
+        }
+        self.state = kiln_plugin::runner::PluginState::Unloaded(diagnostic.clone());
+        CallError::Failed(diagnostic)
     }
 
     /// Calls the plugin's `shutdown` and stops its thread; later calls run
@@ -3346,6 +3418,30 @@ impl LateHandle {
     }
 }
 
+impl fe_plugin::language::LanguagePlugin for LateHandle {
+    fn call_language(
+        &mut self,
+        call: fe_plugin::language::LanguageCall,
+        wanted: &fe_plugin::language::Wanted,
+    ) -> Result<Option<fe_plugin::language::LanguageReply>, CallError> {
+        match self.0.get().map(Weak::upgrade) {
+            Some(Some(plugin)) => {
+                let mut plugin = lock(&plugin);
+                // It may have waited for the plugin behind another call.
+                if !wanted() {
+                    return Ok(None);
+                }
+                plugin.call_language(call, wanted)
+            }
+            Some(None) => Err(CallError::Unloaded),
+            // Asked while its `init` runs: a failure of the one request.
+            None => Ok(Some(call.refused(bindings::Error::Failed(
+                tr!("workbench-extensions-plugin-still-loading").into(),
+            )))),
+        }
+    }
+}
+
 impl CallPlugin for LateHandle {
     fn call(&mut self, call: Call) -> Result<Reply, CallError> {
         match self.0.get().map(Weak::upgrade) {
@@ -3371,7 +3467,7 @@ impl Drop for HostedPlugin {
 /// notes that the store entered an import, for a worker's slice.
 fn linker(engine: &PluginEngine, runs_jobs: bool) -> wasmtime::Result<Linker<Data>> {
     use fe_plugin::fastedit::editor::{
-        buffer, decorations, diagnostics, formatting, lsp, panels, status,
+        buffer, decorations, diagnostics, formatting, language, lsp, panels, status,
     };
     let mut linker = Linker::<Data>::new(engine.engine());
     wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
@@ -3394,6 +3490,7 @@ fn linker(engine: &PluginEngine, runs_jobs: bool) -> wasmtime::Result<Linker<Dat
     })?;
     diagnostics::add_to_linker::<_, HasSelf<fe_plugin::HostState>>(&mut linker, imported)?;
     formatting::add_to_linker::<_, HasSelf<fe_plugin::HostState>>(&mut linker, imported)?;
+    language::add_to_linker::<_, HasSelf<fe_plugin::HostState>>(&mut linker, imported)?;
     lsp::add_to_linker::<_, HasSelf<fe_plugin::HostState>>(&mut linker, imported)?;
     // The panels the docks draw, which a panel polls: nothing to repaint.
     panels::add_to_linker::<_, HasSelf<fe_plugin::HostState>>(&mut linker, imported)?;
@@ -3514,7 +3611,21 @@ struct Exports {
     /// `fastedit:editor/panel-handler`'s, for a plugin that exports it: a
     /// plugin that shows no panels needn't.
     on_event: Option<TypedFunc<(String, WirePanelEvent), ()>>,
+    /// `fastedit:editor/language-handler`'s, with the `language` capability.
+    language: Option<LanguageExports>,
 }
+
+/// `fastedit:editor/language-handler`'s exports.
+struct LanguageExports {
+    complete: LanguageFunc<(String, language::At, Option<String>), language::CompletionList>,
+    resolve: LanguageFunc<(String, language::CompletionItem), language::CompletionItem>,
+    hover: LanguageFunc<(String, language::At), Option<language::HoverText>>,
+    signature_help:
+        LanguageFunc<(String, language::At, Option<String>), Option<language::Signatures>>,
+}
+
+/// A `language-handler` export taking `P` and answering `R` or an error.
+type LanguageFunc<P, R> = TypedFunc<P, (Result<R, bindings::Error>,)>;
 
 /// `fastedit:editor/panel-handler`'s `panel-event`, as the plugin is handed
 /// it: [`PanelEvent`] in the WIT's shape.
@@ -3586,6 +3697,7 @@ impl Exports {
         instance: &Instance,
         world: World,
         runs_jobs: bool,
+        runs_language: bool,
     ) -> wasmtime::Result<Self> {
         let mut export = |interface: &str, name: &str| {
             instance
@@ -3606,6 +3718,18 @@ impl Exports {
         let handle_events = export(&world.interface("event-handler"), "handle-events")?;
         let job_finished = match runs_jobs {
             true => Some(export(&world.interface("job-handler"), "job-finished")?),
+            false => None,
+        };
+        let language = match runs_language {
+            true => {
+                let handler = fe_plugin_interface("language-handler");
+                Some([
+                    export(&handler, "complete")?,
+                    export(&handler, "resolve-completion")?,
+                    export(&handler, "hover")?,
+                    export(&handler, "signature-help")?,
+                ])
+            }
             false => None,
         };
         // Optional: looked up, not required.
@@ -3629,6 +3753,15 @@ impl Exports {
             job_finished: job_finished
                 .map(|at| instance.get_typed_func(&mut *store, at))
                 .transpose()?,
+            language: match language {
+                Some([complete, resolve, hover, signature_help]) => Some(LanguageExports {
+                    complete: instance.get_typed_func(&mut *store, complete)?,
+                    resolve: instance.get_typed_func(&mut *store, resolve)?,
+                    hover: instance.get_typed_func(&mut *store, hover)?,
+                    signature_help: instance.get_typed_func(&mut *store, signature_help)?,
+                }),
+                None => None,
+            },
         })
     }
 }
@@ -3655,6 +3788,8 @@ struct Guest {
     id: String,
     /// The world it runs against.
     world: World,
+    /// Whether it has the `language` capability, so exports `language-handler`.
+    runs_language: bool,
     limits: Limits,
     store: Store<Data>,
     record: Record,
@@ -3702,12 +3837,33 @@ impl Guest {
                     Err(_) => break,
                 },
             };
-            if let Work::Call(call, ticket) = work {
-                let reply = self.call(&exports, call, ticket);
-                let failed = reply.is_err();
-                if replies.send(reply).is_err() || failed {
-                    return;
+            match work {
+                Work::Call(call, ticket) => {
+                    let reply = self.call(&exports, call, ticket);
+                    let failed = reply.is_err();
+                    if replies.send(reply).is_err() || failed {
+                        return;
+                    }
                 }
+                Work::Language(work) => {
+                    let LanguageWork {
+                        call,
+                        wanted,
+                        reply,
+                    } = *work;
+                    // Its turn may have come after other calls and events: it
+                    // runs only if it is still wanted now.
+                    let replied = match wanted() {
+                        true => self.call_language(&exports, call).map(Some),
+                        false => Ok(None),
+                    };
+                    let failed = replied.is_err();
+                    drop(reply.send(replied));
+                    if failed {
+                        return;
+                    }
+                }
+                Work::Events | Work::Jobs | Work::Panels => {}
             }
             if self.deliver_jobs(&exports).is_err() {
                 return;
@@ -3776,6 +3932,57 @@ impl Guest {
         replied
     }
 
+    /// Runs `call` on the plugin's `language-handler`. A plugin without
+    /// one is answered `unimplemented`, and stays loaded.
+    fn call_language(
+        &mut self,
+        exports: &Exports,
+        call: fe_plugin::language::LanguageCall,
+    ) -> Result<fe_plugin::language::LanguageReply, Diagnostic> {
+        use fe_plugin::language::{LanguageCall, LanguageReply};
+        if let LanguageCall::RunCommand { id } = call {
+            let call = Call::RunCommand {
+                id,
+                args: "{}".to_owned(),
+            };
+            return match self.call(exports, call, None)? {
+                Reply::RunCommand(ran) => Ok(LanguageReply::RunCommand(ran)),
+                other => unreachable!("a command answered {other:?}"),
+            };
+        }
+        let Some(language) = &exports.language else {
+            let handler = fe_plugin_interface("language-handler");
+            return Ok(call.refused(bindings::Error::Unimplemented(handler)));
+        };
+        self.guarded(async |store| match call {
+            LanguageCall::Complete {
+                provider,
+                at,
+                trigger,
+            } => (language.complete)
+                .call_async(store, (provider, at, trigger))
+                .await
+                .map(|(answer,)| LanguageReply::Complete(answer)),
+            LanguageCall::Resolve { provider, item } => (language.resolve)
+                .call_async(store, (provider, *item))
+                .await
+                .map(|(answer,)| LanguageReply::Resolve(answer.map(Box::new))),
+            LanguageCall::Hover { provider, at } => (language.hover)
+                .call_async(store, (provider, at))
+                .await
+                .map(|(answer,)| LanguageReply::Hover(answer)),
+            LanguageCall::SignatureHelp {
+                provider,
+                at,
+                trigger,
+            } => (language.signature_help)
+                .call_async(store, (provider, at, trigger))
+                .await
+                .map(|(answer,)| LanguageReply::SignatureHelp(answer)),
+            LanguageCall::RunCommand { .. } => unreachable!("run above"),
+        })
+    }
+
     /// Delivers the events waiting in the inbox, one per call, until none
     /// waits or a call is handed in. One whose call fails unloads the
     /// plugin, the host told why.
@@ -3791,8 +3998,8 @@ impl Guest {
             #[cfg(test)]
             inbox.delivered(event);
             match calls.try_recv() {
-                Ok(Work::Call(call, ticket)) => {
-                    return Delivered::Until(Work::Call(call, ticket));
+                Ok(work @ (Work::Call(..) | Work::Language(..))) => {
+                    return Delivered::Until(work);
                 }
                 Ok(Work::Events | Work::Jobs | Work::Panels) | Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return Delivered::Closed,
@@ -3890,10 +4097,16 @@ impl Guest {
             .guarded(async |store| pre.instantiate_async(store).await)
             .map_err(LoadError::Unloaded)?;
         let runs_jobs = self.store.data().jobs.is_some();
-        let exports =
-            Exports::new(&mut self.store, &instance, self.world, runs_jobs).map_err(|error| {
-                LoadError::Unloaded(self.diagnosis(Reason::Protocol, format!("{error:?}")))
-            })?;
+        let exports = Exports::new(
+            &mut self.store,
+            &instance,
+            self.world,
+            runs_jobs,
+            self.runs_language,
+        )
+        .map_err(|error| {
+            LoadError::Unloaded(self.diagnosis(Reason::Protocol, format!("{error:?}")))
+        })?;
         if let Some(cancelled) = cancelled(self) {
             return Err(cancelled);
         }
@@ -4345,3 +4558,6 @@ mod programs_tests {
         assert!(std::env::split_paths(&system).any(|entry| entry == dir));
     }
 }
+
+#[path = "plugin_language.rs"]
+mod plugin_language;

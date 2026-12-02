@@ -9,20 +9,23 @@
 //! `Host` impls its slices hold.
 //!
 //! A plugin with the `jobs` capability is checked against [`jobs_world`] instead: the editor
-//! world with kiln's jobs interfaces, its job handlers exported.
+//! world with kiln's jobs interfaces, its job handlers exported. One with the `language`
+//! capability is checked against [`language_world`] too, which exports `language-handler`.
 //!
 //! As kiln does, it keeps one generated world per supported API minor: each released minor's
 //! frozen in `wit/released/<minor>/` beside kiln's, its world in a module of its own ([`v1_0`])
 //! over the current types. [`check`] checks a component against the world of the minor it needs.
 //!
 //! [`HostState`] wraps that state with one `State` per editor slice, each defined in its module
-//! (`editor`, `decorations`, `diagnostics`, `formatting`, `lsp`, `panels`, `status`) beside its `Host` impl. A slice whose card has not landed
+//! (`editor`, `decorations`, `diagnostics`, `formatting`, `language`, `lsp`, `panels`,
+//! `status`) beside its `Host` impl. A slice whose card has not landed
 //! answers every call with [`kiln_plugin::bindings::unimplemented`].
 
 pub mod decorations;
 pub mod diagnostics;
 pub mod editor;
 pub mod formatting;
+pub mod language;
 pub mod lsp;
 pub mod net;
 pub mod panels;
@@ -81,6 +84,27 @@ pub mod jobs_world {
     });
 }
 
+/// The `language-editor-extension` world of `wit/`: the current editor world exporting
+/// `language-handler`, which a plugin with the `language` capability is checked against
+/// ([`check_language`]). Its types are the current world's.
+pub mod language_world {
+    wasmtime::component::bindgen!({
+        world: "fastedit:editor/language-editor-extension",
+        path: ["../../kiln/crates/kiln-plugin/wit", "wit"],
+        with: {
+            "kiln:extension": kiln_plugin::bindings::kiln::extension,
+            "fastedit:editor": crate::fastedit::editor,
+        },
+    });
+}
+
+/// Checks that `pre`'s component, a plugin with the `language` capability, has every export the
+/// language editor world asks for, typed as it types them: those of [`check`]'s current world,
+/// and `language-handler`. Only the current minor has it.
+pub fn check_language<T: 'static>(pre: &InstancePre<T>) -> wasmtime::Result<()> {
+    language_world::LanguageEditorExtensionPre::new(pre.clone()).map(drop)
+}
+
 /// Checks that `pre`'s component, a plugin with the `jobs` capability, has every export the
 /// jobs editor world asks for, typed as it types them: those of [`check`]'s current world, and
 /// the jobs handlers. Only the current minor has jobs.
@@ -106,6 +130,7 @@ pub struct HostState {
     pub decorations: decorations::State,
     pub diagnostics: diagnostics::State,
     pub formatting: formatting::State,
+    pub language: language::State,
     pub lsp: lsp::State,
     pub panels: panels::State,
     pub status: status::State,
@@ -118,6 +143,7 @@ pub fn add_to_linker(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     fastedit::editor::decorations::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)?;
     fastedit::editor::diagnostics::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)?;
     fastedit::editor::formatting::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)?;
+    fastedit::editor::language::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)?;
     fastedit::editor::lsp::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)?;
     fastedit::editor::panels::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)?;
     fastedit::editor::status::add_to_linker::<_, HasSelf<HostState>>(linker, |state| state)

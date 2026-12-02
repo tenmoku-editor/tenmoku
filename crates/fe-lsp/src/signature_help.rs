@@ -13,7 +13,8 @@
 //! - **Servers.** First-that-answers (§5): see
 //!   [`signature_help`](LspManager::signature_help). Trigger and retrigger
 //!   characters are each server's, and a typed one asks only the servers
-//!   listing it.
+//!   listing it. External sources ([`crate::external`]) are asked after
+//!   every server, so one is used only when no server has help.
 //! - **Failures.** A timeout (`lsp.timeouts.signature_help`, 3 s) is no help. Other
 //!   failures are errors, if no other server has help.
 
@@ -32,8 +33,9 @@ use lsp_types::{
 use crate::document::Admitted;
 use crate::encoding::to_lsp;
 use crate::event::LspError;
+use crate::external::{ExternalAt, ExternalFeature};
 use crate::manager::LspManager;
-use crate::requests::{Rank, first_that_answers};
+use crate::requests::{Rank, first_that_answers, within};
 
 /// Why signature help is asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,7 +181,28 @@ impl LspManager {
                 })
                 .boxed()
         });
-        let asks = asks.into_iter().map(|(_, ask)| ask).collect();
+        let mut asks: Vec<_> = asks.into_iter().map(|(_, ask)| ask).collect();
+        let wait =
+            self.external_wait(<SignatureHelpRequest as lsp_types::request::Request>::METHOD);
+        let at = ExternalAt {
+            buffer,
+            version,
+            offset,
+        };
+        for source in self.external_sources(buffer, ExternalFeature::SignatureHelp) {
+            let typed = typed.map(String::from);
+            let listed = (typed.as_ref()).is_none_or(|c| source.signature_triggers().contains(c));
+            if !listed {
+                continue;
+            }
+            let asked = within(
+                source.signature_help(at, typed),
+                Some(wait),
+                &*self.clock,
+                None,
+            );
+            asks.push(asked.map(Ok).boxed());
+        }
         first_that_answers(asks, |answer| match answer {
             Ok(Some(_)) => Rank::Taken,
             Ok(None) => Rank::Empty,
@@ -211,6 +234,14 @@ impl LspManager {
                     if !all.contains(&c) {
                         all.push(c);
                     }
+                }
+            }
+        }
+        for source in self.external_sources(buffer, ExternalFeature::SignatureHelp) {
+            let (all, _) = found.get_or_insert_default();
+            for c in (source.signature_triggers().iter()).filter_map(|s| s.chars().next()) {
+                if !all.contains(&c) {
+                    all.push(c);
                 }
             }
         }
