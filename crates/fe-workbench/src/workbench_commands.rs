@@ -1330,6 +1330,13 @@ impl Workbench {
         self.install_extension(cx.window, cx.cx);
     }
 
+    /// Extensions: Install Plugin from Registry…
+    #[command(id = "workbench.install_plugin_from_registry")]
+    fn install_plugin_from_registry_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.pick_registry_plugin(cx.window, cx.cx);
+    }
+
     /// Extensions: Install Folder for Development…
     #[command(id = "workbench.link_extension_folder")]
     fn link_extension_folder_command(&mut self, cx: &mut Cx<Self>) {

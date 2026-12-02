@@ -195,6 +195,35 @@ pub fn verified_entry(
     cached_serial: Option<u64>,
     id: &str,
 ) -> Result<(PluginEntry, u64), Refused> {
+    let index = verified_index(index, signature, public_key, cached_serial)?;
+    let entry = index
+        .plugins
+        .get(id)
+        .ok_or_else(|| Refused::NotListed(id.to_owned()))?;
+    Ok((entry.clone(), index.serial))
+}
+
+/// Every plugin in `index`, by id, checked as [`verified_entry`] checks it:
+/// signature first, then the serial against `cached_serial`. Returns them
+/// with the index's serial.
+pub fn verified_plugins(
+    index: &[u8],
+    signature: &str,
+    public_key: &str,
+    cached_serial: Option<u64>,
+) -> Result<(Vec<PluginEntry>, u64), Refused> {
+    let index = verified_index(index, signature, public_key, cached_serial)?;
+    Ok((index.plugins.values().cloned().collect(), index.serial))
+}
+
+/// `index` parsed once `signature` holds for its exact bytes under
+/// `public_key` and its serial isn't below `cached_serial`.
+fn verified_index(
+    index: &[u8],
+    signature: &str,
+    public_key: &str,
+    cached_serial: Option<u64>,
+) -> Result<Index, Refused> {
     let key = PublicKey::from_base64(public_key)
         .map_err(|error| Refused::Signature(error.to_string()))?;
     key.verify(index, signature)
@@ -209,11 +238,7 @@ pub fn verified_entry(
             cached,
         });
     }
-    let entry = index
-        .plugins
-        .get(id)
-        .ok_or_else(|| Refused::NotListed(id.to_owned()))?;
-    Ok((entry.clone(), index.serial))
+    Ok(index)
 }
 
 /// Everything an install checks before it unpacks: [`verified_entry`], then

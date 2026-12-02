@@ -973,6 +973,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `workbench.harpoon_toggle_list` | Harpoon: Show List | — | — |
 | `workbench.insert_snippet` | Insert Snippet | — | — |
 | `workbench.install_extension` | Extensions: Install from File or Folder… | — | — |
+| `workbench.install_plugin_from_registry` | Extensions: Install Plugin from Registry… | — | — |
 | `workbench.keep_editor` | Keep Editor | — | — |
 | `workbench.last_editor_in_group` | Last Editor in Group | — | — |
 | `workbench.link_extension_folder` | Extensions: Install Folder for Development… | — | — |

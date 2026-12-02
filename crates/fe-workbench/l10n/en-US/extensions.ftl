@@ -443,3 +443,6 @@ workbench-extensions-panel-progress = Progress
 workbench-extensions-panel-percent = { $percent }%
 # The accessible name of a tree a plugin's panel shows outside a list.
 workbench-extensions-panel-tree = Tree
+workbench-extensions-registry-pick-placeholder = Install a plugin from the registry…
+workbench-extensions-registry-list-failed = Can't list the registry's plugins
+workbench-extensions-registry-none-listed = The registry's index lists no plugins this app can run.

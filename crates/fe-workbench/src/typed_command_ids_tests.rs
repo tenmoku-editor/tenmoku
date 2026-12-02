@@ -271,6 +271,11 @@ const MOVED: &[(&str, &str, &str)] = &[
         "workbench",
     ),
     (
+        "workbench.install_plugin_from_registry",
+        "Extensions: Install Plugin from Registry…",
+        "workbench",
+    ),
+    (
         "workbench.link_extension_folder",
         "Extensions: Install Folder for Development…",
         "workbench",

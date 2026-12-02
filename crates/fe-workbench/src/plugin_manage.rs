@@ -36,8 +36,12 @@ use std::{
 };
 
 use fe_command::capability::Grants;
+use fe_registry::plugins::PluginEntry;
 use futures::channel::oneshot;
-use gpui::{App, AppContext as _, Global, PromptLevel, SharedString, Subscription, Window};
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Global, IntoElement as _, ParentElement as _,
+    PromptLevel, SharedString, Styled as _, Subscription, Window, div, px,
+};
 use kiln::core::{
     extension::{MANIFEST_FILE, Manifest},
     secrets::{KeychainStore, Secret, SecretError, SecretStore},
@@ -53,9 +57,10 @@ use kiln_plugin::{
 };
 
 use crate::{
-    GRANTS_FILE, PluginInfo, PluginState, SECRETS_INDEX_FILE, Workbench,
-    extension_install::is_registry_installed,
+    GRANTS_FILE, InstallError, PluginInfo, PluginState, SECRETS_INDEX_FILE, Workbench,
+    extension_install::{PluginRegistry, is_registry_installed},
     extensions_picker::ExtensionState,
+    picker::{Picker, PickerDelegate},
     plugin_host::{PluginHost, Release, hold_plugin, plugin_settled, release_plugin},
     plugin_states,
 };
@@ -600,6 +605,175 @@ fn cant_uninstall(name: &str) -> String {
 
 fn notify_error(cx: &mut App, message: String, detail: String) {
     Workbench::notify(cx, log::Level::Error, message, Some(detail));
+}
+
+/// The modal layer's id for the registry plugin picker.
+pub(crate) const REGISTRY_PICKER: kiln_shell::ModalId = kiln_shell::ModalId("registry_plugins");
+
+/// The plugins of the verified cached index, offered by Extensions: Install
+/// Plugin from Registry…: picking one runs
+/// [`Workbench::install_from_registry`] on its id.
+pub(crate) struct RegistryPicker {
+    workbench: gpui::WeakEntity<Workbench>,
+    entries: Vec<PluginEntry>,
+    matches: Vec<usize>,
+}
+
+impl RegistryPicker {
+    fn new(workbench: gpui::WeakEntity<Workbench>, mut entries: Vec<PluginEntry>) -> Self {
+        entries.sort_by_key(|entry| entry.name.to_lowercase());
+        Self {
+            workbench,
+            matches: (0..entries.len()).collect(),
+            entries,
+        }
+    }
+
+    fn entry(&self, ix: usize) -> &PluginEntry {
+        &self.entries[self.matches[ix]]
+    }
+}
+
+impl PickerDelegate for RegistryPicker {
+    /// Plugins whose name, id or description holds `query`, ignoring case.
+    fn update_matches(&mut self, query: String, cx: &mut Context<Picker<Self>>) {
+        let query = query.to_lowercase();
+        self.matches = (0..self.entries.len())
+            .filter(|&row| {
+                let entry = &self.entries[row];
+                let description = entry.description.as_deref().unwrap_or("");
+                [entry.name.as_str(), entry.id.as_str(), description]
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(&query))
+            })
+            .collect();
+        cx.notify();
+        let picker = cx.entity();
+        // `Picker::matches_updated` borrows the picker, which is being
+        // updated now.
+        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
+    }
+
+    fn match_count(&self) -> usize {
+        self.matches.len()
+    }
+
+    fn match_id(&self, ix: usize) -> SharedString {
+        self.entry(ix).id.clone().into()
+    }
+
+    fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
+        let entry = self.entry(ix);
+        // Two lines in the picker's row height.
+        div()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(12.))
+                    .child(format!("{}  {} {}", entry.name, entry.id, entry.version)),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .line_height(px(11.))
+                    .truncate()
+                    .text_color(fe_ui::ui_theme(cx).muted_text)
+                    .child(entry.description.clone().unwrap_or_default()),
+            )
+            .into_any_element()
+    }
+
+    fn match_label(&self, ix: usize, _: &App) -> SharedString {
+        let entry = self.entry(ix);
+        format!("{} {}", entry.name, entry.version).into()
+    }
+
+    /// Installs the plugin: asks first, as any install from the registry
+    /// does. Deferred, the picker being updated now.
+    fn confirm(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
+        let id = self.entry(ix).id.clone();
+        let workbench = self.workbench.clone();
+        window.defer(cx, move |window, cx| {
+            if let Some(workbench) = workbench.upgrade() {
+                workbench.update(cx, |workbench, cx| {
+                    workbench.install_from_registry(&id, window, cx)
+                });
+            }
+        });
+        true
+    }
+
+    fn dismissed(&mut self, _: &mut Window, _: &mut Context<Picker<Self>>) {}
+}
+
+impl Workbench {
+    /// Lists the plugins of the verified cached index in a picker, and
+    /// installs the one picked. Without a verified index, or with a failed
+    /// read of it, says so in a toast and offers nothing; so for an index
+    /// that lists nothing this app can run.
+    pub(crate) fn pick_registry_plugin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(registry) = cx.try_global::<PluginRegistry>().cloned() else {
+            let detail = InstallError::registry_no_index().to_string();
+            let message = tr!("workbench-extensions-registry-list-failed").to_string();
+            return Workbench::notify(cx, log::Level::Error, message, Some(detail));
+        };
+        let listing = (registry.plugins)(cx);
+        cx.spawn_in(window, async move |workbench, cx| {
+            let listed = listing.await;
+            workbench
+                .update_in(cx, |workbench, window, cx| match listed {
+                    Err(error) => {
+                        let message = tr!("workbench-extensions-registry-list-failed").to_string();
+                        Workbench::notify(cx, log::Level::Error, message, Some(error.to_string()));
+                    }
+                    Ok(entries) if entries.is_empty() => {
+                        let message = tr!("workbench-extensions-registry-none-listed").to_string();
+                        Workbench::notify(cx, log::Level::Info, message, None);
+                    }
+                    Ok(entries) => {
+                        let delegate = RegistryPicker::new(cx.weak_entity(), entries);
+                        workbench.dismiss_palette(window, cx);
+                        let picker = cx.new(|cx| {
+                            Picker::new(
+                                delegate,
+                                kiln_l10n::text!("workbench-extensions-registry-pick-placeholder"),
+                                fe_ui::ui_theme(cx),
+                                cx,
+                            )
+                        });
+                        picker.update(cx, |picker, cx| picker.show(window, cx));
+                        (workbench.shell().clone()).update(cx, |shell, cx| {
+                            shell.show_modal(REGISTRY_PICKER, picker, window, cx)
+                        });
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+impl RegistryPicker {
+    /// The matching plugins' ids.
+    pub(crate) fn ids(&self) -> Vec<String> {
+        (0..self.matches.len())
+            .map(|ix| self.entry(ix).id.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+impl Workbench {
+    /// The registry picker in the modal layer, if it's the modal showing.
+    pub(crate) fn registry_picker(&self, cx: &App) -> Option<gpui::Entity<Picker<RegistryPicker>>> {
+        let layer = self.shell().read(cx).modals().read(cx);
+        layer.modal().filter(|id| *id == REGISTRY_PICKER)?;
+        layer.modal_view()?.clone().downcast().ok()
+    }
 }
 
 #[cfg(test)]

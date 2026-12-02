@@ -199,7 +199,7 @@ pub(crate) fn install_listed(
     fs::File::open(source)?
         .take(listed.size + 1)
         .read_to_end(&mut bytes)?;
-    install_listed_bytes(source, &bytes, listed, extensions_dir)
+    install_listed_bytes(source, &bytes, listed, extensions_dir, Vec::new())
 }
 
 /// Refuses a listing past the caps on size and entries.
@@ -221,6 +221,7 @@ fn install_listed_bytes(
     bytes: &[u8],
     listed: &Listed,
     extensions_dir: &Path,
+    reserved: Vec<String>,
 ) -> Result<Installed, InstallError> {
     check_listed_limits(listed)?;
     let size = bytes.len() as u64;
@@ -241,7 +242,7 @@ fn install_listed_bytes(
     let staged = stage_as(
         source,
         extensions_dir,
-        &check_api(Vec::new()),
+        &check_api(reserved.clone()),
         Some((bytes, listed.entries)),
     )?;
     let installed = staged.installed();
@@ -254,7 +255,7 @@ fn install_listed_bytes(
             version = version_text(listed.version)
         )));
     }
-    check_listed_capabilities(&staged.root, listed)?;
+    check_listed_capabilities(&staged.root, listed, reserved)?;
     fs::write(
         staged.root.join(REGISTRY_MARKER),
         format!("{}\n", listed.sha256),
@@ -265,8 +266,12 @@ fn install_listed_bytes(
 /// Refuses a manifest in `root` that asks for a capability `listed`'s
 /// signed summary doesn't have: what the consent prompt shows is what the
 /// registry listed.
-fn check_listed_capabilities(root: &Path, listed: &Listed) -> Result<(), InstallError> {
-    let (manifest, _) = load_manifest(root, &check_api(Vec::new()));
+fn check_listed_capabilities(
+    root: &Path,
+    listed: &Listed,
+    reserved: Vec<String>,
+) -> Result<(), InstallError> {
+    let (manifest, _) = load_manifest(root, &check_api(reserved));
     let Some(manifest) = manifest else {
         return Ok(());
     };
@@ -454,15 +459,24 @@ impl Installed {
     /// `extensions_dir` through [`install_listed`]: its caps, size and hash
     /// again before anything is unpacked, then its manifest against the
     /// entry's id, version and capabilities. Replaces one installed with its
-    /// id. Reads and writes files: for a background thread.
+    /// id. `reserved` are the command namespaces an id may not start with
+    /// ([`reserved_namespaces`]). Reads and writes files: for a background
+    /// thread.
     pub fn from_registry(
         entry: &PluginEntry,
         archive: &[u8],
         extensions_dir: &Path,
+        reserved: Vec<String>,
     ) -> Result<Installed, InstallError> {
         let listed = Listed::of(entry)?;
         // Only the name is read: it says which kind of archive it is.
-        install_listed_bytes(Path::new(&entry.file), archive, &listed, extensions_dir)
+        install_listed_bytes(
+            Path::new(&entry.file),
+            archive,
+            &listed,
+            extensions_dir,
+            reserved,
+        )
     }
 }
 
@@ -471,14 +485,19 @@ type ListPlugin = Rc<dyn Fn(&str, &mut App) -> Task<Result<PluginEntry, InstallE
 
 /// Downloads the archive of an entry the user agreed to, checks it against
 /// the index and installs it into the extensions directory given.
-type InstallPlugin =
-    Rc<dyn Fn(&PluginEntry, PathBuf, &mut App) -> Task<Result<Installed, InstallError>>>;
+type InstallPlugin = Rc<
+    dyn Fn(&PluginEntry, PathBuf, Vec<String>, &mut App) -> Task<Result<Installed, InstallError>>,
+>;
+
+/// Every plugin of the verified cached index, for the picker.
+pub(crate) type ListPlugins = Rc<dyn Fn(&mut App) -> Task<Result<Vec<PluginEntry>, InstallError>>>;
 
 /// What the app supplies for installs from the signed index
 /// ([`Workbench::set_plugin_registry`]).
 #[derive(Clone)]
-struct PluginRegistry {
+pub(crate) struct PluginRegistry {
     listing: ListPlugin,
+    pub(crate) plugins: ListPlugins,
     install: InstallPlugin,
 }
 
@@ -1521,18 +1540,26 @@ impl Workbench {
     }
 
     /// Has [`Workbench::install_from_registry`] read a plugin's entry from
-    /// the verified cached index with `listing`, and download, check and
+    /// the verified cached index with `listing` (and the picker all of them
+    /// with `plugins`), and download, check and
     /// install the archive of an entry the user agreed to with `install`.
     /// Neither is called but by an install from the registry, and `install`
     /// only once the user said Install to the prompt for what `listing` read.
     pub fn set_plugin_registry(
         cx: &mut App,
         listing: impl Fn(&str, &mut App) -> Task<Result<PluginEntry, InstallError>> + 'static,
-        install: impl Fn(&PluginEntry, PathBuf, &mut App) -> Task<Result<Installed, InstallError>>
+        plugins: impl Fn(&mut App) -> Task<Result<Vec<PluginEntry>, InstallError>> + 'static,
+        install: impl Fn(
+            &PluginEntry,
+            PathBuf,
+            Vec<String>,
+            &mut App,
+        ) -> Task<Result<Installed, InstallError>>
         + 'static,
     ) {
         cx.set_global(PluginRegistry {
             listing: Rc::new(listing),
+            plugins: Rc::new(plugins),
             install: Rc::new(install),
         });
     }
@@ -1621,7 +1648,12 @@ async fn registry_install_asking(
     if !install {
         return None;
     }
-    let installing = cx.update(|_, cx| (registry.install)(&entry, extensions_dir, cx));
+    // The namespaces now, not when the prompt opened: a plugin may have
+    // registered one meanwhile.
+    let installing = cx.update(|_, cx| {
+        let reserved = reserved_namespaces(cx);
+        (registry.install)(&entry, extensions_dir, reserved, cx)
+    });
     match installing {
         Ok(installing) => Some((name, installing.await)),
         // The window went: what was agreed to in it isn't installed.

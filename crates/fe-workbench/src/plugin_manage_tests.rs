@@ -1337,12 +1337,16 @@ fn a_registry_install_asks_with_the_listed_capabilities(cx: &mut TestAppContext)
             gpui::Task::ready(found)
         };
         let (installs, archive) = (installs.clone(), archive.clone());
-        let install = move |entry: &PluginEntry, dir: PathBuf, cx: &mut App| {
-            installs.lock().unwrap().push(entry.clone());
-            let (entry, archive) = (entry.clone(), archive.clone());
-            cx.background_spawn(async move { Installed::from_registry(&entry, &archive, &dir) })
-        };
-        Workbench::set_plugin_registry(cx, listing, install);
+        let install =
+            move |entry: &PluginEntry, dir: PathBuf, reserved: Vec<String>, cx: &mut App| {
+                installs.lock().unwrap().push(entry.clone());
+                let (entry, archive) = (entry.clone(), archive.clone());
+                cx.background_spawn(async move {
+                    Installed::from_registry(&entry, &archive, &dir, reserved)
+                })
+            };
+        let all = |_: &mut App| gpui::Task::ready(Ok(Vec::new()));
+        Workbench::set_plugin_registry(cx, listing, all, install);
     });
 
     // Cancel: nothing installs.
@@ -1405,6 +1409,128 @@ fn a_registry_install_asks_with_the_listed_capabilities(cx: &mut TestAppContext)
                 && toast.contains("doesn't list a plugin acme.other")),
         "{shown:?}"
     );
+}
+
+/// A registry install holds the id to the reserved command namespaces, as a
+/// local install does: nothing is placed, and the toast says why.
+#[gpui::test]
+fn a_registry_install_refuses_an_id_in_a_reserved_namespace(cx: &mut TestAppContext) {
+    use crate::Installed;
+    let dir = TempDir::new().unwrap();
+    let extensions = dir.path().join("extensions");
+    let bad = "workbench.tool";
+    let (zip, entries) = zipped(dir.path(), bad, None);
+    let archive = fs::read(&zip).unwrap();
+    let mut entry = registry_entry(&zip, entries, &["buffer.read"]);
+    entry.id = bad.into();
+    let (workbench, vcx) = registry_window(cx, &extensions);
+    vcx.update(|_, cx| {
+        let listed = entry.clone();
+        let listing = move |_: &str, _: &mut App| gpui::Task::ready(Ok(listed.clone()));
+        let all = |_: &mut App| gpui::Task::ready(Ok(Vec::new()));
+        let install =
+            move |entry: &PluginEntry, dir: PathBuf, reserved: Vec<String>, cx: &mut App| {
+                let (entry, archive) = (entry.clone(), archive.clone());
+                cx.background_spawn(async move {
+                    Installed::from_registry(&entry, &archive, &dir, reserved)
+                })
+            };
+        Workbench::set_plugin_registry(cx, listing, all, install);
+    });
+    workbench.update_in(vcx, |workbench, window, cx| {
+        workbench.install_from_registry(bad, window, cx)
+    });
+    vcx.run_until_parked();
+    vcx.simulate_prompt_answer("Install");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !toasts(&workbench, vcx)
+        .iter()
+        .any(|t| t.contains("Can't install"))
+    {
+        assert!(Instant::now() < deadline, "no refusal");
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!extensions.join(bad).exists());
+}
+
+/// The palette command lists the verified index's plugins, and picking one
+/// reaches the install prompt; with no verified index it says so and asks
+/// nothing.
+#[gpui::test]
+fn the_registry_command_lists_the_index_and_asks_to_install(cx: &mut TestAppContext) {
+    use crate::{InstallError, Installed};
+    const COMMAND: &str = "workbench.install_plugin_from_registry";
+    let dir = TempDir::new().unwrap();
+    let extensions = dir.path().join("extensions");
+    let (zip, entries) = zipped(dir.path(), ID, None);
+    let archive = fs::read(&zip).unwrap();
+    let entry = registry_entry(&zip, entries, &["buffer.read"]);
+    let (workbench, vcx) = registry_window(cx, &extensions);
+
+    // No registry hooks: nothing to list.
+    dispatch(COMMAND, vcx);
+    assert!(workbench.read_with(vcx, |workbench, cx| workbench.registry_picker(cx).is_none()));
+    assert!(!vcx.has_pending_prompt());
+    let shown = toasts(&workbench, vcx);
+    assert!(
+        shown
+            .iter()
+            .any(|toast| toast.contains("Can't list the registry's plugins")
+                && toast.contains("No signed registry index")),
+        "{shown:?}"
+    );
+
+    // An index that doesn't verify lists nothing either.
+    vcx.update(|_, cx| {
+        let listing =
+            |id: &str, _: &mut App| gpui::Task::ready(Err(InstallError::registry_not_listed(id)));
+        let none = |_: &mut App| gpui::Task::ready(Err(InstallError::registry_no_index()));
+        let install =
+            |_: &PluginEntry, _: PathBuf, _: Vec<String>, _: &mut App| panic!("nothing installs");
+        Workbench::set_plugin_registry(cx, listing, none, install);
+    });
+    dispatch(COMMAND, vcx);
+    assert!(workbench.read_with(vcx, |workbench, cx| workbench.registry_picker(cx).is_none()));
+    assert!(!vcx.has_pending_prompt());
+
+    // A verified index: its plugins are listed, and one picked is asked about.
+    let installs = Arc::new(Mutex::new(Vec::<PluginEntry>::new()));
+    vcx.update(|_, cx| {
+        let listed = entry.clone();
+        let listing = move |id: &str, _: &mut App| {
+            let found = (id == listed.id)
+                .then(|| listed.clone())
+                .ok_or_else(|| InstallError::registry_not_listed(id));
+            gpui::Task::ready(found)
+        };
+        let listed = entry.clone();
+        let all = move |_: &mut App| gpui::Task::ready(Ok(vec![listed.clone()]));
+        let (installs, archive) = (installs.clone(), archive.clone());
+        let install =
+            move |entry: &PluginEntry, dir: PathBuf, reserved: Vec<String>, cx: &mut App| {
+                installs.lock().unwrap().push(entry.clone());
+                let (entry, archive) = (entry.clone(), archive.clone());
+                cx.background_spawn(async move {
+                    Installed::from_registry(&entry, &archive, &dir, reserved)
+                })
+            };
+        Workbench::set_plugin_registry(cx, listing, all, install);
+    });
+    dispatch(COMMAND, vcx);
+    let picker = workbench
+        .read_with(vcx, |workbench, cx| workbench.registry_picker(cx))
+        .expect("the registry picker");
+    let ids = picker.read_with(vcx, |picker, _| picker.delegate.ids());
+    assert_eq!(ids, vec![ID.to_owned()]);
+    vcx.simulate_keystrokes("enter");
+    draw(vcx);
+    let (question, _) = vcx.pending_prompt().expect("the install prompt");
+    assert_eq!(question, "Install the plugin Tool 1.0.0 from the registry?");
+    vcx.simulate_prompt_answer("Cancel");
+    vcx.run_until_parked();
+    assert!(installs.lock().unwrap().is_empty());
+    assert!(!extensions.join(ID).exists());
 }
 
 /// An archive at `path` holding `files`, a `.zip` or a `.tar.gz` by its

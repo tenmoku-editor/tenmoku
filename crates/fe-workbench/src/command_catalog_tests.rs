@@ -405,6 +405,7 @@ const LISTED_ANYWHERE: &[&str] = &[
     "workbench.copy_active_file_relative_path",
     "workbench.copy_reference",
     "workbench.install_extension",
+    "workbench.install_plugin_from_registry",
     "workbench.keep_editor",
     "workbench.last_editor_in_group",
     "workbench.link_extension_folder",

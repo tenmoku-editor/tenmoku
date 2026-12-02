@@ -33,7 +33,9 @@ use std::{
 };
 
 use fe_net::{Client, GrammarFetchError};
-use fe_registry::plugins::{PluginEntry, Refused, verified_entry, verified_install};
+use fe_registry::plugins::{
+    PluginEntry, Refused, verified_entry, verified_install, verified_plugins,
+};
 use fe_workbench::{InstallError, Installed, Workbench};
 use gpui::{App, AppContext as _};
 
@@ -119,6 +121,17 @@ impl Registry {
         })
     }
 
+    /// Every plugin in the verified cached index, held to the floor. One
+    /// that needs a newer extension API is listed too: choosing it says so
+    /// ([`Registry::entry`]) before anything is shown or downloaded.
+    pub(crate) fn entries(&self) -> Result<Vec<PluginEntry>, InstallError> {
+        self.checked(|bytes, sig, floor| {
+            let (entries, _) =
+                verified_plugins(bytes, sig, &self.key_base64, Some(floor)).map_err(refused)?;
+            Ok(entries)
+        })
+    }
+
     /// Whether the verified cached index is older than the floor: after a
     /// commit kept its serial and then failed, or a pair put back on disk.
     fn behind(&self) -> bool {
@@ -167,6 +180,42 @@ where
     Pause: FnOnce(Duration) -> Pausing,
     Pausing: Future<Output = ()>,
 {
+    refresh_if_due(registry, fetch, pause, now).await;
+    registry.entry(id)
+}
+
+/// The plugins the picker lists, read as [`listing`] reads one entry: the
+/// cache refreshed first if it's due, then every plugin of the verified
+/// index. Empty with no verified index is an error, not an empty list.
+pub(crate) async fn listing_all<Fetch, Fetching, Pause, Pausing>(
+    registry: &Registry,
+    fetch: Fetch,
+    pause: Pause,
+    now: SystemTime,
+) -> Result<Vec<PluginEntry>, InstallError>
+where
+    Fetch: Fn(String, u64) -> Fetching,
+    Fetching: Future<Output = Result<Vec<u8>, GrammarFetchError>>,
+    Pause: FnOnce(Duration) -> Pausing,
+    Pausing: Future<Output = ()>,
+{
+    refresh_if_due(registry, fetch, pause, now).await;
+    registry.entries()
+}
+
+/// Refreshes the cache if it's due or behind its floor; a failure is logged
+/// and the cache read as it is.
+async fn refresh_if_due<Fetch, Fetching, Pause, Pausing>(
+    registry: &Registry,
+    fetch: Fetch,
+    pause: Pause,
+    now: SystemTime,
+) where
+    Fetch: Fn(String, u64) -> Fetching,
+    Fetching: Future<Output = Result<Vec<u8>, GrammarFetchError>>,
+    Pause: FnOnce(Duration) -> Pausing,
+    Pausing: Future<Output = ()>,
+{
     let age = registry.cache.usable_age(&registry.key, now);
     if Policy::Refresh.due(age) || registry.behind() {
         let refreshed = grammar_registry::refresh(
@@ -181,7 +230,6 @@ where
             log::warn!(target: LOG, "installing from the cached index: {error}");
         }
     }
-    registry.entry(id)
 }
 
 /// Downloads `shown`'s archive with `fetch` and installs it into
@@ -199,6 +247,7 @@ pub(crate) async fn install<Fetch, Fetching>(
     registry: &Registry,
     shown: &PluginEntry,
     extensions_dir: &Path,
+    reserved: Vec<String>,
     fetch: Fetch,
 ) -> Result<Installed, InstallError>
 where
@@ -229,7 +278,7 @@ where
         if entry != *shown {
             return Err(InstallError::registry_changed());
         }
-        Installed::from_registry(&entry, &archive, extensions_dir)
+        Installed::from_registry(&entry, &archive, extensions_dir, reserved)
     })
 }
 
@@ -239,6 +288,7 @@ where
 pub(crate) fn set(registry: Registry, cx: &mut App) {
     let registry = Arc::new(registry);
     let listing_from = registry.clone();
+    let all_from = registry.clone();
     let listing = move |id: &str, cx: &mut App| {
         let (registry, id) = (listing_from.clone(), id.to_owned());
         let timers = cx.background_executor().clone();
@@ -257,21 +307,40 @@ pub(crate) fn set(registry: Registry, cx: &mut App) {
             .await
         })
     };
-    let install = move |entry: &PluginEntry, extensions_dir: PathBuf, cx: &mut App| {
-        let (registry, entry) = (registry.clone(), entry.clone());
+    let plugins = move |cx: &mut App| {
+        let registry = all_from.clone();
+        let timers = cx.background_executor().clone();
         cx.background_spawn(async move {
             let client = Client::new(&crate::grammar_install::grants());
             let client = &client;
-            install(
+            listing_all(
                 &registry,
-                &entry,
-                &extensions_dir,
                 |url, max_bytes| async move {
                     fe_net::grammar_fetch::fetch_bounded(client, &url, max_bytes).await
                 },
+                |pause| timers.timer(pause),
+                SystemTime::now(),
             )
             .await
         })
     };
-    Workbench::set_plugin_registry(cx, listing, install);
+    let install =
+        move |entry: &PluginEntry, extensions_dir: PathBuf, reserved: Vec<String>, cx: &mut App| {
+            let (registry, entry) = (registry.clone(), entry.clone());
+            cx.background_spawn(async move {
+                let client = Client::new(&crate::grammar_install::grants());
+                let client = &client;
+                install(
+                    &registry,
+                    &entry,
+                    &extensions_dir,
+                    reserved,
+                    |url, max_bytes| async move {
+                        fe_net::grammar_fetch::fetch_bounded(client, &url, max_bytes).await
+                    },
+                )
+                .await
+            })
+        };
+    Workbench::set_plugin_registry(cx, listing, plugins, install);
 }

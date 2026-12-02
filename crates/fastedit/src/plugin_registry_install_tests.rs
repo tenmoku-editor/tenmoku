@@ -27,7 +27,7 @@ use kiln::command::{Capability, Grants};
 
 use crate::{
     grammar_registry::Cache,
-    plugin_registry_install::{Registry, install, listing},
+    plugin_registry_install::{Registry, install, listing, listing_all},
     update_signature::{self, PrivateKey, PublicKey},
 };
 
@@ -265,7 +265,55 @@ fn installed(
     extensions: &Path,
     client: &Client,
 ) -> Result<Installed, InstallError> {
-    block_on(install(registry, shown, extensions, fetcher(client)))
+    block_on(install(
+        registry,
+        shown,
+        extensions,
+        Vec::new(),
+        fetcher(client),
+    ))
+}
+
+/// [`listing_all`] as the app runs it, at the time now.
+fn listed_all(registry: &Registry, client: &Client) -> Result<Vec<PluginEntry>, InstallError> {
+    let pause = |_| std::future::ready(());
+    block_on(listing_all(
+        registry,
+        fetcher(client),
+        pause,
+        SystemTime::now(),
+    ))
+}
+
+#[test]
+fn the_picker_lists_every_plugin_of_the_verified_index() {
+    let (public, private) = keys();
+    let (archive, entries) = plugin_zip(&["buffer.read"]);
+    let listed_entry = entry(&archive, entries, &["buffer.read"]);
+    let server = serving(5, &listed_entry, &archive, &private);
+    let state = tempfile::tempdir().unwrap();
+    let registry = server.registry(state.path(), &public);
+    let client = loopback();
+    assert_eq!(listed_all(&registry, &client).unwrap(), vec![listed_entry]);
+    assert!(
+        server.downloads().is_empty(),
+        "listing downloads no archive"
+    );
+}
+
+#[test]
+fn the_picker_lists_a_plugin_that_needs_a_newer_api_and_choosing_it_says_so() {
+    let (public, private) = keys();
+    let (archive, entries) = plugin_zip(&["buffer.read"]);
+    let mut newer = entry(&archive, entries, &["buffer.read"]);
+    newer.api_minor = 99;
+    let server = serving(5, &newer, &archive, &private);
+    let state = tempfile::tempdir().unwrap();
+    let registry = server.registry(state.path(), &public);
+    let client = loopback();
+    assert_eq!(listed_all(&registry, &client).unwrap(), vec![newer]);
+    let refused = listed(&registry, &client).unwrap_err();
+    assert!(refused.to_string().contains("99"), "{refused}");
 }
 
 /// Whether `extensions` holds nothing: no plugin, no staging directory.
@@ -703,7 +751,8 @@ fn an_index_committed_during_the_download_is_checked_before_placing() {
                 .unwrap();
             fetcher(&client)(url, max_bytes)
         };
-        let refused = block_on(install(&registry, &shown, &extensions, fetch)).unwrap_err();
+        let refused =
+            block_on(install(&registry, &shown, &extensions, Vec::new(), fetch)).unwrap_err();
         let expected = match serial {
             6 => InstallError::registry_not_listed(ID),
             _ => InstallError::registry_changed(),
