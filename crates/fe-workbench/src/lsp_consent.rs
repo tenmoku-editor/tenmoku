@@ -85,7 +85,7 @@ use kiln_l10n::{tr, verbatim};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use self::lsp_consent_snapshot::{Hold, Snapshots};
+use self::lsp_consent_snapshot::{Hold, Snapshots, link_escapes};
 use crate::{lsp::hand_extension_servers, run_consent::FolderRecord};
 
 #[path = "lsp_consent_snapshot.rs"]
@@ -204,21 +204,34 @@ impl Invocation {
         for name in names {
             // Resolved in the copy read from, never the live directory, so
             // what's recorded is what that copy holds.
-            let Some(rel) = name_in_package(live, name, true) else {
+            let Some(rel) = spelling_in_package(live, read, name) else {
                 continue;
             };
-            let Ok(file) = dunce::canonicalize(read.join(rel)) else {
+            let Ok(file) = dunce::canonicalize(under(read, &rel)) else {
                 continue;
             };
             let Ok(inner) = file.strip_prefix(read) else {
                 continue;
             };
-            if !file.is_file() {
+            // A directory is bound like a file (its contents are in the
+            // package's hash), so a launch never names the live one.
+            let hash = if file.is_dir() {
+                DIRECTORY.to_owned()
+            } else if file.is_file() {
+                hash_file(&file).unwrap_or_else(|| "unreadable".to_owned())
+            } else {
                 continue;
+            };
+            let path = under(live, inner).to_string_lossy().into_owned();
+            let mut value = format!("{hash} {path}");
+            // A launch runs the file by the spelling it was named by, so
+            // a script finds what's beside its own path; only recorded when
+            // it differs from the canonical one.
+            if rel != inner {
+                value.push(SPELLING);
+                value.push_str(&rel.to_string_lossy());
             }
-            let hash = hash_file(&file).unwrap_or_else(|| "unreadable".to_owned());
-            let path = live.join(inner).to_string_lossy().into_owned();
-            script_hashes.insert(name.to_owned(), format!("{hash} {path}"));
+            script_hashes.insert(name.to_owned(), value);
         }
         Self {
             command,
@@ -497,40 +510,92 @@ fn feed(hasher: &mut Sha256, tag: u8, parts: &[&[u8]]) {
     }
 }
 
-/// Where the file `name` (an argument, a flag's value or the executable)
-/// names in the package in the canonical directory `live`, relative to it:
-/// `None` if it doesn't name a path inside. `..` and `.` are resolved by
-/// spelling alone; with `alias`, an absolute path in another spelling of
-/// `live` is resolved through the live directory, which only evaluation
-/// does (a launch binds what evaluation recorded).
-fn name_in_package(live: &Path, name: &str, alias: bool) -> Option<PathBuf> {
-    if name.is_empty() {
-        return None;
-    }
-    let joined = live.join(name);
-    let rel = match joined.strip_prefix(live) {
-        Ok(rel) => rel.to_owned(),
-        Err(_) if alias => dunce::canonicalize(&joined)
-            .ok()?
-            .strip_prefix(live)
-            .ok()?
-            .to_owned(),
-        Err(_) => return None,
-    };
-    let mut normal = PathBuf::new();
+/// Separates, in a [`Invocation::script_hashes`] value, the canonical path
+/// from the in-package spelling a launch binds.
+const SPELLING: char = '\0';
+
+/// What a directory a launch names has in place of a file's hash.
+pub(crate) const DIRECTORY: &str = "directory";
+
+/// The components of `rel`, a path relative to the package: `.` dropped, and
+/// each `..` kept, unless `collapses` says the names so far can lose their
+/// last one. Empty for the package's root. `None` if `rel` isn't relative.
+fn spell(rel: &Path, collapses: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let mut spelled = PathBuf::new();
     for part in rel.components() {
         match part {
-            Component::Normal(part) => normal.push(part),
+            Component::Normal(part) => spelled.push(part),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !normal.pop() {
-                    return None;
+                if spelled.file_name().is_some() && collapses(&spelled) {
+                    spelled.pop();
+                } else {
+                    spelled.push("..");
                 }
             }
             Component::Prefix(_) | Component::RootDir => return None,
         }
     }
-    (!normal.as_os_str().is_empty()).then_some(normal)
+    Some(spelled)
+}
+
+/// Whether the relative path `rel` stays inside the directory it starts in,
+/// going by its spelling alone.
+fn stays_inside(rel: &Path) -> bool {
+    rel.components()
+        .try_fold(0_usize, |depth, part| match part {
+            Component::ParentDir => depth.checked_sub(1),
+            _ => Some(depth + 1),
+        })
+        .is_some()
+}
+
+/// `rel` under `base`; `base` itself, with no trailing separator, if `rel`
+/// is empty.
+fn under(base: &Path, rel: impl AsRef<Path>) -> PathBuf {
+    let rel = rel.as_ref();
+    if rel.as_os_str().is_empty() {
+        base.to_owned()
+    } else {
+        base.join(rel)
+    }
+}
+
+/// How `name` (an argument, a flag's value or the executable) is spelled
+/// relative to the package in the canonical directory `live`; empty for its
+/// root. An absolute path through another spelling of `live` is spelled from
+/// the outermost ancestor that is `live`, and one through a link elsewhere
+/// into the package by what it leads to. The caller resolves it inside the
+/// package copy `read` and checks it stays there. Reads the live directory,
+/// so only evaluation calls it (a launch binds what evaluation recorded).
+fn spelling_in_package(live: &Path, read: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    let joined = live.join(name);
+    let target;
+    let rel = if let Ok(rel) = joined.strip_prefix(live) {
+        rel
+    } else if let Some(alias) = joined
+        .ancestors()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .find(|ancestor| dunce::canonicalize(ancestor).is_ok_and(|real| real == live))
+    {
+        joined.strip_prefix(alias).ok()?
+    } else {
+        target = dunce::canonicalize(&joined).ok()?;
+        target.strip_prefix(live).ok()?
+    };
+    // `..` is lexical only where the name before it is a real directory in
+    // `read`: past a symlink it leaves the link's target, and a missing or
+    // non-directory name can't be passed through at all.
+    spell(rel, |so_far| is_real_dir(&under(read, so_far)))
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
 /// The SHA-256 of the file at `path`, in hex.
@@ -1716,13 +1781,12 @@ impl ServerLauncher for ConsentGate {
                 .map(|(_, value)| value.to_owned())
         };
         // Fails closed: nothing that names the live package is run.
-        let names_live = std::iter::once(command.to_string_lossy().into_owned())
-            .chain(
-                spec.args
-                    .iter()
-                    .flat_map(|arg| std::iter::once(arg.clone()).chain(flag_value(arg))),
-            )
-            .any(|name| unbound(&grant, &name, &held.dir));
+        let names_live = std::iter::once((command.to_string_lossy().into_owned(), Named::Argument))
+            .chain(spec.args.iter().flat_map(|arg| {
+                std::iter::once((arg.clone(), Named::Argument))
+                    .chain(flag_value(arg).map(|value| (value, Named::FlagValue)))
+            }))
+            .any(|(name, named)| unbound(&grant, &name, named, &held.dir));
         if names_live {
             return refuse(
                 self,
@@ -1736,19 +1800,20 @@ impl ServerLauncher for ConsentGate {
                 ),
             );
         }
-        let inside = |name: &str| rebase(&grant, name, &held.dir);
+        let inside = |name: &str, named| rebase(&grant, name, named, &held.dir);
         let bound = ServerSpec {
-            command: inside(&command.to_string_lossy()).map_or(command, PathBuf::from),
+            command: inside(&command.to_string_lossy(), Named::Argument)
+                .map_or(command, PathBuf::from),
             args: spec
                 .args
                 .iter()
                 .map(|arg| {
-                    if let Some(path) = inside(arg) {
+                    if let Some(path) = inside(arg, Named::Argument) {
                         return path.to_string_lossy().into_owned();
                     }
                     if let Some((flag, value)) =
                         arg.strip_prefix('-').and_then(|flag| flag.split_once('='))
-                        && let Some(path) = inside(value)
+                        && let Some(path) = inside(value, Named::FlagValue)
                     {
                         return format!("-{flag}={}", path.display());
                     }
@@ -1833,24 +1898,85 @@ impl Drop for Tracked {
     }
 }
 
-/// Where the file `name` names in `grant`'s package is in `snapshot`: the
-/// same relative path. `name` is an argument (or a flag's value, or the
-/// executable); `None` if it doesn't name a file inside the package.
-fn rebase(grant: &Grant, name: &str, snapshot: &Path) -> Option<PathBuf> {
+/// How a launch uses a name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Named {
+    /// The executable, or an argument as a whole: a flag if it starts with
+    /// `-`.
+    Argument,
+    /// The value of a `--flag=value`: a path however it starts.
+    FlagValue,
+}
+
+/// Where `name`, a path in `grant`'s package, is in `snapshot`: the same
+/// relative path, the package's root being the snapshot's. `None` if it
+/// doesn't name a path inside the package.
+fn rebase(grant: &Grant, name: &str, named: Named, snapshot: &Path) -> Option<PathBuf> {
     // As evaluation bound it in the snapshot, whatever the live directory
     // holds now.
     if let Some(hashed) = grant.invocation.script_hashes.get(name) {
-        let recorded = Path::new(hashed.split_once(' ')?.1);
-        return Some(snapshot.join(recorded.strip_prefix(&grant.dir).ok()?));
+        // By the spelling evaluation recorded (a symlink's own name, a path
+        // through an alias of the package directory, a `..` after a
+        // symlink), not the canonical target that was hashed: a symlinked
+        // entrypoint then runs as itself, so what it finds relative to `$0`
+        // is where it was written. The snapshot keeps its symlinks, so the
+        // spelling reaches the file hashed. None is recorded when the
+        // canonical path is the spelling.
+        if let Some((_, spelled)) = hashed.split_once(SPELLING) {
+            return Some(under(snapshot, spelled));
+        }
+        let recorded = hashed.split_once(' ')?.1;
+        let recorded = Path::new(recorded);
+        return Some(under(snapshot, recorded.strip_prefix(&grant.dir).ok()?));
     }
-    let path = snapshot.join(name_in_package(&grant.dir, name, false)?);
+    let spelled = unrecorded_spelling(grant, name)?;
+    let dot_dot = has_dot_dot(&spelled);
+    let path = under(snapshot, spelled);
+    // A path with `..` is bound whether or not the snapshot has it, as the
+    // live directory may come to. A whole flag isn't a path (its value is
+    // bound).
+    let whole_flag = named == Named::Argument && name.starts_with('-');
     // An absolute name is the package's even if the file is gone from the
     // snapshot (it then fails there, not in the live directory).
-    (Path::new(name).is_absolute() || path.is_file()).then_some(path)
+    ((dot_dot && !whole_flag) || Path::new(name).is_absolute() || path.exists()).then_some(path)
 }
 
-/// Whether `name` is an absolute path into the live package that
-/// [`rebase`] can't bind: a launch with it would reach the live directory.
-fn unbound(grant: &Grant, name: &str, snapshot: &Path) -> bool {
-    Path::new(name).starts_with(&grant.dir) && rebase(grant, name, snapshot).is_none()
+/// How `name`, which evaluation recorded nothing for, is spelled in `grant`'s
+/// package, `..` kept (it can't be settled without the files, so it's bound
+/// as spelled and the snapshot resolves it, never collapsed). `None` if it
+/// isn't a path inside the package, going by its spelling.
+fn unrecorded_spelling(grant: &Grant, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || grant.invocation.script_hashes.contains_key(name) {
+        return None;
+    }
+    let joined = grant.dir.join(name);
+    let spelled = spell(joined.strip_prefix(&grant.dir).ok()?, |_| false)?;
+    stays_inside(&spelled).then_some(spelled)
+}
+
+fn has_dot_dot(spelled: &Path) -> bool {
+    spelled
+        .components()
+        .any(|part| part == Component::ParentDir)
+}
+
+/// Whether `name` is a path with `..` that [`rebase`] binds as spelled but
+/// that, followed through the snapshot's links, ends outside it: a `..`
+/// after a link applies to where the link leads, so `link/link/../../x` with
+/// `link -> .` leaves the package though it never climbs out by its spelling.
+fn escapes(grant: &Grant, name: &str, snapshot: &Path) -> bool {
+    // Every spelling `rebase` can bind, a whole argument that starts with `-`
+    // included: it binds one the snapshot has, and a link can lead out.
+    let Some(spelled) = unrecorded_spelling(grant, name) else {
+        return false;
+    };
+    has_dot_dot(&spelled) && link_escapes(snapshot, &grant.dir, snapshot, &spelled)
+}
+
+/// Whether a launch with `name` would reach the live directory or leave the
+/// snapshot: an absolute path into the live package that [`rebase`] can't
+/// bind, or a path that [`escapes`] it.
+fn unbound(grant: &Grant, name: &str, named: Named, snapshot: &Path) -> bool {
+    (Path::new(name).starts_with(&grant.dir) && rebase(grant, name, named, snapshot).is_none())
+        || escapes(grant, name, snapshot)
 }

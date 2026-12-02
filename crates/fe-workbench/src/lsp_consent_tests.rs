@@ -13,6 +13,9 @@ use std::{
 use fe_lsp::{ReadinessMode, ServerSpec};
 use gpui::TestAppContext;
 
+#[cfg(unix)]
+mod symlink_entry;
+
 use crate::lsp_consent::{ConsentGate, ConsentStore, Decision, Entry};
 use crate::{
     CONSENT_FILE, ExtensionServer, Invocation, PendingConsent, decline_extension_server,
