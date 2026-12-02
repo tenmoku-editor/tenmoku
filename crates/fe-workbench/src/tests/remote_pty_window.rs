@@ -61,9 +61,27 @@ impl PtyHost for Host {
         let rel = cwd
             .strip_prefix(ROOT)
             .map_err(|_| io::ErrorKind::NotFound)?;
-        let shell = shell.or_else(|| Some(("/bin/sh".to_owned(), Vec::new())));
-        LocalPty.open(shell, &self.here.join(rel), env, size)
+        LocalPty.open(stand_in(shell), &self.here.join(rel), env, size)
     }
+}
+
+/// What runs here for what the host was asked: `/bin/sh` for its login shell
+/// and for `/bin/sh -c line`. Windows has no `/bin/sh`, so there the shell
+/// is `%ComSpec%` (`/C line` for a line) or `LocalPty`'s default.
+fn stand_in(shell: Option<(String, Vec<String>)>) -> Option<(String, Vec<String>)> {
+    if cfg!(windows) {
+        let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_owned());
+        return match shell {
+            None => None,
+            Some((_, args)) => match args.as_slice() {
+                [flag, line] if flag == "-c" => {
+                    Some((comspec, vec!["/C".to_owned(), line.clone()]))
+                }
+                _ => Some((comspec, Vec::new())),
+            },
+        };
+    }
+    shell.or_else(|| Some(("/bin/sh".to_owned(), Vec::new())))
 }
 
 /// A window on [`ROOT`] at the ssh host `neon`, over this machine's hosts
