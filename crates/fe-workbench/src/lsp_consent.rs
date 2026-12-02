@@ -207,10 +207,30 @@ impl Invocation {
             let Some(rel) = spelling_in_package(live, read, name) else {
                 continue;
             };
-            let Ok(file) = dunce::canonicalize(under(read, &rel)) else {
-                continue;
-            };
-            let Ok(inner) = file.strip_prefix(read) else {
+            let resolved = dunce::canonicalize(under(read, &rel))
+                .ok()
+                .and_then(|file| Some((file.strip_prefix(read).ok()?.to_owned(), file)));
+            let Some((inner, file)) = resolved else {
+                // A name through an absolute alias of the package that
+                // doesn't resolve in the copy (`alias/missing/../x`) is
+                // bound by its in-package spelling, so a launch reads the
+                // snapshot even once the live package grows what it names.
+                // One whose spelling leaves the package (and may come back
+                // in) can't be rebased: it's recorded to refuse the launch.
+                if Path::new(name).is_absolute() && !Path::new(name).starts_with(live) {
+                    let mut value;
+                    if stays_inside(&rel) {
+                        value = format!("{UNRESOLVED}{}", verbatim!(" "));
+                        value.push_str(&under(live, &rel).to_string_lossy());
+                        value.push(SPELLING);
+                        value.push_str(&rel.to_string_lossy());
+                    } else {
+                        value = REFUSED.to_owned();
+                        value.push(' ');
+                        value.push_str(name);
+                    }
+                    script_hashes.insert(name.to_owned(), value);
+                }
                 continue;
             };
             // A directory is bound like a file (its contents are in the
@@ -222,7 +242,7 @@ impl Invocation {
             } else {
                 continue;
             };
-            let path = under(live, inner).to_string_lossy().into_owned();
+            let path = under(live, &inner).to_string_lossy().into_owned();
             let mut value = format!("{hash} {path}");
             // A launch runs the file by the spelling it was named by, so
             // a script finds what's beside its own path; only recorded when
@@ -516,6 +536,15 @@ const SPELLING: char = '\0';
 
 /// What a directory a launch names has in place of a file's hash.
 pub(crate) const DIRECTORY: &str = "directory";
+
+/// What a name through an alias of the package that resolved to nothing at
+/// evaluation has in place of a file's hash: only its spelling is bound.
+pub(crate) const UNRESOLVED: &str = "unresolved";
+
+/// What a name through an alias of the package whose spelling leaves it, and
+/// can't be rebased into a snapshot, has in place of a hash: a launch naming
+/// it is refused.
+pub(crate) const REFUSED: &str = "refused";
 
 /// The components of `rel`, a path relative to the package: `.` dropped, and
 /// each `..` kept, unless `collapses` says the names so far can lose their
@@ -1967,7 +1996,14 @@ fn has_dot_dot(spelled: &Path) -> bool {
 fn escapes(grant: &Grant, name: &str, snapshot: &Path) -> bool {
     // Every spelling `rebase` can bind, a whole argument that starts with `-`
     // included: it binds one the snapshot has, and a link can lead out.
-    let Some(spelled) = unrecorded_spelling(grant, name) else {
+    let marked = grant
+        .invocation
+        .script_hashes
+        .get(name)
+        .filter(|hashed| hashed.starts_with(UNRESOLVED))
+        .and_then(|hashed| hashed.split_once(SPELLING))
+        .map(|(_, spelled)| PathBuf::from(spelled));
+    let Some(spelled) = marked.or_else(|| unrecorded_spelling(grant, name)) else {
         return false;
     };
     has_dot_dot(&spelled) && link_escapes(snapshot, &grant.dir, snapshot, &spelled)
@@ -1977,6 +2013,12 @@ fn escapes(grant: &Grant, name: &str, snapshot: &Path) -> bool {
 /// snapshot: an absolute path into the live package that [`rebase`] can't
 /// bind, or a path that [`escapes`] it.
 fn unbound(grant: &Grant, name: &str, named: Named, snapshot: &Path) -> bool {
-    (Path::new(name).starts_with(&grant.dir) && rebase(grant, name, named, snapshot).is_none())
+    grant
+        .invocation
+        .script_hashes
+        .get(name)
+        .is_some_and(|hashed| hashed.starts_with(REFUSED))
+        || (Path::new(name).starts_with(&grant.dir)
+            && rebase(grant, name, named, snapshot).is_none())
         || escapes(grant, name, snapshot)
 }

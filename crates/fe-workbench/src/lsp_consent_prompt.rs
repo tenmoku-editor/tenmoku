@@ -329,6 +329,8 @@ pub(crate) fn consent_prompt_text(pending: &PendingConsent) -> (String, String) 
             // "<sha256> <canonical path>"
             if let Some((hash, path)) = hashed.split_once(' ')
                 && hash != crate::lsp_consent::DIRECTORY
+                && hash != crate::lsp_consent::UNRESOLVED
+                && hash != crate::lsp_consent::REFUSED
             {
                 let path = path.split_once('\0').map_or(path, |(path, _)| path);
                 detail.push('\n');
