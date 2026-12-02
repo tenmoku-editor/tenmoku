@@ -90,6 +90,7 @@ workbench-lens-notebook-kernel-busy = Kernel: busy
 workbench-lens-notebook-kernel-dead = Kernel: dead
 # A toast: the file's kernel ended by itself. $file is the file's name;
 # $status is one of the three below.
+workbench-lens-notebook-revoked = The Python kernel for { $file } stopped: its folder is no longer trusted
 workbench-lens-notebook-died = The Python kernel for { $file } stopped ({ $status })
 # $code is the kernel process's exit code: 1
 workbench-lens-notebook-exit-code = exit code { $code }

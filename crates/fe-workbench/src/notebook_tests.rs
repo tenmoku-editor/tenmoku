@@ -249,6 +249,8 @@ pub(crate) fn gated(f: &mut Fixture) {
     until(f.cx, "the headers", |cx| !headers(&editor, cx).is_empty());
 }
 
+mod trust_revocation;
+
 const TWO_CELLS: &str = "# %%\nx = 1\n\n# %% [markdown]\n# notes\n\n# %% Second\nprint(x + 1)\n";
 
 #[gpui::test]
@@ -1076,10 +1078,10 @@ fn revoking_trust_stops_the_kernel(cx: &mut TestAppContext) {
     draw(cx);
     assert!(!root.join("after.txt").exists());
     // Trusted again, its header shows what became of the run: the running
-    // cell failed, the waiting one never ran.
+    // cell failed, and so did the waiting one, which never ran.
     decide(&root, true, cx);
     assert_eq!(state(&editor, 0, cx).as_deref(), Some("Failed"));
-    assert_eq!(state(&editor, 5, cx), None);
+    assert_eq!(state(&editor, 5, cx).as_deref(), Some("Failed"));
 
     // A file in a trusted folder under the root: its kernel runs in the
     // root while that's trusted, and stops when it no longer is.

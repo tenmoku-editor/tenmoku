@@ -1191,7 +1191,7 @@ impl Hub {
     }
 
     /// Stops `path`'s kernel, which runs where it's no longer trusted: its
-    /// waiting runs are cancelled, its running one fails. The next run
+    /// running run and its waiting ones fail, with one toast. The next run
     /// starts another, where it may run then.
     fn revoke(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some(engine) = self.engines.get_mut(path) else {
@@ -1207,7 +1207,7 @@ impl Hub {
         engine.status = None;
         engine.next = None;
         engine.folders.clear();
-        let running = engine.running.take().map(|(run, _)| run);
+        engine.running = None;
         for (run, owner) in std::mem::take(&mut engine.runs) {
             let Some(cell) = cell_of(&mut self.docs, owner) else {
                 continue;
@@ -1218,15 +1218,19 @@ impl Hub {
                 .is_some_and(|current| current.run == run)
             {
                 cell.current = None;
-                cell.run = match Some(run) == running {
-                    true => Some(RunState::Failed),
-                    false => cell.before,
-                };
+                cell.run = Some(RunState::Failed);
             }
         }
         engine.queue.clear();
         let path = path.to_owned();
         self.refresh_path(&path, cx);
+        toast::show(
+            cx,
+            Toast::warning(tr!(
+                "workbench-lens-notebook-revoked",
+                file = file_name(Some(&path))
+            )),
+        );
     }
 
     /// Stops `path`'s kernel, its outputs kept but stale: the next run
