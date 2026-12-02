@@ -13,6 +13,7 @@
 //! so a socket file is stale exactly when the lock is free, however the old
 //! daemon ended and however many attaches race to replace it.
 
+use crate::shim;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::{
@@ -41,7 +42,8 @@ pub struct Paths {
 impl Paths {
     /// `build`'s files under `runtime_dir/tenmoku/` when there is a runtime
     /// dir, else under `home/.cache/tenmoku-server/<build>/run/`. A folder
-    /// too long a path to hold a socket gives way to
+    /// too long a path to hold the daemon's socket, or one of its terminals'
+    /// ([`Paths::shim_dir`]), gives way to
     /// `/tmp/tenmoku-server-<uid>/`.
     pub fn new(build: &str, runtime_dir: Option<&Path>, home: Option<&Path>) -> io::Result<Paths> {
         if build.is_empty() || build.contains('/') || build.starts_with('.') {
@@ -68,7 +70,8 @@ impl Paths {
             }
         };
         let paths = Paths::in_dir(dir, stem);
-        if paths.socket.as_os_str().len() < SOCKET_PATH_MAX {
+        let longest = paths.shim_dir().join(shim::SOCKET_NAME);
+        if (paths.socket.as_os_str().len()).max(longest.as_os_str().len()) < SOCKET_PATH_MAX {
             return Ok(paths);
         }
         // SAFETY: getuid has no preconditions and can't fail.
@@ -109,26 +112,7 @@ impl Paths {
     /// create names in, and a daemon found through such a folder could be
     /// anyone's too.
     pub fn secure(&self) -> io::Result<()> {
-        let dir = &self.dir;
-        if let Some(parent) = dir.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        match DirBuilder::new().mode(0o700).create(dir) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-            _ => {}
-        }
-        let meta = fs::symlink_metadata(dir)?;
-        // SAFETY: getuid has no preconditions and can't fail.
-        if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{} isn't this user's folder", dir.display()),
-            ));
-        }
-        if meta.mode() & 0o777 != 0o700 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
+        private_dir(&self.dir)
     }
 
     /// Takes the lock: `None` if another process holds it.
@@ -147,11 +131,46 @@ impl Paths {
         }
     }
 
+    /// The folder of the terminals' `tenmoku` command and its sockets
+    /// ([`crate::ShimConfig::dir`]), beside the daemon's socket. Named for
+    /// the build in a shared folder; in the build's own, `d`, so a socket in
+    /// it has no longer a path than the daemon's.
+    pub fn shim_dir(&self) -> PathBuf {
+        match self.socket.file_stem() {
+            Some(stem) if stem == CACHE_STEM => self.dir.join("d"),
+            _ => self.socket.with_extension("d"),
+        }
+    }
+
     /// The pid the live daemon wrote in the lock, if there is one.
     pub fn daemon_pid(&self) -> Option<u32> {
         let text = fs::read_to_string(&self.lock).ok()?;
         text.trim().parse().ok()
     }
+}
+
+/// Makes `dir` this user's alone, with its parents, as [`Paths::secure`]
+/// makes its folder.
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    // SAFETY: getuid has no preconditions and can't fail.
+    if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} isn't this user's folder", dir.display()),
+        ));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// The inode at `path`, to tell the file this process made from one put in

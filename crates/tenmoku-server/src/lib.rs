@@ -16,8 +16,9 @@
 //! one of the host's loopback ports and relays it over a bulk channel of
 //! its own, for the client's port forwards (D § 8). `Open{Pty}` starts a
 //! shell on a new pty and speaks to it on a channel of its own, for the
-//! client's terminals and tasks (D § 5). The fixed service
-//! channels serve fe-host's `FsHost`, `WatchHost` and `SearchHost` from the
+//! client's terminals and tasks (D § 5), with a `tenmoku` command on its
+//! `PATH` that opens files in the client's window ([`shim`], D § 6). The
+//! fixed service channels serve fe-host's `FsHost`, `WatchHost` and `SearchHost` from the
 //! session's [`Hosts`] (D § 2.2, § 5).
 
 #![cfg(unix)]
@@ -36,6 +37,7 @@ mod paths;
 mod pty;
 mod server;
 mod services;
+pub mod shim;
 pub mod stdio;
 #[cfg(feature = "test-support")]
 pub mod testing;
@@ -44,6 +46,7 @@ pub use daemon::{Daemon, socket_link};
 pub use paths::Paths;
 pub use server::{SessionInfo, Snapshot, TERM_WAIT, TornDown};
 pub use services::{FS_WORKERS, Hosts};
+pub use shim::ShimConfig;
 
 use clock::Clock;
 use fe_remote_proto::{HandshakeError, Link, SessionToken};
@@ -68,6 +71,8 @@ pub struct Config {
     /// Makes each new session's hosts: [`Hosts::local`], unless a test
     /// gives its own.
     pub hosts: Arc<dyn Fn() -> Hosts + Send + Sync>,
+    /// The `tenmoku` command ptys get; `None` for none.
+    pub shim: Option<ShimConfig>,
 }
 
 impl Default for Config {
@@ -81,6 +86,7 @@ impl Default for Config {
             linger: LINGER,
             clock: Clock::System,
             hosts: Arc::new(Hosts::local),
+            shim: None,
         }
     }
 }

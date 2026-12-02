@@ -17,10 +17,12 @@
 //!
 //! [`Forwards`] are the window's forwarded ports over the same [`Conn`]
 //! (D § 8): a loopback listener each, relayed over `Open{Tcp}` channels.
+//! An [`OpenRequest`] is the host's, to open files here (D § 6).
 
 mod conn;
 mod forward;
 mod fs;
+mod open;
 mod pty;
 mod search;
 mod watch;
@@ -28,6 +30,7 @@ mod wire;
 
 pub use conn::{Conn, LinkError};
 pub use forward::{BadPortSpec, Forward, ForwardSource, Forwards, PortSpec, Unbound};
+pub use open::{OpenFile, OpenRequest, Refusal};
 
 use fe_host::{HostSet, ProcSpec, ProcessHost, ProcessIo};
 use std::ffi::{OsStr, OsString};

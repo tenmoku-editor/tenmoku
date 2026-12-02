@@ -22,7 +22,8 @@
 //! connection now, which whoever reconnects the window replaces. A read
 //! whose link drops runs once more on the next connection, and a write
 //! fails with [`LinkError::Lost`] (D § 7). Its [`Forwards`] forward ports
-//! through the protocol to `127.0.0.1` here (D § 8).
+//! through the protocol to `127.0.0.1` here (D § 8). An [`OpenRequest`] is
+//! a remote terminal's `tenmoku file.rs` (D § 6).
 
 pub mod bootstrap;
 mod connect;
@@ -52,7 +53,8 @@ pub use fetch::{
 };
 #[cfg(unix)]
 pub use remote::{
-    BadPortSpec, Conn, Forward, ForwardSource, Forwards, LinkError, PortSpec, RemoteHost, Unbound,
+    BadPortSpec, Conn, Forward, ForwardSource, Forwards, LinkError, OpenFile, OpenRequest,
+    PortSpec, Refusal, RemoteHost, Unbound,
 };
 pub use source::{Archive, DevServer, Payload, Release, ServerSource, is_dev_build, pack};
 #[cfg(unix)]

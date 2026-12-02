@@ -54,6 +54,9 @@ impl Daemon {
         lock.set_len(0)?;
         lock.rewind()?;
         writeln!(lock, "{}", std::process::id())?;
+        if let Some(shim) = &config.shim {
+            shim.clear();
+        }
         let listener = bind(&paths.socket)?;
         let bound = paths::inode(&paths.socket);
         log!(

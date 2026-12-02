@@ -1,5 +1,6 @@
 //! `StopSignal`: a wait ends when the stream's sender must stop, and when
-//! the stream itself is dropped, ended or not.
+//! the stream itself is dropped, ended or not; a hang-up's, when the peer
+//! ends its direction too.
 
 use crate::testing::{self, accept_any};
 use crate::{Config, Link, Mux, Status, chan};
@@ -76,4 +77,19 @@ fn a_release_ends_the_wait_with_false() {
     let signal = ours.stop_signal();
     assert!(!waited(signal.clone(), || signal.release()));
     assert!(!signal.wait());
+}
+
+#[test]
+fn the_peers_end_ends_a_hang_up_wait_with_data_still_unread() {
+    let (client, server) = pair();
+    let ours = client.stream(chan::FIRST_DYNAMIC).unwrap();
+    let theirs = server.stream(chan::FIRST_DYNAMIC).unwrap();
+    theirs.send_bytes(b"unread").unwrap();
+    let hang_up = ours.hang_up_signal();
+    assert!(!hang_up.is_stopped());
+    assert!(waited(hang_up, || theirs.end(Status::Ok).unwrap()));
+    // It only ended its own direction: this one can go on, as after a
+    // half-close.
+    assert!(!ours.stop_signal().is_stopped());
+    ours.send_bytes(b"still going").unwrap();
 }

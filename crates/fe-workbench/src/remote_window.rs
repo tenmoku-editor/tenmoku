@@ -29,6 +29,11 @@
 //!   folder above it on that host, else in a new window on its folder,
 //!   and the window opened for it closes; with the host connected
 //!   already, that's asked before any window opens.
+//! - **A remote terminal's `tenmoku file.rs`** (phase 7, [`opens`]) is a
+//!   request from the host over the connection, which the link takes: the
+//!   files open in the window the terminal is in, which each window's ptys
+//!   name in their environment, and one that waits is answered once the
+//!   files' tabs have closed.
 //! - **The window** records its location in Open Recent (in place of the
 //!   host path its open recorded as a local folder) and in its saved
 //!   layout, so the next launch reopens it remote.
@@ -166,6 +171,16 @@ pub(crate) struct RemoteLink {
     dialing: bool,
     /// Nothing has connected it, or tried to.
     fresh: bool,
+    /// What opens ptys for each window it has given hosts to, by the id
+    /// the window's terminals name it with.
+    #[cfg(unix)]
+    given: Vec<(u64, std::sync::Weak<pending::PendingHost>)>,
+    #[cfg(unix)]
+    next_given: u64,
+    /// Held by each of the host's requests to open files until it's
+    /// answered.
+    #[cfg(unix)]
+    opening: Rc<()>,
     /// The windows on it, each with its workbench.
     windows: Vec<(AnyWindowHandle, WeakEntity<Workbench>)>,
     /// The window whose askpass the connect asks through.
@@ -176,6 +191,8 @@ pub(crate) struct RemoteLink {
     _dial: Option<Task<()>>,
     /// Waits for the link to drop. Dropped, it lets the connection go.
     _lost: Option<Task<()>>,
+    /// Takes the host's requests to open files.
+    _opens: Option<Task<()>>,
 }
 
 impl RemoteLink {
@@ -192,11 +209,18 @@ impl RemoteLink {
             attempt: 0,
             dialing: false,
             fresh: true,
+            #[cfg(unix)]
+            given: Vec::new(),
+            #[cfg(unix)]
+            next_given: 0,
+            #[cfg(unix)]
+            opening: Rc::default(),
             windows: Vec::new(),
             prompting: None,
             on_connected: Vec::new(),
             _dial: None,
             _lost: None,
+            _opens: None,
         }
     }
 
@@ -248,11 +272,23 @@ impl RemoteLink {
         self.log.push('\n');
     }
 
-    /// The hosts its windows work through.
-    fn hosts(&self) -> HostSet {
+    /// How many of the host's requests to open files are unanswered.
+    #[cfg(all(test, unix))]
+    pub(crate) fn unanswered_opens(&self) -> usize {
+        Rc::strong_count(&self.opening) - 1
+    }
+
+    /// The hosts a window on it works through, the window's own: its ptys
+    /// name it.
+    fn hosts(&mut self) -> HostSet {
         #[cfg(unix)]
         {
-            pending::host_set(&self.pending)
+            let id = self.next_given;
+            self.next_given += 1;
+            let host = Arc::new(pending::PendingHost::new(self.pending.clone(), id));
+            self.given.retain(|(_, host)| host.strong_count() > 0);
+            self.given.push((id, Arc::downgrade(&host)));
+            pending::host_set(host)
         }
         #[cfg(not(unix))]
         crate::local_hosts()
@@ -406,6 +442,21 @@ impl RemoteLink {
                 .ok();
             })
         });
+        self._opens = self.conn.as_ref().and_then(|conn| {
+            let connection = conn.current()?;
+            Some(cx.spawn(async move |link, cx| {
+                while let Some(request) = connection.next_open().await {
+                    let taken = link.update(cx, |_, cx| {
+                        let link = cx.entity();
+                        let connection = Arc::downgrade(&connection);
+                        cx.defer(move |cx| opens::serve(&link, connection, request, cx));
+                    });
+                    if taken.is_err() {
+                        return;
+                    }
+                }
+            }))
+        });
         for then in std::mem::take(&mut self.on_connected) {
             cx.defer(then);
         }
@@ -421,6 +472,7 @@ impl RemoteLink {
         self.dialing = false;
         self.state = PillState::Disconnected;
         self._lost = None;
+        self._opens = None;
         self.on_connected.clear();
         #[cfg(unix)]
         {
@@ -482,6 +534,8 @@ fn link_for(host: &HostId, path: &RemotePath, cx: &mut App) -> Entity<RemoteLink
     if let Some(link) = cx.default_global::<Links>().0.get(host) {
         return link.clone();
     }
+    #[cfg(unix)]
+    opens::init(cx);
     let link = cx.new(|_| RemoteLink::new(host.clone(), path.clone()));
     cx.default_global::<Links>()
         .0
@@ -494,11 +548,14 @@ pub(crate) fn link_of(host: &HostId, cx: &App) -> Option<Entity<RemoteLink>> {
     cx.try_global::<Links>()?.0.get(host).cloned()
 }
 
-/// The hosts a window on the remote `location` works through: its host's
-/// link's, shared by every window on it. Local hosts for a local one.
+/// The hosts a window on the remote `location` works through: the window's
+/// own, over its host's link, which every window on it shares. Local hosts
+/// for a local one.
 pub fn remote_hosts(location: &ProjectLocation, cx: &mut App) -> HostSet {
     match location {
-        ProjectLocation::Remote { host, path } => link_for(host, path, cx).read(cx).hosts(),
+        ProjectLocation::Remote { host, path } => {
+            link_for(host, path, cx).update(cx, |link, _| link.hosts())
+        }
         ProjectLocation::Local(_) => crate::local_hosts(),
     }
 }
@@ -563,6 +620,16 @@ pub fn attach_remote(workbench: &Entity<Workbench>, window: &mut Window, cx: &mu
         let Some(link) = released.upgrade() else {
             return;
         };
+        // The host's last tabs go with its last window: what waits on them
+        // is told while there's still a connection.
+        #[cfg(unix)]
+        {
+            let link = link.read(cx);
+            if link.windows.iter().all(|(w, _)| *w == handle) {
+                let host = link.host.clone();
+                opens::host_closed(&host, cx);
+            }
+        }
         let last = link.update(cx, |link, cx| {
             link.windows.retain(|(w, _)| *w != handle);
             if link.windows.is_empty() {
@@ -588,6 +655,12 @@ pub fn attach_remote(workbench: &Entity<Workbench>, window: &mut Window, cx: &mu
         let check = location.clone();
         link.when_connected(move |cx| check_root(weak, handle, check, cx), cx);
     });
+}
+
+/// [`opens::told`].
+#[cfg(all(test, unix))]
+pub(crate) fn opens_told(cx: &App) -> bool {
+    opens::told(cx)
 }
 
 /// The pill entity of `workbench`'s window, if it's remote.
@@ -1029,6 +1102,441 @@ fn ssh_dial(dial: Dial) -> Result<Connection, Failed> {
     })
 }
 
+/// A remote terminal's `tenmoku file.rs` (D § 6; phase 7): the host's
+/// requests to open files, which each link takes from its connection.
+///
+/// The files open in the window the terminal says it's in, if that's one of
+/// the link's, else in the link's window on the nearest folder above them,
+/// else in any of its windows; never in a window on another host. A folder
+/// opens in a window of its own, as `tenmoku ssh://` of it does. A request
+/// is answered once its files have opened or, with `--wait`, once none has
+/// a tab in any window on its host, by its path or by another the host
+/// resolves to the same file, as a local `--wait` is (fastedit's `wait.rs`):
+/// a file that fails to open has none. A command interrupted, or whose link
+/// is lost, is forgotten whatever it's waiting for, its tabs staying.
+#[cfg(unix)]
+mod opens {
+    use std::{
+        cell::RefCell,
+        collections::BTreeSet,
+        future::poll_fn,
+        path::{Path, PathBuf},
+        rc::Rc,
+        sync::{Arc, Weak},
+        task::Poll,
+    };
+
+    use fe_host::{HostId, ProjectLocation, RemotePath};
+    use fe_remote_client::{Connection, OpenFile, OpenRequest, Refusal};
+    use fe_remote_proto::OPEN_REQUESTS;
+    use futures::future::select;
+    use gpui::{App, AsyncApp, Entity, Global, Task, WindowHandle};
+
+    use super::{RemoteLink, folder_window_above, open_remote};
+    use crate::{Pane, Workbench};
+
+    /// A request, and its part of its link's [`OPEN_REQUESTS`].
+    struct Held {
+        request: OpenRequest,
+        _slot: Rc<()>,
+    }
+
+    /// Emptied to be answered, or once the command has gone.
+    type HeldCell = Rc<RefCell<Option<Held>>>;
+
+    /// A request not yet answered.
+    struct Open {
+        id: u64,
+        host: HostId,
+        /// Weak, for the link must be able to go.
+        connection: Weak<Connection>,
+        /// Answer it once `files` have closed.
+        wait: bool,
+        files: Vec<PathBuf>,
+        /// `files` have all landed, or failed to: until then, one with no
+        /// tab just hasn't got it yet.
+        landed: bool,
+        /// The files the host says `files` are, once it has.
+        identities: Option<Vec<PathBuf>>,
+        /// The tabs the host was last asked about, none of them at any of
+        /// `files`.
+        aliases: Option<Aliases>,
+        held: HeldCell,
+        /// Opens the files, and forgets the request once its command has
+        /// gone.
+        _task: Task<()>,
+    }
+
+    /// Whether any of `tabs` is an alias of a request's file: `None` until
+    /// the host says.
+    struct Aliases {
+        tabs: BTreeSet<PathBuf>,
+        any: Option<bool>,
+        _asking: Task<()>,
+    }
+
+    #[derive(Default)]
+    struct Opens {
+        opens: Vec<Open>,
+        next_id: u64,
+        /// A look at the tabs is due once the moment's effects are over.
+        looking: bool,
+    }
+
+    impl Global for Opens {}
+
+    impl Opens {
+        fn get(&mut self, id: u64) -> Option<&mut Open> {
+            self.opens.iter_mut().find(|open| open.id == id)
+        }
+
+        fn remove(&mut self, id: u64) -> Option<Open> {
+            let ix = self.opens.iter().position(|open| open.id == id)?;
+            Some(self.opens.remove(ix))
+        }
+    }
+
+    /// Starts hearing what can end a wait, once, before the first remote
+    /// window opens.
+    pub(super) fn init(cx: &mut App) {
+        if cx.has_global::<Opens>() {
+            return;
+        }
+        cx.set_global(Opens::default());
+        cx.observe_new(|_: &mut Pane, _, cx| {
+            cx.observe_self(|_, cx| look_soon(cx)).detach();
+            // Close Pane says nothing else.
+            cx.on_release(|_, cx| look_soon(cx)).detach();
+        })
+        .detach();
+        cx.on_window_closed(|cx, _| look_soon(cx)).detach();
+        cx.on_app_quit(|cx| {
+            for open in std::mem::take(&mut cx.global_mut::<Opens>().opens) {
+                open.done();
+            }
+            async {}
+        })
+        .detach();
+    }
+
+    /// The last window on `host` has closed, its link about to: nothing
+    /// asked of it is open, or will be.
+    pub(super) fn host_closed(host: &HostId, cx: &mut App) {
+        let over: Vec<Open> = (cx.global_mut::<Opens>().opens)
+            .extract_if(.., |open| open.host == *host)
+            .collect();
+        over.into_iter().for_each(Open::done);
+    }
+
+    impl Open {
+        fn done(self) {
+            if let Some(held) = self.held.take() {
+                held.request.done();
+            }
+        }
+    }
+
+    /// Ends once the command has gone.
+    async fn gone(held: HeldCell) {
+        poll_fn(|task| match held.borrow_mut().as_mut() {
+            Some(held) => held.request.poll_gone(task),
+            None => Poll::Ready(()),
+        })
+        .await;
+    }
+
+    /// Opens what `request`, from `link`'s host, asks to.
+    pub(super) fn serve(
+        link: &Entity<RemoteLink>,
+        connection: Weak<Connection>,
+        mut request: OpenRequest,
+        cx: &mut App,
+    ) {
+        let (slot, host) = {
+            let link = link.read(cx);
+            // One count is the link's own.
+            let free = Rc::strong_count(&link.opening) <= OPEN_REQUESTS;
+            (free.then(|| link.opening.clone()), link.host.clone())
+        };
+        let Some(slot) = slot else {
+            return request.refuse(Refusal::TooMany);
+        };
+        let Some(window) = owner(link, &request, cx) else {
+            return request.refuse(Refusal::NoWindow);
+        };
+        (window.update(cx, |_, window, _| window.activate_window())).ok();
+        let asked = std::mem::take(&mut request.files);
+        let files: Vec<PathBuf> = (asked.iter())
+            .filter(|file| !file.folder)
+            .map(|file| file.path.clone())
+            .collect();
+        let wait = request.wait && !files.is_empty();
+        let held = Rc::new(RefCell::new(Some(Held {
+            request,
+            _slot: slot,
+        })));
+        let opens = cx.global_mut::<Opens>();
+        let id = opens.next_id;
+        opens.next_id += 1;
+        let gone = gone(held.clone());
+        let opening = {
+            let (connection, host) = (connection.clone(), host.clone());
+            cx.spawn(async move |cx| {
+                // One after another, so their tabs are in order.
+                for file in asked {
+                    if file.folder {
+                        cx.update(|cx| open_folder(&host, &file.path, cx));
+                    } else {
+                        open(window, &file, cx).await;
+                    }
+                }
+                let Some(files) = cx.update(|cx| landed(id, cx)) else {
+                    return;
+                };
+                let identities = identities(&connection, files).await;
+                cx.update(|cx| {
+                    if let Some(open) = cx.global_mut::<Opens>().get(id) {
+                        open.identities = Some(identities);
+                        look_soon(cx);
+                    }
+                });
+                // The command may still go.
+                std::future::pending::<()>().await;
+            })
+        };
+        // The command may go while its files are opening: one can wait on a
+        // save, or a pipe.
+        let task = cx.spawn(async move |cx| {
+            select(std::pin::pin!(gone), opening).await;
+            cx.update(|cx| drop(cx.global_mut::<Opens>().remove(id)));
+        });
+        cx.global_mut::<Opens>().opens.push(Open {
+            id,
+            host,
+            connection,
+            wait,
+            files,
+            landed: false,
+            identities: None,
+            aliases: None,
+            held,
+            _task: task,
+        });
+    }
+
+    /// Request `id`'s files have landed: it's answered unless it waits,
+    /// and then gives what it waits on.
+    fn landed(id: u64, cx: &mut App) -> Option<Vec<PathBuf>> {
+        let opens = cx.global_mut::<Opens>();
+        let open = opens.get(id)?;
+        open.landed = true;
+        if !open.wait {
+            opens.remove(id)?.done();
+            return None;
+        }
+        let files = open.files.clone();
+        look_soon(cx);
+        Some(files)
+    }
+
+    /// The files the host says `paths` are, those it can.
+    async fn identities(
+        connection: &Weak<Connection>,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Vec<PathBuf> {
+        let mut identities = Vec::new();
+        for path in paths {
+            let Some(asked) = connection.upgrade().map(|c| c.file_identity(&path)) else {
+                break;
+            };
+            identities.extend(asked.await);
+        }
+        identities
+    }
+
+    /// The window `request` is for; see the module docs.
+    fn owner(
+        link: &Entity<RemoteLink>,
+        request: &OpenRequest,
+        cx: &App,
+    ) -> Option<WindowHandle<Workbench>> {
+        let of_link = link.read(cx);
+        let windows = || {
+            (of_link.windows.iter()).filter_map(|(window, workbench)| {
+                Some((window.downcast::<Workbench>()?, workbench.upgrade()?))
+            })
+        };
+        let named = request.window.and_then(|id| {
+            let (_, host) = of_link.given.iter().find(|(given, _)| *given == id)?;
+            let host = host.upgrade()?;
+            windows().find(|(_, workbench)| {
+                let pty = Arc::as_ptr(&workbench.read(cx).hosts.pty);
+                std::ptr::addr_eq(pty, Arc::as_ptr(&host))
+            })
+        });
+        if let Some((window, _)) = named {
+            return Some(window);
+        }
+        let above = (request.files.first())
+            .and_then(|file| location(&of_link.host, &file.path))
+            .and_then(|file| folder_window_above(&file, None, cx));
+        above.or_else(|| Some(windows().next()?.0))
+    }
+
+    fn location(host: &HostId, path: &Path) -> Option<ProjectLocation> {
+        use std::os::unix::ffi::OsStrExt as _;
+        Some(ProjectLocation::Remote {
+            host: host.clone(),
+            path: RemotePath::new(path.as_os_str().as_bytes())?,
+        })
+    }
+
+    fn open_folder(host: &HostId, path: &Path, cx: &mut App) {
+        if let Some(folder) = location(host, path) {
+            open_remote(folder, cx);
+        }
+    }
+
+    /// Opens `file` in `window`, at its place, until it's in its tab or has
+    /// failed to open, or the window has closed.
+    async fn open(window: WindowHandle<Workbench>, file: &OpenFile, cx: &mut AsyncApp) {
+        let (path, line, column) = (file.path.clone(), file.line, file.column);
+        let landing = window.update(cx, |workbench, window, cx| {
+            workbench.open_document_at(path, line, column, window, cx)
+        });
+        if let Ok(landing) = landing {
+            cx.update(|cx| while_open(window, landing, cx)).await;
+        }
+    }
+
+    /// `task`, given up on if `window` closes first: what's opening in a
+    /// window waits on its panes, and hears nothing more from them once it
+    /// has gone.
+    fn while_open(window: WindowHandle<Workbench>, task: Task<()>, cx: &mut App) -> Task<()> {
+        let id = window.window_id();
+        let (close, closed) = async_channel::bounded::<()>(1);
+        let closing = cx.on_window_closed(move |_, gone| {
+            if gone == id {
+                close.try_send(()).ok();
+            }
+        });
+        cx.spawn(async move |_| {
+            let _closing = closing;
+            select(task, std::pin::pin!(closed.recv())).await;
+        })
+    }
+
+    /// Has the tabs looked at once the moment's effects are over: a tab
+    /// moving between panes leaves one before it reaches the other.
+    fn look_soon(cx: &mut App) {
+        // Read-only at first: this runs whenever any pane changes.
+        let opens = cx.global::<Opens>();
+        if opens.opens.is_empty() || opens.looking {
+            return;
+        }
+        cx.global_mut::<Opens>().looking = true;
+        cx.defer(|cx| {
+            cx.global_mut::<Opens>().looking = false;
+            look(cx);
+        });
+    }
+
+    /// Answers each wait whose files have no tab left.
+    fn look(cx: &mut App) {
+        let shown = open_tabs(cx);
+        let mut ask = Vec::new();
+        let over: Vec<Open> = (cx.global_mut::<Opens>().opens)
+            .extract_if(.., |open| {
+                if !open.wait || !open.landed {
+                    return false;
+                }
+                let tabs: BTreeSet<PathBuf> = (shown.iter())
+                    .filter(|(host, _)| *host == open.host)
+                    .map(|(_, tab)| tab.clone())
+                    .collect();
+                // The paths alone first: this runs whenever a pane changes.
+                if tabs.is_empty() || open.files.iter().any(|file| tabs.contains(file)) {
+                    return tabs.is_empty();
+                }
+                match &open.aliases {
+                    Some(asked) if asked.tabs == tabs => asked.any == Some(false),
+                    _ => {
+                        if open.identities.is_some() {
+                            ask.push((open.id, tabs));
+                        }
+                        false
+                    }
+                }
+            })
+            .collect();
+        over.into_iter().for_each(Open::done);
+        for (id, tabs) in ask {
+            ask_aliases(id, tabs, cx);
+        }
+    }
+
+    /// Asks request `id`'s host whether any of `tabs` is another path to one
+    /// of its files.
+    fn ask_aliases(id: u64, tabs: BTreeSet<PathBuf>, cx: &mut App) {
+        let Some(open) = cx.global_mut::<Opens>().get(id) else {
+            return;
+        };
+        let (connection, asked) = (open.connection.clone(), tabs.clone());
+        let asking = cx.spawn(async move |cx| {
+            let there = identities(&connection, asked).await;
+            cx.update(|cx| {
+                let Some(open) = cx.global_mut::<Opens>().get(id) else {
+                    return;
+                };
+                let files = open.identities.iter().flatten();
+                let any = files.into_iter().any(|file| there.contains(file));
+                if let Some(aliases) = &mut open.aliases {
+                    aliases.any = Some(any);
+                }
+                look_soon(cx);
+            });
+        });
+        if let Some(open) = cx.global_mut::<Opens>().get(id) {
+            // In place of any asked of other tabs, which is dropped.
+            open.aliases = Some(Aliases {
+                tabs,
+                any: None,
+                _asking: asking,
+            });
+        }
+    }
+
+    /// Whether the host has said all it has been asked of which files are
+    /// whose, and every look at the tabs is over.
+    #[cfg(test)]
+    pub(super) fn told(cx: &App) -> bool {
+        let opens = cx.global::<Opens>();
+        !opens.looking
+            && (opens.opens.iter()).all(|open| {
+                open.identities.is_some() && open.aliases.as_ref().is_none_or(|a| a.any.is_some())
+            })
+    }
+
+    /// The file of every tab of every remote window, with its host.
+    fn open_tabs(cx: &App) -> Vec<(HostId, PathBuf)> {
+        (cx.windows().into_iter())
+            .filter_map(|window| window.downcast::<Workbench>())
+            .filter_map(|window| window.read(cx).ok())
+            .filter_map(|workbench| match workbench.location()? {
+                ProjectLocation::Remote { host, .. } => Some((host, workbench)),
+                ProjectLocation::Local(_) => None,
+            })
+            .flat_map(|(host, workbench)| {
+                let panes = workbench.pane_group(cx).panes();
+                (panes.into_iter())
+                    .flat_map(|pane| pane.read(cx).tabs())
+                    .filter_map(|tab| Some((host.clone(), tab.path.clone()?)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+
 /// A remote window's hosts before and after its first connect: a call
 /// waits for the connect, then goes to the [`RemoteHost`], or fails if it
 /// failed.
@@ -1049,6 +1557,7 @@ mod pending {
         Stream, Subscription, TrashRecord, WatchHost, WriteError, WriteExpect,
     };
     use fe_remote_client::{LinkError, RemoteHost};
+    use fe_remote_proto::WINDOW_ENV;
 
     #[derive(Default)]
     enum Slot {
@@ -1125,9 +1634,8 @@ mod pending {
         }
     }
 
-    /// The hosts that call through `pending`.
-    pub(super) fn host_set(pending: &Arc<Pending>) -> HostSet {
-        let host = Arc::new(PendingHost(pending.clone()));
+    /// The hosts that call through `host`.
+    pub(super) fn host_set(host: Arc<PendingHost>) -> HostSet {
         HostSet {
             fs: host.clone(),
             watch: host.clone(),
@@ -1137,11 +1645,22 @@ mod pending {
         }
     }
 
-    pub(super) struct PendingHost(Arc<Pending>);
+    /// One window's way to its link's host.
+    pub(super) struct PendingHost {
+        pending: Arc<Pending>,
+        /// What the window's terminals name it by.
+        window: u64,
+    }
+
+    impl PendingHost {
+        pub(super) fn new(pending: Arc<Pending>, window: u64) -> Self {
+            Self { pending, window }
+        }
+    }
 
     impl FsHost for PendingHost {
         fn read(&self, path: &Path) -> io::Result<(Vec<u8>, DiskStamp)> {
-            self.0.host()?.read(path)
+            self.pending.host()?.read(path)
         }
 
         fn write_atomic(
@@ -1150,25 +1669,25 @@ mod pending {
             bytes: &[u8],
             expect: WriteExpect,
         ) -> Result<DiskStamp, WriteError> {
-            (self.0.host())
+            (self.pending.host())
                 .map_err(WriteError::Io)?
                 .write_atomic(path, bytes, expect)
         }
 
         fn stat(&self, path: &Path) -> io::Result<Option<Stat>> {
-            self.0.host()?.stat(path)
+            self.pending.host()?.stat(path)
         }
 
         fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
-            self.0.host()?.list_dir(path)
+            self.pending.host()?.list_dir(path)
         }
 
         fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-            self.0.host()?.canonicalize(path)
+            self.pending.host()?.canonicalize(path)
         }
 
         fn list_tree(&self, request: &ListRequest) -> ListReply {
-            match self.0.host() {
+            match self.pending.host() {
                 Ok(host) => host.list_tree(request),
                 Err(error) => ListReply {
                     result: Err(error),
@@ -1186,19 +1705,19 @@ mod pending {
             contents: &[u8],
             folder: bool,
         ) -> io::Result<Created> {
-            (self.0.host()?).create_recorded(root, dir, name, contents, folder)
+            (self.pending.host()?).create_recorded(root, dir, name, contents, folder)
         }
 
         fn rename(&self, root: &Path, from: &Path, new_name: &str) -> io::Result<PathBuf> {
-            self.0.host()?.rename(root, from, new_name)
+            self.pending.host()?.rename(root, from, new_name)
         }
 
         fn duplicate_recorded(&self, root: &Path, path: &Path) -> io::Result<Placed> {
-            self.0.host()?.duplicate_recorded(root, path)
+            self.pending.host()?.duplicate_recorded(root, path)
         }
 
         fn copy_into_recorded(&self, root: &Path, path: &Path, dir: &Path) -> io::Result<Placed> {
-            self.0.host()?.copy_into_recorded(root, path, dir)
+            self.pending.host()?.copy_into_recorded(root, path, dir)
         }
 
         fn paste_name(
@@ -1208,7 +1727,7 @@ mod pending {
             dir: &Path,
             planned: &[OsString],
         ) -> io::Result<OsString> {
-            self.0.host()?.paste_name(root, path, dir, planned)
+            self.pending.host()?.paste_name(root, path, dir, planned)
         }
 
         fn move_into(
@@ -1218,37 +1737,39 @@ mod pending {
             dir: &Path,
             name: &OsStr,
         ) -> io::Result<PathBuf> {
-            self.0.host()?.move_into(root, from, dir, name)
+            self.pending.host()?.move_into(root, from, dir, name)
         }
 
         fn trash_recorded(&self, root: &Path, paths: &[PathBuf]) -> io::Result<Vec<TrashRecord>> {
-            self.0.host()?.trash_recorded(root, paths)
+            self.pending.host()?.trash_recorded(root, paths)
         }
 
         fn restores_from_trash(&self) -> bool {
-            self.0.now().is_ok_and(|host| host.restores_from_trash())
+            self.pending
+                .now()
+                .is_ok_and(|host| host.restores_from_trash())
         }
 
         fn restore(&self, root: &Path, trashed: &mut TrashRecord) -> io::Result<PathBuf> {
-            self.0.host()?.restore(root, trashed)
+            self.pending.host()?.restore(root, trashed)
         }
 
         fn in_trash(&self, trashed: &TrashRecord) -> io::Result<bool> {
-            self.0.host()?.in_trash(trashed)
+            self.pending.host()?.in_trash(trashed)
         }
 
         fn exists(&self, root: &Path, path: &Path) -> io::Result<bool> {
-            self.0.host()?.exists(root, path)
+            self.pending.host()?.exists(root, path)
         }
 
         fn truncate(&self, root: &Path, path: &Path) -> io::Result<()> {
-            self.0.host()?.truncate(root, path)
+            self.pending.host()?.truncate(root, path)
         }
     }
 
     impl WatchHost for PendingHost {
         fn watch(&self, root: &Path) -> io::Result<Subscription<Vec<FsChange>>> {
-            self.0.host()?.watch(root)
+            self.pending.host()?.watch(root)
         }
     }
 
@@ -1260,14 +1781,14 @@ mod pending {
             options: &SearchOptions,
             filter: &SearchFilter,
         ) -> SearchStream {
-            match self.0.host() {
+            match self.pending.host() {
                 Ok(host) => host.search(root, query, options, filter),
                 Err(error) => Stream::ended_with(Err(SearchFailed::Io(error))),
             }
         }
 
         fn files(&self, root: &Path, filter: &SearchFilter) -> FilesStream {
-            match self.0.host() {
+            match self.pending.host() {
                 Ok(host) => host.files(root, filter),
                 Err(error) => Stream::ended_with(Err(SearchFailed::Io(error))),
             }
@@ -1280,25 +1801,26 @@ mod pending {
             &self,
             shell: Option<(String, Vec<String>)>,
             cwd: &Path,
-            env: HashMap<String, String>,
+            mut env: HashMap<String, String>,
             size: PtySize,
         ) -> io::Result<PtyIo> {
-            self.0.now()?.open(shell, cwd, env, size)
+            env.insert(WINDOW_ENV.to_owned(), self.window.to_string());
+            self.pending.now()?.open(shell, cwd, env, size)
         }
     }
 
     /// Never waits, as a pty's open doesn't.
     impl ProcessHost for PendingHost {
         fn spawn(&self, spec: ProcSpec) -> io::Result<ProcessIo> {
-            self.0.now()?.spawn(spec)
+            self.pending.now()?.spawn(spec)
         }
 
         fn which(&self, program: &OsStr) -> Option<PathBuf> {
-            self.0.now().ok()?.which(program)
+            self.pending.now().ok()?.which(program)
         }
 
         fn login_path(&self) -> Option<OsString> {
-            self.0.now().ok()?.login_path()
+            self.pending.now().ok()?.login_path()
         }
     }
 }

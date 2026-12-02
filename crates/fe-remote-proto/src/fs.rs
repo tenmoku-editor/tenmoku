@@ -99,6 +99,11 @@ pub enum FsOp {
     Exists { root: PathBytes, path: PathBytes },
     /// Replies nothing: its `End(Ok)` says it's done.
     Truncate { root: PathBytes, path: PathBytes },
+
+    /// Which file a save to `path` writes, to tell two paths to one file
+    /// from two files: replies [`FsData::Path`] with `path` canonical, its
+    /// symlinks followed even when the last one's target is missing.
+    Identity { path: PathBytes },
 }
 
 /// fe-host's `ListRequest`, less the global excludes, which are the

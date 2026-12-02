@@ -78,12 +78,16 @@ pub enum StreamResume {
     Gap { chan: u16, lost: u64 },
 }
 
-/// A `Request` body on channel 0.
+/// A `Request` body on channel 0: `Open` from the client, `OpenFiles` from
+/// the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlOp {
     /// Opens a dynamic channel. The reply is one `Data` frame with
     /// [`Opened`], then `End`.
     Open(OpenTarget),
+    /// The host's, for the client to open files in a window. The reply is
+    /// an `End` alone.
+    OpenFiles(crate::OpenFiles),
 }
 
 /// What an `Open` connects a new channel to. Later phases add language

@@ -11,6 +11,7 @@ use crate::clock::Clock;
 use crate::forward;
 use crate::pty;
 use crate::services::Services;
+use crate::shim::Shim;
 use fe_remote_proto::{
     Accept, ControlOp, HandshakeError, Hello, Incoming, IoError, IoKind, Link, Mux, OpenTarget,
     PathBytes, SessionToken, Status, chan,
@@ -199,13 +200,15 @@ impl Shared {
         // Shared with the threads that answer `Open`.
         let mux = Arc::new(mux);
         let channels = Arc::new(forward::Channels::new());
+        let shim = Arc::new(Shim::new(self.config.shim.clone()));
         while let Some(incoming) = mux.accept() {
             if incoming.header.chan == chan::CONTROL {
-                answer(&mux, &channels, incoming);
+                answer(&mux, &channels, &shim, incoming);
             } else {
                 services.serve(incoming);
             }
         }
+        shim.stop();
         drop(services);
         let lost = mux.wait_lost();
         log!("session {} lost its link: {lost}", hex(token));
@@ -576,14 +579,18 @@ fn signal_group(leader: &Child, signal: libc::c_int) {
 
 /// Answers a request on the control channel. Only `Open` is one: of a
 /// TCP connection to a loopback port (D § 8), or of a pty (D § 5).
-fn answer(mux: &Arc<Mux>, channels: &Arc<forward::Channels>, incoming: Incoming) {
+fn answer(mux: &Arc<Mux>, channels: &Arc<forward::Channels>, shim: &Arc<Shim>, incoming: Incoming) {
     let status = match incoming.op::<ControlOp>() {
         Ok(ControlOp::Open(OpenTarget::Tcp { host, port })) => {
             return forward::open(mux, channels, incoming, host, port);
         }
         Ok(ControlOp::Open(OpenTarget::Pty(open))) => {
-            return pty::open(mux, channels, incoming, open);
+            return pty::open(mux, channels, shim, incoming, open);
         }
+        Ok(ControlOp::OpenFiles(_)) => Status::Error(IoError {
+            kind: IoKind::Unsupported,
+            message: "files open at the client".into(),
+        }),
         Err(e) => Status::Error(IoError {
             kind: IoKind::InvalidData,
             message: e.to_string(),
@@ -594,7 +601,7 @@ fn answer(mux: &Arc<Mux>, channels: &Arc<forward::Channels>, incoming: Incoming)
 }
 
 /// 16 bytes from the system's random source.
-fn random() -> io::Result<[u8; 16]> {
+pub(crate) fn random() -> io::Result<[u8; 16]> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes)

@@ -17,12 +17,15 @@
 //! holds the client's sends to the channel's window. Neither blocks the
 //! other direction.
 //!
+//! Its environment gets the `tenmoku` command ([`crate::shim`]).
+//!
 //! The pty belongs to the link: the client ending its direction, a
 //! cancel or a lost link hangs the shell up (SIGHUP) and reaps it, as
 //! closing a local terminal does. Keeping it through the session's grace
 //! and resuming its output is phase 9's (T1991).
 
 use crate::forward::Channels;
+use crate::shim::Shim;
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty as _, EventedReadWrite as _};
 use fe_remote_proto::{
     Event, Incoming, IoError, Mux, Opened, PTY_BYTES, PtyIn, PtyOpen, PtyOut, PtySize, Status,
@@ -59,11 +62,18 @@ const WATCH_STACK: usize = 64 * 1024;
 
 /// Answers `Open{Pty}` on a thread of its own, which then runs the pty
 /// until it ends, so starting the shell holds up no other request.
-pub(crate) fn open(mux: &Arc<Mux>, channels: &Arc<Channels>, incoming: Incoming, open: PtyOpen) {
-    let (mux, channels) = (mux.clone(), channels.clone());
-    let spawned = thread::Builder::new()
-        .name("pty".into())
-        .spawn(move || serve(&mux, &channels, incoming, &open));
+pub(crate) fn open(
+    mux: &Arc<Mux>,
+    channels: &Arc<Channels>,
+    shim: &Arc<Shim>,
+    incoming: Incoming,
+    mut open: PtyOpen,
+) {
+    let (mux, channels, shim) = (mux.clone(), channels.clone(), shim.clone());
+    let spawned = thread::Builder::new().name("pty".into()).spawn(move || {
+        shim.provide(&mux, &mut open);
+        serve(&mux, &channels, incoming, &open)
+    });
     if let Err(e) = spawned {
         // The request went with the thread, and a request dropped
         // unanswered ends with an error.
@@ -115,9 +125,10 @@ fn serve(mux: &Mux, channels: &Channels, incoming: Incoming, open: &PtyOpen) {
             return;
         }
     };
-    // A cancel or a lost link wakes the loop whatever it waits for: room
-    // in the pty for input it holds, credit, or nothing at all.
-    let stop = stream.stop_signal();
+    // The client ending its direction, a cancel or a lost link wakes the
+    // loop whatever it waits for: room in the pty for input it holds,
+    // credit, or nothing at all.
+    let stop = stream.hang_up_signal();
     let watching = (stop.clone(), poll.clone());
     let watched = thread::Builder::new()
         .name(format!("pty-stop-{chan}"))
@@ -204,7 +215,8 @@ struct Pump {
     pty: tty::Pty,
     stream: Stream,
     poll: Arc<Poller>,
-    /// Says when the client cancels or the link is lost.
+    /// Says when the client ends its direction or cancels, or the link is
+    /// lost.
     stop: StopSignal,
     /// Taken off the channel, not yet written to the pty.
     input: Vec<u8>,
@@ -446,8 +458,8 @@ impl Pump {
     }
 }
 
-/// Wakes the loop's poller, as the channel's waker.
-struct Notify(Arc<Poller>);
+/// Wakes a poller, as a stream's waker.
+pub(crate) struct Notify(pub(crate) Arc<Poller>);
 
 impl Wake for Notify {
     fn wake(self: Arc<Self>) {
@@ -458,3 +470,7 @@ impl Wake for Notify {
         let _ = self.0.notify();
     }
 }
+
+#[cfg(test)]
+#[path = "pty_tests.rs"]
+mod tests;

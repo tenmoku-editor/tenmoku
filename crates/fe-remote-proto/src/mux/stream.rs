@@ -372,6 +372,18 @@ impl Stream {
             key: self.key,
             cv: self.cv.clone(),
             released: Arc::new(AtomicBool::new(false)),
+            at_end: false,
+        }
+    }
+
+    /// [`Stream::stop_signal`], which the peer's `End` stops too, whether or
+    /// not it, and what came before it, has been received: for a stream
+    /// whose peer ending its own direction is its hang-up, so one that isn't
+    /// being read still sees it.
+    pub fn hang_up_signal(&self) -> StopSignal {
+        StopSignal {
+            at_end: true,
+            ..self.stop_signal()
         }
     }
 }
@@ -383,11 +395,14 @@ pub struct StopSignal {
     key: Key,
     cv: Arc<Condvar>,
     released: Arc<AtomicBool>,
+    /// The peer's `End` stops it too.
+    at_end: bool,
 }
 
 impl StopSignal {
     /// Waits until the stream's sender must stop: the peer cancelled, or
-    /// the link is lost, or the [`Stream`] has been dropped. True then;
+    /// the link is lost, or the [`Stream`] has been dropped, or, for
+    /// [`Stream::hang_up_signal`], the peer ended its direction. True then;
     /// false if [`StopSignal::release`] came first.
     pub fn wait(&self) -> bool {
         let mut st = self.shared.lock();
@@ -409,7 +424,9 @@ impl StopSignal {
 
     fn stopped(&self, st: &super::state::State) -> bool {
         st.lost.is_some()
-            || (st.routes.get(&self.key)).is_none_or(|r| r.stopped || r.holder == Holder::Dropped)
+            || (st.routes.get(&self.key)).is_none_or(|r| {
+                r.stopped || r.holder == Holder::Dropped || (self.at_end && r.closed_in)
+            })
     }
 
     /// Ends every [`StopSignal::wait`], now and later, with false.

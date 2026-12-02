@@ -13,7 +13,7 @@ use crate::source::{DevServer, Payload, ServerSource};
 use crate::transport::{Link, RemoteTransport};
 use fe_git::askpass::Withdrawn;
 use fe_git::{Askpass, AskpassRequest};
-use fe_remote_proto::{Config, HandshakeError, Location, Mux, Welcome};
+use fe_remote_proto::{Config, HandshakeError, Location, Mux, OPEN_REQUESTS, Welcome};
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufReader, Read, Write};
@@ -614,11 +614,12 @@ pub fn server_build(reason: &str) -> Option<String> {
     Some(build[..build.find('"')?].to_owned())
 }
 
-/// The handshake's config. This side takes no requests from the host
-/// (nothing here calls [`Mux::accept`]), so the first one loses the link.
+/// The handshake's config. The only requests this side takes from the host
+/// are its [`OPEN_REQUESTS`] to open files (`Connection::next_open`): one
+/// more than that waiting loses the link.
 fn client_config(mux: &Config) -> Config {
     Config {
-        accept_cap: 0,
+        accept_cap: OPEN_REQUESTS,
         ..mux.clone()
     }
 }
@@ -671,10 +672,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_client_takes_no_requests_from_the_host() {
+    fn the_client_lets_no_more_requests_wait_than_the_host_asks_at_once() {
         let mux = Config::default();
-        assert_ne!(mux.accept_cap, 0);
-        assert_eq!(client_config(&mux).accept_cap, 0);
+        assert_ne!(mux.accept_cap, OPEN_REQUESTS);
+        assert_eq!(client_config(&mux).accept_cap, OPEN_REQUESTS);
     }
 
     #[test]

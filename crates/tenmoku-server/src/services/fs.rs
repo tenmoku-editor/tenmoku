@@ -12,6 +12,7 @@ use fe_remote_proto::{
     CHUNK, Event, FsData, FsOp, Incoming, IoError, IoKind, MuxError, Status, Stream,
 };
 use std::io;
+use std::path::PathBuf;
 
 /// How many bytes of an upload are set aside before they arrive: past
 /// this, the buffer grows as they come, so a `len` alone can't make the
@@ -84,6 +85,28 @@ fn go_on(stream: &Stream) -> Result<(), Failed> {
     Ok(())
 }
 
+/// [`FsOp::Identity`]: fe-editor's `save_target` with its folder resolved,
+/// as fe-workbench's `file_identity` has it of a local file.
+fn identity(host: &dyn FsHost, mut path: PathBuf) -> io::Result<PathBuf> {
+    // As many symlinks as the system follows.
+    for _ in 0..40 {
+        match host.canonicalize(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            found => return found,
+        }
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let folder = host.canonicalize(folder)?;
+        let there = folder.join(name);
+        match std::fs::read_link(&there) {
+            Ok(target) => path = folder.join(target),
+            Err(_) => return Ok(there),
+        }
+    }
+    Err(io::Error::other("too many symlinks"))
+}
+
 fn run(host: &dyn FsHost, op: FsOp, stream: &mut Stream) -> Result<(), Failed> {
     go_on(stream)?;
     match op {
@@ -123,6 +146,10 @@ fn run(host: &dyn FsHost, op: FsOp, stream: &mut Stream) -> Result<(), Failed> {
         FsOp::Canonicalize { path } => {
             let canonical = host.canonicalize(&absolute(&path)?)?;
             stream.send(&FsData::Path(convert::bytes(&canonical)))?;
+        }
+        FsOp::Identity { path } => {
+            let identity = identity(host, absolute(&path)?)?;
+            stream.send(&FsData::Path(convert::bytes(&identity)))?;
         }
         FsOp::ListTree(list) => {
             absolute(&list.root)?;
