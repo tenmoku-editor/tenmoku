@@ -12,7 +12,12 @@ use gpui::{
     Bounds, Entity, Focusable as _, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px,
 };
 
-use crate::{commands::RunCommand, inlay_hints::InlayHint, *};
+use crate::{
+    commands::RunCommand,
+    hover::HOVER_DELAY,
+    inlay_hints::{InlayHint, InlayHintFuture, InlayHintHost},
+    *,
+};
 
 const TEXT: &str = "let a = f(1);\n";
 
@@ -270,4 +275,85 @@ fn hints_from_a_compacted_version_are_dropped(cx: &mut TestAppContext) {
     assert!(view.read_with(cx, |view, _| view.inlay_hints()).is_empty());
     park_then_draw(cx);
     assert!(painted(&view, cx).is_empty());
+}
+
+/// How long [`Relabels`] takes.
+const RESOLVING: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Resolves every hint to a longer label, with `tooltip`, after [`RESOLVING`].
+struct Relabels {
+    tooltip: Option<String>,
+    executor: gpui::BackgroundExecutor,
+}
+
+impl InlayHintHost for Relabels {
+    fn resolve(&self, hint: InlayHint) -> InlayHintFuture {
+        let (tooltip, executor) = (self.tooltip.clone(), self.executor.clone());
+        Box::pin(async move {
+            executor.timer(RESOLVING).await;
+            InlayHint {
+                label: ": a much longer label".to_string(),
+                tooltip,
+                ..hint
+            }
+        })
+    }
+}
+
+/// Resting on a hint whose label resolves to a longer one paints it in as much room as it
+/// takes, the text after it moved, and redraws without another reason to.
+fn resolves_to_a_longer_label(tooltip: Option<&str>, cx: &mut TestAppContext) {
+    let (view, cx) = editor(cx);
+    let host = Rc::new(Relabels {
+        tooltip: tooltip.map(str::to_string),
+        executor: cx.executor(),
+    });
+    view.update(cx, |view, _| view.set_inlay_hint_host(Some(host)));
+    set_hints(&view, cx);
+    let short = painted(&view, cx);
+    let at = short[0].1.center();
+
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.run_until_parked();
+    cx.executor().advance_clock(HOVER_DELAY);
+    park_then_draw(cx);
+    assert_eq!(painted(&view, cx), short, "while it resolves");
+
+    // The resolved label's redraw alone, the popover's being done.
+    let notified = Rc::new(std::cell::Cell::new(None));
+    let seen = notified.clone();
+    let _seen = cx.update(|_, cx| {
+        cx.observe(&view, move |view, cx| {
+            seen.set(Some(view.read(cx).inlay_hints_bounds.is_empty()));
+        })
+    });
+    cx.executor().advance_clock(RESOLVING);
+    cx.run_until_parked();
+    // With where the old labels were forgotten until it's painted.
+    assert_eq!(notified.get(), Some(true));
+    park_then_draw(cx);
+
+    let long = painted(&view, cx);
+    assert_eq!(labels(&long), [" : a much longer label", "x: "]);
+    assert!(long[0].1.size.width > short[0].1.size.width * 2.);
+    assert_near(long[0].1.left(), short[0].1.left());
+    // Nothing after it is under it.
+    assert!(caret_x(&view, 8, cx) >= long[0].1.right());
+    let grown = long[0].1.size.width - short[0].1.size.width;
+    assert_near(long[1].1.left(), short[1].1.left() + grown);
+    // The new room is where the pointer finds it.
+    let end = point(long[0].1.right() - px(2.), long[0].1.center().y);
+    let found = view.read_with(cx, |view, _| view.inlay_hint_at(end));
+    assert!(found.is_some());
+    assert_eq!(found, view.read_with(cx, |view, _| view.inlay_hint_at(at)));
+}
+
+#[gpui::test]
+fn a_longer_resolved_label_takes_its_room(cx: &mut TestAppContext) {
+    resolves_to_a_longer_label(Some("the type"), cx);
+}
+
+#[gpui::test]
+fn a_longer_resolved_label_without_a_tooltip_takes_its_room(cx: &mut TestAppContext) {
+    resolves_to_a_longer_label(None, cx);
 }

@@ -1,22 +1,27 @@
 //! The lightbulb by the caret's row, as VS Code shows it: once the active
 //! editor's caret (or selection) has rested [`REST`] on a buffer one of
-//! whose servers provides code actions, they're asked for the actions there
-//! (merged in fe-lsp), with `triggerKind` automatic and no kind named, and
+//! whose servers, or a plugin, provides code actions, they're asked for the
+//! actions there (merged in fe-lsp), with `triggerKind` automatic and no kind named, and
 //! the gutter shows a lightbulb on the caret's row if any enabled action
 //! other than a `source` one comes back: the blue one when one is a
 //! preferred quick fix. A click on it runs Quick Fix (`lsp.code_actions`).
 //!
 //! Moving or editing hides it at once and restarts the wait, and an answer
 //! for an old selection or version is dropped. Another editor becoming
-//! active, `editor.lightbulb` turning off, or the buffer leaving its servers
-//! clears the glyph and the pending request.
+//! active, `editor.lightbulb` turning off, or the buffer's providers changing
+//! (it leaves its servers, or a plugin loads or unloads) clears the glyph and
+//! the pending request.
 
 use std::{ops::Range, rc::Rc, time::Duration};
 
 use fe_buffer::Version;
 use fe_editor::diagnostics::{DiagnosticTag, Severity};
 use fe_gpui::{EditorView, GlyphKind, GutterGlyph};
-use fe_lsp::{CodeAction, code_action::CodeActionQuery};
+use fe_lsp::{
+    CodeAction,
+    code_action::CodeActionQuery,
+    external::{ExternalFeature, ExternalIdentity},
+};
 use gpui::{App, Context, Entity, EntityId, Task, Window};
 
 use crate::Workbench;
@@ -36,6 +41,8 @@ struct Wanted {
     /// The servers the buffer is on that provide code actions: another set
     /// asks again.
     servers: Vec<fe_lsp::ServerId>,
+    /// The plugins' providers of code actions, if any: others ask again.
+    external: Option<ExternalIdentity>,
     version: Version,
     range: Range<usize>,
     /// The end of the selection the caret is at: its row gets the glyph.
@@ -88,7 +95,8 @@ impl Workbench {
     }
 
     /// Where `editor` asks for the lightbulb now: nothing unless its
-    /// buffer is on a server with a code action provider.
+    /// buffer is on a server with a code action provider, or a plugin
+    /// provides them for it.
     fn lightbulb_wanted(&self, editor: &Entity<EditorView>, cx: &App) -> Option<Wanted> {
         let model = editor.read(cx).model();
         let buffer = model.buffer();
@@ -102,13 +110,15 @@ impl Workbench {
                     .is_some_and(|provider| format!("{provider:?}") != "Simple(false)")
             })
             .collect();
-        if servers.is_empty() {
+        let external = manager.external_identity(buffer.id(), ExternalFeature::CodeActions);
+        if servers.is_empty() && external.is_none() {
             return None;
         }
         let selection = model.primary_selection();
         Some(Wanted {
             editor: editor.entity_id(),
             servers,
+            external,
             version: buffer.version(),
             head: selection.head(),
             range: selection.range,

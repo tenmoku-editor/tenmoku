@@ -2462,12 +2462,16 @@ impl Workbench {
     }
 
     /// The code actions client of the servers `buffer` is open on, if it's
-    /// on any: their actions are merged in fe-lsp.
+    /// on any, or of the external sources (plugins) that provide actions
+    /// for it: their actions are merged in fe-lsp.
     pub(crate) fn lsp_code_actioner(&self, buffer: BufferId) -> Option<CodeActioner> {
         let manager = self.lsp.manager.as_ref()?;
-        if !lock(manager).is_served(buffer) {
+        let actions = fe_lsp::external::ExternalFeature::CodeActions;
+        let asked = lock(manager);
+        if !asked.is_served(buffer) && !asked.external_provides_for(buffer, actions) {
             return None;
         }
+        drop(asked);
         Some(CodeActioner(manager.clone()))
     }
 

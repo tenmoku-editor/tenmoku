@@ -14,7 +14,12 @@
 //!   server ([`Payload`]): it resolves and runs there alone. A server that
 //!   fails or times out contributes nothing; the answer fails only if
 //!   every server did. Actions are deduped only as `merge` says: both of
-//!   two actions must be final, edit-carrying and command-free.
+//!   two actions must be final, edit-carrying and command-free. External
+//!   sources ([`crate::external`]) are asked after every server, their
+//!   actions joining the list after the servers' as an add-on's do, each
+//!   resolved and run by its source alone; one is final when it doesn't
+//!   [resolve](crate::external::ExternalAction::resolves). Their edits are
+//!   of the request's buffer, at the request's version.
 //! - **Order.** Quick fixes first, preferred ones first, then in server
 //!   order and as each server sent them. A bare `Command` is an action with that title and
 //!   no kind. Disabled actions are kept, with their reason, and never run.
@@ -31,11 +36,13 @@
 //! [`resolve_code_action`]: LspManager::resolve_code_action
 
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use fe_buffer::{BufferId, Version};
 use fe_text::Bias;
 use futures::FutureExt;
+use futures::future::BoxFuture;
 use lsp_types::request::{CodeActionRequest, CodeActionResolveRequest, ExecuteCommand};
 use lsp_types::{
     CodeActionContext, CodeActionKind, CodeActionOrCommand, CodeActionParams,
@@ -43,11 +50,13 @@ use lsp_types::{
     ServerCapabilities, TextDocumentIdentifier,
 };
 
+use crate::completion::Origin;
 use crate::diagnostics::{Diagnostic, DiagnosticTag, Severity};
 use crate::document::{Admitted, Opened};
 use crate::encoding::to_lsp;
 use crate::event::LspError;
 use crate::event::ServerId;
+use crate::external::{ExternalAction, ExternalFeature, ExternalSource, Sourced};
 use crate::identity::{IncarnationId, SessionId};
 use crate::manager::LspManager;
 use crate::requests::{Gate, merged};
@@ -77,7 +86,15 @@ impl CodeAction {
     /// The server that offers it.
     #[cfg(test)]
     pub(crate) fn server(&self) -> ServerId {
-        self.payload.server
+        match &self.payload.by {
+            By::Server { server, .. } => *server,
+            By::External { .. } => panic!("{} is an external source's", self.title),
+        }
+    }
+
+    /// Whether an external source offers it.
+    pub fn is_external(&self) -> bool {
+        matches!(self.payload.by, By::External { .. })
     }
 
     /// A quick fix, or a kind within one (`quickfix.import`).
@@ -114,15 +131,42 @@ pub struct CodeActionQuery {
 /// What an action keeps of the server's reply: opaque to the host.
 #[derive(Clone, Debug)]
 pub struct Payload {
-    server: ServerId,
-    /// The document it was asked for, as that session had it open: only
-    /// then does it mean anything to the server.
-    from: (BufferId, (SessionId, IncarnationId)),
-    /// A bare `Command` in the reply, which isn't resolved.
-    bare: bool,
-    raw: Arc<lsp_types::CodeAction>,
+    by: By,
     /// Its edit, decoded when it came.
     edits: Result<Vec<FileEdits>, LspError>,
+}
+
+/// Who offers an action.
+#[derive(Clone, Debug)]
+enum By {
+    Server {
+        server: ServerId,
+        /// The document it was asked for, as that session had it open:
+        /// only then does it mean anything to the server.
+        from: (BufferId, (SessionId, IncarnationId)),
+        /// A bare `Command` in the reply, which isn't resolved.
+        bare: bool,
+        raw: Arc<lsp_types::CodeAction>,
+    },
+    /// An external source, the `order`th asked, and its action as given,
+    /// to resolve and run.
+    External {
+        source: Sourced,
+        action: ExternalAction,
+        order: usize,
+        /// The buffer, its path and the version the edits are of.
+        at: (BufferId, PathBuf, Version),
+    },
+}
+
+impl Payload {
+    /// Who offers it, as the merge tells offerers apart.
+    fn origin(&self) -> Origin {
+        match &self.by {
+            By::Server { server, .. } => Origin::Server(*server),
+            By::External { order, .. } => Origin::External(*order),
+        }
+    }
 }
 
 impl LspManager {
@@ -158,7 +202,31 @@ impl LspManager {
         diagnostics: Vec<Diagnostic>,
         query: CodeActionQuery,
     ) -> impl Future<Output = Result<Vec<CodeAction>, LspError>> + Send + 'static + use<> {
-        let names = self.server_names(buffer);
+        let mut names: Vec<(Origin, String)> = (self.server_names(buffer).into_iter())
+            .map(|(server, name)| (Origin::Server(server), name))
+            .collect();
+        let path = self.document_path(buffer);
+        let sources = self.external_sources(buffer, ExternalFeature::CodeActions);
+        let external: Vec<_> = (sources.into_iter().enumerate())
+            .map(|(order, source)| {
+                names.push((Origin::External(order), source.name()));
+                let asked =
+                    source.code_actions((buffer, version), range.clone(), diagnostics.clone());
+                let path = path.clone();
+                asked
+                    .map(move |actions| {
+                        let at = (buffer, path?, version);
+                        let actions = (actions?.into_iter())
+                            .map(|action| external(action, source.clone(), order, at.clone()));
+                        Some(actions.collect::<Vec<_>>())
+                    })
+                    .boxed()
+            })
+            .collect();
+        let external = self.external_asks(
+            <CodeActionRequest as lsp_types::request::Request>::METHOD,
+            external,
+        );
         let given = diagnostics.clone();
         let only = query.only.clone();
         let trigger = if query.automatic {
@@ -177,7 +245,8 @@ impl LspManager {
         let resolving: Vec<ServerId> = (self.servers_of(buffer).into_iter())
             .filter(|&server| self.capabilities(server).is_none_or(|c| resolves(&c)))
             .collect();
-        let asks = self.ask_each::<CodeActionRequest, _>(
+        let only_external = query.only.clone();
+        let mut asks = self.ask_each::<CodeActionRequest, _>(
             buffer,
             version,
             Gate::UnlessLoneLead,
@@ -216,6 +285,24 @@ impl LspManager {
                 (actions, !resolving.contains(&server))
             },
         );
+        // After every server, each action final unless it resolves.
+        for ask in external {
+            let only = only_external.clone();
+            asks.push(
+                // One that doesn't answer has failed, as a server that
+                // doesn't has.
+                ask.map(move |actions| {
+                    let actions = (actions?.into_iter())
+                        .filter(|action| match &only {
+                            None => true,
+                            Some(kinds) => kinds.iter().any(|kind| action.kind_is(kind)),
+                        })
+                        .collect();
+                    Ok(Some((actions, true)))
+                })
+                .boxed(),
+            );
+        }
         merged(asks).map(move |answer| match answer {
             Ok(parts) => {
                 let mut actions = merge(parts.unwrap_or_default(), &names);
@@ -242,20 +329,62 @@ impl LspManager {
     pub fn resolve_code_action(
         &self,
         action: &CodeAction,
-    ) -> impl Future<Output = Result<CodeAction, LspError>> + Send + 'static + use<> {
+    ) -> BoxFuture<'static, Result<CodeAction, LspError>> {
         let action = action.clone();
-        let server = action.payload.server;
-        let from = action.payload.from;
+        let (server, from, bare, raw) = match &action.payload.by {
+            By::Server {
+                server,
+                from,
+                bare,
+                raw,
+            } => (*server, *from, *bare, raw.clone()),
+            By::External {
+                source,
+                action: given,
+                order,
+                at,
+            } => {
+                // Gone with what offered it, final or not.
+                if !source.0.is_current(given) {
+                    return futures::future::ready(Err(LspError::ServerDown)).boxed();
+                }
+                if !given.resolves || action.disabled.is_some() {
+                    return futures::future::ready(Ok(action)).boxed();
+                }
+                let method = <CodeActionResolveRequest as lsp_types::request::Request>::METHOD;
+                let (source, order, at) = (source.0.clone(), *order, at.clone());
+                let asked = source.resolve_action(given.clone()).map(Some).boxed();
+                let asked = self.external_asks(method, [asked]).remove(0);
+                return asked
+                    .map(move |resolved| {
+                        Ok(match resolved {
+                            Ok(resolved) => {
+                                let mut resolved = external(resolved, source, order, at);
+                                // What the host shows stays as it was.
+                                resolved.title = action.title;
+                                resolved.kind = action.kind;
+                                resolved.is_preferred = action.is_preferred;
+                                resolved.disabled = action.disabled;
+                                resolved.diagnostics_fixed = action.diagnostics_fixed;
+                                resolved.server_name = action.server_name;
+                                resolved
+                            }
+                            Err(_) => action,
+                        })
+                    })
+                    .boxed();
+            }
+        };
         let resolves = action.disabled.is_none()
-            && !action.payload.bare
-            && action.payload.raw.edit.is_none()
+            && !bare
+            && raw.edit.is_none()
             && self
                 .capabilities(server)
                 .is_some_and(|capabilities| resolves(&capabilities));
         let reply = resolves.then(|| {
             self.request_with_documents_if::<CodeActionResolveRequest>(
                 server,
-                (*action.payload.raw).clone(),
+                (*raw).clone(),
                 move |opened| has_open(opened, from),
             )
             .boxed()
@@ -276,26 +405,38 @@ impl LspManager {
                         Some(edit) => opened.decode_workspace_edit(edit),
                         None => Ok(Vec::new()),
                     };
-                    action.payload.raw = Arc::new(lsp_types::CodeAction {
-                        // What the host shows stays as it was.
-                        title: action.payload.raw.title.clone(),
-                        diagnostics: action.payload.raw.diagnostics.clone(),
-                        command: resolved
-                            .command
-                            .clone()
-                            .or_else(|| action.payload.raw.command.clone()),
-                        ..resolved
-                    });
+                    if let By::Server { raw, .. } = &mut action.payload.by {
+                        *raw = Arc::new(lsp_types::CodeAction {
+                            // What the host shows stays as it was.
+                            title: raw.title.clone(),
+                            diagnostics: raw.diagnostics.clone(),
+                            command: resolved.command.clone().or_else(|| raw.command.clone()),
+                            ..resolved
+                        });
+                    }
                     Ok(action)
                 }
             }
         }
+        .boxed()
     }
 
     /// `action`'s edit decoded: empty if it has none. The edit of an
     /// action as it came, or as [`resolve_code_action`](Self::resolve_code_action)
-    /// gave it.
+    /// gave it. `ServerDown` for an external source's action once what
+    /// offered it is gone ([`ExternalSource::is_current`]).
     pub fn code_action_edits(&self, action: &CodeAction) -> Result<Vec<FileEdits>, LspError> {
+        // A source's, only while what offered it is there to: none from a
+        // plugin's load that has ended, resolved or not.
+        if let By::External {
+            source,
+            action: given,
+            ..
+        } = &action.payload.by
+            && !source.0.is_current(given)
+        {
+            return Err(LspError::ServerDown);
+        }
         action.payload.edits.clone()
     }
 
@@ -309,7 +450,6 @@ impl LspManager {
         &self,
         action: &CodeAction,
     ) -> impl Future<Output = Result<(), LspError>> + Send + 'static + use<> {
-        let server = action.payload.server;
         let refused = action.disabled.as_ref().map(|why| {
             LspError::Unavailable(
                 kiln_l10n::tr!("lsp-action-disabled", why = why.as_str())
@@ -317,9 +457,16 @@ impl LspManager {
                     .into(),
             )
         });
-        let reply = match (&refused, &action.payload.raw.command) {
-            (None, Some(command)) => {
-                Some(self.execute_command(server, command, action.payload.from))
+        let reply = match (&refused, &action.payload.by) {
+            (
+                None,
+                By::Server {
+                    server, from, raw, ..
+                },
+            ) => (raw.command.as_ref())
+                .map(|command| self.execute_command(*server, command, *from).boxed()),
+            (None, By::External { source, action, .. }) => {
+                (action.command.is_some()).then(|| source.0.run_action_command(action.clone()))
             }
             _ => None,
         };
@@ -397,7 +544,7 @@ fn resolves(capabilities: &ServerCapabilities) -> bool {
 /// decoded, so position encodings don't matter), `disabled` and
 /// `isPreferred`. Otherwise both stay, and entries left with the same
 /// title from two servers carry their server's name.
-fn merge(parts: Vec<(Vec<CodeAction>, bool)>, names: &[(ServerId, String)]) -> Vec<CodeAction> {
+fn merge(parts: Vec<(Vec<CodeAction>, bool)>, names: &[(Origin, String)]) -> Vec<CodeAction> {
     let mut actions: Vec<CodeAction> = Vec::new();
     // The qualifying actions kept, by title.
     let mut kept: std::collections::HashMap<String, Vec<usize>> = Default::default();
@@ -407,7 +554,7 @@ fn merge(parts: Vec<(Vec<CodeAction>, bool)>, names: &[(ServerId, String)]) -> V
                 let same = kept.entry(action.title.clone()).or_default();
                 let earlier = (same.iter()).any(|&at| {
                     let other: &CodeAction = &actions[at];
-                    other.payload.server != action.payload.server && equivalent(other, &action)
+                    other.payload.origin() != action.payload.origin() && equivalent(other, &action)
                 });
                 if earlier {
                     continue;
@@ -420,7 +567,7 @@ fn merge(parts: Vec<(Vec<CodeAction>, bool)>, names: &[(ServerId, String)]) -> V
     crate::completion::name_twins(
         &mut actions,
         |action| &action.title,
-        |action| action.payload.server,
+        |action| action.payload.origin(),
         names,
         |action, name| action.server_name = Some(name),
     );
@@ -428,12 +575,20 @@ fn merge(parts: Vec<(Vec<CodeAction>, bool)>, names: &[(ServerId, String)]) -> V
 }
 
 /// Whether `action`, from a server that doesn't resolve, may collapse
-/// with an equal one: it has an edit, decoded, and no command.
+/// with an equal one: it has an edit, decoded, and no command. An
+/// external source's has edits, no command, and doesn't resolve.
 fn qualifies(action: &CodeAction) -> bool {
-    !action.payload.bare
-        && action.payload.raw.edit.is_some()
-        && action.payload.edits.is_ok()
-        && action.payload.raw.command.is_none()
+    match &action.payload.by {
+        By::Server { bare, raw, .. } => {
+            !bare && raw.edit.is_some() && action.payload.edits.is_ok() && raw.command.is_none()
+        }
+        By::External { action: given, .. } => {
+            !given.resolves
+                && !given.edits.is_empty()
+                && given.command.is_none()
+                && action.payload.edits.is_ok()
+        }
+    }
 }
 
 /// Whether two qualifying actions do exactly the same.
@@ -590,11 +745,53 @@ fn convert(
         diagnostics_fixed: fixed,
         server_name: None,
         payload: Payload {
-            server,
-            from: (at.document.buffer, at.document.identity),
-            bare,
-            raw: Arc::new(raw),
+            by: By::Server {
+                server,
+                from: (at.document.buffer, at.document.identity),
+                bare,
+                raw: Arc::new(raw),
+            },
             edits,
+        },
+    }
+}
+
+/// An external source's `action`, the `order`th source asked, whose edits
+/// are of `at`'s buffer (with its path) at its version.
+fn external(
+    action: ExternalAction,
+    source: Arc<dyn ExternalSource>,
+    order: usize,
+    at: (BufferId, PathBuf, Version),
+) -> CodeAction {
+    let (buffer, path, version) = at.clone();
+    let edits = match action.edits.is_empty() {
+        true => Vec::new(),
+        false => vec![FileEdits {
+            path,
+            target: EditTarget::Open {
+                buffer,
+                version,
+                edits: action.edits.clone(),
+            },
+            operation: None,
+        }],
+    };
+    CodeAction {
+        title: action.title.clone(),
+        kind: action.kind.clone(),
+        is_preferred: action.is_preferred,
+        disabled: action.disabled.clone(),
+        diagnostics_fixed: 0,
+        server_name: None,
+        payload: Payload {
+            by: By::External {
+                source: Sourced(source),
+                action,
+                order,
+                at,
+            },
+            edits: Ok(edits),
         },
     }
 }

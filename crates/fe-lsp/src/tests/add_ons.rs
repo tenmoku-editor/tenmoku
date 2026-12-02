@@ -6,6 +6,7 @@
 mod crash;
 mod first_answer;
 mod holders;
+mod language_more;
 mod lead_kept;
 mod lead_unavailable;
 mod merge_collisions;
@@ -18,21 +19,28 @@ mod sync;
 mod workspace_symbols;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use fe_buffer::{Buffer, Origin};
+use fe_buffer::{Buffer, BufferId, Origin, Version};
 use fe_config::settings::{LspServerSettings, LspSettings};
+use fe_nav::{FileReferences, NavRequest, NavigationProvider};
 use lsp_types::{PositionEncodingKind, ServerCapabilities, Url};
 use serde_json::{Value, json};
 
 use super::{Events, ROOT, answer, manager};
 use crate::fake::{
-    Echo, FakeLaunchers, FakeServer, InitializeReply, Record, Replica, Script, initialize_result,
+    Echo, FakeLaunchers, FakeServer, InitializeReply, Record, Replica, Reply, Script, Scripted,
+    initialize_result,
 };
-use crate::{LspManager, ManualClock, RouteServer, ServerId, ServerLauncher, ServerSpec};
+use crate::{
+    LspManager, LspNavigation, ManualClock, RouteServer, ServerId, ServerLauncher, ServerSpec,
+};
 
 /// The language the fixture's primary serves, which no built-in lists.
 const CSS: &str = "x-css";
+/// Two rows: `a` at bytes 0..1, `b` at 5..6.
+const TEXT: &str = "a {}\nb {}\n";
 /// A second language, for aliases of one path in two languages.
 const SCSS: &str = "x-scss";
 
@@ -273,4 +281,103 @@ fn echo_on(manager: &LspManager, buffer: &Buffer) -> Result<Value, crate::LspErr
 /// would.
 fn settle() {
     std::thread::sleep(std::time::Duration::from_millis(100));
+}
+
+/// [`TEXT`] open on primary `css` and add-on `vars`, and the manager behind
+/// a mutex, as `LspNavigation` wants it.
+struct Merged {
+    f: Fixture,
+    manager: Arc<Mutex<LspManager>>,
+    lsp: LspNavigation,
+    buffer: Buffer,
+    uri: Url,
+    css: ServerId,
+    vars: ServerId,
+}
+
+impl Merged {
+    /// Each server providing what `css` and `vars` add to its capabilities.
+    fn new(
+        css: impl FnOnce(&mut ServerCapabilities),
+        vars: impl FnOnce(&mut ServerCapabilities),
+    ) -> Self {
+        let mut f = Fixture::css_and_vars_with(css, vars);
+        let mut buffer = Buffer::new(TEXT);
+        let uri = f.open_on_both(&mut buffer);
+        let css = f.placed(&buffer, "css").unwrap();
+        let vars = f.placed(&buffer, "vars").unwrap();
+        // One with no specs takes the fixture's place.
+        let (idle, _) = manager(f.fake("css").launcher(), None);
+        let manager = Arc::new(Mutex::new(std::mem::replace(&mut f.manager, idle)));
+        let lsp = LspNavigation::new(Arc::downgrade(&manager), ROOT);
+        Self {
+            f,
+            manager,
+            lsp,
+            buffer,
+            uri,
+            css,
+            vars,
+        }
+    }
+
+    fn manager(&self) -> MutexGuard<'_, LspManager> {
+        self.manager.lock().unwrap()
+    }
+
+    fn id(&self) -> (BufferId, Version) {
+        (self.buffer.id(), self.buffer.version())
+    }
+
+    /// Fake `name` answers `method` with `reply`, at once.
+    fn reply(&self, name: &str, method: &str, reply: Reply) {
+        self.f.fake(name).set_reply(method, Scripted::now(reply));
+    }
+
+    /// A location in the document, on row `row`'s first character.
+    fn at(&self, row: u32) -> Value {
+        json!({ "uri": self.uri, "range": first_of(row) })
+    }
+
+    fn request(&self, offset: usize) -> NavRequest {
+        NavRequest {
+            root: PathBuf::from(ROOT),
+            rel: PathBuf::from("a.css"),
+            language: Some(CSS),
+            text: self.buffer.text().clone(),
+            offset,
+            buffer: Some((self.buffer.id(), self.buffer.version())),
+        }
+    }
+
+    /// The definitions' ranges.
+    fn definitions(&self) -> Vec<std::ops::Range<usize>> {
+        let found = (self.lsp)
+            .definitions(&self.request(0), &AtomicBool::new(false))
+            .unwrap();
+        (found.items.into_iter())
+            .map(|item| item.location.range)
+            .collect()
+    }
+
+    /// The references' ranges.
+    fn references(&self) -> Vec<std::ops::Range<usize>> {
+        let mut files: Vec<FileReferences> = Vec::new();
+        (self.lsp)
+            .references(&self.request(0), &AtomicBool::new(false), &mut |found| {
+                files.extend(found);
+            })
+            .unwrap();
+        (files.iter().flat_map(|file| &file.refs))
+            .map(|reference| reference.location.range.clone())
+            .collect()
+    }
+}
+
+/// The first character of row `row`.
+fn first_of(row: u32) -> Value {
+    json!({
+        "start": { "line": row, "character": 0 },
+        "end": { "line": row, "character": 1 },
+    })
 }

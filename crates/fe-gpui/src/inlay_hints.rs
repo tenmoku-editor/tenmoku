@@ -322,9 +322,16 @@ impl EditorView {
                 let hints = &mut view.inlay_hints;
                 // Where it is now; its edits are in bytes of the base.
                 resolved.offset = hints.hints[ix].offset;
+                let relabelled = resolved.label != hints.hints[ix].label;
                 hints.hints[ix] = resolved;
                 let accept = hints.states[ix] == State::Pending { accept: true };
                 hints.states[ix] = State::Resolved;
+                if relabelled {
+                    // Measured again, and those after it on its row moved.
+                    hints.room.get_mut().spaces.remove(&id);
+                    view.inlay_hints_bounds.clear();
+                    cx.notify();
+                }
                 view.show_hint_tooltip(id, cx);
                 if accept && view.accept_inlay_hint(id, cx) {
                     view.changed(cx);

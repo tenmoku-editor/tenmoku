@@ -24,6 +24,7 @@ use std::{
 use fe_buffer::Version;
 use fe_gpui::{EditorView, InlayHint, InlayHintFuture, InlayHintHost, InlayHintKind};
 use fe_lsp::LspManager;
+use fe_lsp::external::{ExternalFeature, ExternalIdentity};
 use fe_lsp::{IncarnationId, LspError, ServerId, SessionId};
 use gpui::{AppContext as _, Context, Entity, EntityId, Task};
 
@@ -36,6 +37,8 @@ use crate::Workbench;
 const INLINE_OUTLINE_BYTES: usize = 256 * 1024;
 
 const REST: Duration = Duration::from_millis(250);
+
+const HINTS: ExternalFeature = ExternalFeature::InlayHints;
 
 /// What was asked for last: the buffer version and the rows in view.
 type Key = (Version, (u32, u32));
@@ -51,6 +54,10 @@ struct Slot {
     /// The servers the buffer is on while hints are wanted, each with its
     /// opening: another set asks again.
     asked_of: Vec<Served>,
+    /// The external sources' identity while one (a plugin) provides the
+    /// buffer's hints: another, or none, asks again, as another set of
+    /// servers does.
+    external: Option<ExternalIdentity>,
     /// The version and rows last seen, to ask again when they change.
     key: Option<Key>,
     /// The version and byte range of the latest request.
@@ -98,9 +105,13 @@ impl Workbench {
                 let model = editor.read(cx).model();
                 (model.buffer().id(), model.snapshot().version())
             };
-            let served = match (&self.lsp.manager, on) {
-                (Some(manager), true) => super::lock(manager).served_identities(buffer),
-                _ => Vec::new(),
+            let (served, external) = match (&self.lsp.manager, on) {
+                (Some(manager), true) => {
+                    let manager = super::lock(manager);
+                    let external = manager.external_identity(buffer, HINTS);
+                    (manager.served_identities(buffer), external)
+                }
+                _ => (Vec::new(), None),
             };
             let rows = editor.read(cx).viewport_rows();
             let slot = self
@@ -111,6 +122,7 @@ impl Workbench {
                 .or_insert_with(|| Slot {
                     editor: editor.clone(),
                     asked_of: Vec::new(),
+                    external: None,
                     key: None,
                     asked: None,
                     no_provider: None,
@@ -134,6 +146,7 @@ impl Workbench {
                 {
                     if slot.hosted.replace(manager.clone()).is_some() {
                         slot.asked_of.clear();
+                        slot.external = None;
                         slot.polled.clear();
                         slot.key = None;
                         slot.asked = None;
@@ -148,9 +161,10 @@ impl Workbench {
                     publish(slot, cx);
                 }
             }
-            if served.is_empty() {
-                if !slot.asked_of.is_empty() {
+            if served.is_empty() && external.is_none() {
+                if !slot.asked_of.is_empty() || slot.external.is_some() {
                     slot.asked_of.clear();
+                    slot.external = None;
                     slot.polled.clear();
                     slot.key = None;
                     slot.asked = None;
@@ -161,12 +175,15 @@ impl Workbench {
                 }
                 continue;
             }
-            if slot.asked_of != served {
+            if slot.asked_of != served || slot.external != external {
                 // A server the buffer left takes its hints and the request
-                // in flight with it; one joining, or a server's new opening,
-                // only asks again.
+                // in flight with it, as sources that changed (a plugin
+                // reloaded or gone) take theirs; one joining, or a server's
+                // new opening, only asks again.
                 let left = (slot.asked_of.iter())
-                    .any(|(was, ..)| !served.iter().any(|(server, ..)| server == was));
+                    .any(|(was, ..)| !served.iter().any(|(server, ..)| server == was))
+                    || slot.external.is_some_and(|was| external != Some(was));
+                slot.external = external;
                 slot.polled
                     .retain(|was, _| served.iter().any(|(server, ..)| server == was));
                 slot.asked_of = served;
@@ -437,6 +454,14 @@ impl Workbench {
             return;
         };
         if slot.asked.as_ref() != Some(&(version, range)) || !self.lsp.inlay_hints_on.get() {
+            return;
+        }
+        // The sources changed, or the document was opened anew, since the
+        // request: the next sync asks again.
+        let buffer = slot.editor.read(cx).model().buffer().id();
+        let external = (self.lsp.manager.as_ref())
+            .and_then(|manager| super::lock(manager).external_identity(buffer, HINTS));
+        if slot.external != external {
             return;
         }
         match answer {

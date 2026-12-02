@@ -1302,7 +1302,7 @@ impl SecretStore for Keychain {
 /// is answered from, so an open but untrusted root gets no project keys instead of "not open".
 type OpenRoots = Arc<Mutex<Vec<(PathBuf, bool)>>>;
 
-fn open_roots(cx: &App) -> Vec<(PathBuf, bool)> {
+pub(crate) fn open_roots(cx: &App) -> Vec<(PathBuf, bool)> {
     let mut roots: Vec<(PathBuf, bool)> = cx
         .windows()
         .into_iter()
@@ -3622,7 +3622,27 @@ struct LanguageExports {
     hover: LanguageFunc<(String, language::At), Option<language::HoverText>>,
     signature_help:
         LanguageFunc<(String, language::At, Option<String>), Option<language::Signatures>>,
+    locations:
+        LanguageFunc<(String, language::LocationKind, language::At), Vec<language::Location>>,
+    document_symbols: LanguageFunc<(String, u64, u64), Vec<language::Symbol>>,
+    workspace_symbols: LanguageFunc<(String, String, String), Vec<language::WorkspaceSymbol>>,
+    code_actions: LanguageFunc<CodeActionsAsked, Vec<language::CodeAction>>,
+    resolve_code_action: LanguageFunc<(String, language::CodeAction), language::CodeAction>,
+    inlay_hints: LanguageFunc<(String, u64, u64, WireRange), Vec<language::InlayHint>>,
+    resolve_inlay_hint: LanguageFunc<(String, language::InlayHint), language::InlayHint>,
 }
+
+/// A range on the wire.
+type WireRange = kiln_plugin::bindings::kiln::extension::types::Range;
+
+/// `code-actions`' arguments: provider, buffer, version, range and the diagnostics there.
+type CodeActionsAsked = (
+    String,
+    u64,
+    u64,
+    WireRange,
+    Vec<fe_plugin::language::Diagnostic>,
+);
 
 /// A `language-handler` export taking `P` and answering `R` or an error.
 type LanguageFunc<P, R> = TypedFunc<P, (Result<R, bindings::Error>,)>;
@@ -3728,6 +3748,13 @@ impl Exports {
                     export(&handler, "resolve-completion")?,
                     export(&handler, "hover")?,
                     export(&handler, "signature-help")?,
+                    export(&handler, "locations")?,
+                    export(&handler, "document-symbols")?,
+                    export(&handler, "workspace-symbols")?,
+                    export(&handler, "code-actions")?,
+                    export(&handler, "resolve-code-action")?,
+                    export(&handler, "inlay-hints")?,
+                    export(&handler, "resolve-inlay-hint")?,
                 ])
             }
             false => None,
@@ -3754,11 +3781,33 @@ impl Exports {
                 .map(|at| instance.get_typed_func(&mut *store, at))
                 .transpose()?,
             language: match language {
-                Some([complete, resolve, hover, signature_help]) => Some(LanguageExports {
+                Some(
+                    [
+                        complete,
+                        resolve,
+                        hover,
+                        signature_help,
+                        locations,
+                        document_symbols,
+                        workspace_symbols,
+                        code_actions,
+                        resolve_code_action,
+                        inlay_hints,
+                        resolve_inlay_hint,
+                    ],
+                ) => Some(LanguageExports {
                     complete: instance.get_typed_func(&mut *store, complete)?,
                     resolve: instance.get_typed_func(&mut *store, resolve)?,
                     hover: instance.get_typed_func(&mut *store, hover)?,
                     signature_help: instance.get_typed_func(&mut *store, signature_help)?,
+                    locations: instance.get_typed_func(&mut *store, locations)?,
+                    document_symbols: instance.get_typed_func(&mut *store, document_symbols)?,
+                    workspace_symbols: instance.get_typed_func(&mut *store, workspace_symbols)?,
+                    code_actions: instance.get_typed_func(&mut *store, code_actions)?,
+                    resolve_code_action: instance
+                        .get_typed_func(&mut *store, resolve_code_action)?,
+                    inlay_hints: instance.get_typed_func(&mut *store, inlay_hints)?,
+                    resolve_inlay_hint: instance.get_typed_func(&mut *store, resolve_inlay_hint)?,
                 }),
                 None => None,
             },
@@ -3979,6 +4028,53 @@ impl Guest {
                 .call_async(store, (provider, at, trigger))
                 .await
                 .map(|(answer,)| LanguageReply::SignatureHelp(answer)),
+            LanguageCall::Locations { provider, kind, at } => (language.locations)
+                .call_async(store, (provider, kind, at))
+                .await
+                .map(|(answer,)| LanguageReply::Locations(answer)),
+            LanguageCall::DocumentSymbols {
+                provider,
+                buffer,
+                version,
+            } => (language.document_symbols)
+                .call_async(store, (provider, buffer, version))
+                .await
+                .map(|(answer,)| LanguageReply::DocumentSymbols(answer)),
+            LanguageCall::WorkspaceSymbols {
+                provider,
+                root,
+                query,
+            } => (language.workspace_symbols)
+                .call_async(store, (provider, root, query))
+                .await
+                .map(|(answer,)| LanguageReply::WorkspaceSymbols(answer)),
+            LanguageCall::CodeActions {
+                provider,
+                buffer,
+                version,
+                range,
+                diagnostics,
+            } => (language.code_actions)
+                .call_async(store, (provider, buffer, version, range, diagnostics))
+                .await
+                .map(|(answer,)| LanguageReply::CodeActions(answer)),
+            LanguageCall::ResolveCodeAction { provider, action } => (language.resolve_code_action)
+                .call_async(store, (provider, *action))
+                .await
+                .map(|(answer,)| LanguageReply::ResolveCodeAction(answer.map(Box::new))),
+            LanguageCall::InlayHints {
+                provider,
+                buffer,
+                version,
+                range,
+            } => (language.inlay_hints)
+                .call_async(store, (provider, buffer, version, range))
+                .await
+                .map(|(answer,)| LanguageReply::InlayHints(answer)),
+            LanguageCall::ResolveInlayHint { provider, hint } => (language.resolve_inlay_hint)
+                .call_async(store, (provider, *hint))
+                .await
+                .map(|(answer,)| LanguageReply::ResolveInlayHint(answer.map(Box::new))),
             LanguageCall::RunCommand { .. } => unreachable!("run above"),
         })
     }
@@ -4561,3 +4657,5 @@ mod programs_tests {
 
 #[path = "plugin_language.rs"]
 mod plugin_language;
+#[cfg(test)]
+pub(crate) use plugin_language::{Notes, notes};

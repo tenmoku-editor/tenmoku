@@ -8,21 +8,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fe_buffer::Buffer;
-use fe_nav::{FileReferences, NavRequest, NavigationProvider};
+use fe_nav::{NavRequest, NavigationProvider};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use lsp_types::{
     CodeActionProviderCapability, CodeLensOptions, ColorProviderCapability, DocumentLinkOptions,
-    HoverProviderCapability, OneOf, PositionEncodingKind, ServerCapabilities, Url,
+    HoverProviderCapability, OneOf, PositionEncodingKind, ServerCapabilities,
 };
 use serde_json::{Value, json};
 
-use super::{CSS, Fixture, ROOT, answer, spec};
+use super::{CSS, Fixture, Merged, ROOT, TEXT, answer, first_of, spec};
 use crate::fake::{
     Echo, FakeLaunchers, FakeServer, InitializeReply, Record, Reply, Script, Scripted,
     initialize_result,
 };
-use crate::{Hover, LspManager, LspNavigation, ManualClock, ServerId, ServerStatus};
+use crate::{Hover, LspManager, LspNavigation, ManualClock, ServerStatus};
 
 const HOVER: &str = "textDocument/hover";
 const DEFINITION: &str = "textDocument/definition";
@@ -32,9 +32,6 @@ const CODE_LENS: &str = "textDocument/codeLens";
 const INLAY_HINT: &str = "textDocument/inlayHint";
 const DOCUMENT_LINK: &str = "textDocument/documentLink";
 const DOCUMENT_COLOR: &str = "textDocument/documentColor";
-
-/// Two rows: `a` at bytes 0..1, `b` at 5..6.
-const TEXT: &str = "a {}\nb {}\n";
 
 /// Every merged feature.
 fn everything(capabilities: &mut ServerCapabilities) {
@@ -53,93 +50,6 @@ fn everything(capabilities: &mut ServerCapabilities) {
     capabilities.color_provider = Some(ColorProviderCapability::Simple(true));
 }
 
-/// Both servers providing everything, with the document open on both,
-/// and the manager behind a mutex, as `LspNavigation` wants it.
-struct Merged {
-    f: Fixture,
-    manager: Arc<Mutex<LspManager>>,
-    lsp: LspNavigation,
-    buffer: Buffer,
-    uri: Url,
-    css: ServerId,
-    vars: ServerId,
-}
-
-impl Merged {
-    fn new() -> Self {
-        let mut f = Fixture::css_and_vars_with(everything, everything);
-        let mut buffer = Buffer::new(TEXT);
-        let uri = f.open_on_both(&mut buffer);
-        let css = f.placed(&buffer, "css").unwrap();
-        let vars = f.placed(&buffer, "vars").unwrap();
-        // One with no specs takes the fixture's place.
-        let (idle, _) = super::super::manager(f.fake("css").launcher(), None);
-        let manager = Arc::new(Mutex::new(std::mem::replace(&mut f.manager, idle)));
-        let lsp = LspNavigation::new(Arc::downgrade(&manager), ROOT);
-        Self {
-            f,
-            manager,
-            lsp,
-            buffer,
-            uri,
-            css,
-            vars,
-        }
-    }
-
-    /// Fake `name` answers `method` with `reply`, at once.
-    fn reply(&self, name: &str, method: &str, reply: Reply) {
-        self.f.fake(name).set_reply(method, Scripted::now(reply));
-    }
-
-    /// A location in the document, on row `row`'s first character.
-    fn at(&self, row: u32) -> Value {
-        json!({ "uri": self.uri, "range": first_of(row) })
-    }
-
-    fn request(&self, offset: usize) -> NavRequest {
-        NavRequest {
-            root: PathBuf::from(ROOT),
-            rel: PathBuf::from("a.css"),
-            language: Some(CSS),
-            text: self.buffer.text().clone(),
-            offset,
-            buffer: Some((self.buffer.id(), self.buffer.version())),
-        }
-    }
-
-    /// The definitions' ranges.
-    fn definitions(&self) -> Vec<std::ops::Range<usize>> {
-        let found = (self.lsp)
-            .definitions(&self.request(0), &AtomicBool::new(false))
-            .unwrap();
-        (found.items.into_iter())
-            .map(|item| item.location.range)
-            .collect()
-    }
-
-    /// The references' ranges.
-    fn references(&self) -> Vec<std::ops::Range<usize>> {
-        let mut files: Vec<FileReferences> = Vec::new();
-        (self.lsp)
-            .references(&self.request(0), &AtomicBool::new(false), &mut |found| {
-                files.extend(found);
-            })
-            .unwrap();
-        (files.iter().flat_map(|file| &file.refs))
-            .map(|reference| reference.location.range.clone())
-            .collect()
-    }
-}
-
-/// The first character of row `row`.
-fn first_of(row: u32) -> Value {
-    json!({
-        "start": { "line": row, "character": 0 },
-        "end": { "line": row, "character": 1 },
-    })
-}
-
 /// A colour of `red` over `range`.
 fn color(range: Value, red: f32) -> Value {
     json!({ "range": range, "color": { "red": red, "green": 0, "blue": 0, "alpha": 1 } })
@@ -147,7 +57,7 @@ fn color(range: Value, red: f32) -> Value {
 
 #[test]
 fn merged_lists_keep_server_order_and_precedence() {
-    let m = Merged::new();
+    let m = Merged::new(everything, everything);
     let manager = m.manager.lock().unwrap();
     let (id, version) = (m.buffer.id(), m.buffer.version());
 
@@ -287,7 +197,7 @@ enum Failing {
 #[test]
 fn one_server_failing_still_gives_the_others_results() {
     for failing in [Failing::PrimaryErrs, Failing::AddOnSilent] {
-        let m = Merged::new();
+        let m = Merged::new(everything, everything);
         let (good, bad, kept) = match failing {
             Failing::PrimaryErrs => ("vars", "css", m.vars),
             Failing::AddOnSilent => ("css", "vars", m.css),

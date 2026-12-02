@@ -19,7 +19,8 @@
 //! - **Language server items (1, 2)** show when the buffer's language has a
 //!   configured server. While no server the buffer is on has initialized
 //!   they're disabled; once one has, an item no such server provides is
-//!   left out. Format Document also shows, enabled, when a plugin would
+//!   left out. An item of 1, and Code Actions…, also shows, enabled, where a
+//!   plugin provides it for the buffer. Format Document also shows, enabled, when a plugin would
 //!   format the buffer, as `lsp.format_document` would pick it. Format
 //!   Selection needs a selection that isn't empty.
 //! - **Cut and Paste** are left out of a read-only editor; Copy always shows.
@@ -35,7 +36,10 @@ use std::rc::Rc;
 
 use fe_command::{ContextStack, Invocation};
 use fe_gpui::{EditorMenuItem, EditorMenuRequest, EditorView};
-use fe_lsp::LspManager;
+use fe_lsp::{
+    LspManager,
+    external::{ExternalFeature, LocationKind},
+};
 use gpui::{App, Context, Entity, SharedString, Window};
 use kiln_l10n::tr;
 use lsp_types::{
@@ -161,6 +165,21 @@ impl Item {
         }
     }
 
+    /// What a plugin provides it as, if plugins can.
+    fn external(self) -> Option<ExternalFeature> {
+        Some(match self {
+            Item::GoToDefinition | Item::PeekDefinition => {
+                ExternalFeature::Locations(LocationKind::Definition)
+            }
+            Item::GoToImplementation => ExternalFeature::Locations(LocationKind::Implementation),
+            Item::FindReferences | Item::PeekReferences => {
+                ExternalFeature::Locations(LocationKind::References)
+            }
+            Item::CodeActions => ExternalFeature::CodeActions,
+            _ => return None,
+        })
+    }
+
     /// Whether a server with `capabilities` provides it; true for an item
     /// that isn't a language server's.
     fn provided_by(self, capabilities: &ServerCapabilities) -> bool {
@@ -262,7 +281,8 @@ impl Workbench {
         for group in [NAVIGATION, REFACTORING] {
             entries.push(None);
             for &item in group {
-                let plugin = item == Item::FormatDocument && plugin_formats;
+                let plugin = (item == Item::FormatDocument && plugin_formats)
+                    || self.plugin_provides(item, editor, cx);
                 if item == Item::FormatSelection && !selected {
                     continue;
                 }
@@ -293,10 +313,27 @@ impl Workbench {
                 .into_iter()
                 .map(Some),
         );
-        if let Servers::Ready(capabilities) = &servers {
-            self.ask_editor_menu_code_actions(request, editor, capabilities, &entries, cx);
+        let offered = match &servers {
+            Servers::Ready(capabilities) => {
+                (capabilities.iter()).any(|caps| Item::CodeActions.provided_by(caps))
+            }
+            Servers::None | Servers::Starting => false,
+        };
+        if offered || self.plugin_provides(Item::CodeActions, editor, cx) {
+            self.ask_editor_menu_code_actions(request, editor, &entries, cx);
         }
         entries
+    }
+
+    /// Whether a plugin provides `item` for `editor`'s buffer.
+    fn plugin_provides(&self, item: Item, editor: &Entity<EditorView>, cx: &App) -> bool {
+        let (Some(feature), Some(manager)) = (item.external(), self.lsp.manager()) else {
+            return false;
+        };
+        let buffer = editor.read(cx).model().buffer().id();
+        (manager.lock())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .external_provides_for(buffer, feature)
     }
 
     /// What `editor`'s buffer's servers can do, as the manager knows now:

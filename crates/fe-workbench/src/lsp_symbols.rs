@@ -23,15 +23,24 @@ use crate::Workbench;
 /// outline delay.
 const REST: Duration = Duration::from_millis(500);
 
-/// The manager's generation, the server a buffer is on, and the run of the
-/// server and open of the document the symbols belong to: crash recovery
-/// and a reopened document keep the server but not these.
-type Session = (
-    u64,
-    fe_lsp::ServerId,
-    fe_lsp::SessionId,
-    fe_lsp::IncarnationId,
-);
+/// Where a buffer's symbols come from (§5: one outline, from one
+/// provider), with the manager's generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Session {
+    /// The server a buffer is on, and the run of the server and open of
+    /// the document the symbols belong to: crash recovery and a reopened
+    /// document keep the server but not these.
+    Server(
+        u64,
+        fe_lsp::ServerId,
+        fe_lsp::SessionId,
+        fe_lsp::IncarnationId,
+    ),
+    /// No server provides them, and an external source (a plugin) does: a
+    /// reload or unload, or another opening of the document (in another
+    /// language, say), is another.
+    External(u64, fe_lsp::external::ExternalIdentity),
+}
 
 /// What a request answers.
 type Answer = Result<Option<Vec<DocumentSymbol>>, fe_lsp::LspError>;
@@ -100,14 +109,20 @@ impl Slot {
 
 impl Workbench {
     /// The session `editor`'s buffer is open in on its provider of
-    /// symbols (§5: one outline, from one server), if it is.
+    /// symbols (§5: one outline, from one server), if it is; without a
+    /// server providing them, the external sources' if one does.
     fn session_of(&self, editor: &Entity<EditorView>, cx: &gpui::App) -> Option<Session> {
         let manager = self.lsp.manager.as_ref()?;
         let buffer = editor.read(cx).model().buffer().id();
         let manager = super::lock(manager);
-        let server = manager.provider_of(buffer, Feature::DocumentSymbols)?;
+        let generation = self.lsp.generation;
+        let Some(server) = manager.provider_of(buffer, Feature::DocumentSymbols) else {
+            let feature = fe_lsp::external::ExternalFeature::DocumentSymbols;
+            return (manager.external_identity(buffer, feature))
+                .map(|identity| Session::External(generation, identity));
+        };
         let (session, incarnation) = manager.active_identity(buffer, server)?;
-        Some((self.lsp.generation, server, session, incarnation))
+        Some(Session::Server(generation, server, session, incarnation))
     }
 
     /// Asks for the active editor's symbols when its version has none

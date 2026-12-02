@@ -295,6 +295,49 @@ fn plain_text_has_no_lsp_items(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_plugin_without_a_server_gives_its_items(cx: &mut TestAppContext) {
+    let mut n = crate::plugin_host::notes(cx);
+    n.offer(Some("Sort"));
+    let editor = lsp_editor(&mut n.s);
+    right_click(&editor, 2, &mut n.s.cx);
+    // Definitions and references, but no implementations.
+    let navigation = &[
+        "Go to Definition",
+        "Peek Definition",
+        "Find References",
+        "Peek References",
+    ];
+    let shown = groups(&editor, &mut n.s.cx);
+    assert!(shown[0].iter().all(|(_, enabled)| *enabled), "{shown:?}");
+    assert_eq!(
+        titles(&editor, &mut n.s.cx)[0],
+        strings(&[navigation])[0],
+        "before its actions are answered"
+    );
+    n.s.until("the plugin's actions answered", |s| {
+        s.cx.update(|_, cx| crate::editor_menu::code_actions_answered(cx)) >= 1
+    });
+    assert_eq!(
+        titles(&editor, &mut n.s.cx),
+        strings(&[
+            navigation,
+            &["Code Actions…"],
+            CLIPBOARD,
+            PATH,
+            CONTEXT_LINE
+        ])
+    );
+
+    // Once it's unloaded, none.
+    n.unload();
+    right_click(&editor, 2, &mut n.s.cx);
+    assert_eq!(
+        titles(&editor, &mut n.s.cx),
+        strings(&[CLIPBOARD, PATH, CONTEXT_LINE])
+    );
+}
+
+#[gpui::test]
 fn format_selection_needs_a_selection(cx: &mut TestAppContext) {
     let (mut s, editor) = served(cx, every_provider());
     right_click(&editor, 5, &mut s.cx);

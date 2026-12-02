@@ -1,6 +1,6 @@
-//! The menu's Code Actions… item (T1898): shown only where the server
-//! offers some. The menu opens without it; as it does, the buffer's servers
-//! are asked for the actions at the editor's primary selection (a caret at
+//! The menu's Code Actions… item (T1898): shown only where a server or a
+//! plugin offers some. The menu opens without it; as it does, the buffer's
+//! servers and plugins are asked for the actions at the editor's primary selection (a caret at
 //! the click, or the selection the click was in), as `lsp.code_actions`
 //! asks (`triggerKind` invoked, no kind, the diagnostics over it). If an
 //! enabled action other than a `source` one comes back, the item goes in
@@ -19,7 +19,6 @@ use fe_buffer::{BufferId, Version};
 use fe_gpui::{EditorMenuItem, EditorMenuRequest, EditorMenuTicket, EditorView};
 use fe_lsp::{CodeAction, code_action::CodeActionQuery};
 use gpui::{App, Context, Entity};
-use lsp_types::ServerCapabilities;
 
 use super::{Item, NAVIGATION};
 use crate::{Workbench, lsp_code_actions::sent_diagnostic};
@@ -112,20 +111,16 @@ fn overlaps(diagnostic: &Range<usize>, selection: &Range<usize>) -> bool {
 }
 
 impl Workbench {
-    /// Asks `editor`'s servers, whose `capabilities` these are, for the
-    /// actions at its selection, for the menu `request` opens, if one has
-    /// a code action provider; see the [module](self).
+    /// Asks `editor`'s servers and plugins, one of which provides code
+    /// actions, for those at its selection, for the menu `request` opens;
+    /// see the [module](self).
     pub(super) fn ask_editor_menu_code_actions(
         &self,
         request: &EditorMenuRequest,
         editor: &Entity<EditorView>,
-        capabilities: &[ServerCapabilities],
         entries: &[Option<EditorMenuItem>],
         cx: &mut Context<Self>,
     ) {
-        if !(capabilities.iter()).any(|caps| Item::CodeActions.provided_by(caps)) {
-            return;
-        }
         let Some(placement) = placement(entries) else {
             return;
         };

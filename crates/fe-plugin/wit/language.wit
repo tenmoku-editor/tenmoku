@@ -1,8 +1,9 @@
 package fastedit:editor@1.1.0;
 
-/// Language features a plugin provides: completion, hover and signature help. A provider is
-/// asked as one more add-on language server of the document, after every server, in plugin id
-/// order; its answers are merged with theirs as an add-on's are. The host asks through
+/// Language features a plugin provides: completion, hover, signature help, locations (the goto
+/// family and references), document and workspace symbols, code actions and inlay hints. A
+/// provider is asked as one more add-on language server of the document, after every server, in
+/// plugin id order; its answers are merged with theirs as an add-on's are. The host asks through
 /// `language-handler`, which a plugin with the `language` capability exports.
 ///
 /// Every edit a provider hands over is a write. Without `buffer.write`, a completion item may
@@ -11,9 +12,19 @@ package fastedit:editor@1.1.0;
 /// item is dropped. A resolved item is checked again; one that fails falls back to the item as
 /// answered.
 ///
-/// The host caps each answer: 2,000 completion items, 64 KiB per item, 64 KiB of hover markdown
-/// and 16 signatures; past a cap the answer is cut. At most one call per provider and feature is
-/// under way: a newer request replaces the one waiting behind it. The host waits 100 ms for an
+/// A code action's edits need `buffer.write` too: without it they are dropped, and the action is
+/// kept only if it has a command. A resolved action is checked again, and without the grant gains
+/// no edits. An action or inlay hint carrying `data` is resolved through the handler before it is
+/// applied or its tooltip shown; one without is final.
+///
+/// The host caps each answer: 2,000 completion items, 64 KiB per item, 64 KiB of hover markdown,
+/// 16 signatures, 1,000 locations, 10,000 document symbols, 1,000 workspace symbols, 100 code
+/// actions of at most 10,000 edits and 1 MiB each, 2,000 inlay hints, 64 KiB per location, symbol
+/// or hint, and 4 MiB per answer; past a cap the answer is cut. An element whose range is off a
+/// character boundary or past the text is dropped, as is a location outside the open roots.
+///
+/// At most one call per provider and feature (and root, for workspace symbols) is under way: a
+/// newer request replaces the one waiting behind it. The host waits 100 ms for an
 /// answer, or less if the feature's `lsp.timeouts` entry is shorter, and leaves a late one out;
 /// a call past the plugin's call deadline unloads the plugin, as any call does.
 interface language {
@@ -25,6 +36,15 @@ interface language {
         completion,
         hover,
         signature-help,
+        definition,
+        declaration,
+        type-definition,
+        implementation,
+        references,
+        document-symbols,
+        workspace-symbols,
+        code-actions,
+        inlay-hints,
     }
 
     record provider {
@@ -126,13 +146,123 @@ interface language {
         active-signature: u32,
         active-parameter: option<u32>,
     }
+
+    /// A place in a file: a 0-based line, and a byte in that line's UTF-8 text.
+    record position {
+        line: u32,
+        byte: u32,
+    }
+
+    /// A range of a file. `path` is a guest path, inside one of the open roots, or the location
+    /// is dropped.
+    record location {
+        path: string,
+        start: position,
+        end: position,
+    }
+
+    /// Which locations are asked for.
+    enum location-kind {
+        definition,
+        declaration,
+        type-definition,
+        implementation,
+        references,
+    }
+
+    enum symbol-kind {
+        file,
+        module,
+        namespace,
+        class,
+        method,
+        property,
+        field,
+        %constructor,
+        %enum,
+        %interface,
+        function,
+        variable,
+        constant,
+        %string,
+        number,
+        boolean,
+        array,
+        object,
+        key,
+        struct,
+        event,
+        operator,
+        type-parameter,
+    }
+
+    /// A symbol of a document. A document's symbols are one flat list, each parent before its
+    /// children: WIT has no recursive types.
+    record symbol {
+        name: string,
+        kind: symbol-kind,
+        detail: option<string>,
+        /// The whole symbol, in the version asked about.
+        range: range,
+        /// What going to it selects: inside `range`.
+        selection: range,
+        /// The index of its parent in the list, whose range holds its own. The host shows the
+        /// symbols by where they start, each under the smallest one whose range holds it.
+        parent: option<u32>,
+    }
+
+    record workspace-symbol {
+        name: string,
+        kind: symbol-kind,
+        container: option<string>,
+        /// Inside the root searched, or the symbol is dropped.
+        location: location,
+    }
+
+    record code-action {
+        title: string,
+        /// `quickfix`, `refactor.extract` and the like.
+        kind: option<string>,
+        preferred: bool,
+        /// Why it can't be run now, if it can't.
+        disabled: option<string>,
+        /// Edits to the request's buffer only, in the version asked about. Each needs
+        /// `buffer.write`.
+        edits: list<text-edit>,
+        /// One of the plugin's own commands, run once the edits are applied.
+        command: option<command-id>,
+        /// Opaque to the host; an action with it is resolved before it is applied.
+        data: option<string>,
+    }
+
+    enum hint-kind {
+        %type,
+        parameter,
+        other,
+    }
+
+    record inlay-hint {
+        /// Where it shows, in the version asked about.
+        offset: u64,
+        label: string,
+        kind: hint-kind,
+        /// Markdown.
+        tooltip: option<string>,
+        pad-left: bool,
+        pad-right: bool,
+        /// Opaque to the host; a hint with it is resolved before its tooltip shows.
+        data: option<string>,
+    }
 }
 
 /// Exported by a plugin with the `language` capability; every function is interactive tier.
 /// `provider` names one the plugin registered.
 interface language-handler {
-    use kiln:extension/types@1.1.0.{error};
-    use language.{at, completion-list, completion-item, hover-text, signatures};
+    use kiln:extension/types@1.1.0.{buffer-id, version, range, diagnostic, error};
+    use language.{
+        at, completion-list, completion-item, hover-text, signatures, location-kind, location,
+        symbol, workspace-symbol, code-action, inlay-hint,
+    };
 
     /// The items `provider` offers at `at`; `trigger` is the character typed, if one asked.
     complete: func(provider: string, at: at, trigger: option<string>) -> result<completion-list, error>;
@@ -144,4 +274,26 @@ interface language-handler {
 
     /// `trigger` is the character typed, if one asked.
     signature-help: func(provider: string, at: at, trigger: option<string>) -> result<option<signatures>, error>;
+
+    /// The locations of `kind` for what is at `at`.
+    locations: func(provider: string, kind: location-kind, at: at) -> result<list<location>, error>;
+
+    /// The symbols of `buffer` at `version`.
+    document-symbols: func(provider: string, buffer: buffer-id, version: version) -> result<list<symbol>, error>;
+
+    /// The symbols matching `query` under `root`, an open root (a guest path): each open root is
+    /// searched on its own.
+    workspace-symbols: func(provider: string, root: string, query: string) -> result<list<workspace-symbol>, error>;
+
+    /// The actions for `range` of `buffer` at `version`, where the editor shows `diagnostics`.
+    code-actions: func(provider: string, buffer: buffer-id, version: version, range: range, diagnostics: list<diagnostic>) -> result<list<code-action>, error>;
+
+    /// `action`, one `provider` offered with `data`, with its edits and command.
+    resolve-code-action: func(provider: string, action: code-action) -> result<code-action, error>;
+
+    /// The hints for `range` of `buffer` at `version`.
+    inlay-hints: func(provider: string, buffer: buffer-id, version: version, range: range) -> result<list<inlay-hint>, error>;
+
+    /// `hint`, one `provider` offered with `data`, with its tooltip, and its label if that changes.
+    resolve-inlay-hint: func(provider: string, hint: inlay-hint) -> result<inlay-hint, error>;
 }

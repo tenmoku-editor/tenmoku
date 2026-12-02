@@ -143,6 +143,44 @@ impl Bridge {
         found.ok().flatten()
     }
 
+    /// The roots open in a window now, the active window's, and the files
+    /// open in an editor at their versions now, as plugins' language
+    /// providers are asked about them. Read on the main thread, waited for
+    /// until `deadline` or until `cancelled` ([`Handoff`]).
+    pub(crate) fn plugin_open(
+        &self,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Opened> {
+        let found = self.on_main_unless(deadline, Some(cancelled), move |_, cx| {
+            let roots = (crate::plugin_host::open_roots(cx).into_iter())
+                .map(|(root, _)| root)
+                .collect();
+            let active = (cx.active_window())
+                .and_then(|window| window.downcast::<Workbench>())
+                .and_then(|window| window.read(cx).ok())
+                .and_then(|workbench| workbench.root().map(Path::to_owned));
+            let files = (open_editors(cx).into_iter())
+                .filter_map(|(.., editor)| {
+                    let model = editor.read(cx).model();
+                    let buffer = model.buffer();
+                    let open = fe_lsp::external::ExternalOpen {
+                        buffer: buffer.id(),
+                        version: buffer.version(),
+                        text: buffer.text().clone(),
+                    };
+                    Some((model.path()?.to_owned(), open))
+                })
+                .collect();
+            Opened {
+                roots,
+                active,
+                files,
+            }
+        });
+        found.ok()
+    }
+
     /// Runs `job` on the main thread and waits for what it returns, until
     /// `deadline` ([`Handoff`]).
     #[cfg(test)]
@@ -809,6 +847,17 @@ fn propose(buffer: u64, proposal: Proposal, cx: &mut App) -> Result<(), Error> {
         view.set_proposals(proposals, cx);
     });
     Ok(())
+}
+
+/// What is open in the app as a plugin's language provider is asked ([`Bridge::plugin_open`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Opened {
+    /// The roots open in a window.
+    pub(crate) roots: Vec<PathBuf>,
+    /// The active window's root, if it has one.
+    pub(crate) active: Option<PathBuf>,
+    /// The files open in an editor, by path, each at its version now.
+    pub(crate) files: Vec<(PathBuf, fe_lsp::external::ExternalOpen)>,
 }
 
 #[path = "plugin_lsp.rs"]

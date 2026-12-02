@@ -8,7 +8,9 @@
 //!   offset may carry different tooltips, edits or commands, so both
 //!   show, in server order. Each keeps its server, which alone resolves
 //!   it. A server that fails or times out contributes nothing; the answer
-//!   fails only if every server did.
+//!   fails only if every server did. External sources ([`crate::external`])
+//!   are asked after every server, their hints merged as an add-on's are,
+//!   after the servers' at one offset; each resolves its own.
 //! - **Positions.** A hint's position and its edits are decoded against
 //!   the text the server had at the request's version, as bytes of that
 //!   version. A label made of parts is the parts' values joined. Hints
@@ -28,6 +30,7 @@ use std::sync::Arc;
 use fe_buffer::{BufferId, Version};
 use fe_text::{Bias, Text};
 use futures::FutureExt;
+use futures::future::BoxFuture;
 use lsp_types::request::{InlayHintRequest, InlayHintResolveRequest};
 use lsp_types::{
     InlayHintKind as LspKind, InlayHintLabel, InlayHintParams, InlayHintServerCapabilities,
@@ -37,6 +40,7 @@ use lsp_types::{
 use crate::document::Admitted;
 use crate::encoding::{PositionEncoding, from_lsp};
 use crate::event::{LspError, ServerId};
+use crate::external::{ExternalFeature, ExternalHint, ExternalSource, Sourced};
 use crate::identity::{IncarnationId, SessionId};
 use crate::manager::LspManager;
 use crate::requests::{Gate, merged};
@@ -68,13 +72,48 @@ pub struct InlayHint {
     /// What accepting it edits, in bytes of the version the request was
     /// made on.
     pub edits: Vec<(Range<usize>, String)>,
+    /// Who gave it: only they resolve it.
+    owner: Owner,
+}
+
+/// Who gave a hint.
+#[derive(Clone, Debug, PartialEq)]
+enum Owner {
     /// The server's hint, to resolve, and the server, session and
     /// document it came from: only that session can resolve it.
-    raw: Raw,
-    server: ServerId,
-    from: (BufferId, (SessionId, IncarnationId)),
-    /// What resolved edits are decoded against.
-    decoded: Decoded,
+    Server {
+        raw: Raw,
+        server: ServerId,
+        from: (BufferId, (SessionId, IncarnationId)),
+        /// What resolved edits are decoded against.
+        decoded: Decoded,
+    },
+    /// An external source's hint, which it alone resolves.
+    External { source: Sourced, hint: ExternalHint },
+}
+
+impl InlayHint {
+    /// Whether an external source gave it.
+    pub fn is_external(&self) -> bool {
+        matches!(self.owner, Owner::External { .. })
+    }
+
+    /// An external source's `hint`.
+    fn external(hint: ExternalHint, source: Arc<dyn ExternalSource>) -> Self {
+        Self {
+            offset: hint.offset,
+            label: hint.label.clone(),
+            kind: hint.kind,
+            padding_left: hint.padding_left,
+            padding_right: hint.padding_right,
+            tooltip: hint.tooltip.clone(),
+            edits: Vec::new(),
+            owner: Owner::External {
+                source: Sourced(source),
+                hint,
+            },
+        }
+    }
 }
 
 /// The server's hint, compared as the JSON it was sent as.
@@ -147,7 +186,18 @@ impl LspManager {
     ) -> impl Future<Output = Result<Option<Vec<InlayHint>>, LspError>> + Send + 'static + use<>
     {
         let asked = range.clone();
-        let asks = self.ask_each::<InlayHintRequest, _>(
+        let external = (self
+            .external_sources(buffer, ExternalFeature::InlayHints)
+            .into_iter())
+        .map(|source| {
+            let asked = source.inlay_hints((buffer, version), range.clone());
+            asked.map(move |hints| Some((source, hints?))).boxed()
+        });
+        let external = self.external_asks(
+            <InlayHintRequest as lsp_types::request::Request>::METHOD,
+            external,
+        );
+        let mut asks = self.ask_each::<InlayHintRequest, _>(
             buffer,
             version,
             Gate::Advertised,
@@ -170,6 +220,22 @@ impl LspManager {
                     .collect::<Vec<_>>()
             },
         );
+        // After every server; one that doesn't answer has failed, as a
+        // server that doesn't has.
+        for ask in external {
+            asks.push(
+                ask.map(|answered| {
+                    let (source, hints) = answered?;
+                    let hints = hints.into_iter();
+                    Ok(Some(
+                        hints
+                            .map(|hint| InlayHint::external(hint, source.clone()))
+                            .collect(),
+                    ))
+                })
+                .boxed(),
+            );
+        }
         merged(asks).map(|answer| match answer {
             Ok(Some(parts)) => {
                 // Stable: server order among hints at one offset, all kept.
@@ -190,22 +256,43 @@ impl LspManager {
     pub fn resolve_inlay_hint(
         &self,
         hint: InlayHint,
-    ) -> impl Future<Output = Result<InlayHint, LspError>> + Send + 'static + use<> {
+    ) -> BoxFuture<'static, Result<InlayHint, LspError>> {
+        let (raw, server, from) = match &hint.owner {
+            Owner::Server {
+                raw, server, from, ..
+            } => (raw.0.clone(), *server, *from),
+            Owner::External {
+                source,
+                hint: given,
+            } => {
+                if !given.resolves {
+                    return futures::future::ready(Ok(hint)).boxed();
+                }
+                let method = <InlayHintResolveRequest as lsp_types::request::Request>::METHOD;
+                let source = source.0.clone();
+                let asked = source.resolve_hint(given.clone()).map(Some).boxed();
+                let asked = self.external_asks(method, [asked]).remove(0);
+                return asked
+                    .map(move |resolved| {
+                        Ok(match resolved {
+                            Ok(resolved) => InlayHint::external(resolved, source),
+                            Err(_) => hint,
+                        })
+                    })
+                    .boxed();
+            }
+        };
         let resolves = self
-            .capabilities(hint.server)
+            .capabilities(server)
             .is_some_and(|capabilities| resolves_hints(&capabilities));
         // Sent only while the session that gave the hint has its document
         // open as it was then.
-        let (buffer, identity) = hint.from;
+        let (buffer, identity) = from;
         let reply = resolves.then(|| {
-            self.request_if::<InlayHintResolveRequest>(
-                hint.server,
-                (*hint.raw.0).clone(),
-                move |opened| {
-                    (opened.documents.iter())
-                        .any(|document| document.buffer == buffer && document.identity == identity)
-                },
-            )
+            self.request_if::<InlayHintResolveRequest>(server, (*raw).clone(), move |opened| {
+                (opened.documents.iter())
+                    .any(|document| document.buffer == buffer && document.identity == identity)
+            })
             .boxed()
         });
         async move {
@@ -220,15 +307,18 @@ impl LspManager {
                     if let Some(tooltip) = resolved.tooltip.clone() {
                         hint.tooltip = Some(tooltip_text(tooltip));
                     }
-                    if let Some(edits) = &resolved.text_edits {
-                        hint.edits = hint.decoded.edits(edits);
+                    if let Owner::Server { raw, decoded, .. } = &mut hint.owner {
+                        if let Some(edits) = &resolved.text_edits {
+                            hint.edits = decoded.edits(edits);
+                        }
+                        *raw = Raw(Arc::new(resolved));
                     }
-                    hint.raw = Raw(Arc::new(resolved));
                     Ok(hint)
                 }
                 Err(err) => Err(err),
             }
         }
+        .boxed()
     }
 }
 
@@ -256,10 +346,12 @@ fn convert(hint: lsp_types::InlayHint, at: &Admitted, server: ServerId) -> Inlay
         padding_right: hint.padding_right == Some(true),
         tooltip: hint.tooltip.clone().map(tooltip_text),
         edits: decoded.edits(hint.text_edits.as_deref().unwrap_or(&[])),
-        raw: Raw(Arc::new(hint)),
-        server,
-        from: (at.document.buffer, at.document.identity),
-        decoded,
+        owner: Owner::Server {
+            raw: Raw(Arc::new(hint)),
+            server,
+            from: (at.document.buffer, at.document.identity),
+            decoded,
+        },
     }
 }
 

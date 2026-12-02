@@ -1,4 +1,6 @@
-//! Language features plugins provide: completion, resolve, hover and signature help.
+//! Language features plugins provide: completion, resolve, hover, signature help, locations (the
+//! goto family and references), document and workspace symbols, code actions with resolve, and
+//! inlay hints with resolve.
 //!
 //! A plugin with `language` and `buffer.read` registers providers, each for languages and
 //! features. The app-wide [`Languages`] keeps them, and asks one by calling the plugin's
@@ -15,11 +17,25 @@
 //!   the caret, or a range the plugin names. Without `buffer.write` the edit has to be one of
 //!   the first two, and the item may have no additional edits; any other item is dropped. A
 //!   resolved item is checked again against the same span, and one that fails falls back to the
-//!   item as answered.
-//! - **Limits.** An answer is cut to [`MAX_ITEMS`] items, [`MAX_HOVER_BYTES`] of markdown and
-//!   [`MAX_SIGNATURES`] signatures; an item over [`MAX_ITEM_BYTES`], or with a range off a char
-//!   boundary or past the text, is dropped. Each is logged once per load.
-//! - **Coalescing.** One call per provider, load and feature is under way at once. A request
+//!   item as answered. A code action's edits need `buffer.write` too: without it they are
+//!   dropped, and the action kept only if it has a command; a resolved action is checked again,
+//!   so it gains no edits without the grant either.
+//! - **Resolve.** An action or inlay hint the plugin answers with `data` is resolved by its
+//!   owner ([`Languages::resolve_code_action`], [`Languages::resolve_inlay_hint`]); one without
+//!   is final. What a resolve may change is the host's to say: an action's edits, command and
+//!   data, a hint's tooltip, label and data, each admitted again.
+//! - **Paths.** A location names a guest path, mapped back to the host's and kept only inside an
+//!   open root ([`Roots`]); a workspace symbol only inside the root searched. Workspace symbols
+//!   are asked once per open root, with that root, of a plugin whose `fs` grant reaches the
+//!   workspace; without one, only with the active window's root.
+//! - **Limits.** An answer is cut to [`MAX_ITEMS`] items, [`MAX_HOVER_BYTES`] of markdown,
+//!   [`MAX_SIGNATURES`] signatures, [`MAX_LOCATIONS`] locations, [`MAX_SYMBOLS`] document
+//!   symbols, [`MAX_WORKSPACE_SYMBOLS`] workspace symbols, [`MAX_ACTIONS`] code actions and
+//!   [`MAX_HINTS`] inlay hints, and to [`MAX_ANSWER_BYTES`] in all. An item over
+//!   [`MAX_ITEM_BYTES`] (an action over [`MAX_ACTION_BYTES`] or [`MAX_ACTION_EDITS`] edits), or
+//!   with a range off a char boundary or past the text, is dropped. Each is logged once per load.
+//! - **Coalescing.** One call per provider, load and feature (and root, for workspace symbols)
+//!   is under way at once. A request
 //!   takes its place in line ([`Languages::queue`]) when it is made, before any thread runs
 //!   it; a request made meanwhile waits behind the call under way, and a newer one replaces it,
 //!   so it answers nothing: typing never builds a queue. A request that is cancelled (its
@@ -28,21 +44,25 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use fe_buffer::Text;
-use kiln_command::capability::{Capability, Grants};
+use kiln_command::capability::{Capability, FsScope, Grants};
 use kiln_plugin::bindings::{Error, unimplemented};
+use kiln_plugin::paths::{self, Rules};
 use kiln_plugin::runner::CallError;
 
 use crate::HostState;
 use crate::fastedit::editor::language::Host;
 pub use crate::fastedit::editor::language::{
-    At, CompletionItem, CompletionKind, CompletionList, Features, HoverText, Provider, Replace,
-    Signature, Signatures,
+    At, CodeAction, CompletionItem, CompletionKind, CompletionList, Features, HintKind, HoverText,
+    InlayHint, Location, LocationKind, Position, Provider, Replace, Signature, Signatures, Symbol,
+    SymbolKind, WorkspaceSymbol,
 };
+pub use kiln_plugin::bindings::kiln::extension::types::Diagnostic;
 use kiln_plugin::bindings::kiln::extension::types::Range as WireRange;
 
 /// The most completion items one answer keeps.
@@ -59,6 +79,24 @@ pub const MAX_HOVER_BYTES: usize = 64 * 1024;
 pub const MAX_SIGNATURES: usize = 16;
 /// The most providers one plugin may register.
 pub const MAX_PROVIDERS: usize = 16;
+/// The most locations one answer keeps.
+pub const MAX_LOCATIONS: usize = 1_000;
+/// The most document symbols one answer keeps.
+pub const MAX_SYMBOLS: usize = 10_000;
+/// The most workspace symbols one answer keeps.
+pub const MAX_WORKSPACE_SYMBOLS: usize = 1_000;
+/// The most code actions one answer keeps.
+pub const MAX_ACTIONS: usize = 100;
+/// The most edits one code action may have.
+pub const MAX_ACTION_EDITS: usize = 10_000;
+/// The most bytes one code action may carry: its strings, and its edits' text with
+/// [`ELEMENT_BYTES`] each.
+pub const MAX_ACTION_BYTES: usize = 1024 * 1024;
+/// The most inlay hints one answer keeps.
+pub const MAX_HINTS: usize = 2_000;
+/// The most bytes of locations, symbols, actions or hints one answer keeps, all told; each
+/// location, symbol and hint is held to [`MAX_ITEM_BYTES`] too.
+pub const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 
 /// A call into a plugin's `language-handler`, or of an item's command.
 #[derive(Clone, Debug)]
@@ -85,6 +123,43 @@ pub enum LanguageCall {
     RunCommand {
         id: String,
     },
+    Locations {
+        provider: String,
+        kind: LocationKind,
+        at: At,
+    },
+    DocumentSymbols {
+        provider: String,
+        buffer: u64,
+        version: u64,
+    },
+    /// `root` is a guest path.
+    WorkspaceSymbols {
+        provider: String,
+        root: String,
+        query: String,
+    },
+    CodeActions {
+        provider: String,
+        buffer: u64,
+        version: u64,
+        range: WireRange,
+        diagnostics: Vec<Diagnostic>,
+    },
+    ResolveCodeAction {
+        provider: String,
+        action: Box<CodeAction>,
+    },
+    InlayHints {
+        provider: String,
+        buffer: u64,
+        version: u64,
+        range: WireRange,
+    },
+    ResolveInlayHint {
+        provider: String,
+        hint: Box<InlayHint>,
+    },
 }
 
 impl LanguageCall {
@@ -97,6 +172,13 @@ impl LanguageCall {
             Self::Hover { .. } => LanguageReply::Hover(Err(error)),
             Self::SignatureHelp { .. } => LanguageReply::SignatureHelp(Err(error)),
             Self::RunCommand { .. } => LanguageReply::RunCommand(Err(error)),
+            Self::Locations { .. } => LanguageReply::Locations(Err(error)),
+            Self::DocumentSymbols { .. } => LanguageReply::DocumentSymbols(Err(error)),
+            Self::WorkspaceSymbols { .. } => LanguageReply::WorkspaceSymbols(Err(error)),
+            Self::CodeActions { .. } => LanguageReply::CodeActions(Err(error)),
+            Self::ResolveCodeAction { .. } => LanguageReply::ResolveCodeAction(Err(error)),
+            Self::InlayHints { .. } => LanguageReply::InlayHints(Err(error)),
+            Self::ResolveInlayHint { .. } => LanguageReply::ResolveInlayHint(Err(error)),
         }
     }
 }
@@ -109,6 +191,13 @@ pub enum LanguageReply {
     Hover(Result<Option<HoverText>, Error>),
     SignatureHelp(Result<Option<Signatures>, Error>),
     RunCommand(Result<(), Error>),
+    Locations(Result<Vec<Location>, Error>),
+    DocumentSymbols(Result<Vec<Symbol>, Error>),
+    WorkspaceSymbols(Result<Vec<WorkspaceSymbol>, Error>),
+    CodeActions(Result<Vec<CodeAction>, Error>),
+    ResolveCodeAction(Result<Box<CodeAction>, Error>),
+    InlayHints(Result<Vec<InlayHint>, Error>),
+    ResolveInlayHint(Result<Box<InlayHint>, Error>),
 }
 
 /// Whether a call is still wanted: not cancelled, nor past its deadline, and its load still
@@ -182,6 +271,96 @@ pub struct Completions {
     pub items: Vec<Item>,
 }
 
+/// The roots open in the editor, host paths, and how the host spells paths: a location a plugin
+/// names is kept only inside one of them.
+#[derive(Clone, Debug)]
+pub struct Roots {
+    pub open: Vec<PathBuf>,
+    pub rules: Rules,
+}
+
+impl Roots {
+    /// `open`, spelt as this host spells paths.
+    pub fn new(open: Vec<PathBuf>) -> Self {
+        Self {
+            open,
+            rules: Rules::HOST,
+        }
+    }
+
+    /// The open roots as strings, those that are UTF-8.
+    fn strings(&self) -> Vec<&str> {
+        self.open.iter().filter_map(|root| root.to_str()).collect()
+    }
+}
+
+/// A location the host admitted: a host path inside an open root, and a range of it as the
+/// plugin named it, line and byte in line, start before end. Whether the range is in the file's
+/// text is for the reader of the file to check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Located {
+    pub path: PathBuf,
+    pub start: Position,
+    pub end: Position,
+}
+
+/// A workspace symbol the host admitted, inside the root searched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub container: Option<String>,
+    pub location: Located,
+}
+
+/// A code action the host admitted.
+#[derive(Clone, Debug)]
+pub struct Action {
+    /// As answered, or as resolved once that passed the host's checks, its command dropped
+    /// unless it is the plugin's own.
+    pub action: CodeAction,
+    /// Its edits as the host admitted them, sorted and apart, in bytes of the request's
+    /// version: none without `buffer.write`.
+    pub edits: Vec<Edit>,
+    pub owner: Owner,
+    /// What it was checked against, and is checked against again when resolved.
+    asked: Arc<ActionAsked>,
+    /// Whether it may be resolved: it was answered with data, no edits, and isn't disabled.
+    resolves: bool,
+}
+
+impl Action {
+    /// Whether its owner resolves it ([`Languages::resolve_code_action`]): answered with data,
+    /// without edits, and not disabled.
+    pub fn resolves(&self) -> bool {
+        self.resolves
+    }
+}
+
+/// The request an action answered.
+#[derive(Debug)]
+struct ActionAsked {
+    text: Text,
+    may_write: bool,
+}
+
+/// An inlay hint the host admitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hint {
+    /// As answered, or as resolved once that passed the host's checks.
+    pub hint: InlayHint,
+    /// Where it shows, in bytes of the request's version.
+    pub offset: usize,
+    pub owner: Owner,
+}
+
+impl Hint {
+    /// Whether its owner resolves it ([`Languages::resolve_inlay_hint`]): answered with data.
+    pub fn resolves(&self) -> bool {
+        self.hint.data.is_some()
+    }
+}
+
 /// The host's completion span at `caret`: the run of word chars (as the editor's completion
 /// menu counts them) that touches the caret, from its start to the caret. It is what the user
 /// typed, which the menu filters by and accepting any item replaces anyway.
@@ -197,16 +376,43 @@ pub enum Request {
     Resolve,
     Hover,
     SignatureHelp,
+    Definition,
+    Declaration,
+    TypeDefinition,
+    Implementation,
+    References,
+    DocumentSymbols,
+    /// One line per root: queued with the root as its scope ([`Languages::queue_in`]).
+    WorkspaceSymbols,
+    CodeActions,
+    ResolveCodeAction,
+    InlayHints,
+    ResolveInlayHint,
 }
 
-/// A coalescing slot's key: plugin, provider, load and request.
-type SlotKey = (String, String, u64, Request);
+impl Request {
+    /// The request for locations of `kind`.
+    pub fn locations(kind: LocationKind) -> Self {
+        match kind {
+            LocationKind::Definition => Self::Definition,
+            LocationKind::Declaration => Self::Declaration,
+            LocationKind::TypeDefinition => Self::TypeDefinition,
+            LocationKind::Implementation => Self::Implementation,
+            LocationKind::References => Self::References,
+        }
+    }
+}
+
+/// A coalescing slot's key: plugin, provider, load, request and scope (the root, for workspace
+/// symbols; empty for the rest).
+type SlotKey = (String, String, u64, Request, String);
 
 /// A request's place in its provider's line, taken when the request was made
 /// ([`Languages::queue`]). A newer request of the same kind replaces it while it waits.
 pub struct Queued {
     owner: Owner,
     request: Request,
+    scope: String,
     /// 0 if its load had gone when it was made: it is never asked.
     ticket: u64,
     deadline: Instant,
@@ -246,6 +452,7 @@ impl Queued {
             owner.provider.clone(),
             owner.load,
             self.request,
+            self.scope.clone(),
         )
     }
 
@@ -304,18 +511,24 @@ impl Default for Languages {
 #[derive(Default)]
 struct Shared {
     loads: u64,
+    /// Counts the changes to the providers: a load, a registration, an unregistration or an
+    /// unload ([`Languages::generation`]).
+    changes: u64,
     /// Each loaded plugin's current load.
     attached: BTreeMap<String, Load>,
     /// By plugin, then provider id.
     providers: BTreeMap<(String, String), Provider>,
     slots: HashMap<SlotKey, Slot>,
     /// What each load has had logged, once.
-    logged: BTreeSet<(String, u64, &'static str)>,
+    logged: BTreeSet<(String, u64, String)>,
 }
 
 struct Load {
     load: u64,
     may_write: bool,
+    /// Whether its `fs` grant reaches the workspace: it is asked for workspace symbols at every
+    /// open root, not only the active window's.
+    reaches_files: bool,
     bound: Option<LanguageHandle>,
 }
 
@@ -377,10 +590,37 @@ impl Languages {
             .collect()
     }
 
+    /// The providers of `feature` for any language, as [`providers`](Self::providers) orders
+    /// them: those asked for workspace symbols.
+    pub fn providers_of(&self, feature: Features) -> Vec<Registered> {
+        let shared = self.lock();
+        (shared.providers.iter())
+            .filter(|(_, provider)| provider.features.contains(feature))
+            .filter_map(|((plugin, id), provider)| {
+                let load = shared.attached.get(plugin)?;
+                load.bound.as_ref()?;
+                Some(Registered {
+                    owner: Owner {
+                        plugin: plugin.clone(),
+                        provider: id.clone(),
+                        load: load.load,
+                    },
+                    provider: provider.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Whether `owner`'s load is still the one running, with its provider registered.
     pub fn is_current(&self, owner: &Owner) -> bool {
         let shared = self.lock();
         shared.current(owner).is_some()
+    }
+
+    /// A number that changes whenever the providers do (a plugin loads or unloads, or
+    /// registers or unregisters a provider): what a host keys what it asked of them by.
+    pub fn generation(&self) -> u64 {
+        self.lock().changes
     }
 
     /// Forgets plugin `plugin`: its providers go, and nothing more is asked of it.
@@ -392,12 +632,25 @@ impl Languages {
     /// A request of `owner`, in line from now: it replaces the one of the same kind waiting,
     /// and waits for its turn no later than `deadline`. Asked with the method for `request`.
     pub fn queue(&self, owner: &Owner, request: Request, deadline: Instant) -> Queued {
+        self.queue_in(owner, request, "", deadline)
+    }
+
+    /// As [`queue`](Self::queue), in the line of `scope` alone: requests of one kind in
+    /// different scopes (workspace symbols at different roots) don't replace each other.
+    pub fn queue_in(
+        &self,
+        owner: &Owner,
+        request: Request,
+        scope: &str,
+        deadline: Instant,
+    ) -> Queued {
         let mut shared = self.lock();
         let key = (
             owner.plugin.clone(),
             owner.provider.clone(),
             owner.load,
             request,
+            scope.to_owned(),
         );
         let ticket = match shared.current(owner) {
             Some(_) => {
@@ -414,6 +667,7 @@ impl Languages {
         Queued {
             owner: owner.clone(),
             request,
+            scope: scope.to_owned(),
             ticket,
             deadline,
             cancelled: Arc::default(),
@@ -546,34 +800,40 @@ impl Languages {
     /// Runs `item`'s command, one of its plugin's own, if its load still runs. Nothing for an
     /// item with no command.
     pub fn run_command(&self, item: &Item) -> Result<(), String> {
-        let Some(command) = &item.item.command else {
+        self.run_owned(&item.owner, item.item.command.as_deref())
+    }
+
+    /// Runs `owner`'s `command`, one of its plugin's own, if `owner`'s load still runs. Nothing
+    /// for none.
+    fn run_owned(&self, owner: &Owner, command: Option<&str>) -> Result<(), String> {
+        let Some(command) = command else {
             return Ok(());
         };
         let handle = {
             let shared = self.lock();
-            let load = (shared.current(&item.owner)).ok_or_else(|| reloaded(&item.owner))?;
+            let load = (shared.current(owner)).ok_or_else(|| reloaded(owner))?;
             load.bound.clone()
         };
-        let handle = handle.ok_or_else(|| reloaded(&item.owner))?;
+        let handle = handle.ok_or_else(|| reloaded(owner))?;
         let call = LanguageCall::RunCommand {
-            id: command.clone(),
+            id: command.to_owned(),
         };
         // It may wait for the plugin, which may reload meanwhile.
-        let (languages, owner) = (self.clone(), item.owner.clone());
-        let wanted: Wanted = Arc::new(move || languages.is_current(&owner));
+        let (languages, current) = (self.clone(), owner.clone());
+        let wanted: Wanted = Arc::new(move || languages.is_current(&current));
         let mut plugin = handle.lock().unwrap_or_else(PoisonError::into_inner);
         if !wanted() {
-            return Err(reloaded(&item.owner));
+            return Err(reloaded(owner));
         }
         let reply = plugin.call_language(call, &wanted);
         drop(plugin);
         match reply {
             Ok(Some(LanguageReply::RunCommand(Ok(())))) => Ok(()),
-            Ok(Some(LanguageReply::RunCommand(Err(error)))) => Err(failed(&item.owner, &error)),
+            Ok(Some(LanguageReply::RunCommand(Err(error)))) => Err(failed(owner, &error)),
             Ok(Some(reply)) => Err(format!("{command}: plugin answered {reply:?}")),
-            Ok(None) => Err(reloaded(&item.owner)),
+            Ok(None) => Err(reloaded(owner)),
             Err(error) => {
-                self.lock().forget_load(&item.owner);
+                self.lock().forget_load(owner);
                 Err(format!("{command}: {error:?}"))
             }
         }
@@ -689,6 +949,524 @@ impl Languages {
         }))
     }
 
+    /// The locations of `kind` that `queued`'s owner gives for `at`, each inside one of
+    /// `roots`: cut to [`MAX_LOCATIONS`], one outside the roots, or whose end is before its
+    /// start, dropped. `Ok(None)` for none, as for [`complete`](Self::complete).
+    pub fn locations(
+        &self,
+        queued: Queued,
+        kind: LocationKind,
+        at: At,
+        roots: &Roots,
+    ) -> Result<Option<Vec<Located>>, String> {
+        let owner = &queued.owner.clone();
+        let request = Request::locations(kind);
+        let call = LanguageCall::Locations {
+            provider: owner.provider.clone(),
+            kind,
+            at,
+        };
+        let Some((reply, _)) = self.ask(queued, request, call)? else {
+            return Ok(None);
+        };
+        let LanguageReply::Locations(answer) = reply else {
+            return Err(format!("plugin {} answered {reply:?}", owner.plugin));
+        };
+        let found = answer.map_err(|error| failed(owner, &error))?;
+        let found = self.capped(
+            owner,
+            "locations",
+            found,
+            MAX_LOCATIONS,
+            MAX_ITEM_BYTES,
+            |l| l.path.len(),
+        );
+        let open = roots.strings();
+        let located = (found.into_iter())
+            .filter_map(|location| match located(&location, roots.rules, &open) {
+                Ok(located) => Some(located),
+                Err((kind, why)) => {
+                    self.once(owner, kind, || {
+                        format!("provider {}: a location was dropped: {why}", owner.provider)
+                    });
+                    None
+                }
+            })
+            .collect();
+        Ok(Some(located))
+    }
+
+    /// The symbols `queued`'s owner gives for `buffer` at `version`, whose text is `text`: cut
+    /// to [`MAX_SYMBOLS`], one whose range is not in the text, or whose parent isn't an
+    /// earlier symbol kept whose range holds its own, dropped, its selection clipped into its range and its parent's
+    /// index that of the list kept. `Ok(None)` for none, as for [`complete`](Self::complete).
+    pub fn document_symbols(
+        &self,
+        queued: Queued,
+        buffer: u64,
+        version: u64,
+        text: &Text,
+    ) -> Result<Option<Vec<Symbol>>, String> {
+        let owner = &queued.owner.clone();
+        let call = LanguageCall::DocumentSymbols {
+            provider: owner.provider.clone(),
+            buffer,
+            version,
+        };
+        let Some((reply, _)) = self.ask(queued, Request::DocumentSymbols, call)? else {
+            return Ok(None);
+        };
+        let LanguageReply::DocumentSymbols(answer) = reply else {
+            return Err(format!("plugin {} answered {reply:?}", owner.plugin));
+        };
+        let found = answer.map_err(|error| failed(owner, &error))?;
+        // Dropped ones are still counted against the cap, so their children can find them.
+        let found = self.capped(owner, "symbols", found, MAX_SYMBOLS, usize::MAX, |_| 0);
+        // Each symbol's index in the list kept, by its index in the answer.
+        let mut kept_at: Vec<Option<u32>> = Vec::with_capacity(found.len());
+        let (mut symbols, mut bytes) = (Vec::<Symbol>::new(), 0);
+        let holds = |parent: &Symbol, range: &Range<usize>| {
+            parent.range.start as usize <= range.start && range.end <= parent.range.end as usize
+        };
+        for (n, mut symbol) in found.into_iter().enumerate() {
+            let size = symbol.name.len() + symbol.detail.as_deref().map_or(0, str::len);
+            let refused = match (
+                in_text(text, &symbol.range),
+                in_text(text, &symbol.selection),
+            ) {
+                _ if size > MAX_ITEM_BYTES => Some(("symbols-size", "it is too large")),
+                (Some(range), Some(selection)) => {
+                    let start = selection.start.clamp(range.start, range.end);
+                    let end = selection.end.clamp(range.start, range.end);
+                    symbol.selection = wire(start..end);
+                    let parent = symbol.parent.map(|parent| match parent as usize {
+                        parent if parent < n => kept_at[parent],
+                        _ => None,
+                    });
+                    match parent {
+                        Some(None) => {
+                            Some(("symbols-parent", "its parent isn't an earlier symbol kept"))
+                        }
+                        Some(Some(at)) if !holds(&symbols[at as usize], &range) => {
+                            Some(("symbols-nesting", "its range is not inside its parent's"))
+                        }
+                        parent => {
+                            symbol.parent = parent.flatten();
+                            None
+                        }
+                    }
+                }
+                _ => Some(("symbols-range", "its range is not in the text")),
+            };
+            if let Some((kind, why)) = refused {
+                self.once(owner, kind, || {
+                    format!(
+                        "provider {}: symbol {} was dropped: {why}",
+                        owner.provider, symbol.name
+                    )
+                });
+                kept_at.push(None);
+                continue;
+            }
+            if bytes + size > MAX_ANSWER_BYTES {
+                self.once(owner, "symbols-answer", || over_answer(owner));
+                break;
+            }
+            bytes += size;
+            kept_at.push(Some(symbols.len() as u32));
+            symbols.push(symbol);
+        }
+        Ok(Some(symbols))
+    }
+
+    /// The symbols matching `query` that `queued`'s owner finds under `root`, one of `roots`'
+    /// open roots, asked with its guest path: cut to [`MAX_WORKSPACE_SYMBOLS`], one outside
+    /// `root` dropped. Unasked, `Ok(None)`, for a root not open, or with no guest path, and,
+    /// unless the plugin's `fs` grant reaches the workspace, for a root that isn't the active
+    /// window's (`active` false). `Ok(None)` for none too, as for [`complete`](Self::complete).
+    pub fn workspace_symbols(
+        &self,
+        queued: Queued,
+        root: &Path,
+        query: &str,
+        roots: &Roots,
+        active: bool,
+    ) -> Result<Option<Vec<Found>>, String> {
+        let owner = &queued.owner.clone();
+        let reaches = (self.lock().current(owner)).is_some_and(|load| load.reaches_files);
+        let host = root
+            .to_str()
+            .filter(|_| roots.open.iter().any(|open| open == root));
+        let guest = host.and_then(|host| paths::root_to_guest(host, roots.rules).ok());
+        let (Some(host), Some(guest)) = (host, guest) else {
+            return Ok(None);
+        };
+        if !(reaches || active) {
+            return Ok(None);
+        }
+        let call = LanguageCall::WorkspaceSymbols {
+            provider: owner.provider.clone(),
+            root: guest,
+            query: query.to_owned(),
+        };
+        let Some((reply, _)) = self.ask(queued, Request::WorkspaceSymbols, call)? else {
+            return Ok(None);
+        };
+        let LanguageReply::WorkspaceSymbols(answer) = reply else {
+            return Err(format!("plugin {} answered {reply:?}", owner.plugin));
+        };
+        let found = answer.map_err(|error| failed(owner, &error))?;
+        let found = self.capped(
+            owner,
+            "workspace-symbols",
+            found,
+            MAX_WORKSPACE_SYMBOLS,
+            MAX_ITEM_BYTES,
+            |symbol| {
+                symbol.name.len()
+                    + symbol.container.as_deref().map_or(0, str::len)
+                    + symbol.location.path.len()
+            },
+        );
+        let symbols = (found.into_iter())
+            .filter_map(
+                |symbol| match located(&symbol.location, roots.rules, &[host]) {
+                    Ok(location) => Some(Found {
+                        name: symbol.name,
+                        kind: symbol.kind,
+                        container: symbol.container,
+                        location,
+                    }),
+                    Err((kind, why)) => {
+                        self.once(owner, kind, || {
+                            format!(
+                                "provider {}: symbol {} was dropped: {why}",
+                                owner.provider, symbol.name
+                            )
+                        });
+                        None
+                    }
+                },
+            )
+            .collect();
+        Ok(Some(symbols))
+    }
+
+    /// The code actions `queued`'s owner offers for `range` of `buffer` at `version`, whose text
+    /// is `text`, where the editor shows `diagnostics`: admitted as the [module](self) says,
+    /// cut to [`MAX_ACTIONS`]. `Ok(None)` for none, as for [`complete`](Self::complete).
+    pub fn code_actions(
+        &self,
+        queued: Queued,
+        (buffer, version): (u64, u64),
+        range: Range<usize>,
+        diagnostics: Vec<Diagnostic>,
+        text: &Text,
+    ) -> Result<Option<Vec<Action>>, String> {
+        let wire_range = wire(range);
+        if in_text(text, &wire_range).is_none() {
+            return Err(format!("range {wire_range:?} is not in the text"));
+        }
+        let owner = &queued.owner.clone();
+        let call = LanguageCall::CodeActions {
+            provider: owner.provider.clone(),
+            buffer,
+            version,
+            range: wire_range,
+            diagnostics,
+        };
+        let Some((reply, may_write)) = self.ask(queued, Request::CodeActions, call)? else {
+            return Ok(None);
+        };
+        let LanguageReply::CodeActions(answer) = reply else {
+            return Err(format!("plugin {} answered {reply:?}", owner.plugin));
+        };
+        let found = answer.map_err(|error| failed(owner, &error))?;
+        let found = self.capped(
+            owner,
+            "actions",
+            found,
+            MAX_ACTIONS,
+            usize::MAX,
+            action_bytes,
+        );
+        let asked = Arc::new(ActionAsked {
+            text: text.clone(),
+            may_write,
+        });
+        let actions = (found.into_iter())
+            .filter_map(|action| {
+                let resolves =
+                    action.data.is_some() && action.edits.is_empty() && action.disabled.is_none();
+                match self.admit_action(action, &asked, owner) {
+                    Ok((action, edits)) => Some(Action {
+                        action,
+                        edits,
+                        owner: owner.clone(),
+                        asked: asked.clone(),
+                        resolves,
+                    }),
+                    Err((kind, why)) => {
+                        self.once(owner, kind, || {
+                            format!("provider {}: an action was dropped: {why}", owner.provider)
+                        });
+                        None
+                    }
+                }
+            })
+            .collect();
+        Ok(Some(actions))
+    }
+
+    /// `action` as its owner resolves it, asked as `queued` (of `action`'s owner): its edits,
+    /// command and data, its title, kind and the rest as answered. The action as it is if it
+    /// doesn't [resolve](Action::resolves), if its load is gone, the call fails, is replaced,
+    /// cancelled or past its deadline, or if the action made of the answer fails the checks
+    /// `action` passed: without `buffer.write` it gains no edits.
+    pub fn resolve_code_action(&self, queued: Queued, action: &Action) -> Action {
+        if queued.owner != action.owner || !action.resolves {
+            return action.clone();
+        }
+        let owner = &action.owner;
+        let call = LanguageCall::ResolveCodeAction {
+            provider: owner.provider.clone(),
+            action: Box::new(action.action.clone()),
+        };
+        let resolved = match self.ask(queued, Request::ResolveCodeAction, call) {
+            Ok(Some((LanguageReply::ResolveCodeAction(Ok(resolved)), _))) => *resolved,
+            Ok(_) => return action.clone(),
+            Err(why) => {
+                (self.log)(&owner.plugin, &why);
+                return action.clone();
+            }
+        };
+        let mut kept = action.action.clone();
+        kept.edits = resolved.edits;
+        kept.command = resolved.command.or(kept.command);
+        kept.data = resolved.data;
+        let checked = match action_bytes(&kept) {
+            size if size > MAX_ACTION_BYTES => Err(("actions-size", over(&kept.title, size))),
+            _ => self.admit_action(kept, &action.asked, owner),
+        };
+        match checked {
+            Ok((kept, edits)) => Action {
+                action: kept,
+                edits,
+                owner: owner.clone(),
+                asked: action.asked.clone(),
+                resolves: false,
+            },
+            Err((kind, why)) => {
+                self.once(owner, kind, || {
+                    let provider = &owner.provider;
+                    format!("provider {provider}: a resolved action was left as answered: {why}")
+                });
+                action.clone()
+            }
+        }
+    }
+
+    /// Runs `action`'s command, one of its plugin's own, if its load still runs. Nothing for an
+    /// action with no command.
+    pub fn run_action_command(&self, action: &Action) -> Result<(), String> {
+        self.run_owned(&action.owner, action.action.command.as_deref())
+    }
+
+    /// The inlay hints `queued`'s owner gives for `range` of `buffer` at `version`, whose text
+    /// is `text`: cut to [`MAX_HINTS`], one not at a char boundary of the text inside `range`,
+    /// or with no label, dropped. `Ok(None)` for none, as for [`complete`](Self::complete).
+    pub fn inlay_hints(
+        &self,
+        queued: Queued,
+        (buffer, version): (u64, u64),
+        range: Range<usize>,
+        text: &Text,
+    ) -> Result<Option<Vec<Hint>>, String> {
+        let wire_range = wire(range.clone());
+        if in_text(text, &wire_range).is_none() {
+            return Err(format!("range {wire_range:?} is not in the text"));
+        }
+        let owner = &queued.owner.clone();
+        let call = LanguageCall::InlayHints {
+            provider: owner.provider.clone(),
+            buffer,
+            version,
+            range: wire_range,
+        };
+        let Some((reply, _)) = self.ask(queued, Request::InlayHints, call)? else {
+            return Ok(None);
+        };
+        let LanguageReply::InlayHints(answer) = reply else {
+            return Err(format!("plugin {} answered {reply:?}", owner.plugin));
+        };
+        let found = answer.map_err(|error| failed(owner, &error))?;
+        let found = self.capped(owner, "hints", found, MAX_HINTS, MAX_ITEM_BYTES, hint_bytes);
+        let hints = (found.into_iter())
+            .filter_map(|hint| {
+                let offset = usize::try_from(hint.offset).ok();
+                let at = offset.filter(|&at| range.contains(&at) && text.is_char_boundary(at));
+                let refused = match at {
+                    None => Some((
+                        "hints-range",
+                        "it is not in the range asked, on a char boundary",
+                    )),
+                    Some(_) if hint.label.is_empty() => Some(("hints-label", "it has no label")),
+                    Some(_) => None,
+                };
+                if let Some((kind, why)) = refused {
+                    self.once(owner, kind, || {
+                        format!("provider {}: a hint was dropped: {why}", owner.provider)
+                    });
+                }
+                Some(Hint {
+                    offset: at.filter(|_| refused.is_none())?,
+                    hint,
+                    owner: owner.clone(),
+                })
+            })
+            .collect();
+        Ok(Some(hints))
+    }
+
+    /// `hint` as its owner resolves it, asked as `queued` (of `hint`'s owner): its tooltip, its
+    /// label if the answer has one, and its data; where it shows and its kind as answered. The
+    /// hint as it is if it doesn't [resolve](Hint::resolves), if its load is gone (after a
+    /// reload, say: the plugin is never asked), the call fails, is replaced, cancelled or past
+    /// its deadline, or if the hint made of the answer is over [`MAX_ITEM_BYTES`].
+    pub fn resolve_inlay_hint(&self, queued: Queued, hint: &Hint) -> Hint {
+        if queued.owner != hint.owner || !hint.resolves() {
+            return hint.clone();
+        }
+        let owner = &hint.owner;
+        let call = LanguageCall::ResolveInlayHint {
+            provider: owner.provider.clone(),
+            hint: Box::new(hint.hint.clone()),
+        };
+        let resolved = match self.ask(queued, Request::ResolveInlayHint, call) {
+            Ok(Some((LanguageReply::ResolveInlayHint(Ok(resolved)), _))) => *resolved,
+            Ok(_) => return hint.clone(),
+            Err(why) => {
+                (self.log)(&owner.plugin, &why);
+                return hint.clone();
+            }
+        };
+        let mut kept = hint.hint.clone();
+        if !resolved.label.is_empty() {
+            kept.label = resolved.label;
+        }
+        kept.tooltip = resolved.tooltip;
+        kept.data = resolved.data;
+        if hint_bytes(&kept) > MAX_ITEM_BYTES {
+            self.once(owner, "hints-size", || {
+                let provider = &owner.provider;
+                format!(
+                    "provider {provider}: a resolved hint was left as answered: it is too large"
+                )
+            });
+            return hint.clone();
+        }
+        Hint {
+            hint: kept,
+            offset: hint.offset,
+            owner: owner.clone(),
+        }
+    }
+
+    /// `items` cut to `count`, each over `each` bytes (as `bytes` counts) dropped, and the rest
+    /// cut at [`MAX_ANSWER_BYTES`] in all; each logged once per load, under `what`.
+    fn capped<T>(
+        &self,
+        owner: &Owner,
+        what: &str,
+        mut items: Vec<T>,
+        count: usize,
+        each: usize,
+        bytes: impl Fn(&T) -> usize,
+    ) -> Vec<T> {
+        if items.len() > count {
+            self.once(owner, what, || {
+                let (provider, len) = (&owner.provider, items.len());
+                format!("provider {provider} answered {len} {what}; the first {count} are kept")
+            });
+            items.truncate(count);
+        }
+        let (mut kept, mut total) = (Vec::with_capacity(items.len()), 0);
+        for item in items {
+            let size = bytes(&item);
+            if size > each {
+                self.once(owner, &format!("{what}-size"), || {
+                    let provider = &owner.provider;
+                    format!("provider {provider}: one of its {what} over {each} bytes was dropped")
+                });
+                continue;
+            }
+            if total + size > MAX_ANSWER_BYTES {
+                self.once(owner, &format!("{what}-answer"), || over_answer(owner));
+                break;
+            }
+            total += size;
+            kept.push(item);
+        }
+        kept
+    }
+
+    /// `action`, answered to `asked` by a provider of `owner`'s plugin, with its edits, if the
+    /// host admits it (see the [module](self)): its command dropped unless it is the plugin's
+    /// own, its edits without `buffer.write`, and it then dropped unless it has a command.
+    fn admit_action(
+        &self,
+        mut action: CodeAction,
+        asked: &ActionAsked,
+        owner: &Owner,
+    ) -> Result<(CodeAction, Vec<Edit>), Refused> {
+        let size = action_bytes(&action);
+        if size > MAX_ACTION_BYTES {
+            return Err(("actions-size", over(&action.title, size)));
+        }
+        if action.edits.len() > MAX_ACTION_EDITS {
+            let why = format!("{} has {} edits", action.title, action.edits.len());
+            return Err(("actions-edits", why));
+        }
+        if !is_own(action.command.as_deref(), &owner.plugin) {
+            action.command = None;
+        }
+        if !asked.may_write {
+            if !action.edits.is_empty() {
+                self.once(owner, "actions-write", || {
+                    let provider = &owner.provider;
+                    format!(
+                        "provider {provider}: code-action edits were dropped, without buffer.write"
+                    )
+                });
+            }
+            if !action.edits.is_empty() && action.command.is_none() {
+                let why = format!("{} edits, without buffer.write", action.title);
+                return Err(("actions-write", why));
+            }
+            return Ok((action, Vec::new()));
+        }
+        let mut edits = Vec::with_capacity(action.edits.len());
+        for edit in &action.edits {
+            let Some(range) = in_text(&asked.text, &edit.range) else {
+                let why = format!("{}'s edit is not in the text", action.title);
+                return Err(("actions-range", why));
+            };
+            edits.push(Edit {
+                range,
+                text: edit.text.clone(),
+            });
+        }
+        edits.sort_by_key(|edit: &Edit| (edit.range.start, edit.range.end));
+        if edits
+            .windows(2)
+            .any(|pair| pair[0].range.end > pair[1].range.start)
+        {
+            let why = format!("{}'s edits overlap", action.title);
+            return Err(("actions-range", why));
+        }
+        Ok((action, edits))
+    }
+
     /// Calls `call` on `queued`'s load in its turn, with whether the load may write. `None`
     /// once a newer request took the turn, it was cancelled or passed its deadline, or the
     /// load went, before the call or while it ran.
@@ -782,15 +1560,16 @@ impl Languages {
     }
 
     /// Logs `message` for `owner`'s load, the first time `kind` comes up in it.
-    fn once(&self, owner: &Owner, kind: &'static str, message: impl FnOnce() -> String) {
-        let first = (self.lock().logged).insert((owner.plugin.clone(), owner.load, kind));
+    fn once(&self, owner: &Owner, kind: &str, message: impl FnOnce() -> String) {
+        let first =
+            (self.lock().logged).insert((owner.plugin.clone(), owner.load, kind.to_owned()));
         if first {
             (self.log)(&owner.plugin, &message());
         }
     }
 
     /// Attaches a new load of `plugin`, which starts with no providers.
-    fn attach(&self, plugin: &str, may_write: bool) -> u64 {
+    fn attach(&self, plugin: &str, may_write: bool, reaches_files: bool) -> u64 {
         let mut shared = self.lock();
         shared.forget(plugin);
         shared.loads += 1;
@@ -798,6 +1577,7 @@ impl Languages {
         let attached = Load {
             load,
             may_write,
+            reaches_files,
             bound: None,
         };
         shared.attached.insert(plugin.to_owned(), attached);
@@ -830,6 +1610,7 @@ impl Languages {
             )));
         }
         shared.providers.insert(key, provider);
+        shared.changes += 1;
         Ok(())
     }
 
@@ -837,7 +1618,10 @@ impl Languages {
         let mut shared = self.lock();
         shared.is_load(plugin, load)?;
         match shared.providers.remove(&(plugin.to_owned(), id.clone())) {
-            Some(_) => Ok(()),
+            Some(_) => {
+                shared.changes += 1;
+                Ok(())
+            }
             None => Err(Error::NotFound(format!("no language provider {id}"))),
         }
     }
@@ -863,6 +1647,7 @@ impl Shared {
     }
 
     fn forget(&mut self, plugin: &str) {
+        self.changes += 1;
         self.attached.remove(plugin);
         self.providers.retain(|(owner, _), _| owner != plugin);
         self.slots.retain(|(owner, ..), _| owner != plugin);
@@ -945,6 +1730,76 @@ fn item_bytes(item: &CompletionItem) -> usize {
         + edits.map(|text| text + ELEMENT_BYTES).sum::<usize>()
 }
 
+/// Why an answer was cut at [`MAX_ANSWER_BYTES`].
+fn over_answer(owner: &Owner) -> String {
+    let provider = &owner.provider;
+    format!("provider {provider}'s answer was cut at {MAX_ANSWER_BYTES} bytes")
+}
+
+fn over(title: &str, size: usize) -> String {
+    format!("{title} is {size} bytes, over {MAX_ACTION_BYTES}")
+}
+
+/// `range` on the wire.
+fn wire(range: Range<usize>) -> WireRange {
+    WireRange {
+        start: range.start as u64,
+        end: range.end as u64,
+    }
+}
+
+/// Whether `command` is none, or one of `plugin`'s own.
+fn is_own(command: Option<&str>, plugin: &str) -> bool {
+    command.is_none_or(|command| {
+        command
+            .strip_prefix(plugin)
+            .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// `location`, a guest path's, as the host's path inside one of `roots`, host paths spelt as
+/// `rules` spells them.
+fn located(location: &Location, rules: Rules, roots: &[&str]) -> Result<Located, Refused> {
+    let (start, end) = (&location.start, &location.end);
+    if (start.line, start.byte) > (end.line, end.byte) {
+        return Err(("locations-range", "its end is before its start".to_owned()));
+    }
+    match paths::to_host_within(&location.path, rules, roots) {
+        Ok(path) => Ok(Located {
+            path: PathBuf::from(path),
+            start: *start,
+            end: *end,
+        }),
+        Err(error) => Err(("locations-outside", format!("{error:?}"))),
+    }
+}
+
+/// The bytes `action` carries.
+fn action_bytes(action: &CodeAction) -> usize {
+    let strings = [
+        &action.kind,
+        &action.disabled,
+        &action.command,
+        &action.data,
+    ];
+    action.title.len()
+        + strings
+            .iter()
+            .flat_map(|s| s.as_deref())
+            .map(str::len)
+            .sum::<usize>()
+        + (action.edits.iter())
+            .map(|edit| edit.text.len() + ELEMENT_BYTES)
+            .sum::<usize>()
+}
+
+/// The bytes `hint` carries.
+fn hint_bytes(hint: &InlayHint) -> usize {
+    hint.label.len()
+        + hint.tooltip.as_deref().map_or(0, str::len)
+        + hint.data.as_deref().map_or(0, str::len)
+}
+
 /// What went wrong with an item, as logged once per load.
 type Refused = (&'static str, String);
 
@@ -1012,12 +1867,7 @@ fn admit(
             text: edit.text.clone(),
         });
     }
-    let own = (item.command.as_deref()).is_none_or(|command| {
-        command
-            .strip_prefix(plugin)
-            .is_some_and(|rest| rest.starts_with('.'))
-    });
-    if !own {
+    if !is_own(item.command.as_deref(), plugin) {
         item.command = None;
     }
     let edit = Edit {
@@ -1047,11 +1897,13 @@ impl State {
     /// that load's slice registers nothing more.
     pub fn new(plugin: &str, grants: &Grants, languages: &Languages) -> Self {
         let may_write = grants.allows(&Capability::BufferWrite);
+        let reaches_files = grants.allows(&Capability::FsRead(FsScope::Workspace))
+            || grants.allows(&Capability::FsWrite(FsScope::Workspace));
         Self {
             attached: Some(Attached {
                 plugin: plugin.to_owned(),
                 grants: grants.clone(),
-                load: languages.attach(plugin, may_write),
+                load: languages.attach(plugin, may_write, reaches_files),
                 languages: languages.clone(),
             }),
         }

@@ -60,7 +60,7 @@ use crate::event::{
     WorkProgress, not_open,
 };
 use crate::external::{
-    EXTERNAL_WAIT, ExternalDoc, ExternalFeature, ExternalSource, ExternalSources,
+    EXTERNAL_WAIT, ExternalDoc, ExternalFeature, ExternalIdentity, ExternalSource, ExternalSources,
 };
 use crate::identity::{Generation, Identities, IncarnationId, SessionId};
 use crate::launcher::{Flag, LaunchCancel, ServerLauncher, ServerSpec};
@@ -550,8 +550,9 @@ impl LspManager {
         }
     }
 
-    /// Asks `sources` for completions, hovers and signature help, after
-    /// every server, instead of the process's
+    /// Asks `sources` for completions, hovers, signature help, locations,
+    /// symbols, code actions and inlay hints, after every server, instead
+    /// of the process's
     /// ([`crate::external::set_default_sources`]).
     pub fn set_external_sources(&mut self, sources: Arc<dyn ExternalSources>) {
         self.external = Some(sources);
@@ -576,6 +577,81 @@ impl LspManager {
             Kind::On(_) => placed.filtered_as.1.as_str(),
         };
         sources.sources(&ExternalDoc { buffer, language }, feature)
+    }
+
+    /// Whether an external source provides `feature` for open buffer
+    /// `buffer`: what asks it of a buffer no server provides it for.
+    pub fn external_provides_for(&self, buffer: BufferId, feature: ExternalFeature) -> bool {
+        !self.external_sources(buffer, feature).is_empty()
+    }
+
+    /// What external sources' answers to `feature` for open buffer `buffer`
+    /// belong to: none if no source provides it. Another once the sources
+    /// change, or the buffer is closed and opened again (as a change of its
+    /// language does), which makes earlier answers stale.
+    pub fn external_identity(
+        &self,
+        buffer: BufferId,
+        feature: ExternalFeature,
+    ) -> Option<ExternalIdentity> {
+        if !self.external_provides_for(buffer, feature) {
+            return None;
+        }
+        let sources = (self.external.clone()).or_else(crate::external::default_sources)?;
+        let opened = match &self.documents.get(&buffer)?.kind {
+            Kind::Routed(route) => Some(route.opened),
+            Kind::On(_) => None,
+        };
+        Some(ExternalIdentity {
+            generation: sources.generation(),
+            opened,
+        })
+    }
+
+    /// The external sources of `feature` (workspace symbols) for the
+    /// workspace at `root`, in the order they are asked.
+    pub(crate) fn external_root_sources(
+        &self,
+        root: &Path,
+        feature: ExternalFeature,
+    ) -> Vec<Arc<dyn ExternalSource>> {
+        match (self.external.clone()).or_else(crate::external::default_sources) {
+            Some(sources) => sources.root_sources(root, feature),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether an external source has `feature` for documents of
+    /// `language`.
+    pub(crate) fn external_provides(&self, language: &str, feature: ExternalFeature) -> bool {
+        (self.external.clone())
+            .or_else(crate::external::default_sources)
+            .is_some_and(|sources| sources.provides(language, feature))
+    }
+
+    /// `asks`, external sources' answers to `method`, each waited for as
+    /// [`external_wait`](Self::external_wait) says: `Err(Timeout)` once
+    /// that runs out, which drops (so cancels) the ask, and
+    /// `Err(ServerDown)` for a source that gave no answer (it failed,
+    /// refused, or what it asks is gone). Neither is an empty answer.
+    pub(crate) fn external_asks<T: Send + 'static>(
+        &self,
+        method: &str,
+        asks: impl IntoIterator<Item = BoxFuture<'static, Option<T>>>,
+    ) -> Vec<BoxFuture<'static, Result<T, LspError>>> {
+        let wait = self.external_wait(method);
+        (asks.into_iter())
+            .map(|ask| {
+                let ask = ask.map(|answer| answer.ok_or(LspError::ServerDown));
+                within(ask, Some(wait), &*self.clock, Err(LspError::Timeout)).boxed()
+            })
+            .collect()
+    }
+
+    /// The path of open buffer `buffer`, as its servers have it.
+    pub(crate) fn document_path(&self, buffer: BufferId) -> Option<PathBuf> {
+        let placed = self.documents.get(&buffer)?;
+        crate::workspace_edit::file_path(&placed.filtered_as.0).ok()
     }
 
     /// How long an external source's answer to `method` is waited for:

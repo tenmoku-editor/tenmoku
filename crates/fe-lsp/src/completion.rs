@@ -68,7 +68,9 @@ use lsp_types::{
 use crate::document::Admitted;
 use crate::encoding::{PositionEncoding, from_lsp};
 use crate::event::{LspError, ServerId};
-use crate::external::{ExternalAt, ExternalFeature, ExternalItem, ExternalList, ExternalSource};
+use crate::external::{
+    ExternalAt, ExternalFeature, ExternalItem, ExternalList, ExternalSource, Sourced,
+};
 use crate::identity::{IncarnationId, SessionId};
 use crate::manager::LspManager;
 use crate::requests::{Gate, merged, within};
@@ -143,26 +145,10 @@ enum Owner {
     },
     /// An external source ([`crate::external`]), the `order`th asked.
     External {
-        source: ExternalOwner,
+        source: Sourced,
         item: ExternalItem,
         order: usize,
     },
-}
-
-/// An external source, compared by identity.
-#[derive(Clone)]
-struct ExternalOwner(Arc<dyn ExternalSource>);
-
-impl PartialEq for ExternalOwner {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl std::fmt::Debug for ExternalOwner {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0.name())
-    }
 }
 
 /// Who offered an item, as the merge tells offerers apart.
@@ -264,7 +250,7 @@ impl CompletionItem {
             server_name: None,
             raw: Arc::new(raw),
             owner: Owner::External {
-                source: ExternalOwner(source),
+                source: Sourced(source),
                 item,
                 order,
             },

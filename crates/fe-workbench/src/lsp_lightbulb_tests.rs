@@ -11,7 +11,10 @@ use lsp_types::request::{CodeActionRequest, Request};
 use serde_json::json;
 
 use super::{asked, fix, reply, setup, showing, titles};
-use crate::tests::lsp::Lsp;
+use crate::{
+    plugin_host::{Notes, notes},
+    tests::lsp::Lsp,
+};
 
 const REST: Duration = Duration::from_millis(250);
 
@@ -240,4 +243,52 @@ fn a_server_without_code_actions_is_not_asked(cx: &mut gpui::TestAppContext) {
     rest(&mut s);
     assert_eq!(glyph(&s, &editor), None);
     assert!(asked(&s, CodeActionRequest::METHOD).is_empty());
+}
+
+#[gpui::test]
+fn a_plugin_without_a_server_shows_it_and_its_changes_ask_again(cx: &mut gpui::TestAppContext) {
+    let mut n = notes(cx);
+    let editor = (n.s.workbench)
+        .read_with(&n.s.cx, |w, cx| w.active_editor(cx).cloned())
+        .expect("notes are shown");
+    let shown = |n: &Notes| glyph(&n.s, &editor).map(|glyph| (glyph.row, glyph.kind));
+    let until = |n: &mut Notes, what: &str, done: &dyn Fn(&Notes) -> bool| {
+        for _ in 0..1000 {
+            if done(n) {
+                return;
+            }
+            rest(&mut n.s);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for {what}");
+    };
+    let bulb = Some((0, GlyphKind::Lightbulb));
+    n.offer(Some("Sort"));
+    until(&mut n, "the plugin's lightbulb", &|n| shown(n) == bulb);
+
+    // The caret stays where it is throughout. Unloaded: hidden at once, and not asked.
+    n.unload();
+    n.s.draw();
+    assert_eq!(shown(&n), None);
+    let asked = n.actions_asked();
+    rest(&mut n.s);
+    assert_eq!((shown(&n), n.actions_asked()), (None, asked));
+
+    // Loaded: asked, and shown.
+    n.load();
+    until(&mut n, "the loaded plugin's lightbulb", &|n| {
+        shown(n) == bulb
+    });
+    let asked = n.actions_asked();
+
+    // Reloaded with nothing to offer: hidden, asked again, and not shown.
+    n.offer(None);
+    n.load();
+    n.s.draw();
+    assert_eq!(shown(&n), None);
+    until(&mut n, "the reloaded plugin asked", &|n| {
+        n.actions_asked() > asked
+    });
+    rest(&mut n.s);
+    assert_eq!(shown(&n), None);
 }

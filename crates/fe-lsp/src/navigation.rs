@@ -15,6 +15,13 @@
 //!   fails contributes nothing, but leaves an empty answer not final, so
 //!   search answers. Workspace symbols are asked of every session ready at
 //!   the root, once each, and deduped by name, kind and location.
+//! - **External sources** ([`crate::external`]) are asked after every
+//!   server, each once, their locations merged after the servers' and
+//!   deduped as theirs are; for workspace symbols, those of the root, with
+//!   the root. A source's location is a line and a byte in that line,
+//!   decoded against the text as the servers' are, and dropped if it isn't
+//!   in it on char boundaries. A language a source serves is ready even with
+//!   no server.
 //! - **Calls block** on the caller's thread, polling its cancel flag every
 //!   [`POLL`]. A cancel drops the request's future, which sends
 //!   `$/cancelRequest`, and answers [`NavError::Cancelled`].
@@ -67,6 +74,9 @@ use crate::Reply;
 use crate::document::{Admitted, SentDocument};
 use crate::encoding::{PositionEncoding, from_lsp};
 use crate::event::{LspError, ServerId, ServerStatus};
+use crate::external::{
+    ExternalAt, ExternalFeature, ExternalLocation, ExternalSymbol, LocationKind,
+};
 use crate::manager::LspManager;
 use crate::requests::{Gate, Part, merged};
 use crate::workspace_edit::file_path;
@@ -124,6 +134,7 @@ impl LspNavigation {
         &self,
         req: &NavRequest,
         cancel: &AtomicBool,
+        kind: LocationKind,
         provided: Option<Provided>,
     ) -> Result<Definitions, NavError>
     where
@@ -147,7 +158,15 @@ impl LspNavigation {
                 },
                 |_, reply, admitted| (reply, admitted),
             );
-            (merged(kept_failures(asks)), manager.max_file_bytes())
+            let mut asks = with_server(kept_failures(asks));
+            asks.extend(external_locations(
+                manager,
+                R::METHOD,
+                kind,
+                (buffer, version),
+                offset,
+            ));
+            (merged(asks), manager.max_file_bytes())
         });
         let (reply, max_bytes) = sent.ok_or_else(gone)?;
         let Some(parts) = wait(reply, cancel)? else {
@@ -155,22 +174,42 @@ impl LspNavigation {
         };
         // A server that failed may have had what the others didn't: an
         // empty answer is final only if every server said so.
-        let (parts, empty_is_final) = answered(parts, |(reply, _)| reply.empty_is_final)?;
+        let (parts, empty_is_final) = answered(parts, |part| match part {
+            Given::Server((reply, _)) => reply.empty_is_final,
+            Given::External(_) => true,
+        })?;
         let word = req.word();
         let mut decoder = Decoder::new(&self.root, PositionEncoding::Utf16, max_bytes, cancel);
         let mut items: Vec<Definition> = Vec::new();
         let mut targeted = 0;
-        for (reply, admitted) in &parts {
-            let targets = targets(reply.result.clone());
-            targeted += targets.len();
-            decoder.encoding = admitted.encoding;
-            decoder = decoder
-                .with_request(req, admitted)
-                .with_open(&admitted.others);
-            for (uri, range) in targets {
-                let Some(found) = decoder.decode(&uri, range) else {
-                    continue;
-                };
+        // The documents the servers had open, which a source's locations
+        // are read in too.
+        let open = opened_by(parts.iter().filter_map(|part| match part {
+            Given::Server((_, admitted)) => Some(&admitted.others),
+            Given::External(_) => None,
+        }));
+        for part in &parts {
+            let found: Vec<Decoded> = match part {
+                Given::Server((reply, admitted)) => {
+                    let targets = targets(reply.result.clone());
+                    targeted += targets.len();
+                    decoder.encoding = admitted.encoding;
+                    decoder = decoder
+                        .with_request(req, admitted)
+                        .with_open(&admitted.others);
+                    (targets.into_iter())
+                        .filter_map(|(uri, range)| decoder.decode(&uri, range))
+                        .collect()
+                }
+                Given::External(locations) => {
+                    targeted += locations.len();
+                    decoder = decoder.with_own(req).with_open(&open);
+                    (locations.iter())
+                        .filter_map(|location| decoder.decode_external(location))
+                        .collect()
+                }
+            };
+            for found in found {
                 let seen = (items.iter()).any(|item| {
                     item.location.rel == found.location.rel
                         && item.location.range == found.location.range
@@ -281,8 +320,18 @@ impl NavigationProvider for LspNavigation {
     /// server for the root is.
     fn readiness(&self, language: Option<&str>) -> Readiness {
         let Some(language) = language else {
-            let servers = self.with_manager(|manager| manager.servers_at(&self.root));
-            let statuses = servers.unwrap_or_default().into_iter();
+            let servers = self.with_manager(|manager| {
+                let feature = ExternalFeature::WorkspaceSymbols;
+                let external = !manager
+                    .external_root_sources(&self.root, feature)
+                    .is_empty();
+                (manager.servers_at(&self.root), external)
+            });
+            let (servers, external) = servers.unwrap_or_default();
+            if external {
+                return Readiness::Ready;
+            }
+            let statuses = servers.into_iter();
             return (statuses.map(|(_, status)| readiness(&status)))
                 .min_by_key(|readiness| match readiness {
                     Readiness::Ready => 0,
@@ -293,8 +342,25 @@ impl NavigationProvider for LspNavigation {
         };
         // The best of the language's servers, lead or add-on: a healthy
         // add-on answers while the lead is missing, untrusted or down.
-        let servers = self.with_manager(|manager| manager.language_servers(&self.root, language));
-        (servers.unwrap_or_default().into_iter())
+        let servers = self.with_manager(|manager| {
+            let features = [
+                LocationKind::Definition,
+                LocationKind::Declaration,
+                LocationKind::TypeDefinition,
+                LocationKind::Implementation,
+                LocationKind::References,
+            ]
+            .map(ExternalFeature::Locations);
+            let external =
+                (features.into_iter()).any(|feature| manager.external_provides(language, feature));
+            (manager.language_servers(&self.root, language), external)
+        });
+        let (servers, external) = servers.unwrap_or_default();
+        // A source answers at once, whatever the servers' state.
+        if external {
+            return Readiness::Ready;
+        }
+        (servers.into_iter())
             .map(|(_, _, status)| match status {
                 // Configured, and started by the first document that needs it.
                 None => Readiness::NotYet,
@@ -309,7 +375,7 @@ impl NavigationProvider for LspNavigation {
     }
 
     fn definitions(&self, req: &NavRequest, cancel: &AtomicBool) -> Result<Definitions, NavError> {
-        self.goto::<GotoDefinition>(req, cancel, None)
+        self.goto::<GotoDefinition>(req, cancel, LocationKind::Definition, None)
     }
 
     /// The server's declarations, type definitions or implementations, if
@@ -321,17 +387,24 @@ impl NavigationProvider for LspNavigation {
         cancel: &AtomicBool,
     ) -> Result<Definitions, NavError> {
         match kind {
-            Related::Declaration => {
-                self.goto::<GotoDeclaration>(req, cancel, Some(("declaration", declares)))
-            }
+            Related::Declaration => self.goto::<GotoDeclaration>(
+                req,
+                cancel,
+                LocationKind::Declaration,
+                Some(("declaration", declares)),
+            ),
             Related::TypeDefinition => self.goto::<GotoTypeDefinition>(
                 req,
                 cancel,
+                LocationKind::TypeDefinition,
                 Some(("typeDefinition", defines_types)),
             ),
-            Related::Implementation => {
-                self.goto::<GotoImplementation>(req, cancel, Some(("implementation", implements)))
-            }
+            Related::Implementation => self.goto::<GotoImplementation>(
+                req,
+                cancel,
+                LocationKind::Implementation,
+                Some(("implementation", implements)),
+            ),
         }
     }
 
@@ -388,7 +461,17 @@ impl NavigationProvider for LspNavigation {
                     marked(references, definitions).boxed()
                 })
                 .collect();
-            (merged(kept_failures(asks)), manager.max_file_bytes())
+            let mut asks = with_server(kept_failures(asks));
+            let method = References::METHOD;
+            let kind = LocationKind::References;
+            asks.extend(external_locations(
+                manager,
+                method,
+                kind,
+                (buffer, version),
+                offset,
+            ));
+            (merged(asks), manager.max_file_bytes())
         });
         let (reply, max_bytes) = sent.ok_or_else(gone)?;
         let Some(parts) = wait(reply, cancel)? else {
@@ -396,34 +479,56 @@ impl NavigationProvider for LspNavigation {
         };
         let word = req.word();
         // As for definitions: final only if every server said so.
-        let (parts, empty_is_final) = answered(parts, |(reply, ..)| reply.empty_is_final)?;
-        let found_any = parts
-            .iter()
-            .any(|(reply, ..)| reply.result.as_ref().is_some_and(|found| !found.is_empty()));
+        let (parts, empty_is_final) = answered(parts, |part| match part {
+            Given::Server((reply, ..)) => reply.empty_is_final,
+            Given::External(_) => true,
+        })?;
+        let found_any = parts.iter().any(|part| match part {
+            Given::Server((reply, ..)) => {
+                reply.result.as_ref().is_some_and(|found| !found.is_empty())
+            }
+            Given::External(found) => !found.is_empty(),
+        });
         if !found_any && !empty_is_final {
             return Err(NavError::Unavailable(not_final()));
         }
         let mut decoder = Decoder::new(&self.root, PositionEncoding::Utf16, max_bytes, cancel);
         let mut files: Vec<(Tier, FileReferences)> = Vec::new();
-        for (reply, admitted, definitions) in &parts {
-            decoder.encoding = admitted.encoding;
-            decoder = decoder
-                .with_request(req, admitted)
-                .with_open(&admitted.others);
-            let found = reply.result.clone().unwrap_or_default();
-            let before = decoder.dropped.len();
-            let defined: Vec<(PathBuf, std::ops::Range<usize>)> = (definitions.clone())
-                .map(|reply| targets(reply.result))
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(uri, range)| decoder.decode(&uri, range))
-                .map(|found| (found.location.rel, found.location.range))
-                .collect();
-            // A definition that can't be read only goes unmarked: it doesn't
-            // make the references unavailable.
-            decoder.dropped.truncate(before);
+        let open = opened_by(parts.iter().filter_map(|part| match part {
+            Given::Server((_, admitted, _)) => Some(&admitted.others),
+            Given::External(_) => None,
+        }));
+        for part in &parts {
+            let grouped = match part {
+                Given::Server((reply, admitted, definitions)) => {
+                    decoder.encoding = admitted.encoding;
+                    decoder = decoder
+                        .with_request(req, admitted)
+                        .with_open(&admitted.others);
+                    let found = reply.result.clone().unwrap_or_default();
+                    let before = decoder.dropped.len();
+                    let defined: Vec<(PathBuf, std::ops::Range<usize>)> = (definitions.clone())
+                        .map(|reply| targets(reply.result))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|(uri, range)| decoder.decode(&uri, range))
+                        .map(|found| (found.location.rel, found.location.range))
+                        .collect();
+                    // A definition that can't be read only goes unmarked: it
+                    // doesn't make the references unavailable.
+                    decoder.dropped.truncate(before);
+                    group_references(&mut decoder, &found, &defined)
+                }
+                Given::External(locations) => {
+                    decoder = decoder.with_own(req).with_open(&open);
+                    let found: Vec<Decoded> = (locations.iter())
+                        .filter_map(|location| decoder.decode_external(location))
+                        .collect();
+                    group_decoded(found, &[])
+                }
+            };
             // Deduped by location, a definition if any server says so.
-            for (tier, file) in group_references(&mut decoder, &found, &defined) {
+            for (tier, file) in grouped {
                 let Some((_, known)) = files.iter_mut().find(|(_, known)| known.rel == file.rel)
                 else {
                     files.push((tier, file));
@@ -495,14 +600,22 @@ impl NavigationProvider for LspNavigation {
                         .boxed()
                 })
                 .collect();
-            (replies, manager.max_file_bytes())
+            // Then each source of the root, asked with it.
+            let sources =
+                manager.external_root_sources(&self.root, ExternalFeature::WorkspaceSymbols);
+            let asks = (sources.iter()).map(|source| source.workspace_symbols(&self.root, query));
+            let external = manager.external_asks(WorkspaceSymbolRequest::METHOD, asks);
+            (replies, external, manager.max_file_bytes())
         });
-        let (replies, max_bytes) = sent.ok_or_else(gone)?;
-        if replies.is_empty() {
+        let (replies, external, max_bytes) = sent.ok_or_else(gone)?;
+        if replies.is_empty() && external.is_empty() {
             return Err(NavError::Unavailable(tr!("lsp-nav-none-ready").to_string()));
         }
-        let answers = wait(
-            async move { Ok::<_, LspError>(future::join_all(replies).await) },
+        let (answers, external) = wait(
+            async move {
+                let both = future::join(future::join_all(replies), future::join_all(external));
+                Ok::<_, LspError>(both.await)
+            },
             cancel,
         )?;
         let mut symbols = Vec::new();
@@ -513,6 +626,12 @@ impl NavigationProvider for LspNavigation {
         let mut failed = None;
         // Why a symbol was left out, if one was: its file couldn't be read.
         let mut dropped = None;
+        let open = opened_by(
+            answers
+                .iter()
+                .flatten()
+                .map(|(_, opened)| &opened.documents),
+        );
         for answer in answers {
             let (reply, opened) = match answer {
                 Ok(answer) => answer,
@@ -551,6 +670,52 @@ impl NavigationProvider for LspNavigation {
             if dropped.is_none() && !decoder.dropped.is_empty() {
                 dropped = Some(decoder.dropped_why());
             }
+        }
+        // The sources' after every server's, deduped as theirs are, read
+        // in the documents the servers had open.
+        let mut decoder =
+            Decoder::new(&self.root, PositionEncoding::Utf8, max_bytes, cancel).with_open(&open);
+        let mut given = Vec::new();
+        for answer in external {
+            match answer {
+                Ok(found) => given.extend(found),
+                // One that didn't answer may have had what the others
+                // didn't, as a server that failed may.
+                Err(err) => {
+                    failed.get_or_insert(err);
+                }
+            }
+        }
+        for found in given {
+            let ExternalSymbol {
+                name,
+                kind,
+                container,
+                location,
+            } = found;
+            let Some(found) = decoder.decode_external(&location) else {
+                continue;
+            };
+            let key = (
+                name.clone(),
+                found.location.rel.clone(),
+                found.location.range.clone(),
+            );
+            let kinds = listed.entry(key).or_default();
+            if kinds.contains(&kind) {
+                continue;
+            }
+            kinds.push(kind);
+            symbols.push(WorkspaceSymbol {
+                location: found.location,
+                name,
+                kind: outline_kind(kind),
+                container,
+                indices: Vec::new(),
+            });
+        }
+        if dropped.is_none() && !decoder.dropped.is_empty() {
+            dropped = Some(decoder.dropped_why());
         }
         check(cancel)?;
         if symbols.is_empty() {
@@ -598,6 +763,69 @@ fn kept_failures<T: Send + 'static>(
                 Err(err) => Ok(Some(Err(err))),
             })
             .boxed()
+        })
+        .collect()
+}
+
+/// An ask of one server or source, as [`merged`] takes it.
+type GivenAsk<S> = BoxFuture<'static, Part<Result<Given<S>, LspError>>>;
+
+/// A file found: where the workbench has it, its text, its snapshot if
+/// open, and its tier.
+type FoundFile = (PathBuf, Text, Option<(BufferId, Version)>, Tier);
+
+/// The documents of `opened`, each server's open documents, once each
+/// (the first server's copy).
+fn opened_by<'a>(opened: impl Iterator<Item = &'a Vec<SentDocument>>) -> Vec<SentDocument> {
+    let mut documents: Vec<SentDocument> = Vec::new();
+    for document in opened.flatten() {
+        if !documents.iter().any(|known| known.uri == document.uri) {
+            documents.push(document.clone());
+        }
+    }
+    documents
+}
+
+/// What one server, or one external source, gave.
+enum Given<S> {
+    Server(S),
+    External(Vec<ExternalLocation>),
+}
+
+/// Servers' `asks`, as [`Given`] parts.
+fn with_server<S: Send + 'static>(
+    asks: Vec<BoxFuture<'static, Part<Result<S, LspError>>>>,
+) -> Vec<GivenAsk<S>> {
+    (asks.into_iter())
+        .map(|ask| {
+            ask.map(|part| part.map(|given| given.map(|given| given.map(Given::Server))))
+                .boxed()
+        })
+        .collect()
+}
+
+/// The locations of `kind` the external sources of `buffer` give for
+/// byte `offset` of `version`, asked now, each waited for as `method`'s
+/// are: one that doesn't answer (in time, or at all) has failed, as a
+/// server that doesn't has, so it never makes an empty answer final.
+fn external_locations<S: Send + 'static>(
+    manager: &LspManager,
+    method: &str,
+    kind: LocationKind,
+    (buffer, version): (BufferId, Version),
+    offset: usize,
+) -> Vec<GivenAsk<S>> {
+    let at = ExternalAt {
+        buffer,
+        version,
+        offset,
+    };
+    let sources = manager.external_sources(buffer, ExternalFeature::Locations(kind));
+    let asks = (sources.iter()).map(|source| source.locations(kind, at));
+    (manager.external_asks(method, asks).into_iter())
+        .map(|ask| {
+            ask.map(|found| Ok(Some(found.map(Given::External))))
+                .boxed()
         })
         .collect()
 }
@@ -820,11 +1048,19 @@ fn group_references(
     found: &[lsp_types::Location],
     defined: &[(PathBuf, std::ops::Range<usize>)],
 ) -> Vec<(Tier, FileReferences)> {
+    let found = (found.iter())
+        .filter_map(|target| decoder.decode(&target.uri, target.range))
+        .collect();
+    group_decoded(found, defined)
+}
+
+/// `found`, decoded, grouped by file as [`group_references`] groups.
+fn group_decoded(
+    found: Vec<Decoded>,
+    defined: &[(PathBuf, std::ops::Range<usize>)],
+) -> Vec<(Tier, FileReferences)> {
     let mut files: Vec<(Tier, FileReferences)> = Vec::new();
-    for target in found {
-        let Some(found) = decoder.decode(&target.uri, target.range) else {
-            continue;
-        };
+    for found in found {
         let at = &found.location;
         let is_definition =
             (defined.iter()).any(|(rel, range)| *rel == at.rel && *range == at.range);
@@ -898,7 +1134,7 @@ struct Decoder<'a> {
     max_bytes: usize,
     /// The request's own document: where the server has it, where the
     /// workbench has it, its text and its snapshot.
-    own: Option<(&'a Url, PathBuf, &'a Text, (BufferId, Version))>,
+    own: Option<(Url, PathBuf, &'a Text, (BufferId, Version))>,
     /// The other documents the server had open.
     open: &'a [SentDocument],
     /// Unopened files read for this answer: `None` for one that couldn't
@@ -933,7 +1169,23 @@ impl<'a> Decoder<'a> {
     /// server had (it was admitted at that version).
     fn with_request(mut self, req: &'a NavRequest, admitted: &'a Admitted) -> Self {
         let snapshot = (admitted.document.buffer, admitted.document.sent.version);
-        self.own = Some((&admitted.document.uri, req.rel.clone(), &req.text, snapshot));
+        self.own = Some((
+            admitted.document.uri.clone(),
+            req.rel.clone(),
+            &req.text,
+            snapshot,
+        ));
+        self
+    }
+
+    /// Decodes the request's own file against its text, as an external
+    /// source answered it: the file at the request's path.
+    fn with_own(mut self, req: &'a NavRequest) -> Self {
+        let uri = Url::from_file_path(self.root.join(&req.rel)).ok();
+        self.own = match (uri, req.buffer) {
+            (Some(uri), Some(snapshot)) => Some((uri, req.rel.clone(), &req.text, snapshot)),
+            _ => None,
+        };
         self
     }
 
@@ -946,7 +1198,7 @@ impl<'a> Decoder<'a> {
             let rel = path
                 .strip_prefix(self.root)
                 .map_or_else(|_| path.clone(), Path::to_owned);
-            self.own = Some((&document.uri, rel, &document.sent.text, snapshot));
+            self.own = Some((document.uri.clone(), rel, &document.sent.text, snapshot));
         }
         self
     }
@@ -965,6 +1217,40 @@ impl<'a> Decoder<'a> {
     /// the file isn't one that can be read; `None` for all once the
     /// request is cancelled, which the caller checks for.
     fn decode(&mut self, uri: &Url, range: lsp_types::Range) -> Option<Decoded> {
+        let (rel, text, snapshot, tier) = self.find(uri)?;
+        let start = from_lsp(&text, range.start, self.encoding);
+        let end = from_lsp(&text, range.end, self.encoding).max(start);
+        Some(Decoded::new(rel, text, snapshot, tier, start..end))
+    }
+
+    /// An external source's `location`, as [`decode`](Self::decode) does
+    /// a server's, its ends line and byte in line: `None` too, unrecorded,
+    /// if either isn't in the text on a char boundary.
+    /// The file is the request's own, the host's open buffer the location
+    /// came with, or the one a server had open, before the file on disk.
+    fn decode_external(&mut self, location: &ExternalLocation) -> Option<Decoded> {
+        // A source names absolute paths: one that isn't is no file.
+        let uri = Url::from_file_path(&location.path).ok()?;
+        let own = (self.own.as_ref())
+            .is_some_and(|(own, ..)| file_path(own).is_ok_and(|own| own == location.path));
+        let (rel, text, snapshot, tier) = match &location.open {
+            Some(open) if !own && !self.cancel.load(Ordering::Relaxed) => {
+                let rel = (location.path.strip_prefix(self.root))
+                    .map_or_else(|_| location.path.clone(), Path::to_owned);
+                let snapshot = Some((open.buffer, open.version));
+                (rel, open.text.clone(), snapshot, Tier::Project)
+            }
+            _ => self.find(&uri)?,
+        };
+        let start = line_byte(&text, location.start)?;
+        let end = line_byte(&text, location.end)?;
+        (start <= end).then(|| Decoded::new(rel, text, snapshot, tier, start..end))
+    }
+
+    /// The file at `uri`: where the workbench has it, its text, its
+    /// snapshot if open, and its tier. `None` (recorded in `dropped`) if
+    /// it can't be read; for all once the request is cancelled.
+    fn find(&mut self, uri: &Url) -> Option<FoundFile> {
         if self.cancel.load(Ordering::Relaxed) {
             return None;
         }
@@ -973,10 +1259,13 @@ impl<'a> Decoder<'a> {
         // as well as by URI.
         let decoded = file_path(uri);
         let same_path = |other: &Url| matches!((&decoded, file_path(other)), (Ok(path), Ok(other)) if *path == other);
-        let (rel, text, snapshot, tier) = match self.own {
-            Some((own, ref rel, text, snapshot)) if own == uri || same_path(own) => {
-                (rel.clone(), text.clone(), Some(snapshot), Tier::SameFile)
-            }
+        let found = match &self.own {
+            Some((own, rel, text, snapshot)) if own == uri || same_path(own) => (
+                rel.clone(),
+                (*text).clone(),
+                Some(*snapshot),
+                Tier::SameFile,
+            ),
             _ => {
                 let path = match decoded.clone() {
                     Ok(path) => path,
@@ -1017,20 +1306,40 @@ impl<'a> Decoder<'a> {
                 }
             }
         };
-        let start = from_lsp(&text, range.start, self.encoding);
-        let end = from_lsp(&text, range.end, self.encoding).max(start);
+        Some(found)
+    }
+}
+
+impl Decoded {
+    fn new(
+        rel: PathBuf,
+        text: Text,
+        snapshot: Option<(BufferId, Version)>,
+        tier: Tier,
+        range: std::ops::Range<usize>,
+    ) -> Self {
         let location = Location {
             rel,
-            range: start..end,
-            row: text.offset_to_point(start).row,
+            row: text.offset_to_point(range.start).row,
+            range,
             snapshot,
         };
-        Some(Decoded {
+        Self {
             location,
             tier,
             text,
-        })
+        }
     }
+}
+
+/// The offset in `text` of byte `byte` of 0-based line `line`, if that is
+/// in the line (its end included) on a char boundary.
+fn line_byte(text: &Text, (line, byte): (u32, u32)) -> Option<usize> {
+    if line >= text.row_count() || byte > text.row_len(line) {
+        return None;
+    }
+    let offset = text.row_start(line) + byte as usize;
+    text.is_char_boundary(offset).then_some(offset)
 }
 
 /// The text of the file at `path`, decoded as the editor's loader

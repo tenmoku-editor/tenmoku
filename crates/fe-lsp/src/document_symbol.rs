@@ -4,8 +4,11 @@
 //! - **Provider.** Only the document's provider is asked
 //!   ([`Feature::DocumentSymbols`](crate::Feature::DocumentSymbols)): its
 //!   lead if that has `documentSymbolProvider`, else the first add-on that
-//!   does, for one outline. With none, nothing is sent: `Ok(None)`, and the
-//!   caller falls back to the tree-sitter outline.
+//!   does, for one outline. With none, external sources
+//!   ([`crate::external`]) are asked, and the first that gives symbols is
+//!   the outline; a server whose capabilities aren't known yet counts as
+//!   providing until they are. With neither, nothing is sent: `Ok(None)`,
+//!   and the caller falls back to the tree-sitter outline.
 //! - **Shapes.** `DocumentSymbol[]` keeps the server's nesting;
 //!   `SymbolInformation[]` is flat and is nested by range containment, its
 //!   symbols of other documents dropped.
@@ -21,7 +24,8 @@ use std::ops::Range;
 use fe_buffer::{BufferId, Version};
 use fe_nav::OutlineKind;
 use futures::FutureExt;
-use lsp_types::request::DocumentSymbolRequest;
+use futures::future::BoxFuture;
+use lsp_types::request::{DocumentSymbolRequest, Request as _};
 use lsp_types::{
     DocumentSymbolParams, DocumentSymbolResponse, OneOf, ServerCapabilities, SymbolKind, SymbolTag,
     TextDocumentIdentifier,
@@ -29,7 +33,9 @@ use lsp_types::{
 
 use crate::document::Admitted;
 use crate::event::LspError;
+use crate::external::ExternalFeature;
 use crate::manager::LspManager;
+use crate::requests::within;
 
 /// The most symbols kept, as many as the tree-sitter outline allows.
 pub const MAX_SYMBOLS: usize = 20_000;
@@ -83,12 +89,31 @@ impl LspManager {
     /// `lsp.timeouts.hover` (which also cancels the request). Dropping the
     /// future cancels it too. It doesn't borrow the manager, so it may
     /// leave the manager's lock.
+    ///
+    /// With no server providing them, the external sources are asked
+    /// (§4.1's provider row): the first that answers gives them, and an
+    /// error if none does (`Timeout` if the first ran out of time), not an
+    /// empty list.
     pub fn document_symbols(
         &self,
         buffer: BufferId,
         version: Version,
     ) -> impl Future<Output = Result<Option<Vec<DocumentSymbol>>, LspError>> + Send + 'static + use<>
     {
+        let sources = self.external_sources(buffer, ExternalFeature::DocumentSymbols);
+        let method = DocumentSymbolRequest::METHOD;
+        // A server whose capabilities aren't known yet may provide them.
+        let served = (self.servers_of(buffer).into_iter()).any(|server| {
+            self.capabilities(server)
+                .is_none_or(|c| provides_symbols(&c))
+        });
+        if !served && !sources.is_empty() {
+            let asks = (sources.iter()).map(|source| source.document_symbols(buffer, version));
+            return first_given(self.external_asks(method, asks))
+                .map(|symbols| symbols.map(Some))
+                .boxed();
+        }
+        let (wait, clock) = (self.external_wait(method), self.clock.clone());
         let reply = self.provider_request::<DocumentSymbolRequest>(
             buffer,
             version,
@@ -105,18 +130,53 @@ impl LspManager {
         // Boxed, as its type names the manager's borrow.
         reply
             .boxed()
-            .map(|answer| match answer {
-                Ok((reply, admitted, _)) => Ok(Some(match reply.result {
-                    None => Vec::new(),
-                    Some(DocumentSymbolResponse::Nested(symbols)) => nested(symbols, &admitted),
-                    Some(DocumentSymbolResponse::Flat(symbols)) => flat(symbols, &admitted),
-                })),
-                Err(LspError::Timeout) => Ok(Some(Vec::new())),
-                Err(LspError::Unavailable(why)) if why == FEATURE => Ok(None),
-                Err(err) => Err(err),
+            .then(move |answer| async move {
+                match answer {
+                    Ok((reply, admitted, _)) => Ok(Some(match reply.result {
+                        None => Vec::new(),
+                        Some(DocumentSymbolResponse::Nested(symbols)) => nested(symbols, &admitted),
+                        Some(DocumentSymbolResponse::Flat(symbols)) => flat(symbols, &admitted),
+                    })),
+                    Err(LspError::Timeout) => Ok(Some(Vec::new())),
+                    // No server provides them after all: the sources may.
+                    Err(LspError::Unavailable(why)) if why == FEATURE && !sources.is_empty() => {
+                        let asks = (sources.iter())
+                            .map(|source| {
+                                let asked = (source.document_symbols(buffer, version))
+                                    .map(|symbols| symbols.ok_or(LspError::ServerDown));
+                                let timed_out = Err(LspError::Timeout);
+                                within(asked, Some(wait), &*clock, timed_out).boxed()
+                            })
+                            .collect();
+                        first_given(asks).await.map(Some)
+                    }
+                    Err(LspError::Unavailable(why)) if why == FEATURE => Ok(None),
+                    Err(err) => Err(err),
+                }
             })
             .boxed()
     }
+}
+
+/// The first of `asks`, in order, that answers, cut to [`MAX_SYMBOLS`]:
+/// the first one's error if none does (none answered is no answer, not
+/// an empty one).
+async fn first_given(
+    asks: Vec<BoxFuture<'static, Result<Vec<DocumentSymbol>, LspError>>>,
+) -> Result<Vec<DocumentSymbol>, LspError> {
+    let mut failed = None;
+    for answer in futures::future::join_all(asks).await {
+        match answer {
+            Ok(mut symbols) => {
+                symbols.truncate(MAX_SYMBOLS);
+                return Ok(symbols);
+            }
+            Err(err) => {
+                failed.get_or_insert(err);
+            }
+        }
+    }
+    Err(failed.unwrap_or(LspError::ServerDown))
 }
 
 /// Whether the server provides document symbols.
@@ -179,7 +239,7 @@ fn nested(symbols: Vec<lsp_types::DocumentSymbol>, admitted: &Admitted) -> Vec<D
 
 /// A flat list, nested by containment.
 fn flat(symbols: Vec<lsp_types::SymbolInformation>, admitted: &Admitted) -> Vec<DocumentSymbol> {
-    let mut found: Vec<DocumentSymbol> = (symbols.into_iter())
+    let found = (symbols.into_iter())
         .filter(|symbol| {
             symbol.location.uri == admitted.document.uri && !inverted(&symbol.location.range)
         })
@@ -199,6 +259,12 @@ fn flat(symbols: Vec<lsp_types::SymbolInformation>, admitted: &Admitted) -> Vec<
             }
         })
         .collect();
+    nest(found)
+}
+
+/// `found` in pre-order by start, as an outline is searched, each nested by
+/// containment; a tie keeps the order given. Cut to [`MAX_SYMBOLS`].
+pub fn nest(mut found: Vec<DocumentSymbol>) -> Vec<DocumentSymbol> {
     // By start, the larger first, so that a parent precedes its children.
     found.sort_by_key(|s| (s.range.start, Reverse(s.range.end)));
     found.truncate(MAX_SYMBOLS);
@@ -223,7 +289,7 @@ fn deprecated(flag: Option<bool>, tags: Option<&[SymbolTag]>) -> bool {
 }
 
 /// fe-syntax's nearest kind for an LSP symbol kind.
-pub(crate) fn outline_kind(kind: SymbolKind) -> OutlineKind {
+pub fn outline_kind(kind: SymbolKind) -> OutlineKind {
     match kind {
         SymbolKind::FILE | SymbolKind::MODULE | SymbolKind::NAMESPACE | SymbolKind::PACKAGE => {
             OutlineKind::Module
