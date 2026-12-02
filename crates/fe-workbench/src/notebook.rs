@@ -2035,7 +2035,7 @@ fn strip_ansi(text: &str) -> (String, usize) {
 }
 
 /// For tests: the kernel of the file `editor` shows, if it has one.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn kernel_of<'a>(editor: &Entity<EditorView>, cx: &'a App) -> Option<&'a Kernel> {
     let hub = cx.try_global::<HubGlobal>()?.0.read(cx);
     let key = hub.editors.get(&editor.entity_id())?.gated?;
@@ -2045,7 +2045,7 @@ fn kernel_of<'a>(editor: &Entity<EditorView>, cx: &'a App) -> Option<&'a Kernel>
 
 /// For tests: the pid of the kernel of the file `editor` shows, if it has
 /// one running.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn kernel_pid(editor: &Entity<EditorView>, cx: &App) -> Option<u32> {
     let kernel = kernel_of(editor, cx)?;
     kernel.is_alive().then(|| kernel.pid())
@@ -2053,13 +2053,13 @@ pub(crate) fn kernel_pid(editor: &Entity<EditorView>, cx: &App) -> Option<u32> {
 
 /// For tests: whether the kernel of the file `editor` shows is alive, if
 /// it has one.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn kernel_alive(editor: &Entity<EditorView>, cx: &App) -> Option<bool> {
     kernel_of(editor, cx).map(Kernel::is_alive)
 }
 
 /// For tests: whether any file has a kernel or one starting.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn any_kernel(cx: &App) -> bool {
     cx.try_global::<HubGlobal>().is_some_and(|hub| {
         (hub.0.read(cx).engines.values())
@@ -2067,10 +2067,10 @@ pub(crate) fn any_kernel(cx: &App) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use tests_support::*;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests_support {
     use super::*;
 

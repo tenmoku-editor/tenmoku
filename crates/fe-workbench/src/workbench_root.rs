@@ -196,6 +196,7 @@ impl Workbench {
     /// on the same host, which it's then the window on, its layout and
     /// Open Recent following. For a window opened on a location that
     /// turned out to be a file, once it's re-rooted at the file's folder.
+    #[cfg(unix)]
     pub(crate) fn set_remote_root(
         &mut self,
         location: ProjectLocation,
