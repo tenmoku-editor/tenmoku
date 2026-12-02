@@ -15,6 +15,15 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// The longest file read from the host: past it, the error comes before a
+/// byte is set aside. A window opens a longer local file only as a mapped,
+/// read-only view (fe-workbench's `LARGE_FILE_BYTES`), never as one read.
+const MAX_READ: u64 = 512 << 20;
+
+/// The most memory a listing's entries may take, names included: some
+/// 800,000 of them.
+const MAX_LISTING: usize = 64 << 20;
+
 /// Sends `op` on `chan`.
 pub(super) fn request<T: serde::Serialize>(mux: &Mux, chan: u16, op: &T) -> Result<Stream, Failed> {
     mux.request(chan, op).map_err(mux_failed)
@@ -152,6 +161,46 @@ struct File {
     bytes: Vec<u8>,
 }
 
+/// A listing as its batches come, held to [`MAX_LISTING`].
+struct Listing<T> {
+    entries: Vec<T>,
+    bytes: usize,
+}
+
+impl<T> Default for Listing<T> {
+    fn default() -> Self {
+        Listing {
+            entries: Vec::new(),
+            bytes: 0,
+        }
+    }
+}
+
+impl<T> Listing<T> {
+    /// Adds `batch`, each entry read by `make` and its name `name_len` bytes
+    /// long, unless that goes past the cap.
+    fn add<W>(
+        &mut self,
+        batch: &[W],
+        name_len: impl Fn(&W) -> usize,
+        make: impl Fn(&W) -> T,
+    ) -> io::Result<()> {
+        let names: usize = batch.iter().map(name_len).sum();
+        self.bytes += batch.len() * size_of::<T>() + names;
+        if self.bytes > MAX_LISTING {
+            return Err(too_large(format_args!(
+                "the host's listing is over {MAX_LISTING} bytes"
+            )));
+        }
+        self.entries.extend(batch.iter().map(make));
+        Ok(())
+    }
+}
+
+fn too_large(what: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::FileTooLarge, what.to_string())
+}
+
 impl FsHost for RemoteHost {
     fn read(&self, path: &Path) -> io::Result<(Vec<u8>, DiskStamp)> {
         let op = FsOp::Read {
@@ -160,6 +209,11 @@ impl FsHost for RemoteHost {
         let file = self.fs_call(Retry::Once, &op, None, File::default, |file, data| {
             match (data, &file.head) {
                 (FsData::File { stamp, len }, None) => {
+                    if len > MAX_READ {
+                        return Err(too_large(format_args!(
+                            "the host's file is {len} bytes, over the {MAX_READ} a remote read takes"
+                        )));
+                    }
                     // At most 4 MiB set aside before the bytes come, so a
                     // length alone can't make this side allocate.
                     let reserve = usize::try_from(len).unwrap_or(0).min(4 << 20);
@@ -230,19 +284,20 @@ impl FsHost for RemoteHost {
         let op = FsOp::ListDir {
             path: wire::bytes(path),
         };
-        self.fs_call(
-            Retry::Once,
-            &op,
-            None,
-            Vec::new,
-            |entries, data| match data {
-                FsData::Entries(batch) => {
-                    entries.extend(batch.iter().map(wire::dir_entry));
-                    Ok(())
-                }
-                data => Err(unexpected(&data)),
-            },
-        )
+        let listing =
+            self.fs_call(
+                Retry::Once,
+                &op,
+                None,
+                Listing::default,
+                |listing, data| match data {
+                    FsData::Entries(batch) => {
+                        listing.add(&batch, |e| e.name.0.len(), wire::dir_entry)
+                    }
+                    data => Err(unexpected(&data)),
+                },
+            )?;
+        Ok(listing.entries)
     }
 
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
@@ -267,13 +322,13 @@ impl FsHost for RemoteHost {
         let mut lost = None;
         let listed = self.conn.run(Retry::Once, |mux| {
             let stream = request_fs(mux, &op)?;
-            let mut entries = Vec::new();
+            let mut listing = Listing::default();
             let mut id = None;
             lost = None;
             reply(stream, |data| {
                 match data {
                     FsData::Tree(batch) if id.is_none() => {
-                        entries.extend(batch.iter().map(wire::entry));
+                        listing.add(&batch, |e| e.name.0.len(), wire::entry)?;
                     }
                     FsData::Listed { id: listed } if id.is_none() => id = Some(listed),
                     FsData::Unlisted { lost: why } => lost = why.map(wire::listing_lost),
@@ -282,7 +337,7 @@ impl FsHost for RemoteHost {
                 Ok(())
             })?;
             match id {
-                Some(id) => Ok((entries, id)),
+                Some(id) => Ok((listing.entries, id)),
                 None => Err(Failed::Io(wire::invalid("a listing ended with no id"))),
             }
         });
@@ -391,7 +446,8 @@ impl FsHost for RemoteHost {
         };
         self.fs_call(Retry::Never, &op, None, Vec::new, |records, data| {
             match data {
-                FsData::Trashed(batch) => {
+                // At most a record for each path.
+                FsData::Trashed(batch) if records.len() + batch.len() <= paths.len() => {
                     records.extend(batch.iter().map(wire::host_trash_record));
                 }
                 data => return Err(unexpected(&data)),
@@ -465,4 +521,128 @@ impl FsHost for RemoteHost {
 
 fn request_fs(mux: &Mux, op: &FsOp) -> Result<Stream, Failed> {
     request(mux, chan::FS, op)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Conn, Connection};
+    use fe_remote_proto::testing::{self, accept_any};
+    use fe_remote_proto::{Config, DirEntry as WireDirEntry, DiskStamp as WireStamp, Entry, Link};
+    use fe_remote_proto::{EntryKind, FileKind, PathBytes, Time};
+    use std::thread;
+
+    /// A remote host whose server sends `replies` to its one request, until
+    /// the client cancels, and then ends it.
+    fn host(replies: impl Iterator<Item = FsData> + Send + 'static) -> RemoteHost {
+        let (ours, theirs) = Link::pipe().unwrap();
+        let config = Config {
+            heartbeat: None,
+            ..Config::default()
+        };
+        let server = config.clone();
+        thread::spawn(move || {
+            let (mux, _) = Mux::server(theirs, server, accept_any).unwrap();
+            let incoming = mux.accept().unwrap();
+            let sent = (replies.into_iter()).try_for_each(|data| incoming.stream.send(&data));
+            let _ = incoming.stream.end(match sent {
+                Ok(()) => Status::Ok,
+                Err(_) => Status::Cancelled,
+            });
+            mux.wait_lost();
+        });
+        let (mux, welcome) = Mux::client(ours, config, testing::location(), None).unwrap();
+        RemoteHost::new(Conn::new(Connection::over(mux, welcome)))
+    }
+
+    fn file(len: u64) -> FsData {
+        let stamp = WireStamp {
+            len,
+            modified: Time { secs: 0, nanos: 0 },
+            dev: 1,
+            ino: 1,
+        };
+        FsData::File { stamp, len }
+    }
+
+    fn name() -> PathBytes {
+        PathBytes(vec![b'n'; CHUNK / 2])
+    }
+
+    fn too_large(result: io::Result<impl Sized>, what: &str) {
+        let error = result.err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge, "{error}");
+        assert!(error.to_string().contains(what), "{error}");
+    }
+
+    #[test]
+    fn a_read_whose_length_is_past_the_cap_is_an_error_before_its_bytes() {
+        // No bytes follow: the length alone is refused.
+        for len in [MAX_READ + 1, u64::MAX] {
+            let read = host([file(len)].into_iter()).read(Path::new("/f"));
+            too_large(read, &format!("{len} bytes, over the 536870912"));
+        }
+        // A length under it is taken, and the bytes it lacks are missed.
+        let short = host([file(MAX_READ)].into_iter()).read(Path::new("/f"));
+        assert_eq!(short.err().unwrap().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_dir_listing_past_the_cap_is_an_error() {
+        let entry = WireDirEntry {
+            name: name(),
+            kind: FileKind::File,
+        };
+        let endless = std::iter::repeat(FsData::Entries(vec![entry]));
+        too_large(host(endless).list_dir(Path::new("/d")), "67108864 bytes");
+    }
+
+    #[test]
+    fn a_tree_listing_past_the_cap_is_an_error() {
+        let entry = Entry {
+            name: name(),
+            kind: EntryKind::File,
+            ignored: false,
+            id: None,
+        };
+        let endless = std::iter::repeat(FsData::Tree(vec![entry]));
+        let request = ListRequest {
+            root: "/d".into(),
+            rel: PathBuf::new(),
+            show_ignored: false,
+            parent_ignored: false,
+            global_excludes: None,
+            ids: vec![None],
+        };
+        too_large(host(endless).list_tree(&request).result, "67108864 bytes");
+    }
+
+    #[test]
+    fn a_batch_past_the_cap_is_refused_before_it_is_kept() {
+        let batch = vec![(); MAX_LISTING / size_of::<u64>()];
+        let mut listing = Listing::<u64>::default();
+        listing.add(&batch, |()| 0, |()| 0).unwrap();
+        let kept = listing.entries.capacity();
+        too_large(listing.add(&[()], |()| 0, |()| 0), "over 67108864");
+        assert_eq!(listing.entries.len(), batch.len());
+        assert_eq!(listing.entries.capacity(), kept);
+    }
+
+    #[test]
+    fn more_trash_records_than_paths_is_an_error() {
+        let record = fe_remote_proto::TrashRecord {
+            path: name(),
+            at: None,
+            id: fe_remote_proto::EntryId {
+                dev: 1,
+                ino: 1,
+                born: None,
+            },
+        };
+        let endless = std::iter::repeat(FsData::Trashed(vec![record]));
+        let error = host(endless)
+            .trash_recorded(Path::new("/d"), &["/d/a".into()])
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 }

@@ -44,6 +44,11 @@ pub struct Config {
     pub build: String,
     /// The credit this side grants each channel (§ 2.4).
     pub window: u32,
+    /// The most requests from the peer that may wait for [`Mux::accept`];
+    /// 0 for a side that takes none. A request past it, or past
+    /// [`Mux::ACCEPT_BYTES`] of them, loses the link: requests cost no credit,
+    /// so nothing else bounds what the peer can have this side hold.
+    pub accept_cap: usize,
     /// How often this side pings; `None` for never.
     pub heartbeat: Option<Duration>,
     pub clock: Clock,
@@ -55,6 +60,7 @@ impl Default for Config {
             protocol: PROTOCOL,
             build: BUILD.to_string(),
             window: INITIAL_WINDOW,
+            accept_cap: Mux::ACCEPT_CAP,
             heartbeat: Some(HEARTBEAT),
             clock: Clock::System,
         }
@@ -293,6 +299,21 @@ fn abandon(child: Option<Child>) {
 }
 
 impl Mux {
+    /// [`Config::accept_cap`] unless set: far more than an honest peer has
+    /// waiting, as a server's accept loop only hands each request on.
+    pub const ACCEPT_CAP: usize = 1024;
+    /// The most bytes the bodies of the requests waiting may come to.
+    pub const ACCEPT_BYTES: usize = 8 << 20;
+    /// The most streams the peer may have started that this side hasn't
+    /// claimed ([`Mux::stream`]). A peer that names a channel in a reply may
+    /// well send on it first, but the claim follows as soon as the reply is
+    /// read.
+    pub const UNCLAIMED_CAP: usize = 16;
+    /// The most memory what came on the unclaimed streams may take, across
+    /// them: each event's body, and the event itself, so a flood of tiny
+    /// bodies counts as what it costs.
+    pub const UNCLAIMED_BYTES: usize = 8 << 20;
+
     /// Runs the client's half of the handshake: sends `Hello`, and takes
     /// only a `Welcome` with this side's protocol and build and a window
     /// of at least [`MIN_WINDOW`].
@@ -371,6 +392,7 @@ impl Mux {
             config.clock,
             config.window,
             peer_window,
+            config.accept_cap,
             heartbeat,
             child,
         ));
@@ -472,7 +494,12 @@ impl Mux {
         self.shared.gone(st)?;
         let key = (chan, 0);
         match st.routes.get_mut(&key) {
-            Some(r) if r.holder == Holder::Unclaimed => r.holder = Holder::Live,
+            Some(r) if r.holder == Holder::Unclaimed => {
+                r.holder = Holder::Live;
+                let held: usize = r.inbox.iter().map(state::held).sum();
+                st.unclaimed -= 1;
+                st.unclaimed_bytes -= held;
+            }
             Some(_) => return Err(MuxError::Taken(chan)),
             None if st.spent.contains(&chan) => return Err(MuxError::Spent(chan)),
             None => self
@@ -491,7 +518,7 @@ impl Mux {
             if st.lost.is_some() {
                 return None;
             }
-            if let Some(inc) = st.accept.pop_front() {
+            if let Some(inc) = st.next_request() {
                 return Some(inc);
             }
             st.wait(&self.shared.accept_cv);
@@ -503,7 +530,7 @@ impl Mux {
         if st.lost.is_some() {
             return Poll::Ready(None);
         }
-        if let Some(inc) = st.accept.pop_front() {
+        if let Some(inc) = st.next_request() {
             return Poll::Ready(Some(inc));
         }
         st.accept_waker = Some(cx.waker().clone());

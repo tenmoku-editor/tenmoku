@@ -13,10 +13,10 @@ use crate::source::{DevServer, Payload, ServerSource};
 use crate::transport::{Link, RemoteTransport};
 use fe_git::askpass::Withdrawn;
 use fe_git::{Askpass, AskpassRequest};
-use fe_remote_proto::{HandshakeError, Location, Mux, Welcome};
+use fe_remote_proto::{Config, HandshakeError, Location, Mux, Welcome};
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead as _, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +28,8 @@ use std::time::Duration;
 /// [`State::Uploading`] reports.
 const UPLOAD_CHUNK: usize = 64 * 1024;
 
-/// The longest line read from the bootstrap.
+/// The longest line read from the bootstrap, and the most of a stderr line
+/// the log keeps.
 const MAX_LINE: usize = 4096;
 
 /// How many lines before the probe are let pass: a login shell's greeting.
@@ -481,7 +482,7 @@ impl Connect<'_> {
 
         self.state(State::Starting);
         let (link, keep) = link.into_proto();
-        match Mux::client(link, c.mux.clone(), c.location.clone(), None) {
+        match Mux::client(link, client_config(&c.mux), c.location.clone(), None) {
             Ok((mux, welcome)) => {
                 self.log
                     .boot(format!("connected to build {}", welcome.build));
@@ -515,10 +516,13 @@ impl Connect<'_> {
                 // and the lines after it still count.
                 let mut stderr = BufReader::new(stderr);
                 let mut line = Vec::new();
-                while matches!(stderr.read_until(b'\n', &mut line), Ok(1..)) {
-                    let text = String::from_utf8_lossy(&line);
-                    log.push(text.trim_end_matches(['\n', '\r']).to_owned(), true);
-                    line.clear();
+                while matches!(read_cut_line(&mut stderr, &mut line), Ok(true)) {
+                    let mut text = String::from_utf8_lossy(&line).into_owned();
+                    // A character cut short, or bytes that aren't UTF-8,
+                    // read longer than they are.
+                    text.truncate(text.floor_char_boundary(MAX_LINE));
+                    text.truncate(text.trim_end_matches('\r').len());
+                    log.push(text, true);
                 }
                 let _ = done.send(());
             };
@@ -610,6 +614,39 @@ pub fn server_build(reason: &str) -> Option<String> {
     Some(build[..build.find('"')?].to_owned())
 }
 
+/// The handshake's config. This side takes no requests from the host
+/// (nothing here calls [`Mux::accept`]), so the first one loses the link.
+fn client_config(mux: &Config) -> Config {
+    Config {
+        accept_cap: 0,
+        ..mux.clone()
+    }
+}
+
+/// Reads one line into `line`, without its newline and cut at [`MAX_LINE`]
+/// bytes: the rest of a longer one is read and dropped. False at the end.
+fn read_cut_line(reader: &mut impl io::BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
+    line.clear();
+    let mut any = false;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok([]) => return Ok(any),
+            Ok(buf) => buf,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        any = true;
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let part = &buf[..newline.unwrap_or(buf.len())];
+        line.extend_from_slice(&part[..part.len().min(MAX_LINE - line.len())]);
+        let used = newline.map_or(buf.len(), |n| n + 1);
+        reader.consume(used);
+        if newline.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
 /// One line, read a byte at a time so nothing past it is taken from the
 /// pipe: the rest is the protocol's. `None` at the end.
 fn read_line(reader: &mut dyn Read) -> io::Result<Option<String>> {
@@ -627,4 +664,32 @@ fn read_line(reader: &mut dyn Read) -> io::Result<Option<String>> {
     }
     let line = String::from_utf8_lossy(&line);
     Ok(Some(line.trim_end_matches('\r').to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_client_takes_no_requests_from_the_host() {
+        let mux = Config::default();
+        assert_ne!(mux.accept_cap, 0);
+        assert_eq!(client_config(&mux).accept_cap, 0);
+    }
+
+    #[test]
+    fn a_line_is_cut_only_past_max_line() {
+        let fits = vec![b'a'; MAX_LINE];
+        let long = vec![b'b'; 3 * MAX_LINE];
+        let input = [&fits[..], b"\n", &long, b"\n\nend"].concat();
+        // A buffer shorter than a line, so one comes in many parts.
+        let mut reader = BufReader::with_capacity(100, &input[..]);
+        let mut lines = Vec::new();
+        let mut line = Vec::new();
+        while read_cut_line(&mut reader, &mut line).unwrap() {
+            lines.push(line.clone());
+        }
+        let cut = vec![b'b'; MAX_LINE];
+        assert_eq!(lines, [fits, cut, Vec::new(), b"end".to_vec()]);
+    }
 }

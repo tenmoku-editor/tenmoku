@@ -3,7 +3,7 @@
 //! fate. The reader, writer and timer threads and every handle go through
 //! [`Shared::lock`].
 
-use super::{Event, Incoming, Lost, MuxError, Stream};
+use super::{Event, Incoming, Lost, Mux, MuxError, Stream};
 use crate::clock::{Alarm, Clock};
 use crate::frame::{self, check_body};
 use crate::heartbeat::{Beat, Heartbeat};
@@ -207,12 +207,18 @@ pub(super) struct State {
     pub(super) send: HashMap<u16, SendChan>,
     pub(super) recv: HashMap<u16, RecvWindow>,
     pub(super) routes: HashMap<Key, Route>,
-    pub(super) accept: VecDeque<Incoming>,
+    accept: VecDeque<Incoming>,
+    /// The bytes of the bodies in `accept`.
+    accept_bytes: usize,
     pub(super) accept_waker: Option<Waker>,
     /// The dynamic channels that have carried a stream. Each stream takes
     /// a fresh channel for the life of the link, so a late frame can't be
     /// taken for the next stream's.
     pub(super) spent: HashSet<u16>,
+    /// The routes whose holder is [`Holder::Unclaimed`], and what their
+    /// inboxes hold ([`held`]).
+    pub(super) unclaimed: usize,
+    pub(super) unclaimed_bytes: usize,
     pub(super) next_id: u32,
     pub(super) heartbeat: Option<Heartbeat>,
     pub(super) last_beat: Instant,
@@ -228,6 +234,15 @@ pub(super) struct State {
     pub(super) dead: Vec<Incoming>,
 }
 
+impl State {
+    /// The next request waiting to be accepted.
+    pub(super) fn next_request(&mut self) -> Option<Incoming> {
+        let inc = self.accept.pop_front()?;
+        self.accept_bytes -= inc.op.len();
+        Some(inc)
+    }
+}
+
 pub(super) struct Shared {
     state: Mutex<State>,
     pub(super) writer_cv: Condvar,
@@ -240,6 +255,8 @@ pub(super) struct Shared {
     pub(super) window: u32,
     /// The credit the peer grants each channel.
     pub(super) peer_window: u32,
+    /// The most requests from the peer that wait to be accepted.
+    accept_cap: usize,
 }
 
 /// The state's lock. Wakers queued while it's held are woken after it's
@@ -304,8 +321,33 @@ pub(super) fn register(wakers: &mut Vec<Waker>, cx: &Context<'_>) {
     }
 }
 
+/// What `event` takes in an inbox.
+pub(super) fn held(event: &Event) -> usize {
+    let body = match event {
+        Event::Data(bytes) => bytes.len(),
+        Event::End(Status::Error(e)) => e.message.len(),
+        Event::End(Status::Ok | Status::Cancelled | Status::LinkLost) => 0,
+    };
+    size_of::<Event>() + body
+}
+
 fn protocol(why: impl Into<String>) -> Lost {
     Lost::Protocol(why.into())
+}
+
+/// Counts `event`, come on unclaimed stream channel `chan`, towards `total`,
+/// or loses the link over it.
+fn hold_unclaimed(total: &mut usize, event: &Event, chan: u16) -> Result<(), Lost> {
+    let now = *total + held(event);
+    if now > Mux::UNCLAIMED_BYTES {
+        return Err(protocol(format!(
+            "{now} bytes held on unclaimed streams, the last on channel {chan}, past the \
+             {} allowed",
+            Mux::UNCLAIMED_BYTES
+        )));
+    }
+    *total = now;
+    Ok(())
 }
 
 impl Shared {
@@ -314,6 +356,7 @@ impl Shared {
         clock: Clock,
         window: u32,
         peer_window: u32,
+        accept_cap: usize,
         heartbeat: Option<Heartbeat>,
         child: Option<Child>,
     ) -> Shared {
@@ -325,8 +368,11 @@ impl Shared {
                 recv: HashMap::new(),
                 routes: HashMap::new(),
                 accept: VecDeque::new(),
+                accept_bytes: 0,
                 accept_waker: None,
                 spent: HashSet::new(),
+                unclaimed: 0,
+                unclaimed_bytes: 0,
                 next_id: 1,
                 heartbeat,
                 last_beat: now,
@@ -345,6 +391,7 @@ impl Shared {
             role,
             window,
             peer_window,
+            accept_cap,
         }
     }
 
@@ -532,6 +579,15 @@ impl Shared {
                     )));
                 }
                 // The peer started this stream before this side claimed it.
+                if st.unclaimed == Mux::UNCLAIMED_CAP {
+                    return Err(protocol(format!(
+                        "{:?} on stream channel {}, past the {} unclaimed streams allowed",
+                        h.kind,
+                        h.chan,
+                        Mux::UNCLAIMED_CAP
+                    )));
+                }
+                st.unclaimed += 1;
                 self.open_route(st, key, RouteKind::Stream, Holder::Unclaimed);
             }
         }
@@ -567,6 +623,21 @@ impl Shared {
                         h.id, h.chan
                     )));
                 }
+                if st.accept.len() >= self.accept_cap {
+                    return Err(protocol(format!(
+                        "a request on channel {}, past the {} allowed to wait",
+                        h.chan, self.accept_cap
+                    )));
+                }
+                if st.accept_bytes + body.len() > Mux::ACCEPT_BYTES {
+                    return Err(protocol(format!(
+                        "a request of {} bytes on channel {}, past the {} bytes allowed to wait",
+                        body.len(),
+                        h.chan,
+                        Mux::ACCEPT_BYTES
+                    )));
+                }
+                st.accept_bytes += body.len();
                 self.open_route(st, key, RouteKind::Reply, Holder::Live);
                 let stream = Stream::new(self.clone(), key, &st.routes[&key]);
                 st.accept.push_back(Incoming {
@@ -593,7 +664,11 @@ impl Shared {
                         )));
                     }
                     Some(r) if r.holder != Holder::Dropped && !r.closed_in => {
-                        r.inbox.push_back(Event::Data(body));
+                        let event = Event::Data(body);
+                        if r.holder == Holder::Unclaimed {
+                            hold_unclaimed(&mut st.unclaimed_bytes, &event, h.chan)?;
+                        }
+                        r.inbox.push_back(event);
                         r.wake(&mut st.wakes);
                     }
                     // Late (an upload to a reply that has ended), or nobody
@@ -610,7 +685,11 @@ impl Shared {
                             self.consumed(st, h.chan, 0, true);
                             self.retire_if_done(st, key);
                         } else {
-                            r.inbox.push_back(Event::End(status));
+                            let event = Event::End(status);
+                            if r.holder == Holder::Unclaimed {
+                                hold_unclaimed(&mut st.unclaimed_bytes, &event, h.chan)?;
+                            }
+                            r.inbox.push_back(event);
                             r.wake(&mut st.wakes);
                         }
                         // A request's uploads stop at its End.
@@ -700,6 +779,7 @@ impl Shared {
         }
         self.wake_all_senders(st);
         let unaccepted = std::mem::take(&mut st.accept);
+        st.accept_bytes = 0;
         st.dead.extend(unaccepted);
         self.accept_cv.notify_all();
         st.wakes.extend(st.accept_waker.take());
