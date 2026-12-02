@@ -461,6 +461,7 @@ pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
 }
 
 /// The path of the active tab's file in `workbench`'s pane, if it has one.
+#[cfg(unix)]
 pub(crate) fn active_path(
     workbench: &Entity<Workbench>,
     cx: &mut VisualTestContext,
@@ -510,4 +511,79 @@ fn click_row(panel: &Entity<ProjectPanel>, name: &str, cx: &mut VisualTestContex
         .unwrap_or_else(|| panic!("no row {name}"));
     let bounds = panel.read_with(cx, |panel, _| panel.row_bounds(ix).expect("drawn"));
     cx.simulate_click(bounds.center(), Modifiers::none());
+}
+
+/// A remote terminal's open request whose command has gone before it's
+/// served (T2064 F6): taken off a bare session, whose server cancels it.
+#[cfg(unix)]
+#[gpui::test]
+fn a_request_cancelled_before_it_is_served_opens_nothing(cx: &mut gpui::TestAppContext) {
+    use fe_remote_proto::{
+        Accept, Config, ControlOp, Mux, OpenFile, OpenFiles, PathBytes, SessionToken, chan,
+    };
+    use std::{os::unix::net::UnixStream, sync::Arc};
+
+    let served = remote_window::Served::new(&[("src/main.rs", "fn main() {}\n")]);
+    let opened = remote_window::app(cx);
+    cx.update(|cx| served.dial(cx));
+    let root = remote_window::neon(&remote_window::on_host(""));
+    let (workbench, mut vcx) = remote_window::window_on(&root, cx);
+    let fe_config::recent::ProjectLocation::Remote { host, .. } = &root else {
+        panic!("{root} isn't remote");
+    };
+    let link = vcx.update(|_, cx| crate::remote_window::link_of(host, cx).unwrap());
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let client = tenmoku_server::socket_link(client).unwrap();
+    let server = tenmoku_server::socket_link(server).unwrap();
+    let quiet = Config {
+        heartbeat: None,
+        ..Config::default()
+    };
+    let config = quiet.clone();
+    let server = std::thread::spawn(move || {
+        let accept = |_: &_| {
+            Ok(Accept {
+                session: SessionToken([7; 16]),
+                streams: Vec::new(),
+            })
+        };
+        Mux::server(server, config, accept).unwrap().0
+    });
+    let location = fe_remote_proto::Location {
+        destination: "neon".into(),
+        path: PathBytes(b"/".to_vec()),
+    };
+    let (mux, welcome) = Mux::client(client, quiet, location, None).unwrap();
+    let server = server.join().unwrap();
+    let connection = Arc::new(fe_remote_client::Connection::over(mux, welcome));
+
+    // A folder opens a window and a file a tab, if either is opened.
+    let file = |rel: &str, folder| OpenFile {
+        path: PathBytes::from(remote_window::on_host(rel).as_path()),
+        folder,
+        line: None,
+        column: None,
+    };
+    let asked = ControlOp::OpenFiles(OpenFiles {
+        window: None,
+        files: vec![file("src", true), file("src/main.rs", false)],
+        wait: true,
+    });
+    let asked = server.request(chan::CONTROL, &asked).unwrap();
+    let mut request = futures::executor::block_on(connection.next_open()).unwrap();
+    asked.cancel();
+    futures::executor::block_on(std::future::poll_fn(|task| request.poll_gone(task)));
+
+    vcx.update(|_, cx| {
+        crate::remote_window::serve_open(&link, Arc::downgrade(&connection), request, cx)
+    });
+    remote_window::draw(&mut vcx);
+    assert_eq!(link.read_with(&vcx, |link, _| link.unanswered_opens()), 0);
+    assert!(
+        opened.borrow().is_empty(),
+        "assertion: no folder window opens"
+    );
+    let tabs = workbench.read_with(&vcx, |workbench, cx| workbench.pane().read(cx).tabs().len());
+    assert_eq!(tabs, 0, "assertion: no file opens");
 }
