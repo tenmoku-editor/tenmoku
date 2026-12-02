@@ -1624,7 +1624,7 @@ impl Workbench {
         };
         // A java configuration asks jdtls for its main class, classpath and
         // java-debug's port first (D21b).
-        let java = match crate::debug_java::is_java(&config) {
+        let java = match crate::debug_java::is_java(&config, &host.specs) {
             true => match self.java_start(&root, &config, &values, cx) {
                 Ok(java) => Some(java),
                 Err(why) => {

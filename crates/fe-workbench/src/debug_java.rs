@@ -40,7 +40,10 @@ use std::{
 };
 
 use fe_config::debug_settings::DebugSettings;
-use fe_dap::registry::JAVA;
+use fe_dap::{
+    AdapterSpec, AdapterTransport,
+    registry::{JAVA, JAVA_PORT},
+};
 use fe_lsp::{BundlesRefused, JdtlsBundles, LspError, LspManager};
 use futures::FutureExt as _;
 use gpui::{App, AppContext as _, Context, Global, Task};
@@ -153,13 +156,21 @@ pub fn well_known(home: &JavaDebugHome) -> Vec<Place> {
 /// from the [`well_known`] installs; else not found, with a hint. Reads
 /// folders, so off the main thread.
 pub fn find_jar(settings: &DebugSettings, home: &JavaDebugHome) -> Jar {
+    let base = std::env::current_dir().unwrap_or_default();
+    find_jar_from(settings, home, &base)
+}
+
+/// [`find_jar`], with `base` the folder a relative `path` entry is read
+/// from. A configured jar is handed to jdtls, which runs elsewhere, so it
+/// is made absolute against `base` here.
+pub fn find_jar_from(settings: &DebugSettings, home: &JavaDebugHome, base: &Path) -> Jar {
     let paths = (settings.adapters.get(JAVA))
         .and_then(|adapter| adapter.path.as_deref())
         .unwrap_or_default();
     for entry in paths {
         let path = match (entry.strip_prefix("~/"), &home.home) {
             (Some(rest), Some(home)) => home.join(rest),
-            _ => PathBuf::from(entry),
+            _ => base.join(entry),
         };
         if path.is_file() {
             return Jar::Found(path);
@@ -258,9 +269,15 @@ impl JavaJar {
 }
 
 /// Whether `config` debugs through jdtls: its adapter is the built-in
-/// `java`.
-pub(crate) fn is_java(config: &LaunchConfig) -> bool {
-    matches!(&config.adapter, AdapterRef::Named { name: Some(name), .. } if name == JAVA)
+/// `java`, not a host spec of that name with a transport of its own
+/// (`specs` are used as supplied).
+pub(crate) fn is_java(config: &LaunchConfig, specs: &[AdapterSpec]) -> bool {
+    let named =
+        matches!(&config.adapter, AdapterRef::Named { name: Some(name), .. } if name == JAVA);
+    named
+        && (specs.iter())
+            .filter(|spec| spec.name == JAVA)
+            .all(|spec| spec.transport == AdapterTransport::Port(JAVA_PORT))
 }
 
 /// The main classes in jdtls's answer to [`RESOLVE_MAIN_CLASS`].
@@ -276,6 +293,31 @@ pub(crate) fn main_classes(answer: &Value) -> Option<Vec<JavaMain>> {
         .collect()
 }
 
+/// Whether a configured `mainClass` is a source file's path, not a class
+/// name: it holds a path separator (a class name never does) and ends in
+/// `.java`.
+fn is_file_main(main_class: &str) -> bool {
+    main_class.ends_with(verbatim!(".java")) && main_class.contains(['/', '\\'])
+}
+
+/// The main class jdtls lists for the source file `file`, if it lists one.
+fn main_class_of_file(answer: &Value, file: &Path) -> Option<JavaMain> {
+    let found = answer.as_array()?.iter().find(|item| {
+        (item.get("filePath").and_then(Value::as_str))
+            .is_some_and(|listed| same_file(Path::new(listed), file))
+    })?;
+    let class = found.get("mainClass")?.as_str()?.to_owned();
+    let project = (found.get("projectName").and_then(Value::as_str))
+        .filter(|project| !project.is_empty())
+        .map(str::to_owned);
+    Some(JavaMain { class, project })
+}
+
+/// Whether two paths are one file: equal, or the same canonical file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((dunce::canonicalize(a), dunce::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// `[modulePaths, classPaths]` from jdtls's answer to
 /// [`RESOLVE_CLASSPATH`].
 fn classpath(answer: &Value) -> Option<(Value, Value)> {
@@ -289,29 +331,63 @@ fn classpath(answer: &Value) -> Option<(Value, Value)> {
     }
 }
 
-/// `args` as one string, as java-debug reads `args` and `vmArgs` and as
-/// vscode-java-debug joins them: by spaces, each holding a quote, a
-/// backslash before a quote, or white space in double quotes with its
-/// quotes and backslashes escaped.
+/// `args` as one string java-debug's parser reads back as the same
+/// arguments, for this platform's parser: by spaces, each argument that
+/// needs it (empty, or holding white space, a quote or a backslash) in
+/// double quotes.
 pub(crate) fn joined_args(args: &[String]) -> String {
+    joined_args_for(args, cfg!(windows))
+}
+
+/// [`joined_args`] for the `windows` parser (the MSVCRT rules) or the
+/// shell-like one (`DebugUtility.parseArguments` in java-debug).
+pub(crate) fn joined_args_for(args: &[String], windows: bool) -> String {
     let quoted = args.iter().map(|arg| {
-        if arg
-            .chars()
-            .any(|c| c == '"' || c == '\'' || c.is_whitespace())
-        {
-            let mut quoted = String::with_capacity(arg.len() + 2);
-            quoted.push('"');
+        let plain = if windows {
+            !arg.is_empty() && !arg.chars().any(|c| c == '"' || c.is_whitespace())
+        } else {
+            !arg.is_empty()
+                && !arg
+                    .chars()
+                    .any(|c| matches!(c, '"' | '\\' | '\'') || c.is_whitespace())
+        };
+        if plain {
+            return arg.clone();
+        }
+        let mut quoted = String::with_capacity(arg.len() + 2);
+        quoted.push('"');
+        if windows {
+            // Backslashes count only before a quote: doubled there, and
+            // before the closing one.
+            let mut backslashes = 0;
             for c in arg.chars() {
-                if matches!(c, '"' | '\'' | '\\') {
+                match c {
+                    '\\' => backslashes += 1,
+                    '"' => {
+                        quoted.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                        quoted.push('"');
+                        backslashes = 0;
+                    }
+                    c => {
+                        quoted.extend(std::iter::repeat_n('\\', backslashes));
+                        quoted.push(c);
+                        backslashes = 0;
+                    }
+                }
+            }
+            quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+        } else {
+            // In double quotes only `\\` and `"` are escaped; an
+            // apostrophe is itself.
+            for c in arg.chars() {
+                if matches!(c, '"' | '\\') {
                     quoted.push('\\');
                 }
                 quoted.push(c);
             }
-            quoted.push('"');
-            quoted
-        } else {
-            arg.clone()
         }
+        quoted.push('"');
+        quoted
     });
     quoted.collect::<Vec<_>>().join(" ")
 }
@@ -346,6 +422,15 @@ impl JavaStart {
     pub(crate) async fn run(self) -> Result<JavaLaunch, String> {
         let mut arguments = Map::new();
         let (class, project) = match self.main_class.clone() {
+            // A file (an imported Current File's `${file}`): the class
+            // jdtls lists for it.
+            Some(file) if is_file_main(&file) => {
+                let answer = (self.execute(RESOLVE_MAIN_CLASS, Vec::new())?.await)
+                    .map_err(|error| self.explain(error, RESOLVE_MAIN_CLASS, Step::MainClass))?;
+                let mains = main_class_of_file(&answer, Path::new(&file))
+                    .ok_or_else(|| tr!("workbench-debug-java-file-no-main", file = file))?;
+                (mains.class, self.project.clone().or(mains.project))
+            }
             Some(class) => (class, self.project.clone()),
             None => {
                 let answer = (self.execute(RESOLVE_MAIN_CLASS, Vec::new())?.await)

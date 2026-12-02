@@ -18,7 +18,9 @@ use std::{
 use fe_config::debug_settings::DebugSettings;
 use fe_dap::{
     AdapterSpec, AdapterTransport, Context as AdapterContext, EnvExpansion, HostOs, LogMode,
-    Registry, SessionOptions, StartRequest, Status, protocol::SourceBreakpoint, registry::JAVA,
+    Registry, SessionOptions, StartRequest, Status,
+    protocol::SourceBreakpoint,
+    registry::{JAVA, JAVA_PORT},
 };
 use fe_lsp::LoginPath;
 use kiln_l10n::{tr, verbatim};
@@ -178,8 +180,9 @@ pub(crate) fn session_options_with(
         .into());
     }
     let mut spec = adapter.spec;
+    // Only the built-in placeholder port: a host spec's is its own.
     if let Some(java) = &java
-        && let AdapterTransport::Port(_) = spec.transport
+        && spec.transport == AdapterTransport::Port(JAVA_PORT)
     {
         spec.transport = AdapterTransport::Port(java.port);
     }
@@ -243,11 +246,15 @@ pub(crate) fn session_options_with(
         commands.extend(spec.init_commands.iter().cloned().map(Value::String));
         arguments.insert("initCommands".into(), Value::Array(commands));
     }
-    if let Some(java) = java {
-        arguments.extend(java.arguments);
-    }
+    // The configuration's own adapter arguments, then what jdtls resolved:
+    // it gave paths only where the configuration gave none, and its main
+    // class is the configuration's resolved (a file's `${file}` is a path,
+    // not a class).
     if let Value::Object(adapter_args) = adapter_args {
         arguments.extend(adapter_args);
+    }
+    if let Some(java) = java {
+        arguments.extend(java.arguments);
     }
     if spec.name == JAVA
         && let Some(Value::Array(vm_args)) = arguments.get(verbatim!("vmArgs"))

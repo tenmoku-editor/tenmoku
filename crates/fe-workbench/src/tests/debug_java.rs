@@ -39,7 +39,8 @@ use crate::{
     TerminalPanel,
     debug_java::{
         Jar, JavaDebugHome, JavaLaunch, Place, RESOLVE_CLASSPATH, RESOLVE_MAIN_CLASS,
-        START_DEBUG_SESSION, find_jar, set_java_debug_home, well_known,
+        START_DEBUG_SESSION, find_jar, find_jar_from, is_java, joined_args_for,
+        set_java_debug_home, well_known,
     },
     debug_session::Debugger,
     debug_session::launch::{Resolve, session_options_with},
@@ -633,14 +634,15 @@ mainClass = "com.example.Tool"
     assert_eq!(started.adapter.name, JAVA);
     assert_eq!(started.adapter.transport, AdapterTransport::Port(40123));
     let arguments = &started.arguments;
-    // The configuration's own over jdtls's.
-    assert_eq!(arguments["mainClass"], "com.example.App");
+    // The configuration's own paths over jdtls's, which it gave only for a
+    // configuration with none; the class jdtls resolved from its own.
+    assert_eq!(arguments["mainClass"], "com.example.Resolved");
     assert_eq!(arguments["classPaths"], json!(["/c"]));
     assert_eq!(arguments["args"], "--port 8080 \"a b\"");
     assert_eq!(arguments["vmArgs"], "-Xmx1g \"-Dname=a b\"");
     let listed = options(listed, Some(jdtls));
     assert_eq!(listed.arguments["args"], "one \"two words\"");
-    assert_eq!(listed.arguments["mainClass"], "com.example.App");
+    assert_eq!(listed.arguments["mainClass"], "com.example.Resolved");
     // Without jdtls's answers, the port is still the placeholder.
     let unasked = options(config("From the file"), None);
     assert_eq!(unasked.adapter.transport, AdapterTransport::Port(JAVA_PORT));
@@ -909,5 +911,324 @@ classPaths = []
         "an obsolete stop opened its file"
     );
     workbench.update(&mut j.s.cx, |workbench, cx| workbench.debug_stop(cx));
+    j.s.draw();
+}
+
+/// java-debug's `DebugUtility.parseArguments` for macOS and Linux.
+fn parse_unix(args: &str) -> Vec<String> {
+    #[derive(PartialEq)]
+    enum State {
+        Default,
+        Arg,
+        Double,
+        Single,
+    }
+    let chars: Vec<char> = args.chars().collect();
+    let (mut result, mut buf, mut state) = (Vec::new(), String::new(), State::Default);
+    let mut i = 0;
+    while i < chars.len() {
+        let mut ch = chars[i];
+        if ch.is_whitespace() {
+            if state == State::Default {
+                i += 1;
+                continue;
+            } else if state == State::Arg {
+                state = State::Default;
+                result.push(std::mem::take(&mut buf));
+                i += 1;
+                continue;
+            }
+        }
+        match state {
+            State::Default | State::Arg => {
+                if ch == '"' {
+                    state = State::Double;
+                } else if ch == '\'' {
+                    state = State::Single;
+                } else if ch == '\\' && i + 1 < chars.len() {
+                    state = State::Arg;
+                    i += 1;
+                    buf.push(chars[i]);
+                } else {
+                    state = State::Arg;
+                    buf.push(ch);
+                }
+            }
+            State::Double => {
+                if ch == '"' {
+                    state = State::Arg;
+                } else if ch == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '\\' | '"') {
+                    i += 1;
+                    ch = chars[i];
+                    buf.push(ch);
+                } else {
+                    buf.push(ch);
+                }
+            }
+            State::Single => {
+                if ch == '\'' {
+                    state = State::Arg;
+                } else {
+                    buf.push(ch);
+                }
+            }
+        }
+        i += 1;
+    }
+    if !buf.is_empty() || state != State::Default {
+        result.push(buf);
+    }
+    result
+}
+
+/// java-debug's `DebugUtility.parseArguments` for Windows.
+fn parse_windows(args: &str) -> Vec<String> {
+    #[derive(PartialEq)]
+    enum State {
+        Default,
+        Arg,
+        Double,
+    }
+    let chars: Vec<char> = args.chars().collect();
+    let (mut result, mut buf, mut state) = (Vec::new(), String::new(), State::Default);
+    let mut backslashes = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            backslashes += 1;
+            i += 1;
+            continue;
+        } else if backslashes != 0 {
+            if ch == '"' {
+                while backslashes >= 2 {
+                    buf.push('\\');
+                    backslashes -= 2;
+                }
+                if backslashes == 1 {
+                    if state == State::Default {
+                        state = State::Arg;
+                    }
+                    buf.push('"');
+                    backslashes = 0;
+                    i += 1;
+                    continue;
+                }
+            } else {
+                if state == State::Default {
+                    state = State::Arg;
+                }
+                for _ in 0..backslashes {
+                    buf.push('\\');
+                }
+                backslashes = 0;
+            }
+        }
+        if ch.is_whitespace() {
+            if state == State::Default {
+                i += 1;
+                continue;
+            } else if state == State::Arg {
+                state = State::Default;
+                result.push(std::mem::take(&mut buf));
+                i += 1;
+                continue;
+            }
+        }
+        match state {
+            State::Default | State::Arg => {
+                if ch == '"' {
+                    state = State::Double;
+                } else {
+                    state = State::Arg;
+                    buf.push(ch);
+                }
+            }
+            State::Double => {
+                if ch == '"' {
+                    if i + 1 < chars.len() && chars[i + 1] == '"' {
+                        buf.push('"');
+                        i += 1;
+                    } else if buf.is_empty() {
+                        result.push("\"\"".to_owned());
+                        state = State::Default;
+                    } else {
+                        state = State::Arg;
+                    }
+                } else {
+                    buf.push(ch);
+                }
+            }
+        }
+        i += 1;
+    }
+    if !buf.is_empty() || state != State::Default {
+        result.push(buf);
+    }
+    result
+}
+
+#[test]
+fn args_and_vm_args_round_trip_through_java_debugs_parser() {
+    let strings =
+        |words: &[&str]| -> Vec<String> { words.iter().map(|w| (*w).to_owned()).collect() };
+    // Empty strings, backslashes, apostrophes and quotes.
+    let tricky = strings(&[
+        "-Dpattern=\\d+",
+        "it's",
+        "say \"hi\"",
+        "a b",
+        "tail\\",
+        "C:\\dir name\\",
+        "\\\"",
+        "'",
+        "x\"\"y",
+        "plain",
+    ]);
+    // The same encoding goes to `args` and `vmArgs`.
+    let mut unix = tricky.clone();
+    unix.push(String::new());
+    assert_eq!(parse_unix(&joined_args_for(&unix, false)), unix);
+    assert_eq!(parse_windows(&joined_args_for(&tricky, true)), tricky);
+    // Plain words stay as they are.
+    let plain = strings(&["--port", "8080", "-Xmx1g"]);
+    assert_eq!(joined_args_for(&plain, false), "--port 8080 -Xmx1g");
+    assert_eq!(joined_args_for(&plain, true), "--port 8080 -Xmx1g");
+}
+
+#[test]
+fn a_relative_configured_jar_is_found_against_the_discovery_folder_and_made_absolute() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(dir.path()).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let home = JavaDebugHome::default();
+    touch(&base.join("libs").join("direct.jar"));
+    touch(&base.join("dir").join(format!("{JAR}1.0.0.jar")));
+    touch(&base.join("dir").join(format!("{JAR}1.2.0.jar")));
+    // A direct file, then a folder, found from the discovery folder, not the
+    // one the server (or anyone else) runs in.
+    let found = |entry: &str, from: &Path| find_jar_from(&java_path(&[entry]), &home, from);
+    assert_eq!(
+        found("libs/direct.jar", &base),
+        Jar::Found(base.join("libs").join("direct.jar"))
+    );
+    assert_eq!(
+        found("dir", &base),
+        Jar::Found(base.join("dir").join(format!("{JAR}1.2.0.jar")))
+    );
+    assert!(matches!(
+        found("libs/direct.jar", elsewhere.path()),
+        Jar::NotFound { .. }
+    ));
+    for entry in ["libs/direct.jar", "dir"] {
+        let Jar::Found(jar) = found(entry, &base) else {
+            panic!("{entry} not found");
+        };
+        assert!(jar.is_absolute(), "{jar:?}");
+    }
+}
+
+fn java_config(adapter: &str) -> LaunchConfig {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    touch(&root.join(LAUNCH_FILE));
+    fs::write(
+        root.join(LAUNCH_FILE),
+        format!(
+            "[[launch]]\nname = \"App\"\nadapter = \"{adapter}\"\n[launch.adapter_args]\nmainClass = \"a.B\"\n"
+        ),
+    )
+    .unwrap();
+    let registry = crate::debug_session::launch::registry(
+        &[],
+        &DebugSettings::default(),
+        Some(Arc::new(LoginPath::new(PathBuf::new()))),
+    );
+    let project = launch_defs::Project::new(&Disk, root, &registry);
+    let (configs, _) = launch_defs::load(&project);
+    configs.into_iter().find(|c| c.name == "App").unwrap()
+}
+
+#[test]
+fn a_host_provided_java_adapter_is_used_as_supplied() {
+    let config = java_config("java");
+    let host = |transport| fe_dap::AdapterSpec {
+        transport,
+        ..fe_dap::AdapterSpec::new(JAVA, "custom")
+    };
+    // The built-in placeholder asks jdtls; a host spec with a port or a
+    // process of its own doesn't.
+    assert!(is_java(&config, &[]));
+    assert!(is_java(&config, &[host(AdapterTransport::Port(JAVA_PORT))]));
+    assert!(!is_java(&config, &[host(AdapterTransport::Port(4711))]));
+    assert!(!is_java(&config, &[host(AdapterTransport::Stdio)]));
+    assert!(!is_java(&java_config("other"), &[]));
+
+    // Started with a jdtls port anyway, its own port stays.
+    let root = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(root.path()).unwrap();
+    let resolve = |specs| Resolve {
+        config: config.clone(),
+        root: root.clone(),
+        values: Values {
+            workspace_folder: root.clone(),
+            active: None,
+            user_home: None,
+            env: BTreeMap::new(),
+        },
+        program: None,
+        specs,
+        login: Some(Arc::new(LoginPath::new(PathBuf::new()))),
+        settings: DebugSettings::default(),
+        breakpoints: BTreeMap::new(),
+    };
+    let jdtls = || JavaLaunch {
+        port: 40123,
+        arguments: Map::new(),
+    };
+    let own = session_options_with(
+        resolve(vec![host(AdapterTransport::Port(4711))]),
+        Some(jdtls()),
+    )
+    .unwrap();
+    assert_eq!(own.adapter.transport, AdapterTransport::Port(4711));
+}
+
+#[gpui::test]
+fn a_file_main_class_is_resolved_through_jdtls(cx: &mut TestAppContext) {
+    let java_debug = JavaDebug::listen();
+    let script = jdtls(&[
+        (RESOLVE_MAIN_CLASS, mains()),
+        (RESOLVE_CLASSPATH, json!([[], ["/c/classes"]])),
+        (START_DEBUG_SESSION, json!(java_debug.port)),
+    ]);
+    // What an imported Current File configuration holds once `${file}` is
+    // a path: here the path jdtls lists App under.
+    let launch = r#"
+[[launch]]
+name = "Current File"
+adapter = "java"
+
+[launch.adapter_args]
+mainClass = "/x/App.java"
+"#;
+    let mut j = java(cx, script, &[(LAUNCH_FILE, launch)], true);
+    j.start("Current File");
+    j.s.until("java-debug's launch", |_| {
+        java_debug
+            .connected()
+            .is_some_and(|fake| launched(&fake).is_some())
+    });
+    let arguments = launched(&java_debug.connected().unwrap()).unwrap();
+    // The class, not the path, goes to the classpath request and the launch.
+    assert_eq!(arguments["mainClass"], "com.example.App");
+    assert_eq!(arguments["projectName"], "demo");
+    let commands = j.commands();
+    let classpath = commands
+        .iter()
+        .find(|(command, _)| command == RESOLVE_CLASSPATH);
+    assert_eq!(classpath.unwrap().1, json!(["com.example.App", "demo"]));
+    let stop = j.workbench();
+    stop.update(&mut j.s.cx, |workbench, cx| workbench.debug_stop(cx));
     j.s.draw();
 }

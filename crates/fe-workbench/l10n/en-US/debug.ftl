@@ -230,6 +230,8 @@ workbench-debug-java-start-failed = jdtls couldn't start java-debug: { $error }
 # What jdtls answered wasn't what was asked for: $command is the command.
 workbench-debug-java-bad-answer = jdtls's answer to { $command } wasn't one Tenmoku can read.
 workbench-debug-java-no-main-class = jdtls found no main class to debug. Name one with mainClass.
+# $file is the source file named as mainClass.
+workbench-debug-java-file-no-main = jdtls lists no main class in { $file }. Name the class with mainClass.
 # $classes are the classes, joined by commas.
 workbench-debug-java-main-classes = jdtls found several main classes: { $classes }. Name one with mainClass.
 
