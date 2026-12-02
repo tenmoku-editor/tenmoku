@@ -72,3 +72,12 @@
 007200     END-EVALUATE
 007300     ADD WS-GROSS TO WS-TOTAL
 007400     DISPLAY WS-NAME (EMP-IX) " BAND " WS-BAND.                   PAYROLL1
+007500D    DISPLAY "GROSS " WS-GROSS " FOR " WS-NAME (EMP-IX).
+007600 SUMMARY-PARA
+007700* A paragraph name and its period may be on different lines.
+007800     .
+007900     IF WS-TOTAL IS GREATER
+008000* So may the words of a relational operator.
+008100         THAN 0
+008200         DISPLAY "PAID " WS-EDITED
+008300     END-IF.

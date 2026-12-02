@@ -1,0 +1,2318 @@
+Makes parser.c's 446 keyword tokens (MOVE, PIC, DIVISION, SECTION, ...)
+and the sequence and identification area tokens visible, so a highlight query
+can name them: hidden, a keyword can only be coloured through the node around
+it, and an area not at all. The two area tokens are renamed sequence_area and
+identification_area; keyword tokens keep their names (_MOVE). Only the
+symbol metadata and those two names change, not the parse tables: the same
+source parses the same way, with these tokens now in the tree as leaves. See
+docs/decisions/cobol-fixed-format-patches.md.
+
+Generated, never edited by hand, by the script in that decision record; from
+the repository root, after the build script has fetched the source:
+
+  sed -n '/^```python$/,/^```$/{//!p}' docs/decisions/cobol-fixed-format-patches.md |
+    python3 - target/grammar-src/cobol-550020ddf42ef9b718ad897868a9308d2afcda35 \
+    > extensions/grammars/cobol/parser-visible-tokens.patch
+
+diff --git a/src/parser.c b/src/parser.c
+--- a/src/parser.c
++++ b/src/parser.c
+@@ -1822,8 +1822,8 @@
+   [sym_OR_EQ] = "OR_EQ",
+   [sym_OR_NE] = "OR_NE",
+   [sym__WHITE_SPACES] = "_WHITE_SPACES",
+-  [sym__LINE_PREFIX_COMMENT] = "_LINE_PREFIX_COMMENT",
++  [sym__LINE_PREFIX_COMMENT] = "sequence_area",
+-  [sym__LINE_SUFFIX_COMMENT] = "_LINE_SUFFIX_COMMENT",
++  [sym__LINE_SUFFIX_COMMENT] = "identification_area",
+   [sym__LINE_COMMENT] = "_LINE_COMMENT",
+   [sym_comment_entry] = "comment_entry",
+   [sym__multiline_string] = "_multiline_string",
+@@ -3867,283 +3867,283 @@
+     .named = false,
+   },
+   [sym__WRITE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ACCEPT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ACCESS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ADD] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ADDRESS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ADVANCING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__AFTER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ALL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ALLOCATE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ALPHABET] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ALPHABETIC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ALPHABETIC_LOWER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ALPHABETIC_UPPER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ALPHANUMERIC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ALPHANUMERIC_EDITED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ALSO] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ALTER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ALTERNATE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__AND] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ANY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__APPLY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ARE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__AREA] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__AREAS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ARGUMENT_NUMBER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ARGUMENT_VALUE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__AS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ASCENDING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ASSIGN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__AT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__AUTO] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__AUTOMATIC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BACKGROUND_COLOR] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BASED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BEFORE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BELL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BINARY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BINARY_C_LONG] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BINARY_CHAR] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BINARY_DOUBLE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BINARY_LONG] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BINARY_SHORT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BLANK] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BLANK_LINE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BLANK_SCREEN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BLINK] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BLOCK] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BOTTOM] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__BYTE_LENGTH] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CALL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CANCEL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CH] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CHAINING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CHARACTER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CHARACTERS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CLASS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CLASS_NAME] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COPY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CLOSE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CLOSE_NOFEED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CODE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CODE_SET] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COLLATING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COLS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COLUMN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COLUMNS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMMA] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMMAND_LINE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMMA_DELIM] = {
+@@ -4151,503 +4151,503 @@
+     .named = true,
+   },
+   [sym__COMMIT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMMITMENT_CONTROL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMMON] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMP] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMPUTE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMP_1] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMP_2] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMP_3] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMP_4] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMP_5] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMP_X] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CONCATENATE_FUNC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CONFIGURATION] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CONSTANT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CONTAINS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CONTENT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CONTINUE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CONTROL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CONTROLS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CONTROL_FOOTING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CONTROL_HEADING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CONVERTING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CORE_INDEX] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CORRESPONDING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COUNT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CRT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CURRENCY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CURRENT_DATE_FUNC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CURSOR] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CYCLE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__CYL_OVERFLOW] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DATA] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DATE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DAY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DAY_OF_WEEK] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DEBUGGING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DECIMAL_POINT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DECLARATIVES] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DEFAULT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DELETE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DELIMITED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DELIMITER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DEPENDING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DESCENDING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DETAIL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DISK] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DISPLAY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DIVIDE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DIVISION] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DOWN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DUPLICATES] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DYNAMIC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EBCDIC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ELSE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_ACCEPT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_ADD] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_CALL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_COMPUTE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_DELETE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_DISPLAY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_DIVIDE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_EVALUATE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_FUNCTION] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_IF] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_MULTIPLY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_OF_PAGE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_PERFORM] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_PROGRAM] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_READ] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_RETURN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_REWRITE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_SEARCH] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_START] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_STRING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_SUBTRACT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_UNSTRING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__END_WRITE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ENTRY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ENVIRONMENT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ENVIRONMENT_NAME] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ENVIRONMENT_VALUE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EOL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EOP] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EOS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EQUAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EQUALS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ERASE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ERROR] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ESCAPE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EVALUATE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EVENT_STATUS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EXCEPTION] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EXCLUSIVE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EXIT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EXTEND] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__EXTERNAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FD] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FILE_CONTROL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FILE_ID] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FILLER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FINAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FIRST] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FOOTING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FOR] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FOREGROUND_COLOR] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FOREVER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FORMS_OVERLAY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FREE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FROM] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FULL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FUNCTION] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FUNCTION_ID] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FUNCTION_NAME] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__GE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__GENERATE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__GIVING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__GLOBAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__GO] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__GOBACK] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__GREATER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__GROUP] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__HEADING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__HIGHLIGHT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [anon_sym_high_DASHvalue] = {
+@@ -4723,131 +4723,131 @@
+     .named = false,
+   },
+   [sym__IDENTIFICATION] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__IF] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__IGNORE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__IGNORING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__IN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INDEX] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INDEXED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INDICATE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INITIALIZE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INITIALIZED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INITIATE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INPUT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INPUT_OUTPUT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INSPECT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INTO] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INTRINSIC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INVALID] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INVALID_KEY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__IS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__I_O] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__I_O_CONTROL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__JUST] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__JUSTIFIED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__KEY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LABEL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LAST] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LAST_DETAIL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LEADING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LEFT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LENGTH] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LESS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LEVEL_NUMBER_WORD] = {
+@@ -4859,55 +4859,55 @@
+     .named = true,
+   },
+   [sym__LIMIT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LIMITS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LINAGE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LINAGE_COUNTER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LINE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LINES] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LINKAGE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LOCALE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LOCALE_DT_FUNC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LOCAL_STORAGE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LOCK] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LOWER_CASE_FUNC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LOWLIGHT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [anon_sym_low_DASHvalue] = {
+@@ -4983,19 +4983,19 @@
+     .named = false,
+   },
+   [sym__MANUAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__MEMORY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__MERGE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__MINUS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__MNEMONIC_NAME] = {
+@@ -5003,259 +5003,259 @@
+     .named = true,
+   },
+   [sym__MODE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__MOVE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__MULTIPLE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__MULTIPLY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NATIONAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NATIONAL_EDITED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NATIVE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NEGATIVE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NEXT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NEXT_SENTENCE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NO] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NOMINAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NOT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NOT_END] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NOT_EXCEPTION] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NOT_INVALID_KEY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NOT_OVERFLOW] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NOT_SIZE_ERROR] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NUMBER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NUMBERS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NUMERIC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NUMERIC_EDITED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NUMVALC_FUNC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__OBJECT_COMPUTER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__OCCURS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__OF] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__OFF] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__OMITTED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ON] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ONLY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__OPEN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__OPTIONAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__OR] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ORDER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ORGANIZATION] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__OTHER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__OUTPUT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__OVERFLOW] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__OVERLINE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PACKED_DECIMAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PADDING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PAGE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PAGE_FOOTING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PAGE_HEADING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PARAGRAPH] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PERFORM] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PIC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PICTURE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PLUS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__POINTER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__POSITION] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__POSITIVE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PRESENT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PREVIOUS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PRINTER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PRINTING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PROCEDURE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PROCEDURES] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PROCEED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PROGRAM] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PROGRAM_ID] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PROGRAM_NAME] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PROGRAM_POINTER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__PROMPT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [anon_sym_quote] = {
+@@ -5283,179 +5283,179 @@
+     .named = false,
+   },
+   [sym__RANDOM] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RD] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__READ] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RECORD] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RECORDING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RECORDS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RECURSIVE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REDEFINES] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REEL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REFERENCE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RELATIVE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RELEASE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REMAINDER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REMOVAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RENAMES] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REPLACING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REPORT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REPORTING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REPORTS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REPORT_FOOTING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REPORT_HEADING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REPOSITORY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REQUIRED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RESERVE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RETURN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RETURNING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REVERSE_FUNC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REVERSE_VIDEO] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REWIND] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__REWRITE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RIGHT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ROLLBACK] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__ROUNDED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__RUN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SAME] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SCREEN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SCREEN_CONTROL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SCROLL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SD] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SEARCH] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SECTION] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SECURE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SEGMENT_LIMIT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SELECT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SEMI_COLON] = {
+@@ -5463,71 +5463,71 @@
+     .named = true,
+   },
+   [sym__SENTENCE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SEPARATE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SEQUENCE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SEQUENTIAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SET] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SHARING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SIGN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SIGNED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SIGNED_INT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SIGNED_LONG] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SIGNED_SHORT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SIZE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SIZE_ERROR] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SORT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SORT_MERGE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SOURCE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SOURCE_COMPUTER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [anon_sym_space] = {
+@@ -5555,119 +5555,119 @@
+     .named = false,
+   },
+   [sym__SPECIAL_NAMES] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__STANDARD] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__STANDARD_1] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__STANDARD_2] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__START] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__STATUS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__STOP] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__STRING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SUBSTITUTE_FUNC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SUBSTITUTE_CASE_FUNC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SUBTRACT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SUM] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SUPPRESS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SYMBOLIC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SYNC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SYNCHRONIZED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TALLYING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TAPE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TERMINATE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TEST] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__THAN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__THEN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__THRU] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TIME] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TIMES] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TO] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FALSE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__FILE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INITIAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [anon_sym_null] = {
+@@ -5683,159 +5683,159 @@
+     .named = false,
+   },
+   [sym__TRUE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TOP] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TRACKS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TRAILING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TRANSFORM] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TRIM_FUNCTION] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__TYPE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UNDERLINE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UNIT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UNLOCK] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UNSIGNED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UNSIGNED_INT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UNSIGNED_LONG] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UNSIGNED_SHORT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UNSTRING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UNTIL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UP] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UPDATE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UPON] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UPON_ARGUMENT_NUMBER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UPON_COMMAND_LINE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UPON_ENVIRONMENT_NAME] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UPON_ENVIRONMENT_VALUE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__UPPER_CASE_FUNC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__USAGE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__USE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__USING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__VALUE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__VALUES] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__VARYING] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__WAIT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__WHEN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__WHEN_COMPILED_FUNC] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__WHEN_OTHER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__WITH] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__WORDS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__WORKING_STORAGE] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__YYYYDDD] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__YYYYMMDD] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [anon_sym_zero] = {
+@@ -5875,39 +5875,39 @@
+     .named = false,
+   },
+   [sym__DATE_WRITTEN] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__DATE_COMPILED] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__SECURITY] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__INSTALLATION] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__AUTHOR] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__COMPUTATIONAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NOT_EQUAL] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NOT_LESS] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__NOT_GREATER] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym_NOT_OMITTED] = {
+@@ -5999,11 +5999,11 @@
+     .named = true,
+   },
+   [sym__LINE_PREFIX_COMMENT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LINE_SUFFIX_COMMENT] = {
+-    .visible = false,
++    .visible = true,
+     .named = true,
+   },
+   [sym__LINE_COMMENT] = {

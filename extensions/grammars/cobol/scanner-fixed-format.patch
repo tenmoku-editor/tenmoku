@@ -1,0 +1,155 @@
+Gives the fixed-format tokens the external scanner lexes their width: it
+consumed them with advance(lexer, true), as whitespace, so each was a
+zero-width token at its end and no query could colour it.
+
+- The sequence area (columns 1-6), comment lines (an indicator in column 7)
+  and the identification area (columns 73-80) are consumed as their tokens'
+  text. The sequence area stops at a line's end, so a line shorter than six
+  columns no longer runs into the next one.
+- `D` or `d` in column 7, a debugging line, is a comment line like `*` and
+  `/`: it's code only WITH DEBUGGING MODE, which the grammar doesn't model.
+  It used to parse as code.
+- A comment entry (the text after AUTHOR., DATE-WRITTEN. and so on) covers
+  its text, from the first non-blank character to the last one in column 72;
+  it stopped at column 71.
+- A literal continued onto another line is one token, from its opening quote
+  to its closing one, the continuation lines' areas and indicators in it; the
+  skips that dropped all but the last line's part are now advances.
+
+See docs/decisions/cobol-fixed-format-patches.md.
+
+diff --git a/src/scanner.c b/src/scanner.c
+index 6c1ae90..d8cd7f2 100644
+--- a/src/scanner.c
++++ b/src/scanner.c
+@@ -31,10 +31,21 @@ char* any_content_keyword[] = {
+     "procedure division",
+ };
+ 
++// Consumes the comment entry's text (columns 8-72), not as whitespace, and
++// marks its end after the last non-blank character, so the token covers it.
++static void consume_entry_char(TSLexer *lexer) {
++    bool blank = lexer->lookahead == ' ' || lexer->lookahead == '\t';
++    lexer->advance(lexer, false);
++    if(!blank) {
++        lexer->mark_end(lexer);
++    }
++}
++
+ static bool start_with_word( TSLexer *lexer, char *words[], int number_of_words) {
+     while(lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+         lexer->advance(lexer, true);
+     }
++    lexer->mark_end(lexer);
+ 
+     char *keyword_pointer[number_of_words];
+     bool continue_check[number_of_words];
+@@ -58,8 +69,8 @@ static bool start_with_word( TSLexer *lexer, char *words[], int number_of_words)
+         }
+ 
+         if(all_match_failed) {
+-            for(; lexer->get_column(lexer) < 71 && lexer->lookahead != '\n' && lexer->lookahead != 0;
+-            lexer->advance(lexer, true)) {
++            while(lexer->get_column(lexer) < 72 && lexer->lookahead != '\n' && lexer->lookahead != 0) {
++                consume_entry_char(lexer);
+             }
+             return false;
+         }
+@@ -82,7 +93,7 @@ static bool start_with_word( TSLexer *lexer, char *words[], int number_of_words)
+         }
+ 
+         // next character
+-        lexer->advance(lexer, true);
++        consume_entry_char(lexer);
+     }
+ 
+     return false;
+@@ -105,9 +116,11 @@ bool tree_sitter_COBOL_external_scanner_scan(void *payload, TSLexer *lexer,
+         }
+     }
+ 
+-    if(valid_symbols[LINE_PREFIX_COMMENT] && lexer->get_column(lexer) <= 5) {
+-        while(lexer->get_column(lexer) <= 5) {
+-            lexer->advance(lexer, true);
++    if(valid_symbols[LINE_PREFIX_COMMENT] && lexer->get_column(lexer) <= 5 &&
++       lexer->lookahead != '\n') {
++        // A line shorter than the sequence area ends it.
++        while(lexer->get_column(lexer) <= 5 && lexer->lookahead != '\n' && lexer->lookahead != 0) {
++            lexer->advance(lexer, false);
+         }
+         lexer->result_symbol = LINE_PREFIX_COMMENT;
+         lexer->mark_end(lexer);
+@@ -116,9 +129,12 @@ bool tree_sitter_COBOL_external_scanner_scan(void *payload, TSLexer *lexer,
+ 
+     if(valid_symbols[LINE_COMMENT]) {
+         if(lexer->get_column(lexer) == 6) {
+-            if(lexer->lookahead == '*' || lexer->lookahead == '/') {
++            // A debugging line (D) is a comment unless the program is
++            // compiled WITH DEBUGGING MODE.
++            if(lexer->lookahead == '*' || lexer->lookahead == '/' ||
++               lexer->lookahead == 'D' || lexer->lookahead == 'd') {
+                 while(lexer->lookahead != '\n' && lexer->lookahead != 0) {
+-                    lexer->advance(lexer, true);
++                    lexer->advance(lexer, false);
+                 }
+                 lexer->result_symbol = LINE_COMMENT;
+                 lexer->mark_end(lexer);
+@@ -134,7 +150,7 @@ bool tree_sitter_COBOL_external_scanner_scan(void *payload, TSLexer *lexer,
+     if(valid_symbols[LINE_SUFFIX_COMMENT]) {
+         if(lexer->get_column(lexer) >= 72) {
+             while(lexer->lookahead != '\n' && lexer->lookahead != 0) {
+-                lexer->advance(lexer, true);
++                lexer->advance(lexer, false);
+             }
+             lexer->result_symbol = LINE_SUFFIX_COMMENT;
+             lexer->mark_end(lexer);
+@@ -144,7 +160,6 @@ bool tree_sitter_COBOL_external_scanner_scan(void *payload, TSLexer *lexer,
+ 
+     if(valid_symbols[COMMENT_ENTRY]) {
+         if(!start_with_word(lexer, any_content_keyword, number_of_comment_entry_keywords)) {
+-            lexer->mark_end(lexer);
+             lexer->result_symbol = COMMENT_ENTRY;
+             return true;
+         } else {
+@@ -153,6 +168,8 @@ bool tree_sitter_COBOL_external_scanner_scan(void *payload, TSLexer *lexer,
+     }
+ 
+     if(valid_symbols[multiline_string]) {
++        // Nothing is skipped once the opening quote is read, so the token
++        // runs from it to the closing quote, over every continuation line.
+         while(true) {
+             if(lexer->lookahead != '"') {
+                 return false;
+@@ -168,27 +185,27 @@ bool tree_sitter_COBOL_external_scanner_scan(void *payload, TSLexer *lexer,
+                 return true;
+             }
+             while(lexer->lookahead != 0 && lexer->lookahead != '\n') {
+-                lexer->advance(lexer, true);
++                lexer->advance(lexer, false);
+             }
+             if(lexer->lookahead == 0) {
+                 return false;
+             }
+-            lexer->advance(lexer, true);
++            lexer->advance(lexer, false);
+             int i;
+             for(i=0; i<=5; ++i) {
+                 if(lexer->lookahead == 0 || lexer->lookahead == '\n') {
+                     return false;
+                 }
+-                lexer->advance(lexer, true);
++                lexer->advance(lexer, false);
+             }
+ 
+             if(lexer->lookahead != '-') {
+                 return false;
+             }
+ 
+-            lexer->advance(lexer, true);
++            lexer->advance(lexer, false);
+             while(lexer->lookahead == ' ' && lexer->get_column(lexer) < 72) {
+-                lexer->advance(lexer, true);
++                lexer->advance(lexer, false);
+             }
+         }
+     }
