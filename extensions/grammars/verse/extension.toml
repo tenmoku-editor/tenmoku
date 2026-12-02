@@ -1,0 +1,18 @@
+id = "tenmoku.grammar_verse"
+name = "Verse syntax"
+version = "0.1.0"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "verse"
+wasm = "tree-sitter-verse.wasm"
+extensions = ["verse"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+earlier_patterns_win = false
+license = "MIT"
+line_comment = "#"
+block_comment = ["<#", "#>"]
