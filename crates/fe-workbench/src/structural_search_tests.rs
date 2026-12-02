@@ -667,7 +667,8 @@ fn down_moves_down_a_soft_wrapped_last_line_before_the_results(cx: &mut TestAppC
     );
 }
 
-#[cfg(unix)]
+// APFS refuses names that aren't UTF-8 (EILSEQ), so this runs on the other Unixes.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[gpui::test]
 fn a_dirty_buffer_whose_path_is_not_utf8_is_matched_from_memory(cx: &mut TestAppContext) {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};

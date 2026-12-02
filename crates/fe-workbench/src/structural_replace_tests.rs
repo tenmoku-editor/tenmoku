@@ -683,7 +683,8 @@ fn the_replacer_parses_the_text_it_is_given() {
     assert_eq!(replacer.edits("fn b() {}"), []);
 }
 
-#[cfg(unix)]
+// APFS refuses names that aren't UTF-8 (EILSEQ), so this runs on the other Unixes.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[gpui::test]
 fn a_dirty_file_no_glob_can_name_takes_none_of_the_scans_limit(cx: &mut TestAppContext) {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
