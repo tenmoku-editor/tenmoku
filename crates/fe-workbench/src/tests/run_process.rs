@@ -149,9 +149,44 @@ async fn start(
     runs: &Entity<Runs>,
     cx: &mut TestAppContext,
 ) -> Result<Entity<RunProcess>, Refused> {
+    start_on(local(), spec, sink, runs, cx).await
+}
+
+async fn start_on(
+    host: Arc<dyn fe_host::ProcessHost>,
+    spec: RunSpec,
+    sink: &Recorder,
+    runs: &Entity<Runs>,
+    cx: &mut TestAppContext,
+) -> Result<Entity<RunProcess>, Refused> {
     let (sink, runs) = (sink.clone(), runs.clone());
-    cx.update(|cx| RunProcess::start(spec, sink, runs, local(), cx))
+    cx.update(|cx| RunProcess::start(spec, sink, runs, host, cx))
         .await
+}
+
+/// A local host whose spawn stalls, as one on a slow filesystem does, until
+/// `open` is set.
+struct Stalled {
+    entered: Arc<AtomicBool>,
+    open: Arc<AtomicBool>,
+}
+
+impl fe_host::ProcessHost for Stalled {
+    fn spawn(&self, spec: fe_host::ProcSpec) -> std::io::Result<fe_host::ProcessIo> {
+        self.entered.store(true, Ordering::SeqCst);
+        while !self.open.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        local().spawn(spec)
+    }
+
+    fn which(&self, program: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+        local().which(program)
+    }
+
+    fn login_path(&self) -> Option<OsString> {
+        local().login_path()
+    }
 }
 
 /// Runs the app until `done`, which real threads bring about, for up to 30 s.
@@ -738,4 +773,77 @@ async fn a_cancelled_run_has_no_end(cx: &mut TestAppContext) {
     assert_eq!(wait_to_end(&process, cx), RunEnd::Cancelled);
     cx.run_until_parked();
     assert!(!sink.ended.load(Ordering::SeqCst));
+}
+
+/// A program that stalls as it starts doesn't hold up cancelling or
+/// dropping its run: the main thread never waits for the start.
+#[gpui::test]
+async fn cancel_and_drop_return_while_the_program_is_starting(cx: &mut TestAppContext) {
+    let (runs, dir) = setup(cx);
+    trust(dir.path(), true, cx);
+    for drop_it in [false, true] {
+        let (entered, open) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let host = Arc::new(Stalled {
+            entered: entered.clone(),
+            open: open.clone(),
+        });
+        let process = start_on(
+            host,
+            sh("sleep 30", dir.path()),
+            &Recorder::new(),
+            &runs,
+            cx,
+        )
+        .await
+        .unwrap();
+        wait_until(cx, "the start to stall", |_| entered.load(Ordering::SeqCst));
+        let id = process.read_with(cx, |process, _| process.run());
+        let began = Instant::now();
+        if drop_it {
+            drop(process);
+            cx.update(|_| {});
+        } else {
+            process.update(cx, |process, cx| process.cancel(cx));
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "cancelling waited for the start"
+        );
+        let status = runs.read_with(cx, |runs, _| runs.get(id).unwrap().status);
+        assert_eq!(status, RunStatus::Cancelled);
+        open.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// A reader that can't start is a run that failed, its program stopped,
+/// never one that passed on output nobody read.
+#[gpui::test]
+async fn a_reader_that_cant_start_fails_the_run(cx: &mut TestAppContext) {
+    let (runs, dir) = setup(cx);
+    trust(dir.path(), true, cx);
+    // The stopper's thread, the runner's, then the stdout reader and the
+    // stderr reader.
+    for allowed in [2, 3] {
+        let sink = Recorder::new();
+        THREADS_LEFT.with(|left| left.set(Some(allowed)));
+        let process = start(sh("echo $$; sleep 30", dir.path()), &sink, &runs, cx)
+            .await
+            .unwrap();
+        THREADS_LEFT.with(|left| left.set(None));
+        let failed = RunEnd::Failed { code: None };
+        assert_eq!(wait_to_end(&process, cx), failed, "{allowed}");
+        assert_eq!(
+            run_of(&process, &runs, cx).status,
+            RunStatus::Failed { code: None }
+        );
+        let lines = kept(&process, cx);
+        assert!(
+            lines.iter().any(|(stream, _)| *stream == Stream::Stderr),
+            "no diagnostic: {lines:?}"
+        );
+    }
 }

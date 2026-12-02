@@ -49,6 +49,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError, TryRecvError},
     },
     thread,
@@ -266,8 +267,6 @@ enum Message {
 struct State {
     /// The tree's signals, while its program isn't reaped.
     tree: Option<Arc<dyn ProcessKill>>,
-    /// Nothing starts once this is set, and what's started is stopped.
-    cancelled: bool,
     /// The program ended by itself, and was reaped, or never started: there's
     /// nothing to stop.
     finished: bool,
@@ -279,6 +278,10 @@ struct State {
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
+    /// Nothing starts once this is set, and what's started is stopped. Not
+    /// in [`State`], whose lock the runner holds while the program starts,
+    /// which can stall: the main thread cancels without waiting for it.
+    cancelled: AtomicBool,
     changed: Condvar,
 }
 
@@ -294,12 +297,14 @@ impl Shared {
     }
 
     fn cancelled(&self) -> bool {
-        self.state().cancelled
+        self.cancelled.load(Ordering::SeqCst)
     }
 
-    /// Stops the program, or keeps it from starting.
+    /// Stops the program, or keeps it from starting. Never waits for the
+    /// lock: the stopper's thread, which does, wakes within [`POLL`] at
+    /// worst, as a notify may come between its look and its wait.
     fn cancel(&self) {
-        self.state().cancelled = true;
+        self.cancelled.store(true, Ordering::SeqCst);
         self.changed.notify_all();
     }
 
@@ -310,15 +315,17 @@ impl Shared {
     }
 
     /// As the app quits: `SIGTERM` now, as the stopper's thread may not get
-    /// the chance, and nothing starts after this.
+    /// the chance, and nothing starts after this. If the program is
+    /// starting, and so the lock is held, the stopper's thread signals it
+    /// once it has: the main thread doesn't wait.
     fn quit(&self) {
-        let mut state = self.state();
-        state.cancelled = true;
-        if let Some(tree) = &state.tree {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(state) = self.state.try_lock()
+            && let Some(tree) = &state.tree
+        {
             // Not reaped while it's here and the lock is held.
             tree.terminate();
         }
-        drop(state);
         self.changed.notify_all();
     }
 }
@@ -327,8 +334,9 @@ impl Shared {
 /// and `SIGKILL` [`GRACE`] later, whatever the other threads are doing.
 fn stop_when_cancelled(shared: &Shared) {
     let mut state = shared.state();
-    while !state.cancelled && !state.finished {
-        state = shared.wait(state);
+    while !shared.cancelled() && !state.finished {
+        state = (shared.changed.wait_timeout(state, POLL))
+            .map_or_else(|poison| poison.into_inner().0, |(state, _)| state);
     }
     if !state.finished
         && let Some(tree) = &state.tree
@@ -361,6 +369,15 @@ fn spawn_thread(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Re
     {
         return Err(std::io::ErrorKind::OutOfMemory.into());
     }
+    #[cfg(test)]
+    let work = {
+        // The threads it starts count against the same budget.
+        let left = THREADS_LEFT.with(|left| left.get());
+        move || {
+            THREADS_LEFT.with(|cell| cell.set(left));
+            work()
+        }
+    };
     thread::Builder::new().name(name.into()).spawn(work)?;
     Ok(())
 }
@@ -607,7 +624,7 @@ fn run_to_end(
     let started = Instant::now();
     let spawned = {
         let mut state = shared.state();
-        if state.cancelled {
+        if shared.cancelled() {
             None
         } else {
             let spawned = host.spawn(proc_spec);
@@ -646,13 +663,29 @@ fn run_to_end(
     };
     let tree = &mut io.exited;
     let (lines, read) = mpsc::sync_channel(LINES_IN_FLIGHT);
-    read_lines(io.stdout.take(), Stream::Stdout, started, lines.clone());
-    read_lines(io.stderr.take(), Stream::Stderr, started, lines);
+    let mut reader_error = read_lines(io.stdout.take(), Stream::Stdout, started, lines.clone())
+        .and_then(|()| read_lines(io.stderr.take(), Stream::Stderr, started, lines))
+        .err();
     let mut pending: Vec<OutputLine> = Vec::new();
     let mut pending_size = 0;
     let mut delivered: Option<Instant> = None;
     let mut read_all = false;
     let stopped = loop {
+        if let Some(error) = reader_error.take() {
+            // Output nobody reads can't be parsed, so it can't have passed.
+            let program = spec.program.to_string_lossy().into_owned();
+            let error = error.to_string();
+            let said = tr!(
+                "workbench-workbench-filter-cant-run",
+                program = program,
+                error = error
+            );
+            shared.cancel();
+            if !send(Message::CantRun(said.into())) {
+                break RunEnd::Cancelled;
+            }
+            break RunEnd::Failed { code: None };
+        }
         if shared.cancelled() {
             break RunEnd::Cancelled;
         }
@@ -727,7 +760,7 @@ fn run_to_end(
                 }
             }
             let mut state = shared.state();
-            if state.cancelled {
+            if shared.cancelled() {
                 // The stopper has the tree: it may have members left.
                 break RunEnd::Cancelled;
             }
@@ -802,15 +835,16 @@ fn deliver(lines: Vec<OutputLine>, sink: &mut dyn LineSink) -> Message {
 }
 
 /// Reads `pipe`'s lines on a thread of its own, each to `lines` with when it
-/// was read, until the pipe closes or nobody's listening.
+/// was read, until the pipe closes or nobody's listening: an error if the
+/// thread couldn't start, and the pipe, dropped, is unread.
 fn read_lines(
     pipe: Option<impl Read + Send + 'static>,
     stream: Stream,
     started: Instant,
     lines: mpsc::SyncSender<OutputLine>,
-) {
+) -> std::io::Result<()> {
     let Some(pipe) = pipe else {
-        return;
+        return Ok(());
     };
     let read = move || {
         let mut reader = BufReader::new(pipe);
@@ -846,12 +880,9 @@ fn read_lines(
             }
         }
     };
-    let spawned = thread::Builder::new()
-        .name(verbatim!("run output").into())
-        .spawn(read);
-    if let Err(error) = spawned {
+    spawn_thread(verbatim!("run output"), read).inspect_err(|error| {
         log::warn!("couldn't read a run's {stream:?}: {error}");
-    }
+    })
 }
 
 /// This machine's login shell, as fe-lsp's [`fe_lsp::LoginPath`] has it:
