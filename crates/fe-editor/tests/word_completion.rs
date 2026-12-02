@@ -10,7 +10,7 @@ use fe_editor::{
     completion::{CompletionItem, CompletionList, CompletionSession},
     word_completion::{
         BufferWords, MAX_WORDS, OtherWords, SCAN_BYTES, WORD_GROUP, merge_words, word_at,
-        word_items,
+        word_items, word_start_before,
     },
 };
 
@@ -237,4 +237,18 @@ fn the_word_at_a_caret_reads_a_bounded_stretch_of_a_long_row() {
     let cut = word_at(&run, SCAN_BYTES / 2);
     assert!(cut.len() < 1000, "{cut:?}");
     assert!(cut.contains(&(SCAN_BYTES / 2)));
+}
+
+#[test]
+fn a_session_on_a_huge_row_finds_the_typed_word_without_reading_the_row() {
+    // A short word at the end of a row of many megabytes of spaces.
+    let text = format!("{}al", " ".repeat(8 << 20));
+    let buffer = Buffer::new(&text);
+    let snapshot = buffer.snapshot();
+    let caret = text.len();
+    let session = CompletionSession::new(snapshot, caret, CompletionList::default());
+    assert_eq!(session.word(), "al");
+    let long = Text::new(&"a".repeat(1 << 20));
+    let start = word_start_before(&long, long.len());
+    assert!(long.len() - start < 4096, "a run is cut, not read whole");
 }

@@ -480,12 +480,7 @@ fn char_before(text: &Text, at: usize) -> Option<char> {
 /// The start of the identifier (letters, digits and `_`) that ends at
 /// `offset`.
 fn word_start(text: &Text, offset: usize) -> usize {
-    let row_start = text.row_start(text.offset_to_point(offset).row);
-    let before = text.slice_to_string(row_start..offset);
-    let start = (before.char_indices().rev())
-        .take_while(|&(_, c)| CharClass::of(c) == CharClass::Word)
-        .last();
-    start.map_or(offset, |(ix, _)| row_start + ix)
+    crate::word_completion::word_start_before(text, offset)
 }
 
 fn clip(text: &Text, range: Range<usize>) -> Range<usize> {

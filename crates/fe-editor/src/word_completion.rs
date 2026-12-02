@@ -187,19 +187,27 @@ pub fn char_before(text: &Text, at: usize) -> Option<char> {
 /// if there's none.
 pub fn word_at(text: &Text, offset: usize) -> Range<usize> {
     let offset = text.clip_offset(offset, Bias::Left);
-    let start = text.clip_offset(offset.saturating_sub(WORD_BYTES), Bias::Left);
+    let start = word_start_before(text, offset);
     let end = text.clip_offset((offset + WORD_BYTES).min(text.len()), Bias::Right);
-    let before = text.slice_to_string(start..offset);
     let after = text.slice_to_string(offset..end);
-    let back: usize = (before.chars().rev())
-        .take_while(|&c| is_word_char(c))
-        .map(char::len_utf8)
-        .sum();
     let ahead: usize = (after.chars())
         .take_while(|&c| is_word_char(c))
         .map(char::len_utf8)
         .sum();
-    offset - back..offset + ahead
+    start..offset + ahead
+}
+
+/// The start of the run of word chars that ends at `offset` (a char
+/// boundary of `text`), reading no more than [`WORD_BYTES`] before it
+/// however long the row: never a copy of the row.
+pub fn word_start_before(text: &Text, offset: usize) -> usize {
+    let start = text.clip_offset(offset.saturating_sub(WORD_BYTES), Bias::Left);
+    let before = text.slice_to_string(start..offset);
+    let back: usize = (before.chars().rev())
+        .take_while(|&c| is_word_char(c))
+        .map(char::len_utf8)
+        .sum();
+    offset - back
 }
 
 /// Another open buffer's words, for [`word_items`].
