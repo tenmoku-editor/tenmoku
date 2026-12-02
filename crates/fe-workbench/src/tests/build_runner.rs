@@ -399,3 +399,72 @@ fn an_untrusted_root_refuses(cx: &mut TestAppContext) {
     assert_eq!(run.status, RunStatus::Failed { code: Some(101) });
     assert_eq!(project.args(), [BUILD]);
 }
+
+#[gpui::test]
+fn a_path_through_dot_dot_is_the_open_file(cx: &mut TestAppContext) {
+    let mut project = trusted(cx);
+    let title = project.title();
+    fs::write(project.bin.path().join("dotdot"), "").unwrap();
+    project.run("runs.build");
+    project.finished();
+    // Grouped under the file the editor has open, not `src/../src/lib.rs`.
+    let both = vec![file("src/lib.rs", 2), unused_x(&title), mismatched(&title)];
+    project.wait_until("the build's problems", |project| project.problems() == both);
+}
+
+#[gpui::test]
+fn a_build_refused_says_so_in_its_own_words(cx: &mut TestAppContext) {
+    let mut project = trusted(cx);
+    let editor = (project.workbench)
+        .read_with(project.cx, |workbench, cx| {
+            workbench.active_editor(cx).cloned()
+        })
+        .expect("an editor shows");
+    // A file that can't be saved: its path is a folder.
+    let lib = project.dir.path().join("src/lib.rs");
+    editor.update(project.cx, |view, _| view.model_mut().insert("// One.\n"));
+    fs::remove_file(&lib).unwrap();
+    fs::create_dir(&lib).unwrap();
+    draw(project.cx);
+    project.run("runs.build");
+    project.wait_until("the toast", |project| {
+        project.toasts().contains(&(
+            Level::Warning,
+            tr!("workbench-build-runs-not-saved").to_string(),
+        ))
+    });
+    assert_eq!(project.runs(), []);
+    assert_eq!(project.args(), Vec::<String>::new());
+}
+
+#[gpui::test]
+fn a_build_with_no_folder_says_so_in_its_own_words(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = open(
+        cx,
+        Launch {
+            root: None,
+            file: None,
+        },
+    );
+    cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
+    draw(cx);
+    cx.update(|window, cx| {
+        let context = ContextStack::new().with(ContextFrame::new("workbench"));
+        let run = RunCommand(Invocation::of("runs.build").unwrap().context(context));
+        window.dispatch_action(Box::new(run), cx)
+    });
+    draw(cx);
+    let layer = workbench.read_with(cx, |workbench, _| workbench.toasts().clone());
+    let shown: Vec<_> = layer.read_with(cx, |layer, _| {
+        (layer.queue().shown().iter())
+            .map(|entry| (entry.toast.level, entry.toast.message.clone()))
+            .collect()
+    });
+    assert_eq!(
+        shown,
+        [(
+            Level::Info,
+            tr!("workbench-build-runs-no-folder").to_string()
+        )]
+    );
+}

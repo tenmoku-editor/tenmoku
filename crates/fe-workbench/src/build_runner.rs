@@ -65,9 +65,9 @@ use crate::{
     run_process::{LineSink, RunProcess, RunSpec, RunUpdate, Stream},
     runs::{RunEnd, RunId, RunKind, RunSummary, RunsEvent},
     task_commands::{Files, project_files},
-    task_problems::MAX_PROBLEMS,
+    task_problems::{MAX_PROBLEMS, normalize},
     task_run::untrusted_message,
-    test_commands::{no_folder, on_workbench},
+    test_commands::on_workbench,
     workbench::toast::{self, Toast},
 };
 
@@ -101,7 +101,7 @@ fn lock<T>(shared: &Arc<Mutex<T>>) -> MutexGuard<'_, T> {
 
 /// What `runs.build` says in a folder with no `Cargo.toml` in or above it.
 pub(crate) fn no_cargo_project() -> String {
-    tr!("workbench-build-runs-no-cargo").into()
+    tr!("workbench-build-runs-no-cargo").to_string()
 }
 
 /// A build to run.
@@ -371,19 +371,23 @@ impl LineSink for BuildSink {
 }
 
 /// `message`'s file: as it's named if that's absolute, else in the first of
-/// `dirs` that has it, else in the first of them.
+/// `dirs` that has it, else in the first of them; without `.` and `..`.
 fn message_path(file: &str, dirs: &[PathBuf]) -> PathBuf {
     let file = Path::new(file);
-    if file.is_absolute() {
-        return file.to_owned();
-    }
-    (dirs.iter())
-        .map(|dir| dir.join(file))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| {
-            dirs.first()
-                .map_or_else(|| file.to_owned(), |dir| dir.join(file))
-        })
+    let path = if file.is_absolute() {
+        file.to_owned()
+    } else {
+        (dirs.iter())
+            .map(|dir| dir.join(file))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| {
+                dirs.first()
+                    .map_or_else(|| file.to_owned(), |dir| dir.join(file))
+            })
+    };
+    // `src/../shared.rs`, as rustc names a `#[path]` module, is `shared.rs`,
+    // as the editors and task tabs' problems have it.
+    normalize(&path)
 }
 
 /// What the Problems panel says of `message`: its first line's text, with
@@ -586,13 +590,33 @@ fn prune(key: EntityId, runs: &Entity<crate::runs::Runs>, cx: &mut App) {
 }
 
 impl Workbench {
+    /// Whether every file the window edits is saved; if not, says the build
+    /// won't run. As [`Workbench::all_saved`], with the build's words.
+    fn build_saved(&self, cx: &mut Context<Self>) -> bool {
+        let unsaved = self.file_editors(cx).into_iter().any(|editor| {
+            let view = editor.read(cx);
+            let model = view.model();
+            model.path().is_some() && !view.is_read_only() && model.is_dirty()
+        });
+        if unsaved {
+            toast::show(
+                cx,
+                Toast::warning(tr!("workbench-build-runs-not-saved").to_string()),
+            );
+        }
+        !unsaved
+    }
+
     /// `runs.build`: saves the window's files, works out the build off the
     /// main thread, and starts it if the root is still the one it was for.
     /// A root that isn't trusted is refused with a toast offering to trust
     /// it.
     fn start_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root().map(Path::to_owned) else {
-            return toast::show(cx, Toast::info(no_folder()));
+            return toast::show(
+                cx,
+                Toast::info(tr!("workbench-build-runs-no-folder").to_string()),
+            );
         };
         if !self.root_trusted() {
             let trust = fe_command::CommandId::parse("workbench.trust_folder")
@@ -607,7 +631,7 @@ impl Workbench {
         cx.spawn_in(window, async move |workbench, cx| {
             saving.await;
             let saved = workbench.update(cx, |workbench, cx| {
-                workbench.root() == Some(root.as_path()) && workbench.all_saved(cx)
+                workbench.root() == Some(root.as_path()) && workbench.build_saved(cx)
             });
             if !saved.unwrap_or(false) {
                 return;

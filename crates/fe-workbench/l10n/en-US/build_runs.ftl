@@ -15,6 +15,11 @@ workbench-build-runs-title = Build: { $folder }
 # Runs: Build Project in a folder with no Cargo.toml in it or above it.
 workbench-build-runs-no-cargo = No Cargo.toml in or above the folder to build
 
+# Runs: Build Project with no folder open.
+workbench-build-runs-no-folder = Open a folder to build it
+# Runs: Build Project when a file couldn't be saved: a build uses what's on disk.
+workbench-build-runs-not-saved = Save your changes to build the project
+
 ## A build run's detail in the Runs window (build_timeline_view.rs)
 
 # The switch between the crate waterfall and the build's output, as a

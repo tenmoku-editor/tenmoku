@@ -11,6 +11,8 @@
 #
 # - `gate`: it waits after `ryu`'s artifact for a file `go` there, so a test
 #   can see the counts mid-run.
+# - `dotdot`: its diagnostics name `src/../src/lib.rs`, as rustc does a
+#   `#[path]` module.
 # - `fixed`: the error is gone: `p` builds, with its warning.
 
 bin=$(dirname "$0")
@@ -24,6 +26,15 @@ wait_for_go() {
     fi
 }
 
+# The diagnostics rustc renders, their file as `dotdot` has it.
+emit() {
+    if [ -e "$bin/dotdot" ]; then
+        sed 's#--> src/lib.rs#--> src/../src/lib.rs#'
+    else
+        cat
+    fi
+}
+
 registry='registry+https://github.com/rust-lang/crates.io-index'
 # Its folder as Windows writes it, there (see fake_cargo_shim.rs).
 here=${FAKE_CARGO_PWD:-$(pwd)}
@@ -33,7 +44,7 @@ echo '   Compiling ryu v1.0.18' >&2
 printf '%s\n' '{"reason":"compiler-artifact","package_id":"'"$registry"'#ryu@1.0.18","manifest_path":"/cargo/registry/src/ryu-1.0.18/Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"ryu","src_path":"/cargo/registry/src/ryu-1.0.18/src/lib.rs","edition":"2018","doc":true,"doctest":true,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":false},"features":[],"filenames":["/p/target/debug/deps/libryu-0123456789abcdef.rlib"],"executable":null,"fresh":false}'
 wait_for_go
 echo "   Compiling p v0.1.0 ($here)" >&2
-cat >&2 <<'EOF'
+emit >&2 <<'EOF'
 warning: unused variable: `x`
  --> src/lib.rs:2:9
   |
@@ -50,7 +61,7 @@ if [ -e "$bin/fixed" ]; then
     printf '%s\n' '{"reason":"build-finished","success":true}'
     exit 0
 fi
-cat >&2 <<'EOF'
+emit >&2 <<'EOF'
 error[E0308]: mismatched types
  --> src/lib.rs:6:5
   |
