@@ -49,3 +49,37 @@ and `pub(crate) use tests_support::*;` (:2071) is an unused import on Windows,
 because their only callers are Unix-only tests. Gate them to match their callers
 (e.g. `#[cfg(all(test, unix))]`), with no `#[allow(dead_code)]`. notebook.rs is
 added to the scope for this.
+
+## Implementation notes
+
+- Gated with the callers' `cfg`: `link_of`, `settle_file_window`, `open_file`,
+  `folder_window_above`, `open_in`, `set_remote_root`, `active_path` and the
+  `Path` import (`unix`); `connect_remote`, `RemotePill::{said, link,
+  menu_items}` with the `said` field, and notebook.rs's `kernel_*`,
+  `any_kernel` and `tests_support` (`all(test, unix)`). No Unix behaviour
+  change from the gates, and no `allow(dead_code)`.
+- Pending scope: a local Windows cross-clippy (`--target
+  x86_64-pc-windows-msvc --keep-going`, C compiler, archiver and rc stubbed)
+  leaves one error, `crates/fastedit/tests/location_handoff.rs:36` `SAID`
+  unused. `#[cfg(unix)]` on it makes the whole workspace clean (tried, then
+  reverted).
+- T2064 F6 fixed: one task polls `gone` before the opening work
+  (`opens::serve`). Regression:
+  `tests::a_request_cancelled_before_it_is_served_opens_nothing`, which fails
+  on the old two-task code. It sits in `tests/mod.rs` because
+  `tests/remote_open_shim.rs` is out of scope, and reuses
+  `tests/remote_window.rs`'s `Served`, `app`, `window_on` and `draw`.
+- T2064 F4 not consolidated, the shared homes being out of scope; for the lead
+  to file as a follow-up (line numbers as the review gave them):
+  - argument parsing: `tenmoku-server/src/shim.rs:546`, `:571` against
+    `fastedit/src/cli.rs:260`, `:288`
+  - wait and window lifecycle: `fe-workbench/src/remote_window.rs:1169`,
+    `:1374` against `fastedit/src/wait.rs:99`, `fastedit/src/ipc.rs:1075`
+  - session and PTY fixtures: `fe-workbench/src/tests/remote_open_shim.rs:137`,
+    `tenmoku-server/tests/open_shim.rs:61`,
+    `tenmoku-server/src/pty_tests.rs:41` against
+    `fe-workbench/src/tests/remote_window.rs:177`,
+    `tenmoku-server/tests/pty_service.rs:84`. The F6 test's bare mux pair
+    belongs in that consolidation too (like `fe-remote-client`'s
+    `remote/open.rs` test `connected`).
+- C1 (draft PR from a `ci/*` branch) is still to do, after the scope widens.
