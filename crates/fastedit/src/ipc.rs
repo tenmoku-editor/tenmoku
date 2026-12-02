@@ -732,7 +732,7 @@ pub(crate) enum Start {
 /// both); it serves if nothing else does, and otherwise runs as it always has.
 ///
 /// First, this being the process that was launched, its stderr is told which
-/// of the request's remote locations can't be opened ([`cli::report_remote`]):
+/// of the request's `ssh://` targets aren't locations ([`cli::report_remote`]):
 /// a detached server's and a running instance's aren't the terminal's.
 pub(crate) fn start(
     request: &Request,
@@ -742,7 +742,8 @@ pub(crate) fn start(
     start_telling(request, how, detach, &mut io::stderr())
 }
 
-/// [`start`], telling `stderr` of the remote locations. Not the detached
+/// [`start`], telling `stderr` of the `ssh://` targets that aren't
+/// locations. Not the detached
 /// server of a `--wait` launch, whose parent told it.
 pub(crate) fn start_telling(
     request: &Request,
@@ -962,8 +963,10 @@ pub(crate) fn launch_first_request(
 /// whichever read is quickest. With `new_window`, a window opens on the first
 /// folder or the first file's folder, as a launch would, with the files in it.
 /// Otherwise each goes by [`route_document`]; there, `new_window` is what opens
-/// a window on a folder. A remote location opens nowhere yet: the app says so,
-/// and a request of nothing else opens no window. The app is activated.
+/// a window on a folder. A remote location opens in a window of its own
+/// ([`fe_workbench::open_remote`]), and `ssh://` text that isn't one says so
+/// in the app; a request of nothing else opens no other window. The app is
+/// activated.
 pub(crate) fn route(
     request: Request,
     cx: &mut App,
@@ -971,11 +974,16 @@ pub(crate) fn route(
 ) -> Task<()> {
     let (remote, local): (Vec<_>, Vec<_>) =
         (request.targets.into_iter()).partition(Target::is_remote);
-    for target in &remote {
-        cant_open_remote(target, cx);
+    let had_remote = !remote.is_empty();
+    for target in remote {
+        match target.remote() {
+            Some(Ok(location)) => fe_workbench::open_remote(location, cx),
+            _ => cant_open_remote(&target, cx),
+        }
     }
-    // Nothing to open: no window for it either.
-    if !remote.is_empty() && local.is_empty() {
+    // Nothing else to open: no window for it either.
+    if had_remote && local.is_empty() {
+        cx.activate(true);
         return Task::ready(());
     }
     let targets = (local.into_iter())
@@ -1013,8 +1021,8 @@ pub(crate) fn route(
     })
 }
 
-/// Says in the app, as a failed open does, that the remote `target` can't be
-/// opened; its launch said so on stderr ([`cli::report_remote`]).
+/// Says in the app, as a failed open does, that the `ssh://` `target` isn't a
+/// location; its launch said so on stderr ([`cli::report_remote`]).
 fn cant_open_remote(target: &Target, cx: &mut App) {
     let text = target.path.display().to_string();
     let error = target.remote_error().unwrap_or_default();

@@ -4,7 +4,8 @@
 //!
 //! - **Left**, after the traffic lights: back and forward (`nav.back`,
 //!   `nav.forward`), each off while the navigation history has nowhere to
-//!   go; then the project widget, a folder icon, the root folder's name (a
+//!   go; in a remote window, the remote pill, its host and where its
+//!   connection is ([`crate::remote_pill`]); then the project widget, a folder icon, the root folder's name (a
 //!   remote one's with its host, `app — neon`, as Open Recent shows it) and
 //!   a muted chevron,
 //!   which opens Open Recent (`workbench.open_recent`); and beside it, no
@@ -31,7 +32,7 @@ use fe_command::Source;
 use fe_host::ProjectLocation;
 use fe_ui::{Button, Icon, IconButton, Tooltip};
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Empty, Global, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Bounds, Empty, Entity, Global, InteractiveElement as _,
     IntoElement as _, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
     Styled as _, WeakEntity, Window, WindowId, canvas, div, px,
 };
@@ -41,6 +42,7 @@ use kiln_shell::{TitleBarItems, TitleBarSlot};
 use crate::{
     Workbench,
     pane_toolbar::{self, NavButtons},
+    remote_pill::RemotePill,
     workbench::recent_picker::remote_label,
 };
 
@@ -160,9 +162,25 @@ pub(crate) fn location_name(location: Option<&ProjectLocation>) -> SharedString 
     }
 }
 
+/// What names a window and its project ▾: its remote `location`'s
+/// [`location_name`], `app — neon`, else its local `root`'s [`name`].
+pub(crate) fn window_name(location: Option<&ProjectLocation>, root: Option<&Path>) -> SharedString {
+    match location {
+        Some(remote) if remote.is_remote() => location_name(Some(remote)),
+        _ => name(root),
+    }
+}
+
 /// The bar's items for `workbench`, which read its state each time the bar
 /// draws.
 pub(crate) fn items(workbench: WeakEntity<Workbench>) -> TitleBarItems {
+    let pill = {
+        let workbench = workbench.clone();
+        move |cx: &App| {
+            let id = workbench.upgrade()?.entity_id();
+            crate::remote_window::pill_entity(id, cx)
+        }
+    };
     let state = move |cx: &App| {
         let workbench = workbench.upgrade()?;
         let workbench = workbench.read(cx);
@@ -174,7 +192,7 @@ pub(crate) fn items(workbench: WeakEntity<Workbench>) -> TitleBarItems {
     let left: TitleBarSlot = Rc::new({
         let state = state.clone();
         move |_, cx| match state(cx) {
-            Some(state) => left(&state, cx),
+            Some(state) => left_with(&state, pill(cx), cx),
             None => Empty.into_any_element(),
         }
     });
@@ -188,8 +206,16 @@ pub(crate) fn items(workbench: WeakEntity<Workbench>) -> TitleBarItems {
     }
 }
 
-/// Back, forward, the project widget and the branch widget.
+/// Back, forward, the project widget and the branch widget: a local
+/// window's [`left_with`].
+#[cfg_attr(not(test), allow(dead_code))]
 fn left(state: &State, cx: &App) -> AnyElement {
+    left_with(state, None, cx)
+}
+
+/// Back, forward, a remote window's `pill`, the project widget and the
+/// branch widget.
+fn left_with(state: &State, pill: Option<Entity<RemotePill>>, cx: &App) -> AnyElement {
     #[cfg(test)]
     DRAWN.with_borrow_mut(Vec::clear);
     let nav = div()
@@ -213,6 +239,11 @@ fn left(state: &State, cx: &App) -> AnyElement {
             !state.nav.forward,
             cx,
         ));
+    #[cfg(test)]
+    if let Some(pill) = &pill {
+        let name = pill.read(cx).name(cx);
+        DRAWN.with_borrow_mut(|drawn| drawn.push((crate::remote_pill::PILL_ID, name)));
+    }
     let project = widget(
         "title-project",
         (Icon::Folder, "title-project-icon"),
@@ -310,6 +341,7 @@ fn left(state: &State, cx: &App) -> AnyElement {
                 .min_w_0()
                 .items_center()
                 .gap(GAP)
+                .children(pill)
                 .child(project)
                 .children(branch)
                 .children(chip(state.working, cx)),

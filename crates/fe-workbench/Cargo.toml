@@ -30,6 +30,11 @@ fe-editor.workspace = true
 # Files too large to read open in a read-only view.
 fe-fileview.workspace = true
 fe-host.workspace = true
+# Remote windows (remote_window.rs): the connect, over ssh or a test's
+# link, and the RemoteHost a window on a host works through; the
+# handshake's location and build.
+fe-remote-client.workspace = true
+fe-remote-proto.workspace = true
 # The bundled fonts, registered with the text system at init.
 fe-fonts = { path = "../fe-fonts" }
 fe-git.workspace = true
@@ -134,6 +139,8 @@ gpui_platform = { workspace = true, features = ["test-support"] }
 # The screenshots example's harness: settling, comparison and goldens.
 kiln-platform = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+# A remote window's tests serve their session in process (tests/remote_window.rs).
+tenmoku-server.workspace = true
 # The bundled fonts' glyph advances, to tell a bundled face from a fallback.
 ttf-parser = "0.25"
 # The first-party plugins' tests install from a signed index fixture

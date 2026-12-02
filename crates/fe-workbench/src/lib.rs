@@ -122,6 +122,8 @@ mod quickfix;
 mod quickfix_commands;
 mod quickfix_fill;
 mod references_panel;
+mod remote_pill;
+mod remote_window;
 mod run_consent;
 pub mod run_process;
 mod run_widget_debug;
@@ -219,6 +221,11 @@ pub use plugin_prompt::{
 pub use project_panel::{PANEL_WIDTH, PanelEvent, ProjectPanel};
 pub use quick_open::QuickOpen;
 pub use references_panel::ReferencesPanel;
+pub use remote_pill::{Pill, PillAction, PillState};
+pub use remote_window::{
+    Dial, Dialer, attach_remote, open_remote, pill_state_of, remote_hosts, remote_wait_refusal,
+    root_path, set_dialer, set_remote_window_opener, show_remote_state, ssh_dialer,
+};
 pub use search_panel::SearchPanel;
 pub use setup_launch::{SetupLaunch, begin_setup, offer_setup, offer_whats_new};
 pub use status_bar::{StatusBar, StatusItem, StatusSide};

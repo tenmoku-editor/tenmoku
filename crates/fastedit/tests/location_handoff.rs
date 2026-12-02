@@ -1,9 +1,10 @@
 //! Remote folders' `ssh://` locations through a launch: parsed by the
 //! command line as they are, handed to the running instance like a path,
-//! and reopened from the last quit without looking for the folder; with no
-//! remote host support yet, each launch says on stderr that it can't open
-//! one: the real binary's too, handing over and launched cold from a
-//! terminal (docs/decisions/j8wvgszah0-remote-development.md § 6).
+//! and reopened from the last quit without looking for the folder, each
+//! opening in a window on its host, which the launch leaves to
+//! `fe_workbench::open_remote`; only `ssh://` text that isn't a location is
+//! said on stderr: the real binary's too, handing over and launched cold
+//! from a terminal (docs/decisions/j8wvgszah0-remote-development.md § 6).
 
 #[allow(dead_code)]
 #[path = "../src/cli.rs"]
@@ -31,9 +32,8 @@ use kiln::{command::Value, core::layout::LayoutStore};
 
 const NEON_APP: &str = "ssh://neon/home/me/src/app";
 
-/// What a launch says of a remote folder it can't open.
-const UNSUPPORTED: &str =
-    "tenmoku: ssh://neon/home/me/src/app: remote folders aren't supported yet\n";
+/// What a launch would say of the location if it couldn't open it.
+const SAID: &str = "tenmoku: ssh://neon/home/me/src/app";
 
 fn neon_app() -> ProjectLocation {
     ProjectLocation::parse(NEON_APP).unwrap()
@@ -71,7 +71,7 @@ fn an_ssh_argument_is_a_remote_target_as_given() {
 }
 
 #[test]
-fn a_launch_plan_leaves_a_remote_folder_out() {
+fn a_launch_plan_leaves_a_remote_folder_to_its_own_window() {
     let dir = tempfile::tempdir().unwrap();
     let local = dir.path().to_owned();
     let launch = cli(vec![
@@ -82,6 +82,11 @@ fn a_launch_plan_leaves_a_remote_folder_out() {
             col: None,
         },
     ]);
+    assert_eq!(
+        launch.remote_locations(),
+        [neon_app()],
+        "the location opens on its host"
+    );
     let plan = launch.plan();
     assert_eq!(plan.root, Some(local), "the local folder is the root");
     assert!(plan.files.is_empty(), "the location is no file");
@@ -166,43 +171,32 @@ fn a_remote_window_reopens_without_looking_for_its_folder() {
 }
 
 /// The windows the app opens on a launch with no argument, as main.rs gets
-/// them: the entry point, then the step that reports the remote ones.
-fn opened(layouts: &Path, stderr: &mut Vec<u8>) -> Vec<reopen::LaunchWindow> {
+/// them: the entry point, then the step that keeps those it can open.
+fn opened(layouts: &Path) -> Vec<reopen::LaunchWindow> {
     let windows = reopen::launch_windows_in(Some(layouts.to_owned()), None, true);
-    reopen::openable_reporting(windows, stderr)
+    reopen::openable(windows)
 }
 
 #[test]
-fn the_app_says_on_stderr_it_cant_reopen_a_remote_window() {
+fn the_app_reopens_a_remote_window_beside_a_local_one() {
     let dir = tempfile::tempdir().unwrap();
     let layouts = dir.path().join("layouts");
     let local = dunce::canonicalize(dir.path()).unwrap().join("a");
     fs::create_dir(&local).unwrap();
     last_quit(&layouts, Some(&local));
-    let mut stderr = Vec::new();
-    let windows = reopen::launch_windows_in(Some(layouts.clone()), None, true);
-    assert!(
-        windows.iter().any(|(root, ..)| *root == Some(neon_app())),
-        "the entry point carries the remote root"
-    );
-    let windows = reopen::openable_reporting(windows, &mut stderr);
-    assert_eq!(String::from_utf8(stderr).unwrap(), UNSUPPORTED);
-    let roots: Vec<_> = windows.iter().map(|(root, ..)| root.clone()).collect();
-    assert_eq!(
-        roots,
-        [Some(ProjectLocation::Local(local))],
-        "the local window reopens"
-    );
-    drop(windows);
-
-    // The remote window's entry is kept, as a gone folder's is.
-    let remote = LayoutStore::new(&layouts, Path::new(NEON_APP));
-    let kept: Value = serde_json::from_slice(&fs::read(remote.file()).unwrap()).unwrap();
-    assert_eq!(kept["windows"][0]["id"].as_u64(), Some(1), "kept");
+    let windows = opened(&layouts);
+    let mut roots: Vec<_> = windows.iter().map(|(root, ..)| root.clone()).collect();
+    roots.sort_by_key(|root| root.as_ref().map(ProjectLocation::text));
+    let mut expected = vec![Some(neon_app()), Some(ProjectLocation::Local(local))];
+    expected.sort_by_key(|root| root.as_ref().map(ProjectLocation::text));
+    assert_eq!(roots, expected, "both reopen");
+    let remote = windows.iter().find(|(root, ..)| *root == Some(neon_app()));
+    let id = remote.and_then(|(_, _, entry)| entry.as_ref()?["id"].as_u64());
+    assert_eq!(id, Some(1), "with its saved window");
 }
 
 #[test]
-fn remote_windows_do_not_displace_local_ones_from_the_restore_limit() {
+fn remote_windows_count_toward_the_restore_limit() {
     let dir = tempfile::tempdir().unwrap();
     let layouts = dir.path().join("layouts");
     let base = dunce::canonicalize(dir.path()).unwrap();
@@ -222,28 +216,25 @@ fn remote_windows_do_not_displace_local_ones_from_the_restore_limit() {
         &remote,
         json_entry(1, 900, 7, Path::new("/home/me/src/app/main.rs")),
     );
-    let mut stderr = Vec::new();
-    let windows = reopen::launch_windows_in(Some(layouts), None, true);
-    assert!(windows.iter().any(|(root, ..)| *root == Some(neon_app())));
-    let windows = reopen::openable_reporting(windows, &mut stderr);
-    assert_eq!(String::from_utf8(stderr).unwrap(), UNSUPPORTED);
-    assert_eq!(windows.len(), limit, "the local windows fill the limit");
+    let windows = opened(&layouts);
+    assert_eq!(windows.len(), limit, "the limit holds");
     assert!(
-        windows
-            .iter()
-            .all(|(root, ..)| matches!(root, Some(ProjectLocation::Local(_))))
+        windows.iter().any(|(root, ..)| *root == Some(neon_app())),
+        "the newest, remote, is among them"
     );
 }
 
 #[test]
-fn a_launch_with_only_a_remote_window_to_reopen_opens_one_with_no_folder() {
+fn a_launch_with_only_a_remote_window_to_reopen_reopens_it() {
     let dir = tempfile::tempdir().unwrap();
     let layouts = dir.path().join("layouts");
     last_quit(&layouts, None);
-    let mut stderr = Vec::new();
-    let windows = opened(&layouts, &mut stderr);
-    assert_eq!(String::from_utf8(stderr).unwrap(), UNSUPPORTED);
-    assert!(matches!(&windows[..], [(None, Some(_), None)]));
+    let windows = opened(&layouts);
+    let [(Some(root), Some(_), Some(entry))] = &windows[..] else {
+        panic!("one window, with its layout and entry: {}", windows.len());
+    };
+    assert_eq!(*root, neon_app());
+    assert_eq!(entry["id"].as_u64(), Some(1));
 }
 
 #[cfg(unix)]
@@ -252,7 +243,7 @@ mod handoff {
     //! the running instance's, in a live app.
 
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         process::{Command, Stdio},
         rc::Rc,
     };
@@ -310,6 +301,20 @@ mod handoff {
         window
     }
 
+    /// Records the remote locations the app is asked to open windows on,
+    /// opening none.
+    fn remote_opener(cx: &mut TestAppContext) -> Rc<RefCell<Vec<ProjectLocation>>> {
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let recorded = asked.clone();
+        cx.update(|cx| {
+            fe_workbench::set_remote_window_opener(cx, move |location, _| {
+                recorded.borrow_mut().push(location);
+                None
+            })
+        });
+        asked
+    }
+
     /// Routes `request` as the host does, counting the windows it opens.
     fn route(request: Request, cx: &mut TestAppContext) -> usize {
         let opened = Rc::new(Cell::new(0));
@@ -326,7 +331,7 @@ mod handoff {
     }
 
     #[test]
-    fn a_launch_says_on_stderr_it_cant_open_a_remote_folder() {
+    fn a_launch_says_nothing_on_stderr_of_a_remote_folder() {
         // `tenmoku ssh://…` from a terminal, with no instance running: it
         // detaches, and says so before it does.
         let base = tempfile::tempdir().unwrap();
@@ -346,15 +351,16 @@ mod handoff {
         let start = ipc::start_telling(&request, &how, detach, &mut stderr);
         assert!(matches!(start, Start::Exit), "it detached");
         assert!(detached.get());
-        assert_eq!(String::from_utf8(stderr).unwrap(), UNSUPPORTED);
+        assert_eq!(String::from_utf8(stderr).unwrap(), "");
     }
 
     #[gpui::test]
-    fn a_handed_off_remote_folder_opens_nothing(cx: &mut TestAppContext) {
+    fn a_handed_off_remote_folder_opens_a_window_on_its_host(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let base = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
         let window = app(cx, &root);
+        let asked = remote_opener(cx);
         let empty = Request {
             targets: vec![],
             new_window: false,
@@ -387,16 +393,21 @@ mod handoff {
         let output = client.wait_with_output().unwrap();
         assert!(output.status.success(), "{output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(UNSUPPORTED), "the launch says so: {stderr}");
-        assert_eq!(opened, 0, "no window opens");
+        assert!(
+            !stderr.contains(SAID),
+            "the launch says nothing of it: {stderr}"
+        );
+        assert_eq!(*asked.borrow(), [neon_app()], "a window on its host");
+        assert_eq!(opened, 0, "no local window opens");
         assert_eq!(tabs(window, cx), tabs_before, "no tab opens");
     }
 
     #[gpui::test]
-    fn a_remote_only_new_window_handoff_opens_no_window(cx: &mut TestAppContext) {
+    fn a_remote_only_new_window_handoff_opens_only_the_remote_window(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
         let window = app(cx, &root);
+        let asked = remote_opener(cx);
         let tabs_before = tabs(window, cx);
         let request = Request {
             targets: vec![remote_target(NEON_APP)],
@@ -404,7 +415,8 @@ mod handoff {
             wait: false,
             cwd: root.clone(),
         };
-        assert_eq!(route(request, cx), 0, "no window opens");
+        assert_eq!(route(request, cx), 0, "no local window opens");
+        assert_eq!(*asked.borrow(), [neon_app()], "a window on its host");
         assert_eq!(tabs(window, cx), tabs_before, "no tab opens");
     }
 }
@@ -443,7 +455,7 @@ mod cold_launch {
     }
 
     #[test]
-    fn a_terminal_launch_says_on_its_stderr_it_cant_open_a_remote_folder() {
+    fn a_terminal_launch_says_nothing_on_its_stderr_of_a_remote_folder() {
         let dir = tempfile::tempdir().unwrap();
         let sub = |name: &str| {
             let path = dir.path().join(name);
@@ -471,6 +483,23 @@ mod cold_launch {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(String::from_utf8_lossy(&output.stderr), UNSUPPORTED);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains(SAID), "nothing of the location: {stderr}");
     }
+}
+
+/// `--wait` on a remote location: its tab's close can't be waited on until
+/// a remote file opens in a tab of its own (T2260), so the launch refuses,
+/// saying why, before handing anything over.
+#[test]
+fn wait_on_a_remote_location_is_refused_saying_why() {
+    let error = cli::parse(vec!["--wait".into(), NEON_APP.into()]).unwrap_err();
+    assert_eq!(error, cli::CliError::WaitOnRemote(NEON_APP.into()));
+    assert_eq!(error.exit_code(), 2);
+    assert_eq!(
+        error.text(),
+        format!(
+            "tenmoku: --wait can't wait on a remote location yet: {NEON_APP}. Open it without --wait.\n"
+        )
+    );
 }

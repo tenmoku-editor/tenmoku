@@ -92,7 +92,7 @@ impl Workbench {
     pub(crate) fn title_bar_state(&self) -> title_bar::State {
         title_bar::State {
             nav: self.nav,
-            project: title_bar::name(self.root.as_deref()),
+            project: title_bar::window_name(self.location.as_ref(), self.root.as_deref()),
             branch: self.title_branch.clone(),
             tracking: self.title_upstream.clone(),
             // Read from the lanes as the bar draws ([`title_bar::items`]).
@@ -126,7 +126,7 @@ impl Workbench {
     /// The name the title bar reads.
     #[cfg(test)]
     pub(crate) fn title_bar_name(&self) -> gpui::SharedString {
-        title_bar::name(self.root.as_deref())
+        title_bar::window_name(self.location.as_ref(), self.root.as_deref())
     }
 
     pub fn status_bar_visible(&self) -> bool {

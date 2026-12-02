@@ -754,8 +754,10 @@ impl Workbench {
                 cx,
             )
         });
-        // A file's folder is only the root it opens in, not one opened.
-        if let Some(root) = launch_root.clone().filter(|_| as_folder) {
+        // A file's folder is only the root it opens in, not one opened. A
+        // remote root is the host's path, recorded as its location when the
+        // window joins its host ([`crate::attach_remote`]).
+        if let Some(root) = launch_root.clone().filter(|_| as_folder && !remote) {
             recent_picker::record(root, true, cx);
         }
         let nav_state = Nav::new(launch_root.clone(), cx);
@@ -791,7 +793,10 @@ impl Workbench {
             shell.set_title_bar(false, cx);
             shell.set_menu_bar(None, cx);
             shell.set_window_frame(false, cx);
-            shell.set_title(title_bar::name(launch_root.as_deref()), cx);
+            shell.set_title(
+                title_bar::window_name(location.as_ref(), launch_root.as_deref()),
+                cx,
+            );
             shell.set_dock(sidebar, Some(dock.clone().into()), cx);
             shell.set_dock(DockPosition::Bottom, Some(terminal_dock.clone().into()), cx);
             shell.set_status_bar(Some(status_bar.clone().into()), cx);
@@ -1309,7 +1314,7 @@ impl Render for Workbench {
         if self.todos.is_active() {
             cx.defer_in(window, |workbench, _, cx| workbench.sync_todo_comments(cx));
         }
-        let name = title_bar::name(self.root.as_deref());
+        let name = title_bar::window_name(self.location.as_ref(), self.root.as_deref());
         self.shell.update(cx, |shell, cx| {
             // Not from its cache in a frame that gave it another editor: a
             // notification during a draw doesn't reach this frame's cache,

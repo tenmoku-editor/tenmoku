@@ -24,6 +24,65 @@ workbench-chrome-agents-working = { $count ->
 workbench-chrome-go-to-file = Go to File
 workbench-chrome-settings = Settings
 
+## The remote pill (remote_pill.rs), in a remote window's title bar
+
+# What the pill reads while connected with forwarded ports. $host is the
+# host as typed, $count the ports.
+workbench-remote-pill-ports = { $host } · { $count }
+# The tooltip in each state. $host is the host as typed.
+workbench-remote-tip-connecting = Connecting to { $host }…
+workbench-remote-tip-installing = Installing tenmoku-server…
+workbench-remote-tip-installing-percent = Installing tenmoku-server… { $percent }%
+workbench-remote-tip-connected = Connected to { $host }
+# The connected tooltip, $text, with the heartbeat's round trip.
+workbench-remote-tip-rtt = { $text } · { $ms } ms
+# The connected tooltip, $text, with the forwarded ports.
+workbench-remote-tip-ports = { $text } · { $count ->
+    [one] { $count } forwarded port
+   *[other] { $count } forwarded ports
+}
+workbench-remote-tip-reconnecting = Lost connection to { $host }. Reconnecting (attempt { $attempt }, next in { $seconds } s).
+workbench-remote-tip-disconnected = Disconnected from { $host }. Your edits are kept.
+workbench-remote-tip-sign-in = { $host } is waiting for you to sign in.
+# The pill's accessible name in each state.
+workbench-remote-name-connecting = Remote: { $host }, connecting
+workbench-remote-name-installing = Remote: { $host }, installing the server
+workbench-remote-name-installing-percent = Remote: { $host }, installing the server, { $percent } percent
+workbench-remote-name-connected = Remote: { $host }, connected
+# The connected name, $text, with the round trip.
+workbench-remote-name-rtt = { $text }, { $ms } milliseconds
+workbench-remote-name-ports = { $text }, { $count ->
+    [one] { $count } forwarded port
+   *[other] { $count } forwarded ports
+}
+workbench-remote-name-reconnecting = Remote: { $host }, reconnecting
+workbench-remote-name-disconnected = Remote: { $host }, disconnected
+workbench-remote-name-sign-in = Remote: { $host }, waiting for sign-in
+# The pill's click menu: its accessible name and items.
+workbench-remote-menu = Remote Connection
+workbench-remote-menu-cancel = Cancel
+workbench-remote-menu-show-log = Show Log
+workbench-remote-menu-disconnect = Disconnect
+workbench-remote-menu-forwarded-ports = Forwarded Ports ({ $count })
+workbench-remote-menu-close-window = Close Remote Window
+workbench-remote-menu-reconnect-now = Reconnect Now
+workbench-remote-menu-reconnect = Reconnect
+workbench-remote-menu-sign-in = Sign In
+
+## Remote windows (remote_window.rs)
+
+# The notice when a connect fails; its detail says why. $host as typed.
+workbench-remote-cant-connect = Couldn't connect to { $host }
+# Why a remote folder can't be opened on this platform.
+workbench-remote-unsupported = Remote folders need macOS or Linux.
+# Why a remote folder can't be opened: nothing opens windows (tests).
+workbench-remote-no-opener = Nothing here opens a window on a remote folder.
+# `tenmoku --wait` given a remote location, which it can't wait on until a
+# remote file's tab is its own (T2260). $target as typed: ssh://neon/src/app.
+workbench-remote-wait = --wait can't wait on a remote location yet: { $target }. Open it without --wait.
+# Show Log's tab title. $host as typed.
+workbench-remote-log-title = Connection Log: { $host }
+
 ## The terminal (workbench_chrome.rs)
 
 workbench-chrome-terminal-name-placeholder = Terminal name…

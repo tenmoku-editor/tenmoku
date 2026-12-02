@@ -15,6 +15,8 @@ use std::{
 
 use ignore::gitignore::Gitignore;
 
+use fe_host::{FileKind, FsHost};
+
 use crate::{
     FsChange,
     listing::{self, Access, Entry, EntryKind, Identity, Listed, Listing, Lost, Point, Rules},
@@ -194,28 +196,150 @@ pub struct FileTree {
     pub(crate) open_peak: usize,
 }
 
+/// "… is not a directory", for a root that isn't one.
+fn not_a_directory(root: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotADirectory,
+        tr!(
+            "project-io-not-directory",
+            path = root.display().to_string()
+        )
+        .to_string(),
+    )
+}
+
+/// Whether names on `host` match regardless of case in `root`, a canonical
+/// directory. A root this machine has too, the same file, is asked of
+/// this machine's file system, as [`FileTree::open`] asks it
+/// ([`local_ignores_case`]). Elsewhere it's probed in the root's own file
+/// system: whether its first entry whose name has a letter is found again,
+/// the same entry, under that name with its letters' case swapped. Not,
+/// where no entry's name has a letter.
+pub(crate) fn host_ignores_case(root: &Path, host: &dyn FsHost) -> bool {
+    let there = host.stat(root).ok().flatten();
+    if let (Ok(here), Some(there)) = (fs::metadata(root), &there)
+        && same_file(&here, there)
+    {
+        return local_ignores_case(root).unwrap_or(false);
+    }
+    let Ok(entries) = host.list_dir(root) else {
+        return false;
+    };
+    let Some((name, swapped)) = (entries.iter()).find_map(|entry| {
+        let name = entry.name.to_str()?;
+        Some((name, swap_case(name)?))
+    }) else {
+        return false;
+    };
+    let (Ok(Some(found)), Ok(Some(again))) =
+        (host.stat(&root.join(name)), host.stat(&root.join(swapped)))
+    else {
+        return false;
+    };
+    same_stat(&found, &again)
+}
+
+/// Whether `here`, this machine's, is the file `there` is.
+fn same_file(here: &fs::Metadata, there: &fe_host::Stat) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        (here.dev(), here.ino()) == (there.stamp.dev, there.stamp.ino)
+    }
+    #[cfg(not(unix))]
+    {
+        // Only this machine's host opens a tree here.
+        let _ = (here, there);
+        true
+    }
+}
+
+/// Whether two stats are of the same entry.
+fn same_stat(found: &fe_host::Stat, again: &fe_host::Stat) -> bool {
+    #[cfg(unix)]
+    {
+        (found.stamp.dev, found.stamp.ino) == (again.stamp.dev, again.stamp.ino)
+    }
+    #[cfg(not(unix))]
+    {
+        found.kind == again.kind
+    }
+}
+
+/// Whether this machine's file system matches names regardless of case in
+/// `root`, a canonical directory, as it says itself.
+fn local_ignores_case(root: &Path) -> io::Result<bool> {
+    Ok(listing::open_dirs(root, Access::Search)
+        .map_err(|unreached| unreached.err)?
+        .last()
+        .is_some_and(listing::ignores_case))
+}
+
+/// `name` with each letter's case swapped, if it has one that has a case.
+fn swap_case(name: &str) -> Option<String> {
+    let swapped: String = (name.chars())
+        .map(|c| match c.is_uppercase() {
+            true => c.to_lowercase().next().unwrap_or(c),
+            false => c.to_uppercase().next().unwrap_or(c),
+        })
+        .collect();
+    (swapped != name).then_some(swapped)
+}
+
 impl FileTree {
     /// Opens the directory `root` and lists its entries, nothing deeper.
     pub fn open(root: impl AsRef<Path>, options: TreeOptions) -> io::Result<FileTree> {
         let given_root = root.as_ref().to_path_buf();
         let root = dunce::canonicalize(&given_root)?;
         if !fs::metadata(&root)?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                tr!(
-                    "project-io-not-directory",
-                    path = root.display().to_string()
-                )
-                .to_string(),
-            ));
+            return Err(not_a_directory(&root));
         }
+        let ignores_case = local_ignores_case(&root)?;
+        let mut tree = FileTree::unlisted(given_root, root, ignores_case, options);
+        let listing = tree.listing(tree.root_id).expect("the root is unlisted");
+        let mut listed = listing.run();
+        listed.result = Ok(listed.result?);
+        tree.fill(tree.root_id, listed);
+        Ok(tree)
+    }
+
+    /// [`FileTree::open`] through `host`, a window's: `root` is
+    /// canonicalized, checked and listed there ([`FsHost::list_tree`]), so a
+    /// remote window's tree is its host's folder, never one of this
+    /// machine's at the same path. Whether names there match regardless of
+    /// case is asked as [`host_ignores_case`] says: of this machine's file
+    /// system, as [`FileTree::open`] asks, for a root it shares.
+    pub fn open_on(
+        root: impl AsRef<Path>,
+        options: TreeOptions,
+        host: &dyn FsHost,
+    ) -> io::Result<FileTree> {
+        let given_root = root.as_ref().to_path_buf();
+        let root = host.canonicalize(&given_root)?;
+        match host.stat(&root)? {
+            Some(stat) if stat.kind == FileKind::Dir => {}
+            Some(_) => return Err(not_a_directory(&root)),
+            None => return Err(io::ErrorKind::NotFound.into()),
+        }
+        let ignores_case = host_ignores_case(&root, host);
+        let mut tree = FileTree::unlisted(given_root, root, ignores_case, options);
+        let listing = tree.listing(tree.root_id).expect("the root is unlisted");
+        let mut listed = listing.run_on(host);
+        listed.result = Ok(listed.result?);
+        tree.fill(tree.root_id, listed);
+        Ok(tree)
+    }
+
+    /// A tree on `root`, canonical, with its root node unlisted.
+    fn unlisted(
+        given_root: PathBuf,
+        root: PathBuf,
+        ignores_case: bool,
+        options: TreeOptions,
+    ) -> FileTree {
         let name = root
             .file_name()
             .map_or_else(|| root.as_os_str().to_os_string(), OsStr::to_os_string);
-        let ignores_case = listing::open_dirs(&root, Access::Search)
-            .map_err(|unreached| unreached.err)?
-            .last()
-            .is_some_and(listing::ignores_case);
         let mut tree = FileTree {
             // As the `ignore` crate's walker reads them: relative to the
             // current directory. Unit tests use none, so they don't depend
@@ -253,11 +377,7 @@ impl FileTree {
             ..Node::new(name, EntryKind::Dir, None, false, None)
         });
         tree.stats.loaded_entries = 0;
-        let listing = tree.listing(tree.root_id).expect("the root is unlisted");
-        let mut listed = listing.run();
-        listed.result = Ok(listed.result?);
-        tree.fill(tree.root_id, listed);
-        Ok(tree)
+        tree
     }
 
     /// The canonical root directory.
@@ -268,6 +388,12 @@ impl FileTree {
     /// The root directory's node. It has no row: its children are depth 0.
     pub fn root(&self) -> NodeId {
         self.root_id
+    }
+
+    /// Whether names in the tree match regardless of case, as its file
+    /// system has them: a rename that changes only case is then one entry's.
+    pub fn ignores_case(&self) -> bool {
+        self.ignores_case
     }
 
     pub fn options(&self) -> TreeOptions {

@@ -12,15 +12,21 @@
 //! [`intercept_window_requests`] (GPUI's test windows don't implement
 //! them), and [`simulate_client_decorations`] stands in for a platform
 //! that asks for client-side decorations.
+//!
+//! An app can give a window's row an item of its own, after the menu bar
+//! ([`set_top_row_leading`]): what it would show in a unified title bar it
+//! doesn't have, such as a remote window's connection.
 
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 use gpui::{
     AnyElement, App, CursorStyle, Decorations, Global, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, Pixels, Point, RenderOnce, ResizeEdge, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Tiling, Window, div, prelude::FluentBuilder as _,
-    px, svg,
+    StatefulInteractiveElement as _, Styled as _, Tiling, Window, WindowId, div,
+    prelude::FluentBuilder as _, px, svg,
 };
+
+use crate::TitleBarSlot;
 use kiln_command::{ContextFrame, Invocation, Source};
 use kiln_platform::commands::RunCommand;
 use kiln_ui::{ActiveTheme as _, Icon, MENU_BAR_HEIGHT};
@@ -108,6 +114,30 @@ pub fn client_tiling(window: &Window, cx: &App) -> Option<Tiling> {
     }
 }
 
+/// Each window's item for its top row ([`set_top_row_leading`]).
+#[derive(Default)]
+struct Leading(HashMap<WindowId, TitleBarSlot>);
+
+impl Global for Leading {}
+
+/// Has `window`'s top row draw `leading` after its menu bar, while it has a
+/// row; `None` takes it away. A closed window's goes with it.
+pub fn set_top_row_leading(window: &Window, leading: Option<TitleBarSlot>, cx: &mut App) {
+    if !cx.has_global::<Leading>() {
+        cx.set_global(Leading::default());
+        cx.on_window_closed(|cx, closed| {
+            cx.default_global::<Leading>().0.remove(&closed);
+        })
+        .detach();
+    }
+    let id = window.window_handle().window_id();
+    let items = &mut cx.default_global::<Leading>().0;
+    match leading {
+        Some(leading) => items.insert(id, leading),
+        None => items.remove(&id),
+    };
+}
+
 /// The row above the app's content: the menu bar, if any, then the space
 /// that, under client-side decorations, moves the window and shows its
 /// title and buttons. The buttons run `window.minimize`, `window.zoom` and
@@ -147,6 +177,9 @@ impl TopRow {
 
 impl RenderOnce for TopRow {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let leading = (cx.try_global::<Leading>())
+            .and_then(|leading| leading.0.get(&window.window_handle().window_id()).cloned())
+            .map(|leading| leading(window, cx));
         let colors = &cx.theme().colors;
         let (muted, text, hover, error, on_error) = (
             colors.text.muted,
@@ -236,6 +269,7 @@ impl RenderOnce for TopRow {
             .border_b_1()
             .border_color(colors.border.default)
             .children(self.menu_bar)
+            .children(leading)
             .child(drag)
             .children(buttons)
     }

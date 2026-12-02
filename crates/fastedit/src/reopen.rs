@@ -7,20 +7,15 @@
 //!
 //! A window's root is a [`ProjectLocation`]: a saved root that's a remote
 //! folder's `ssh://` text is reopened, or not, without the local `is_dir`
-//! check ([`launch_locations_in`]). The app has no remote windows yet, so its
-//! launch ([`launch_windows_in`]) has them but opens local ones only
-//! ([`openable`]), and says on stderr which remote ones it couldn't, keeping
-//! their entries for when it can (docs/decisions/j8wvgszah0-remote-development.md § 6).
+//! check ([`launch_locations_in`]), and opens on its host
+//! (docs/decisions/j8wvgszah0-remote-development.md § 6): remote windows
+//! are reopened as local ones are, in their order, within the restore
+//! limit.
 
-use std::{
-    cell::RefCell,
-    io::{self, Write},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-use fe_config::recent::{ProjectLocation, RemoteUnsupported};
+use fe_config::recent::ProjectLocation;
 use kiln::{command::Value, shell::layout::WindowLayout};
-use kiln_l10n::verbatim;
 
 /// A window a launch opens: its root, which may be remote, its layout
 /// (unless there's no state directory), and the entry it restores, if any.
@@ -30,32 +25,29 @@ pub(crate) type LaunchWindow = (Option<ProjectLocation>, Option<WindowLayout>, O
 pub(crate) type LocationWindow = LaunchWindow;
 
 /// The windows a launch on the local folder `root` has, at least one, with
-/// the saved layouts in `dir` (none without a state directory): the local
-/// ones that [`launch_locations_in`] opens, within its restore limit, then
-/// the remote ones it skipped, each with its root and nothing to restore.
-/// [`openable`] leaves those out, and says so.
+/// the saved layouts in `dir` (none without a state directory): see
+/// [`launch_windows_at`].
 pub(crate) fn launch_windows_in(
     dir: Option<PathBuf>,
     root: Option<&Path>,
     folder: bool,
 ) -> Vec<LaunchWindow> {
-    let skipped = RefCell::new(Vec::new());
     let root = root.map(|root| ProjectLocation::Local(root.to_owned()));
-    // Skipped as a gone folder's is, so they don't count toward the limit.
-    let mut windows = launch_locations_in(dir, root.as_ref(), folder, &|remote| {
-        skipped.borrow_mut().push(remote.clone());
-        false
-    });
-    windows.extend(
-        skipped
-            .into_inner()
-            .into_iter()
-            .map(|r| (Some(r), None, None)),
-    );
-    windows
+    launch_windows_at(dir, root.as_ref(), folder)
 }
 
-/// The local folder of a window root `openable` left: remote ones are gone.
+/// The windows a launch on `root`, local or remote, has, at least one, with
+/// the saved layouts in `dir`: those [`launch_locations_in`] opens, remote
+/// ones among them, within its restore limit.
+pub(crate) fn launch_windows_at(
+    dir: Option<PathBuf>,
+    root: Option<&ProjectLocation>,
+    folder: bool,
+) -> Vec<LaunchWindow> {
+    launch_locations_in(dir, root, folder, &|_| true)
+}
+
+/// The local folder of a window root, `None` for a remote one or none.
 pub(crate) fn local_root(root: Option<ProjectLocation>) -> Option<PathBuf> {
     match root {
         Some(ProjectLocation::Local(path)) => Some(path),
@@ -63,27 +55,10 @@ pub(crate) fn local_root(root: Option<ProjectLocation>) -> Option<PathBuf> {
     }
 }
 
-/// The windows of `windows` the app can open, each remote one said on
-/// stderr instead: see [`openable_reporting`].
+/// The windows of `windows` the app can open: all of them, remote ones on
+/// their hosts.
 pub(crate) fn openable(windows: Vec<LaunchWindow>) -> Vec<LaunchWindow> {
-    openable_reporting(windows, &mut io::stderr())
-}
-
-/// `windows` less the remote ones, each said on `out`: the app has no remote
-/// windows yet. Their entries are kept, as a gone folder's are.
-pub(crate) fn openable_reporting(
-    windows: Vec<LaunchWindow>,
-    out: &mut dyn Write,
-) -> Vec<LaunchWindow> {
-    let (remote, local): (Vec<_>, Vec<_>) = windows
-        .into_iter()
-        .partition(|(root, ..)| matches!(root, Some(ProjectLocation::Remote { .. })));
-    for remote in remote.iter().filter_map(|window| window.0.as_ref()) {
-        let error = RemoteUnsupported;
-        log::warn!(target: "fastedit", "not reopening a window on {remote}: {error}");
-        writeln!(out, "{}: {}: {}", verbatim!("tenmoku"), remote, error).ok();
-    }
-    local
+    windows
 }
 
 /// The windows a launch on `root` opens, at least one, with the saved

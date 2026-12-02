@@ -30,13 +30,14 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{
+        Arc,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
 };
 
-use fe_git::{Askpass, AskpassRequest};
+use fe_git::{Askpass, AskpassRequest, askpass::Withdrawn};
 use futures::StreamExt as _;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
@@ -120,6 +121,36 @@ pub(crate) fn askpass(
     window: AnyWindowHandle,
     cx: &mut App,
 ) -> Option<Askpass> {
+    let Prompter {
+        helper,
+        dir,
+        answer,
+    } = prompter(workbench, window, cx)?;
+    Some(Askpass::new(helper, dir, move |request, withdrawn| {
+        answer(request, withdrawn)
+    }))
+}
+
+/// What [`askpass`] is made of: the helper, where its folders go, and the
+/// answer, which asks in the window. For a caller that makes its own
+/// askpass around the answer, as a remote connect does to report that
+/// it's waiting for a sign-in.
+pub(crate) struct Prompter {
+    pub(crate) helper: Vec<OsString>,
+    pub(crate) dir: PathBuf,
+    pub(crate) answer: Answer,
+}
+
+/// An askpass's answer, as fe-git's `Askpass::new` takes it.
+pub(crate) type Answer = Arc<dyn Fn(&AskpassRequest, &Withdrawn) -> Option<String> + Send + Sync>;
+
+/// [`askpass`]'s parts, for `workbench`'s `window`; none without
+/// [`set_git_askpass`].
+pub(crate) fn prompter(
+    workbench: WeakEntity<Workbench>,
+    window: AnyWindowHandle,
+    cx: &mut App,
+) -> Option<Prompter> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let helper = cx.try_global::<Helper>()?.clone();
     let origin = Origin { window, workbench };
@@ -153,10 +184,10 @@ pub(crate) fn askpass(
         }
     })
     .detach();
-    Some(Askpass::new(
-        helper.command,
-        helper.dir,
-        move |request, withdrawn| {
+    Some(Prompter {
+        helper: helper.command,
+        dir: helper.dir,
+        answer: Arc::new(move |request: &AskpassRequest, withdrawn: &Withdrawn| {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let (reply, answer) = mpsc::channel();
             let request = request.clone();
@@ -176,8 +207,8 @@ pub(crate) fn askpass(
                     Err(_) => return None,
                 }
             }
-        },
-    ))
+        }),
+    })
 }
 
 /// The prompt asked as `id` no longer wants an answer: it's dropped if it

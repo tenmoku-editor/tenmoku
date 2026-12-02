@@ -55,6 +55,18 @@ impl Workbench {
         picker.update(cx, |picker, _| picker.delegate.set_host(search));
     }
 
+    /// Has a remote window's saved layout name its location's `ssh://`
+    /// text as its root, under which the next launch reopens it remote
+    /// (`kiln::shell::layout::launch_last_quit`), in place of the host path
+    /// it opened on. Nothing for a local window.
+    pub(crate) fn record_remote_root(&mut self, cx: &mut Context<Self>) {
+        let Some(location) = self.location.as_ref().filter(|l| l.is_remote()) else {
+            return;
+        };
+        *self.layout_keys.root.borrow_mut() = Some(PathBuf::from(location.text()));
+        self.layout_keys_changed(cx);
+    }
+
     /// Where the workbench's root is, if it has one.
     pub fn location(&self) -> Option<&ProjectLocation> {
         self.location.as_ref()
@@ -173,8 +185,30 @@ impl Workbench {
     /// tab on it follows its edits; the service still loads only the launch
     /// root's.
     pub fn set_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.re_root(Some(root.clone()), window, cx);
+        let location = ProjectLocation::Local(root.clone());
+        self.re_root(Some(location), window, cx);
         recent_picker::record(root.clone(), true, cx);
+        cx.emit(RootChanged(root));
+        cx.notify();
+    }
+
+    /// [`Self::set_root`] for a remote window: re-roots it at `location`
+    /// on the same host, which it's then the window on, its layout and
+    /// Open Recent following. For a window opened on a location that
+    /// turned out to be a file, once it's re-rooted at the file's folder.
+    pub(crate) fn set_remote_root(
+        &mut self,
+        location: ProjectLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ProjectLocation::Remote { path, .. } = &location else {
+            return;
+        };
+        let root = crate::remote_window::root_path(path);
+        self.re_root(Some(location.clone()), window, cx);
+        self.record_remote_root(cx);
+        recent_picker::record_location(location, cx);
         cx.emit(RootChanged(root));
         cx.notify();
     }
@@ -196,9 +230,20 @@ impl Workbench {
         cx.notify();
     }
 
-    /// What [`Self::set_root`] and [`Self::close_root`] share: everything
-    /// the root reaches follows `root`, or none.
-    fn re_root(&mut self, root: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    /// What [`Self::set_root`], [`Self::set_remote_root`] and
+    /// [`Self::close_root`] share: everything the root reaches follows
+    /// `location`'s folder, or none. A remote one is on the window's host,
+    /// whose hosts are kept.
+    fn re_root(
+        &mut self,
+        location: Option<ProjectLocation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = location.as_ref().map(|location| match location {
+            ProjectLocation::Local(root) => root.clone(),
+            ProjectLocation::Remote { path, .. } => crate::remote_window::root_path(path),
+        });
         if matches!(
             self.palette,
             Some(Palette::Toolbar | Palette::Definitions | Palette::Symbols)
@@ -255,8 +300,7 @@ impl Workbench {
         }
         // So the new tree reveals the active file, if it's under the root.
         self.revealed = None;
-        // On this machine, as the hosts kept are.
-        self.location = root.clone().map(ProjectLocation::Local);
+        self.location = location;
         self.root = root.clone();
         // Its saved layout names the new root, or none, for the next launch.
         *self.layout_keys.root.borrow_mut() = root.clone();
@@ -273,7 +317,7 @@ impl Workbench {
         // Patterns with a `/` match from the new root, with the settings
         // it has until its own load (if they're the same, no load says so).
         self.publish_associations(None, cx);
-        let name = title_bar::name(root.as_deref());
+        let name = title_bar::window_name(self.location.as_ref(), root.as_deref());
         self.shell.update(cx, |shell, cx| shell.set_title(name, cx));
     }
 

@@ -452,10 +452,10 @@ impl ProjectPanel {
         Self::with_hosts(root, show_ignored, crate::local_hosts(), cx)
     }
 
-    /// [`Self::new`], with the tree listed, watched and changed through
-    /// `hosts`, the window's. Opening the tree itself, and bringing it up
-    /// to date with a watcher batch, are still fe-project's
-    /// ([`FileTree::open`], [`FileTree::apply`]), on this machine.
+    /// [`Self::new`], with the tree opened, listed, watched and changed
+    /// through `hosts`, the window's ([`FileTree::open_on`]). Bringing it
+    /// up to date with a watcher batch is still fe-project's
+    /// ([`FileTree::apply`]), on this machine.
     pub fn with_hosts(
         root: Option<PathBuf>,
         show_ignored: bool,
@@ -536,6 +536,7 @@ impl ProjectPanel {
         // `cx.is_test()` also covers other crates' tests, where `cfg!(test)` is off.
         let in_tests = cfg!(test) || cx.is_test();
         let host = self.hosts.watch.clone();
+        let fs = self.hosts.fs.clone();
         let watch = self.root.clone().map(|root| {
             let (sender, batches) = async_channel::unbounded::<Vec<FsChange>>();
             let opened = cx.background_spawn(async move {
@@ -554,7 +555,7 @@ impl ProjectPanel {
                         .ok()
                         .and_then(|watch| forward(watch, sender))
                 };
-                (FileTree::open(&root, options), watcher)
+                (FileTree::open_on(&root, options, &*fs), watcher)
             });
             cx.spawn(async move |this, cx| {
                 let (tree, _watcher) = opened.await;

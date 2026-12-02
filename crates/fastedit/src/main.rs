@@ -65,7 +65,10 @@ use vim_remaps::VimRemaps;
 
 use fe_buffer::Buffer;
 use fe_config::paths::app_id;
-use fe_config::{Diagnostic, Settings, SettingsEvent, SettingsStore, settings::VimClipboard};
+use fe_config::{
+    Diagnostic, Settings, SettingsEvent, SettingsStore, recent::ProjectLocation,
+    settings::VimClipboard,
+};
 use fe_gpui::EditorTheme;
 use fe_workbench::{
     Launch, RootChanged, Workbench,
@@ -348,12 +351,23 @@ fn settle(window: WindowHandle<Workbench>, diagnostics: Vec<Diagnostic>, cx: &mu
     .detach();
 }
 
+/// The root whose project file `workbench`'s settings read: its root, but
+/// none for a remote window, whose folder isn't on this machine (its
+/// project file is read through its host later, D § 10). A remote window
+/// has the user's settings.
+fn settings_root(workbench: &Workbench) -> Option<PathBuf> {
+    match workbench.location() {
+        Some(ProjectLocation::Remote { .. }) => None,
+        _ => workbench.root().map(Path::to_owned),
+    }
+}
+
 /// Starts a settings load for `window`: its number, which outdates every
 /// load of the window's before it, and the root it's for. `None` once the
 /// window is gone.
 fn begin_load(window: WindowHandle<Workbench>, cx: &mut App) -> Option<(u64, Option<PathBuf>)> {
     let root = window
-        .read_with(cx, |workbench, _| workbench.root().map(Path::to_owned))
+        .read_with(cx, |workbench, _| settings_root(workbench))
         .ok()?;
     let loads = &mut cx.default_global::<WindowSettings>().loads;
     let load = loads.entry(window.window_id()).or_default();
@@ -376,7 +390,7 @@ fn finish_load(
 ) {
     let newest = (cx.try_global::<WindowSettings>())
         .and_then(|settings| settings.loads.get(&window.window_id()).copied());
-    let current = window.read_with(cx, |workbench, _| workbench.root().map(Path::to_owned));
+    let current = window.read_with(cx, |workbench, _| settings_root(workbench));
     if newest != Some(load) || current.ok() != Some(root) {
         return;
     }
@@ -700,10 +714,26 @@ fn open_window_in(
     fresh: bool,
     cx: &mut App,
 ) -> Option<WindowHandle<Workbench>> {
+    open_window_located(root.map(ProjectLocation::Local), fresh, cx)
+}
+
+/// Opens a window on the remote `location`, on its host's connection
+/// ([`fe_workbench::open_remote`]'s opener): its newest saved window no live
+/// window holds, or else a fresh one.
+fn open_remote_window(location: ProjectLocation, cx: &mut App) -> Option<WindowHandle<Workbench>> {
+    open_window_located(Some(location), false, cx)
+}
+
+/// [`open_window_in`], on a root that may be remote.
+fn open_window_located(
+    location: Option<ProjectLocation>,
+    fresh: bool,
+    cx: &mut App,
+) -> Option<WindowHandle<Workbench>> {
     let settings = current_settings(cx);
     let theme = theme::editor_theme(&settings.editor, cx);
     let capabilities = Capabilities::current();
-    let (layout, entry) = match layout_store(root.as_deref()) {
+    let (layout, entry) = match layout_store_at(location.as_ref()) {
         Some(store) if fresh => match store.claim_new() {
             Ok(claim) => (Some(WindowLayout::new(store, claim)), None),
             Err(error) => {
@@ -736,10 +766,9 @@ fn open_window_in(
         bounds.origin += point(px(40.), px(40.));
         options.window_bounds = Some(WindowBounds::Windowed(bounds));
     }
-    let launch = Launch { root, file: None };
     let given = settings.clone();
     let opened = cx.open_window(options, |window, cx| {
-        new_workbench(launch, &settings, theme, layout, entry, window, cx)
+        new_workbench_at(location, &settings, theme, layout, entry, window, cx)
     });
     match opened {
         Ok(window) => {
@@ -778,12 +807,33 @@ fn launch_windows(root: Option<&Path>, folder: bool) -> Vec<LaunchWindow> {
     reopen::openable(reopen::launch_windows_in(dir, root, folder))
 }
 
+/// The windows a launch on the remote `root` opens, at least one: its saved
+/// windows, or a fresh one.
+fn launch_windows_at(root: &ProjectLocation) -> Vec<LaunchWindow> {
+    let dir = fe_config::paths::app_paths().layouts_dir();
+    reopen::launch_windows_at(dir, Some(root), true)
+}
+
 /// The saved layouts of the windows on the folder `root`, or of those with
 /// no root, if there's a state directory.
 fn layout_store(root: Option<&Path>) -> Option<LayoutStore> {
     let dir = fe_config::paths::app_paths().layouts_dir()?;
     let root = root.map(kiln::core::trust::canonical);
     Some(fe_workbench::window_layouts(dir, root.as_deref()))
+}
+
+/// [`layout_store`] for a root that may be remote: a remote one's are kept
+/// under its `ssh://` text, as `kiln::core::layout::LayoutStore::at` keys
+/// them.
+fn layout_store_at(root: Option<&ProjectLocation>) -> Option<LayoutStore> {
+    match root {
+        Some(remote @ ProjectLocation::Remote { .. }) => {
+            let dir = fe_config::paths::app_paths().layouts_dir()?;
+            let key = PathBuf::from(remote.text());
+            Some(fe_workbench::window_layouts(dir, Some(&key)))
+        }
+        root => layout_store(reopen::local_root(root.cloned()).as_deref()),
+    }
 }
 
 /// Where a saved window was.
@@ -807,10 +857,58 @@ fn start_frame_watch(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// [`new_workbench`] on `location`, local or remote, or none: a remote
+/// window works through its host's connection, which it joins
+/// ([`fe_workbench::attach_remote`]).
+fn new_workbench_at(
+    location: Option<ProjectLocation>,
+    settings: &Settings,
+    theme: EditorTheme,
+    layout: Option<WindowLayout>,
+    entry: Option<Value>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Workbench> {
+    let (launch, remote) = match location {
+        Some(ProjectLocation::Remote { host, path }) => (
+            Launch {
+                root: Some(fe_workbench::root_path(&path)),
+                file: None,
+            },
+            Some(ProjectLocation::Remote { host, path }),
+        ),
+        local => (
+            Launch {
+                root: reopen::local_root(local),
+                file: None,
+            },
+            None,
+        ),
+    };
+    build_workbench(launch, remote, settings, theme, layout, entry, window, cx)
+}
+
 /// A workbench for `launch`, in Tenmoku's chrome for this platform, with
 /// `settings`, saving its layout in `layout` and restoring `entry`.
+#[cfg(test)]
 fn new_workbench(
     launch: Launch,
+    settings: &Settings,
+    theme: EditorTheme,
+    layout: Option<WindowLayout>,
+    entry: Option<Value>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Workbench> {
+    build_workbench(launch, None, settings, theme, layout, entry, window, cx)
+}
+
+/// [`new_workbench`], on the `remote` location if there's one, whose host
+/// path is `launch`'s root.
+#[allow(clippy::too_many_arguments)]
+fn build_workbench(
+    launch: Launch,
+    remote: Option<ProjectLocation>,
     settings: &Settings,
     theme: EditorTheme,
     layout: Option<WindowLayout>,
@@ -824,8 +922,20 @@ fn new_workbench(
     let capabilities = Capabilities::current();
     let editor_settings = settings.editor.clone();
     let status_bar = settings.status_bar.visible;
+    let hosts = (remote.as_ref()).map(|remote| fe_workbench::remote_hosts(remote, cx));
     let workbench = cx.new(|cx| {
-        let mut workbench = Workbench::new(launch, theme, editor_settings, window, cx);
+        let mut workbench = match (remote.clone(), hosts) {
+            (Some(remote), Some(hosts)) => Workbench::with_location(
+                launch,
+                Some(remote),
+                hosts,
+                theme,
+                editor_settings,
+                window,
+                cx,
+            ),
+            _ => Workbench::new(launch, theme, editor_settings, window, cx),
+        };
         // The unified title bar is macOS's. Elsewhere the menus are drawn
         // in the window, and the frame too where the window manager leaves
         // it to the app (GNOME on Wayland).
@@ -848,6 +958,9 @@ fn new_workbench(
     // the first frame request draw again.
     let focus = workbench.read(cx).focus_handle(cx);
     window.focus(&focus, cx);
+    if remote.is_some() {
+        fe_workbench::attach_remote(&workbench, window, cx);
+    }
     workbench
 }
 
@@ -1003,6 +1116,8 @@ fn main() {
         .as_ref()
         .filter(|_| how.parent_carries)
         .and_then(|handoffs| ipc::launch_first_request(handoffs, &mut cli));
+    // Each opens in a window on its host ([`fe_workbench::open_remote`]).
+    let remote_targets = cli.remote_locations();
     let plan = cli.plan();
 
     let application = kiln::application();
@@ -1056,17 +1171,36 @@ fn main() {
             fe_workbench::resolve_launch(path)
         };
         let reading = launch.file.take().map(|(path, _)| loader::start(path));
+        // A launch of remote folders alone opens the first as its first
+        // window, with its saved windows; the rest open on their hosts
+        // once the app is up.
+        let mut remote_targets = remote_targets.into_iter();
+        let remote_launch = (launch.root.is_none() && reading.is_none())
+            .then(|| remote_targets.next())
+            .flatten();
         // A folder launch reopens its saved windows, and a launch with no
         // argument those open at the last quit, each on its own folder; a
         // file launch opens the file, in a window that saves its layout
         // from now on. The first window's root is the launch's: its settings
         // and extensions load as a folder launch's do.
-        let mut windows = launch_windows(launch.root.as_deref(), reading.is_none());
+        let mut windows = match &remote_launch {
+            Some(remote) => launch_windows_at(remote),
+            None => launch_windows(launch.root.as_deref(), reading.is_none()),
+        };
         let (root, layout, entry) = windows.remove(0);
-        // Only local windows are left: `openable` says on stderr which
-        // remote ones aren't opened.
-        launch.root = reopen::local_root(root);
-        let store = load_settings(launch.root.as_deref());
+        // A remote first window's root is its host path, and its settings
+        // the user's alone ([`settings_root`]).
+        let (first_remote, settings_root) = match root {
+            Some(ProjectLocation::Remote { host, path }) => {
+                launch.root = Some(fe_workbench::root_path(&path));
+                (Some(ProjectLocation::Remote { host, path }), None)
+            }
+            local => {
+                launch.root = reopen::local_root(local);
+                (None, launch.root.clone())
+            }
+        };
+        let store = load_settings(settings_root.as_deref());
         let settings: Arc<Settings> = store.settings().clone();
         app_icon::set();
         // The one start of the updater: off for all three of these, as its
@@ -1182,7 +1316,7 @@ fn main() {
             fe_workbench::set_trust_file(cx, path);
         }
         // So may the launch root's own extensions load.
-        workspace_extensions::follow(launch.root.clone(), cx);
+        workspace_extensions::follow(settings_root.clone(), cx);
         log_keymap_report(cx);
         #[cfg(unix)]
         shell_command::init(cx);
@@ -1199,7 +1333,9 @@ fn main() {
 
         let theme = theme::editor_theme(&settings.editor, cx);
         fe_gpui::set_restore_style(cx, theme.clone(), settings.editor.clone());
-        let launch_root = launch.root.clone();
+        let launch_root = settings_root;
+        // Remote folders' windows open through this, on their hosts.
+        fe_workbench::set_remote_window_opener(cx, open_remote_window);
         let mut failed = None;
         let mut launch_failed = false;
         let mut launch_read = None;
@@ -1233,7 +1369,16 @@ fn main() {
                     };
                     (reading.path().to_owned(), opened)
                 });
-                new_workbench(launch, &settings, theme.clone(), layout, entry, window, cx)
+                build_workbench(
+                    launch,
+                    first_remote,
+                    &settings,
+                    theme.clone(),
+                    layout,
+                    entry,
+                    window,
+                    cx,
+                )
             })
             .expect("failed to open the main window");
         startup.window = Some(Instant::now());
@@ -1294,10 +1439,6 @@ fn main() {
         }
         // The other windows restored, each on its root.
         for (root, layout, entry) in windows {
-            let launch = Launch {
-                root: reopen::local_root(root),
-                file: None,
-            };
             let theme = theme.clone();
             let mut options = window_options(
                 &WindowSpec::main(fe_config::APP_NAME).app_id(app_id().reverse_dns),
@@ -1308,12 +1449,16 @@ fn main() {
                 options.window_bounds = Some(bounds);
             }
             let opened = cx.open_window(options, |window, cx| {
-                new_workbench(launch, &settings, theme, layout, entry, window, cx)
+                new_workbench_at(root, &settings, theme, layout, entry, window, cx)
             });
             match opened {
                 Ok(window) => watch_window(window, settings.clone(), cx),
                 Err(error) => log::error!(target: "fastedit", "can't open a saved window: {error}"),
             }
+        }
+        // The launch's other remote folders, each in a window on its host.
+        for location in remote_targets {
+            fe_workbench::open_remote(location, cx);
         }
         // The rest of what was handed at launch, and what comes later.
         open_documents(&handed, cx);

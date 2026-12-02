@@ -13,7 +13,7 @@ use fe_gpui::{EditorPalette, EditorSettings, EditorTheme};
 use fe_ui::{Theme, ThemeData};
 use fe_workbench::{Launch, Workbench};
 use gpui::{
-    AppContext as _, Context, Focusable as _, Pixels, Size, VisualTestAppContext, Window,
+    App, AppContext as _, Context, Focusable as _, Pixels, Size, VisualTestAppContext, Window,
     WindowHandle, px, size,
 };
 use kiln_platform::{
@@ -138,24 +138,38 @@ pub(crate) fn capture_with(
         root: Some(root.to_owned()),
         file: None,
     };
+    let build = move |theme, window: &mut Window, cx: &mut App| {
+        cx.new(|cx| Workbench::new(launch, theme, EditorSettings::default(), window, cx))
+    };
+    let demo = open_demo.then_some(root);
+    capture_built(cx, size, palette, build, demo, before)
+}
+
+/// [`capture_with`], the workbench made by `build` from the scene's editor
+/// theme, with the demo files opened if `demo` is its root.
+pub(crate) fn capture_built(
+    cx: &mut VisualTestAppContext,
+    size: Size<Pixels>,
+    palette: &EditorPalette,
+    build: impl FnOnce(EditorTheme, &mut Window, &mut App) -> gpui::Entity<Workbench>,
+    demo: Option<&Path>,
+    before: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>),
+) -> Result<RgbaImage> {
     let window = cx.open_offscreen_window(size, |window, cx| {
         let theme = EditorTheme {
             font_family: FONT_FAMILY.into(),
             ..EditorTheme::from_palette(palette, &EditorSettings::default(), cx)
         };
-        cx.new(|cx| {
-            let mut workbench =
-                Workbench::new(launch, theme, EditorSettings::default(), window, cx);
-            workbench.set_title_bar(true, cx);
-            workbench
-        })
+        let workbench = build(theme, window, cx);
+        workbench.update(cx, |workbench, cx| workbench.set_title_bar(true, cx));
+        workbench
     })?;
     let workbench = cx.update_window(window.into(), |view, window, cx| {
         let workbench = view.downcast::<Workbench>().expect("a workbench");
         window.focus(&workbench.focus_handle(cx), cx);
         workbench
     })?;
-    if open_demo {
+    if let Some(root) = demo {
         open_files(cx, window, &workbench, root)?;
     }
     cx.update_window(window.into(), |_, window, cx| {
@@ -257,6 +271,7 @@ pub(crate) fn main() -> ExitCode {
             .and_then(|matched| Ok(crate::token_probe::check(&mut cx)? && matched))
             .and_then(|matched| Ok(crate::markdown_scene::check(&mut cx)? && matched))
             .and_then(|matched| Ok(crate::plugin_panel_scene::check(&mut cx)? && matched))
+            .and_then(|matched| Ok(crate::remote_scene::check(&mut cx)? && matched))
             .and_then(|matched| Ok(crate::setup_scene::check(&mut cx)? && matched))
             .and_then(|matched| Ok(crate::icons_scene::check(&mut cx)? && matched)),
         Some(_) => {

@@ -8,8 +8,9 @@
 //! folders, then files, most recent first, each path shortened by `~`,
 //! filtered by the query as a subsequence, leaving out paths that are gone.
 //! A remote folder shows as `app — neon`, its name and its host
-//! ([`remote_label`]), and, with no remote host support yet, choosing one
-//! says it can't be opened ([`cant_open_remote`]).
+//! ([`remote_label`]), and choosing one opens it in a window of its own
+//! ([`crate::remote_window::open_remote`]), as does a local folder chosen in
+//! a remote window, which can't be re-rooted off its host.
 //! Confirming a folder re-roots the window as Open Folder does, and a file
 //! opens in the active pane, in vim's normal mode if vim is on, whatever
 //! mode a tab already open was left in. A folder row's button, or
@@ -27,7 +28,7 @@
 
 use std::path::{Path, PathBuf};
 
-use fe_config::recent::{self, Entry, ProjectLocation, RecentList, RemoteUnsupported};
+use fe_config::recent::{self, Entry, ProjectLocation, RecentList};
 use fe_gpui::EditorView;
 use fe_ui::{
     HighlightedLabel, Icon, IconButton, Tooltip, char_ranges, file_icon_ref, folder_icon_ref,
@@ -43,7 +44,6 @@ use kiln_shell::FilteredRows;
 use crate::{
     Workbench, open,
     picker::{Picker, PickerDelegate},
-    workbench::toast::{self, Toast},
 };
 
 /// Opens the picker's selected folder in a new window.
@@ -206,14 +206,27 @@ pub(crate) fn remote_label(location: &ProjectLocation) -> Option<String> {
     Some(format!("{} — {}", name, host))
 }
 
-/// Says the remote folder at `location` can't be opened, there being no
-/// remote host support yet, as a folder that fails to open says so.
+/// Opens the remote folder at `location` in a window of its own
+/// ([`crate::remote_window::open_remote`]). Named for what it did before
+/// there were remote windows: the start page (`start_page.rs`) calls it so.
 pub(crate) fn cant_open_remote(location: &ProjectLocation, cx: &mut App) {
-    let error = RemoteUnsupported;
-    let path = location.to_string();
-    log::error!("cannot open {path}: {error}");
-    let toast = tr!("workbench-project-cant-open-folder", path = &path);
-    toast::show(cx, Toast::error(toast).detail(error.to_string()));
+    crate::remote_window::open_remote(location.clone(), cx);
+}
+
+/// Records the remote folder at `location` in Open Recent.
+pub(crate) fn record_location(location: ProjectLocation, cx: &mut App) {
+    if !location.is_remote() {
+        return;
+    }
+    queue(
+        move |file| {
+            if let Err(error) = recent::record(file, Entry::Location(&location)) {
+                log::warn!("can't record {location} in {}: {error}", file.display());
+            }
+        },
+        cx,
+    );
+    changed(cx);
 }
 
 /// A recent folder or file: a file's location is local.
@@ -330,7 +343,7 @@ impl RecentPicker {
         if row.folder {
             match &row.location {
                 ProjectLocation::Local(path) => open::open_window(Some(path.clone()), cx),
-                remote => cant_open_remote(remote, cx),
+                remote => crate::remote_window::open_remote(remote.clone(), cx),
             }
             self.restore_focus(window, cx);
             cx.emit(DismissEvent);
@@ -457,9 +470,16 @@ impl PickerDelegate for RecentPicker {
         let ProjectLocation::Local(path) = location else {
             // Only a folder is remote.
             self.restore_focus(window, cx);
-            cant_open_remote(&location, cx);
+            crate::remote_window::open_remote(location, cx);
             return true;
         };
+        // A remote window's hosts are its host's: a local folder opens in
+        // a window of its own.
+        if folder && workbench.read(cx).is_remote(cx) {
+            self.restore_focus(window, cx);
+            open::open_window(Some(path), cx);
+            return true;
+        }
         if folder {
             self.restore_focus(window, cx);
             workbench.update(cx, |workbench, cx| workbench.set_root(path, window, cx));

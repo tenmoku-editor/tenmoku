@@ -1,10 +1,12 @@
 //! Remote folders in Open Recent and on the Start page: shown as
-//! `app — neon`, local entries as before, and choosing one says it can't
-//! be opened yet.
+//! `app — neon`, local entries as before, and choosing one opens a window
+//! on its host through the app's remote opener.
 
 use std::{
+    cell::RefCell,
     fs,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use fe_config::recent::{self, Entry, ProjectLocation, RecentList};
@@ -92,12 +94,18 @@ fn root(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Option<Pat
     workbench.read_with(cx, |workbench, _| workbench.root().map(Path::to_owned))
 }
 
-/// What choosing the remote folder `ssh://neon/home/me/src/app` shows.
-fn cant_open_neon_app() -> (String, Option<String>) {
-    (
-        "Can't open folder ssh://neon/home/me/src/app".to_owned(),
-        Some("remote folders aren't supported yet".to_owned()),
-    )
+/// Records the remote locations the app is asked to open windows on,
+/// opening none.
+fn remote_opener(cx: &mut VisualTestContext) -> Rc<RefCell<Vec<ProjectLocation>>> {
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let recorded = asked.clone();
+    cx.update(|_, cx| {
+        crate::set_remote_window_opener(cx, move |location, _| {
+            recorded.borrow_mut().push(location);
+            None
+        })
+    });
+    asked
 }
 
 #[test]
@@ -143,7 +151,7 @@ fn the_picker_shows_a_remote_folder_beside_local_ones(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn choosing_a_remote_folder_in_the_picker_says_it_cant_be_opened(cx: &mut TestAppContext) {
+fn choosing_a_remote_folder_in_the_picker_opens_a_window_on_its_host(cx: &mut TestAppContext) {
     let state = tempfile::tempdir().unwrap();
     let file = state.path().join("recent.toml");
     recent::record(
@@ -153,10 +161,12 @@ fn choosing_a_remote_folder_in_the_picker_says_it_cant_be_opened(cx: &mut TestAp
     .unwrap();
     let (workbench, mut vcx) = window(cx, &file);
     let cx = &mut vcx;
+    let asked = remote_opener(cx);
     open_recent(cx);
     press("enter", cx);
     assert_eq!(root(&workbench, cx), None, "the window keeps its root");
-    assert_eq!(toasts(&workbench, cx), [cant_open_neon_app()]);
+    assert_eq!(*asked.borrow(), [location("ssh://neon/home/me/src/app")]);
+    assert_eq!(toasts(&workbench, cx), Vec::new(), "nothing to say");
 }
 
 #[test]
@@ -197,7 +207,7 @@ fn the_start_page_shows_a_remote_folder_as_its_name_and_host() {
 }
 
 #[gpui::test]
-fn choosing_a_remote_folder_on_the_start_page_says_it_cant_be_opened(cx: &mut TestAppContext) {
+fn choosing_a_remote_folder_on_the_start_page_opens_a_window_on_its_host(cx: &mut TestAppContext) {
     let state = tempfile::tempdir().unwrap();
     let file = state.path().join("recent.toml");
     recent::record(
@@ -207,6 +217,7 @@ fn choosing_a_remote_folder_on_the_start_page_says_it_cant_be_opened(cx: &mut Te
     .unwrap();
     let (workbench, mut vcx) = window(cx, &file);
     let cx = &mut vcx;
+    let asked = remote_opener(cx);
     let page = workbench.read_with(cx, |workbench, _| workbench.start_page().clone());
     let model = page.read_with(cx, |page, _| page.page().clone());
     let row = (model.rows())
@@ -217,5 +228,6 @@ fn choosing_a_remote_folder_on_the_start_page_says_it_cant_be_opened(cx: &mut Te
     }
     press("enter", cx);
     assert_eq!(root(&workbench, cx), None, "the window keeps its root");
-    assert_eq!(toasts(&workbench, cx), [cant_open_neon_app()]);
+    assert_eq!(*asked.borrow(), [location("ssh://neon/home/me/src/app")]);
+    assert_eq!(toasts(&workbench, cx), Vec::new(), "nothing to say");
 }

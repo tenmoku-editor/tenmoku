@@ -197,7 +197,9 @@ mod rail_badge_placement;
 mod references_landing;
 mod references_panel;
 mod remote_no_ai;
+mod remote_pill;
 mod remote_pty_window;
+mod remote_window;
 mod restore_lsp_clean;
 mod run_consent;
 mod run_process;
@@ -364,6 +366,17 @@ pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "git {args:?} failed: {stderr}");
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// The path of the active tab's file in `workbench`'s pane, if it has one.
+pub(crate) fn active_path(
+    workbench: &Entity<Workbench>,
+    cx: &mut VisualTestContext,
+) -> Option<std::path::PathBuf> {
+    workbench.read_with(cx, |workbench, cx| {
+        let pane = workbench.pane().read(cx);
+        (pane.active_editor()).and_then(|editor| editor.read(cx).model().path().map(Into::into))
+    })
 }
 
 /// The ids of the sidebar rail's buttons, top to bottom, as last drawn.

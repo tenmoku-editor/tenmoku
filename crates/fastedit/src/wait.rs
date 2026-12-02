@@ -135,9 +135,12 @@ pub(crate) fn serve(
     }
 }
 
-/// What `request` waits on: its targets that aren't folders.
+/// What `request` waits on: its local targets that aren't folders. Its
+/// launch refuses `--wait` with a remote one (`cli::parse`), whose tab's
+/// close can't be waited on yet (T2260).
 fn files_of(request: &Request) -> Vec<PathBuf> {
     (request.targets.iter())
+        .filter(|target| !target.is_remote())
         .map(|target| request.cwd.join(&target.path))
         .filter(|path| !Path::is_dir(path))
         .collect()

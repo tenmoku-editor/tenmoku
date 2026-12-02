@@ -43,22 +43,20 @@ impl Target {
         })
     }
 
-    /// Why the target, a remote location, can't be opened: there's no remote
-    /// host support yet, or its `ssh://` text isn't a location. `None` for a
-    /// local path.
+    /// Why the target, `ssh://` text, can't be opened: it isn't a location.
+    /// `None` for a local path, or a location, which opens in a window of
+    /// its own ([`fe_workbench::open_remote`]).
     pub(crate) fn remote_error(&self) -> Option<String> {
         match self.remote()? {
-            Ok(location) => fe_workbench::hosts_for(&location)
-                .err()
-                .map(|error| error.to_string()),
+            Ok(_) => None,
             Err(error) => Some(error.to_string()),
         }
     }
 }
 
-/// Says on `out` which of `targets` are remote locations that can't be
-/// opened ([`Target::remote_error`]): what the launching process prints, on
-/// its own stderr, before it hands the launch over or runs it.
+/// Says on `out` which of `targets` are `ssh://` text that isn't a location
+/// ([`Target::remote_error`]): what the launching process prints, on its
+/// own stderr, before it hands the launch over or runs it.
 pub(crate) fn report_remote(targets: &[Target], out: &mut dyn Write) {
     for target in targets {
         if let Some(error) = target.remote_error() {
@@ -83,6 +81,9 @@ pub(crate) enum CliError {
     Help,
     Version,
     UnknownFlag(String),
+    /// `--wait` with this remote target, whose tab's close can't be waited
+    /// on yet (T2260).
+    WaitOnRemote(String),
 }
 
 /// The catalogue for the system's languages, built here rather than waited
@@ -106,12 +107,12 @@ impl CliError {
     pub(crate) fn exit_code(&self) -> i32 {
         match self {
             CliError::Help | CliError::Version => 0,
-            CliError::UnknownFlag(_) => 2,
+            CliError::UnknownFlag(_) | CliError::WaitOnRemote(_) => 2,
         }
     }
 
     /// What to print: help and the version on stdout, an error on stderr.
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         match self {
             CliError::Help => {
                 system_locale();
@@ -129,13 +130,18 @@ impl CliError {
                     usage(),
                 )
             }
+            CliError::WaitOnRemote(target) => {
+                system_locale();
+                let refusal = fe_workbench::remote_wait_refusal(target);
+                format!("{}: {}\n", verbatim!("tenmoku"), plain(refusal))
+            }
         }
     }
 
     pub(crate) fn print(&self) {
         match self {
             CliError::Help | CliError::Version => print!("{}", self.text()),
-            CliError::UnknownFlag(_) => eprint!("{}", self.text()),
+            CliError::UnknownFlag(_) | CliError::WaitOnRemote(_) => eprint!("{}", self.text()),
         }
     }
 }
@@ -148,17 +154,28 @@ pub(crate) struct Plan {
 }
 
 impl Cli {
+    /// The remote locations among the targets, in order, each of which
+    /// opens in a window of its own ([`fe_workbench::open_remote`]); `ssh://`
+    /// text that isn't one is left out ([`report_remote`]).
+    pub(crate) fn remote_locations(&self) -> Vec<ProjectLocation> {
+        (self.targets.iter())
+            .filter_map(|target| target.remote()?.ok())
+            .collect()
+    }
+
     /// The first folder is the root, and any other is left out; everything
     /// else is a file, a missing path being a new one. With only files, the
-    /// root is the first one's parent. A remote location is left out too,
-    /// and logged: the launching process said so ([`report_remote`]).
+    /// root is the first one's parent. A remote location is left out too:
+    /// it opens in a window of its own ([`Cli::remote_locations`]), or, not
+    /// being one, the launching process said so ([`report_remote`]).
     pub(crate) fn plan(self) -> Plan {
         let mut root = None;
         let mut files = Vec::new();
         for target in self.targets {
             if target.is_remote() {
-                let error = target.remote_error().unwrap_or_default();
-                log::warn!(target: "fastedit", "not opening {}: {error}", target.path.display());
+                if let Some(error) = target.remote_error() {
+                    log::warn!(target: "fastedit", "not opening {}: {error}", target.path.display());
+                }
             } else if !target.path.is_dir() {
                 files.push(target);
             } else if root.is_none() {
@@ -211,9 +228,13 @@ fn parse_in(mut args: Vec<OsString>, cwd: &Path) -> Result<Cli, CliError> {
             unknown.to_string_lossy().into_owned(),
         ));
     }
-    let targets = (paths.iter().chain(&literal))
+    let targets: Vec<Target> = (paths.iter().chain(&literal))
         .map(|arg| target(arg, cwd))
         .collect();
+    if wait && let Some(remote) = targets.iter().find(|target| target.is_remote()) {
+        let text = remote.path.to_string_lossy().into_owned();
+        return Err(CliError::WaitOnRemote(text));
+    }
     Ok(Cli {
         perf,
         new_window,
