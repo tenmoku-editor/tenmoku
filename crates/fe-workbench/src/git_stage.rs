@@ -82,6 +82,7 @@ use fe_buffer::{Buffer, BufferId, FileEncoding, Origin};
 use fe_editor::text_diff::{Hunk, TextDiff};
 use fe_git::{ChangeKind, GitError, Repo};
 use fe_gpui::EditorView;
+use fe_host::ProcessHost;
 use gpui::{
     App, AppContext as _, Context, Entity, Global, PromptButton, PromptLevel, SharedString, Task,
     WeakEntity, Window,
@@ -90,7 +91,7 @@ use kiln_l10n::tr;
 
 use super::{
     Workbench,
-    git_commands::{GitCommand, GitOp},
+    git_commands::{GitCommand, GitOp, git_remote::git_cli},
     git_diff::{self, E21, no_file},
     toast::{self, Toast},
     vim_host,
@@ -911,16 +912,18 @@ impl Workbench {
         let staged = cx.default_global::<StagedChanges>().clone();
         // The file a symlink points to is the one the buffer has.
         let real = git::resolve(&path);
+        let host = self.hosts.process.clone();
         self.run_git(vec![real], Some(op), None, cx, move |repo, real| {
+            let host = &*host;
             let (real, rela) = (&real[0], relative(repo, &real[0])?);
-            let before = file_entry(repo, real, &rela)?;
-            let index = blob(repo, &before.id)?;
+            let before = file_entry(host, repo, real, &rela)?;
+            let index = blob(host, repo, &before.id)?;
             let index = String::from_utf8(index).map_err(|_| Failed::Answer(not_utf8().into()))?;
             let Some(text) = staged_text(&index, &text, &pick) else {
                 return Err(Failed::Answer(no_change_to_stage().into()));
             };
             repo.set_index_text(real, &text).map_err(git_failed)?;
-            let Some(after) = index_entry(repo, &rela)? else {
+            let Some(after) = index_entry(host, repo, &rela)? else {
                 return Err(not_in_index(real));
             };
             // Filtered to what was there already, it staged nothing.
@@ -943,7 +946,9 @@ impl Workbench {
         };
         let staged = cx.default_global::<StagedChanges>().clone();
         let real = git::resolve(&path);
+        let host = self.hosts.process.clone();
         self.run_git(vec![real], Some(op), None, cx, move |repo, real| {
+            let host = &*host;
             let (real, rela) = (&real[0], relative(repo, &real[0])?);
             let mut stacks = staged.0.lock().unwrap_or_else(PoisonError::into_inner);
             let stack = stacks.entry(real.clone()).or_default();
@@ -951,7 +956,7 @@ impl Workbench {
                 return Err(Failed::Answer(nothing_staged().into()));
             };
             // Changed, or gone, since: it can never be undone now.
-            if index_entry(repo, &rela)?.as_ref() != Some(&last.after) {
+            if index_entry(host, repo, &rela)?.as_ref() != Some(&last.after) {
                 stack.pop();
                 return Err(Failed::Answer(index_changed().into()));
             }
@@ -960,6 +965,7 @@ impl Workbench {
             let mut entry = OsString::from(format!("{mode},{id},"));
             entry.push(&rela);
             git_output(
+                host,
                 repo,
                 &["update-index".as_ref(), "--cacheinfo".as_ref(), &entry],
             )?;
@@ -1004,15 +1010,13 @@ fn relative(repo: &Repo, real: &Path) -> Result<PathBuf, Failed> {
     }
 }
 
-/// What `git args` prints in `repo`'s working tree, its pathspecs taken
-/// literally, or what it said as it failed. Blocks until `git` exits.
-fn git_output(repo: &Repo, args: &[&OsStr]) -> Result<Vec<u8>, Failed> {
-    let output = crate::process_group::no_window(&mut std::process::Command::new("git"))
-        .current_dir(repo.workdir())
-        .arg("--literal-pathspecs")
-        .args(args)
-        .output()
-        .map_err(|error| {
+/// What `git args`, run on `host`, prints in `repo`'s working tree, its
+/// pathspecs taken literally, or what it said as it failed. Blocks until
+/// `git` exits.
+fn git_output(host: &dyn ProcessHost, repo: &Repo, args: &[&OsStr]) -> Result<Vec<u8>, Failed> {
+    let literal: &OsStr = "--literal-pathspecs".as_ref();
+    let output =
+        git_cli(host, repo.workdir(), &[&[literal], args].concat(), &[]).map_err(|error| {
             Failed::Git(tr!("workbench-git-error", error = error.to_string()).into())
         })?;
     match output.status.success() {
@@ -1025,14 +1029,14 @@ fn git_output(repo: &Repo, args: &[&OsStr]) -> Result<Vec<u8>, Failed> {
 
 /// The stage-0 index entry at `rela`, if there is one; an answer if the
 /// path has conflicts instead.
-fn index_entry(repo: &Repo, rela: &Path) -> Result<Option<Entry>, Failed> {
+fn index_entry(host: &dyn ProcessHost, repo: &Repo, rela: &Path) -> Result<Option<Entry>, Failed> {
     let args = [
         "ls-files".as_ref(),
         "--stage".as_ref(),
         "-z".as_ref(),
         "--".as_ref(),
     ];
-    let listed = git_output(repo, &[&args[..], &[rela.as_os_str()]].concat())?;
+    let listed = git_output(host, repo, &[&args[..], &[rela.as_os_str()]].concat())?;
     let mut conflicted = false;
     // Each `<mode> <id> <stage>\t<path>`, NUL-ended.
     for record in listed
@@ -1059,8 +1063,13 @@ fn index_entry(repo: &Repo, rela: &Path) -> Result<Option<Entry>, Failed> {
 
 /// The index entry of `real`, at `rela`, a file's: an answer if it's
 /// missing, or a symlink's or a submodule's.
-fn file_entry(repo: &Repo, real: &Path, rela: &Path) -> Result<Entry, Failed> {
-    let entry = index_entry(repo, rela)?.ok_or_else(|| not_in_index(real))?;
+fn file_entry(
+    host: &dyn ProcessHost,
+    repo: &Repo,
+    real: &Path,
+    rela: &Path,
+) -> Result<Entry, Failed> {
+    let entry = index_entry(host, repo, rela)?.ok_or_else(|| not_in_index(real))?;
     match entry.mode.as_str() {
         "100644" | "100755" => Ok(entry),
         _ => Err(Failed::Answer(
@@ -1070,8 +1079,9 @@ fn file_entry(repo: &Repo, real: &Path, rela: &Path) -> Result<Entry, Failed> {
 }
 
 /// The bytes of blob `id`.
-fn blob(repo: &Repo, id: &str) -> Result<Vec<u8>, Failed> {
-    git_output(repo, &["cat-file".as_ref(), "blob".as_ref(), id.as_ref()])
+fn blob(host: &dyn ProcessHost, repo: &Repo, id: &str) -> Result<Vec<u8>, Failed> {
+    let args = ["cat-file".as_ref(), "blob".as_ref(), id.as_ref()];
+    git_output(host, repo, &args)
 }
 
 /// Queues `start`, work that changes a repository, to start once the work

@@ -45,12 +45,15 @@
 //! if the root's still the one it ran in.
 
 use std::{
+    ffi::OsStr,
+    io,
     path::{Path, PathBuf},
-    process::Command,
+    process::Output,
     rc::{Rc, Weak},
 };
 
 use fe_git::{Askpass, Head, PullMode, RemoteError, Repo};
+use fe_host::{ErrPipe, LocalProcess, Pipe, ProcSpec, ProcStdio, ProcessHost, ProcessIo};
 use gpui::{App, AppContext as _, AsyncApp, Context, EntityId, Global, SharedString, Window};
 use kiln_l10n::{tr, verbatim};
 
@@ -104,7 +107,8 @@ pub(super) fn run(
         git: workbench.git.entity_id(),
     };
     let (root, command) = (origin.root.clone(), op.command);
-    let found = cx.background_spawn(async move { find(&root, command) });
+    let host = workbench.hosts.process.clone();
+    let found = cx.background_spawn(async move { find(&*host, &root, command) });
     cx.spawn_in(window, async move |workbench, cx| {
         let found = found.await;
         workbench
@@ -290,6 +294,7 @@ impl Workbench {
         let going = self.toasts.update(cx, |layer, cx| layer.push(going, cx));
         let workbench = cx.weak_entity();
         let window = window.window_handle();
+        let host = self.hosts.process.clone();
         let start = move |cx: &mut App| {
             #[cfg(test)]
             let gate = git_stage::test_gate(cx);
@@ -302,7 +307,7 @@ impl Workbench {
                 #[cfg(test)]
                 gate.await;
                 let Some(askpass) = askpass else {
-                    return run_remote(&root, command, confirmed.as_ref(), None);
+                    return run_remote(&*host, &root, command, confirmed.as_ref(), None);
                 };
                 // It may wait on the user for as long as they take, which
                 // a thread of the background pool shouldn't.
@@ -310,7 +315,8 @@ impl Workbench {
                 let ran = std::thread::Builder::new()
                     .name(format!("git {}", verb(command)))
                     .spawn(move || {
-                        let outcome = run_remote(&root, command, confirmed.as_ref(), Some(askpass));
+                        let outcome =
+                            run_remote(&*host, &root, command, confirmed.as_ref(), Some(askpass));
                         done.send(outcome).ok();
                     });
                 match ran {
@@ -366,25 +372,34 @@ impl Workbench {
 }
 
 /// The repository containing `root`, if there's one, and what `command` needs
-/// to know of it before it starts. Runs on the background executor, and blocks
-/// until git exits.
-fn find(root: &Path, command: GitCommand) -> Result<Option<Found>, RemoteError> {
+/// to know of it before it starts, git run on `host`. Runs on the background
+/// executor, and blocks until git exits.
+fn find(
+    host: &dyn ProcessHost,
+    root: &Path,
+    command: GitCommand,
+) -> Result<Option<Found>, RemoteError> {
     let Some(repo) = Repo::discover(root)? else {
         return Ok(None);
     };
-    let repository = repository(&repo)?;
+    let repository = repository_on(host, &repo)?;
     let target = match command {
-        GitCommand::PushForceWithLease => force_target(&repo).map(Some),
+        GitCommand::PushForceWithLease => force_target(host, &repo).map(Some),
         _ => Ok(None),
     };
     Ok(Some(Found { repository, target }))
 }
 
-/// `repo`'s shared git directory, the same by any path into it and from any
-/// of its linked worktrees, which a command running in it is known by. Blocks
-/// until git exits.
+/// [`repository_on`] this machine.
 pub(crate) fn repository(repo: &Repo) -> Result<PathBuf, RemoteError> {
-    let shared = git_read(repo, &["rev-parse", "--git-common-dir"])?;
+    repository_on(&LocalProcess::default(), repo)
+}
+
+/// `repo`'s shared git directory, the same by any path into it and from any
+/// of its linked worktrees, which a command running in it is known by, git
+/// run on `host`. Blocks until git exits.
+fn repository_on(host: &dyn ProcessHost, repo: &Repo) -> Result<PathBuf, RemoteError> {
+    let shared = git_read_on(host, repo, &["rev-parse", "--git-common-dir"])?;
     (dunce::canonicalize(repo.workdir().join(shared))).map_err(|error| {
         failed(&tr!(
             "workbench-git-remote-git-directory",
@@ -394,15 +409,15 @@ pub(crate) fn repository(repo: &Repo) -> Result<PathBuf, RemoteError> {
 }
 
 /// What a force-push from HEAD would do, as [`Repo::push`] finds it.
-fn force_target(repo: &Repo) -> Result<Target, RemoteError> {
+fn force_target(host: &dyn ProcessHost, repo: &Repo) -> Result<Target, RemoteError> {
     let branch = match repo.current_branch()? {
         Head::Branch(branch) => branch,
         Head::Unborn(_) => return Err(failed(&no_commits())),
         Head::Detached(_) => return Err(RemoteError::Detached),
     };
-    let (remote, merge) = upstream_config(repo, &branch)?.ok_or(RemoteError::NoUpstream)?;
+    let (remote, merge) = upstream_config(host, repo, &branch)?.ok_or(RemoteError::NoUpstream)?;
     let name = format!("refs/heads/{branch}^{{commit}}");
-    let commit = git_read(repo, &["rev-parse", "--verify", &name])?;
+    let commit = git_read_on(host, repo, &["rev-parse", "--verify", &name])?;
     Ok(Target {
         branch,
         commit,
@@ -413,10 +428,14 @@ fn force_target(repo: &Repo) -> Result<Target, RemoteError> {
 
 /// `branch`'s configured upstream: its remote and the full name of the
 /// branch on it, if it has both.
-fn upstream_config(repo: &Repo, branch: &str) -> Result<Option<(String, String)>, RemoteError> {
+fn upstream_config(
+    host: &dyn ProcessHost,
+    repo: &Repo,
+    branch: &str,
+) -> Result<Option<(String, String)>, RemoteError> {
     let config = |key: &str| {
         let key = format!("branch.{branch}.{key}");
-        git_read(repo, &["config", "--default", "", "--get", &key])
+        git_read_on(host, repo, &["config", "--default", "", "--get", &key])
     };
     let (remote, merge) = (config("remote")?, config("merge")?);
     Ok((!remote.is_empty() && !merge.is_empty()).then_some((remote, merge)))
@@ -435,8 +454,12 @@ fn force_question(target: &Target) -> String {
 
 /// Force-pushes what was `confirmed`, if it's still what a force-push from
 /// HEAD would do; what its toast says.
-fn force_push(repo: &Repo, confirmed: Option<&Target>) -> Result<String, RemoteError> {
-    let target = force_target(repo)?;
+fn force_push(
+    host: &dyn ProcessHost,
+    repo: &Repo,
+    confirmed: Option<&Target>,
+) -> Result<String, RemoteError> {
+    let target = force_target(host, repo)?;
     if confirmed != Some(&target) {
         return Err(failed(&target_changed()));
     }
@@ -473,9 +496,10 @@ fn after_force_check(workdir: &Path) {
 }
 
 /// Runs `command` in the repository containing `root`, asking for
-/// credentials through `askpass` if there's one. Runs off the main thread,
-/// and blocks until git exits.
+/// credentials through `askpass` if there's one, the git CLI run on `host`.
+/// Runs off the main thread, and blocks until git exits.
 fn run_remote(
+    host: &dyn ProcessHost,
     root: &Path,
     command: GitCommand,
     confirmed: Option<&Target>,
@@ -493,10 +517,10 @@ fn run_remote(
         }
         GitCommand::Pull => (repo.pull(PullMode::FastForwardOnly))
             .map(|()| tr!("workbench-git-remote-pulled").into()),
-        GitCommand::PushForceWithLease => force_push(&repo, confirmed),
-        GitCommand::UpdateProject => update_project(&repo),
+        GitCommand::PushForceWithLease => force_push(host, &repo, confirmed),
+        GitCommand::UpdateProject => update_project(host, &repo),
         _ => match repo.push(false) {
-            Err(RemoteError::NoUpstream) => publish(&repo),
+            Err(RemoteError::NoUpstream) => publish(host, &repo),
             pushed => pushed.map(|()| tr!("workbench-git-remote-pushed").into()),
         },
     };
@@ -510,14 +534,15 @@ fn run_remote(
 /// fast-forwards the branch to its upstream; what its toast says. Both are
 /// pinned before the fetch: if HEAD's moved to another branch or the
 /// upstream's changed by the time it's fetched, nothing is merged.
-fn update_project(repo: &Repo) -> Result<String, RemoteError> {
+fn update_project(host: &dyn ProcessHost, repo: &Repo) -> Result<String, RemoteError> {
     let branch = head_branch(repo)?;
-    let (remote, _) = upstream_config(repo, &branch)?.ok_or(RemoteError::NoUpstream)?;
-    let (upstream, shown) = tracked(repo, &branch)?.ok_or(RemoteError::NoUpstream)?;
+    let (remote, _) = upstream_config(host, repo, &branch)?.ok_or(RemoteError::NoUpstream)?;
+    let (upstream, shown) = tracked(host, repo, &branch)?.ok_or(RemoteError::NoUpstream)?;
     // A branch tracking another local one (`branch.<name>.remote` is `.`)
     // has nothing to fetch.
     if remote != "." {
         git_remote(
+            host,
             repo,
             &[
                 "fetch",
@@ -532,14 +557,15 @@ fn update_project(repo: &Repo) -> Result<String, RemoteError> {
     #[cfg(test)]
     after_update_fetch(repo.workdir());
     let still = head_branch(repo).ok().as_ref() == Some(&branch)
-        && tracked(repo, &branch)?.is_some_and(|(now, _)| now == upstream);
+        && tracked(host, repo, &branch)?.is_some_and(|(now, _)| now == upstream);
     if !still {
         return Err(failed(&tr!("workbench-git-remote-update-moved")));
     }
-    let before = git_read(repo, &["rev-parse", "HEAD"])?;
+    let before = git_read_on(host, repo, &["rev-parse", "HEAD"])?;
     // `--ff-only` never makes a commit, so never signs one; nor does it
     // stash, whatever `merge.autoStash` says.
     let merged = git_run(
+        host,
         repo,
         &["merge", "-q", "--ff-only", "--no-autostash", &upstream],
         &[],
@@ -551,7 +577,7 @@ fn update_project(repo: &Repo) -> Result<String, RemoteError> {
         }
         return Err(failed(&output_text(&merged)));
     }
-    let after = git_read(repo, &["rev-parse", "HEAD"])?;
+    let after = git_read_on(host, repo, &["rev-parse", "HEAD"])?;
     let (branch, upstream) = (branch.as_str(), shown.as_str());
     Ok(if before == after {
         tr!(
@@ -581,10 +607,14 @@ fn head_branch(repo: &Repo) -> Result<String, RemoteError> {
 /// The full and short names of the ref `branch`'s upstream is fetched to,
 /// `refs/remotes/origin/main` and `origin/main`, if it has one. Blocks until
 /// git exits.
-fn tracked(repo: &Repo, branch: &str) -> Result<Option<(String, String)>, RemoteError> {
+fn tracked(
+    host: &dyn ProcessHost,
+    repo: &Repo,
+    branch: &str,
+) -> Result<Option<(String, String)>, RemoteError> {
     let full = format!("refs/heads/{branch}");
     let format = verbatim!("--format=%(upstream) %(upstream:short)");
-    let line = git_read(repo, &["for-each-ref", format, &full])?;
+    let line = git_read_on(host, repo, &["for-each-ref", format, &full])?;
     Ok((line.split_once(' '))
         .filter(|(upstream, _)| !upstream.is_empty())
         .map(|(upstream, shown)| (upstream.to_owned(), shown.to_owned())))
@@ -617,14 +647,15 @@ const AUTH_MARKERS: &[&str] = &[
 
 /// Runs `git args` against a remote in `repo`'s working tree, never asking
 /// for credentials, as fe-git's fetch does. Blocks until git exits.
-fn git_remote(repo: &Repo, args: &[&str]) -> Result<(), RemoteError> {
+fn git_remote(host: &dyn ProcessHost, repo: &Repo, args: &[&str]) -> Result<(), RemoteError> {
     // An empty GIT_ASKPASS also keeps git from falling back to SSH_ASKPASS;
     // Git Credential Manager has its own switch.
     let mut envs = vec![("GIT_ASKPASS", ""), ("GCM_INTERACTIVE", "never")];
     let own_ssh = ["GIT_SSH_COMMAND", "GIT_SSH"]
         .iter()
         .any(|var| std::env::var_os(var).is_some())
-        || !git_read(
+        || !git_read_on(
+            host,
             repo,
             &["config", "--default", "", "--get", "core.sshCommand"],
         )?
@@ -632,7 +663,7 @@ fn git_remote(repo: &Repo, args: &[&str]) -> Result<(), RemoteError> {
     if !own_ssh {
         envs.push(("GIT_SSH_COMMAND", verbatim!("ssh -o BatchMode=yes")));
     }
-    let output = git_run(repo, args, &envs)?;
+    let output = git_run(host, repo, args, &envs)?;
     if output.status.success() {
         return Ok(());
     }
@@ -649,27 +680,47 @@ fn git_remote(repo: &Repo, args: &[&str]) -> Result<(), RemoteError> {
     )
 }
 
-/// Runs `git args` in `repo`'s working tree with `envs` too, in the C
-/// locale, never prompting; whatever its exit status. Blocks until git
+/// Runs `git args` on `host` in `repo`'s working tree with `envs` too, in
+/// the C locale, never prompting; whatever its exit status. Blocks until git
 /// exits.
 fn git_run(
+    host: &dyn ProcessHost,
     repo: &Repo,
     args: &[&str],
     envs: &[(&str, &str)],
-) -> Result<std::process::Output, RemoteError> {
-    crate::process_group::no_window(&mut Command::new("git"))
-        .current_dir(repo.workdir())
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        .envs(envs.iter().copied())
-        .stdin(std::process::Stdio::null())
-        .output()
+) -> Result<Output, RemoteError> {
+    let quiet = [("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C")];
+    git_cli(host, repo.workdir(), args, &[&quiet[..], envs].concat())
         .map_err(|error| failed(&tr!("workbench-git-error", error = error.to_string())))
 }
 
+/// Runs `git args` on `host` in `workdir`, with `envs` set too, to its end
+/// as [`std::process::Command::output`] does: stdin closed, and stdout and
+/// stderr read. Blocks until git exits.
+pub(crate) fn git_cli(
+    host: &dyn ProcessHost,
+    workdir: &Path,
+    args: &[impl AsRef<OsStr>],
+    envs: &[(&str, &str)],
+) -> io::Result<Output> {
+    let spec = ProcSpec {
+        program: "git".into(),
+        args: args.iter().map(|arg| arg.as_ref().to_owned()).collect(),
+        env: (envs.iter())
+            .map(|&(name, value)| (name.into(), value.into()))
+            .collect(),
+        cwd: workdir.to_owned(),
+        stdio: ProcStdio {
+            stdin: Pipe::Null,
+            stdout: Pipe::Piped,
+            stderr: ErrPipe::Piped,
+        },
+    };
+    host.spawn(spec).and_then(ProcessIo::output)
+}
+
 /// All a git run printed, trimmed.
-fn output_text(output: &std::process::Output) -> String {
+fn output_text(output: &Output) -> String {
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     text.trim().to_owned()
@@ -677,13 +728,13 @@ fn output_text(output: &std::process::Output) -> String {
 
 /// Publishes HEAD's branch, which has no upstream, to the remote to use; what
 /// its toast says.
-fn publish(repo: &Repo) -> Result<String, RemoteError> {
+fn publish(host: &dyn ProcessHost, repo: &Repo) -> Result<String, RemoteError> {
     let branch = match repo.current_branch()? {
         Head::Branch(branch) => branch,
         Head::Unborn(_) => return Err(failed(&no_commits())),
         Head::Detached(_) => return Err(RemoteError::Detached),
     };
-    let remote = publish_remote(repo)?;
+    let remote = publish_remote(host, repo)?;
     repo.publish(&remote)?;
     Ok(tr!(
         "workbench-git-remote-published",
@@ -694,8 +745,8 @@ fn publish(repo: &Repo) -> Result<String, RemoteError> {
 }
 
 /// `origin`, else the only remote.
-fn publish_remote(repo: &Repo) -> Result<String, RemoteError> {
-    let listed = git_read(repo, &["remote"])?;
+fn publish_remote(host: &dyn ProcessHost, repo: &Repo) -> Result<String, RemoteError> {
+    let listed = git_read_on(host, repo, &["remote"])?;
     let remotes: Vec<&str> = listed.lines().collect();
     match remotes.as_slice() {
         [] => Err(RemoteError::NoRemote),
@@ -705,13 +756,15 @@ fn publish_remote(repo: &Repo) -> Result<String, RemoteError> {
     }
 }
 
-/// What `git args` prints in `repo`'s working tree, trimmed, for what fe-git
-/// doesn't offer. Blocks until `git` exits.
+/// [`git_read_on`] this machine.
 pub(crate) fn git_read(repo: &Repo, args: &[&str]) -> Result<String, RemoteError> {
-    let output = crate::process_group::no_window(&mut Command::new("git"))
-        .current_dir(repo.workdir())
-        .args(args)
-        .output()
+    git_read_on(&LocalProcess::default(), repo, args)
+}
+
+/// What `git args`, run on `host`, prints in `repo`'s working tree, trimmed,
+/// for what fe-git doesn't offer. Blocks until `git` exits.
+fn git_read_on(host: &dyn ProcessHost, repo: &Repo, args: &[&str]) -> Result<String, RemoteError> {
+    let output = git_cli(host, repo.workdir(), args, &[])
         .map_err(|error| failed(&tr!("workbench-git-error", error = error.to_string())))?;
     if !output.status.success() {
         return Err(failed(&String::from_utf8_lossy(&output.stderr)));

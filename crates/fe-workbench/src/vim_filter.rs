@@ -4,9 +4,10 @@
 //! The shell is [`resolve_shell`]'s: the `vim.shell` setting if set, else
 //! on Unix `$SHELL` when it is an absolute path, else `/bin/sh`, run as
 //! `<shell> -c <command>`; on Windows `%COMSPEC%`, else `cmd.exe`, as
-//! `<shell> /C <command>`. Its `PATH` is the login shell's
-//! ([`fe_lsp::LoginPath::system`]) when it has one, so a fastedit started
-//! from the Dock finds the same tools a terminal does.
+//! `<shell> /C <command>`. It runs on the window's [`ProcessHost`], with
+//! `PATH` the host's login shell's when it has one
+//! ([`ProcSpec::on_login_path`]), so a fastedit started from the Dock finds
+//! the same tools a terminal does.
 //!
 //! Each of these is refused before anything runs, with a vim message: a
 //! command anyone but the user asked for
@@ -37,17 +38,16 @@
 //! row before, and `:$r !` puts its rows above it, so `:%!sort` sorts the
 //! file's lines and keeps its line break, and `:$!` filters the last line.
 //!
-//! The command runs on a thread of its own ([`run`]), in the root, its
+//! The command runs on a thread of its own ([`run_on`]), in the root, its
 //! rows on stdin from another thread (so one that never reads can't
-//! block), stdout and stderr read apart, each capped at [`OUTPUT_LIMIT`].
-//! It leads a process group of its own, which a stop kills: `SIGTERM`, then
-//! after [`GRACE`] `SIGKILL`, to whatever is left of the group, the group's
-//! leader not reaped until then so its id can't pass to another process.
-//! That happens past `vim.filter_time_limit`, past the cap, on a cancel,
-//! once the editor's tab closes or the editor goes (seen within [`WATCH`]),
-//! once its window closes, and as the app quits, which waits for the
-//! groups to go (at most [`GRACE`] and a little); none of them changes the
-//! text. A cancel is
+//! block), stdout and stderr read apart, each capped at [`OUTPUT_LIMIT`]
+//! ([`run_capped`]). It runs as a tree of its own on the host, which a stop
+//! cancels: `SIGTERM`, then after [`GRACE`] `SIGKILL`, to whatever is left
+//! of it ([`ProcessExit::cancel_within`]). That happens past
+//! `vim.filter_time_limit`, past the cap, on a cancel, once the editor's tab
+//! closes or the editor goes (seen within [`WATCH`]), once its window
+//! closes, and as the app quits, which waits for the trees to go (at most
+//! [`GRACE`] and a little); none of them changes the text. A cancel is
 //! `workbench.cancel_vim_filter`, for the focused editor's command (with
 //! none, every one in the window), or the Cancel button of the info toast
 //! a command shows once it has run [`TOAST_AFTER`], for that command; the
@@ -63,20 +63,20 @@
 //! command under way would take the output into its own undo step. Toasts
 //! show in the command's window, whichever window is active.
 
-use crate::process_group::{self, GroupId};
 use std::collections::HashMap;
-use std::io::{Read, Write as _};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+use std::process::ExitStatus;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use fe_buffer::Version;
 use fe_command::Actor;
 use fe_gpui::EditorView;
+#[cfg(doc)]
+use fe_host::ProcessExit;
+use fe_host::{ErrPipe, Pipe, ProcSpec, ProcStdio, ProcessHost, ProcessIo, ProcessKill};
 use fe_vim::{HostCommand, ShellCommand, ShellPart};
 use gpui::{
     App, AsyncApp, Context, Entity, EntityId, Focusable as _, Global, Subscription, WeakEntity,
@@ -88,6 +88,8 @@ use super::super::git_diff::E21;
 use super::super::toast::{Toast, ToastId};
 use super::{Said, message};
 use crate::Workbench;
+use crate::external_format::{Capped, Stop, run_capped};
+pub(crate) use crate::run_process::GRACE;
 use kiln_l10n::{tr, verbatim};
 
 /// What a shell command in an untrusted folder, or for a file outside the
@@ -122,8 +124,6 @@ pub(crate) const OUTPUT_LIMIT: usize = 64 << 20;
 pub(crate) const TOAST_AFTER: Duration = Duration::from_millis(500);
 /// How often the window looks for a command's tab, editor or window gone.
 pub(crate) const WATCH: Duration = Duration::from_millis(100);
-/// How long a stopped command has between `SIGTERM` and `SIGKILL`.
-pub(crate) const GRACE: Duration = Duration::from_secs(1);
 /// The command that cancels the focused editor's command, or the window's.
 #[cfg(all(test, unix))]
 pub(crate) const CANCEL: &str = "workbench.cancel_vim_filter";
@@ -299,32 +299,29 @@ pub(crate) struct Run {
     pub input: Option<String>,
     pub limit: Duration,
     /// Set to stop it.
-    pub cancel: Arc<AtomicBool>,
+    pub cancel: Stop,
     /// Its place among the app's processes, for its quit.
     pub group: Group,
 }
 
 /// The processes an app's shell commands start, from before each starts
-/// until its group's leader is reaped, whatever the windows showing them
-/// have done since: what the app's quit stops and waits for.
+/// until it's reaped, whatever the windows showing them have done since:
+/// what the app's quit stops and waits for.
 #[derive(Clone, Default)]
-pub(crate) struct Lives(Arc<Mutex<Live>>);
+pub(crate) struct Lives(Arc<(Mutex<Live>, Condvar)>);
 
 #[derive(Default)]
 struct Live {
     /// Set as the app quits: nothing starts after.
     quitting: bool,
-    /// Each command's group's id, once it has started, until its leader is
-    /// reaped, so the id is still the group's.
-    groups: HashMap<u64, Option<GroupId>>,
+    /// Each command's signals, once it has started, until it's reaped.
+    groups: HashMap<u64, Option<Arc<dyn ProcessKill>>>,
     next: u64,
 }
 
 impl Lives {
     fn lock(&self) -> MutexGuard<'_, Live> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        (self.0.0.lock()).unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// A command about to start, listed from now.
@@ -340,26 +337,21 @@ impl Lives {
     }
 
     /// Stops them all as the app quits: nothing starts after this, each
-    /// group is sent `SIGTERM`, and once their own stops have killed and
+    /// tree is sent `SIGTERM`, and once their own stops have killed and
     /// reaped them (at most a little past [`GRACE`]), or the wait is over,
-    /// what's left is sent `SIGKILL`.
+    /// what's left is killed.
     fn quit(&self) {
-        {
-            let mut live = self.lock();
-            live.quitting = true;
-            for &group in live.groups.values().flatten() {
-                // A group whose leader isn't reaped while it's listed and the
-                // lock is held, so it keeps its id.
-                process_group::terminate(group);
-            }
+        let mut live = self.lock();
+        live.quitting = true;
+        for kill in live.groups.values().flatten() {
+            kill.terminate();
         }
-        let deadline = Instant::now() + GRACE + Duration::from_millis(200);
-        while !self.lock().groups.is_empty() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        for &group in self.lock().groups.values().flatten() {
-            // As above.
-            process_group::kill(group);
+        let wait = GRACE + Duration::from_millis(200);
+        let (live, _) = (self.0.1)
+            .wait_timeout_while(live, wait, |live| !live.groups.is_empty())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for kill in live.groups.values().flatten() {
+            kill.kill();
         }
     }
 }
@@ -378,44 +370,35 @@ impl Default for Group {
 }
 
 impl Group {
-    /// Starts the command with `spawn`, its group listed as it starts;
+    /// Starts the command with `spawn`, its signals listed as it starts;
     /// `None` if the app is quitting, when nothing starts.
     fn start(
         &self,
-        spawn: impl FnOnce() -> std::io::Result<Child>,
-    ) -> Option<std::io::Result<Child>> {
+        spawn: impl FnOnce() -> std::io::Result<ProcessIo>,
+    ) -> Option<std::io::Result<ProcessIo>> {
         let mut live = self.lives.lock();
         if live.quitting {
-            live.groups.remove(&self.key);
+            drop(live);
+            self.reaping();
             return None;
         }
         let spawned = spawn();
         match &spawned {
-            Ok(child) => {
-                let group = process_group::group_of(child);
-                live.groups.insert(self.key, group);
+            Ok(io) => {
+                live.groups.insert(self.key, Some(io.kill.clone()));
             }
             Err(_) => {
-                live.groups.remove(&self.key);
+                drop(live);
+                self.reaping();
             }
         }
         Some(spawned)
     }
 
-    /// Signals the group with `send` ([`process_group::terminate`] or
-    /// [`process_group::kill`]), if its leader isn't reaped.
-    fn signal(&self, send: fn(GroupId)) {
-        let live = self.lives.lock();
-        if let Some(&Some(group)) = live.groups.get(&self.key) {
-            // The group's leader, not reaped while it's listed and the lock
-            // is held, keeps its id.
-            send(group);
-        }
-    }
-
-    /// Takes the group off the list, for its leader to be reaped.
+    /// Takes the command off the list: it's reaped, or never started.
     fn reaping(&self) {
         self.lives.lock().groups.remove(&self.key);
+        self.lives.0.1.notify_all();
     }
 }
 
@@ -438,32 +421,38 @@ pub(crate) enum Outcome {
     TooMuch,
 }
 
-/// Runs `run` to its end, blocking: see the module docs. A stopped
-/// command's group is killed after [`GRACE`] on a thread of its own, once
-/// this has returned.
+/// [`run_on`] this machine, as a local window's host runs it.
+#[cfg(test)]
 pub(crate) fn run(run: Run) -> Outcome {
-    let mut command = Command::new(&run.shell.program);
-    command
-        .arg(run.shell.flag)
-        .arg(&run.line)
-        .current_dir(&run.cwd)
-        .stdin(match run.input {
-            Some(_) => Stdio::piped(),
-            None => Stdio::null(),
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    process_group::lead_group(&mut command);
-    if let Some(path) = fe_lsp::LoginPath::system().path() {
-        command.env("PATH", path);
-    }
-    if run.cancel.load(Ordering::SeqCst) {
+    run_on(&*crate::local_hosts().process, run)
+}
+
+/// Runs `run` on `host` to its end, blocking: see the module docs. A
+/// stopped command's tree is cancelled within [`GRACE`] on a thread of its
+/// own, once this has returned.
+pub(crate) fn run_on(host: &dyn ProcessHost, run: Run) -> Outcome {
+    let spec = ProcSpec {
+        program: run.shell.program.clone().into(),
+        args: vec![run.shell.flag.into(), run.line.into()],
+        env: Vec::new(),
+        cwd: run.cwd,
+        stdio: ProcStdio {
+            stdin: match run.input {
+                Some(_) => Pipe::Piped,
+                None => Pipe::Null,
+            },
+            stdout: Pipe::Piped,
+            stderr: ErrPipe::Piped,
+        },
+    };
+    let spec = spec.on_login_path(host);
+    if run.cancel.is_set() {
         run.group.reaping();
         return Outcome::Cancelled;
     }
     let started = Instant::now();
-    let mut child = match run.group.start(|| command.spawn()) {
-        Some(Ok(child)) => child,
+    let io = match run.group.start(|| host.spawn(spec)) {
+        Some(Ok(io)) => io,
         Some(Err(error)) => {
             let program = run.shell.program.as_str();
             let error = error.to_string();
@@ -476,97 +465,46 @@ pub(crate) fn run(run: Run) -> Outcome {
         }
         None => return Outcome::Cancelled,
     };
-    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), run.input) {
-        // A command that stops reading (or never starts) closes the pipe:
-        // that's its business.
-        thread::spawn(move || drop(stdin.write_all(input.as_bytes())));
-    }
-    let over = Arc::new(AtomicBool::new(false));
-    let stdout = read_capped(child.stdout.take(), over.clone());
-    let stderr = read_capped(child.stderr.take(), over.clone());
+    let input = run.input.map(String::into_bytes);
     let deadline = started + run.limit;
-    let stop = loop {
-        if over.load(Ordering::SeqCst) {
-            break Outcome::TooMuch;
+    let group = run.group;
+    let reaped = move || group.reaping();
+    let (status, stdout, stderr) =
+        match run_capped(io, input, OUTPUT_LIMIT, &run.cancel, Some(deadline), reaped) {
+            Capped::Exited {
+                status,
+                stdout,
+                stderr,
+            } => (status, stdout, stderr),
+            Capped::Stopped => return Outcome::Cancelled,
+            Capped::TooMuch => return Outcome::TooMuch,
+            Capped::TimedOut => return Outcome::TimedOut,
+        };
+    let code = match status {
+        Ok(status) => (status.code()).unwrap_or_else(|| 128 + signal_of(&status).unwrap_or(0)),
+        Err(error) => {
+            let error = error.to_string();
+            let failed = tr!("workbench-workbench-filter-cant-wait", error = error);
+            return Outcome::Failed(failed.into());
         }
-        if run.cancel.load(Ordering::SeqCst) {
-            break Outcome::Cancelled;
-        }
-        if exited(&child) && stdout.is_finished() && stderr.is_finished() {
-            let read = |reader: JoinHandle<Vec<u8>>| reader.join().unwrap_or_default();
-            let (stdout, stderr) = (read(stdout), read(stderr));
-            // A reader may pass the cap as it ends, after the check above:
-            // stopped as any run past it, the leader still not reaped.
-            if stdout.len() > OUTPUT_LIMIT || stderr.len() > OUTPUT_LIMIT {
-                stop_group(child, run.group);
-                return Outcome::TooMuch;
-            }
-            run.group.reaping();
-            let status = child.wait();
-            let code = match status {
-                Ok(status) => status
-                    .code()
-                    .unwrap_or_else(|| 128 + process_group::signal_of(&status).unwrap_or(0)),
-                Err(error) => {
-                    let error = error.to_string();
-                    let failed = tr!("workbench-workbench-filter-cant-wait", error = error);
-                    return Outcome::Failed(failed.into());
-                }
-            };
-            let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-            return Outcome::Exited {
-                code,
-                stdout: text(stdout),
-                stderr: text(stderr),
-            };
-        }
-        if Instant::now() >= deadline {
-            break Outcome::TimedOut;
-        }
-        thread::sleep(Duration::from_millis(5));
     };
-    // The readers are left to end as the pipes close: a process that left
-    // the group may hold them open.
-    stop_group(child, run.group);
-    stop
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    Outcome::Exited {
+        code,
+        stdout: text(stdout),
+        stderr: text(stderr),
+    }
 }
 
-/// Whether `child` has exited, without reaping it: until it's reaped, its
-/// id, which is its group's, can't go to another process.
-fn exited(child: &Child) -> bool {
-    process_group::exited(child)
-}
-
-/// Reads `pipe` to its end on a thread of its own, up to one byte past
-/// [`OUTPUT_LIMIT`], which sets `over`.
-fn read_capped(
-    pipe: Option<impl Read + Send + 'static>,
-    over: Arc<AtomicBool>,
-) -> JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut read = Vec::new();
-        if let Some(pipe) = pipe {
-            let _ = pipe.take(OUTPUT_LIMIT as u64 + 1).read_to_end(&mut read);
-        }
-        if read.len() > OUTPUT_LIMIT {
-            over.store(true, Ordering::SeqCst);
-        }
-        read
-    })
-}
-
-/// Stops `child`'s process group: `SIGTERM` now, and after [`GRACE`]
-/// `SIGKILL` to whatever is left of it, such as a process that ignores
-/// `SIGTERM`, on a thread of its own. The child, the group's leader, is
-/// reaped only after that, so the group's id is still its own.
-fn stop_group(mut child: Child, group: Group) {
-    group.signal(process_group::terminate);
-    thread::spawn(move || {
-        thread::sleep(GRACE);
-        group.signal(process_group::kill);
-        group.reaping();
-        let _ = child.wait();
-    });
+/// The signal that ended a program, if one did: never, on Windows.
+fn signal_of(status: &ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    return std::os::unix::process::ExitStatusExt::signal(status);
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
 }
 
 /// What a filter does with the output: `rows` (from 0) replaced, or put
@@ -601,7 +539,7 @@ impl Running {
                 if let Some(running) = cx.try_global::<Running>() {
                     (running.runs.values())
                         .filter(|run| run.window == window)
-                        .for_each(|run| run.cancel.store(true, Ordering::SeqCst));
+                        .for_each(|run| run.cancel.set());
                 }
             });
             cx.set_global(Running {
@@ -623,7 +561,7 @@ fn stop_all(cx: &mut App) {
         return;
     };
     for run in running.runs.values() {
-        run.cancel.store(true, Ordering::SeqCst);
+        run.cancel.set();
     }
     running.lives.quit();
 }
@@ -635,7 +573,7 @@ struct Filter {
     /// The workbench it runs for, and its window.
     workbench: EntityId,
     window: WindowId,
-    cancel: Arc<AtomicBool>,
+    cancel: Stop,
     /// The toast that offers to cancel it, once shown.
     toast: Option<ToastId>,
 }
@@ -784,7 +722,8 @@ impl Workbench {
             };
             (job, input, model.snapshot().version())
         };
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Stop::default();
+        let host = self.hosts.process.clone();
         let running = Running::of(cx);
         let group = running.lives.register();
         running.next += 1;
@@ -801,7 +740,7 @@ impl Workbench {
         let (sender, receiver) = async_channel::bounded(1);
         let spawned = thread::Builder::new()
             .name(verbatim!("vim filter").into())
-            .spawn(move || drop(sender.send_blocking(self::run(run))));
+            .spawn(move || drop(sender.send_blocking(run_on(&*host, run))));
         if let Err(error) = spawned {
             let error = error.to_string();
             let failed = tr!(
@@ -881,7 +820,7 @@ impl Workbench {
         };
         (running.runs.iter())
             .filter(ours)
-            .for_each(|(_, run)| run.cancel.store(true, Ordering::SeqCst));
+            .for_each(|(_, run)| run.cancel.set());
     }
 
     /// Puts `outcome`, the end of `done`'s command, in its editor, if it
@@ -999,7 +938,7 @@ async fn watch(
                 );
                 let shown = open && shown;
                 if !shown {
-                    cancel.store(true, Ordering::SeqCst);
+                    cancel.set();
                     return None;
                 }
                 let toast = run_of(editor_id, id, cx)?.toast;
@@ -1008,7 +947,7 @@ async fn watch(
                         let cancel = cancel.clone();
                         move |choice: Option<usize>| {
                             if choice == Some(0) {
-                                cancel.store(true, Ordering::SeqCst);
+                                cancel.set();
                             }
                         }
                     };

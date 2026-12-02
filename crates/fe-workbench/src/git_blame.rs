@@ -61,6 +61,7 @@ use fe_editor::{
 };
 use fe_git::{BlameRun, CommitInfo, Repo};
 use fe_gpui::{DiffSide, DiffView, EditorView, HoverContent};
+use fe_host::ProcessHost;
 use gpui::{
     App, AppContext as _, Context, Entity, EntityId, Global, SharedString, Subscription, Task,
     WeakEntity, Window,
@@ -71,7 +72,7 @@ use kiln_shell::PaneView as _;
 
 use super::{
     Workbench,
-    git_commands::{GitCommand, GitOp, Owner},
+    git_commands::{GitCommand, GitOp, Owner, git_remote::git_cli},
     git_diff,
 };
 use crate::{Pane, git};
@@ -1023,7 +1024,8 @@ fn open_line_commit(
         Err(answer) => return workbench.fail_git_op(&op, answer.to_string(), cx),
     };
     let (path, text, row) = (ask.path.clone(), ask.text.clone(), ask.row);
-    let read = cx.background_spawn(async move { read_origin(&path, &text, row) });
+    let host = workbench.hosts.process.clone();
+    let read = cx.background_spawn(async move { read_origin(&*host, &path, &text, row) });
     cx.spawn_in(window, async move |workbench, cx| {
         let read = read.await;
         (workbench.update_in(cx, |workbench, window, cx| {
@@ -1071,9 +1073,14 @@ struct Origin {
 /// texts at the origin's parent (empty if the commit added it) and at the
 /// commit; `None` for a row not committed yet, or a file not in HEAD; or
 /// the answer. The row is matched to HEAD's as [`Repo::blame`] matches
-/// them ([`head_row`]), and HEAD's row is traced. Runs on the background
-/// executor.
-fn read_origin(path: &Path, text: &str, row: u32) -> Result<Option<(Origin, Texts)>, String> {
+/// them ([`head_row`]), and HEAD's row is traced, with git run on `host`.
+/// Runs on the background executor.
+fn read_origin(
+    host: &dyn ProcessHost,
+    path: &Path,
+    text: &str,
+    row: u32,
+) -> Result<Option<(Origin, Texts)>, String> {
     let (repo, real) = repo(path)?;
     if text.len() > MAX_BYTES {
         return Err(too_large().to_string());
@@ -1090,7 +1097,7 @@ fn read_origin(path: &Path, text: &str, row: u32) -> Result<Option<(Origin, Text
     let Some(row) = head_row(&head, text, row) else {
         return Ok(None);
     };
-    let Some(origin) = blame_row(repo.workdir(), &real, row)? else {
+    let Some(origin) = blame_row(host, repo.workdir(), &real, row)? else {
         return Ok(None);
     };
     let at = |commit: &str, path: &Path| {
@@ -1175,16 +1182,21 @@ fn rows(data: &[u8]) -> Rows<'_> {
 }
 
 /// The origin of row `row` of `real`'s blob in HEAD, in `workdir`, from
-/// `git blame --porcelain`, which follows the row through renames and
-/// rows like it. Blocks until `git` exits.
-fn blame_row(workdir: &Path, real: &Path, row: u32) -> Result<Option<Origin>, String> {
+/// `git blame --porcelain` run on `host`, which follows the row through
+/// renames and rows like it. Blocks until `git` exits.
+fn blame_row(
+    host: &dyn ProcessHost,
+    workdir: &Path,
+    real: &Path,
+    row: u32,
+) -> Result<Option<Origin>, String> {
     let relative = real.strip_prefix(workdir).unwrap_or(real);
     let lines = format!("{0},{0}", row + 1);
-    let output = crate::process_group::no_window(&mut std::process::Command::new("git"))
-        .current_dir(workdir)
-        .args(["blame", "--porcelain", "-L", &lines, "HEAD", "--"])
-        .arg(relative)
-        .output()
+    let args = ["blame", "--porcelain", "-L", &lines, "HEAD", "--"];
+    let args: Vec<&std::ffi::OsStr> = (args.iter().map(|arg| arg.as_ref()))
+        .chain([relative.as_os_str()])
+        .collect();
+    let output = git_cli(host, workdir, &args, &[])
         .map_err(|error| tr!("workbench-git-error", error = error.to_string()).to_string())?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());

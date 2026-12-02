@@ -849,6 +849,7 @@ impl Workbench {
         let bounds = cx.observe_window_bounds(window, |workbench, window, _| {
             (workbench.layout_keys.bounds).set(Some(window.window_bounds()))
         });
+        let format_host = hosts.process.clone();
         let mut workbench = Self {
             panel,
             dock,
@@ -920,7 +921,7 @@ impl Workbench {
             _plugin_prompt: crate::plugin_host::PluginPrompt::new(window, cx),
             trust: kiln_shell::trust::RootTrust::new(trust::prompt()),
             lsp: Lsp::new(),
-            format_runner: Rc::new(crate::external_format::ProcessRunner),
+            format_runner: Rc::new(crate::external_format::HostRunner::new(format_host)),
             root_subscription,
             changes_subscription,
             root_settings: Self::watch_root_settings(launch_root.as_deref(), cx),

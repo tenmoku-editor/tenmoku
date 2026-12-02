@@ -42,23 +42,31 @@
 //!
 //! # The real runner
 //!
-//! [`ProcessRunner`] looks a bare program up with
-//! [`LoginPath::resolve`](fe_lsp::LoginPath::resolve), as the language servers
-//! do: the login shell's `PATH`, so a Dock launch finds what a terminal does,
-//! with its relative entries skipped, so a `PATH` holding `.` can't run a
-//! `prettier` a cloned repository ships. The first run may be the one that
-//! starts that shell, and pays for it out of its `timeout_ms`.
+//! [`HostRunner`] starts the program on a [`ProcessHost`], a window's
+//! ([`ProcessRunner`] on this machine's). A bare program is looked up with
+//! [`LoginPath::resolve`](fe_lsp::LoginPath::resolve) on the host's login
+//! `PATH`, as the language servers do: the login shell's, so a Dock launch
+//! finds what a terminal does, with its relative entries skipped, so a `PATH`
+//! holding `.` can't run a `prettier` a cloned repository ships. The first run
+//! may be the one that starts that shell, and pays for it out of its
+//! `timeout_ms`.
 //!
 //! Each run waits on a thread of its own, not an executor worker: the timer
 //! that ends a hung run needs a worker, so hung runs mustn't hold them all.
 //!
-//! The child leads a process group of its own, as `npx` and the like leave
-//! children of their own behind. Dropping the run stops the group: `SIGTERM`,
-//! then after [`GRACE`] `SIGKILL`, the leader not reaped until then so its id
-//! can't pass to another process. A process that left the group while holding
-//! the pipes open, as a formatter's daemon might, looks like one still
+//! The program runs as a tree of its own on the host, as `npx` and the like
+//! leave children of their own behind ([`ProcessHost::spawn`]). Dropping the
+//! run cancels the tree on a thread of its own: `SIGTERM`, then after
+//! [`GRACE`] `SIGKILL` ([`ProcessExit::cancel_within`]). Once its stdout and
+//! stderr have ended, the program is waited for on a thread of its own, and
+//! what it leaves running is killed ([`ProcessExit::wait`]); a drop then kills
+//! the tree at once, as it has nothing more to say. A process that left the tree while
+//! holding the pipes open, as a formatter's daemon might, looks like one still
 //! running: the run ends at its timeout. Nothing here stops a run as the app
 //! quits: its caller has to drop the run for that.
+//!
+//! [`ProcessExit::cancel_within`]: fe_host::ProcessExit::cancel_within
+//! [`ProcessExit::wait`]: fe_host::ProcessExit::wait
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -70,14 +78,16 @@ use std::ops::Range;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::process_group;
+use crate::run_process::{GRACE, SystemLoginShell};
 use fe_config::FormatterSettings;
+use fe_host::{ErrPipe, LocalProcess, Pipe, ProcSpec, ProcStdio, ProcessHost, ProcessIo};
 use fe_lsp::LoginPath;
 use futures::future::{Either, select};
 use gpui::BackgroundExecutor;
@@ -91,10 +101,6 @@ const UNTITLED: &str = "untitled";
 /// copy may be: what a formatter of a file that fits in a buffer has no reason
 /// to pass, and what bounds the memory a runaway one takes.
 pub const OUTPUT_LIMIT: usize = 64 << 20;
-/// How long a stopped run has between `SIGTERM` and `SIGKILL`.
-const GRACE: Duration = Duration::from_secs(1);
-/// How often a run looks for its end, or for being stopped.
-const POLL: Duration = Duration::from_millis(5);
 /// How many names a temporary directory tries before giving up.
 const TEMP_ATTEMPTS: u32 = 100;
 
@@ -430,25 +436,46 @@ impl Drop for TempCopy {
     }
 }
 
-/// The [`Runner`] that starts real processes; see the module docs.
+/// The [`Runner`] that starts real processes on a host, a window's; see the
+/// module docs.
+#[derive(Clone)]
+pub struct HostRunner(Arc<dyn ProcessHost>);
+
+impl HostRunner {
+    /// Runs programs on `host`.
+    pub fn new(host: Arc<dyn ProcessHost>) -> Self {
+        Self(host)
+    }
+}
+
+impl Runner for HostRunner {
+    fn run(&self, spec: RunSpec) -> Pin<Box<dyn Future<Output = io::Result<RunOutput>>>> {
+        let host = self.0.clone();
+        on_own_thread(move |stopped| run_process(&*host, spec, stopped))
+    }
+}
+
+/// A [`HostRunner`] on this machine, which looks programs up on the login
+/// shell's `PATH`, as a local window's host does.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcessRunner;
 
 impl Runner for ProcessRunner {
     fn run(&self, spec: RunSpec) -> Pin<Box<dyn Future<Output = io::Result<RunOutput>>>> {
-        on_own_thread(move |stopped| run_process(spec, stopped))
+        let local = LocalProcess::with_login_shell(Arc::new(SystemLoginShell));
+        HostRunner::new(Arc::new(local)).run(spec)
     }
 }
 
 /// Runs `work`, which blocks, on a thread of its own, and answers what it does.
-/// Dropping the future sets the flag `work` is given, which it has to look at
+/// Dropping the future sets the [`Stop`] `work` is given, which it has to heed
 /// to stop. Not on the executor's workers: there are few of them, and the timer
 /// that would stop a hung run needs one, so enough hung runs at once could
 /// never time out.
 pub(crate) fn on_own_thread<T: Send + 'static>(
-    work: impl FnOnce(&AtomicBool) -> io::Result<T> + Send + 'static,
+    work: impl FnOnce(&Stop) -> io::Result<T> + Send + 'static,
 ) -> Pin<Box<dyn Future<Output = io::Result<T>>>> {
-    let stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
+    let stop = StopOnDrop(Stop::default());
     let stopped = stop.0.clone();
     let (sender, answer) = async_channel::bounded(1);
     let thread = thread::Builder::new()
@@ -468,41 +495,92 @@ pub(crate) fn on_own_thread<T: Send + 'static>(
     })
 }
 
-/// Sets its flag as it goes, which is how a blocked thread hears of a drop.
-struct StopOnDrop(Arc<AtomicBool>);
+/// Sets its stop as it goes, which is how a blocked thread hears of a drop.
+struct StopOnDrop(Stop);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.set();
     }
 }
 
-/// Runs `spec` to its end, blocking, until `stopped` is set. The run's group
-/// is stopped on a thread of its own, once this has returned.
-fn run_process(spec: RunSpec, stopped: &AtomicBool) -> io::Result<RunOutput> {
+/// A stop, set once from any thread, that work blocked on something else
+/// hears of at once: setting it calls what [`Self::on_set`] left it.
+#[derive(Clone, Default)]
+pub(crate) struct Stop(Arc<StopState>);
+
+#[derive(Default)]
+struct StopState {
+    set: AtomicBool,
+    then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Stop {
+    /// Sets it, and calls what [`Self::on_set`] left, if it hasn't been.
+    pub(crate) fn set(&self) {
+        self.0.set.store(true, Ordering::SeqCst);
+        let then = self.then().take();
+        if let Some(then) = then {
+            then();
+        }
+    }
+
+    /// Whether it's set.
+    pub(crate) fn is_set(&self) -> bool {
+        self.load(Ordering::SeqCst)
+    }
+
+    /// Whether it's set, read as an atomic flag is.
+    pub(crate) fn load(&self, order: Ordering) -> bool {
+        self.0.set.load(order)
+    }
+
+    /// Calls `then` as it's set, or at once if it is: in place of what an
+    /// earlier call left.
+    pub(crate) fn on_set(&self, then: impl FnOnce() + Send + 'static) {
+        let mut slot = self.then();
+        if self.is_set() {
+            drop(slot);
+            return then();
+        }
+        *slot = Some(Box::new(then));
+    }
+
+    fn then(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn FnOnce() + Send>>> {
+        (self.0.then.lock()).unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Runs `spec` on `host` to its end, blocking, until `stopped` is set: see
+/// [`run_capped`].
+fn run_process(host: &dyn ProcessHost, spec: RunSpec, stopped: &Stop) -> io::Result<RunOutput> {
     let login = LoginPath::system();
+    let path = host.login_path();
     let cwd = spec.cwd.as_deref().unwrap_or(Path::new(""));
-    let program = resolve_program(login, Path::new(&spec.program), None, cwd)?;
-    let mut command = Command::new(program);
-    command
-        .args(&spec.args)
-        .stdin(match spec.stdin {
-            Some(_) => Stdio::piped(),
-            None => Stdio::null(),
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    process_group::lead_group(&mut command);
-    if let Some(cwd) = &spec.cwd {
-        command.current_dir(cwd);
-    }
-    if let Some(path) = login.path() {
-        command.env("PATH", path);
-    }
-    if stopped.load(Ordering::SeqCst) {
+    let program = resolve_program(login, Path::new(&spec.program), path.as_deref(), cwd)?;
+    let run = ProcSpec {
+        program: program.into_os_string(),
+        args: spec.args,
+        env: Vec::new(),
+        // Wherever this process is, for none.
+        cwd: match &spec.cwd {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir()?,
+        },
+        stdio: ProcStdio {
+            stdin: match spec.stdin {
+                Some(_) => Pipe::Piped,
+                None => Pipe::Null,
+            },
+            stdout: Pipe::Piped,
+            stderr: ErrPipe::Piped,
+        },
+    };
+    let run = run.on_login_path(host);
+    if stopped.is_set() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let mut child = command.spawn().map_err(|error| match &spec.cwd {
+    let io = host.spawn(run).map_err(|error| match &spec.cwd {
         // Spawning says the same of a directory that's gone as of a missing
         // program, which is the one thing NotFound may mean.
         Some(cwd) if error.kind() == io::ErrorKind::NotFound && !cwd.is_dir() => {
@@ -513,40 +591,18 @@ fn run_process(spec: RunSpec, stopped: &AtomicBool) -> io::Result<RunOutput> {
         }
         _ => error,
     })?;
-    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), spec.stdin) {
-        // On a thread of its own, so a program that writes before it has read
-        // everything can't block on this, nor this on it. One that stops
-        // reading closes the pipe: that's its business.
-        thread::spawn(move || drop(stdin.write_all(&input)));
-    }
-    let over = Arc::new(AtomicBool::new(false));
-    let stdout = read_capped(child.stdout.take(), over.clone());
-    let stderr = read_capped(child.stderr.take(), over.clone());
-    loop {
-        if stopped.load(Ordering::SeqCst) {
-            stop_group(child);
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        if over.load(Ordering::SeqCst) {
-            stop_group(child);
-            return Err(io::Error::other(too_much_output()));
-        }
-        if exited(&child) && stdout.is_finished() && stderr.is_finished() {
-            let read = |reader: JoinHandle<Vec<u8>>| reader.join().unwrap_or_default();
-            let (stdout, stderr) = (read(stdout), read(stderr));
-            // A reader may pass the cap as it ends, after the check above.
-            if stdout.len() > OUTPUT_LIMIT || stderr.len() > OUTPUT_LIMIT {
-                stop_group(child);
-                return Err(io::Error::other(too_much_output()));
-            }
-            let code = child.wait()?.code();
-            return Ok(RunOutput {
-                code,
-                stdout,
-                stderr,
-            });
-        }
-        thread::sleep(POLL);
+    match run_capped(io, spec.stdin, OUTPUT_LIMIT, stopped, None, || {}) {
+        Capped::Exited {
+            status,
+            stdout,
+            stderr,
+        } => Ok(RunOutput {
+            code: status?.code(),
+            stdout,
+            stderr,
+        }),
+        Capped::TooMuch => Err(io::Error::other(too_much_output())),
+        Capped::Stopped | Capped::TimedOut => Err(io::ErrorKind::Interrupted.into()),
     }
 }
 
@@ -596,44 +652,131 @@ pub(crate) fn resolve_program(
     })
 }
 
-/// Whether `child` has exited, without reaping it: until it's reaped, its id,
-/// which is its group's, can't go to another process.
-fn exited(child: &Child) -> bool {
-    process_group::exited(child)
+/// How [`run_capped`] ended.
+#[derive(Debug)]
+pub(crate) enum Capped {
+    /// Its stdout and stderr ended, and it was reaped: its status, and what
+    /// it wrote to each.
+    Exited {
+        status: io::Result<ExitStatus>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    /// Its [`Stop`] was set.
+    Stopped,
+    /// Its stdout or stderr passed the cap.
+    TooMuch,
+    /// It ran to its deadline.
+    TimedOut,
+}
+
+/// What [`run_capped`] hears.
+enum Heard {
+    /// A stream ended: `over` if past the cap.
+    Ended { over: bool },
+    /// The program was reaped, once both streams had ended.
+    Exited(io::Result<ExitStatus>),
+    /// The stop was set.
+    Stop,
+}
+
+/// Runs `io`, a program started with stdout and stderr piped, to its end,
+/// blocking: `input` written to its stdin on a thread of its own (so a program
+/// that writes before it has read everything can't block on it, and one that
+/// stops reading closes the pipe), and stdout and stderr each read on one,
+/// up to one byte past `limit`. Once both have ended it's waited for on a
+/// thread of its own, which reaps it and kills what it left running
+/// ([`ProcessExit::wait`](fe_host::ProcessExit::wait)), and it has ended once
+/// that's done. If `stop` is set, a stream passes `limit` or `deadline` comes
+/// first, its tree is cancelled within [`GRACE`] on a thread of its own, and
+/// the readers are left to end as the pipes close, as a process that left the
+/// tree may hold them open; once both streams have ended, the tree is killed
+/// at once instead, as it has nothing more to say. `reaped` is called once
+/// the program is reaped, however it ends.
+pub(crate) fn run_capped(
+    mut io: ProcessIo,
+    input: Option<Vec<u8>>,
+    limit: usize,
+    stop: &Stop,
+    deadline: Option<Instant>,
+    reaped: impl FnOnce() + Send + 'static,
+) -> Capped {
+    if let (Some(mut stdin), Some(input)) = (io.stdin.take(), input) {
+        thread::spawn(move || drop(stdin.write_all(&input)));
+    }
+    let (heard, hear) = mpsc::channel();
+    let stdout = read_capped(io.stdout.take(), limit, heard.clone());
+    let stderr = read_capped(io.stderr.take(), limit, heard.clone());
+    let exits = heard.clone();
+    stop.on_set(move || {
+        let _ = heard.send(Heard::Stop);
+    });
+    let next = || match deadline {
+        Some(deadline) => hear.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+        None => hear.recv().map_err(|_| RecvTimeoutError::Disconnected),
+    };
+    let mut open = 2;
+    while open > 0 {
+        let ended = match next() {
+            Ok(Heard::Ended { over: false }) => {
+                open -= 1;
+                continue;
+            }
+            Ok(Heard::Ended { over: true }) => Capped::TooMuch,
+            Ok(Heard::Stop) | Ok(Heard::Exited(_)) | Err(RecvTimeoutError::Disconnected) => {
+                Capped::Stopped
+            }
+            Err(RecvTimeoutError::Timeout) => Capped::TimedOut,
+        };
+        let mut exited = io.exited;
+        thread::spawn(move || {
+            drop(exited.cancel_within(GRACE));
+            reaped();
+        });
+        return ended;
+    }
+    let read = |reader: JoinHandle<Vec<u8>>| reader.join().unwrap_or_default();
+    let (stdout, stderr) = (read(stdout), read(stderr));
+    let mut exited = io.exited;
+    thread::spawn(move || {
+        let status = exited.wait();
+        reaped();
+        let _ = exits.send(Heard::Exited(status));
+    });
+    let ended = loop {
+        match next() {
+            Ok(Heard::Ended { .. }) => continue,
+            // A stop that came as it exited still stops it.
+            Ok(Heard::Exited(_)) if stop.is_set() => return Capped::Stopped,
+            Ok(Heard::Exited(status)) => {
+                return Capped::Exited {
+                    status,
+                    stdout,
+                    stderr,
+                };
+            }
+            Ok(Heard::Stop) | Err(RecvTimeoutError::Disconnected) => break Capped::Stopped,
+            Err(RecvTimeoutError::Timeout) => break Capped::TimedOut,
+        }
+    };
+    io.kill.kill();
+    ended
 }
 
 /// Reads `pipe` to its end on a thread of its own, up to one byte past
-/// [`OUTPUT_LIMIT`], which sets `over`.
+/// `limit`, and tells `heard` it has ended, and whether past `limit`.
 fn read_capped(
     pipe: Option<impl Read + Send + 'static>,
-    over: Arc<AtomicBool>,
+    limit: usize,
+    heard: Sender<Heard>,
 ) -> JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut read = Vec::new();
         if let Some(pipe) = pipe {
-            let _ = pipe.take(OUTPUT_LIMIT as u64 + 1).read_to_end(&mut read);
+            let _ = pipe.take(limit as u64 + 1).read_to_end(&mut read);
         }
-        if read.len() > OUTPUT_LIMIT {
-            over.store(true, Ordering::SeqCst);
-        }
+        let over = read.len() > limit;
+        let _ = heard.send(Heard::Ended { over });
         read
     })
-}
-
-/// Stops `child`'s process group: `SIGTERM` now, and after [`GRACE`] `SIGKILL`
-/// to whatever is left of it, on a thread of its own. The child, the group's
-/// leader, is reaped only after that, so the group's id is still its own.
-fn stop_group(mut child: Child) {
-    let Some(group) = process_group::group_of(&child) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return;
-    };
-    // The group's leader isn't reaped until below, so it keeps its id.
-    process_group::terminate(group);
-    thread::spawn(move || {
-        thread::sleep(GRACE);
-        process_group::kill(group);
-        let _ = child.wait();
-    });
 }

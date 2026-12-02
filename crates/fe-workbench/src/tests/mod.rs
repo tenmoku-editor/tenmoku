@@ -179,6 +179,7 @@ mod problems_b3;
 mod problems_detail;
 mod problems_detail_scheme;
 mod process_host;
+mod process_host_tools;
 mod project_drag;
 mod project_folder_icons;
 mod project_menu;
@@ -331,6 +332,38 @@ pub(crate) fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.run_until_parked();
+}
+
+/// Runs workbench command `id` as the palette would, for what has the focus,
+/// then [`draw`]s.
+pub(crate) fn run_command(id: &str, cx: &mut VisualTestContext) {
+    let context = fe_command::ContextStack::new().with(fe_command::ContextFrame::new("workbench"));
+    let run =
+        fe_gpui::commands::RunCommand(fe_command::Invocation::of(id).unwrap().context(context));
+    cx.update(|window, cx| window.dispatch_action(Box::new(run), cx));
+    draw(cx);
+}
+
+/// Runs `git args` in `dir`, with the developer's own config shut out and a
+/// fixed identity and default branch: its output, trimmed.
+pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("run git");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "git {args:?} failed: {stderr}");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
 /// The ids of the sidebar rail's buttons, top to bottom, as last drawn.
