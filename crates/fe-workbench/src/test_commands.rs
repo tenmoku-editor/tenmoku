@@ -196,13 +196,19 @@ impl Workbench {
     /// Whether every file the window edits is saved; if not, says the tests
     /// won't run. A save that failed has said why.
     pub(crate) fn all_saved(&self, cx: &mut Context<Self>) -> bool {
+        self.all_saved_or(not_saved(), cx)
+    }
+
+    /// Whether every file the window edits is saved; if not, warns with
+    /// `message`.
+    pub(crate) fn all_saved_or(&self, message: String, cx: &mut Context<Self>) -> bool {
         let unsaved = self.file_editors(cx).into_iter().any(|editor| {
             let view = editor.read(cx);
             let model = view.model();
             model.path().is_some() && !view.is_read_only() && model.is_dirty()
         });
         if unsaved {
-            toast::show(cx, Toast::warning(not_saved()));
+            toast::show(cx, Toast::warning(message));
         }
         !unsaved
     }

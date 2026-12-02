@@ -590,23 +590,6 @@ fn prune(key: EntityId, runs: &Entity<crate::runs::Runs>, cx: &mut App) {
 }
 
 impl Workbench {
-    /// Whether every file the window edits is saved; if not, says the build
-    /// won't run. As [`Workbench::all_saved`], with the build's words.
-    fn build_saved(&self, cx: &mut Context<Self>) -> bool {
-        let unsaved = self.file_editors(cx).into_iter().any(|editor| {
-            let view = editor.read(cx);
-            let model = view.model();
-            model.path().is_some() && !view.is_read_only() && model.is_dirty()
-        });
-        if unsaved {
-            toast::show(
-                cx,
-                Toast::warning(tr!("workbench-build-runs-not-saved").to_string()),
-            );
-        }
-        !unsaved
-    }
-
     /// `runs.build`: saves the window's files, works out the build off the
     /// main thread, and starts it if the root is still the one it was for.
     /// A root that isn't trusted is refused with a toast offering to trust
@@ -631,7 +614,8 @@ impl Workbench {
         cx.spawn_in(window, async move |workbench, cx| {
             saving.await;
             let saved = workbench.update(cx, |workbench, cx| {
-                workbench.root() == Some(root.as_path()) && workbench.build_saved(cx)
+                workbench.root() == Some(root.as_path())
+                    && workbench.all_saved_or(tr!("workbench-build-runs-not-saved").to_string(), cx)
             });
             if !saved.unwrap_or(false) {
                 return;
