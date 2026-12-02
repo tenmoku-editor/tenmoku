@@ -148,15 +148,38 @@ fn the_command_waits_for_the_project_header_after_another_panel(cx: &mut TestApp
 #[gpui::test]
 fn the_command_anchors_to_a_header_never_drawn_before(cx: &mut TestAppContext) {
     let dir = project(&[("a.txt", "")]);
-    let (workbench, cx) = crate::tests::open_root(cx, dir.path());
+    cx.update(|cx| {
+        fe_gpui::init(cx);
+        crate::init(cx);
+    });
+    // Search is showing before the window's first draw, so the Project
+    // header is never drawn and nothing records its bounds.
+    let launch = crate::Launch {
+        root: Some(dir.path().to_owned()),
+        file: None,
+    };
+    let (workbench, cx) = cx.add_window_view(move |window, cx| {
+        let theme = fe_gpui::EditorTheme::default_dark(cx);
+        let settings = fe_gpui::EditorSettings::default();
+        let workbench =
+            crate::Workbench::with_hosts(launch, crate::local_hosts(), theme, settings, window, cx);
+        let dock = workbench.dock().clone();
+        dock.update(cx, |dock, cx| {
+            dock.show(crate::dock::DockPanel::Search, window, cx);
+        });
+        workbench
+    });
     let panel = super::panel(&workbench, cx);
     cx.update(|window, cx| {
         window.activate_window();
         let focus = workbench.focus_handle(cx);
         window.focus(&focus, cx);
+        assert_eq!(
+            kiln_shell::dock::drawn_action_bounds(window, NEW_BUTTON, cx),
+            None,
+            "the Project header has never been drawn"
+        );
     });
-    run("search.show", cx);
-    assert!(cx.debug_bounds("icon-button:project-new").is_none());
     run(COMMAND, cx);
     draw(cx);
     draw(cx);
