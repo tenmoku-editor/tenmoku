@@ -309,7 +309,7 @@ pub(crate) struct RemotePill {
     /// The announcement last made, so each state is announced once.
     announced: Option<SharedString>,
     /// Each announcement made, for tests.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     said: Vec<SharedString>,
     _link: gpui::Subscription,
 }
@@ -331,7 +331,7 @@ impl RemotePill {
             menu: None,
             bounds: Rc::default(),
             announced: None,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             said: Vec::new(),
             _link: observed,
         };
@@ -360,13 +360,13 @@ impl RemotePill {
     }
 
     /// Each announcement it has made.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn said(&self) -> &[SharedString] {
         &self.said
     }
 
     /// Its window's link.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn link(&self) -> &Entity<RemoteLink> {
         &self.link
     }
@@ -393,13 +393,13 @@ impl RemotePill {
             drop(menu.close_later());
         }
         self.announced = Some(said.clone());
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         self.said.push(said.clone());
         fe_ui::announce(cx, said, fe_ui::Politeness::Polite);
     }
 
     /// The menu's items while it's open.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn menu_items(&self) -> Option<&[PillAction]> {
         Some(&self.menu.as_ref()?.1)
     }

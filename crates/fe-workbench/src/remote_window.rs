@@ -41,12 +41,9 @@
 //! Remote hosts are unix's ([`fe_remote_client`]): elsewhere a remote
 //! location says it can't be opened.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    rc::Rc,
-    sync::Arc,
-};
+#[cfg(unix)]
+use std::path::Path;
+use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
 use fe_host::{HostId, HostSet, ProjectLocation, RemotePath};
 use fe_remote_client::{Connection, Failed, State};
@@ -544,6 +541,7 @@ fn link_for(host: &HostId, path: &RemotePath, cx: &mut App) -> Entity<RemoteLink
 }
 
 /// `host`'s link, if a window is on it.
+#[cfg(unix)]
 pub(crate) fn link_of(host: &HostId, cx: &App) -> Option<Entity<RemoteLink>> {
     cx.try_global::<Links>()?.0.get(host).cloned()
 }
@@ -563,7 +561,7 @@ pub fn remote_hosts(location: &ProjectLocation, cx: &mut App) -> HostSet {
 /// Starts connecting the link of the remote `location`'s host, with no
 /// window to ask sign-ins in: for tests, which connect before a window's
 /// background reads, run on the test thread, would wait on it.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn connect_remote(location: &ProjectLocation, cx: &mut App) -> Entity<RemoteLink> {
     let ProjectLocation::Remote { host, path } = location else {
         panic!("{location} isn't remote");
@@ -661,6 +659,17 @@ pub fn attach_remote(workbench: &Entity<Workbench>, window: &mut Window, cx: &mu
 #[cfg(all(test, unix))]
 pub(crate) fn opens_told(cx: &App) -> bool {
     opens::told(cx)
+}
+
+/// [`opens::serve`], for a test that takes the request itself.
+#[cfg(all(test, unix))]
+pub(crate) fn serve_open(
+    link: &Entity<RemoteLink>,
+    connection: std::sync::Weak<Connection>,
+    request: fe_remote_client::OpenRequest,
+    cx: &mut App,
+) {
+    opens::serve(link, connection, request, cx);
 }
 
 /// The pill entity of `workbench`'s window, if it's remote.
@@ -810,6 +819,7 @@ fn check_root(
 /// Otherwise, or if something was, `window` is re-rooted at the file's
 /// folder, a window on that folder from then on, and the file opens there
 /// if it hasn't elsewhere.
+#[cfg(unix)]
 fn settle_file_window(location: &ProjectLocation, window: WindowHandle<Workbench>, cx: &mut App) {
     let ProjectLocation::Remote { host, path } = location else {
         return;
@@ -849,6 +859,7 @@ fn check_root(_: WeakEntity<Workbench>, _: AnyWindowHandle, _: ProjectLocation, 
 /// Opens the remote file at `location` in the window on the nearest folder
 /// above it on its host, other than `besides`, or else in a new window on
 /// its folder.
+#[cfg(unix)]
 fn open_file(location: &ProjectLocation, besides: Option<WindowHandle<Workbench>>, cx: &mut App) {
     let ProjectLocation::Remote { host, path } = location else {
         return;
@@ -876,6 +887,7 @@ fn open_file(location: &ProjectLocation, besides: Option<WindowHandle<Workbench>
 /// The window on the nearest folder above the remote file at `location`,
 /// on its host, other than `besides`: a window on a folder, never one on a
 /// location that may itself be a file, as `besides` is.
+#[cfg(unix)]
 fn folder_window_above(
     location: &ProjectLocation,
     besides: Option<WindowHandle<Workbench>>,
@@ -900,6 +912,7 @@ fn folder_window_above(
 }
 
 /// Opens the remote file at `location` in `window`, brought up.
+#[cfg(unix)]
 fn open_in(window: WindowHandle<Workbench>, location: &ProjectLocation, cx: &mut App) {
     let ProjectLocation::Remote { path, .. } = location else {
         return;
@@ -1279,37 +1292,39 @@ mod opens {
         let id = opens.next_id;
         opens.next_id += 1;
         let gone = gone(held.clone());
-        let opening = {
+        // One task drives both, `gone` polled first: nothing more is opened
+        // once the command is known to have gone, even before the first.
+        // It may go while its files are opening: one can wait on a save, or
+        // a pipe.
+        let task = {
             let (connection, host) = (connection.clone(), host.clone());
             cx.spawn(async move |cx| {
-                // One after another, so their tabs are in order.
-                for file in asked {
-                    if file.folder {
-                        cx.update(|cx| open_folder(&host, &file.path, cx));
-                    } else {
-                        open(window, &file, cx).await;
+                let opening = async {
+                    // One after another, so their tabs are in order.
+                    for file in asked {
+                        if file.folder {
+                            cx.update(|cx| open_folder(&host, &file.path, cx));
+                        } else {
+                            open(window, &file, cx).await;
+                        }
                     }
-                }
-                let Some(files) = cx.update(|cx| landed(id, cx)) else {
-                    return;
+                    let Some(files) = cx.update(|cx| landed(id, cx)) else {
+                        return;
+                    };
+                    let identities = identities(&connection, files).await;
+                    cx.update(|cx| {
+                        if let Some(open) = cx.global_mut::<Opens>().get(id) {
+                            open.identities = Some(identities);
+                            look_soon(cx);
+                        }
+                    });
+                    // The command may still go.
+                    std::future::pending::<()>().await;
                 };
-                let identities = identities(&connection, files).await;
-                cx.update(|cx| {
-                    if let Some(open) = cx.global_mut::<Opens>().get(id) {
-                        open.identities = Some(identities);
-                        look_soon(cx);
-                    }
-                });
-                // The command may still go.
-                std::future::pending::<()>().await;
+                select(std::pin::pin!(gone), std::pin::pin!(opening)).await;
+                cx.update(|cx| drop(cx.global_mut::<Opens>().remove(id)));
             })
         };
-        // The command may go while its files are opening: one can wait on a
-        // save, or a pipe.
-        let task = cx.spawn(async move |cx| {
-            select(std::pin::pin!(gone), opening).await;
-            cx.update(|cx| drop(cx.global_mut::<Opens>().remove(id)));
-        });
         cx.global_mut::<Opens>().opens.push(Open {
             id,
             host,
