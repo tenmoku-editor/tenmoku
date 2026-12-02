@@ -402,6 +402,11 @@ settings-editor-minimap-size = How tall the minimap's rows are.
         As `proportional` when the file fits the minimap's height, else
         shrunk as `fill`.
 
+settings-editor-notebook_cells =
+    Run a Python file's `# %%` cells as a notebook's: a Run Cell and Run
+    Below header above each cell marker, shift-enter to run a cell, and
+    its output under it.
+
 settings-editor-persistent_undo =
     Keep each file's undo history on disk when it's saved or closed, so
     `u` and `<C-r>` reach edits made before it was last closed, as nvim's

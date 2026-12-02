@@ -67,6 +67,9 @@
 # Show language servers' code lenses ("3 references", "Run") above rows.
 # code_lens = true
 
+# Run a Python file's `# %%` cells as a notebook's, their output under them.
+# notebook_cells = true
+
 # Underline language servers' links (URLs and file paths) under the pointer
 # while cmd (ctrl off macOS) is held, and open them on cmd-click.
 # links = true

@@ -86,6 +86,7 @@ mod lsp_rename;
 pub mod memory_report;
 mod nav;
 mod nav_picker;
+mod notebook;
 pub mod notebook_cells;
 pub mod notebook_kernel;
 mod open;
@@ -555,6 +556,8 @@ mod lsp_consent_relaunch_tests;
 mod lsp_consent_tests;
 #[cfg(test)]
 mod middle_click_close_tests;
+#[cfg(test)]
+mod notebook_tests;
 #[cfg(test)]
 mod pane_pin_tests;
 #[cfg(test)]

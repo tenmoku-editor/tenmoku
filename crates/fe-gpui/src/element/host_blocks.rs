@@ -282,11 +282,47 @@ pub(super) fn lens_targets(placed: &[PlacedLens]) -> Vec<LensTarget> {
                     index,
                     item: item.item.clone(),
                     bounds: hitbox.bounds,
+                    block: None,
                 });
             }
         }
     }
     out
+}
+
+/// Each line in view of the host's text blocks ([`HostBlockKind::Lines`]),
+/// tabs expanded, as plain text over the row it's drawn on, for the view's
+/// accessibility layer (`view/lens_targets.rs`): a screen reader reads a
+/// block's rows where they show, as it reads a lens row's text. A blank
+/// line has none.
+pub(super) fn line_targets(layout: &FrameLayout, view: &EditorView) -> Vec<LensTarget> {
+    let frame = &layout.frame;
+    let line_height = frame.line_height;
+    (shown_lines(frame, view).into_iter())
+        .filter(|shown| !shown.text.trim().is_empty())
+        .filter_map(|shown| {
+            let laid = &frame.blocks[shown.ix];
+            let block = host_block(view, laid.id)?;
+            let line = ((shown.y - laid.rect.y) / line_height).round() as usize;
+            let rect = Rect {
+                x: laid.rect.x,
+                y: shown.y,
+                width: laid.rect.width,
+                height: line_height,
+            };
+            Some(LensTarget {
+                row: block.above,
+                index: line,
+                item: LensItem {
+                    title: shown.text.into(),
+                    invocation: None,
+                    warning: false,
+                },
+                bounds: layout.bounds(rect),
+                block: Some(block.id),
+            })
+        })
+        .collect()
 }
 
 /// Whether the pointer is over `hitbox`: not once it has left the window,

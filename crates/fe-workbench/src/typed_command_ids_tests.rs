@@ -627,6 +627,56 @@ const MOVED: &[(&str, &str, &str)] = &[
         "Save with Encoding…",
         "workbench",
     ),
+    (
+        "notebook.run_cell",
+        "Notebook: Run Cell",
+        "editor && notebook",
+    ),
+    (
+        "notebook.run_cell_and_advance",
+        "Notebook: Run Cell and Advance",
+        "editor && notebook",
+    ),
+    (
+        "notebook.run_below",
+        "Notebook: Run Cell and Below",
+        "editor && notebook",
+    ),
+    (
+        "notebook.run_all",
+        "Notebook: Run All Cells",
+        "editor && notebook",
+    ),
+    (
+        "notebook.interrupt",
+        "Notebook: Interrupt Kernel",
+        "editor && notebook",
+    ),
+    (
+        "notebook.restart_kernel",
+        "Notebook: Restart Kernel",
+        "editor && notebook",
+    ),
+    (
+        "notebook.clear_outputs",
+        "Notebook: Clear All Outputs",
+        "editor && notebook",
+    ),
+    (
+        "notebook.clear_cell_output",
+        "Notebook: Clear Cell Output",
+        "editor && notebook",
+    ),
+    (
+        "notebook.show_all_output",
+        "Notebook: Show All Output",
+        "editor && notebook",
+    ),
+    (
+        "notebook.trust_folder",
+        "Notebook: Trust Folder to Run Cells",
+        "editor && notebook",
+    ),
 ];
 
 #[gpui::test]

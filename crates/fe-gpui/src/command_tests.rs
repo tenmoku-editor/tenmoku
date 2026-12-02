@@ -196,6 +196,16 @@ fn table_is_the_only_binding_source(cx: &mut TestAppContext) {
             ("cmd-g".to_string(), "hex.find_next", false),
             ("cmd-shift-g".to_string(), "hex.find_previous", false),
         ])
+        // A notebook's (fe-workbench's notebook.rs), in an editor with its
+        // cells.
+        .chain([
+            (
+                "shift-enter".to_string(),
+                "notebook.run_cell_and_advance",
+                false,
+            ),
+            ("ctrl-enter".to_string(), "notebook.run_cell", false),
+        ])
         .collect();
     assert_eq!(others, context_free);
     for binding in bindings {

@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use fe_buffer::Buffer;
-use fe_command::{CommandId, CommandMeta, Value};
+use fe_command::{CommandId, CommandMeta, ContextFrame, ContextStack, Value};
 use fe_gpui::{EditorSettings, EditorTheme};
 use fe_keymap::{DEFAULT_KEYMAP_PATH, ItemKind, KeymapLayer};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
@@ -859,5 +859,110 @@ fn the_panel_reach_commands_are_cataloged_for_their_panels(cx: &mut TestAppConte
     let in_editor = listed(&workbench, cx);
     for id in ids {
         assert!(!in_editor.iter().any(|listed| listed == id), "{id} isn't");
+    }
+}
+
+/// The notebook commands (`notebook.rs`), whose titles and contexts
+/// `typed_command_ids_tests`' `MOVED` pins.
+const NOTEBOOK_COMMANDS: &[&str] = &[
+    "notebook.run_cell",
+    "notebook.run_cell_and_advance",
+    "notebook.run_below",
+    "notebook.run_all",
+    "notebook.interrupt",
+    "notebook.restart_kernel",
+    "notebook.clear_outputs",
+    "notebook.clear_cell_output",
+    "notebook.show_all_output",
+    "notebook.trust_folder",
+];
+
+/// The notebook commands are cataloged; the
+/// default keymaps bind shift-enter and ctrl-enter to them in that context
+/// only, on both platforms, and there they win over the editor's own
+/// ctrl-enter (Insert Line Below, off macOS), which every other editor
+/// keeps.
+#[test]
+fn the_notebook_commands_are_cataloged_and_bound_in_notebooks() {
+    let catalog = crate::command_catalog();
+    for id in NOTEBOOK_COMMANDS {
+        let command = CommandId::parse(id).unwrap();
+        assert_eq!(catalog.check(&command, &Value::Null), Ok(()), "{id}");
+    }
+    for (os, source) in [
+        ("macOS", fe_keymap::DEFAULT_MACOS),
+        ("Linux", fe_keymap::DEFAULT_LINUX),
+    ] {
+        let (layer, diagnostics) = KeymapLayer::parse(Path::new(DEFAULT_KEYMAP_PATH), source, None);
+        assert_eq!(diagnostics, []);
+        let layer = layer.unwrap();
+        let notebook: Vec<(String, String, String)> = (layer.entries.iter())
+            .filter(|entry| {
+                (entry.command.as_ref()).is_some_and(|id| id.as_str().starts_with("notebook."))
+            })
+            .map(|entry| {
+                let context = entry.context.as_ref().map(ToString::to_string);
+                (
+                    entry.keys.to_string(),
+                    entry.command.as_ref().unwrap().to_string(),
+                    context.unwrap_or_default(),
+                )
+            })
+            .collect();
+        let expected = [
+            ("shift-enter", "notebook.run_cell_and_advance"),
+            ("ctrl-enter", "notebook.run_cell"),
+        ]
+        .map(|(keys, command)| {
+            (
+                keys.to_owned(),
+                command.to_owned(),
+                "editor && notebook".to_owned(),
+            )
+        });
+        assert_eq!(notebook, expected, "{os}");
+
+        let keymap = fe_keymap::Keymap::from_layers([layer]);
+        let run = |keys: &str, editor: ContextFrame| {
+            let stack: ContextStack = [ContextFrame::new("workbench"), editor]
+                .into_iter()
+                .collect();
+            let keystroke: fe_keymap::Keystroke = keys.parse().unwrap();
+            (keymap.lookup(&keystroke, &stack)).map(|invocation| invocation.command.to_string())
+        };
+        let notebook = || ContextFrame::new("editor").flag("notebook");
+        let vim_normal = || notebook().flag("vim.enabled").set("vim.mode", "normal");
+        assert_eq!(
+            run("shift-enter", notebook()).as_deref(),
+            Some("notebook.run_cell_and_advance"),
+            "{os}"
+        );
+        assert_eq!(
+            run("ctrl-enter", notebook()).as_deref(),
+            Some("notebook.run_cell"),
+            "{os}"
+        );
+        assert_eq!(
+            run("shift-enter", vim_normal()).as_deref(),
+            Some("notebook.run_cell_and_advance"),
+            "{os}"
+        );
+        assert_eq!(
+            run("ctrl-enter", vim_normal()).as_deref(),
+            Some("notebook.run_cell"),
+            "{os}"
+        );
+        // Every other editor keeps what it had.
+        let insert_below = (os == "Linux").then_some("editor.insert_line_below");
+        assert_eq!(
+            run("ctrl-enter", ContextFrame::new("editor")).as_deref(),
+            insert_below,
+            "{os}"
+        );
+        assert_eq!(
+            run("shift-enter", ContextFrame::new("editor")),
+            None,
+            "{os}"
+        );
     }
 }

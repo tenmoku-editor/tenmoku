@@ -304,6 +304,31 @@ impl EditorView {
         &self.blocks
     }
 
+    /// The text block ([`HostBlockKind::Lines`]) the last frame drew under
+    /// window position `position`, by its host id, and which of its lines:
+    /// for a host that acts on a click on a line, as a notebook output's
+    /// traceback row opens its line. `None` off a text block, outside the
+    /// editor, and before a frame.
+    pub fn host_line_at(&self, position: gpui::Point<Pixels>) -> Option<(u64, u32)> {
+        let layout = self.layout.as_ref()?;
+        let at = layout.to_frame(position);
+        let frame = &layout.frame;
+        let inside = (0. ..frame.width).contains(&at.x) && (0. ..frame.height).contains(&at.y);
+        if !inside || at.y + frame.scroll.y < 0. {
+            return None;
+        }
+        let fe_display::ScreenRow::Block { id, line } = frame.screen_row_at(at.y) else {
+            return None;
+        };
+        // A host block's frame id is its index in the list; lens rows,
+        // proposals and ghost text have ids far past any list's length.
+        let block = self.blocks.get(usize::try_from(id).ok()?)?;
+        let HostBlockKind::Lines { lines, .. } = &block.kind else {
+            return None;
+        };
+        (line < block.rows && (line as usize) < lines.len()).then_some((block.id, line))
+    }
+
     /// Adds `flag` to the editor's key context, or takes it out: for a
     /// host's keys while it shows something in the editor, such as a
     /// widget over a reserve block.

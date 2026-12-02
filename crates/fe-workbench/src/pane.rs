@@ -32,8 +32,8 @@ use fe_ui::{
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, DragMoveEvent, Entity, EntityId,
     EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Pixels, PromptLevel, Render, SharedString, Styled as _, Subscription, Task,
-    WeakEntity, Window, div, prelude::FluentBuilder as _,
+    MouseButton, MouseDownEvent, ParentElement as _, Pixels, PromptLevel, Render, SharedString,
+    Styled as _, Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder as _,
 };
 use kiln::ViewCommands as _;
 use kiln_l10n::{Text, text, tr};
@@ -217,6 +217,10 @@ pub struct Pane {
     /// The workbench this pane was made for, which owns the transitions it
     /// notes for the vim buffer registry even after the pane is gone.
     owner: Option<EntityId>,
+    /// `lsp.python_environment`, as the window's settings last said: the
+    /// one a notebook's kernel starts in (`notebook.rs`). None until a
+    /// reload, when the app's stand in.
+    python_environment: Option<Option<String>>,
     /// Reads of the files of viewer tabs being converted to editors.
     conversions: HashMap<TabId, Task<()>>,
     /// The zoom of each SVG viewer tab replaced by an editor
@@ -366,6 +370,7 @@ impl Pane {
             logged_active: None,
             mru: Mru::default(),
             owner: None,
+            python_environment: None,
             conversions: HashMap::new(),
             svg_zooms: HashMap::new(),
             text_reads: HashMap::new(),
@@ -423,7 +428,14 @@ impl Pane {
         pane.state.set_peers(self.state.peers().clone());
         pane.closed = self.closed.clone();
         pane.owner = self.owner;
+        pane.python_environment = self.python_environment.clone();
         pane
+    }
+
+    /// `lsp.python_environment` as the window's settings last said it, if
+    /// they've reloaded since the pane was made: see `notebook.rs`.
+    pub(crate) fn python_environment(&self) -> Option<Option<&str>> {
+        (self.python_environment.as_ref()).map(Option::as_deref)
     }
 
     /// Recolours the pane's editors, and those it opens later, with the
@@ -2026,6 +2038,7 @@ impl Pane {
     /// open.
     pub fn reload_settings(&mut self, event: &SettingsEvent, cx: &mut Context<Self>) {
         self.settings = event.settings.editor.clone();
+        self.python_environment = Some(event.settings.lsp.python_environment.clone());
         self.theme.set_metrics(&self.settings, cx);
         let minimap = fe_gpui::minimap_options(&self.settings);
         for editor in self.tabs.iter().filter_map(Tab::editor) {
@@ -2868,6 +2881,7 @@ impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window = Some(window.window_handle());
         crate::peek::sync(self, cx);
+        crate::notebook::sync(self, self.settings.notebook_cells, cx);
         self.state.end_hover(cx);
         let tab_bar = self.state.tab_bar(cx);
         let body = if let Some(path) = &self.opening {
@@ -2949,6 +2963,21 @@ impl Render for Pane {
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    // A notebook output's traceback row goes to its line,
+                    // before the editor takes the press.
+                    .capture_any_mouse_down(cx.listener(
+                        |pane, event: &MouseDownEvent, window, cx| {
+                            let shown =
+                                pane.active_tab().is_some_and(|tab| tab.preview().is_none());
+                            if event.button == MouseButton::Left
+                                && shown
+                                && let Some(editor) = pane.active_editor().cloned()
+                                && crate::notebook::click(&editor, event.position, window, cx)
+                            {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
                     .child(self.state.record_content_bounds())
                     .child(body)
                     .children(crate::peek::layer(self))

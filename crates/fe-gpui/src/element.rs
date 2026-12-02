@@ -69,8 +69,10 @@ pub(crate) use rulers::painted_xs as painted_ruler_xs;
 pub(crate) mod sticky_scroll;
 mod whitespace;
 
-/// The frame's blocks: the lens rows and the host's ([`host_blocks`]), a
-/// lens before a host's block above the same row, the proposals' hunks
+/// The frame's blocks: the host's and the lens rows ([`host_blocks`]), a
+/// host's block before a lens above the same row, so the lens sits on its
+/// row and what a host puts after the row before (a notebook cell's
+/// output, a diff's filler) stays with that one; the proposals' hunks
 /// ([`proposal`]) and the ghost text's lines after its first
 /// ([`ghost_text`]).
 fn block_map(
@@ -80,7 +82,7 @@ fn block_map(
     ghost: Option<&ghost_text::Ghost>,
 ) -> fe_display::BlockMap {
     let ghost = ghost.and_then(|ghost| ghost_text::block(ghost, view));
-    let host = host_blocks::lens_blocks(lenses, view).chain(host_blocks::blocks(view));
+    let host = host_blocks::blocks(view).chain(host_blocks::lens_blocks(lenses, view));
     fe_display::BlockMap::new((host.chain(proposal::blocks(hunks, view))).chain(ghost))
 }
 
@@ -2324,7 +2326,15 @@ impl Element for EditorElement {
         let targets = breakpoint_targets(&layout, view);
         // The lens items, for the view's accessibility layer after this
         // element.
-        let lens_targets = host_blocks::lens_targets(&layout.lens_rows);
+        let mut lens_targets = host_blocks::lens_targets(&layout.lens_rows);
+        // And the host's text block lines, read in place, in reading order.
+        lens_targets.extend(host_blocks::line_targets(&layout, view));
+        lens_targets.sort_by(|a, b| {
+            let at = |target: &crate::lens::LensTarget| (target.bounds.top(), target.bounds.left());
+            at(a)
+                .partial_cmp(&at(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         self.view.update(cx, |view, _| {
             view.breakpoints.targets = targets;
             view.lens_targets = lens_targets;

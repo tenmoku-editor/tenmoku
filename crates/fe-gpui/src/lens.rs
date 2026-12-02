@@ -86,6 +86,10 @@ pub(crate) struct LensTarget {
     pub(crate) index: usize,
     pub(crate) item: LensItem,
     pub(crate) bounds: Bounds<Pixels>,
+    /// For a line of a host's text block in place of a lens item, read as
+    /// a lens's plain text is: the block's host id. `row` is then the row
+    /// the block is above and `index` its line.
+    pub(crate) block: Option<u64>,
 }
 
 /// What a screen reader calls a lens button: its title without a leading

@@ -67,6 +67,8 @@ settings-template-editor-lightbulb =
 
 settings-template-editor-code_lens = Show language servers' code lenses ("3 references", "Run") above rows.
 
+settings-template-editor-notebook_cells = Run a Python file's `# %%` cells as a notebook's, their output under them.
+
 settings-template-editor-links =
     Underline language servers' links (URLs and file paths) under the pointer
     while cmd (ctrl off macOS) is held, and open them on cmd-click.

@@ -13,8 +13,11 @@ use gpui::{
     accesskit::Action, px, size,
 };
 
+use fe_editor::decorations::Tint;
+
 use crate::{
-    EditorTheme, EditorView, Lens, LensItem, LensProvider, commands::observe_invocations, init,
+    EditorTheme, EditorView, HostBlock, HostBlockKind, Lens, LensItem, LensProvider,
+    commands::observe_invocations, init,
 };
 
 /// The rows with a lens: one in view, one far below it.
@@ -160,4 +163,60 @@ fn a_leading_glyph_is_dropped_from_the_name() {
     assert_eq!(name("$ cargo"), "$ cargo");
     assert_eq!(name("\u{25b7}"), "\u{25b7}");
     assert_eq!(name("\u{e9}t\u{e9}"), "\u{e9}t\u{e9}");
+}
+
+/// A host's text block's lines in view are Labels with their text, over
+/// the rows they're drawn on, in reading order with the lens items; a blank
+/// line and a block far below the view have none, nor has a filler.
+#[gpui::test]
+fn a_hosts_text_block_lines_are_labels(cx: &mut TestAppContext) {
+    let (view, cx) = editor(cx);
+    let lines = |lines: &[&str]| HostBlockKind::Lines {
+        lines: lines.iter().map(|line| (*line).into()).collect(),
+        tint: Tint::Error,
+        words: Vec::new(),
+    };
+    view.update(cx, |view, cx| {
+        let blocks = vec![
+            HostBlock {
+                above: 4,
+                rows: 3,
+                kind: lines(&["ZeroDivisionError: division by zero", "", "\tFile x"]),
+                id: 7,
+            },
+            HostBlock {
+                above: 5,
+                rows: 1,
+                kind: HostBlockKind::Filler,
+                id: 8,
+            },
+            HostBlock {
+                above: BELOW,
+                rows: 1,
+                kind: lines(&["far below"]),
+                id: 9,
+            },
+        ];
+        view.set_blocks(blocks, cx);
+    });
+    draw(cx);
+    let mut label = |line| node(&EditorView::host_line_id(7, line), cx);
+    assert_eq!(
+        label(0),
+        Some((
+            fe_ui::Role::Label,
+            "ZeroDivisionError: division by zero".to_owned()
+        ))
+    );
+    assert_eq!(label(1), None);
+    assert_eq!(
+        label(2),
+        Some((fe_ui::Role::Label, "    File x".to_owned()))
+    );
+    assert_eq!(node(&EditorView::host_line_id(8, 0), cx), None);
+    assert_eq!(node(&EditorView::host_line_id(9, 0), cx), None);
+    // After the lens above row 2, which is above the block.
+    let nodes = cx.update(|window, cx| fe_ui::nodes(window, cx));
+    let at = |id: &gpui::ElementId| nodes.iter().position(|node| node.id == *id).unwrap();
+    assert!(at(&EditorView::lens_item_id(SHOWN, 2)) < at(&EditorView::host_line_id(7, 0)));
 }

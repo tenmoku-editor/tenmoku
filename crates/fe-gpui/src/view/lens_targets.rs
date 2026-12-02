@@ -13,6 +13,11 @@
 //!   [`fe_ui::Role::Label`] with its whole title, so it is read where it
 //!   shows, after the buttons before it.
 //!
+//! A line of a host's text block ([`crate::HostBlockKind::Lines`], such as
+//! a notebook cell's output) is a [`fe_ui::Role::Label`] with its text too,
+//! over the row it's drawn on: the editor's text node reads only the
+//! buffer's rows.
+//!
 //! The nodes are named in every frame, not only while a screen reader is
 //! attached, so tests read them. They take no pointer events (they have no
 //! hitbox): a click still reaches [`EditorView::press_lens`] and runs once,
@@ -35,8 +40,17 @@ impl EditorView {
         ElementId::NamedInteger("lens-item".into(), (u64::from(row) << 32) | index as u64)
     }
 
+    /// The id of the accessibility node over line `line` (from 0) of the
+    /// host's text block with host id `block` ([`crate::HostBlock::id`]).
+    #[doc(hidden)]
+    pub fn host_line_id(block: u64, line: u32) -> ElementId {
+        let mut hash = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&(block, line), &mut hash);
+        ElementId::NamedInteger("host-line".into(), std::hash::Hasher::finish(&hash))
+    }
+
     /// The lens items the last frame laid out in view, each a node over
-    /// the part of it shown.
+    /// the part of it shown, and the host's text block lines in view.
     pub(crate) fn layout_lens_targets(
         &mut self,
         this: WeakEntity<Self>,
@@ -52,8 +66,12 @@ impl EditorView {
         let mut children = Vec::with_capacity(targets.len());
         for target in targets {
             let bounds = target.bounds;
+            let id = match target.block {
+                Some(block) => Self::host_line_id(block, target.index as u32),
+                None => Self::lens_item_id(target.row, target.index),
+            };
             let node = div()
-                .id(Self::lens_item_id(target.row, target.index))
+                .id(id)
                 .absolute()
                 .left(bounds.left() - area.left())
                 .top(bounds.top() - area.top())

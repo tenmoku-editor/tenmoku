@@ -22,6 +22,7 @@ use crate::{
     extensions_picker::{self, Purpose},
     git::git_conflicts::{Side, Which},
     nav::NavOp,
+    notebook::NotebookOp,
     open::OpenOp,
     persist, references_panel, update_check,
     workbench::git_commands::GitCommand,
@@ -1367,6 +1368,112 @@ impl Workbench {
     #[command(id = "editor.peek_references", context = "editor")]
     fn peek_references_command(&mut self, cx: &mut Cx<Self>) {
         self.in_editor(cx, Self::peek_references);
+    }
+
+    /// Notebook: Run Cell
+    ///
+    /// The cell holding the caret, or with args `row`, as its header's Run
+    /// Cell sends it, the cell at that row, in the file's kernel.
+    #[command(id = "notebook.run_cell", context = "editor && notebook")]
+    fn notebook_run_cell(&mut self, cx: &mut Cx<Self>) {
+        let row = invocation_row(cx);
+        self.in_editor(cx, |this, _, cx| {
+            this.notebook(NotebookOp::RunCell, row, cx)
+        });
+    }
+
+    /// Notebook: Run Cell and Advance
+    ///
+    /// Runs the caret's cell and moves the caret to the next cell's first row;
+    /// at the last cell, to a new `# %%` cell added after it.
+    #[command(id = "notebook.run_cell_and_advance", context = "editor && notebook")]
+    fn notebook_run_cell_and_advance(&mut self, cx: &mut Cx<Self>) {
+        let row = invocation_row(cx);
+        self.in_editor(cx, |this, _, cx| {
+            this.notebook(NotebookOp::RunCellAndAdvance, row, cx)
+        });
+    }
+
+    /// Notebook: Run Cell and Below
+    ///
+    /// The caret's cell (or `row`'s) and every code cell after it, queued.
+    #[command(id = "notebook.run_below", context = "editor && notebook")]
+    fn notebook_run_below(&mut self, cx: &mut Cx<Self>) {
+        let row = invocation_row(cx);
+        self.in_editor(cx, |this, _, cx| {
+            this.notebook(NotebookOp::RunBelow, row, cx)
+        });
+    }
+
+    /// Notebook: Run All Cells
+    #[command(id = "notebook.run_all", context = "editor && notebook")]
+    fn notebook_run_all(&mut self, cx: &mut Cx<Self>) {
+        let row = invocation_row(cx);
+        self.in_editor(cx, |this, _, cx| this.notebook(NotebookOp::RunAll, row, cx));
+    }
+
+    /// Notebook: Interrupt Kernel
+    ///
+    /// Ends the running cell with a `KeyboardInterrupt`.
+    #[command(id = "notebook.interrupt", context = "editor && notebook")]
+    fn notebook_interrupt(&mut self, cx: &mut Cx<Self>) {
+        let row = invocation_row(cx);
+        self.in_editor(cx, |this, _, cx| {
+            this.notebook(NotebookOp::Interrupt, row, cx)
+        });
+    }
+
+    /// Notebook: Restart Kernel
+    ///
+    /// Stops the file's kernel, its outputs kept but stale: the next run
+    /// starts a new one, with nothing defined.
+    #[command(id = "notebook.restart_kernel", context = "editor && notebook")]
+    fn notebook_restart_kernel(&mut self, cx: &mut Cx<Self>) {
+        let row = invocation_row(cx);
+        self.in_editor(cx, |this, _, cx| {
+            this.notebook(NotebookOp::RestartKernel, row, cx)
+        });
+    }
+
+    /// Notebook: Clear All Outputs
+    #[command(id = "notebook.clear_outputs", context = "editor && notebook")]
+    fn notebook_clear_outputs(&mut self, cx: &mut Cx<Self>) {
+        let row = invocation_row(cx);
+        self.in_editor(cx, |this, _, cx| {
+            this.notebook(NotebookOp::ClearOutputs, row, cx)
+        });
+    }
+
+    /// Notebook: Clear Cell Output
+    ///
+    /// The caret's cell's (or `row`'s).
+    #[command(id = "notebook.clear_cell_output", context = "editor && notebook")]
+    fn notebook_clear_cell_output(&mut self, cx: &mut Cx<Self>) {
+        let row = invocation_row(cx);
+        self.in_editor(cx, |this, _, cx| {
+            this.notebook(NotebookOp::ClearCellOutput, row, cx)
+        });
+    }
+
+    /// Notebook: Show All Output
+    ///
+    /// Shows every row of the caret's cell's (or `row`'s) output, past the
+    /// first 30.
+    #[command(id = "notebook.show_all_output", context = "editor && notebook")]
+    fn notebook_show_all_output(&mut self, cx: &mut Cx<Self>) {
+        let row = invocation_row(cx);
+        self.in_editor(cx, |this, _, cx| {
+            this.notebook(NotebookOp::ShowAllOutput, row, cx)
+        });
+    }
+
+    /// Notebook: Trust Folder to Run Cells
+    ///
+    /// Asks whether to trust the folder that keeps the active file's cells
+    /// from running: the file's own, or where its kernel runs.
+    #[command(id = "notebook.trust_folder", context = "editor && notebook")]
+    fn notebook_trust_folder_command(&mut self, cx: &mut Cx<Self>) {
+        self.in_editor(cx, Self::notebook_trust_folder);
     }
 
     /// Close Peek

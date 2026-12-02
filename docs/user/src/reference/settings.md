@@ -609,6 +609,13 @@ Underline language servers' links (URLs and file paths) under the pointer while 
 - Type: boolean
 - Default: `true`
 
+### `editor.notebook_cells`
+
+Run a Python file's `# %%` cells as a notebook's: a Run Cell and Run Below header above each cell marker, shift-enter to run a cell, and its output under it.
+
+- Type: boolean
+- Default: `true`
+
 ### `editor.persistent_undo`
 
 Keep each file's undo history on disk when it's saved or closed, so `u` and `<C-r>` reach edits made before it was last closed, as nvim's `undofile`. History is kept only while the file's text is what it was left at; one changed outside the editor starts with none. Off, none is read or written, and none kept is removed.

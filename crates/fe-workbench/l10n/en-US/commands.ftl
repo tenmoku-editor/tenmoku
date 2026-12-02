@@ -202,6 +202,17 @@ command-nav-show_call_hierarchy = Show Call Hierarchy
 command-nav-show_type_hierarchy = Show Type Hierarchy
 command-nav-workspace_symbols = Go to Symbol in Workspace…
 
+command-notebook-clear_cell_output = Notebook: Clear Cell Output
+command-notebook-clear_outputs = Notebook: Clear All Outputs
+command-notebook-interrupt = Notebook: Interrupt Kernel
+command-notebook-restart_kernel = Notebook: Restart Kernel
+command-notebook-run_all = Notebook: Run All Cells
+command-notebook-run_below = Notebook: Run Cell and Below
+command-notebook-run_cell = Notebook: Run Cell
+command-notebook-run_cell_and_advance = Notebook: Run Cell and Advance
+command-notebook-show_all_output = Notebook: Show All Output
+command-notebook-trust_folder = Notebook: Trust Folder to Run Cells
+
 command-outline-open_selected = Go to Selected Symbol
 command-outline-select_first = Select First Symbol
 command-outline-select_last = Select Last Symbol

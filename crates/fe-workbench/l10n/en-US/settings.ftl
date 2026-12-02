@@ -140,6 +140,7 @@ workbench-settings-label-editor-minimap-scale = Scale
 workbench-settings-label-editor-minimap-show_slider = Show Slider
 workbench-settings-label-editor-minimap-side = Side
 workbench-settings-label-editor-minimap-size = Size
+workbench-settings-label-editor-notebook_cells = Notebook Cells
 workbench-settings-label-editor-persistent_undo = Persistent Undo
 workbench-settings-label-editor-render_whitespace = Render Whitespace
 workbench-settings-label-editor-rulers = Rulers

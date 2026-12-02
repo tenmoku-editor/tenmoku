@@ -514,6 +514,21 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `nav.show_type_hierarchy` | Show Type Hierarchy | — | — |
 | `nav.workspace_symbols` | Go to Symbol in Workspace… | <kbd>⌘T</kbd> | <kbd>Ctrl+T</kbd> |
 
+## `notebook`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `notebook.clear_cell_output` | Notebook: Clear Cell Output | — | — |
+| `notebook.clear_outputs` | Notebook: Clear All Outputs | — | — |
+| `notebook.interrupt` | Notebook: Interrupt Kernel | — | — |
+| `notebook.restart_kernel` | Notebook: Restart Kernel | — | — |
+| `notebook.run_all` | Notebook: Run All Cells | — | — |
+| `notebook.run_below` | Notebook: Run Cell and Below | — | — |
+| `notebook.run_cell` | Notebook: Run Cell | <kbd>⌃↩</kbd> | <kbd>Ctrl+Enter</kbd> |
+| `notebook.run_cell_and_advance` | Notebook: Run Cell and Advance | <kbd>⇧↩</kbd> | <kbd>Shift+Enter</kbd> |
+| `notebook.show_all_output` | Notebook: Show All Output | — | — |
+| `notebook.trust_folder` | Notebook: Trust Folder to Run Cells | — | — |
+
 ## `notifications`
 
 | ID | Title | macOS | Linux and Windows |

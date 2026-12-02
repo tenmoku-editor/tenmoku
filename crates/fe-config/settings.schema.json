@@ -770,6 +770,11 @@
           },
           "description": "The minimap: the whole file drawn small beside the text, VS Code's\n`editor.minimap.*`."
         },
+        "notebook_cells": {
+          "default": true,
+          "description": "Run a Python file's `# %%` cells as a notebook's: a Run Cell and Run\nBelow header above each cell marker, shift-enter to run a cell, and\nits output under it.",
+          "type": "boolean"
+        },
         "persistent_undo": {
           "default": true,
           "description": "Keep each file's undo history on disk when it's saved or closed, so\n`u` and `<C-r>` reach edits made before it was last closed, as nvim's\n`undofile`. History is kept only while the file's text is what it was\nleft at; one changed outside the editor starts with none. Off, none is\nread or written, and none kept is removed.",
@@ -2583,6 +2588,7 @@
           "side": "right",
           "size": "proportional"
         },
+        "notebook_cells": true,
         "persistent_undo": true,
         "render_whitespace": "selection",
         "rulers": [],

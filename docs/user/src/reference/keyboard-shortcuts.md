@@ -332,6 +332,13 @@ The default key bindings, by command, with the keys on each platform and the con
 | `nav.show_call_hierarchy` | Show Call Hierarchy | <kbd>⌥⇧H</kbd> | <kbd>Alt+Shift+H</kbd> | `workbench && !terminal` |
 | `nav.workspace_symbols` | Go to Symbol in Workspace… | <kbd>⌘T</kbd> | <kbd>Ctrl+T</kbd> | `workbench` |
 
+## `notebook`
+
+| Command | Title | macOS | Linux and Windows | Context |
+|---|---|---|---|---|
+| `notebook.run_cell` | Notebook: Run Cell | <kbd>⌃↩</kbd> | <kbd>Ctrl+Enter</kbd> | `editor && notebook` |
+| `notebook.run_cell_and_advance` | Notebook: Run Cell and Advance | <kbd>⇧↩</kbd> | <kbd>Shift+Enter</kbd> | `editor && notebook` |
+
 ## `outline`
 
 | Command | Title | macOS | Linux and Windows | Context |

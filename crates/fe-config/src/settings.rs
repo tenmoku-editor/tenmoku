@@ -1277,6 +1277,10 @@ pub struct EditorSettings {
     pub lightbulb: bool,
     /// Show language servers' code lenses ("3 references", "Run") above rows.
     pub code_lens: bool,
+    /// Run a Python file's `# %%` cells as a notebook's: a Run Cell and Run
+    /// Below header above each cell marker, shift-enter to run a cell, and
+    /// its output under it.
+    pub notebook_cells: bool,
     /// Underline language servers' links (URLs and file paths) under the
     /// pointer while cmd (ctrl off macOS) is held, and open them on
     /// cmd-click.
@@ -1718,6 +1722,7 @@ impl Default for EditorSettings {
             semantic_highlighting: true,
             lightbulb: true,
             code_lens: true,
+            notebook_cells: true,
             links: true,
             color_decorators: true,
             default_color_decorators: DefaultColorDecorators::default(),
