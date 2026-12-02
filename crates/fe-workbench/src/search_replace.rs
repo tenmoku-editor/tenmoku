@@ -49,6 +49,11 @@
 //!   or not), isn't valid in its encoding, can't hold its replacements in
 //!   it, or whose save is refused is left as it was and named in the
 //!   outcome; the others are still replaced.
+//! - **Edits left out.** A replacer may leave out matches whose replacement
+//!   would break the file (structural rewriting's flagged matches:
+//!   [`Checked::flagged`]), or have no edits for a file's text at all. The
+//!   first are named in the outcome with their count, file by file, the
+//!   others as skipped files.
 //! - **Matches.** A byte-oriented regex can match inside a char; such a
 //!   match is widened to whole chars, and matches that then overlap are
 //!   made one replacement of their expansions in order, open file or not.
@@ -90,9 +95,27 @@ const READ_WAIT: Duration = Duration::from_millis(10);
 
 /// What makes a file's replacements: each match in its text, in order, as
 /// a byte range, with what replaces it. A [`Replacer`], or one wrapped to
-/// keep each match's case ([`super::Preserving`]).
+/// keep each match's case ([`super::Preserving`]), or a structural rewrite
+/// ([`super::structural_search::StructuralReplacer`]).
 pub(crate) trait MakeEdits: Send + Sync + 'static {
     fn edits(&self, text: &str) -> Edits;
+
+    /// [`MakeEdits::edits`], with what was left out of them, or why there
+    /// are none to make and the file is skipped.
+    fn checked(&self, text: &str) -> Result<Checked, String> {
+        Ok(Checked {
+            edits: self.edits(text),
+            flagged: 0,
+        })
+    }
+}
+
+/// A text's edits, and how many more there would be but that they'd break
+/// it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Checked {
+    pub(crate) edits: Edits,
+    pub(crate) flagged: usize,
 }
 
 impl MakeEdits for Replacer {
@@ -352,11 +375,28 @@ pub(crate) struct Outcome {
     pub(crate) files: usize,
     /// The files left as they were, as the results name them, with why.
     pub(crate) skipped: Vec<(String, String)>,
+    /// The files with matches left as they were as replacing them would
+    /// break the file ([`Checked::flagged`]), as the results name them,
+    /// with how many.
+    pub(crate) flagged: Vec<(String, usize)>,
 }
 
 impl Outcome {
-    /// The status line's message, and whether it's an error: some file was
-    /// skipped.
+    /// Counts `flagged` matches left as they were in the file the results
+    /// name `rel`. A file matched more than once, as in several buffers,
+    /// counts the most any of them had, so each match counts once.
+    fn flag(&mut self, rel: &str, flagged: usize) {
+        if flagged == 0 {
+            return;
+        }
+        match self.flagged.iter_mut().find(|(seen, _)| seen == rel) {
+            Some((_, most)) => *most = flagged.max(*most),
+            None => self.flagged.push((rel.to_owned(), flagged)),
+        }
+    }
+
+    /// The status line's message, and whether it's an error: some file, or
+    /// some match of one, was skipped.
     pub(crate) fn message(&self) -> (String, bool) {
         let mut message = if self.replaced == 0 {
             tr!("workbench-search-replaced-nothing").to_string()
@@ -368,17 +408,22 @@ impl Outcome {
             )
             .to_string()
         };
-        if !self.skipped.is_empty() {
-            let skipped: Vec<_> = (self.skipped.iter())
-                .map(|(rel, why)| {
-                    tr!(
-                        "workbench-search-skipped-file",
-                        rel = rel.as_str(),
-                        why = why.as_str()
-                    )
-                    .to_string()
-                })
-                .collect();
+        let flagged = self.flagged.iter().map(|(rel, matches)| {
+            let why = why!("workbench-search-why-flagged", matches = *matches);
+            (rel.clone(), why)
+        });
+        let skipped: Vec<_> = (self.skipped.iter().cloned().chain(flagged))
+            .map(|(rel, why)| {
+                tr!(
+                    "workbench-search-skipped-file",
+                    rel = rel.as_str(),
+                    why = why.as_str()
+                )
+                .to_string()
+            })
+            .collect();
+        let error = !skipped.is_empty();
+        if error {
             message = tr!(
                 "workbench-search-with-skipped",
                 message = message,
@@ -386,7 +431,7 @@ impl Outcome {
             )
             .to_string();
         }
-        (message, !self.skipped.is_empty())
+        (message, error)
     }
 }
 
@@ -460,13 +505,15 @@ pub(crate) async fn replace<R: MakeEdits + ?Sized>(
                 replace_open(&target, &editors, &*replacer, &mut outcome, cx);
                 return Ok(None);
             }
-            let (buffer, edits) = read?;
-            if edits.is_empty() {
+            let (buffer, made) = read?;
+            if made.edits.is_empty() {
+                outcome.flag(&target.rel, made.flagged);
                 return Ok(None);
             }
-            prepare_closed(&resolved, buffer, edits).map(Some)
+            let prepared = prepare_closed(&resolved, buffer, made.edits)?;
+            Ok(Some((prepared, made.flagged)))
         });
-        let (snapshot, replaced, read_stamp) = match prepared {
+        let ((snapshot, replaced, read_stamp), flagged) = match prepared {
             Ok(Some(prepared)) => prepared,
             Ok(None) => continue,
             Err(why) => {
@@ -489,6 +536,7 @@ pub(crate) async fn replace<R: MakeEdits + ?Sized>(
         };
         outcome.replaced += replaced;
         outcome.files += 1;
+        outcome.flag(&target.rel, flagged);
 
         // An editor that loaded the file as it was before the save gets
         // the replacement too.
@@ -516,6 +564,9 @@ pub(crate) async fn replace<R: MakeEdits + ?Sized>(
                 return;
             }
             outcome.replaced += live.replaced.saturating_sub(replaced);
+            for (rel, flagged) in live.flagged {
+                outcome.flag(&rel, flagged);
+            }
             for (editor, clean) in stale.into_iter().zip(clean) {
                 if clean {
                     editor.update(cx, |view, cx| {
@@ -1014,7 +1065,7 @@ async fn wait_unread(path: &Path, cx: &mut AsyncApp) {
 /// Replaces in the buffers `editors` show, `target`'s, matched in their text
 /// now: one transaction each, left unsaved. The file counts once, however
 /// many buffers it has (one per window that opened it); none is edited if
-/// any is binary.
+/// any is binary or is one the replacer makes no edits for.
 fn replace_open(
     target: &Target,
     editors: &[Entity<EditorView>],
@@ -1037,16 +1088,26 @@ fn replace_open(
             .push((target.rel.clone(), why!("workbench-search-why-binary")));
         return;
     }
-    let mut replaced = 0;
+    let mut made = Vec::with_capacity(buffers.len());
     for (_, editor) in buffers {
+        let text = editor.read(cx).model().buffer().text().to_string();
+        match replacer.checked(&text) {
+            Ok(checked) => made.push((editor, text, checked)),
+            Err(why) => {
+                outcome.skipped.push((target.rel.clone(), why));
+                return;
+            }
+        }
+    }
+    let mut replaced = 0;
+    for (editor, text, checked) in made {
+        outcome.flag(&target.rel, checked.flagged);
         let matched = editor.update(cx, |view, cx| {
             let model = view.model_mut();
             model.sync_display();
-            let text = model.buffer().text().to_string();
-            let matches = replacer.edits(&text);
-            let matched = matches.len();
+            let matched = checked.edits.len();
             if matched > 0 {
-                let edits = coalesce(&text, matches);
+                let edits = coalesce(&text, checked.edits);
                 let mut buffer = model.buffer_mut();
                 let version = buffer.version();
                 let mut change = ProposedChange::from_edits(buffer.current(), edits, Origin::User);
@@ -1097,7 +1158,7 @@ fn read_closed(
     boundary: &Boundary,
     rel: &Path,
     replacer: &(impl MakeEdits + ?Sized),
-) -> Result<(Buffer, Edits), String> {
+) -> Result<(Buffer, Checked), String> {
     let (bytes, stamp) = (boundary.fs)
         .read_beneath(&boundary.beneath, rel)
         .map_err(why_of)?;
@@ -1116,8 +1177,8 @@ fn read_closed(
             error = error.to_string()
         ));
     }
-    let edits = replacer.edits(&text);
-    Ok((buffer, edits))
+    let made = replacer.checked(&text)?;
+    Ok((buffer, made))
 }
 
 /// `buffer`, read from `path` (resolved), with `edits` made as one
@@ -1149,7 +1210,7 @@ fn prepare_closed(
 }
 
 /// Replacements: each match's range, and its expansion.
-type Edits = Vec<(Range<usize>, String)>;
+pub(crate) type Edits = Vec<(Range<usize>, String)>;
 
 #[cfg(test)]
 #[path = "search_replace_tests.rs"]

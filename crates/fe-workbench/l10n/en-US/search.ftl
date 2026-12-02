@@ -97,7 +97,21 @@ workbench-search-confirm-detail = Files that aren't open are saved, and can't be
 workbench-search-confirm-ok = Replace
 workbench-search-confirm-cancel = Cancel
 
+# The detail above, `$detail`, with structural matches a rewrite would break.
+workbench-search-confirm-detail-flagged =
+    { $matches ->
+        [one] { $detail } 1 match is skipped, as its rewrite would break the syntax.
+       *[other] { $detail } { $matches } matches are skipped, as their rewrites would break the syntax.
+    }
+
 ## The status line after a replace
+
+# In place of Replace All's prompt, when nothing would be replaced.
+workbench-search-all-flagged =
+    { $matches ->
+        [one] Nothing to replace: the match's rewrite would break the syntax
+       *[other] Nothing to replace: all { $matches } rewrites would break the syntax
+    }
 
 workbench-search-replaced-nothing = Replaced nothing
 workbench-search-replaced =
@@ -138,6 +152,17 @@ workbench-search-why-unwritable = it can't be written as { $label }: { $error }
 # `$why` is one of the reasons above, for a file replaced in its open editor.
 workbench-search-why-not-in-editor = { $why }: saved, but not in its editor
 
+# Structural replace: the file's other matches were replaced.
+workbench-search-why-flagged =
+    { $matches ->
+        [one] 1 match whose rewrite would break the syntax
+       *[other] { $matches } matches whose rewrites would break the syntax
+    }
+# Structural replace: `$language` is the pattern's, as its chip names it.
+workbench-search-why-not-parsed = { $language } couldn't parse it in time
+# Replacing one structural match, whose line no longer holds it.
+workbench-search-why-match-changed = the match changed since the search
+
 ## Structural search: a result row's extra lines, and why a pattern didn't compile
 
 # After a match row whose match runs on past its first line.
@@ -159,6 +184,15 @@ workbench-search-pattern-unbound-metavar = This constraint names a metavariable 
 workbench-search-pattern-invalid-regex = This regex isn't a valid regular expression
 workbench-search-pattern-varying-repeats = Only one repeated name may follow a choice of $$$ metavariables
 workbench-search-pattern-parse-failed = { $language } couldn't parse the pattern
+# A match row's Replace button's accessible name, shown in its tooltip.
+workbench-search-replace-match = Replace Match
+# After a match's rewrite that would break its file's syntax.
+workbench-search-rewrite-flagged = breaks the syntax, skipped
+# Under the replace field: `$reason` is one of the reasons below (or that a
+# name is used both ways, above), and `$column`, from 1, where in it.
+workbench-search-rewrite-error = { $reason } (column { $column })
+workbench-search-rewrite-unknown-metavar = The pattern has no metavariable of this name
+workbench-search-rewrite-anonymous-metavar = A name starting with _ captures nothing to replace with
 workbench-search-pattern-no-language = { $language } isn't installed
 # The status line of a remote window's Search panel with Structural on:
 # structural search scans this machine's files, not the host's.

@@ -406,6 +406,21 @@ text = "search-line-text:{ix}"
 reason = "A test selector for a result line's text"
 
 [[literal]]
+file = "src/structural_search.rs"
+text = "search-replace-match:{ix}"
+reason = "A test selector for a match row's Replace button"
+
+[[literal]]
+file = "src/structural_search.rs"
+text = "search-rewrite-text:{ix}"
+reason = "A test selector for a rewrite row's text"
+
+[[literal]]
+file = "src/structural_search.rs"
+text = "search-rewrite-flagged:{ix}"
+reason = "A test selector for a rewrite row's flag"
+
+[[literal]]
 file = "src/search_replace.rs"
 text = ".replace-{}-{}"
 reason = "A temporary file's name beside the one it replaces"

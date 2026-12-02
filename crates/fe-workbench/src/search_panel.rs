@@ -57,7 +57,9 @@
 //!
 //! Structural (`search.toggle_structural`, the braces toggle) takes the query
 //! as a pattern of fe-structural's instead, in a code field with a language
-//! chip, each row a match rather than a line: see [`structural_search`].
+//! chip, each row a match rather than a line, and the replace field as a
+//! template whose rewrite of each match shows under it: see
+//! [`structural_search`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -88,10 +90,10 @@ use fe_ui::{
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle, FontFeatures,
     FontWeight, Global, HighlightStyle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, PromptButton, PromptLevel, Render, ScrollHandle, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::FluentBuilder as _, px, svg,
-    uniform_list,
+    MouseButton, ParentElement as _, PromptButton, PromptLevel, Render, ScrollHandle,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
+    Subscription, Task, UniformListScrollHandle, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px, svg, uniform_list,
 };
 use kiln_l10n::{text, tr, verbatim};
 use kiln_shell::PaneAction;
@@ -104,8 +106,8 @@ use crate::{
     preserve_case,
     workbench_commands::{ReplaceAllInFiles, ReplaceInFiles, invoked_in},
 };
-use search_replace::{Boundary, MakeEdits, Target};
-use structural_search::StructuralState;
+use search_replace::{Boundary, Checked, MakeEdits, Target};
+use structural_search::{StructuralReplacer, StructuralState};
 
 /// Project search in the sidebar: focused when shown, for its input.
 pub(crate) const SIDEBAR: crate::dock::SidebarPanel = crate::dock::SidebarPanel {
@@ -160,12 +162,22 @@ enum Status {
 type RowAction = Box<dyn Fn(&mut SearchPanel, &mut Context<SearchPanel>)>;
 
 /// A result row: a folder's, in the tree, by index in the build's
-/// folders; a file's header; or one of its matching lines.
+/// folders; a file's header; one of its matching lines; or, under that, what
+/// a structural rewrite makes of its match ([`structural_search`]), which
+/// is never the selected row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResultRow {
     Folder(usize),
     File(usize),
     Line(usize, usize),
+    Rewrite(usize, usize),
+}
+
+impl ResultRow {
+    /// Whether it's under a file's row.
+    fn in_file(self) -> bool {
+        matches!(self, ResultRow::Line(..) | ResultRow::Rewrite(..))
+    }
 }
 
 /// A folder row of the tree.
@@ -272,6 +284,7 @@ pub struct SearchPanel {
     #[cfg(test)]
     built: Vec<Range<usize>>,
     _inputs: [Subscription; 4],
+    _template: Subscription,
 }
 
 impl SearchPanel {
@@ -305,6 +318,7 @@ impl SearchPanel {
                 TextInputEvent::Changed => {}
             })
         });
+        let template = cx.observe(&replace, |panel, _, cx| panel.template_edited(cx));
         Self {
             root,
             hosts,
@@ -347,6 +361,7 @@ impl SearchPanel {
             #[cfg(test)]
             built: Vec::new(),
             _inputs: submitted,
+            _template: template,
         }
     }
 
@@ -377,10 +392,16 @@ impl SearchPanel {
         self.status = Status::Idle;
     }
 
-    /// The query the input and options make.
+    /// The query the input and options make: with Structural on, its
+    /// pattern is the structural one.
     pub fn query(&self, cx: &gpui::App) -> SearchQuery {
+        let pattern = if self.structural.enabled {
+            self.pattern_text(cx)
+        } else {
+            self.input.read(cx).text().to_owned()
+        };
         SearchQuery {
-            pattern: self.input.read(cx).text().to_owned(),
+            pattern,
             regex: self.regex,
             case_sensitive: self.match_case,
             whole_word: self.whole_word,
@@ -520,20 +541,31 @@ impl SearchPanel {
     /// Adds the list's rows of the files from the `from`th on: each file's,
     /// then its lines' unless it's collapsed.
     fn push_rows(&mut self, from: usize) {
-        for ix in from..self.files.len() {
-            self.push_file(ix, self.files[ix].lines.len(), 0);
+        // Out of the panel while its rows are pushed.
+        let files = std::mem::take(&mut self.files);
+        for (ix, file) in files.iter().enumerate().skip(from) {
+            self.push_file(ix, file, 0);
         }
+        self.files = files;
     }
 
-    /// Adds the `file`th file's row at `depth`, then its `lines` lines'
-    /// unless it's collapsed.
-    fn push_file(&mut self, file: usize, lines: usize, depth: usize) {
+    /// Adds the `file`th file's row, of `matches`, at `depth`, then its
+    /// lines' unless it's collapsed, each with its rewrite's after it if it
+    /// shows one ([`StructuralState::shows_rewrite`]).
+    fn push_file(&mut self, file: usize, matches: &FileMatches, depth: usize) {
         self.rows.push(ResultRow::File(file));
         self.depths.push(depth);
-        if !self.collapsed.contains(&file) {
-            (self.rows).extend((0..lines).map(|line| ResultRow::Line(file, line)));
-            (self.depths).extend(std::iter::repeat_n(depth + 1, lines));
+        if self.collapsed.contains(&file) {
+            return;
         }
+        let path = &matches.path;
+        for (line, found) in matches.lines.iter().enumerate() {
+            self.rows.push(ResultRow::Line(file, line));
+            if self.structural.shows_rewrite(path, found) {
+                self.rows.push(ResultRow::Rewrite(file, line));
+            }
+        }
+        self.depths.resize(self.rows.len(), depth + 1);
     }
 
     /// Adds the tree's rows of `files`: [`Dir`]'s folders, compacted, before
@@ -551,7 +583,7 @@ impl SearchPanel {
             }
         }
         for &(_, file) in &dir.files {
-            self.push_file(file, files[file].lines.len(), depth);
+            self.push_file(file, &files[file], depth);
         }
     }
 
@@ -562,7 +594,7 @@ impl SearchPanel {
         let kept = self.selected_row().map(|(_, row)| match row {
             ResultRow::Folder(folder) => Kept::Folder(self.folders[folder].path.clone()),
             ResultRow::File(file) => Kept::File(file),
-            ResultRow::Line(file, line) => Kept::Line(file, line),
+            ResultRow::Line(file, line) | ResultRow::Rewrite(file, line) => Kept::Line(file, line),
         });
         self.rows.clear();
         self.depths.clear();
@@ -633,7 +665,7 @@ impl SearchPanel {
                 Some((self.folders[folder].chain()).any(|dir| self.collapsed_folders.contains(dir)))
             }
             ResultRow::File(file) => Some(self.collapsed.contains(&file)),
-            ResultRow::Line(..) => None,
+            ResultRow::Line(..) | ResultRow::Rewrite(..) => None,
         }
     }
 
@@ -659,7 +691,7 @@ impl SearchPanel {
             ResultRow::File(file) => {
                 self.collapsed.remove(&file);
             }
-            ResultRow::Line(..) => {}
+            ResultRow::Line(..) | ResultRow::Rewrite(..) => {}
         }
         self.rebuild_rows();
         cx.notify();
@@ -707,7 +739,8 @@ impl SearchPanel {
             return;
         }
         self.view_as_tree = tree;
-        if let Some((_, ResultRow::File(file) | ResultRow::Line(file, _))) = self.selected_row()
+        if let Some((_, row)) = self.selected_row()
+            && let ResultRow::File(file) | ResultRow::Line(file, _) = row
             && tree
         {
             let rel = self.rel_path(&self.files[file]).to_owned();
@@ -792,6 +825,7 @@ impl SearchPanel {
                 }
             }
         };
+        self.structural_finished();
         cx.notify();
     }
 
@@ -854,7 +888,7 @@ impl SearchPanel {
     /// A folder's row collapses, or expands.
     fn open(&mut self, layout: u64, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let (file, line) = match self.rows.get(ix) {
-            Some(&ResultRow::Line(file, line)) => (file, line),
+            Some(&(ResultRow::Line(file, line) | ResultRow::Rewrite(file, line))) => (file, line),
             Some(&ResultRow::File(file)) => (file, 0),
             Some(&row @ ResultRow::Folder(_)) => {
                 if layout == self.layout {
@@ -973,15 +1007,28 @@ impl SearchPanel {
 
     /// Shows the replace field, focused. If `seed`, from outside the panel,
     /// a nonempty selection within one row in the active editor becomes the
-    /// query, and runs.
+    /// query, and runs. With Structural on, the query is a pattern, which
+    /// stays.
     pub(crate) fn show_replace(&mut self, seed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let seed = seed && !self.structural.enabled;
         let seeded = seed.then(|| self.selected_text(cx)).flatten();
         if let Some(text) = seeded {
             self.input.update(cx, |input, cx| input.set_text(text, cx));
             self.run(cx);
         }
-        self.replace_shown = true;
+        self.set_replace_shown(true, cx);
         window.focus(&gpui::Focusable::focus_handle(&self.replace, cx), cx);
+    }
+
+    /// Shows the replace field, or hides it. With Structural on its template
+    /// is previewed while shown, so the pattern runs again.
+    fn set_replace_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.replace_shown != shown {
+            self.replace_shown = shown;
+            if self.structural.enabled && self.has_query(cx) {
+                self.rerun_structural(cx);
+            }
+        }
         cx.notify();
     }
 
@@ -1005,11 +1052,10 @@ impl SearchPanel {
         if !self.replace_shown {
             return self.show_replace(false, window, cx);
         }
-        self.replace_shown = false;
+        self.set_replace_shown(false, cx);
         if gpui::Focusable::focus_handle(&self.replace, cx).is_focused(window) {
-            window.focus(&gpui::Focusable::focus_handle(&self.input, cx), cx);
+            window.focus(&self.field_focus(cx), cx);
         }
-        cx.notify();
     }
 
     /// Limits the search to the folder `glob` names, shown in the include
@@ -1067,18 +1113,59 @@ impl SearchPanel {
             .collect()
     }
 
+    /// What a Replace would do now: nothing with no results' query, or with
+    /// Structural on, unless its pattern and template can be replaced with
+    /// ([`SearchPanel::structural_replacement`]).
+    fn replacement(&mut self, cx: &mut Context<Self>) -> Option<Replacement> {
+        if self.structural.enabled {
+            return self.structural_replacement(None, cx);
+        }
+        Some(Replacement::Text {
+            query: self.searched.clone()?,
+            template: self.replace.read(cx).text().to_owned(),
+            preserve_case: self.preserve_case,
+        })
+    }
+
     /// Asks whether to replace every match in the results, with the counts,
-    /// and replaces them if so. Nothing while a replacement runs.
+    /// and replaces them if so. Nothing while a replacement runs. Matches
+    /// known to be left as they are ([`SearchPanel::flagged_counts`]) aren't
+    /// in the counts, and the question says so. With Structural on and its
+    /// results not of the replace field's template, it's asked once they are.
     pub(crate) fn confirm_replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.replacing.is_some() {
             return;
         }
-        let Some(query) = self.searched.clone() else {
+        if self.needs_rerun(cx) {
+            self.rerun_then_ask(window, cx);
+        } else {
+            self.ask_replace_all(false, window, cx);
+        }
+    }
+
+    /// Asks as [`SearchPanel::confirm_replace_all`] does. If every match is
+    /// flagged, says so once the results are `fresh`: their files may have
+    /// changed since, so they're searched again first.
+    fn ask_replace_all(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.replacing.is_some() {
+            return;
+        }
+        let Some(replacement) = self.replacement(cx) else {
             return;
         };
         let (matches, files) = self.counts();
         if files == 0 {
             return;
+        }
+        let (flagged, flagged_files) = self.flagged_counts();
+        let (matches, files) = (matches - flagged, files - flagged_files);
+        if matches == 0 && flagged > 0 && !fresh {
+            return self.rerun_then_ask(window, cx);
+        }
+        if matches == 0 && flagged > 0 {
+            let nothing = tr!("workbench-search-all-flagged", matches = flagged);
+            self.notice = Some((nothing.to_string(), true));
+            return cx.notify();
         }
         let template = self.replace.read(cx).text().to_owned();
         let question = tr!(
@@ -1087,7 +1174,14 @@ impl SearchPanel {
             files = files,
             template = template.as_str()
         );
-        let detail = tr!("workbench-search-confirm-detail");
+        let mut detail = tr!("workbench-search-confirm-detail");
+        if flagged > 0 {
+            detail = tr!(
+                "workbench-search-confirm-detail-flagged",
+                detail = detail.to_string(),
+                matches = flagged
+            );
+        }
         let answer = window.prompt(
             PromptLevel::Warning,
             &question,
@@ -1097,15 +1191,13 @@ impl SearchPanel {
         );
         let targets = self.targets(0..self.files.len());
         let boundary = self.boundary.clone();
-        let preserve_case = self.preserve_case;
         cx.spawn(async move |panel, cx| {
             if answer.await != Ok(0) {
                 return;
             }
             panel
                 .update(cx, |panel, cx| {
-                    let with = (template, preserve_case);
-                    panel.replace(boundary, targets, query, with, cx)
+                    panel.replace(boundary, targets, replacement, cx)
                 })
                 .ok();
         })
@@ -1126,8 +1218,10 @@ impl SearchPanel {
         }
         self.replace
             .update(cx, |input, cx| input.set_text(template, cx));
-        self.replace_shown = true;
+        // Asked first: with Structural on, it runs the pattern again before
+        // it asks, which showing the field would do too.
         self.confirm_replace_all(window, cx);
+        self.set_replace_shown(true, cx);
     }
 
     /// Replaces the matches in the `file`th file of the results, if the
@@ -1152,23 +1246,20 @@ impl SearchPanel {
         if self.replacing.is_some() {
             return;
         }
-        let Some(query) = self.searched.clone() else {
+        let Some(replacement) = self.replacement(cx) else {
             return;
         };
-        let with = (self.replace.read(cx).text().to_owned(), self.preserve_case);
         let targets = self.targets(files);
-        self.replace(self.boundary.clone(), targets, query, with, cx);
+        self.replace(self.boundary.clone(), targets, replacement, cx);
     }
 
-    /// Replaces `query`'s matches in `targets` with `with`'s template, in
-    /// each match's case if `with` says to preserve it, then says what it
-    /// did and searches again.
+    /// Makes `replacement` in `targets`, then says what it did and searches
+    /// again.
     fn replace(
         &mut self,
         boundary: Option<Boundary>,
         targets: Vec<Target>,
-        query: SearchQuery,
-        (template, preserve_case): (String, bool),
+        replacement: Replacement,
         cx: &mut Context<Self>,
     ) {
         let Some(boundary) = boundary else {
@@ -1176,9 +1267,8 @@ impl SearchPanel {
             cx.notify();
             return;
         };
-        let replacer: Arc<dyn MakeEdits> = match Replacer::new(&query, &template) {
-            Ok(replacer) if preserve_case => Arc::new(Preserving(replacer)),
-            Ok(replacer) => Arc::new(replacer),
+        let replacer = match replacement.replacer() {
+            Ok(replacer) => replacer,
             Err(error) => {
                 self.notice = Some((error.to_string(), true));
                 cx.notify();
@@ -1225,7 +1315,7 @@ impl SearchPanel {
     /// row's buttons do.
     fn selected_node(&self) -> Option<ResultRow> {
         Some(match self.selected_row()?.1 {
-            ResultRow::Line(file, _) => ResultRow::File(file),
+            ResultRow::Line(file, _) | ResultRow::Rewrite(file, _) => ResultRow::File(file),
             node => node,
         })
     }
@@ -1252,7 +1342,7 @@ impl SearchPanel {
             return;
         };
         // The dismissed node's own row, a selected line's file's.
-        while matches!(self.rows.get(at), Some(ResultRow::Line(..))) && at > 0 {
+        while self.rows.get(at).is_some_and(|row| row.in_file()) && at > 0 {
             at -= 1;
         }
         // The node after it and what's under it, which survives it: found
@@ -1265,7 +1355,7 @@ impl SearchPanel {
         match node {
             ResultRow::File(file) => self.dismiss(layout, file, cx),
             ResultRow::Folder(folder) => self.dismiss_folder(layout, folder, cx),
-            ResultRow::Line(..) => return,
+            ResultRow::Line(..) | ResultRow::Rewrite(..) => return,
         }
         let found = next.and_then(|next| {
             (0..self.rows.len())
@@ -1274,7 +1364,7 @@ impl SearchPanel {
         // Else the dismissed rows' place, or the last row if they were
         // last: on a line, the file row it's under.
         let mut at = found.unwrap_or(at).min(self.rows.len().saturating_sub(1));
-        while matches!(self.rows.get(at), Some(ResultRow::Line(..))) && at > 0 {
+        while self.rows.get(at).is_some_and(|row| row.in_file()) && at > 0 {
             at -= 1;
         }
         if at < self.rows.len() {
@@ -1290,12 +1380,16 @@ impl SearchPanel {
         match row {
             ResultRow::File(file) => Some((false, self.files.get(file)?.path.clone())),
             ResultRow::Folder(folder) => Some((true, self.folders.get(folder)?.path.clone())),
-            ResultRow::Line(..) => None,
+            ResultRow::Line(..) | ResultRow::Rewrite(..) => None,
         }
     }
 
     /// Drops the results' `files`, by index.
     fn drop_files(&mut self, files: BTreeSet<usize>, cx: &mut Context<Self>) {
+        let paths: Vec<_> = (files.iter())
+            .filter_map(|&ix| Some(self.files.get(ix)?.path.clone()))
+            .collect();
+        self.dismissed(paths);
         let mut ix = 0;
         self.files.retain(|_| {
             ix += 1;
@@ -1337,13 +1431,18 @@ impl SearchPanel {
         Some((ix, *self.rows.get(ix)?))
     }
 
+    /// Whether row `ix` can be the selected one: a rewrite's can't.
+    fn selectable(&self, ix: usize) -> bool {
+        !matches!(self.rows[ix], ResultRow::Rewrite(..))
+    }
+
     /// Selects the row after the selected one, file or line, or the one
     /// before it if not `forward`; the first with none selected.
     fn select_next(&mut self, forward: bool, cx: &mut Context<Self>) {
         let next = match self.selected_row() {
             None => (!self.rows.is_empty()).then_some(0),
-            Some((at, _)) if forward => (at + 1 < self.rows.len()).then_some(at + 1),
-            Some((at, _)) => at.checked_sub(1),
+            Some((at, _)) if forward => (at + 1..self.rows.len()).find(|&ix| self.selectable(ix)),
+            Some((at, _)) => (0..at).rfind(|&ix| self.selectable(ix)),
         };
         if let Some(ix) = next {
             self.select(ix, cx);
@@ -1352,8 +1451,14 @@ impl SearchPanel {
 
     /// Selects the last shown row, if `last`, or else the first.
     fn select_end(&mut self, last: bool, cx: &mut Context<Self>) {
-        if let Some(end) = self.rows.len().checked_sub(1) {
-            self.select(if last { end } else { 0 }, cx);
+        let mut rows = 0..self.rows.len();
+        let end = if last {
+            rows.rfind(|&ix| self.selectable(ix))
+        } else {
+            rows.next()
+        };
+        if let Some(end) = end {
+            self.select(end, cx);
         }
     }
 
@@ -1416,6 +1521,7 @@ impl SearchPanel {
         // A row's identity is its layout's too, so one pressed before a
         // rerun or a dismissal isn't clicked as the row now in its place.
         let name = SharedString::from(format!("result-{layout}"));
+        let can_replace = self.can_replace(cx);
         range
             .map(|ix| {
                 let row = div()
@@ -1444,6 +1550,7 @@ impl SearchPanel {
                         div()
                             .flex_none()
                             .debug_selector(move || format!("search-replace-file:{ix}"))
+                            .when(!can_replace, no_press)
                             .child(
                                 ToggleButton::new(
                                     ("search-replace-file", ix),
@@ -1451,6 +1558,7 @@ impl SearchPanel {
                                     tr!("workbench-search-replace-in-row"),
                                     &ui,
                                 )
+                                .disabled(!can_replace)
                                 .on_click(cx.listener(
                                     move |panel, _, _, cx| {
                                         cx.stop_propagation();
@@ -1558,6 +1666,17 @@ impl SearchPanel {
                             )
                             .child(line_label(line, ix, &ui, cx))
                             .children(self.more_lines_label(file, line_ix, &ui))
+                            .children(self.replace_match_button(ix, can_replace, &ui, cx))
+                    }
+                    ResultRow::Rewrite(file, line_ix) => {
+                        let indent = TREE_INDENT * depth.saturating_sub(1) as f32;
+                        self.rewrite_row(
+                            row.pl_6().when(tree, |row| row.pl(px(24.) + indent)),
+                            ix,
+                            (file, line_ix),
+                            &ui,
+                            cx,
+                        )
                     }
                 }
                 .into_any_element()
@@ -1574,6 +1693,12 @@ impl SearchPanel {
         let name = rel.rsplit_once('/').map_or(rel.as_str(), |(_, name)| name);
         if self.view_as_tree { name } else { rel }.to_owned().into()
     }
+}
+
+/// Keeps a press on `button`, around a disabled row button, from being its
+/// row's.
+fn no_press(button: gpui::Div) -> gpui::Div {
+    button.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
 /// The width of the chevron that shows the replace field, which it sits
@@ -2513,24 +2638,28 @@ impl Render for SearchPanel {
                     if panel.replace_shown {
                         panel.toggle_replace(window, cx)
                     } else {
-                        panel.replace_shown = true;
-                        cx.notify();
+                        panel.set_replace_shown(true, cx);
                     }
                 })),
             );
+        let can_replace = self.can_replace(cx);
         let replace = self.replace_offered().then(|| {
-            let preserve_case = div()
-                .debug_selector(|| "search-preserve-case".into())
-                .child(
-                    ToggleButton::new(
-                        "search-preserve-case",
-                        verbatim_label("AB"),
-                        tr!("workbench-search-preserve-case"),
-                        &ui,
+            // A rewrite's text is its template's: it has no case to keep.
+            let preserve_case = (!self.structural.enabled).then(|| {
+                div()
+                    .debug_selector(|| "search-preserve-case".into())
+                    .child(
+                        ToggleButton::new(
+                            "search-preserve-case",
+                            verbatim_label("AB"),
+                            tr!("workbench-search-preserve-case"),
+                            &ui,
+                        )
+                        .on(self.preserve_case)
+                        .on_click(cx.listener(|panel, _, _, cx| panel.toggle_preserve_case(cx))),
                     )
-                    .on(self.preserve_case)
-                    .on_click(cx.listener(|panel, _, _, cx| panel.toggle_preserve_case(cx))),
-                );
+                    .into_any_element()
+            });
             div()
                 .flex_none()
                 .flex()
@@ -2543,7 +2672,7 @@ impl Render for SearchPanel {
                 .child(div().flex_1().min_w_0().child(field(
                     "search-replace-field",
                     &self.replace,
-                    vec![preserve_case.into_any_element()],
+                    preserve_case.into_iter().collect(),
                     cx,
                 )))
                 .child(
@@ -2557,6 +2686,7 @@ impl Render for SearchPanel {
                                 tr!("workbench-search-replace-all"),
                                 &ui,
                             )
+                            .disabled(!can_replace)
                             .on_click(cx.listener(
                                 |panel, _, window, cx| panel.confirm_replace_all(window, cx),
                             )),
@@ -2623,6 +2753,7 @@ impl Render for SearchPanel {
             .children(self.pattern_error(&ui))
             .children(self.language_menu(window, cx))
             .children(replace)
+            .children(self.rewrite_error(&ui))
             .when(self.details_shown, |panel| {
                 panel.child(
                     div()
@@ -2659,6 +2790,39 @@ impl Render for SearchPanel {
                 },
             )
             .child(body)
+    }
+}
+
+/// A replacement as its button was pressed.
+enum Replacement {
+    /// `query`'s matches with `template`, in each match's case if
+    /// `preserve_case`.
+    Text {
+        query: SearchQuery,
+        template: String,
+        preserve_case: bool,
+    },
+    Structural(Arc<StructuralReplacer>),
+}
+
+impl Replacement {
+    /// What makes its edits, or why the query or the template can't.
+    fn replacer(self) -> Result<Arc<dyn MakeEdits>, SearchError> {
+        Ok(match self {
+            Replacement::Text {
+                query,
+                template,
+                preserve_case,
+            } => {
+                let replacer = Replacer::new(&query, &template)?;
+                if preserve_case {
+                    Arc::new(Preserving(replacer))
+                } else {
+                    Arc::new(replacer)
+                }
+            }
+            Replacement::Structural(replacer) => replacer,
+        })
     }
 }
 
@@ -2835,9 +2999,12 @@ impl SearchPanel {
         self.cancel.flag()
     }
 
+    /// The rows but for the rewrites', which [`SearchPanel::rewrites_shown`]
+    /// gives.
     pub(crate) fn shown_rows(&self) -> Vec<ShownRow> {
         self.rows
             .iter()
+            .filter(|row| !matches!(row, ResultRow::Rewrite(..)))
             .map(|row| match *row {
                 ResultRow::Folder(folder) => {
                     let folder = &self.folders[folder];
@@ -2850,7 +3017,7 @@ impl SearchPanel {
                     let shown = crate::tests::slashed(self.file_label(file).to_string());
                     ShownRow::File(shown, matches)
                 }
-                ResultRow::Line(file, line) => {
+                ResultRow::Line(file, line) | ResultRow::Rewrite(file, line) => {
                     let line = &self.files[file].lines[line];
                     let preview = line.preview.clone();
                     ShownRow::Line(line.line_number, preview, line_highlights(line))
@@ -2950,3 +3117,7 @@ mod details_tests;
 #[cfg(test)]
 #[path = "search_preserve_case_tests.rs"]
 mod preserve_case_tests;
+
+#[cfg(test)]
+#[path = "structural_replace_tests.rs"]
+mod structural_replace_tests;

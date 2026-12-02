@@ -32,30 +32,43 @@
 //!   remote window's structural search reads nothing and says so.
 //! - **Down** on the pattern's last line moves to the results, as Down in
 //!   the query does.
-//! - **No replace**: the replace field and the rows' Replace buttons hide
-//!   while Structural is on; rewriting is SS9's.
+//! - **Replace** (SS9): the replace field is a template of fe-structural's
+//!   ([`Rewrite`]). While it's shown, the scan rewrites each match too, and
+//!   what that makes of it shows under its row as an added row, unless the
+//!   template is empty; one whose rewrite alone would break the file's syntax
+//!   is flagged there. The template's edits run the pattern again as the
+//!   pattern's do; one that doesn't compile says why under the field, and
+//!   nothing can be replaced with it. Dismissed files stay out of the runs a
+//!   template's edits make. Replace All, a folder's or file's Replace and a
+//!   match row's go through [`search_replace`] with a
+//!   [`StructuralReplacer`], once the results of the pattern and the template
+//!   as they are are in: it parses and matches each file's text as it is
+//!   then, and leaves flagged matches out, which the outcome names. A match
+//!   row's Replace takes the match at the row's line and column if its whole
+//!   text is still the row's ([`identity`]); else the file is skipped.
 
 use std::{
     collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash as _, Hasher as _},
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use fe_buffer::Buffer;
 use fe_editor::EditorModel;
 use fe_gpui::{EditorSettings, EditorTheme, EditorView, commands::RunCommand};
-use fe_host::{FsHost, OpenRead, SearchFailed};
+use fe_host::{FsHost, OpenRead, ReadAt, SearchFailed};
 use fe_project::{
     FileMatches, GlobError, LineMatch, PathFilter, SearchSummary, WalkControl, relative_path,
     walk_files,
 };
 use fe_structural::{
-    FIRST_LINE_BYTES, FileResult, Match, MatchOptions, Pattern, PatternError, PatternErrorKind,
-    ScanOptions,
+    CHECK_LIMIT, Edit, EditsError, FIRST_LINE_BYTES, FileResult, Match, MatchOptions, MatchRow,
+    Pattern, PatternError, PatternErrorKind, Rewrite, RewriteError, RewriteErrorKind, ScanOptions,
 };
 use fe_text::Text;
 use fe_ui::{
@@ -63,14 +76,20 @@ use fe_ui::{
     radius,
 };
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, anchored, deferred,
-    div, point, px,
+    Anchor, AnyElement, App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle,
+    Focusable as _, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window, anchored, deferred, div, point, prelude::FluentBuilder as _, px,
 };
 use kiln_l10n::tr;
 
-use super::{RunCancel, SearchPanel, Status, bad_glob, drop_bom, field, read_line};
+#[cfg(doc)]
+use super::search_replace;
+use super::{
+    Boundary, CHECK_BYTES, Checked, LINE_NUMBER_WIDTH, MakeEdits, Replacement, ResultRow,
+    RunCancel, SearchPanel, Status, Target, bad_glob, drop_bom, field, no_press, read_exact_at,
+    read_line, verbatim_label,
+};
 use crate::{Workbench, status_bar::language_label};
 
 /// How long after the last edit of the pattern it runs.
@@ -110,6 +129,20 @@ pub(crate) struct StructuralState {
     picked: bool,
     /// The pattern as last run, compiled, or why it didn't compile.
     compiled: Option<Result<Pattern, PatternError>>,
+    /// Its text, if it compiled: what the results are of.
+    ran: Option<String>,
+    /// The replace field's text as last seen.
+    template: String,
+    /// The template the results' rewrites are of, if they have any.
+    previewed: Option<String>,
+    /// The files dismissed from the results, which a run of the same pattern
+    /// for another template leaves out too.
+    dismissed: HashSet<PathBuf>,
+    /// Told once the run's results are all in, unless another starts first.
+    finished: Option<async_channel::Sender<()>>,
+    /// What's shown under the replace field for a template that didn't
+    /// compile.
+    rewrite_error: Option<SharedString>,
     /// What's shown under the field for a pattern that didn't compile.
     error: Option<SharedString>,
     /// The pattern field, made the first time Structural turns on.
@@ -122,8 +155,8 @@ pub(crate) struct StructuralState {
     /// The run waiting out [`DEBOUNCE`] after an edit.
     debounce: Option<Task<()>>,
     /// For each file of the results, by the byte its row's match starts at
-    /// in the file: how many lines the match runs on past its first.
-    more_lines: HashMap<PathBuf, HashMap<u64, usize>>,
+    /// in the file: what the row is of it.
+    matches: HashMap<PathBuf, HashMap<u64, RowMatch>>,
     /// The open language menu, and the language of each of its entries.
     menu: Option<(PopupMenu, Vec<&'static str>)>,
     _edited: Option<Subscription>,
@@ -137,7 +170,56 @@ impl StructuralState {
 
     /// A run started: its rows are new.
     pub(super) fn restarted(&mut self) {
-        self.more_lines.clear();
+        self.matches.clear();
+        self.dismissed.clear();
+        self.finished = None;
+        self.previewed = None;
+        self.ran = None;
+    }
+
+    /// What `line`'s row, of the file at `path`, is of its match.
+    fn row_match(&self, path: &Path, line: &LineMatch) -> Option<&RowMatch> {
+        self.matches.get(path)?.get(&match_start(line))
+    }
+
+    /// Whether `line`'s row, of the file at `path`, has its rewrite's after
+    /// it: an empty template's rewrites show nothing, but for being flagged.
+    pub(super) fn shows_rewrite(&self, path: &Path, line: &LineMatch) -> bool {
+        let empty = self.previewed.as_ref().is_some_and(String::is_empty);
+        (self.row_match(path, line))
+            .and_then(|row| row.rewrite.as_ref())
+            .is_some_and(|rewrite| rewrite.flagged || !empty)
+    }
+}
+
+/// What a match row keeps of its match beside its line.
+struct RowMatch {
+    /// How many lines the match runs on past its first.
+    more: usize,
+    /// What tells it from another at its place: `None` for a row that can't
+    /// be replaced alone.
+    identity: Option<u64>,
+    /// What it's rewritten to, with a template.
+    rewrite: Option<RowRewrite>,
+}
+
+/// A match rewritten, as a row shows it.
+pub(crate) struct RowRewrite {
+    /// The first line of it, cut as a match's is.
+    first_line: String,
+    /// How many lines it runs on past that.
+    more: usize,
+    /// It alone would break the file's syntax, so replacing skips it.
+    flagged: bool,
+}
+
+impl RowRewrite {
+    fn of(text: &str, flagged: bool) -> Self {
+        RowRewrite {
+            first_line: first_line(text).to_owned(),
+            more: lines_past_first(text),
+            flagged,
+        }
     }
 }
 
@@ -176,7 +258,7 @@ impl SearchPanel {
 
     /// Whether the replace field, and the rows' Replace buttons, show.
     pub(super) fn replace_offered(&self) -> bool {
-        self.replace_shown && !self.structural.enabled
+        self.replace_shown
     }
 
     /// The query's field: the pattern's with Structural on.
@@ -235,6 +317,7 @@ impl SearchPanel {
     pub(super) fn clear_pattern(&mut self, cx: &mut Context<Self>) {
         self.structural.seen.clear();
         self.structural.error = None;
+        self.structural.rewrite_error = None;
         self.structural.compiled = None;
         self.structural.debounce = None;
         if let Some(editor) = &self.structural.editor {
@@ -288,6 +371,7 @@ impl SearchPanel {
         state.saved = None;
         state.debounce = None;
         state.error = None;
+        state.rewrite_error = None;
         state.compiled = None;
         state.menu = None;
         cx.notify();
@@ -361,14 +445,202 @@ impl SearchPanel {
             return;
         }
         self.structural.seen = text;
+        self.run_after_debounce(cx);
+    }
+
+    /// The replace field changed, or only redrew: if its text is new and
+    /// rewrites are previewed, one that doesn't compile says so now, and the
+    /// pattern runs again with it after [`DEBOUNCE`], as a pattern's edit
+    /// does.
+    pub(super) fn template_edited(&mut self, cx: &mut Context<Self>) {
+        let text = self.replace.read(cx).text();
+        if text == self.structural.template {
+            return;
+        }
+        self.structural.template = text.to_owned();
+        if self.structural.enabled && self.replace_shown && self.has_query(cx) {
+            self.compile_rewrite(cx);
+            self.run_after_debounce(cx);
+            cx.notify();
+        }
+    }
+
+    /// Stops the running scan, and runs the pattern after [`DEBOUNCE`], as
+    /// [`SearchPanel::rerun_structural`] does.
+    fn run_after_debounce(&mut self, cx: &mut Context<Self>) {
         // What the running scan still sends is another generation's.
         self.cancel.cancel();
         self.generation += 1;
         self.running = None;
         self.structural.debounce = Some(cx.spawn(async move |panel, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
-            panel.update(cx, |panel, cx| panel.run(cx)).ok();
+            panel
+                .update(cx, |panel, cx| panel.rerun_structural(cx))
+                .ok();
         }));
+    }
+
+    /// Runs the pattern, without the files dismissed from its results if
+    /// it's the one they're of.
+    pub(super) fn rerun_structural(&mut self, cx: &mut Context<Self>) {
+        let same = (self.structural.ran.as_ref()).is_some_and(|ran| *ran == self.pattern_text(cx));
+        let dismissed = std::mem::take(&mut self.structural.dismissed);
+        self.run(cx);
+        if same {
+            self.structural.dismissed = dismissed;
+        }
+    }
+
+    /// The files at `paths` were dismissed from the results.
+    pub(super) fn dismissed(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.structural.dismissed.extend(paths);
+    }
+
+    /// The run's results are all in.
+    pub(super) fn structural_finished(&mut self) {
+        if let Some(finished) = self.structural.finished.take() {
+            finished.try_send(()).ok();
+        }
+    }
+
+    /// Runs the pattern again with the template as it is, then, once its
+    /// results are in, asks whether to replace them all
+    /// ([`SearchPanel::ask_replace_all`]). Nothing if it doesn't run, or
+    /// another run starts first.
+    pub(super) fn rerun_then_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.structural.template = self.replace.read(cx).text().to_owned();
+        self.replace_shown = true;
+        self.rerun_structural(cx);
+        cx.notify();
+        if self.running.is_none() {
+            return;
+        }
+        let (sender, finished) = async_channel::bounded(1);
+        self.structural.finished = Some(sender);
+        cx.spawn_in(window, async move |panel, cx| {
+            if finished.recv().await.is_ok() {
+                panel
+                    .update_in(cx, |panel, window, cx| {
+                        panel.ask_replace_all(true, window, cx)
+                    })
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Whether Replace All has to run the pattern again first
+    /// ([`SearchPanel::rerun_then_ask`]): the replace field is hidden, so
+    /// nothing is rewritten with its template, or its text was set just now.
+    pub(super) fn needs_rerun(&self, cx: &App) -> bool {
+        let state = &self.structural;
+        state.enabled
+            && self.has_query(cx)
+            && (!self.replace_shown || state.template != self.replace.read(cx).text())
+    }
+
+    /// The replace field's text compiled as a template for the pattern as
+    /// last run, or why it can't be under the field. `None` too with no
+    /// such pattern.
+    fn compile_rewrite(&mut self, cx: &App) -> Option<(Pattern, Rewrite)> {
+        self.structural.rewrite_error = None;
+        let Some(Ok(pattern)) = &self.structural.compiled else {
+            return None;
+        };
+        let template = self.replace.read(cx).text();
+        match Rewrite::compile(pattern, template) {
+            Ok(rewrite) => Some((pattern.clone(), rewrite)),
+            Err(error) => {
+                self.structural.rewrite_error = Some(rewrite_error_text(&error, template));
+                None
+            }
+        }
+    }
+
+    /// Whether a replacement can be made: with Structural on, once the
+    /// pattern as it is has run to its end with the template as it is, so
+    /// not while a run of them waits, nor if the template doesn't compile.
+    pub(super) fn can_replace(&self, cx: &App) -> bool {
+        let state = &self.structural;
+        !state.enabled
+            || (state.debounce.is_none()
+                && self.running.is_none()
+                && state.previewed.as_deref() == Some(self.replace.read(cx).text())
+                && matches!(self.status, Status::Done(_))
+                && (state.ran.as_ref()).is_some_and(|ran| *ran == self.pattern_text(cx)))
+    }
+
+    /// The replacement of the pattern's matches with the template, or of
+    /// `only` one of them: `None` unless [`SearchPanel::can_replace`] and
+    /// the template compiles.
+    pub(super) fn structural_replacement(
+        &mut self,
+        only: Option<Place>,
+        cx: &mut Context<Self>,
+    ) -> Option<Replacement> {
+        if !self.can_replace(cx) {
+            return None;
+        }
+        let compiled = self.compile_rewrite(cx);
+        if compiled.is_none() {
+            cx.notify();
+        }
+        let (pattern, rewrite) = compiled?;
+        let replacer = StructuralReplacer::new(pattern, rewrite, only);
+        Some(Replacement::Structural(Arc::new(replacer)))
+    }
+
+    /// How many of the results' matches are flagged, and how many files have
+    /// no others.
+    pub(super) fn flagged_counts(&self) -> (usize, usize) {
+        let state = &self.structural;
+        if !state.enabled {
+            return (0, 0);
+        }
+        let flagged = |file: &FileMatches| {
+            (file.lines.iter())
+                .filter_map(|line| state.row_match(&file.path, line)?.rewrite.as_ref())
+                .filter(|rewrite| rewrite.flagged)
+                .count()
+        };
+        (self.files.iter()).fold((0, 0), |(matches, files), file| {
+            let count = flagged(file);
+            (
+                matches + count,
+                files + usize::from(count == file.lines.len()),
+            )
+        })
+    }
+
+    /// Replaces the match of row `ix` alone, if the rows are still
+    /// `layout`'s, without asking. Nothing while a replacement runs.
+    fn replace_match(&mut self, layout: u64, ix: usize, cx: &mut Context<Self>) {
+        if layout != self.layout || self.replacing.is_some() {
+            return;
+        }
+        let Some(&ResultRow::Line(file, line)) = self.rows.get(ix) else {
+            return;
+        };
+        let file = &self.files[file];
+        let line = &file.lines[line];
+        let Some(identity) =
+            (self.structural.row_match(&file.path, line)).and_then(|row| row.identity)
+        else {
+            return;
+        };
+        let only = Place {
+            line: line.line_number,
+            column: line.ranges.first().map_or(0, |range| range.start),
+            identity,
+        };
+        let targets = vec![Target {
+            path: file.path.clone(),
+            rel: file.rel.clone(),
+        }];
+        let Some(replacement) = self.structural_replacement(Some(only), cx) else {
+            return;
+        };
+        self.replace(self.boundary.clone(), targets, replacement, cx);
     }
 
     /// Cancels the running search and scans the root for the pattern, with
@@ -379,6 +651,7 @@ impl SearchPanel {
         self.notice = None;
         self.structural.debounce = None;
         self.structural.error = None;
+        self.structural.rewrite_error = None;
         let source = self.pattern_text(cx);
         self.structural.seen.clone_from(&source);
         if source.trim().is_empty() {
@@ -424,6 +697,13 @@ impl SearchPanel {
             }
         };
         self.structural.compiled = Some(compiled);
+        self.structural.ran = Some(source);
+        let rewrite = self.replace_shown.then(|| self.compile_rewrite(cx));
+        let rewrite = rewrite.flatten().map(|(_, rewrite)| rewrite);
+        self.structural.previewed = rewrite
+            .as_ref()
+            .map(|rewrite| rewrite.template().to_owned());
+        self.boundary = Boundary::on(self.hosts.fs.clone(), &root).ok();
         self.status = Status::Searching;
         let dirty = self.dirty_buffers(&root, name, cx);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -441,7 +721,7 @@ impl SearchPanel {
         let search = cx.background_spawn(async move {
             let summary = scan_project(
                 &root,
-                &pattern,
+                (&pattern, rewrite.as_ref()),
                 &options,
                 &globs,
                 &dirty,
@@ -456,28 +736,40 @@ impl SearchPanel {
         self.stream_results(generation, batches, search, Self::append_structural, cx);
     }
 
-    /// Appends `generation`'s files, keeping how many more lines each match
-    /// spans, unless it's another generation's.
+    /// Appends `generation`'s files, keeping what each row is of its match,
+    /// unless it's another generation's.
     fn append_structural(
         &mut self,
         generation: u64,
-        batch: Vec<MatchedFile>,
+        batch: Vec<ScannedFile>,
         cx: &mut Context<Self>,
     ) {
         if generation != self.generation {
             return;
         }
         let mut files = Vec::with_capacity(batch.len());
-        for MatchedFile { file, more } in batch {
+        for ScannedFile { matched, found } in batch {
+            let MatchedFile { file, more } = matched;
+            if self.structural.dismissed.contains(&file.path) {
+                continue;
+            }
+            let mut found = found.into_iter();
+            let rows = self
+                .structural
+                .matches
+                .entry(file.path.clone())
+                .or_default();
             for (line, more) in file.lines.iter().zip(more) {
-                if more > 0 {
-                    (self
-                        .structural
-                        .more_lines
-                        .entry(file.path.clone())
-                        .or_default())
-                    .insert(match_start(line), more);
-                }
+                let (identity, rewrite) = match found.next() {
+                    Some(found) => (found.identity, found.rewrite),
+                    None => (None, None),
+                };
+                let row = RowMatch {
+                    more,
+                    identity,
+                    rewrite,
+                };
+                rows.insert(match_start(line), row);
             }
             files.push(file);
         }
@@ -672,21 +964,15 @@ impl SearchPanel {
 
     /// Why the pattern didn't compile, under the field.
     pub(super) fn pattern_error(&self, ui: &UiTheme) -> Option<AnyElement> {
-        let error = self
-            .structural
-            .error
-            .clone()
-            .filter(|_| self.structural.enabled)?;
-        Some(
-            div()
-                .flex_none()
-                .px_3()
-                .pb_1()
-                .text_color(ui.error_text)
-                .debug_selector(|| "search-pattern-error".into())
-                .child(error)
-                .into_any_element(),
-        )
+        let error = (self.structural.error.clone()).filter(|_| self.structural.enabled)?;
+        Some(inline_error("search-pattern-error", error, ui))
+    }
+
+    /// Why the template didn't compile, under the replace field.
+    pub(super) fn rewrite_error(&self, ui: &UiTheme) -> Option<AnyElement> {
+        let error = (self.structural.rewrite_error.clone())
+            .filter(|_| self.structural.enabled && self.replace_offered())?;
+        Some(inline_error("search-rewrite-error", error, ui))
     }
 
     /// `+N lines` after the `line`th row of the `file`th file, for a match
@@ -697,16 +983,106 @@ impl SearchPanel {
         line: usize,
         ui: &UiTheme,
     ) -> Option<AnyElement> {
-        let lines = self.more_lines(file, line)?;
+        Some(more_lines_text(self.more_lines(file, line)?, ui))
+    }
+
+    /// The Replace button of match row `ix`, while the replace field shows:
+    /// it replaces that match alone. Disabled unless `can_replace`. A flagged
+    /// match's isn't: its file may have changed since, so replacing it says.
+    pub(super) fn replace_match_button(
+        &self,
+        ix: usize,
+        can_replace: bool,
+        ui: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.structural.enabled || !self.replace_offered() {
+            return None;
+        }
+        let ResultRow::Line(file, line) = self.rows[ix] else {
+            return None;
+        };
+        let file = &self.files[file];
+        let row = self.structural.row_match(&file.path, &file.lines[line])?;
+        row.identity?;
+        let layout = self.layout;
         Some(
             div()
                 .flex_none()
-                .text_color(ui.muted_text)
-                .text_size(UI_SMALL.size)
-                .line_height(UI_SMALL.line_height)
-                .child(tr!("workbench-search-more-lines", lines = lines))
+                .debug_selector(move || format!("search-replace-match:{ix}"))
+                .when(!can_replace, no_press)
+                .child(
+                    ToggleButton::new(
+                        ("search-replace-match", ix),
+                        tr!("workbench-search-replace-in-row"),
+                        tr!("workbench-search-replace-match"),
+                        ui,
+                    )
+                    .disabled(!can_replace)
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        cx.stop_propagation();
+                        panel.replace_match(layout, ix, cx)
+                    })),
+                )
                 .into_any_element(),
         )
+    }
+
+    /// Fills `row`, the `ix`th, with what the match `at` (a file and a line
+    /// of it) is rewritten to: an added line, on the diff's fill, flagged if
+    /// the match is. A click on it is its match's row's.
+    pub(super) fn rewrite_row(
+        &self,
+        row: Stateful<Div>,
+        ix: usize,
+        (file, line): (usize, usize),
+        ui: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let layout = self.layout;
+        let fill = fe_gpui::editor_palette(cx).editor.diff_added_row;
+        let file = &self.files[file];
+        let rewrite = (self.structural.row_match(&file.path, &file.lines[line]))
+            .and_then(|row| row.rewrite.as_ref());
+        let row = row
+            .bg(gpui::rgba(fill.to_rgba_u32()))
+            .on_click(cx.listener(move |panel, _, window, cx| {
+                panel.click_line(layout, ix.saturating_sub(1), window, cx)
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .min_w(LINE_NUMBER_WIDTH)
+                    .text_right()
+                    .text_color(ui.muted_text)
+                    .child(verbatim_label("+")),
+            );
+        let Some(rewrite) = rewrite else {
+            return row;
+        };
+        let more = (rewrite.more > 0).then(|| more_lines_text(rewrite.more, ui));
+        let flagged = rewrite.flagged.then(|| {
+            div()
+                .flex_none()
+                .text_color(ui.error_text)
+                .text_size(UI_SMALL.size)
+                .line_height(UI_SMALL.line_height)
+                .debug_selector(move || format!("search-rewrite-flagged:{ix}"))
+                .child(tr!("workbench-search-rewrite-flagged"))
+        });
+        row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(ui.text)
+                .debug_selector(move || format!("search-rewrite-text:{ix}"))
+                .child(SharedString::from(rewrite.first_line.clone())),
+        )
+        .children(more)
+        .children(flagged)
     }
 
     /// How many lines the `line`th row's match of the `file`th file runs on
@@ -714,9 +1090,20 @@ impl SearchPanel {
     fn more_lines(&self, file: usize, line: usize) -> Option<usize> {
         let file = self.files.get(file)?;
         let line = file.lines.get(line)?;
-        let more = self.structural.more_lines.get(&file.path)?;
-        more.get(&match_start(line)).copied()
+        let more = self.structural.row_match(&file.path, line)?.more;
+        (more > 0).then_some(more)
     }
+}
+
+/// `+N lines`, for text that runs on `lines` past its first.
+fn more_lines_text(lines: usize, ui: &UiTheme) -> AnyElement {
+    div()
+        .flex_none()
+        .text_color(ui.muted_text)
+        .text_size(UI_SMALL.size)
+        .line_height(UI_SMALL.line_height)
+        .child(tr!("workbench-search-more-lines", lines = lines))
+        .into_any_element()
 }
 
 /// The pattern field: the editor, as tall as its lines up to
@@ -760,6 +1147,18 @@ fn pattern_field(editor: &Entity<EditorView>, options: AnyElement, cx: &App) -> 
         .into_any_element()
 }
 
+/// `error` under the field it's of.
+fn inline_error(selector: &'static str, error: SharedString, ui: &UiTheme) -> AnyElement {
+    div()
+        .flex_none()
+        .px_3()
+        .pb_1()
+        .text_color(ui.error_text)
+        .debug_selector(move || selector.into())
+        .child(error)
+        .into_any_element()
+}
+
 /// Puts `text` in place of the editor's, the caret at its end.
 fn replace_text(view: &mut EditorView, text: &str, cx: &mut Context<EditorView>) {
     let model = view.model_mut();
@@ -800,11 +1199,174 @@ fn pattern_error_text(error: &PatternError, source: &str, language: &str) -> Sha
     )
 }
 
+/// What's shown under the replace field for `error`, compiling `template`:
+/// why, and where, by column from 1.
+fn rewrite_error_text(error: &RewriteError, template: &str) -> SharedString {
+    let before = &template[..template.floor_char_boundary(error.offset.min(template.len()))];
+    let why = match error.kind {
+        RewriteErrorKind::UnknownMetavar => tr!("workbench-search-rewrite-unknown-metavar"),
+        RewriteErrorKind::AnonymousMetavar => tr!("workbench-search-rewrite-anonymous-metavar"),
+        RewriteErrorKind::MixedMetavar => tr!("workbench-search-pattern-mixed-metavar"),
+    };
+    tr!(
+        "workbench-search-rewrite-error",
+        reason = why.to_string(),
+        column = before.chars().count() + 1
+    )
+}
+
+/// Where a match row's match is, to replace it alone: its line, from 1, the
+/// byte in it it starts at, and its [`identity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Place {
+    line: u64,
+    column: usize,
+    identity: u64,
+}
+
+/// What tells a match from another at its place: its whole text, with its
+/// line endings made `\n`, as a buffer's are.
+fn identity(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    if text.contains('\r') {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        text.hash(&mut hasher);
+    } else {
+        text.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// [`identity`] of `matched` in `source`.
+fn identity_in(source: &str, matched: &Match) -> u64 {
+    identity(source.get(matched.range.clone()).unwrap_or_default())
+}
+
+/// [`identity`] of a scanned match, the rest of its text read again from its
+/// file, `source`, if its first line as the scan has it isn't all of it.
+/// `None` if that can't be read, or isn't the scan's any more: too short, or
+/// with another first line or number of lines.
+fn scanned_identity(
+    source: Option<&dyn ReadAt>,
+    row: &MatchRow,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<u64> {
+    if row.first_line.len() == row.range.len() {
+        return Some(identity(&row.first_line));
+    }
+    let mut bytes = vec![0; row.range.len()];
+    let mut at = row.range.start as u64;
+    for chunk in bytes.chunks_mut(CHECK_BYTES) {
+        if cancelled() {
+            return None;
+        }
+        read_exact_at(source?, chunk, at).ok()?;
+        at += chunk.len() as u64;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let same = first_line(text) == row.first_line && lines_past_first(text) + 1 == row.line_count;
+    same.then(|| identity(text))
+}
+
+/// Where byte `at` of `source` is: its line, from 1, and the byte in it.
+fn place_of(source: &str, at: usize) -> (u64, usize) {
+    let before = &source.as_bytes()[..at];
+    let line = before.iter().filter(|&&byte| byte == b'\n').count();
+    let start = (before.iter().rposition(|&byte| byte == b'\n')).map_or(0, |nl| nl + 1);
+    (line as u64 + 1, at - start)
+}
+
+/// A structural replacement: the pattern's matches in a text, parsed as it
+/// is then, rewritten with the template, but for those whose rewrite would
+/// break the text's syntax; or `only` the match at a place.
+pub(crate) struct StructuralReplacer {
+    pattern: Pattern,
+    rewrite: Rewrite,
+    only: Option<Place>,
+}
+
+impl StructuralReplacer {
+    pub(super) fn new(pattern: Pattern, rewrite: Rewrite, only: Option<Place>) -> Self {
+        StructuralReplacer {
+            pattern,
+            rewrite,
+            only,
+        }
+    }
+}
+
+impl MakeEdits for StructuralReplacer {
+    fn edits(&self, text: &str) -> super::search_replace::Edits {
+        self.checked(text)
+            .map_or_else(|_| Vec::new(), |checked| checked.edits)
+    }
+
+    /// Each text gets as long as a scanned file does; one that takes longer,
+    /// or that doesn't hold the `only` match any more, is skipped.
+    fn checked(&self, text: &str) -> Result<Checked, String> {
+        let failed = || {
+            let language = language_label(self.pattern.language().name()).to_string();
+            tr!("workbench-search-why-not-parsed", language = language).to_string()
+        };
+        let changed = || tr!("workbench-search-why-match-changed").to_string();
+        let deadline = Instant::now() + ScanOptions::default().file_deadline;
+        let mut stop = || Instant::now() >= deadline;
+        let language = self.pattern.language();
+        let tree = fe_syntax::parse_str(language, text, &mut stop).ok_or_else(failed)?;
+        let opts = MatchOptions::default();
+        let edits = (self.pattern)
+            .edits(&self.rewrite, text, &tree, &opts, &mut stop)
+            .map_err(|_| failed())?;
+        let mut edits = edits.edits;
+        if let Some(only) = self.only {
+            let found = (self.pattern)
+                .find_all(text, &tree, &opts, &mut stop)
+                .map_err(|_| failed())?;
+            let matched = (found.iter())
+                .find(|matched| {
+                    place_of(text, matched.range.start) == (only.line, only.column)
+                        && identity_in(text, matched) == only.identity
+                })
+                .ok_or_else(changed)?;
+            edits.retain(|edit| edit.range == matched.range);
+            // The check takes the file's edits together first, and some can
+            // make up for one another: this one is made alone.
+            if text.len() <= CHECK_LIMIT && !tree.root_node().has_error() {
+                let alone = fe_structural::apply_edits(text, &edits);
+                let after = fe_syntax::parse_str(language, &alone, &mut stop);
+                let breaks = after.ok_or_else(failed)?.root_node().has_error();
+                edits.iter_mut().for_each(|edit| edit.flagged |= breaks);
+            }
+        }
+        let matched = edits.len();
+        edits.retain(|edit| !edit.flagged);
+        Ok(Checked {
+            flagged: matched - edits.len(),
+            edits: edits.into_iter().map(Edit::into_pair).collect(),
+        })
+    }
+}
+
 /// A file's match rows, and for each how many lines its match runs on past
 /// its first.
 pub(crate) struct MatchedFile {
     pub(crate) file: FileMatches,
     pub(crate) more: Vec<usize>,
+}
+
+/// A file's match rows, and what each is of its match beside.
+pub(crate) struct ScannedFile {
+    pub(crate) matched: MatchedFile,
+    /// For each row, in order; or empty, for rows that can't be replaced
+    /// alone and have no rewrites.
+    pub(crate) found: Vec<Found>,
+}
+
+/// A match as its row keeps it: its [`identity`], if it's known, and what
+/// it's rewritten to, with a template.
+pub(crate) struct Found {
+    identity: Option<u64>,
+    rewrite: Option<RowRewrite>,
 }
 
 /// A dirty open buffer to match from memory: its file's path, that path
@@ -956,25 +1518,29 @@ fn eligible<'a>(
 /// ([`eligible`]), and its file is excluded from the scan, so it neither
 /// shows nor counts towards [`ScanOptions::max_matches`], which the two
 /// share: past it, as the scan does, the last file's matches are cut and the
-/// search ends truncated. Stops once `cancel` is set.
+/// search ends truncated. A dirty file no glob can name is scanned all the
+/// same and its matches dropped: the scan's own limit, which would count
+/// them, is lifted then, and the room kept as they come, so `cancel` is set
+/// once there's none. With a `rewrite`, each match's is worked out too.
+/// Stops once `cancel` is set.
 #[allow(clippy::too_many_arguments)]
 fn scan_project(
     root: &Path,
-    pattern: &Pattern,
+    (pattern, rewrite): (&Pattern, Option<&Rewrite>),
     options: &ScanOptions,
     (include, exclude): &(Vec<String>, Vec<String>),
     dirty: &[Dirty],
     fs: &dyn FsHost,
     cancel: &Arc<AtomicBool>,
-    mut send: impl FnMut(Vec<MatchedFile>),
+    mut send: impl FnMut(Vec<ScannedFile>),
 ) -> SearchSummary {
     let cancelled = || cancel.load(Ordering::Relaxed);
     let mut summary = SearchSummary::default();
-    fn count(batch: &[MatchedFile], summary: &mut SearchSummary) {
+    fn count(batch: &[ScannedFile], summary: &mut SearchSummary) {
         summary.files_matched += batch.len();
         summary.matches += batch
             .iter()
-            .map(|file| file.file.lines.len())
+            .map(|file| file.matched.file.lines.len())
             .sum::<usize>();
     }
     let mut room = options.max_matches;
@@ -984,9 +1550,11 @@ fn scan_project(
             break;
         }
         let source = buffer.text.to_string();
-        let mut stop = || cancelled();
         let opts = MatchOptions::default();
-        let Ok(found) = pattern.find_in_text_with(&source, &opts, &mut stop) else {
+        let Some(tree) = fe_syntax::parse_str(pattern.language(), &source, cancelled) else {
+            continue;
+        };
+        let Ok(found) = pattern.find_all(&source, &tree, &opts, &mut || cancelled()) else {
             continue;
         };
         summary.files_searched += 1;
@@ -996,7 +1564,14 @@ fn scan_project(
         let kept = &found[..found.len().min(room)];
         room -= kept.len();
         if !kept.is_empty() {
-            memory.push(from_memory(buffer, &source, kept));
+            // As long as a scanned file's: past it, they have no rewrites.
+            let deadline = Instant::now() + options.file_deadline;
+            let mut stop = || cancelled() || Instant::now() >= deadline;
+            let edits = match rewrite {
+                Some(rewrite) => pattern.edits(rewrite, &source, &tree, &opts, &mut stop),
+                None => Ok(Default::default()),
+            };
+            memory.push(from_memory(buffer, &source, kept, edits));
         }
     }
     if !memory.is_empty() && !cancelled() {
@@ -1015,28 +1590,25 @@ fn scan_project(
         return summary;
     };
     // A dirty file no glob names is scanned, its matches dropped as they
-    // come: the scan's limit takes as many more as it holds now, and the
-    // room is kept here.
-    let unnamed = dirty.iter().filter(|buffer| buffer.named().is_none());
-    let extra: usize = unnamed
-        .map(|buffer| disk_matches(fs, &buffer.path, pattern, cancel))
-        .sum();
+    // come, so they mustn't count towards the scan's own limit: the room is
+    // kept here instead, and the scan stopped once it's out.
+    let unnamed = dirty.iter().any(|buffer| buffer.named().is_none());
     let options = ScanOptions {
-        max_matches: room.saturating_add(extra),
+        max_matches: if unnamed { usize::MAX } else { room },
         ..options.clone()
     };
     let mut cut = false;
     let scanned = fe_structural::scan(
         root,
         pattern,
-        None,
+        rewrite,
         &options,
         &filter,
         cancel.clone(),
         |files| {
             let mut kept = Vec::new();
             for mut file in files {
-                if skipped.contains(file.path.as_path()) {
+                if cut || skipped.contains(file.path.as_path()) {
                     continue;
                 }
                 if file.matches.len() > room {
@@ -1048,12 +1620,15 @@ fn scan_project(
                     kept.push(file);
                 }
             }
-            let batch: Vec<MatchedFile> = (kept.into_iter())
+            let batch: Vec<ScannedFile> = (kept.into_iter())
                 .map(|file| from_disk(fs, file, &cancelled))
                 .collect();
             if !batch.is_empty() && !cancelled() {
                 count(&batch, &mut summary);
                 send(batch);
+            }
+            if cut {
+                cancel.store(true, Ordering::Relaxed);
             }
         },
     );
@@ -1061,26 +1636,29 @@ fn scan_project(
     summary.binary_skipped = scanned.non_utf8;
     summary.errors = scanned.errors;
     summary.truncated = scanned.truncated || cut;
-    summary.cancelled = scanned.cancelled;
+    summary.cancelled = scanned.cancelled && !cut;
     summary
 }
 
-/// How many matches of `pattern` the file at `path` holds on `fs`: none if
-/// it can't be read or isn't UTF-8, as the scan skips it then.
-fn disk_matches(fs: &dyn FsHost, path: &Path, pattern: &Pattern, cancel: &AtomicBool) -> usize {
-    let Ok((bytes, _)) = fs.read(path) else {
-        return 0;
-    };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return 0;
-    };
-    let mut stop = || cancel.load(Ordering::Relaxed);
-    let found = pattern.find_in_text_with(text, &MatchOptions::default(), &mut stop);
-    found.map_or(0, |found| found.len())
-}
-
-/// A dirty buffer's rows for `found`, its matches in its text `source`.
-fn from_memory(buffer: &Dirty, source: &str, found: &[Match]) -> MatchedFile {
+/// A dirty buffer's rows for `found`, its matches in its text `source`, and
+/// their `edits` there.
+fn from_memory(
+    buffer: &Dirty,
+    source: &str,
+    found: &[Match],
+    edits: Result<fe_structural::Edits, EditsError>,
+) -> ScannedFile {
+    let edits = edits.map_or_else(|_| Vec::new(), |edits| edits.edits);
+    let edits: HashMap<usize, Edit> = (edits.into_iter())
+        .map(|edit| (edit.range.start, edit))
+        .collect();
+    let rows = (found.iter())
+        .map(|matched| Found {
+            identity: Some(identity_in(source, matched)),
+            rewrite: (edits.get(&matched.range.start))
+                .map(|edit| RowRewrite::of(&edit.text, edit.flagged)),
+        })
+        .collect();
     let bytes = source.as_bytes();
     // Matches come in tree order, so their starts never go back: the line
     // and its start are carried forward.
@@ -1113,23 +1691,27 @@ fn from_memory(buffer: &Dirty, source: &str, found: &[Match]) -> MatchedFile {
         ));
         more.push(lines_past_first(text));
     }
-    MatchedFile {
-        file: FileMatches {
-            path: buffer.path.clone(),
-            rel: buffer.rel.clone(),
-            lines,
+    ScannedFile {
+        matched: MatchedFile {
+            file: FileMatches {
+                path: buffer.path.clone(),
+                rel: buffer.rel.clone(),
+                lines,
+            },
+            more,
         },
-        more,
+        found: rows,
     }
 }
 
 /// A scanned file's rows, each match's line read again on `fs` for its
 /// preview. A line that no longer holds its match, the file having changed
 /// since, or that can't be read, shows the match's first line alone.
-fn from_disk(fs: &dyn FsHost, file: FileResult, cancelled: &dyn Fn() -> bool) -> MatchedFile {
+fn from_disk(fs: &dyn FsHost, file: FileResult, cancelled: &dyn Fn() -> bool) -> ScannedFile {
     let source = fs.open_read(&file.path, &OpenRead::NoFollow).ok();
     let mut lines = Vec::with_capacity(file.matches.len());
     let mut more = Vec::with_capacity(file.matches.len());
+    let mut found = Vec::with_capacity(file.matches.len());
     for row in &file.matches {
         let line_offset = row.range.start.saturating_sub(row.start_col);
         let len = row.start_col + row.first_line.len() + PREVIEW_BYTES;
@@ -1172,15 +1754,23 @@ fn from_disk(fs: &dyn FsHost, file: FileResult, cancelled: &dyn Fn() -> bool) ->
             drop_bom(&mut line, 3);
         }
         lines.push(line);
-        more.push(row.line_count.saturating_sub(1));
+        let past_first = row.line_count.saturating_sub(1);
+        more.push(past_first);
+        found.push(Found {
+            identity: scanned_identity(source.as_deref(), row, cancelled),
+            rewrite: (row.rewritten.as_ref()).map(|text| RowRewrite::of(text, row.flagged)),
+        });
     }
-    MatchedFile {
-        file: FileMatches {
-            path: file.path,
-            rel: relative_path(Path::new(""), &file.rel),
-            lines,
+    ScannedFile {
+        matched: MatchedFile {
+            file: FileMatches {
+                path: file.path,
+                rel: relative_path(Path::new(""), &file.rel),
+                lines,
+            },
+            more,
         },
-        more,
+        found,
     }
 }
 
@@ -1289,6 +1879,34 @@ impl SearchPanel {
         batch: Vec<MatchedFile>,
         cx: &mut Context<Self>,
     ) {
+        let batch = (batch.into_iter())
+            .map(|matched| ScannedFile {
+                matched,
+                found: Vec::new(),
+            })
+            .collect();
         self.append_structural(generation, batch, cx);
+    }
+
+    /// Each rewrite row: where it is in the rows, its text, and whether it's
+    /// flagged.
+    pub(crate) fn rewrites_shown(&self) -> Vec<(usize, String, bool)> {
+        (self.rows.iter().enumerate())
+            .filter_map(|(ix, row)| {
+                let ResultRow::Rewrite(file, line) = *row else {
+                    return None;
+                };
+                let file = &self.files[file];
+                let row = self.structural.row_match(&file.path, &file.lines[line])?;
+                let rewrite = row.rewrite.as_ref()?;
+                Some((ix, rewrite.first_line.clone(), rewrite.flagged))
+            })
+            .collect()
+    }
+
+    /// The error shown under the replace field, if any.
+    pub(crate) fn rewrite_error_shown(&self) -> Option<String> {
+        let error = self.structural.rewrite_error.as_ref();
+        (error.filter(|_| self.structural.enabled && self.replace_offered())).map(|e| e.to_string())
     }
 }

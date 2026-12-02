@@ -8,6 +8,10 @@ use crate::{Language, runtime::ThreadParser, syntax::parse_text};
 /// the parse stops. `None` if it stopped, a WebAssembly parse deadline
 /// passed, or the language can't be set on a parser.
 ///
+/// A file's text needn't have its line endings made `\n` first, as a
+/// buffer's are: what's parsed is a copy with each `\r` a space, which is as
+/// long, so the tree's byte ranges are `text`'s.
+///
 /// [`Syntax`]: crate::Syntax
 pub fn parse_str(
     language: &Language,
@@ -15,7 +19,14 @@ pub fn parse_str(
     out_of_time: impl FnMut() -> bool,
 ) -> Option<tree_sitter::Tree> {
     let mut parser = ThreadParser::for_language(language).ok()?;
-    parse_text(&mut parser, &Text::new(text), None, out_of_time)
+    // `Text` takes no `\r`, and making each line break one byte would move
+    // the ranges.
+    let text = if text.contains('\r') {
+        Text::new(&text.replace('\r', " "))
+    } else {
+        Text::new(text)
+    };
+    parse_text(&mut parser, &text, None, out_of_time)
 }
 
 #[cfg(all(test, feature = "rust"))]

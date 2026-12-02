@@ -65,3 +65,19 @@ fn parse_str_parses_a_registered_wasm_grammar() {
     assert_eq!(tree.root_node().kind(), "document");
     assert!(!tree.root_node().has_error());
 }
+
+#[test]
+#[cfg(feature = "rust")]
+fn parse_str_takes_crlf_text_and_its_ranges_are_the_texts() {
+    let rust = fe_syntax::language_by_name("rust").unwrap();
+    let text = "// é\r\nfn a() {\r\n}\r\n\r\nfn b() {}\r\n";
+    let tree = parse_str(rust, text, || false).unwrap();
+    let root = tree.root_node();
+    assert!(!root.has_error());
+    let functions: Vec<&str> = (0..root.named_child_count())
+        .filter_map(|ix| root.named_child(ix.try_into().unwrap()))
+        .filter(|node| node.kind() == "function_item")
+        .map(|node| &text[node.byte_range()])
+        .collect();
+    assert_eq!(functions, ["fn a() {\r\n}", "fn b() {}"]);
+}
