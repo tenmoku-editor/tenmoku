@@ -10,8 +10,8 @@ use fe_terminal::{
     TerminalMatch, TerminalOptions, TerminalQuery,
 };
 use gpui::{
-    App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels, Render, SharedString,
+    App, AppContext as _, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable,
+    Hsla, InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels, Render, SharedString,
     Styled, Subscription, Task, Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 
@@ -28,6 +28,23 @@ pub const KEY_CONTEXT: &str = "terminal";
 /// keys itself, ctrl-b and the rest, whatever the keymap binds them to.
 const HOLDS_KEYS: &str = "holds_keys";
 
+/// The most a program's OSC 52 write may put on the clipboard, in bytes: a
+/// larger one is dropped.
+pub const CLIPBOARD_WRITE_MAX: usize = 100 * 1024;
+
+/// Which output of a view's session (OSC 52) may replace the clipboard
+/// ([`TerminalView::set_clipboard_write`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClipboardWrite {
+    /// Only while the view has keyboard focus in an active window.
+    #[default]
+    Focused,
+    /// Whether or not it has focus.
+    Always,
+    /// Never.
+    Never,
+}
+
 /// What a [`TerminalView`] tells its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalViewEvent {
@@ -38,6 +55,9 @@ pub enum TerminalViewEvent {
     /// marks say ([`Terminal::command_status`]): told as the session's
     /// output is read, whether or not the view is drawn.
     CommandStatus(CommandStatus),
+    /// The program's OSC 52 write replaced the clipboard, with this many
+    /// characters: the owner says so.
+    ClipboardWritten(usize),
 }
 
 /// How a view marks its session's command blocks (OSC 133;A to D,
@@ -112,6 +132,11 @@ pub struct TerminalView {
     /// The foreground command's status last told
     /// ([`TerminalViewEvent::CommandStatus`]).
     command_status: CommandStatus,
+    /// Which OSC 52 writes replace the clipboard.
+    clipboard_write: ClipboardWrite,
+    /// The window the view is in, to ask whether it has focus as an event
+    /// arrives.
+    window: gpui::AnyWindowHandle,
     /// Drains the session's events.
     events: Option<Task<()>>,
     /// A wakeup has notified since the last frame was laid out.
@@ -214,6 +239,8 @@ impl TerminalView {
             size: None,
             title: None,
             command_status: CommandStatus::Idle,
+            clipboard_write: ClipboardWrite::default(),
+            window: window.window_handle(),
             events: None,
             notified: false,
             marked: None,
@@ -275,6 +302,13 @@ impl TerminalView {
             self.wheel = 0.;
             cx.notify();
         }
+    }
+
+    /// Sets which of the session's OSC 52 writes replace the clipboard:
+    /// [`ClipboardWrite::Focused`] by default. One over
+    /// [`CLIPBOARD_WRITE_MAX`] bytes is always dropped.
+    pub fn set_clipboard_write(&mut self, policy: ClipboardWrite) {
+        self.clipboard_write = policy;
     }
 
     /// Whether the view drops input meant for the pty.
@@ -506,7 +540,24 @@ impl TerminalView {
                 cx.emit(TerminalViewEvent::Exited(code));
             }
             TerminalEvent::ClipboardStore(text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                let allowed = match self.clipboard_write {
+                    ClipboardWrite::Focused => {
+                        // Asked now, not as of the last frame: focus may have
+                        // moved since, with this output still queued.
+                        let focus = self.focus.clone();
+                        cx.update_window(self.window, |_, window, _| {
+                            focus.is_focused(window) && window.is_window_active()
+                        })
+                        .unwrap_or(false)
+                    }
+                    ClipboardWrite::Always => true,
+                    ClipboardWrite::Never => false,
+                };
+                if allowed && text.len() <= CLIPBOARD_WRITE_MAX {
+                    let chars = text.chars().count();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    cx.emit(TerminalViewEvent::ClipboardWritten(chars));
+                }
             }
             // Bells wait for the card that handles them.
             TerminalEvent::Bell => {}

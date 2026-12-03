@@ -177,6 +177,7 @@ workbench-settings-label-remote-dev_server = Dev Server
 workbench-settings-label-remote-ports = Ports
 workbench-settings-label-remote-reconnect_grace = Reconnect Grace
 workbench-settings-label-status_bar-visible = Visible
+workbench-settings-label-terminal-clipboard_write = Clipboard Write
 workbench-settings-label-terminal-command_blocks = Command Blocks
 workbench-settings-label-terminal-default_profile = Default Profile
 workbench-settings-label-terminal-font_fallbacks = Font Fallbacks

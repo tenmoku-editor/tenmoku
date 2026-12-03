@@ -1753,6 +1753,26 @@
       },
       "type": "object"
     },
+    "TerminalClipboardWrite": {
+      "description": "`terminal.clipboard_write`.",
+      "oneOf": [
+        {
+          "const": "focused",
+          "description": "Only the terminal that has keyboard focus.",
+          "type": "string"
+        },
+        {
+          "const": "always",
+          "description": "Any terminal, focused or not.",
+          "type": "string"
+        },
+        {
+          "const": "never",
+          "description": "No terminal.",
+          "type": "string"
+        }
+      ]
+    },
     "TerminalProfileSettings": {
       "description": "A terminal profile of your own, as `[[terminal.profiles]]`.",
       "properties": {
@@ -1800,8 +1820,13 @@
       "type": "object"
     },
     "TerminalSettings": {
-      "description": "Settings for the terminal panel. A project file may set all but the\nprogram it runs.",
+      "description": "Settings for the terminal panel. A project file may set all but the\nprogram it runs and whether its output writes the clipboard.",
       "properties": {
+        "clipboard_write": {
+          "$ref": "#/$defs/TerminalClipboardWrite",
+          "default": "focused",
+          "description": "Which terminals' output (OSC 52) may replace the clipboard, as tmux and\nvim over ssh do to copy: focused, always or never. At most 100 KiB, and\nthe status line says when it did. An agent's terminal never does. A\nproject file can't set it."
+        },
         "command_blocks": {
           "default": true,
           "description": "Mark each command the shell marks (OSC 133) with an edge at its left,\ngreen if it exited 0 and red if not, and its exit code and how long\nit ran at the right of its prompt row.",
@@ -2588,6 +2613,7 @@
     "terminal": {
       "$ref": "#/$defs/TerminalSettings",
       "default": {
+        "clipboard_write": "focused",
         "command_blocks": true,
         "default_profile": "",
         "font_fallbacks": [],

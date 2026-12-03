@@ -33,7 +33,7 @@ use crate::{
     workbench::Palette,
 };
 use fe_command::Value;
-use kiln_l10n::text;
+use kiln_l10n::{text, tr};
 use kiln_shell::{
     CloseKind, CloseRequest, Closing, DockPosition, DockState, DockView as _, ItemHandle,
     PaneView as _, PanelId, Shell, Workspace, WorkspaceEvent,
@@ -205,6 +205,18 @@ impl Workbench {
                     workbench.ask_terminal_name(Some(id), window, cx)
                 }
                 TerminalPanelEvent::ShowRequested => workbench.show_terminal_dock(window, cx),
+                TerminalPanelEvent::ClipboardWritten(chars) => {
+                    let item = crate::StatusItem {
+                        id: crate::terminal_panel::CLIPBOARD_ITEM.into(),
+                        side: crate::StatusSide::Left,
+                        priority: 100,
+                        text: tr!("workbench-terminal-copied", count = chars as i64),
+                        command: None,
+                    };
+                    workbench.status_bar.update(cx, |bar, cx| {
+                        bar.show_expiring(item.into(), crate::nav::SOURCE_SHOWN, cx)
+                    });
+                }
                 TerminalPanelEvent::SendBlockRequested {
                     command,
                     output,

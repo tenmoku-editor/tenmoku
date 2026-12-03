@@ -51,9 +51,10 @@ use std::{
 };
 
 use fe_command::{CommandId, Source, Value};
-use fe_config::TerminalSettings;
+use fe_config::{TerminalClipboardWrite, TerminalSettings};
 use fe_editor::lane::LaneId;
 use fe_gpui::EditorTheme;
+use fe_terminal_view::ClipboardWrite;
 use fe_terminal_view::{
     CommandBlock, CommandBlockLook, CommandStatus, History, HistorySuggestions, PtyHost,
     TerminalOptions, TerminalStyle, TerminalView, TerminalViewEvent,
@@ -87,6 +88,9 @@ pub(crate) const PROFILES_BUTTON: &str = "terminal-profiles-button";
 /// The panel's id in the bottom dock.
 pub(crate) const TERMINAL: PanelId = PanelId("terminal");
 
+/// The status bar item saying a terminal replaced the clipboard.
+pub(crate) const CLIPBOARD_ITEM: &str = kiln_l10n::verbatim!("terminal_clipboard");
+
 /// The key context the panel's element sets, around the sessions' own
 /// (`terminal`) and the find row's.
 pub(crate) const KEY_CONTEXT: &str = "terminal_panel";
@@ -107,6 +111,9 @@ pub(crate) enum TerminalPanelEvent {
     /// A finished task's toast asked for its tab, now active: the workbench
     /// shows the dock.
     ShowRequested,
+    /// A session's program replaced the clipboard (OSC 52) with this many
+    /// characters: the workbench says so in the status line.
+    ClipboardWritten(usize),
     /// The user asked to send a failed command's output to the agent
     /// (`terminal.send_block_to_agent`, or the control on its prompt line):
     /// the workbench asks the agent about it, unsent.
@@ -625,6 +632,7 @@ impl TerminalPanel {
         self.restyle(cx);
         cx.emit(TerminalPanelEvent::ProfilesChanged);
         cx.notify();
+        self.sync_clipboard_write(cx);
     }
 
     /// Recolours the theme the terminal's colours fall back to from the
@@ -695,6 +703,31 @@ impl TerminalPanel {
                     view.set_history_suggestions(suggestions, cx);
                 }
             });
+        }
+    }
+
+    /// Lets each session's program write the clipboard as
+    /// `terminal.clipboard_write` says, but never an agent's terminal.
+    /// Done as the settings change and as a session starts.
+    fn sync_clipboard_write(&self, cx: &mut Context<Self>) {
+        for session in &self.sessions {
+            let policy = self.clipboard_policy(session.read_only);
+            session
+                .view
+                .update(cx, |view, _| view.set_clipboard_write(policy));
+        }
+    }
+
+    /// What a session's program may do to the clipboard: an agent's
+    /// (`read_only`) terminal never writes it.
+    fn clipboard_policy(&self, read_only: bool) -> ClipboardWrite {
+        if read_only {
+            return ClipboardWrite::Never;
+        }
+        match self.settings.clipboard_write {
+            TerminalClipboardWrite::Focused => ClipboardWrite::Focused,
+            TerminalClipboardWrite::Always => ClipboardWrite::Always,
+            TerminalClipboardWrite::Never => ClipboardWrite::Never,
         }
     }
 
@@ -1058,6 +1091,8 @@ impl TerminalPanel {
     ) {
         let view = self.new_view(options, false, window, cx);
         view.update(cx, |view, cx| view.set_read_only(read_only, cx));
+        let policy = self.clipboard_policy(read_only);
+        view.update(cx, |view, _| view.set_clipboard_write(policy));
         let events = self.follow(&view, window, cx);
         self.sessions.push(Session {
             view,
@@ -1288,7 +1323,8 @@ impl TerminalPanel {
         }
         let style = self.style.clone();
         let (pty, remote) = (self.pty.clone(), self.remote);
-        cx.new(|cx| {
+        let policy = self.clipboard_policy(false);
+        let view = cx.new(|cx| {
             let fallback = (options.clone(), style.clone(), pty.clone());
             // A remote window's view checks nothing here: the host fails the
             // open of a folder it hasn't.
@@ -1304,7 +1340,9 @@ impl TerminalPanel {
                 TerminalView::new_on(options, style, pty, remote, window, cx)
                     .expect("/ is a directory")
             })
-        })
+        });
+        view.update(cx, |view, _| view.set_clipboard_write(policy));
+        view
     }
 
     /// Hears `view`'s session exit, where a shell's tab goes and a task's
@@ -1331,6 +1369,9 @@ impl TerminalPanel {
                     panel.task_exited(ix, code, window, cx);
                 }
                 TerminalViewEvent::Exited(_) => panel.remove(ix, window, cx),
+                TerminalViewEvent::ClipboardWritten(chars) => {
+                    cx.emit(TerminalPanelEvent::ClipboardWritten(chars))
+                }
             }
         });
         Subscription::join(events, redraw)

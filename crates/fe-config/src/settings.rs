@@ -403,8 +403,21 @@ pub enum ChatEffort {
     Max,
 }
 
+/// `terminal.clipboard_write`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalClipboardWrite {
+    /// Only the terminal that has keyboard focus.
+    #[default]
+    Focused,
+    /// Any terminal, focused or not.
+    Always,
+    /// No terminal.
+    Never,
+}
+
 /// Settings for the terminal panel. A project file may set all but the
-/// program it runs.
+/// program it runs and whether its output writes the clipboard.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct TerminalSettings {
@@ -446,6 +459,11 @@ pub struct TerminalSettings {
     /// Your own terminal profiles, which the `+` button's menu lists with
     /// the ones found on this machine. One named as a found one replaces it.
     pub profiles: Vec<TerminalProfileSettings>,
+    /// Which terminals' output (OSC 52) may replace the clipboard, as tmux and
+    /// vim over ssh do to copy: focused, always or never. At most 100 KiB, and
+    /// the status line says when it did. An agent's terminal never does. A
+    /// project file can't set it.
+    pub clipboard_write: TerminalClipboardWrite,
 }
 
 impl Default for TerminalSettings {
@@ -461,6 +479,7 @@ impl Default for TerminalSettings {
             history_suggestions: true,
             default_profile: String::new(),
             profiles: Vec::new(),
+            clipboard_write: TerminalClipboardWrite::default(),
         }
     }
 }
@@ -3215,17 +3234,22 @@ fn drop_chat(layer: &mut Layer) {
 }
 
 /// The warning for each `terminal.shell`, `terminal.shell_args`,
-/// `terminal.profiles` and `terminal.default_profile` a project file sets,
+/// `terminal.profiles`, `terminal.default_profile` and `terminal.clipboard_write` a project file sets,
 /// in en-US.
-pub const PROJECT_TERMINAL_SHELL: &str = "terminal.shell, terminal.shell_args, terminal.profiles and terminal.default_profile in project files are ignored: a folder can't choose the program its terminal runs";
+pub const PROJECT_TERMINAL_SHELL: &str = "terminal.shell, terminal.shell_args, terminal.profiles, terminal.default_profile and terminal.clipboard_write in project files are ignored: a folder can't choose the program its terminal runs";
 
 /// The `terminal` keys a project file may not set: [`PROJECT_TERMINAL_SHELL`]'s.
-pub(crate) const TERMINAL_USER_ONLY: [&str; 4] =
-    ["shell", "shell_args", "profiles", "default_profile"];
+pub(crate) const TERMINAL_USER_ONLY: [&str; 5] = [
+    "shell",
+    "shell_args",
+    "profiles",
+    "default_profile",
+    "clipboard_write",
+];
 
 /// Drops a project layer's `terminal.shell`, `terminal.shell_args`,
-/// `terminal.profiles` and `terminal.default_profile`, with a
-/// [`PROJECT_TERMINAL_SHELL`] warning at each; its other `terminal` keys stay.
+/// `terminal.profiles`, `terminal.default_profile` and `terminal.clipboard_write`, with
+/// a [`PROJECT_TERMINAL_SHELL`] warning at each; its other `terminal` keys stay.
 fn drop_terminal_shell(layer: &mut Layer) {
     let Some(toml::Value::Table(terminal)) = layer.table.get_mut("terminal") else {
         return;

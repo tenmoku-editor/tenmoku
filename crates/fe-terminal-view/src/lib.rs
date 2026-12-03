@@ -28,5 +28,6 @@ pub use fe_terminal::{
 };
 pub use style::TerminalStyle;
 pub use view::{
-    BlockLabel, CommandBlockLook, HistorySuggestions, KEY_CONTEXT, TerminalView, TerminalViewEvent,
+    BlockLabel, CLIPBOARD_WRITE_MAX, ClipboardWrite, CommandBlockLook, HistorySuggestions,
+    KEY_CONTEXT, TerminalView, TerminalViewEvent,
 };

@@ -270,7 +270,7 @@ impl SettingsModel {
                 | ["theme", ..]
                 | [
                     "terminal",
-                    "shell" | "shell_args" | "profiles" | "default_profile",
+                    "shell" | "shell_args" | "profiles" | "default_profile" | "clipboard_write",
                     ..
                 ]
                 | ["vim", "shell" | "remap"]

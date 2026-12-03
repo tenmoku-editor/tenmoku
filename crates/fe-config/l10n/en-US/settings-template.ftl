@@ -436,6 +436,12 @@ settings-template-terminal-profiles =
     {"["}[terminal.profiles]] table. One named as a found one replaces it. A project
     file can't set them.
 
+settings-template-terminal-clipboard_write =
+    Which terminals' output (OSC 52) may replace the clipboard, as tmux and vim
+    over ssh do to copy: focused, always or never. At most 100 KiB, and the
+    status line says when it did. An agent's terminal never does. A project file
+    can't set it.
+
 settings-template-chat-model =
     The Claude model new chats start with. A
     project file can't set any [chat] key.

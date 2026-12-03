@@ -14,6 +14,13 @@ workbench-terminal-task-numbered = { $label } ({ $ordinal })
 # A task's tab once it passed. $label is the tab's name.
 workbench-terminal-task-passed = { $label } ✓
 
+# The status line, for a few seconds after a program in a terminal replaced
+# the clipboard (OSC 52). $count is how many characters it copied.
+workbench-terminal-copied = Terminal copied { $count ->
+    [one] { $count } character
+   *[other] { $count } characters
+}
+
 # An agent's terminal tab. $lane is the lane's number, $command what the
 # terminal runs.
 workbench-terminal-lane = lane { $lane } · { $command }

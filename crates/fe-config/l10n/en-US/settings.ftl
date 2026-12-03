@@ -607,6 +607,15 @@ settings-status_bar-visible =
 
 settings-terminal = The terminal panel.
 
+settings-terminal-clipboard_write =
+    Which terminals' output (OSC 52) may replace the clipboard, as tmux and
+    vim over ssh do to copy: focused, always or never. At most 100 KiB, and
+    the status line says when it did. An agent's terminal never does. A
+    project file can't set it.
+    .focused = Only the terminal that has keyboard focus.
+    .always = Any terminal, focused or not.
+    .never = No terminal.
+
 settings-terminal-command_blocks =
     Mark each command the shell marks (OSC 133) with an edge at its left,
     green if it exited 0 and red if not, and its exit code and how long
