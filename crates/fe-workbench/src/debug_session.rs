@@ -369,6 +369,9 @@ struct Running {
     attach: Option<u32>,
     /// Its adapter's name, which the exception filters chosen are kept by.
     adapter: String,
+    /// The extension's spec its adapter is held to, if it's an extension's:
+    /// a child is held to its parent's.
+    consented: Option<AdapterSpec>,
     /// The canonical root it debugs.
     root: PathBuf,
     session: Session,
@@ -1734,6 +1737,7 @@ impl Workbench {
             root,
             BTreeMap::new(),
             options,
+            consented,
             host,
             &settings,
             cx,
@@ -1768,6 +1772,7 @@ impl Workbench {
         root: PathBuf,
         changes: BTreeMap<PathBuf, u64>,
         mut options: SessionOptions,
+        consented: Option<AdapterSpec>,
         host: DebugHost,
         settings: &DebugSettings,
         cx: &mut Context<Self>,
@@ -1801,10 +1806,12 @@ impl Workbench {
         let (events, mut received) = mpsc::unbounded();
         // Every launch of an extension's adapter, a relaunch too, held to
         // its grant then.
-        let held = consented.map(|contributed| crate::debug_consent::Held {
-            contributed,
-            resolved: adapter.clone(),
-        });
+        let held = consented
+            .clone()
+            .map(|contributed| crate::debug_consent::Held {
+                contributed,
+                resolved: adapter.clone(),
+            });
         let launcher = crate::debug_consent::gate(cx, host.launcher(settings), held);
         let session = Session::start(options, launcher, host.clock.clone(), {
             move |event| {
@@ -1836,6 +1843,7 @@ impl Workbench {
             // Set by the start, for an attach.
             attach: None,
             adapter: adapter_name,
+            consented,
             root,
             session,
             state: SessionState::Launching,
@@ -1878,9 +1886,15 @@ impl Workbench {
             .filter(|running| running.live())
             .map(|running| {
                 let changes = running.changes.clone();
-                (running.name.clone(), running.root.clone(), changes)
+                let consented = running.consented.clone();
+                (
+                    running.name.clone(),
+                    running.root.clone(),
+                    changes,
+                    consented,
+                )
             });
-        let Some((parent_name, root, changes)) = live else {
+        let Some((parent_name, root, changes, consented)) = live else {
             return reply.failed(tr!("workbench-debug-session-over"));
         };
         if !self.root_trusted() || self.root().map(canonical).as_ref() != Some(&root) {
@@ -1909,6 +1923,7 @@ impl Workbench {
             root,
             changes,
             options,
+            consented,
             host,
             &settings,
             cx,
