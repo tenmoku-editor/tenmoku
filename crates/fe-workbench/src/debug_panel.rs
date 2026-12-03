@@ -373,7 +373,7 @@ impl DebugPanel {
                     self.stop = None;
                 }
             }
-            DebuggerEvent::Breakpoints(_) => {}
+            DebuggerEvent::Configured | DebuggerEvent::Breakpoints(_) => {}
             DebuggerEvent::Output(body) => return self.console_output(body, cx),
             DebuggerEvent::Starting(_) | DebuggerEvent::StartGivenUp => {}
         }

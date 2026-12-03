@@ -254,7 +254,7 @@ impl Debug<'_> {
     }
 
     /// Draws until `done` holds. Panics after 30 s, naming `what`.
-    fn until(&mut self, what: &str, done: impl Fn(&mut Self) -> bool) {
+    pub(crate) fn until(&mut self, what: &str, done: impl Fn(&mut Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             self.draw();
@@ -299,7 +299,7 @@ impl Debug<'_> {
         self.draw();
     }
 
-    fn debugger(&mut self) -> Entity<Debugger> {
+    pub(crate) fn debugger(&mut self) -> Entity<Debugger> {
         let workbench = self.workbench.clone();
         self.cx
             .update(|_, cx| workbench.update(cx, |workbench, cx| workbench.debugger(cx)))
@@ -311,12 +311,12 @@ impl Debug<'_> {
         debugger.read_with(self.cx, |debugger, _| debugger.state())
     }
 
-    fn wait_state(&mut self, what: &str, done: impl Fn(&SessionState) -> bool) {
+    pub(crate) fn wait_state(&mut self, what: &str, done: impl Fn(&SessionState) -> bool) {
         self.until(what, |debug| debug.state().as_ref().is_some_and(&done));
     }
 
     /// The `n`th fake launched, from 0, once it has been.
-    fn fake(&mut self, n: usize) -> FakeAdapter {
+    pub(crate) fn fake(&mut self, n: usize) -> FakeAdapter {
         let launcher = self.launcher.clone();
         self.until(&format!("launch {n}"), |_| launcher.launched().len() > n);
         launcher.wait_for_launch(n)

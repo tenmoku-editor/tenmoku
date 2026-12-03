@@ -14,9 +14,11 @@
 //! complete on `configurationDone`'s response, or without it on the last
 //! configuration reply; if the `launch` response succeeded and no
 //! `initialized` comes within [`INITIALIZED_GRACE`], it counts as complete
-//! with nothing sent (a later `initialized` still configures). Once both
-//! the `launch` response and configuration completion are in, the actor
-//! sends `threads` once: the thread baseline.
+//! with nothing sent (a later `initialized` still configures). Each
+//! completion is told as [`DapEvent::Configured`], whatever the state: a
+//! `stopped` event may come before it. Once both the `launch` response and
+//! configuration completion are in, the actor sends `threads` once: the
+//! thread baseline.
 //!
 //! **`configurationDone` has a timeout** (§13 F10): unanswered within
 //! [`CONFIGURATION_DONE_TIMEOUT`], the adapter is killed and the session
@@ -392,6 +394,11 @@ impl std::error::Error for RequestError {}
 #[derive(Debug)]
 pub enum DapEvent {
     State(SessionState),
+    /// Configuration is complete: `configurationDone` was answered, or,
+    /// without it, the last configuration request, or no `initialized` came
+    /// within [`INITIALIZED_GRACE`]. Told for each completion: a restart's,
+    /// or a later `initialized`'s, again.
+    Configured,
     /// The adapter's capabilities: `initialize`'s, or after a
     /// `capabilities` event.
     Capabilities(Capabilities),

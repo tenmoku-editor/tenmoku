@@ -301,7 +301,7 @@ impl DebugGutter {
             }
             // A new session sends every file afresh.
             DebuggerEvent::Starting(_) => self.pending.clear(),
-            DebuggerEvent::StartGivenUp | DebuggerEvent::Output(_) => {}
+            DebuggerEvent::StartGivenUp | DebuggerEvent::Configured | DebuggerEvent::Output(_) => {}
         }
     }
 

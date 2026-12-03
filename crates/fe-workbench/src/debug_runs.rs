@@ -12,8 +12,9 @@
 //!   note. A start given up before its session launched, because the
 //!   pre-launch task failed or the start was replaced, ends failed.
 //! - **An operation** in the status bar's list, "Debugging ‹configuration›",
-//!   from the start until the session is configured, or the start or the
-//!   session fails. A running debug run isn't listed as an operation of its
+//!   from the start until the session's configuration is complete
+//!   ([`DebuggerEvent::Configured`], not a stop, which may come first), or
+//!   the start is given up or the session ends. A running debug run isn't listed as an operation of its
 //!   own ([`crate::operations`]): this is its entry.
 //!
 //! The session's own changes are announced by `debug_session.rs`.
@@ -90,6 +91,7 @@ impl DebugRuns {
             DebuggerEvent::Starting(name) => self.starting(name, cx),
             DebuggerEvent::StartGivenUp => self.given_up(cx),
             DebuggerEvent::State(state) => self.state(state, cx),
+            DebuggerEvent::Configured => self.configured(cx),
             DebuggerEvent::Stopped(_)
             | DebuggerEvent::Output(_)
             | DebuggerEvent::Breakpoints(_) => {}
@@ -143,14 +145,18 @@ impl DebugRuns {
                 return;
             }
         };
-        if phase != DebugPhase::Starting {
-            // Configured.
-            self.end_operation(cx);
-        }
         if let Some(run) = self.run {
             self.runs.update(cx, |runs, cx| {
                 runs.update(run, None, RunSummary::Debug(phase), cx);
             });
+        }
+    }
+
+    /// The launched session is configured: its operation is over. Before
+    /// the launch, it is the session's that the start replaces.
+    fn configured(&mut self, cx: &mut Context<Self>) {
+        if self.launched {
+            self.end_operation(cx);
         }
     }
 

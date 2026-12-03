@@ -280,6 +280,9 @@ pub enum DebuggerEvent {
     /// [`Debugger::stop_location`] is over, and [`Stopped`](Self::Stopped)
     /// follows once the new one's frames come.
     State(SessionState),
+    /// The session's configuration is complete ([`DapEvent::Configured`]),
+    /// whatever its state: the program may have stopped before.
+    Configured,
     /// The program stopped there, and the file opened at its row.
     Stopped(StopLocation),
     /// Program output.
@@ -2024,6 +2027,9 @@ impl Workbench {
         };
         match event {
             DapEvent::State(state) => self.debug_state(id, state, adapter, host, cx),
+            DapEvent::Configured => {
+                debugger.update(cx, |_, cx| cx.emit(DebuggerEvent::Configured));
+            }
             DapEvent::Breakpoints { path, breakpoints } => {
                 self.session_sent_breakpoints(id, PathBuf::from(path), breakpoints, cx);
             }

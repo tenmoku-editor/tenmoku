@@ -114,6 +114,7 @@ mod debug_consent;
 mod debug_gutter;
 mod debug_hover;
 mod debug_java;
+mod debug_launch_operation;
 mod debug_panel;
 mod debug_runs;
 pub(crate) mod debug_session;

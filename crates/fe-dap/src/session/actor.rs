@@ -885,6 +885,7 @@ impl Actor {
     fn configuration_complete(&mut self) {
         self.g.startup.configured = true;
         self.g.timers.cancel(Timer::Initialized);
+        self.emit(DapEvent::Configured);
         self.maybe_baseline();
     }
 

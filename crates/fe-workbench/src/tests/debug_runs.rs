@@ -208,7 +208,8 @@ fn rows(run: &Run) -> Row {
 }
 
 /// C3: from the start until the session is configured it's one operation,
-/// "Debugging ‹configuration›", which a failure ends too.
+/// "Debugging ‹configuration›", which a failure ends too. Its end once
+/// configured is `debug_launch_operation`'s.
 #[gpui::test]
 fn launching_is_an_operation_until_configured(cx: &mut TestAppContext) {
     let (workbench, cx, _dir) = opened(cx);
@@ -231,8 +232,6 @@ fn launching_is_an_operation_until_configured(cx: &mut TestAppContext) {
         state(&debugger, launching, cx);
         assert_eq!(labels(&workbench, cx), std::slice::from_ref(&label));
     }
-    state(&debugger, SessionState::Running, cx);
-    assert_eq!(labels(&workbench, cx), Vec::<String>::new(), "configured");
 
     // Failures end it: a start given up, a session that fails.
     tell(&debugger, DebuggerEvent::Starting("main".into()), cx);
