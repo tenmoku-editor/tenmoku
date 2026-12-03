@@ -281,7 +281,8 @@ pub struct ExternalList {
 
 /// One source of language features. Each future is dropped once the manager stops waiting.
 pub trait ExternalSource: Send + Sync {
-    /// What it is called where two sources offer the same label.
+    /// What it is called where two sources offer the same label, and the id its code actions'
+    /// edits apply under ([`FileEdits::plugin`](crate::FileEdits::plugin)).
     fn name(&self) -> String;
 
     /// Whether its completion items may be resolved: if not, they are final, and may be

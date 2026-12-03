@@ -315,6 +315,7 @@ fn decodes_changes_and_document_changes() {
             ],
         },
         operation: None,
+        plugin: None,
     };
     let closed_sorted: Vec<TextEdit> =
         serde_json::from_value(json!([closed_edits[1], closed_edits[0]])).unwrap();
@@ -325,6 +326,7 @@ fn decodes_changes_and_document_changes() {
             encoding: PositionEncoding::Utf16,
         },
         operation: None,
+        plugin: None,
     };
 
     // `changes`: unversioned, files in path order.
@@ -558,6 +560,7 @@ fn apply_edit_round_trip() {
             edits: vec![(0..5, "gamma".into())],
         },
         operation: None,
+        plugin: None,
     }];
     let next_apply = |s: &Started| {
         s.next("ApplyEdit", |event| match event {

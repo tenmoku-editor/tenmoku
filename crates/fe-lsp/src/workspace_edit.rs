@@ -96,6 +96,10 @@ pub struct FileEdits {
     /// operation, `None` for text edits. Unique across edits, so equal
     /// operations stay apart, and kept by joining.
     pub operation: Option<OperationId>,
+    /// The plugin that made these edits, if one did: the host applies them
+    /// as one undo step under that plugin's origin. `None` for a language
+    /// server's, which apply as the user's.
+    pub plugin: Option<Arc<str>>,
 }
 
 impl FileEdits {
@@ -108,6 +112,37 @@ impl FileEdits {
             path,
             target: EditTarget::Closed { edits, encoding },
             operation: None,
+            plugin: None,
+        }
+    }
+
+    /// Text edits of `path`, open as `buffer` at `version`, as a server sent
+    /// them: for tests outside the crate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open(
+        path: PathBuf,
+        buffer: BufferId,
+        version: Version,
+        edits: Vec<(Range<usize>, String)>,
+    ) -> Self {
+        Self {
+            path,
+            target: EditTarget::Open {
+                buffer,
+                version,
+                edits,
+            },
+            operation: None,
+            plugin: None,
+        }
+    }
+
+    /// These edits as the plugin `plugin` made them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn by_plugin(self, plugin: &str) -> Self {
+        Self {
+            plugin: Some(plugin.into()),
+            ..self
         }
     }
 }
@@ -596,6 +631,7 @@ impl Reader {
             path,
             target,
             operation: Some(id),
+            plugin: None,
         }));
         Ok(())
     }
@@ -688,6 +724,7 @@ fn decode_file(
         path: file.path,
         target,
         operation: None,
+        plugin: None,
     })
 }
 

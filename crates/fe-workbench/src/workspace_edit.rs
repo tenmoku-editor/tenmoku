@@ -188,12 +188,28 @@ impl Workbench {
                 done.push((operation, made == Made::Skipped));
                 continue;
             }
+            // A plugin's edits are one undo step under its origin; a
+            // server's are the user's.
+            let origin = match &first.plugin {
+                Some(plugin) => Origin::Host(plugin.clone()),
+                None => Origin::User,
+            };
+            let plugin = first.plugin.clone();
             let mut run = vec![first];
-            run.extend(std::iter::from_fn(|| entries.next_if(is_text)));
+            run.extend(std::iter::from_fn(|| {
+                entries.next_if(|next| is_text(next) && next.plugin == plugin)
+            }));
             let run = (run.into_iter())
                 .map(|file| Ok((file.path, resolve_depends(file.target, &done)?)))
                 .collect::<Result<_, String>>()?;
-            self.apply_text_edits(run, by_user, &others, &mut edited, &mut applied, cx)?;
+            self.apply_text_edits(
+                run,
+                (by_user, origin),
+                &others,
+                &mut edited,
+                &mut applied,
+                cx,
+            )?;
         }
         cx.notify();
         Ok(applied)
@@ -206,7 +222,7 @@ impl Workbench {
     fn apply_text_edits(
         &mut self,
         run: Vec<(PathBuf, EditTarget)>,
-        by_user: bool,
+        (by_user, origin): (bool, Origin),
         others: &[Entity<Workbench>],
         edited: &mut HashMap<BufferId, Edited>,
         applied: &mut AppliedEdits,
@@ -244,7 +260,7 @@ impl Workbench {
                 let mut buffer = model.buffer_mut();
                 let version = buffer.version();
                 let base = buffer.current();
-                let mut change = ProposedChange::from_edits(base, edits, Origin::User);
+                let mut change = ProposedChange::from_edits(base, edits, origin.clone());
                 // As made: clipped, line endings normalized, and no-ops
                 // left out.
                 let hunks = change.hunks(base);

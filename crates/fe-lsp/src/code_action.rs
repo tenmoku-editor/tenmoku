@@ -765,6 +765,8 @@ fn external(
     at: (BufferId, PathBuf, Version),
 ) -> CodeAction {
     let (buffer, path, version) = at.clone();
+    // A plugin source is named by its plugin id.
+    let plugin: Arc<str> = Arc::from(source.name());
     let edits = match action.edits.is_empty() {
         true => Vec::new(),
         false => vec![FileEdits {
@@ -775,6 +777,7 @@ fn external(
                 edits: action.edits.clone(),
             },
             operation: None,
+            plugin: Some(plugin),
         }],
     };
     CodeAction {
