@@ -474,7 +474,7 @@ fn a_changed_invocation_asks_again(cx: &mut TestAppContext) {
             command: "bin/extdbg",
             args: Vec::new(),
             env: vec![("RUBYOPT", "-r./hook.rb".into())],
-            key: format!("$RUBYOPT={}", ours("./hook.rb")),
+            key: format!("$RUBYOPT=-r {}", ours("./hook.rb")),
             changed: "hook.rb",
         },
         Form {
@@ -2085,4 +2085,462 @@ fn a_users_override_leaves_the_rest_held_to_consent(cx: &mut TestAppContext) {
         cx.run_until_parked();
         assert!(launch().is_err(), "{what}: a declined adapter launched");
     }
+}
+
+/// `adapter`, asked about and granted, is asked about again, and no launch
+/// of what was granted runs, once `file` holds something else (`None`:
+/// is removed or, where nothing is, made); put back, it's as granted.
+fn asks_again_when_changed(cx: &mut TestAppContext, adapter: &ExtensionAdapter, files: &[&Path]) {
+    let root = tempfile::tempdir().unwrap();
+    let spec = grant_asked(cx, "extdbg");
+    let launcher = Arc::new(FakeLauncher::new(Script::default()));
+    let gated = cx.update(|cx| gate(cx, launcher.clone(), Some(spec.clone())));
+    let launches = || {
+        gated
+            .launch(&spec, root.path(), &LaunchCancel::new())
+            .is_ok()
+    };
+    assert!(launches(), "as granted");
+    for file in files {
+        let was = fs::read_to_string(file).ok();
+        // A folder made for it goes too, being part of the package.
+        let made = file.parent().filter(|folder| !folder.exists());
+        write(file, "changed\n");
+        assert!(!launches(), "{}", file.display());
+        give(cx, vec![adapter.clone()]);
+        assert!(asked(cx, "extdbg").previous.is_some(), "{}", file.display());
+        match was {
+            Some(was) => write(file, &was),
+            None => fs::remove_file(file).unwrap(),
+        }
+        if let Some(folder) = made {
+            fs::remove_dir(folder).unwrap();
+        }
+        give(cx, vec![adapter.clone()]);
+        assert_eq!(pending(cx), [], "{}", file.display());
+        assert!(launches(), "{} back", file.display());
+    }
+}
+
+/// The hash `asked` records under `key`.
+fn hash_of<'a>(asked: &'a PendingAdapterConsent, key: &str) -> &'a str {
+    let hashes = &asked.invocation.script_hashes;
+    hashes
+        .get(key)
+        .unwrap_or_else(|| panic!("no {key} in {hashes:#?}"))
+}
+
+/// The adapter `extdbg` of the extension: `command` with `args` and `env`.
+fn running(
+    extension: &Path,
+    command: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> ExtensionAdapter {
+    let mut adapter = env_adapter(extension, env);
+    adapter.spec.command = command.into();
+    adapter.spec.args = args.iter().map(|arg| (*arg).to_owned()).collect();
+    adapter
+}
+
+#[gpui::test]
+fn a_ruby_required_library_change_asks_again(cx: &mut TestAppContext) {
+    // The watcher of what's outside the extension wakes from its own thread.
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    // Libraries outside the extension, which the package's hash leaves out.
+    let outside = canonical(&{
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        outside
+    });
+    let extension = extension(&dir.path().join("dbg"));
+    executable(&extension.join("bin/extdbg"), "#!/bin/sh\n");
+    executable(&extension.join("bin/ruby"), "#!/bin/sh\n");
+    let native = if cfg!(target_os = "macos") {
+        "bundle"
+    } else {
+        "so"
+    };
+    let ours = |name: &str| extension.join(name).display().to_string();
+    let theirs = |name: &str| outside.join(name).display().to_string();
+    write(&extension.join("lib/hooked.rb"), "HOOK = 1\n");
+    write(&outside.join("a/other.rb"), "OTHER = 1\n");
+    write(&outside.join(format!("a/both.{native}")), "native\n");
+    write(&outside.join("b/both.rb"), "BOTH = 1\n");
+    write(&outside.join(format!("b/nat.{native}")), "native\n");
+    write(&outside.join("b/named.rb"), "NAMED = 1\n");
+    // The file each name leads to: `.rb` in any folder before a native one
+    // in an earlier folder, a `.so` name as the platform's native library.
+    let both = format!("a/both.{native}");
+    let nat = format!("b/nat.{native}");
+    let list = format!("{}:{}", theirs("a"), theirs("b"));
+    let attached = format!("-I{list}");
+    let env_value = |name: &str| format!("-W0 -I{list} -r{name}");
+    let cases: [(&str, &str, String); 5] = [
+        ("hooked", "lib", ours("lib/hooked.rb")),
+        ("other", "", theirs("a/other.rb")),
+        ("both", "", theirs("b/both.rb")),
+        ("nat.so", "", theirs(&nat)),
+        ("named.rb", "", theirs("b/named.rb")),
+    ];
+    assert!(outside.join(&both).is_file());
+    for (name, include, file) in &cases {
+        let rubyopt = match *include {
+            "" => env_value(name),
+            include => format!("-I {include} -r {name}"),
+        };
+        // `RUBYOPT=-r<name>`, for any program.
+        let adapter = env_adapter(&extension, &[("RUBYOPT", &rubyopt)]);
+        give(cx, vec![adapter.clone()]);
+        let first = asked(cx, "extdbg");
+        let key = format!("$RUBYOPT=-r {name}");
+        assert!(
+            hash_of(&first, &key).ends_with(&format!(" {file}")),
+            "{key}: {}",
+            hash_of(&first, &key)
+        );
+        asks_again_when_changed(cx, &adapter, &[Path::new(file)]);
+
+        // `ruby -r <name>`, its `-I` attached or not.
+        let args = match *include {
+            "" => vec![attached.as_str(), "-r", name],
+            include => vec!["-I", include, "-wr", name],
+        };
+        let adapter = running(&extension, "bin/ruby", &args, &[]);
+        give(cx, vec![adapter.clone()]);
+        let first = asked(cx, "extdbg");
+        let key = format!("-r {name}");
+        assert!(
+            hash_of(&first, &key).ends_with(&format!(" {file}")),
+            "{key}: {}",
+            hash_of(&first, &key)
+        );
+        asks_again_when_changed(cx, &adapter, &[Path::new(file)]);
+    }
+
+    // A native library found for a name that doesn't say so: a `.rb` in
+    // Ruby's own folders would come first, so it's hashed but can't be
+    // allowed.
+    let rubyopt = env_value("nat");
+    give(cx, vec![env_adapter(&extension, &[("RUBYOPT", &rubyopt)])]);
+    let first = asked(cx, "extdbg");
+    let hash = hash_of(&first, "$RUBYOPT=-r nat");
+    assert!(hash.starts_with("unverifiable "), "{hash}");
+    assert!(hash.ends_with(&format!(" {}", theirs(&nat))), "{hash}");
+    assert!(cx.update(|cx| grant_extension_adapter(cx, &first)).is_err());
+    write(&outside.join(&nat), "native 2\n");
+    until_asked(cx, "the native library changed", |asked| {
+        asked.invocation != first.invocation
+    });
+    write(&outside.join(&nat), "native\n");
+
+    // Relative `-I` entries, listed together, and `./` names are the
+    // extension's, not the starting folder's; a name Ruby looks up stays,
+    // and so do the script's own arguments.
+    write(&extension.join("pre.rb"), "PRE = 1\n");
+    let args = [
+        "-Ilib:vendor",
+        "-r./pre",
+        "-r",
+        "hooked",
+        "adapter.py",
+        "-r",
+        "later",
+    ];
+    let env = [("RUBYOPT", "-r ./pre -Ivendor"), ("RUBYLIB", "rlib:")];
+    let adapter = running(&extension, "bin/ruby", &args, &env);
+    give(cx, vec![adapter.clone()]);
+    let first = asked(cx, "extdbg");
+    assert_eq!(
+        first.invocation.args,
+        [
+            format!("-I{}:{}", ours("lib"), ours("vendor")),
+            format!("-r{}", ours("./pre")),
+            "-r".into(),
+            "hooked".into(),
+            ours("adapter.py"),
+            "-r".into(),
+            "later".into(),
+        ]
+    );
+    assert_eq!(
+        first.invocation.env["RUBYOPT"],
+        format!("-r {} -I{}", ours("./pre"), ours("vendor"))
+    );
+    assert_eq!(
+        first.invocation.env["RUBYLIB"],
+        format!("{}:", ours("rlib"))
+    );
+    for key in [
+        format!("-r {}", ours("./pre")),
+        format!("$RUBYOPT=-r {}", ours("./pre")),
+    ] {
+        assert!(hash_of(&first, &key).ends_with(&ours("pre.rb")), "{key}");
+    }
+    assert!(hash_of(&first, "-r hooked").ends_with(&ours("lib/hooked.rb")));
+    assert!(!first.invocation.script_hashes.contains_key("-r later"));
+    // Watched as they're resolved.
+    let watched = watched_running(&extension, "bin/ruby", &args, &env);
+    for file in ["pre.rb", "lib/hooked.rb"] {
+        let file = canonical(&extension.join(file));
+        assert!(watched.contains(&file), "{watched:?}");
+    }
+
+    // Another user's home isn't known here, though Ruby finds it: what
+    // would search it, or names a file in it, can't be allowed.
+    for (args, key) in [
+        (["-I~nosuchuser/lib", "-rhooked"], "~nosuchuser/lib"),
+        (["-r", "~nosuchuser/hook"], "-r ~nosuchuser/hook"),
+    ] {
+        give(cx, vec![running(&extension, "bin/ruby", &args, &[])]);
+        let first = asked(cx, "extdbg");
+        assert!(hash_of(&first, key).starts_with("unverifiable "), "{key}");
+        let granted = cx.update(|cx| grant_extension_adapter(cx, &first));
+        assert!(granted.is_err(), "{key}");
+    }
+    let env = [("RUBYOPT", "-I~nosuchuser/lib -rhooked")];
+    give(cx, vec![env_adapter(&extension, &env)]);
+    let first = asked(cx, "extdbg");
+    assert!(hash_of(&first, "$RUBYOPT=~nosuchuser/lib").starts_with("unverifiable "));
+
+    // A name no folder the invocation gives holds, Ruby's own libraries' too,
+    // is flagged and can't be allowed: what Ruby would load isn't known.
+    let rubyopt = format!("-I{list} -rnowhere");
+    let adapter = running(
+        &extension,
+        "bin/ruby",
+        &["-rjson"],
+        &[("RUBYOPT", &rubyopt)],
+    );
+    give(cx, vec![adapter.clone()]);
+    let first = asked(cx, "extdbg");
+    assert_eq!(
+        hash_of(&first, "-r json"),
+        "unverifiable unresolved-name json"
+    );
+    assert_eq!(
+        hash_of(&first, "$RUBYOPT=-r nowhere"),
+        "unverifiable unresolved-name nowhere"
+    );
+    assert!(cx.update(|cx| grant_extension_adapter(cx, &first)).is_err());
+    // There at last, in the folders given, they're seen without a reload.
+    write(&outside.join("b/nowhere.rb"), "NOWHERE = 1\n");
+    write(&outside.join("a/json.rb"), "JSON = 1\n");
+    until_asked(cx, "the libraries found", |asked| {
+        asked.invocation.script_hashes["-r json"].ends_with(&theirs("a/json.rb"))
+            && asked.invocation.script_hashes["$RUBYOPT=-r nowhere"]
+                .ends_with(&theirs("b/nowhere.rb"))
+    });
+    asks_again_when_changed(
+        cx,
+        &adapter,
+        &[&outside.join("b/nowhere.rb"), &outside.join("a/json.rb")],
+    );
+    // A required library outside the extension changed: asked again, with
+    // nothing reloading the extensions.
+    write(&outside.join("a/json.rb"), "JSON = 2\n");
+    until_asked(cx, "a changed library", |asked| asked.previous.is_some());
+}
+
+/// Waits, giving nothing anew, for the one adapter asked about to satisfy
+/// `done`: what watches the files outside the extension has to see them.
+fn until_asked(cx: &mut TestAppContext, what: &str, done: impl Fn(&PendingAdapterConsent) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        cx.run_until_parked();
+        let pending = pending(cx);
+        if pending.len() == 1 && done(&pending[0]) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what}: {pending:#?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[gpui::test]
+fn jvm_class_path_lists_are_anchored_and_hashed(cx: &mut TestAppContext) {
+    // The watcher of what's outside the extension wakes from its own thread.
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    write(&outside.join("far.jar"), "far 1\n");
+    write(&outside.join("libs/one.jar"), "one 1\n");
+    write(&outside.join("classes/A.class"), "A 1\n");
+    let outside = canonical(&outside);
+    let extension = extension(&dir.path().join("dbg"));
+    executable(&extension.join("bin/java"), "#!/bin/sh\n");
+    executable(&extension.join("bin/extdbg"), "#!/bin/sh\n");
+    write(&extension.join("a.jar"), "a 1\n");
+    write(&extension.join("jars/w.jar"), "w 1\n");
+    let ours = |name: &str| extension.join(name).display().to_string();
+    let theirs = |name: &str| outside.join(name).display().to_string();
+    let whole = extension.display().to_string();
+    // Relative entries, there or not, and an empty one (the starting
+    // folder) among them.
+    let list = format!(
+        "a.jar:missing/b.jar::jars/*:{}:{}:{}",
+        theirs("far.jar"),
+        theirs("libs/*"),
+        theirs("classes")
+    );
+    let entries = [
+        ours("a.jar"),
+        ours("missing/b.jar"),
+        whole.clone(),
+        ours("jars/*"),
+        theirs("far.jar"),
+        theirs("libs/*"),
+        theirs("classes"),
+    ];
+    let anchored = entries.join(":");
+    let changed = [
+        extension.join("a.jar"),
+        extension.join("missing/b.jar"),
+        extension.join("jars/w.jar"),
+        extension.join("jars/new.jar"),
+        outside.join("far.jar"),
+        outside.join("libs/one.jar"),
+        outside.join("libs/new.jar"),
+        outside.join("classes/A.class"),
+    ];
+    let changed: Vec<&Path> = changed.iter().map(PathBuf::as_path).collect();
+
+    let joined = format!("--class-path={list}");
+    let property = format!("-Djava.class.path={list}");
+    let forms: [(Vec<&str>, Vec<String>); 5] = [
+        (vec!["-cp", &list], vec!["-cp".into(), anchored.clone()]),
+        (
+            vec!["-classpath", &list],
+            vec!["-classpath".into(), anchored.clone()],
+        ),
+        (
+            vec!["--class-path", &list],
+            vec!["--class-path".into(), anchored.clone()],
+        ),
+        (vec![&joined], vec![format!("--class-path={anchored}")]),
+        (
+            vec![&property],
+            vec![format!("-Djava.class.path={anchored}")],
+        ),
+    ];
+    for (args, expected) in &forms {
+        // The application's own arguments follow the main class.
+        let mut args = args.clone();
+        args.extend(["Main", "-cp", "app:arg"]);
+        let mut expected = expected.clone();
+        expected.extend(["Main".into(), "-cp".into(), "app:arg".into()]);
+        let adapter = running(&extension, "bin/java", &args, &[]);
+        give(cx, vec![adapter.clone()]);
+        let first = asked(cx, "extdbg");
+        assert_eq!(first.invocation.args, expected);
+        for entry in &entries {
+            hash_of(&first, entry);
+        }
+        let watched = watched_running(&extension, "bin/java", &args, &[]);
+        for file in ["a.jar", "jars/w.jar"] {
+            let file = canonical(&extension.join(file));
+            assert!(watched.contains(&file), "{args:?}: {watched:?}");
+        }
+        asks_again_when_changed(cx, &adapter, &changed);
+    }
+
+    // The same lists in the variables the JVM reads.
+    for (variable, value, expected) in [
+        ("CLASSPATH", list.clone(), anchored.clone()),
+        (
+            "JAVA_TOOL_OPTIONS",
+            format!("-Xmx1g -cp {list}"),
+            format!("-Xmx1g -cp {anchored}"),
+        ),
+        (
+            "JDK_JAVA_OPTIONS",
+            format!("--class-path={list}"),
+            format!("--class-path={anchored}"),
+        ),
+        (
+            "_JAVA_OPTIONS",
+            format!("-Djava.class.path={list}"),
+            format!("-Djava.class.path={anchored}"),
+        ),
+    ] {
+        let env = [(variable, value.as_str())];
+        let adapter = env_adapter(&extension, &env);
+        give(cx, vec![adapter.clone()]);
+        let first = asked(cx, "extdbg");
+        assert_eq!(first.invocation.env[variable], expected);
+        for entry in &entries {
+            hash_of(&first, &format!("${variable}={entry}"));
+        }
+        let watched = watched(&extension, &env);
+        for file in ["a.jar", "jars/w.jar"] {
+            let file = canonical(&extension.join(file));
+            assert!(watched.contains(&file), "{variable}: {watched:?}");
+        }
+        asks_again_when_changed(cx, &adapter, &changed);
+    }
+
+    // Entries outside the extension changed, or added to a folder: asked
+    // again, with nothing reloading the extensions.
+    let value = format!("{}:{}", theirs("libs/*"), theirs("classes"));
+    for (file, text) in [
+        ("libs/one.jar", "one 2\n"),
+        ("libs/two.jar", "two 1\n"),
+        ("classes/A.class", "A 2\n"),
+        ("classes/B.class", "B 1\n"),
+    ] {
+        let adapter = env_adapter(&extension, &[("CLASSPATH", &value)]);
+        give(cx, vec![adapter]);
+        if !pending(cx).is_empty() {
+            grant_asked(cx, "extdbg");
+        }
+        write(&outside.join(file), text);
+        until_asked(cx, file, |asked| asked.previous.is_some());
+    }
+
+    // A class path folder holding more outside the extension than can be
+    // watched can't be allowed: a change past the limit would go unseen.
+    let many = outside.join("many");
+    for i in 0..=10_000 {
+        write(&many.join(format!("C{i}.class")), "");
+    }
+    let value = many.display().to_string();
+    give(cx, vec![env_adapter(&extension, &[("CLASSPATH", &value)])]);
+    let first = asked(cx, "extdbg");
+    assert_eq!(hash_of(&first, "outside watch"), "unverifiable");
+    assert!(cx.update(|cx| grant_extension_adapter(cx, &first)).is_err());
+
+    // A bare `*` is the extension's jars; a module and a library path are
+    // its own too.
+    let args = [
+        "-cp",
+        "*",
+        "--module-path=mods",
+        "-Djava.library.path=native",
+        "--patch-module",
+        "m=patch",
+        "-jar",
+        "a.jar",
+        "-p",
+        "4711",
+    ];
+    let adapter = running(&extension, "bin/java", &args, &[]);
+    give(cx, vec![adapter.clone()]);
+    let first = asked(cx, "extdbg");
+    assert_eq!(
+        first.invocation.args,
+        [
+            "-cp".into(),
+            ours("*"),
+            format!("--module-path={}", ours("mods")),
+            format!("-Djava.library.path={}", ours("native")),
+            "--patch-module".into(),
+            format!("m={}", ours("patch")),
+            "-jar".into(),
+            ours("a.jar"),
+            "-p".into(),
+            "4711".into(),
+        ]
+    );
+    asks_again_when_changed(cx, &adapter, &[&extension.join("a.jar")]);
 }

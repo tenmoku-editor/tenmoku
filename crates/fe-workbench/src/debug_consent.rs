@@ -16,7 +16,15 @@
 //!   such as `LD_PRELOAD` at colons and spaces, `NODE_OPTIONS` word by word,
 //!   a path list such as `PYTHONPATH` by entry, one reading, [`env_names`],
 //!   serving anchoring, hashing and watching alike; a directory by every
-//!   file under it and every symlinked folder's mapping). What
+//!   file under it and every symlinked folder's mapping). A JVM class,
+//!   module or library path and Ruby's `-I` and `-r` are read by where they
+//!   stand ([`readings`], one parser for the three too): every class path
+//!   entry is the extension's if relative and hashed wherever it is, a
+//!   `dir/*` by each jar in `dir`; and a `-r` name is hashed as the file
+//!   Ruby's lookup finds for it ([`ruby_require`]), or, if the invocation's
+//!   folders hold none, flagged [`UNRESOLVED_NAME`] and unverifiable. What
+//!   these lead to outside the extension, which kiln doesn't watch, is
+//!   watched here ([`outside_files`]). What
 //!   it names inside that directory is passed by absolute path
 //!   ([`anchored`]), so the adapter reads the files hashed whatever folder
 //!   it starts in. An interpreter's is flagged
@@ -94,15 +102,16 @@ use kiln::core::{
     AppKind, ExtensionSet, Manifest,
     extension::{ExtensionSource, MANIFEST_FILE},
 };
-use kiln_core::platform::{
-    WriteOptions, create_private_dir, open_for_reading, private, write_atomic,
+use kiln_core::{
+    platform::{WriteOptions, create_private_dir, open_for_reading, private, write_atomic},
+    watch::ConfigWatcher,
 };
-use kiln_l10n::tr;
+use kiln_l10n::{tr, verbatim};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
-use crate::lsp_consent::{Decision, Invocation, PACKAGE_INCOMPLETE};
+use crate::lsp_consent::{Decision, Invocation, PACKAGE_INCOMPLETE, workspace_tree_hash};
 
 /// The consent file's name in the state directory.
 pub const DEBUG_CONSENT_FILE: &str = "extensions-debug-consent.toml";
@@ -284,6 +293,13 @@ pub fn adapter_files(manifest: &Manifest) -> Vec<PathBuf> {
         for (variable, value) in &contribution.env {
             named.extend(env_names(variable, value).into_iter().map(PathBuf::from));
         }
+        let env: Vec<(String, String)> = contribution.env.into_iter().collect();
+        named.extend(contextual_files(
+            runtime,
+            &contribution.args,
+            &env,
+            &manifest.dir,
+        ));
     }
     named.retain(|file| !file.as_os_str().is_empty());
     let Ok(dir) = dunce::canonicalize(&manifest.dir) else {
@@ -360,7 +376,7 @@ enum Runtime {
     Node,
     /// Attached `-I<dir>`.
     Perl,
-    /// Attached `-I<dir>` and `-r<file>`.
+    /// `-I<dirs>` and `-r<name>` ([`ruby_readings`]).
     Ruby,
     Other,
 }
@@ -622,17 +638,576 @@ const JVM_FILE_OPTIONS: &[&str] = &["-javaagent:", "-agentpath:"];
 /// `file:` URL may precede.
 const JVM_FILE_PROPERTIES: &[&str] = &["-Djava.security.properties", "-Djava.security.policy"];
 
-/// JVM properties and options whose value is a path list.
-const JVM_PATH_LISTS: &[&str] = &[
-    "-Djava.class.path",
-    "-Djava.library.path",
-    "-Djdk.module.path",
+/// JVM properties and options holding a class or module path, as written
+/// before it.
+const JVM_CLASS_PATHS: &[&str] = &[
+    "--class-path=",
+    "--module-path=",
+    "--upgrade-module-path=",
+    "-Djava.class.path=",
+    "-Djdk.module.path=",
     "-Xbootclasspath/a:",
     "-Xbootclasspath/p:",
 ];
 
-/// JVM launcher options whose next argument is a path list.
-const JVM_LIST_OPTIONS: &[&str] = &["-cp", "-classpath", "--class-path", "-p", "--module-path"];
+/// The JVM property holding the folders of native libraries.
+const JVM_LIBRARY_PATH: &str = "-Djava.library.path=";
+
+/// JVM launcher options whose next argument is a class or module path.
+const JVM_LIST_OPTIONS: &[&str] = &[
+    "-cp",
+    "-classpath",
+    "--class-path",
+    "-p",
+    "--module-path",
+    "--upgrade-module-path",
+];
+
+/// Other `java` and `jdb` options whose next argument is their value, so
+/// isn't the main class.
+const JVM_VALUE_OPTIONS: &[&str] = &[
+    "--add-modules",
+    "--add-exports",
+    "--add-opens",
+    "--add-reads",
+    "--limit-modules",
+    "--source",
+    "--enable-native-access",
+    "--describe-module",
+    "-d",
+    "-sourcepath",
+    "-attach",
+    "-listen",
+];
+
+/// Ruby's long options whose next argument, with no `=`, is their value.
+const RUBY_VALUE_OPTIONS: &[&str] = &[
+    "--encoding",
+    "--external-encoding",
+    "--internal-encoding",
+    "--enable",
+    "--disable",
+    "--dump",
+    "--backtrace-limit",
+];
+
+/// What a value is, where its meaning hangs on the option before it or the
+/// variable holding it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Names {
+    /// A JVM class or module path: entries relative to the folder the
+    /// program starts in, an empty one that folder, `dir/*` the jars in
+    /// `dir`.
+    ClassPath,
+    /// The JVM's native library folders, an empty entry the starting folder.
+    LibraryPath,
+    /// Ruby's `-I` and `RUBYLIB`: folders added to `$LOAD_PATH`, empty
+    /// entries skipped.
+    IncludePath,
+    /// Ruby's `-r`: a library it looks up ([`ruby_require`]).
+    Require,
+}
+
+/// A value found in a program's words: in word `word`, from byte `at` on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Reading {
+    word: usize,
+    at: usize,
+    names: Names,
+}
+
+/// The path lists and library names in `words`, a program of `runtime`'s
+/// arguments, or, `in_variable`, its options variable's words, in order.
+/// The one parser anchoring, hashing and watching share.
+fn readings(words: &[String], runtime: Runtime, in_variable: bool) -> Vec<Reading> {
+    match runtime {
+        Runtime::Jvm => jvm_readings(words, !in_variable),
+        Runtime::Ruby => ruby_readings(words, in_variable),
+        _ => Vec::new(),
+    }
+}
+
+/// The JVM's class, module and library paths in `words`. On a
+/// `command_line`, none past the main class, `-jar`'s jar or the main
+/// module: those are the application's own arguments.
+fn jvm_readings(words: &[String], command_line: bool) -> Vec<Reading> {
+    let mut found = Vec::new();
+    let mut reading = |word: usize, at: usize, names: Names| {
+        found.push(Reading { word, at, names });
+    };
+    // `<module>=<path>`'s path starts past the `=`.
+    let patched = |value: &str| value.find('=').map(|at| at + 1);
+    let mut i = 0;
+    while let Some(word) = words.get(i) {
+        let next = words.get(i + 1);
+        if JVM_LIST_OPTIONS.contains(&word.as_str()) {
+            if next.is_some() {
+                reading(i + 1, 0, Names::ClassPath);
+            }
+            i += 2;
+            continue;
+        }
+        if word == "--patch-module" {
+            if let Some(at) = next.and_then(|next| patched(next)) {
+                reading(i + 1, at, Names::ClassPath);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(option) = (JVM_CLASS_PATHS.iter()).find(|option| word.starts_with(**option)) {
+            reading(i, option.len(), Names::ClassPath);
+        } else if word.starts_with(JVM_LIBRARY_PATH) {
+            reading(i, JVM_LIBRARY_PATH.len(), Names::LibraryPath);
+        } else if let Some(rest) = word.strip_prefix("--patch-module=") {
+            if let Some(at) = patched(rest) {
+                reading(i, word.len() - rest.len() + at, Names::ClassPath);
+            }
+        } else if command_line {
+            if matches!(word.as_str(), "-jar" | "-m" | "--module") || word.starts_with("--module=")
+            {
+                break;
+            }
+            if JVM_VALUE_OPTIONS.contains(&word.as_str()) {
+                i += 2;
+                continue;
+            }
+            if !word.starts_with('-') && !word.starts_with('@') {
+                break;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Ruby's `-I` lists and `-r` names in `words`, read as `ruby.c` reads its
+/// switches: clustered (`-wrfoo`), the value attached or the next word. On
+/// the command line, none past `--` or the script, whose arguments the rest
+/// are; in `RUBYOPT` a word that's no value reads as switches with or
+/// without its `-`.
+fn ruby_readings(words: &[String], in_variable: bool) -> Vec<Reading> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while let Some(word) = words.get(i) {
+        let mut next = i + 1;
+        let switches = match word.strip_prefix('-') {
+            Some(long) if long.starts_with('-') => {
+                if long == "-" && !in_variable {
+                    break;
+                }
+                if RUBY_VALUE_OPTIONS.contains(&word.as_str()) {
+                    next += 1;
+                }
+                i = next;
+                continue;
+            }
+            Some("") if !in_variable => break,
+            Some(switches) => switches,
+            None if in_variable => word,
+            None => break,
+        };
+        let start = word.len() - switches.len();
+        let bytes = switches.as_bytes();
+        let mut at = 0;
+        while let Some(&switch) = bytes.get(at) {
+            at += 1;
+            let attached = at < bytes.len();
+            match switch {
+                b'I' | b'r' => {
+                    let names = match switch {
+                        b'I' => Names::IncludePath,
+                        _ => Names::Require,
+                    };
+                    if attached {
+                        let at = start + at;
+                        found.push(Reading { word: i, at, names });
+                    } else if words.get(next).is_some() {
+                        found.push(Reading {
+                            word: next,
+                            at: 0,
+                            names,
+                        });
+                        next += 1;
+                    }
+                    break;
+                }
+                b'C' | b'X' | b'E' | b'e' => {
+                    if !attached {
+                        next += 1;
+                    }
+                    break;
+                }
+                // `-W:category` takes the rest; `-W2` a level.
+                b'W' if bytes.get(at) == Some(&b':') => break,
+                b'W' | b'T' | b'0' => {
+                    while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+                        at += 1;
+                    }
+                }
+                // `-Ku`: one letter.
+                b'K' => at += usize::from(attached && bytes[at].is_ascii()),
+                b'a' | b'c' | b'd' | b'h' | b'l' | b'n' | b'p' | b's' | b'S' | b'U' | b'v'
+                | b'w' | b'y' => {}
+                _ => break,
+            }
+        }
+        i = next;
+    }
+    found
+}
+
+/// The variables whose whole value is such a list.
+fn list_variable(variable: &str) -> Option<Names> {
+    match variable {
+        "CLASSPATH" => Some(Names::ClassPath),
+        "RUBYLIB" => Some(Names::IncludePath),
+        _ => None,
+    }
+}
+
+/// Each path list and library name of a program of `runtime` with the
+/// arguments `args` and the environment `env`, as [`readings`] finds them:
+/// with the variable holding it, if one does, and its value.
+fn contextual<'a>(
+    runtime: Runtime,
+    args: &[String],
+    env: &'a [(String, String)],
+) -> Vec<(Option<&'a str>, Names, String)> {
+    let values = |variable: Option<&'a str>, words: &[String], runtime| {
+        (readings(words, runtime, variable.is_some()).into_iter())
+            .map(|r| (variable, r.names, words[r.word][r.at..].to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let mut found = values(None, args, runtime);
+    for (variable, value) in env {
+        if let Some(names) = list_variable(variable) {
+            found.push((Some(variable), names, value.clone()));
+        } else if env_kind(variable) == EnvKind::Options {
+            let words: Vec<String> = (option_words(value, quoting(variable)).into_iter())
+                .map(|(word, _)| word)
+                .collect();
+            found.extend(values(
+                Some(variable),
+                &words,
+                runtime_of_variable(variable),
+            ));
+        }
+    }
+    found
+}
+
+/// The entries of the path list `value`, a `names`.
+fn list_entries(names: Names, value: &str) -> impl Iterator<Item = &str> {
+    (value.split(LIST_SEPARATOR))
+        .filter(move |entry| names != Names::IncludePath || !entry.is_empty())
+}
+
+/// Whether `name` is a path Ruby's `-r` reads from the folder it starts in,
+/// without looking it up: `./x`, `../x`.
+fn dot_relative(name: &str) -> bool {
+    matches!(name, "." | "..") || name.starts_with("./") || name.starts_with("../")
+}
+
+/// `value`, a `names`, with what a program would read from the folder it
+/// starts in made the extension's own, by absolute path under `dir`: every
+/// relative entry of a path list, an empty class or library path entry (that
+/// folder) too, and a `-r./x`. A name Ruby looks up stays.
+fn anchored_names(names: Names, value: &str, dir: &Path) -> String {
+    let under = |path: &str| dir.join(path).to_string_lossy().into_owned();
+    if names == Names::Require {
+        return match dot_relative(value) {
+            true => under(value),
+            false => value.to_owned(),
+        };
+    }
+    let entries: Vec<String> = (value.split(LIST_SEPARATOR))
+        .map(|entry| match entry {
+            "" if names == Names::IncludePath => String::new(),
+            "" => dir.to_string_lossy().into_owned(),
+            // Ruby expands `~`; the JVM takes it as a folder's name.
+            _ if names == Names::IncludePath && entry.starts_with('~') => entry.to_owned(),
+            _ if Path::new(entry).is_relative() => under(entry),
+            _ => entry.to_owned(),
+        })
+        .collect();
+    entries.join(&LIST_SEPARATOR.to_string())
+}
+
+/// `path` with a leading `~` made the home folder the program sees: `HOME`
+/// as `env` sets it, else this process's. `None` for another user's, or
+/// with no home to be had: where it leads isn't known, so what reads it is
+/// unverifiable.
+fn expand_home(path: &str, env: &[(String, String)]) -> Option<PathBuf> {
+    let Some(rest) = path.strip_prefix('~') else {
+        return Some(PathBuf::from(path));
+    };
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return None;
+    }
+    let home = (env.iter().rev())
+        .find(|(name, _)| name == "HOME")
+        .map(|(_, home)| PathBuf::from(home))
+        .or_else(std::env::home_dir)?;
+    Some(home.join(rest.trim_start_matches('/')))
+}
+
+/// Ruby's `$LOAD_PATH` as far as the invocation sets it, each folder under
+/// `dir` if relative: the command line's `-I`, then `RUBYOPT`'s, then
+/// `RUBYLIB`'s. Ruby's own folders and its gems' follow, which aren't known
+/// without running it.
+fn ruby_load_path(
+    found: &[(Option<&str>, Names, String)],
+    env: &[(String, String)],
+    dir: &Path,
+) -> Vec<PathBuf> {
+    let mut includes: Vec<_> = (found.iter())
+        .filter(|(_, names, _)| *names == Names::IncludePath)
+        .collect();
+    includes.sort_by_key(|(variable, ..)| match variable {
+        None => 0,
+        Some("RUBYLIB") => 2,
+        Some(_) => 1,
+    });
+    (includes.into_iter())
+        .flat_map(|(_, names, value)| list_entries(*names, value))
+        .filter_map(|entry| expand_home(entry, env))
+        .map(|folder| dir.join(folder))
+        .collect()
+}
+
+/// The suffix of a native library Ruby loads.
+const RUBY_NATIVE: &str = if cfg!(target_os = "macos") {
+    "bundle"
+} else {
+    "so"
+};
+
+/// The file names `require name` looks for, in order (`load.c`'s
+/// `search_required`): a `.rb` name as it is; a `.so`, `.o` or native one
+/// as the platform's native library; else with `.rb`, then the native
+/// suffix.
+fn ruby_features(name: &str) -> Vec<String> {
+    let suffix = (name.rsplit_once('.')).filter(|(_, suffix)| !suffix.contains('/'));
+    match suffix {
+        Some((_, "rb")) => vec![name.to_owned()],
+        Some((stem, suffix)) if matches!(suffix, "so" | "o") || suffix == RUBY_NATIVE => {
+            vec![format!("{stem}.{RUBY_NATIVE}")]
+        }
+        _ => vec![
+            format!("{name}{}", verbatim!(".rb")),
+            format!("{name}.{RUBY_NATIVE}"),
+        ],
+    }
+}
+
+/// What Ruby's lookup finds for a `-r` name.
+#[derive(Debug, PartialEq)]
+enum Required {
+    File(PathBuf),
+    /// A native library found for a name that doesn't say it is one: Ruby
+    /// tries `.rb` through all of `$LOAD_PATH` first, its own folders and
+    /// its gems' too, so what it loads isn't known.
+    Native(PathBuf),
+    /// Nothing the invocation's folders hold: Ruby's own library or a gem's,
+    /// or nothing at all.
+    Unresolved,
+    /// A folder on the way can't be looked into, or a `~` name's home isn't
+    /// known.
+    Unreadable(PathBuf),
+}
+
+/// Whether Ruby reads the `-r` name `name` as a path, not looking it up in
+/// `$LOAD_PATH`.
+fn is_direct(name: &str) -> bool {
+    Path::new(name).is_absolute() || name.starts_with('~') || dot_relative(name)
+}
+
+/// Where `ruby -r name` looks, in order, with `load` as `$LOAD_PATH`
+/// ([`ruby_load_path`]): an absolute, `~` or `./` name as that path, `./`
+/// under `dir`; else in each folder of `load`, each suffix
+/// ([`ruby_features`]) through all of them before the next, as
+/// `rb_find_file_ext` does. `None` for a `~` whose home isn't known.
+fn ruby_candidates(
+    name: &str,
+    load: &[PathBuf],
+    env: &[(String, String)],
+    dir: &Path,
+) -> Option<Vec<PathBuf>> {
+    if name.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut candidates = Vec::new();
+    for feature in ruby_features(name) {
+        match is_direct(name) {
+            true => candidates.push(dir.join(expand_home(&feature, env)?)),
+            false => candidates.extend(load.iter().map(|folder| folder.join(&feature))),
+        }
+    }
+    Some(candidates)
+}
+
+/// The file `ruby -r name` loads: the first of [`ruby_candidates`] there.
+fn ruby_require(name: &str, load: &[PathBuf], env: &[(String, String)], dir: &Path) -> Required {
+    let Some(candidates) = ruby_candidates(name, load, env, dir) else {
+        return Required::Unreadable(PathBuf::from(name));
+    };
+    // Only the invocation's folders were searched for the `.rb` that would
+    // come before it.
+    let looked_up = !is_direct(name) && ruby_features(name).len() > 1;
+    for candidate in candidates {
+        match fs::metadata(&candidate) {
+            Ok(meta) if !meta.is_dir() => {
+                let native = candidate.extension().is_some_and(|ext| ext == RUBY_NATIVE);
+                return match looked_up && native {
+                    true => Required::Native(candidate),
+                    false => Required::File(candidate),
+                };
+            }
+            Ok(_) => {}
+            Err(error) if absent(&error) => {}
+            Err(_) => return Required::Unreadable(candidate),
+        }
+    }
+    Required::Unresolved
+}
+
+/// The most paths outside an extension watched for one adapter: one reading
+/// more can't be watched whole, so can't be allowed.
+const WATCHED_OUTSIDE: usize = 10_000;
+
+/// What `spec`, of the extension in the canonical directory `dir`, reads
+/// outside it through its class paths and `-r` names ([`contextual`]), for
+/// kiln, which watches only the extension's own files: each class path entry,
+/// a folder with all under it, `dir/*` with its jars, and each place a `-r`
+/// name is looked for up to where it's found, there or not. With whether
+/// that's all of them, or only the first [`WATCHED_OUTSIDE`].
+fn outside_files(spec: &AdapterSpec, dir: &Path) -> (Vec<PathBuf>, bool) {
+    let outside = |path: &Path| match dunce::canonicalize(path) {
+        Ok(path) => !path.starts_with(dir),
+        Err(_) => !path.starts_with(dir),
+    };
+    let values = contextual(runtime_of_command(&spec.command), &spec.args, &spec.env);
+    let load = ruby_load_path(&values, &spec.env, dir);
+    let mut files = Vec::new();
+    for (_, names, value) in &values {
+        match names {
+            Names::ClassPath => {
+                for entry in list_entries(*names, value) {
+                    let folder = without_wildcard(entry);
+                    let path = dir.join(folder);
+                    if !outside(&path) {
+                        continue;
+                    }
+                    files.push(path.clone());
+                    if folder == entry {
+                        files_under(&path, &mut files);
+                    } else if let Ok(jars) = jars(&path) {
+                        files.extend(jars.into_iter().map(|jar| path.join(jar)));
+                    }
+                }
+            }
+            Names::Require => {
+                for candidate in
+                    (ruby_candidates(value, &load, &spec.env, dir).into_iter()).flatten()
+                {
+                    let found = candidate.is_file();
+                    if outside(&candidate) {
+                        files.push(candidate);
+                    }
+                    if found {
+                        break;
+                    }
+                }
+            }
+            Names::LibraryPath | Names::IncludePath => {}
+        }
+    }
+    let whole = files.len() <= WATCHED_OUTSIDE;
+    files.truncate(WATCHED_OUTSIDE);
+    (files, whole)
+}
+
+/// Adds everything under the folder `root`, if it's one, to `files`, links
+/// followed, each folder once, until there are more than
+/// [`WATCHED_OUTSIDE`].
+fn files_under(root: &Path, files: &mut Vec<PathBuf>) {
+    let mut seen = HashSet::new();
+    let mut folders = vec![root.to_owned()];
+    while let Some(folder) = folders.pop() {
+        if !dunce::canonicalize(&folder).is_ok_and(|folder| seen.insert(folder)) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if files.len() > WATCHED_OUTSIDE {
+                return;
+            }
+            let path = entry.path();
+            files.push(path.clone());
+            if path.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+}
+
+/// Whether `error` says nothing is there.
+fn absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// The files and folders the path lists and library names of an invocation
+/// of the extension in `dir` lead to, for [`adapter_files`] to watch: each
+/// entry, an empty one the folder itself, and each file a `-r` name loads,
+/// under `dir` by its path from it.
+fn contextual_files(
+    runtime: Runtime,
+    args: &[String],
+    env: &[(String, String)],
+    dir: &Path,
+) -> Vec<PathBuf> {
+    let found = contextual(runtime, args, env);
+    let load = ruby_load_path(&found, env, dir);
+    let mut files = Vec::new();
+    for (_, names, value) in &found {
+        if *names == Names::Require {
+            // One outside the extension isn't kiln's to watch: each launch
+            // reads it again.
+            if let Required::File(file) | Required::Native(file) =
+                ruby_require(value, &load, env, dir)
+                && let Ok(file) = file.strip_prefix(dir)
+            {
+                files.push(file.to_owned());
+            }
+            continue;
+        }
+        files.extend(list_entries(*names, value).map(|entry| match entry {
+            "" => PathBuf::from("."),
+            entry => PathBuf::from(entry),
+        }));
+    }
+    files
+}
+
+/// The names of the jars `dir/*` stands for in `folder`, as the JVM expands
+/// it: each ending `.jar` or `.JAR`, sorted.
+fn jars(folder: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+    let mut jars = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let name = entry?.file_name();
+        let suffix = Path::new(&name).extension();
+        if suffix.is_some_and(|suffix| suffix == "jar" || suffix == "JAR") {
+            jars.push(name);
+        }
+    }
+    jars.sort();
+    Ok(jars)
+}
 
 /// A word, an option or an argument of a program of `runtime`, split
 /// around the name of a file it may hold: before, the name, after, as that
@@ -640,8 +1215,8 @@ const JVM_LIST_OPTIONS: &[&str] = &["-cp", "-classpath", "--class-path", "-p", "
 /// - the JVM: a file option's path ([`JVM_FILE_OPTIONS`], before the
 ///   agent's own `=options`), an `@argfile`'s file, and a file property's
 ///   value past an override `=` and a `file:` ([`JVM_FILE_PROPERTIES`]);
-/// - Perl: an attached `-I<dir>`; Ruby: an attached `-I<dir>` or
-///   `-r<file>`;
+/// - Perl: an attached `-I<dir>` (Ruby's, and the JVM's path lists, are
+///   [`readings`]');
 /// - any: a `--flag=value`'s value; else the whole word.
 fn word_parts(word: &str, runtime: Runtime) -> (&str, &str, &str) {
     if runtime == Runtime::Jvm {
@@ -666,15 +1241,8 @@ fn word_parts(word: &str, runtime: Runtime) -> (&str, &str, &str) {
             }
         }
     }
-    let attached: &[&str] = match runtime {
-        Runtime::Perl => &["-I"],
-        Runtime::Ruby => &["-I", "-r"],
-        _ => &[],
-    };
-    for switch in attached {
-        if word.len() > switch.len() && word.starts_with(switch) {
-            return word_split(word, switch.len());
-        }
+    if runtime == Runtime::Perl && word.len() > 2 && word.starts_with("-I") {
+        return word_split(word, 2);
     }
     let (flag, name) = word_name(word);
     (flag, name, "")
@@ -687,35 +1255,15 @@ fn word_split(word: &str, at: usize) -> (&str, &str, &str) {
 }
 
 /// Every name `words`, a program of `runtime`'s arguments or options in
-/// order, may hold for a file: each word, its name ([`word_parts`]), and,
-/// for the JVM, each entry of a path list a property, an option or the
-/// word after a class path option holds.
+/// order, may hold for a file: each word and its name ([`word_parts`]).
+/// The entries of its path lists are [`readings`]'.
 fn file_names(words: &[String], runtime: Runtime) -> Vec<String> {
     let mut names = Vec::new();
-    let list = |value: &str, names: &mut Vec<String>| {
-        names.extend(
-            (value.split(LIST_SEPARATOR))
-                .filter(|e| !e.is_empty())
-                .map(str::to_owned),
-        );
-    };
-    let mut after_list_option = false;
     for word in words {
         names.push(word.clone());
         let (before, name, _) = word_parts(word, runtime);
         if !before.is_empty() {
             names.push(name.to_owned());
-        }
-        if runtime == Runtime::Jvm {
-            if after_list_option {
-                list(word, &mut names);
-            }
-            for property in JVM_PATH_LISTS {
-                if let Some(rest) = word.strip_prefix(property) {
-                    list(rest.strip_prefix('=').unwrap_or(rest), &mut names);
-                }
-            }
-            after_list_option = JVM_LIST_OPTIONS.contains(&word.as_str());
         }
     }
     names.retain(|name| !name.is_empty());
@@ -847,6 +1395,20 @@ fn tree_files(root: &Path, dir: &Path) -> Vec<(PathBuf, TreeFile)> {
     files
 }
 
+/// What a Ruby `-r` name's hash says, after [`UNVERIFIABLE`], when no folder
+/// the invocation gives holds it: Ruby looks further, in its own folders and
+/// its gems', and what it loads there isn't known, so can't be consented to.
+pub(crate) const UNRESOLVED_NAME: &str = "unresolved-name";
+
+/// What a class path entry's hash starts with when nothing is there yet.
+const MISSING: &str = "missing";
+
+/// A [`Invocation::script_hashes`] value: the hash, or the mark standing for
+/// one, then what it's of.
+fn marked(mark: &str, what: &str) -> String {
+    format!("{mark}{}{what}", verbatim!(" "))
+}
+
 /// The hash of an input that can't be read or verified. An invocation
 /// with one ([`verifiable`]) can't be granted, is never taken as granted
 /// whatever a stored decision says, and is refused at every check, so
@@ -959,15 +1521,33 @@ fn relative_path(name: &str) -> bool {
 /// and each of their names that names something in `dir`; and, of any
 /// other variable, an entry that names something in `dir`. A bare preload
 /// name is the loader's to look up, so it stays. The separators are kept.
+/// A class path, and an options variable's path lists and library names,
+/// are anchored as [`anchored_names`] does.
 fn anchored_value(variable: &str, value: &str, dir: &Path) -> String {
+    if let Some(names) = list_variable(variable) {
+        return anchored_names(names, value, dir);
+    }
     let kind = env_kind(variable);
     if kind == EnvKind::Options {
         // Only the words that change are written again, the rest kept as
         // they were written.
         let quoting = quoting(variable);
         let mut out = value.to_owned();
-        for (word, range) in option_words(value, quoting).into_iter().rev() {
-            let (before, name, after) = word_parts(&word, runtime_of_variable(variable));
+        let runtime = runtime_of_variable(variable);
+        let (words, ranges): (Vec<String>, Vec<_>) =
+            option_words(value, quoting).into_iter().unzip();
+        let found = readings(&words, runtime, true);
+        for (i, (word, range)) in words.iter().zip(ranges).enumerate().rev() {
+            if let Some(reading) = found.iter().find(|reading| reading.word == i) {
+                let (before, listed) = word.split_at(reading.at);
+                let anchored = anchored_names(reading.names, listed, dir);
+                if anchored != listed {
+                    let anchored = format!("{before}{anchored}");
+                    out.replace_range(range, &encode_word(&anchored, quoting));
+                }
+                continue;
+            }
+            let (before, name, after) = word_parts(word, runtime);
             // A switch (`-r./x`) isn't a path to rewrite.
             if name.starts_with('-') {
                 continue;
@@ -1007,12 +1587,19 @@ fn anchored_value(variable: &str, value: &str, dir: &Path) -> String {
 /// it names inside `dir` by absolute path, so the adapter reads the very
 /// files consent hashed whatever folder it starts in: a relative command
 /// with a `/`, each relative argument and `--flag=value`'s value that
-/// names something inside `dir`, and the names its environment holds
+/// names something inside `dir`, its arguments' path lists and `-r./x`
+/// ([`anchored_names`]), and the names its environment holds
 /// ([`anchored_value`]). The rest is as written. Reads the file system.
 fn anchored(mut spec: AdapterSpec, dir: &Path) -> AdapterSpec {
     spec.command = in_extension(&spec.command, dir);
     let runtime = runtime_of_command(&spec.command);
-    for arg in &mut spec.args {
+    let found = readings(&spec.args, runtime, false);
+    for (i, arg) in spec.args.iter_mut().enumerate() {
+        if let Some(reading) = found.iter().find(|reading| reading.word == i) {
+            let (before, listed) = arg.split_at(reading.at);
+            *arg = format!("{before}{}", anchored_names(reading.names, listed, dir));
+            continue;
+        }
         if let Some(path) = inside(arg, dir) {
             *arg = path;
             continue;
@@ -1120,6 +1707,113 @@ fn invocation_and_links(
                 (invocation.script_hashes).insert(format!("${variable}={name}"), hash);
             }
         }
+    }
+    // A class path entry or a required file, wherever it is: inside the
+    // extension as any name is, outside by what's there.
+    let entry_hash = |name: &str| -> String {
+        if let Some(hash) = hashed(name) {
+            return hash;
+        }
+        let path = match dunce::canonicalize(dir.join(name)) {
+            Ok(path) => path,
+            Err(error) if absent(&error) => return marked(MISSING, name),
+            Err(_) => return marked(UNVERIFIABLE, name),
+        };
+        let hash = match fs::metadata(&path) {
+            // Bounded, as a package's is, every link followed.
+            Ok(meta) if meta.is_dir() => Some(workspace_tree_hash(&path, "", &|_| true))
+                .filter(|hash| hash != PACKAGE_INCOMPLETE),
+            Ok(_) => file_hash(&path),
+            Err(_) => None,
+        };
+        format!("{} {}", hash.unwrap_or_else(unverifiable), path.display())
+    };
+    // `dir/*`: each jar in `dir`, by name and content.
+    let wildcard_hash = |entry: &str| -> String {
+        let folder = without_wildcard(entry);
+        follow(folder, Path::new(folder));
+        let folder = dir.join(folder);
+        let jars = match jars(&folder) {
+            Ok(jars) => jars,
+            Err(error) if absent(&error) => return marked(MISSING, entry),
+            Err(_) => return marked(UNVERIFIABLE, entry),
+        };
+        let mut hasher = Sha256::new();
+        let mut verified = true;
+        for jar in jars {
+            let hash = entry_hash(&folder.join(&jar).to_string_lossy());
+            verified &= !hash.starts_with(UNVERIFIABLE);
+            hasher.update(jar.as_encoded_bytes());
+            hasher.update([0]);
+            hasher.update(hash.as_bytes());
+            hasher.update([0]);
+        }
+        match verified {
+            true => marked(&format!("{:x}", hasher.finalize()), entry),
+            false => marked(UNVERIFIABLE, entry),
+        }
+    };
+    let values = contextual(runtime, &spec.args, &spec.env);
+    let load = ruby_load_path(&values, &spec.env, &dir);
+    for (variable, names, value) in &values {
+        let prefix = variable.map(|name| format!("${name}=")).unwrap_or_default();
+        let mut insert = |name: &str, hash: String| {
+            (invocation.script_hashes).insert(format!("{prefix}{name}"), hash);
+        };
+        match names {
+            Names::ClassPath => {
+                for entry in list_entries(*names, value) {
+                    let hash = match without_wildcard(entry) == entry {
+                        true => entry_hash(entry),
+                        false => wildcard_hash(entry),
+                    };
+                    insert(entry, hash);
+                }
+            }
+            // Their folders in the extension; the system's are the system's.
+            Names::LibraryPath | Names::IncludePath => {
+                for entry in list_entries(*names, value) {
+                    // Ruby would search it, and which folder it is isn't known.
+                    if *names == Names::IncludePath && expand_home(entry, &spec.env).is_none() {
+                        insert(entry, marked(UNVERIFIABLE, entry));
+                    } else if let Some(hash) = hashed(entry) {
+                        insert(entry, hash);
+                    }
+                }
+            }
+            Names::Require => {
+                let hash = match ruby_require(value, &load, &spec.env, &dir) {
+                    Required::File(file) => entry_hash(&file.to_string_lossy()),
+                    Required::Native(file) => {
+                        marked(UNVERIFIABLE, &entry_hash(&file.to_string_lossy()))
+                    }
+                    Required::Unresolved => marked(UNVERIFIABLE, &marked(UNRESOLVED_NAME, value)),
+                    Required::Unreadable(file) => {
+                        format!("{} {}", unverifiable(), file.display())
+                    }
+                };
+                insert(&format!("{}{value}", verbatim!("-r ")), hash);
+            }
+        }
+    }
+    // An extension folder whose own path an anchored value can't hold: it
+    // would be split into names read from the starting folder.
+    let folder = dir.to_string_lossy();
+    let listed = !values.is_empty() && folder.contains(LIST_SEPARATOR);
+    let split = (spec.env.iter()).any(|(variable, value)| {
+        env_kind(variable) == EnvKind::Options
+            && quoting(variable) == Quoting::Plain
+            && folder.contains(|c| Quoting::Plain.separates(c))
+            && value.contains(&*folder)
+    });
+    // What can't all be watched could change unseen.
+    if !outside_files(spec, &dir).1 {
+        let key = verbatim!("outside watch").to_owned();
+        (invocation.script_hashes).insert(key, unverifiable());
+    }
+    if listed || split {
+        let key = verbatim!("extension folder").to_owned();
+        (invocation.script_hashes).insert(key, unverifiable());
     }
     invocation.script_hashes.extend(chains.into_inner());
     (invocation, links.into_inner())
@@ -1263,6 +1957,9 @@ struct Evaluated {
     invocation: Invocation,
     /// The links its invocation was worked out through.
     links: Links,
+    /// What it reads outside its extension that's watched here
+    /// ([`outside_files`]).
+    outside: Vec<PathBuf>,
 }
 
 impl Evaluated {
@@ -1318,6 +2015,9 @@ pub struct DebugConsent {
     grants: Grants,
     pending: Vec<PendingAdapterConsent>,
     evaluating: Option<Task<()>>,
+    /// Watches what the adapters read outside their extensions, and wakes
+    /// [`DebugConsent::wake`] when it changes.
+    outside: Option<ConfigWatcher>,
     /// What a check tells when a start finds what it would run changed,
     /// so the adapters are worked out again and the change asked about.
     wake: Option<async_channel::Sender<()>>,
@@ -1727,9 +2427,34 @@ fn evaluate(cx: &mut App) {
                 .collect();
             state.entries = entries;
             apply(cx);
+            watch_outside(cx);
         });
     });
     cx.global_mut::<DebugConsent>().evaluating = Some(task);
+}
+
+/// Watches what the adapters just worked out read outside their extensions,
+/// so a change there works them out again, and is asked about. The watcher
+/// reports each path newly watched once, which catches a change made since it
+/// was read.
+fn watch_outside(cx: &mut App) {
+    let wake = wake(cx);
+    let state = cx.global_mut::<DebugConsent>();
+    let mut files: Vec<PathBuf> = (state.evaluated.iter())
+        .flat_map(|evaluated| evaluated.outside.iter().cloned())
+        .collect();
+    files.sort();
+    files.dedup();
+    if state.outside.is_none() && !files.is_empty() {
+        state.outside = ConfigWatcher::new(Vec::new(), move |_| {
+            wake.try_send(()).ok();
+        })
+        .inspect_err(|error| log::warn!("not watching debug adapters' libraries: {error}"))
+        .ok();
+    }
+    if let Some(watcher) = &state.outside {
+        watcher.extra_files().set(files);
+    }
 }
 
 /// What [`evaluate`] works out: blocking, as it may run the login shell
@@ -1752,11 +2477,13 @@ fn evaluation(
             adapter.spec = anchored(adapter.spec, dir);
             let found = find_program(login, &adapter.spec, dir);
             let (invocation, links) = invocation_and_links(&adapter.spec, dir, found.as_deref());
+            let (outside, _) = outside_files(&adapter.spec, dir);
             Evaluated {
                 given,
                 adapter,
                 invocation,
                 links,
+                outside,
             }
         })
         .collect();
