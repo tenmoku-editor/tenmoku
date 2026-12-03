@@ -966,14 +966,16 @@ fn an_ungranted_adapter_never_launches(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn only_an_extensions_adapter_is_held_to_consent(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let extension = extension(&dir.path().join("dbg"));
+    let tmp = tempfile::tempdir().unwrap();
+    // Canonical: macOS keeps the temp folder under a symlink (/var -> /private/var).
+    let dir = canonical(tmp.path());
+    let extension = extension(&dir.join("dbg"));
     executable(&extension.join("bin/codelldb"), "#!/bin/sh\n");
-    executable(&dir.path().join("bin/codelldb"), "#!/bin/sh\n");
-    let builtin = canonical(&dir.path().join("bin/codelldb"));
+    executable(&dir.join("bin/codelldb"), "#!/bin/sh\n");
+    let builtin = canonical(&dir.join("bin/codelldb"));
     // The built-in's program, on the login shell's PATH.
-    let shell = dir.path().join("login-shell");
-    let path = dir.path().join("bin");
+    let shell = dir.join("login-shell");
+    let path = dir.join("bin");
     executable(
         &shell,
         &format!("#!/bin/sh\nPATH='{}' /bin/sh -c \"$3\"\n", path.display()),
@@ -990,7 +992,7 @@ fn only_an_extensions_adapter_is_held_to_consent(cx: &mut TestAppContext) {
         registry.set_settings(&settings);
         registry
     };
-    let context = AdapterContext::new(dir.path());
+    let context = AdapterContext::new(&dir);
 
     // An extension's codelldb, granted, replaces the built-in and is held
     // to its grant.
@@ -1150,14 +1152,16 @@ fn kiln_host_with(dir: &Path, cx: &mut TestAppContext, more: impl FnOnce(&Path))
 
 #[gpui::test]
 fn a_workspace_extension_contributes_only_after_trust(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    // Canonical: macOS keeps the temp folder under a symlink (/var -> /private/var).
+    let dir = canonical(tmp.path());
     let KilnHost {
         root,
         user_dbg,
         workspace_dbg,
         given,
         ..
-    } = kiln_host(dir.path(), cx);
+    } = kiln_host(&dir, cx);
 
     // The user's, read from its manifest, its command under its directory.
     let users = asked(cx, "teamdbg");
