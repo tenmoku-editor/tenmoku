@@ -1,0 +1,9 @@
+# Where this extension's WebAssembly grammar comes from: the commit of the
+# repository that scripts/build-grammar-wasm.sh fetches and compiles.
+git = "https://github.com/jimliang/tree-sitter-less"
+rev = "e5ae6245f841b5778c79ac93b28fa4f56b679c5d"
+# The directory holding parser.c, and scanner.c if there is one.
+src = "src"
+# The export tree_sitter_<grammar>, which fixes the file name
+# tree-sitter-<grammar>.wasm (with - for _).
+grammar = "less"

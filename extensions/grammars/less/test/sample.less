@@ -1,0 +1,89 @@
+// Theme variables, mixins and a few components.
+@import (reference) "x.less";
+@import (css, optional) "print.css";
+@plugin "p";
+
+/* A block comment
+   over several lines. */
+@primary: #3366cc;
+@accent: darken(@primary, 10%);
+@gap: 8px;
+@w: 120px;
+@a: 7;
+@prefix: app;
+@side: left;
+@theme-name: primary;
+@tablet: 768px;
+@legacy: e("progid:DXImageTransform.Microsoft.Alpha(Opacity=80)");
+@selectors: blue, green, red;
+
+.bordered(@width: 2px, @style: solid) {
+  border: @width @style @primary;
+}
+
+.m(@a) when (lightness(@a) >= 50%) {
+  color: black;
+}
+
+.m(@a) when (@a > 10) {
+  width: @a;
+}
+
+.shadow(@offset, @rest...) {
+  box-shadow+: @offset @rest;
+}
+
+.@{prefix}-button {
+  padding: @gap (@gap * 2);
+  width: @w * 2;
+  height: (@a + 5) / 2;
+  margin-@{side}: @gap;
+  color: @@theme-name;
+  background: $color;
+  font-size: @config[key];
+  filter: @legacy;
+  .bordered(4px, dashed);
+  .bordered();
+  .m(@primary) !important;
+  #ns > .mixin();
+
+  &:hover {
+    color: lighten(@primary, 20%);
+  }
+
+  &-label {
+    font-weight: bold !important;
+  }
+
+  & + & {
+    margin-top: 0;
+  }
+
+  &:extend(.a all);
+}
+
+.a {
+  color: @accent;
+}
+
+.b:extend(.a all) {
+  border-radius: @config[radius];
+}
+
+each(@selectors, {
+  .sel-@{value} {
+    color: @value;
+  }
+});
+
+@media screen and (min-width: @tablet) {
+  .@{prefix}-button {
+    width: 100%;
+  }
+}
+
+@media print and (max-width: (@w * 10)) {
+  .sidebar {
+    display: none;
+  }
+}
