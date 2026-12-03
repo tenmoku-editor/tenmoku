@@ -222,6 +222,14 @@ pub fn decided(path: &Path, cx: &App) -> Option<bool> {
     trust_of(cx.try_global::<TrustState>()?.store.trust_of(path))
 }
 
+/// The decision recorded for canonical path `path` itself, not inherited
+/// from an ancestor: `None` if it has none of its own, though an ancestor
+/// may. A folder trusted only by an ancestor's decision was never shown
+/// to the user as itself. No I/O.
+pub fn decided_itself(path: &Path, cx: &App) -> Option<bool> {
+    cx.try_global::<TrustState>()?.store.decided(path)
+}
+
 /// The decisions as they are now, as [`decided`] gives them, for a check
 /// off the main thread or without the app; they don't follow later ones
 /// ([`observe`] does).
@@ -452,7 +460,7 @@ mod tests {
 
     use gpui::TestAppContext;
 
-    use super::{decide, decided, decisions, init};
+    use super::{decide, decided, decided_itself, decisions, init};
 
     #[gpui::test]
     fn decided_is_the_nearest_decided_ancestors(cx: &mut TestAppContext) {
@@ -479,6 +487,30 @@ mod tests {
             decide(Path::new("/tt"), true, cx);
             assert_eq!(decided(Path::new("/tt/x"), cx), Some(true));
             assert_eq!(snapshot(Path::new("/tt/x")), None);
+        });
+    }
+
+    #[gpui::test]
+    fn decided_itself_is_the_folders_own_decision(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            assert_eq!(
+                decided_itself(Path::new("/t"), cx),
+                None,
+                "no decisions yet"
+            );
+            init(cx);
+            decide(Path::new("/t"), true, cx);
+            decide(Path::new("/t/w/no"), false, cx);
+            for (path, expected) in [
+                ("/t", Some(true)),
+                ("/t/w/no", Some(false)),
+                // Trusted, but only by `/t`'s decision.
+                ("/t/w", None),
+                ("/t/w/no/deeper", None),
+                ("/tt", None),
+            ] {
+                assert_eq!(decided_itself(Path::new(path), cx), expected, "{path}");
+            }
         });
     }
 }

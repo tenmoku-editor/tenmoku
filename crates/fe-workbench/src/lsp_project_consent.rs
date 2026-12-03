@@ -18,6 +18,11 @@
 //!   it again consents again. A folder trusted before records were kept
 //!   gets one on its first read. Reopening a folder that stayed trusted
 //!   compares with its record.
+//! - **Unless only an ancestor's trust covers it.** A folder the user never
+//!   decided on itself, trusted by an ancestor's decision (a repository
+//!   cloned under a trusted `~/code`, say), was never shown to them: its
+//!   file's first record has no grants, so each server it makes run asks
+//!   as a new one does.
 //! - **A new or changed one waits.** A later read (the watcher, a reload,
 //!   a later session) of a file with a record doesn't hand the manager a
 //!   server whose command, arguments or environment has no grant: it keeps
@@ -548,7 +553,25 @@ pub(crate) fn withhold(
     // Whether the project file makes the environment other than the user's.
     let moved = merged.python_environment != user.python_environment;
     let consented = state.consented.clone();
-    if !seen {
+    // A folder trusted only by an ancestor's decision was never shown to
+    // the user: its file's record starts with no grants, so each server
+    // asks as a new one would.
+    let inherited = !seen
+        && folder_of(file)
+            .is_none_or(|root| kiln_shell::trust::decided_itself(root, cx) != Some(true));
+    let state = cx.default_global::<ProjectConsent>();
+    if inherited {
+        state.session.insert(file.to_owned(), empty());
+        if let Some(consent) = &consent
+            && let Err(error) = ConsentStore::new(consent).record_project(empty())
+        {
+            log::error!(
+                "can't record {}'s language servers in {}: {error}",
+                file.display(),
+                consent.display()
+            );
+        }
+    } else if !seen {
         let granted: Vec<ProjectEntry> = ours
             .into_iter()
             .filter(|(name, ours)| *ours != theirs(name) || sets(name))
@@ -1319,6 +1342,12 @@ mod tests {
         s.cx.update(|_, cx| decide(&parent, true, cx));
         s.draw();
         s.open("src/main.rs");
+        // Trusted only by its parent: the command waits until allowed.
+        s.until("the command pending", |s| !pending(s).is_empty());
+        let waiting = pending(&mut s);
+        s.cx.update(|_, cx| super::grant_project_server(cx, &waiting[0]))
+            .unwrap();
+        s.until("the command allowed", |s| s.fake.launches() == 1);
         s.fake.wait_initialized();
         assert_eq!(command(&s, 1), PathBuf::from("ra-project"));
 

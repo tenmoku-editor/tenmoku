@@ -186,6 +186,8 @@ mod hex_viewer;
 mod host_set;
 mod hover_callers;
 mod icon_theme_install;
+mod inherited_trust_lsp_consent;
+mod inherited_trust_run_consent;
 mod language_remembered;
 mod launch;
 mod launch_defs;

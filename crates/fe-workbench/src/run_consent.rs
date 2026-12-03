@@ -15,7 +15,9 @@
 //!   granted and the record made, even with no entries. A folder trusted
 //!   before records were kept gets one the same way. One the user stops
 //!   trusting loses it ([`forget_untrusted`]), so trusting it again
-//!   consents again.
+//!   consents again. A folder trusted only by an ancestor's decision, never
+//!   decided on itself, consents to nothing: its record is made with no
+//!   grants, so each entry asks before its first run.
 //! - **It's what's there before a plugin can write.** The files are read on
 //!   the main thread, in the handler of the window's [`TrustChanged`]. A
 //!   plugin with `fs` reaches the folder only by a call that handlers of that
@@ -449,14 +451,17 @@ fn load(folder: &Path, cx: &mut App) {
     };
     let record = match on_disk {
         Ok(Some(record)) => record,
-        // Only a folder with no record has what's there consented to.
+        // Only a folder with no record has what's there consented to, and
+        // only one the user trusted itself.
         Ok(None) => {
-            let registry = crate::debug_session::launch_registry(cx);
             let mut first = empty;
-            first.lay_over(FolderRecord {
-                folder: folder.to_owned(),
-                entry: there(&Bounded(files), folder, &registry),
-            });
+            if kiln_shell::trust::decided_itself(folder, cx) == Some(true) {
+                let registry = crate::debug_session::launch_registry(cx);
+                first.lay_over(FolderRecord {
+                    folder: folder.to_owned(),
+                    entry: there(&Bounded(files), folder, &registry),
+                });
+            }
             match &consent {
                 Some(consent) => consent.first_folder(first.clone()).unwrap_or_else(|error| {
                     log::error!(
