@@ -1,0 +1,32 @@
+# TODOs, a panel of the workspace's TODO comments: a first-party plugin, not installed by default.
+# Built by `build.zsh` into the checked-in `todos.wasm` that extension.toml names; not a member of
+# the workspace, like the plugin template. What needs no host (src/todos_core.rs) is tested
+# natively: `cargo test --manifest-path extensions/plugins/todos/Cargo.toml`.
+[package]
+name = "todos"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Written here, as the guest crates write it: the root manifest has no entry for the guest side.
+wit-bindgen = "0.57"
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+# The preopened folders, which std has no call for.
+wasip2 = "1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

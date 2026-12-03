@@ -1,0 +1,19 @@
+id = "tenmoku.todos"
+name = "TODOs"
+version = "0.1.0"
+license = "Apache-2.0"
+description = "Lists the workspace's TODO, FIXME, HACK and other keyword comments in a panel."
+
+[engine]
+tenmoku = "1.1"
+
+[contributes.plugin]
+wasm = "todos.wasm"
+capabilities = ["panels", "jobs", "fs.read:workspace"]
+settings = "settings.schema.json"
+
+[[contributes.plugin.panels]]
+id = "todos"
+title = "TODOs"
+icon = "list-checks"
+dock = "left"

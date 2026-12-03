@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TODOs",
+  "type": "object",
+  "properties": {
+    "keywords": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [
+        "TODO", "FIX", "FIXME", "BUG", "FIXIT", "ISSUE", "HACK", "XXX", "WARN", "WARNING",
+        "PERF", "OPTIMIZE", "PERFORMANCE", "NOTE", "INFO", "TEST", "TESTING", "PASSED", "FAILED"
+      ],
+      "description": "The words listed, where one is followed by `:` or `(name):`. Each is letters, digits and `_`, matched as a whole word, case included.",
+      "x-scope": "project"
+    },
+    "exclude": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [
+        ".git", ".hg", ".jj", ".svn", ".venv", ".worktrees", "node_modules", "target",
+        "*.min.js", "*.map", "*.lock"
+      ],
+      "description": "Globs of the files and folders left out. One with no `/` matches a name at any depth; one with a `/` matches a path from the project's folder. `*` and `?` match within a name, `**` any folders.",
+      "x-scope": "project"
+    }
+  }
+}
