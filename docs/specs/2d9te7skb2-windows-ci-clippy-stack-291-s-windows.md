@@ -34,3 +34,9 @@ Gate each item with the same `cfg` as its callers, or move it into the cfg'd blo
 ## Scope and evidence
 
 Clippy stops at the first crates that fail (fe-git and fe-workbench lib tests here), so more Windows-only dead code may show once these are gated. If it is in other files, block with the list and the lead widens the scope. Prove it with a draft PR from a `ci/*` branch, as T2327 did, and cite its run id. Locally, `cargo clippy --workspace --all-targets -- -D warnings` stays clean on macOS.
+
+## Implementation notes
+
+- Each item is gated like its callers, which are all Unix-only tests: `cfg(unix)` on fe-git's test `git` helper and on `debug_attach.rs`'s picker helpers, `Sleeper` and imports; `cfg(all(test, unix))` on `CellState::segments`, the `notebook_images` test readers and the process picker's test accessors. `set_ptrace_scope` stays in an ungated `impl`.
+- Only test code was gated: no Windows feature turned out to have a wrongly Unix-only caller.
+- A Windows cross-clippy on macOS (stubbed C toolchain, `--workspace --all-targets --keep-going`) is clean.
