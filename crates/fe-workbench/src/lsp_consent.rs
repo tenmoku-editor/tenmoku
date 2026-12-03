@@ -81,6 +81,7 @@ use fe_lsp::{
     ExitInfo, LaunchCancel, LoginPath, ServerIo, ServerLauncher, ServerProcess, ServerSpec,
 };
 use gpui::{App, AppContext as _, Global, Task};
+use kiln_core::platform::open_for_reading;
 use kiln_l10n::{tr, verbatim};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -627,13 +628,19 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
-/// The SHA-256 of the file at `path`, in hex.
+/// The SHA-256 of the regular file at `path`, in hex: `None` for anything
+/// else, or a file that can't be read. Never waits on a FIFO.
 pub(crate) fn hash_file(path: &Path) -> Option<String> {
     hash_file_or_why(path).ok()
 }
 
 fn hash_file_or_why(path: &Path) -> io::Result<String> {
-    let mut file = fs::File::open(path)?;
+    // Without blocking, and checked once open: a file swapped for a FIFO
+    // since it was looked at isn't waited on.
+    let mut file = open_for_reading(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(verbatim!("not a regular file")));
+    }
     let mut hasher = Sha256::new();
     io::copy(&mut file, &mut hasher)?;
     Ok(format!("{:x}", hasher.finalize()))

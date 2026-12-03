@@ -36,8 +36,9 @@ use crate::{
     debug_consent::{Held, gate, handed_adapters},
     debug_session::{DebugHost, set_debug_host},
     decline_extension_adapter, extension_adapter_specs, extension_adapters,
-    grant_extension_adapter, pending_adapter_consents, set_debug_consent_file,
-    set_extension_adapters,
+    grant_extension_adapter,
+    lsp_consent::{hash_file, package_hash, workspace_tree_hash},
+    pending_adapter_consents, set_debug_consent_file, set_extension_adapters,
     task_commands::TestFiles,
     tests::Disk,
     workbench::toast::Level,
@@ -2543,4 +2544,179 @@ fn jvm_class_path_lists_are_anchored_and_hashed(cx: &mut TestAppContext) {
         ]
     );
     asks_again_when_changed(cx, &adapter, &[&extension.join("a.jar")]);
+}
+
+#[gpui::test]
+fn a_retargeted_link_chain_to_a_file_asks_again(cx: &mut TestAppContext) {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let extension = extension(&dir.path().join("dbg"));
+    executable(&extension.join("bin/extdbg"), "#!/bin/sh\n");
+    // `mods/m.py -> ../current/m.py`, `current` a link to one of two folders
+    // holding the same file, directly or through another link; and a link
+    // to itself beside it.
+    for folder in ["v1", "v2"] {
+        write(&extension.join(folder).join("m.py"), "M = 1\n");
+    }
+    symlink("v1", extension.join("middle")).unwrap();
+    symlink("v1", extension.join("current")).unwrap();
+    fs::create_dir_all(extension.join("mods")).unwrap();
+    symlink("../current/m.py", extension.join("mods/m.py")).unwrap();
+    let relink = |link: &str, target: &str| {
+        fs::remove_file(extension.join(link)).unwrap();
+        symlink(target, extension.join(link)).unwrap();
+    };
+    let adapter = env_adapter(&extension, &[("PYTHONPATH", "mods")]);
+    give(cx, vec![adapter.clone()]);
+    let first = asked(cx, "extdbg");
+    let spec = grant_asked(cx, "extdbg");
+    let root = dir.path();
+    let launcher = Arc::new(FakeLauncher::new(Script::default()));
+    let gated = cx.update(|cx| gate(cx, launcher.clone(), Some(spec.clone())));
+    assert!(gated.launch(&spec, root, &LaunchCancel::new()).is_ok());
+    let key = format!("$PYTHONPATH={}", extension.join("mods").display());
+    for (what, target) in [
+        ("another folder holding an identical file", "v2"),
+        ("the same file through another link", "middle"),
+    ] {
+        relink("current", target);
+        // Seen at once, before anything is given again.
+        assert_eq!(handed(cx), [], "{what}");
+        assert!(
+            gated.launch(&spec, root, &LaunchCancel::new()).is_err(),
+            "{what}"
+        );
+        give(cx, vec![adapter.clone()]);
+        let again = asked(cx, "extdbg");
+        assert_eq!(again.previous.as_ref(), Some(&first.invocation), "{what}");
+        assert_ne!(hash_of(&again, &key), hash_of(&first, &key), "{what}");
+        relink("current", "v1");
+        give(cx, vec![adapter.clone()]);
+        assert_eq!(pending(cx), [], "{what}: back to what was granted");
+        assert!(
+            gated.launch(&spec, root, &LaunchCancel::new()).is_ok(),
+            "{what}"
+        );
+    }
+
+    // A chain that loops ends, and can't be allowed.
+    symlink("loop.py", extension.join("mods/loop.py")).unwrap();
+    give(cx, vec![adapter.clone()]);
+    let looped = asked(cx, "extdbg");
+    assert_ne!(looped.invocation, first.invocation);
+}
+
+#[gpui::test]
+fn a_fifo_named_by_an_adapter_never_blocks(cx: &mut TestAppContext) {
+    // The watcher of what's outside the extension wakes from its own thread.
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let extension = extension(&dir.path().join("dbg"));
+    executable(&extension.join("bin/extdbg"), "#!/bin/sh\n");
+    let fifo = |path: PathBuf| {
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        canonical(&path).to_string_lossy().into_owned()
+    };
+    // In the extension and outside it, none with a writer: opening one to
+    // read it would wait for ever.
+    let ours = fifo(extension.join("bin/pipe"));
+    let theirs = fifo(dir.path().join("pipe"));
+    let flag = format!("--config={theirs}");
+    let cases = [
+        ("our command", running(&extension, &ours, &[], &[])),
+        ("another's command", running(&extension, &theirs, &[], &[])),
+        (
+            "our argument",
+            running(&extension, "bin/extdbg", &["bin/pipe"], &[]),
+        ),
+        (
+            "another's argument",
+            running(&extension, "bin/extdbg", &[&theirs], &[]),
+        ),
+        (
+            "a flag's value",
+            running(&extension, "bin/extdbg", &[&flag], &[]),
+        ),
+        (
+            "a preload",
+            running(&extension, "bin/extdbg", &[], &[("LD_PRELOAD", &theirs)]),
+        ),
+        (
+            "a class path entry",
+            running(&extension, "bin/extdbg", &[], &[("CLASSPATH", &theirs)]),
+        ),
+    ];
+    for (what, adapter) in cases {
+        let fresh = dir.path().join(what).join(DEBUG_CONSENT_FILE);
+        cx.update(|cx| set_debug_consent_file(cx, fresh));
+        give(cx, vec![adapter]);
+        let first = asked(cx, "extdbg");
+        assert!(
+            (first.invocation.script_hashes.values()).any(|hash| hash.starts_with("unverifiable ")),
+            "{what}: {:#?}",
+            first.invocation
+        );
+        let refused = cx
+            .update(|cx| grant_extension_adapter(cx, &first))
+            .expect_err(what);
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData, "{what}");
+        cx.run_until_parked();
+        assert_eq!(handed(cx), [], "{what}");
+    }
+}
+
+#[test]
+fn a_file_swapped_for_a_fifo_during_a_walk_never_blocks() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let walked = dir.path().join("walked");
+    write(&walked.join("m.py"), "M = 1\n");
+    let walked = canonical(&walked);
+    // What takes the file's place, in turn, from beside the folder walked.
+    let (file, pipe) = (dir.path().join("file"), dir.path().join("pipe"));
+    write(&file, "M = 1\n");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        // What each walk opens once it has looked, were it a FIFO by then.
+        assert_eq!(hash_file(&pipe), None);
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = thread::spawn({
+            let stop = stop.clone();
+            let target = walked.join("m.py");
+            let next = dir.path().join("next");
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    for source in [&pipe, &file] {
+                        fs::hard_link(source, &next).unwrap();
+                        fs::rename(&next, &target).unwrap();
+                    }
+                }
+            }
+        });
+        for _ in 0..2_000 {
+            package_hash(&walked);
+            workspace_tree_hash(&walked, "", &|_| true);
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+        done.send(()).unwrap();
+    });
+    // A walk waiting on the FIFO, which nothing writes to, never ends.
+    assert_eq!(finished.recv_timeout(Duration::from_secs(30)), Ok(()));
 }

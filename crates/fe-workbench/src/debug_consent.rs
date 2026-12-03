@@ -16,7 +16,8 @@
 //!   such as `LD_PRELOAD` at colons and spaces, `NODE_OPTIONS` word by word,
 //!   a path list such as `PYTHONPATH` by entry, one reading, [`env_names`],
 //!   serving anchoring, hashing and watching alike; a directory by every
-//!   file under it and every symlinked folder's mapping). A JVM class,
+//!   file under it and every symlinked folder's mapping; each through every
+//!   link on the way to where it ends, a file's too). A JVM class,
 //!   module or library path and Ruby's `-I` and `-r` are read by where they
 //!   stand ([`readings`], one parser for the three too): every class path
 //!   entry is the extension's if relative and hashed wherever it is, a
@@ -76,8 +77,10 @@
 //!   to a user's adapter of the same name doesn't cover them.
 //!
 //! Written beside `lsp_consent.rs` rather than generalising it: the two
-//! share [`Invocation`] (which hashes the named files and flags
-//! interpreters) and [`Decision`], but language servers' gate also tracks
+//! share [`Invocation`] (which flags interpreters), the package's hash and
+//! [`Decision`]. The invocation is built here, not by [`Invocation::of`],
+//! so what an adapter names is only ever read by a reader that doesn't
+//! block on a FIFO ([`file_hash`]). Language servers' gate also tracks
 //! each root's last launch to restart it under a new grant, while a debug
 //! session is started afresh each time, so there's nothing to restart.
 //!
@@ -96,14 +99,14 @@ use fe_dap::{
     AdapterIo, AdapterLauncher, AdapterSpec, AdapterTransport, LaunchCancel,
     registry::{ExtensionCheck, find_program},
 };
-use fe_lsp::{LoginPath, ServerSpec};
+use fe_lsp::LoginPath;
 use gpui::{App, AppContext as _, Global, Task};
 use kiln::core::{
     AppKind, ExtensionSet, Manifest,
     extension::{ExtensionSource, MANIFEST_FILE},
 };
 use kiln_core::{
-    platform::{WriteOptions, create_private_dir, open_for_reading, private, write_atomic},
+    platform::{WriteOptions, create_private_dir, private, write_atomic},
     watch::ConfigWatcher,
 };
 use kiln_l10n::{tr, verbatim};
@@ -111,7 +114,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
-use crate::lsp_consent::{Decision, Invocation, PACKAGE_INCOMPLETE, workspace_tree_hash};
+use crate::lsp_consent::{
+    Decision, Invocation, PACKAGE_INCOMPLETE, hash_file, package_hash, workspace_tree_hash,
+};
 
 /// The consent file's name in the state directory.
 pub const DEBUG_CONSENT_FILE: &str = "extensions-debug-consent.toml";
@@ -1153,6 +1158,20 @@ fn files_under(root: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+/// Whether `path` leads to a FIFO, which a read of would wait on.
+fn is_fifo(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        fs::metadata(path).is_ok_and(|meta| meta.file_type().is_fifo())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Whether `error` says nothing is there.
 fn absent(error: &io::Error) -> bool {
     matches!(
@@ -1440,11 +1459,13 @@ fn chain_text(links: &[(PathBuf, PathBuf)]) -> String {
 /// The hash of each entry under the canonical directory `root` (inside the
 /// canonical extension directory `dir`), with its path under `root`, in one
 /// SHA-256, and the links it went through ([`Links`]): a regular file by its
-/// contents; a symlink, to a folder inside or out, or to nothing, by every
-/// mapping resolving it passes through; and anything that can't be read or
-/// isn't a regular file or folder, [`unverifiable`]. So a file added,
-/// removed, renamed or changed under it is a change, through a symlinked
-/// folder too, and so is any link on the way pointed elsewhere.
+/// contents, and, reached through links, by every mapping resolving it
+/// passes through and the canonical file they end at; a symlink, to a
+/// folder inside or out, or to nothing, by every such mapping too; and
+/// anything that can't be read or isn't a regular file or folder,
+/// [`unverifiable`]. So a file added, removed, renamed or changed under it
+/// is a change, through a symlinked folder too, and so is any link on the
+/// way pointed elsewhere, even at an identical file.
 fn tree_hash_links(root: &Path, dir: &Path) -> (String, Links) {
     let mut hasher = Sha256::new();
     let mut links = Links::new();
@@ -1457,6 +1478,14 @@ fn tree_hash_links(root: &Path, dir: &Path) -> (String, Links) {
                 let hash = file_hash(path);
                 verified &= hash.is_some();
                 hasher.update(hash.unwrap_or_default().as_bytes());
+                let chain = kiln::extensions::symlinks_along(root, &name);
+                if !chain.is_empty() {
+                    hasher.update(b"=> ");
+                    hasher.update(path.as_os_str().as_encoded_bytes());
+                    hasher.update([0]);
+                    hasher.update(chain_text(&chain).as_bytes());
+                    links.extend(chain);
+                }
             }
             TreeFile::Alias(target) | TreeFile::Outside(target) | TreeFile::Dangling(target) => {
                 let chain = kiln::extensions::symlinks_along(root, &name);
@@ -1478,20 +1507,14 @@ fn tree_hash_links(root: &Path, dir: &Path) -> (String, Links) {
 }
 
 /// The SHA-256 of the regular file at `path`, in hex: `None` for anything
-/// else (a FIFO, a socket, a device), which is never read, or a file that
-/// can't be. Opened without blocking and checked once open, so a file
-/// swapped for a FIFO meanwhile isn't waited on either.
+/// else (a FIFO, a socket, a device), which is never opened, or a file that
+/// can't be read. A file swapped for a FIFO meanwhile isn't waited on
+/// either ([`hash_file`]).
 fn file_hash(path: &Path) -> Option<String> {
     if !fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    let mut file = open_for_reading(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher).ok()?;
-    Some(format!("{:x}", hasher.finalize()))
+    hash_file(path)
 }
 
 /// `name`, of the extension in the canonical directory `dir`, by absolute
@@ -1617,11 +1640,12 @@ fn anchored(mut spec: AdapterSpec, dir: &Path) -> AdapterSpec {
     spec
 }
 
-/// What `spec`, of the extension in `dir`, runs, its program found as
-/// `found` ([`Invocation::of`]), with the hash, too, of each directory
-/// inside `dir` that an argument names and of each file or directory
-/// inside `dir` that a name its environment holds names ([`env_names`]),
-/// keyed `$NAME=name`. Reads those files, so call it off the main thread.
+/// What `spec`, of the extension in `dir`, runs: its program as `found`,
+/// else its command as written; its arguments and environment; the hash of
+/// the whole package ([`package_hash`]); and the hash of each file or
+/// directory inside `dir` that its program is, that an argument names, or
+/// that a name its environment holds names ([`env_names`]), keyed
+/// `$NAME=name`. Reads those files, so call it off the main thread.
 fn invocation_of(spec: &AdapterSpec, dir: &Path, found: Option<&Path>) -> Invocation {
     invocation_and_links(spec, dir, found).0
 }
@@ -1641,23 +1665,29 @@ fn links_moved(links: &Links) -> bool {
 
 /// [`invocation_of`], with the [`Links`] it followed. Fails closed: an
 /// input that exists but can't be read or verified (an unreadable file or
-/// folder, a FIFO or other special file) is hashed [`unverifiable`], so the
-/// invocation is never the one granted while it lasts.
+/// folder, a FIFO or other special file; outside the extension, a program
+/// that isn't a regular file, or a FIFO named) is hashed [`unverifiable`],
+/// so the invocation is never the one granted while it lasts. Files are
+/// read only by [`file_hash`], which never waits on one.
 fn invocation_and_links(
     spec: &AdapterSpec,
     dir: &Path,
     found: Option<&Path>,
 ) -> (Invocation, Links) {
-    let mut invocation = Invocation::of(&server_spec(spec), dir, found);
-    // Invocation::of hashes a file it can't read as one constant.
-    for value in invocation.script_hashes.values_mut() {
-        if let Some(path) = value.strip_prefix("unreadable ") {
-            *value = format!("{} {path}", unverifiable());
-        }
-    }
+    let canonical = dunce::canonicalize(dir);
+    let mut invocation = Invocation {
+        command: found.unwrap_or(&spec.command).to_owned(),
+        args: spec.args.clone(),
+        env: spec.env.iter().cloned().collect(),
+        script_hashes: BTreeMap::new(),
+        package_hash: match &canonical {
+            Ok(dir) => package_hash(dir),
+            Err(_) => PACKAGE_INCOMPLETE.to_owned(),
+        },
+    };
     let links = std::cell::RefCell::new(Links::new());
     let chains = std::cell::RefCell::new(BTreeMap::<String, String>::new());
-    let Ok(dir) = dunce::canonicalize(dir) else {
+    let Ok(dir) = canonical else {
         return (invocation, links.into_inner());
     };
     // Every mapping resolving `name` goes through, in the hash and the
@@ -1672,12 +1702,12 @@ fn invocation_and_links(
         }
     };
     follow("command", found.unwrap_or(&spec.command));
-    let hashed = |name: &str| -> Option<String> {
-        let name = without_wildcard(name);
-        follow(name, Path::new(name));
+    // What's at `name` inside the extension; outside it, only a FIFO,
+    // which nothing can read as it was consented to.
+    let read = |name: &str| -> Option<String> {
         let path = dunce::canonicalize(dir.join(name)).ok()?;
         if !path.starts_with(&dir) {
-            return None;
+            return is_fifo(&path).then(|| format!("{} {}", unverifiable(), path.display()));
         }
         let Ok(meta) = fs::metadata(&path) else {
             return Some(format!("{} {}", unverifiable(), path.display()));
@@ -1693,8 +1723,26 @@ fn invocation_and_links(
         };
         Some(format!("{hash} {}", path.display()))
     };
-    // As each argument reads for the program it's given to: over
-    // Invocation::of's, which knows only whole words and `--flag=value`s.
+    let hashed = |name: &str| -> Option<String> {
+        let name = without_wildcard(name);
+        follow(name, Path::new(name));
+        read(name)
+    };
+    // The program, its chain followed above: outside the extension it isn't
+    // read, but what isn't a regular file is no program.
+    let command = invocation.command.clone();
+    if command.is_absolute() {
+        let path = command.to_string_lossy().into_owned();
+        let special = fs::metadata(&command).is_ok_and(|meta| !meta.is_file());
+        let hash = match special {
+            true => Some(format!("{} {path}", unverifiable())),
+            false => read(&path),
+        };
+        if let Some(hash) = hash {
+            invocation.script_hashes.insert(path, hash);
+        }
+    }
+    // As each argument reads for the program it's given to.
     let runtime = runtime_of_command(found.unwrap_or(&spec.command));
     for name in arg_names(&spec.args, runtime) {
         if let Some(hash) = hashed(&name) {
@@ -2488,16 +2536,6 @@ fn evaluation(
         })
         .collect();
     (evaluated, entries)
-}
-
-/// `spec`'s command, arguments and environment as a language server's,
-/// for [`Invocation::of`].
-fn server_spec(spec: &AdapterSpec) -> ServerSpec {
-    ServerSpec {
-        args: spec.args.clone(),
-        env: spec.env.clone(),
-        ..ServerSpec::new(spec.name.clone(), spec.command.clone())
-    }
 }
 
 /// `spec` running `granted`'s command, arguments and environment.
