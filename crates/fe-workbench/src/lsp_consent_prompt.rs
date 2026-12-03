@@ -17,6 +17,10 @@
 //! environment or the files a server runs, is asked about the same way,
 //! worded for the file, and only in a window whose root has that file.
 //!
+//! So is an extension's debug adapter ([`crate::debug_consent`]), after the
+//! servers. One with a part that can't be read can't be allowed, and its
+//! prompt says so and offers only Don't Allow.
+//!
 //! So is a project's task or launch configuration that a start waits on
 //! ([`crate::run_consent`]), in the window that started it, active or not,
 //! ahead of the servers: the user is waiting for it.
@@ -36,40 +40,64 @@ use crate::lsp_consent::project::{
 };
 use crate::run_consent::{self, Question, RunConsent, Runs};
 use crate::{
-    ExtensionConsent, Invocation, PendingConsent, Workbench, decline_extension_server,
-    grant_extension_server, pending_extension_consents,
+    DebugConsent, ExtensionConsent, Invocation, PendingAdapterConsent, PendingConsent, Workbench,
+    debug_consent, decline_extension_adapter, decline_extension_server, grant_extension_adapter,
+    grant_extension_server, pending_adapter_consents, pending_extension_consents,
 };
 
-/// The prompt's buttons, and the indexes of the answers: an answer is
-/// matched by its button's index, never its title.
-fn buttons() -> [SharedString; 2] {
-    [
-        tr!("workbench-extensions-allow"),
-        tr!("workbench-extensions-dont-allow"),
-    ]
+/// The prompt's buttons, each with whether it allows: an answer is matched
+/// by its button's index, never its title. What can't be allowed has no
+/// Allow.
+fn buttons(pending: &Waiting) -> Vec<(bool, SharedString)> {
+    let mut buttons = Vec::new();
+    if pending.can_be_allowed() {
+        buttons.push((true, tr!("workbench-extensions-allow")));
+    }
+    buttons.push((false, tr!("workbench-extensions-dont-allow")));
+    buttons
 }
-const ALLOW: usize = 0;
-const DONT_ALLOW: usize = 1;
 
 /// A server by its extension's canonical directory and its name, or by its
 /// project settings file and its name.
 pub(crate) type ServerKey = (PathBuf, String);
 
-/// What waits for consent: an extension's server, a project file's, or a
-/// start of a project's task or launch configuration.
+/// What a prompt is about, as windows keep from asking twice: an
+/// extension's debug adapter may share its name with one of its servers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum AskKey {
+    /// A server, or a held start by its file and its entry's name.
+    Server(ServerKey),
+    /// A debug adapter by its extension's canonical directory and its name.
+    Adapter(ServerKey),
+}
+
+/// What waits for consent: an extension's server or debug adapter, a
+/// project file's server, or a start of a project's task or launch
+/// configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Waiting {
     Extension(Box<PendingConsent>),
+    Adapter(Box<PendingAdapterConsent>),
     Project(PendingProjectConsent),
     Run(Box<Question>),
 }
 
 impl Waiting {
-    fn key(&self) -> ServerKey {
+    fn key(&self) -> AskKey {
         match self {
-            Self::Extension(pending) => server_key(pending),
-            Self::Project(pending) => pending.key(),
-            Self::Run(question) => question.key(),
+            Self::Extension(pending) => AskKey::Server(server_key(pending)),
+            Self::Adapter(pending) => adapter_key(pending),
+            Self::Project(pending) => AskKey::Server(pending.key()),
+            Self::Run(question) => AskKey::Server(question.key()),
+        }
+    }
+
+    /// Whether the user may allow it: not a debug adapter some of which
+    /// couldn't be read, whose grant would be refused and asked for again.
+    fn can_be_allowed(&self) -> bool {
+        match self {
+            Self::Adapter(pending) => debug_consent::verifiable(&pending.invocation),
+            Self::Extension(_) | Self::Project(_) | Self::Run(_) => true,
         }
     }
 }
@@ -79,15 +107,19 @@ pub(crate) fn server_key(pending: &PendingConsent) -> ServerKey {
     (pending.extension_dir.clone(), pending.server.clone())
 }
 
-/// The servers some window is asking about, and the window.
+fn adapter_key(pending: &PendingAdapterConsent) -> AskKey {
+    AskKey::Adapter((pending.extension_dir.clone(), pending.adapter.clone()))
+}
+
+/// What some window is asking about, and the window.
 #[derive(Default)]
-struct Asking(HashMap<ServerKey, WindowId>);
+struct Asking(HashMap<AskKey, WindowId>);
 
 impl Global for Asking {}
 
 /// A workbench's follow of the pending consents.
 pub(crate) struct ConsentPrompt {
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 impl ConsentPrompt {
@@ -95,10 +127,21 @@ impl ConsentPrompt {
     /// once the workbench exists.
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         let activation = cx.observe_window_activation(window, |workbench, window, cx| {
+            if window.is_window_active() {
+                // Looks again at the links the adapters were worked out
+                // through, so a change to one is asked about. Only here:
+                // the look has them worked out again, which the observer
+                // below hears of before that's done.
+                pending_adapter_consents(cx);
+            }
             let project = workbench.lsp_project_path();
             ask_in(window, cx, Ask::Undecided, project.as_deref());
         });
         let changed = cx.observe_global_in::<ExtensionConsent>(window, |workbench, window, cx| {
+            let project = workbench.lsp_project_path();
+            ask_in(window, cx, Ask::Undecided, project.as_deref());
+        });
+        let adapters = cx.observe_global_in::<DebugConsent>(window, |workbench, window, cx| {
             let project = workbench.lsp_project_path();
             ask_in(window, cx, Ask::Undecided, project.as_deref());
         });
@@ -118,7 +161,7 @@ impl ConsentPrompt {
             ask_in(window, cx, Ask::Undecided, project.as_deref());
         });
         Self {
-            _subscriptions: [activation, changed, project_changed, run_waiting],
+            _subscriptions: [activation, changed, adapters, project_changed, run_waiting],
         }
     }
 }
@@ -126,8 +169,8 @@ impl ConsentPrompt {
 /// Which servers a window asks about, one after another.
 pub(crate) enum Ask {
     /// Each waiting for a first decision: the window's held starts, then,
-    /// while the window is active, the extensions' servers and the window's
-    /// project file's.
+    /// while the window is active, the extensions' servers, their debug
+    /// adapters and the window's project file's servers.
     Undecided,
     /// These, in order, each while it waits, undecided or declined: the
     /// extensions list's, for one extension.
@@ -158,7 +201,7 @@ pub(crate) fn ask_in(
 pub(crate) fn next_to_ask(window: &Window, cx: &mut App, ask: &mut Ask) -> Option<PendingConsent> {
     match next_waiting(window, cx, ask, None)? {
         Waiting::Extension(pending) => Some(*pending),
-        Waiting::Project(_) | Waiting::Run(_) => None,
+        Waiting::Adapter(_) | Waiting::Project(_) | Waiting::Run(_) => None,
     }
 }
 
@@ -190,11 +233,17 @@ fn next_waiting(
     if asking.0.values().any(|window| *window == me) {
         return None;
     }
-    let asked: HashSet<ServerKey> = asking.0.keys().cloned().collect();
+    let asked: HashSet<AskKey> = asking.0.keys().cloned().collect();
+    let servers: HashSet<ServerKey> = (asked.iter())
+        .filter_map(|key| match key {
+            AskKey::Server(key) => Some(key.clone()),
+            AskKey::Adapter(_) => None,
+        })
+        .collect();
     // A held start is this window's own, whether or not it's active; a
     // server is asked about in the active one.
     if matches!(ask, Ask::Undecided) {
-        if let Some(question) = run_consent::waiting(me, &asked, cx) {
+        if let Some(question) = run_consent::waiting(me, &servers, cx) {
             return Some(Waiting::Run(Box::new(question)));
         }
         if !window.is_window_active() {
@@ -202,7 +251,7 @@ fn next_waiting(
         }
     }
     let waiting = pending_extension_consents(cx);
-    let free = |pending: &&PendingConsent| !asked.contains(&server_key(pending));
+    let free = |pending: &&PendingConsent| !servers.contains(&server_key(pending));
     let next = match ask {
         Ask::Undecided => waiting
             .iter()
@@ -217,11 +266,16 @@ fn next_waiting(
     if !matches!(ask, Ask::Undecided) {
         return None;
     }
+    let adapter =
+        debug_consent::undecided_adapter(cx, |pending| !asked.contains(&adapter_key(pending)));
+    if let Some(adapter) = adapter {
+        return Some(Waiting::Adapter(Box::new(adapter)));
+    }
     let project = project?;
     pending_project_consents(cx)
         .into_iter()
         .find(|pending| {
-            pending.file == project && !pending.declined && !asked.contains(&pending.key())
+            pending.file == project && !pending.declined && !servers.contains(&pending.key())
         })
         .map(Waiting::Project)
 }
@@ -241,17 +295,14 @@ fn ask_waiting(
     cx.default_global::<Asking>().0.insert(key.clone(), me);
     let (question, detail) = match &pending {
         Waiting::Extension(pending) => consent_prompt_text(pending),
+        Waiting::Adapter(pending) => adapter_prompt_text(pending),
         Waiting::Project(pending) => project_prompt_text(pending),
         Waiting::Run(question) => run_prompt_text(question),
     };
-    let buttons = buttons();
-    let answer = window.prompt(
-        PromptLevel::Warning,
-        &question,
-        Some(&detail),
-        &buttons.each_ref().map(|button| button.as_ref()),
-        cx,
-    );
+    let buttons = buttons(&pending);
+    let titles: Vec<&str> = buttons.iter().map(|(_, title)| title.as_ref()).collect();
+    let answer = window.prompt(PromptLevel::Warning, &question, Some(&detail), &titles, cx);
+    let allows: Vec<bool> = buttons.iter().map(|(allows, _)| *allows).collect();
     window
         .spawn(cx, async move |cx| {
             let answer = answer.await.ok();
@@ -259,27 +310,19 @@ fn ask_waiting(
             // servers to every window's managers.
             cx.update(|window, cx| {
                 cx.global_mut::<Asking>().0.remove(&key);
-                match (answer, &pending) {
-                    (Some(ALLOW), Waiting::Extension(pending)) => {
-                        grant_extension_server(cx, pending).ok()
-                    }
-                    (Some(DONT_ALLOW), Waiting::Extension(pending)) => {
-                        decline_extension_server(cx, pending).ok()
-                    }
-                    (Some(ALLOW), Waiting::Project(pending)) => {
-                        grant_project_server(cx, pending).ok()
-                    }
-                    (Some(DONT_ALLOW), Waiting::Project(pending)) => {
-                        decline_project_server(cx, pending).ok()
-                    }
-                    (Some(ALLOW), Waiting::Run(question)) => {
-                        run_consent::decide(cx, question, true).ok()
-                    }
-                    (Some(DONT_ALLOW), Waiting::Run(question)) => {
-                        run_consent::decide(cx, question, false).ok()
-                    }
-                    _ => return,
+                let Some(allowed) = answer.and_then(|button| allows.get(button).copied()) else {
+                    return;
                 };
+                match (&pending, allowed) {
+                    (Waiting::Extension(pending), true) => grant_extension_server(cx, pending),
+                    (Waiting::Extension(pending), false) => decline_extension_server(cx, pending),
+                    (Waiting::Adapter(pending), true) => grant_extension_adapter(cx, pending),
+                    (Waiting::Adapter(pending), false) => decline_extension_adapter(cx, pending),
+                    (Waiting::Project(pending), true) => grant_project_server(cx, pending),
+                    (Waiting::Project(pending), false) => decline_project_server(cx, pending),
+                    (Waiting::Run(question), allowed) => run_consent::decide(cx, question, allowed),
+                }
+                .ok();
                 ask_in(window, cx, ask, project.as_deref());
             })
             .ok();
@@ -305,7 +348,80 @@ pub(crate) fn consent_prompt_text(pending: &PendingConsent) -> (String, String) 
     )
     .to_string();
     detail.push_str("\n\n");
-    if let Some(previous) = &pending.previous {
+    let invocation = &pending.invocation;
+    push_invocations(&mut detail, pending.previous.as_ref(), invocation);
+    let scripts = (invocation.script_hashes.values()).filter_map(|hashed| {
+        // "<sha256> <canonical path>"
+        let (hash, path) = hashed.split_once(' ')?;
+        let named = [
+            crate::lsp_consent::DIRECTORY,
+            crate::lsp_consent::UNRESOLVED,
+            crate::lsp_consent::REFUSED,
+        ];
+        let path = path.split_once('\0').map_or(path, |(path, _)| path);
+        (!named.contains(&hash)).then_some(path)
+    });
+    push_scripts(&mut detail, invocation, scripts);
+    detail.push_str("\n\n");
+    detail.push_str(&tr!("workbench-extensions-lsp-consent-footer"));
+    (question.into(), detail)
+}
+
+/// The question and the detail the prompt shows for an extension's debug
+/// adapter, as [`consent_prompt_text`] does for its server.
+pub(crate) fn adapter_prompt_text(pending: &PendingAdapterConsent) -> (String, String) {
+    let name = shown(&pending.extension_name);
+    let invocation = &pending.invocation;
+    let verifiable = debug_consent::verifiable(invocation);
+    let question = match verifiable {
+        true => tr!("workbench-debug-consent-question", name = name),
+        false => tr!("workbench-debug-consent-unverifiable-question", name = name),
+    };
+    let mut detail = tr!(
+        "workbench-debug-consent-header",
+        id = shown(&pending.extension_id),
+        version = pending.extension_version.as_str(),
+        license = shown(&pending.extension_license),
+        dir = shown(&pending.extension_dir.display().to_string()),
+        adapter = shown(&pending.adapter)
+    )
+    .to_string();
+    if !pending.languages.is_empty() {
+        detail.push('\n');
+        detail.push_str(&tr!(
+            "workbench-debug-consent-languages",
+            languages = shown(&pending.languages.join(", "))
+        ));
+    }
+    detail.push_str("\n\n");
+    // A package whose files changed may run the same command line.
+    let same_command = |previous: &Invocation| {
+        previous.command == invocation.command
+            && previous.args == invocation.args
+            && previous.env == invocation.env
+    };
+    let previous = match &pending.previous {
+        Some(previous) if same_command(previous) => {
+            detail.push_str(&tr!("workbench-debug-consent-files-changed"));
+            detail.push('\n');
+            None
+        }
+        previous => previous.as_ref(),
+    };
+    push_invocations(&mut detail, previous, invocation);
+    let scripts = debug_consent::hashed_files(invocation);
+    push_scripts(&mut detail, invocation, scripts);
+    detail.push_str("\n\n");
+    detail.push_str(&match verifiable {
+        true => tr!("workbench-debug-consent-footer"),
+        false => tr!("workbench-debug-consent-unverifiable-footer"),
+    });
+    (question.into(), detail)
+}
+
+/// What `previous`, if anything, ran before, then what `now` runs.
+fn push_invocations(detail: &mut String, previous: Option<&Invocation>, now: &Invocation) {
+    if let Some(previous) = previous {
         detail.push_str(&tr!("workbench-extensions-lsp-consent-changed"));
         detail.push('\n');
         detail.push_str(&invocation_text(previous));
@@ -313,43 +429,57 @@ pub(crate) fn consent_prompt_text(pending: &PendingConsent) -> (String, String) 
         detail.push_str(&tr!("workbench-extensions-lsp-consent-now"));
         detail.push('\n');
     }
-    detail.push_str(&invocation_text(&pending.invocation));
-    let invocation = &pending.invocation;
-    if invocation.runs_arbitrary_code() {
-        let program = invocation.command.file_name().map_or_else(
-            || invocation.command.to_string_lossy(),
-            |name| name.to_string_lossy(),
-        );
+    detail.push_str(&invocation_text(now));
+}
+
+/// The warning for an `invocation` that's an interpreter, and its
+/// `scripts`.
+fn push_scripts<'a>(
+    detail: &mut String,
+    invocation: &Invocation,
+    scripts: impl Iterator<Item = &'a str>,
+) {
+    if !invocation.runs_arbitrary_code() {
+        return;
+    }
+    let program = invocation.command.file_name().map_or_else(
+        || invocation.command.to_string_lossy(),
+        |name| name.to_string_lossy(),
+    );
+    detail.push('\n');
+    detail.push_str(&tr!(
+        "workbench-extensions-lsp-consent-interpreter",
+        program = shown(&program)
+    ));
+    for path in scripts {
         detail.push('\n');
         detail.push_str(&tr!(
-            "workbench-extensions-lsp-consent-interpreter",
-            program = program
+            "workbench-extensions-lsp-consent-script",
+            path = shown(path)
         ));
-        for hashed in invocation.script_hashes.values() {
-            // "<sha256> <canonical path>"
-            if let Some((hash, path)) = hashed.split_once(' ')
-                && hash != crate::lsp_consent::DIRECTORY
-                && hash != crate::lsp_consent::UNRESOLVED
-                && hash != crate::lsp_consent::REFUSED
-            {
-                let path = path.split_once('\0').map_or(path, |(path, _)| path);
-                detail.push('\n');
-                detail.push_str(&tr!("workbench-extensions-lsp-consent-script", path = path));
-            }
-        }
     }
-    detail.push_str("\n\n");
-    detail.push_str(&tr!("workbench-extensions-lsp-consent-footer"));
-    (question.into(), detail)
 }
 
 /// `invocation`'s executable, arguments and environment, a line each.
 fn invocation_text(invocation: &Invocation) -> String {
     let runs = tr!(
         "workbench-extensions-lsp-consent-runs",
-        command = invocation.command.display().to_string()
+        command = shown(&invocation.command.display().to_string())
     );
-    lines_text(runs, &invocation.args, &invocation.env)
+    let (args, env) = shown_lines(&invocation.args, &invocation.env);
+    lines_text(runs, &args, &env)
+}
+
+/// `args` and `env`, each [`shown`].
+fn shown_lines(
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> (Vec<String>, BTreeMap<String, String>) {
+    let args = args.iter().map(|arg| shown(arg)).collect();
+    let env = (env.iter())
+        .map(|(name, value)| (shown(name), shown(value)))
+        .collect();
+    (args, env)
 }
 
 /// The `runs` line, then a line for each argument in `args` and each
@@ -482,7 +612,7 @@ pub(crate) fn run_prompt_text(question: &Question) -> (String, String) {
     (asked.into(), format!("{}\n\n{}", detail, footer))
 }
 
-/// `text` from a project's file as a prompt shows it: no character of it
+/// `text` from a project's file or an extension as a prompt shows it: no character of it
 /// can start a line of its own, or reorder one.
 fn shown(text: &str) -> String {
     let hidden = |c: char| {
@@ -524,12 +654,7 @@ fn runs_text(runs: &Runs) -> String {
     if runs.attach {
         head.push(tr!("workbench-extensions-run-consent-attach"));
     }
-    let args: Vec<String> = runs.args.iter().map(|arg| shown(arg)).collect();
-    let env: BTreeMap<String, String> = runs
-        .env
-        .iter()
-        .map(|(name, value)| (shown(name), shown(value)))
-        .collect();
+    let (args, env) = shown_lines(&runs.args, &runs.env);
     let last = head.pop().unwrap_or_default();
     let mut text: String = head.iter().map(|line| indented(line)).collect();
     text.push_str(&lines_text(last, &args, &env));

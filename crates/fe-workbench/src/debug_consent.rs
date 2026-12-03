@@ -36,7 +36,8 @@
 //!   gets only those granted ([`handed_adapters`]). One with no decision, a
 //!   declined one, or a granted one whose invocation changed, through an
 //!   update or a hot reload, is [pending](pending_adapter_consents) until
-//!   [granted](grant_extension_adapter) or [declined](decline_extension_adapter).
+//!   [granted](grant_extension_adapter) or [declined](decline_extension_adapter),
+//!   which the active window asks the user ([`crate::lsp_consent_prompt`]).
 //!   One no longer given, or given changed, and every grant of a consent
 //!   file replaced, is withdrawn at once, before that work; so is one of an
 //!   extension kiln disables, of a workspace folder whose trust is
@@ -1441,9 +1442,21 @@ fn unverifiable() -> String {
 
 /// Whether everything `invocation` runs could be read: the whole package
 /// and each input it names.
-fn verifiable(invocation: &Invocation) -> bool {
+pub(crate) fn verifiable(invocation: &Invocation) -> bool {
     invocation.package_hash != PACKAGE_INCOMPLETE
         && !(invocation.script_hashes.values()).any(|hash| hash.starts_with(UNVERIFIABLE))
+}
+
+/// The files and folders `invocation` names whose contents were hashed, by
+/// canonical path: not the marks standing for a hash, nor the links along
+/// the way.
+pub(crate) fn hashed_files(invocation: &Invocation) -> impl Iterator<Item = &str> {
+    (invocation.script_hashes.values()).filter_map(|hashed| {
+        let (hash, path) = hashed.split_once(' ')?;
+        // A SHA-256 in hex.
+        let digest = hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
+        digest.then_some(path)
+    })
 }
 
 /// Each symlink resolving `name` from `dir` passes through, with what it
@@ -2085,6 +2098,8 @@ pub fn set_debug_consent_file(cx: &mut App, path: PathBuf) {
     state.file = Some(path);
     state.decided.clear();
     state.entries.clear();
+    // Not asked about before the new file's decisions are read.
+    state.evaluated.clear();
     apply(cx);
     evaluate(cx);
 }
@@ -2190,6 +2205,19 @@ pub fn pending_adapter_consents(cx: &App) -> Vec<PendingAdapterConsent> {
     };
     current_specs(state);
     state.pending.clone()
+}
+
+/// The first adapter waiting for a first decision that `free` takes, as
+/// last worked out: unlike [`pending_adapter_consents`], it doesn't look at
+/// the links again, as what follows [`DebugConsent`] asks for this while
+/// they're being worked out, and looking would begin that again.
+pub(crate) fn undecided_adapter(
+    cx: &App,
+    free: impl Fn(&PendingAdapterConsent) -> bool,
+) -> Option<PendingAdapterConsent> {
+    (cx.try_global::<DebugConsent>()?.pending.iter())
+        .find(|pending| !pending.declined && free(pending))
+        .cloned()
 }
 
 /// The extensions' adapter specs the sessions' registry gets, in extension

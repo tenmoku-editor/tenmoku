@@ -485,3 +485,20 @@ workbench-debug-test-ambiguous = More than one test in this folder could be { $b
 # the extension's they name) changed since the user allowed it.
 workbench-debug-consent-changed-since = { $adapter } changed since you allowed it to start, so it doesn't start until you allow it again.
 workbench-debug-consent-not-granted = { $adapter } comes from an extension, and you haven't allowed it to start.
+
+## An extension's debug adapter's consent prompt (lsp_consent_prompt.rs), with
+## the lines of a language server's (extensions.ftl). $name is the
+## extension's name.
+
+workbench-debug-consent-question = Allow { $name } to run a debug adapter?
+# Some of what the adapter runs can't be read, so the prompt has no Allow.
+workbench-debug-consent-unverifiable-question = { $name } can't be allowed to run a debug adapter
+workbench-debug-consent-header =
+    Extension: { $id } { $version }, licensed { $license }
+    From: { $dir }
+    Debug adapter: { $adapter }
+workbench-debug-consent-languages = Languages: { $languages }
+# Before what it runs: its command, arguments and environment are as they were.
+workbench-debug-consent-files-changed = This extension's files changed since you allowed it.
+workbench-debug-consent-footer = It runs with your permissions, outside any sandbox. Don't Allow keeps it from running and isn't asked again until what it runs changes.
+workbench-debug-consent-unverifiable-footer = Not everything it runs can be read, so it can't be allowed. Don't Allow keeps it from running and isn't asked again until what it runs changes.
