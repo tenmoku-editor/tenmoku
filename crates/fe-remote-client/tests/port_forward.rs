@@ -625,8 +625,10 @@ fn a_connection_still_opening_goes_with(teardown: impl FnOnce(&mut Option<Forwar
         open.op::<ControlOp>(),
         Ok(ControlOp::Open(OpenTarget::Tcp { port: 9, .. }))
     ));
+    // At least one, not exactly one: a stray loopback connection from
+    // elsewhere (another test probing ports) is accepted and held opening too.
     eventually("the connection is opening", || {
-        forwards.as_ref().unwrap().opening(9) == 1
+        forwards.as_ref().unwrap().opening(9) >= 1
     });
 
     teardown(&mut forwards, &conn);
