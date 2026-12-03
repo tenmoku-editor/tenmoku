@@ -108,6 +108,9 @@ mod debug_breakpoints;
 mod debug_commands;
 mod debug_console;
 mod debug_console_refresh;
+// Its adapters are stand-in shell scripts.
+#[cfg(unix)]
+mod debug_consent;
 mod debug_gutter;
 mod debug_hover;
 mod debug_java;

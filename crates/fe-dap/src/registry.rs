@@ -12,7 +12,10 @@
 //!    or a built-in spec of that name each key they set, or an adapter of
 //!    the user's own with a `command`;
 //! 3. specs extensions contribute (D15): one named like a built-in
-//!    replaces it, as an installed codelldb (D14) does;
+//!    replaces it, as an installed codelldb (D14) does. The host hands
+//!    only those the user consented to, with an [`ExtensionCheck`] that
+//!    each is held to as it's resolved, so every start of one runs what
+//!    was granted, by its absolute path, or is [refused](Status::Refused);
 //! 4. the built-in lldb-dap, codelldb, debugpy, delve and java
 //!    ([`builtin`]); java is java-debug inside jdtls, a `Port` adapter
 //!    whose port the host gets from jdtls at each start (D21b).
@@ -95,7 +98,21 @@ pub enum Status {
     NotFound {
         hint: String,
     },
+    /// An extension's adapter that no longer runs what the user consented
+    /// to ([`ExtensionCheck`]), so it isn't to start; `why` says so, in the
+    /// active locale.
+    Refused {
+        why: String,
+    },
 }
+
+/// Holds an extension's adapter to what the user consented to, as it's
+/// resolved: given the spec the extension contributed, as the host handed
+/// it, `Err` with why, in the active locale, if what it runs isn't what was
+/// granted. The user's settings over it are no part of that, and don't
+/// lift it while any of what runs is still the extension's: its
+/// executable, its arguments or its environment.
+pub type ExtensionCheck = Arc<dyn Fn(&AdapterSpec) -> Result<(), String> + Send + Sync>;
 
 /// What a resolution is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,6 +277,9 @@ pub(crate) struct Entry {
     program: Program,
     /// The user's `path`: folders a bare command is looked up in first.
     search: Vec<String>,
+    /// An extension's spec as it was handed, while the user's settings
+    /// leave any of what it runs: held to the [`ExtensionCheck`].
+    contributed: Option<AdapterSpec>,
     /// Whether Rust's LLDB formatters go in its `init_commands`.
     rust_formatters: bool,
     hint: Hint,
@@ -310,6 +330,7 @@ pub struct Registry {
     host: Vec<AdapterSpec>,
     user: BTreeMap<String, DebugAdapterSettings>,
     extension: Vec<AdapterSpec>,
+    check: Option<ExtensionCheck>,
     login: Arc<LoginPath>,
     runner: Arc<dyn Runner>,
     os: HostOs,
@@ -335,6 +356,7 @@ impl Registry {
             host: Vec::new(),
             user: BTreeMap::new(),
             extension: Vec::new(),
+            check: None,
             login,
             runner: Arc::new(SystemRunner::new()),
             os: HostOs::current(),
@@ -383,6 +405,13 @@ impl Registry {
         self.extension = specs;
     }
 
+    /// Holds each extension's spec to `check` as it's resolved: one it
+    /// refuses is listed [refused](Status::Refused). Without one, they're
+    /// used as they are.
+    pub fn set_extension_check(&mut self, check: ExtensionCheck) {
+        self.check = Some(check);
+    }
+
     /// Every adapter's name, in the order of the layers that won them:
     /// the host's, the user's (by name), the extensions', then the
     /// built-ins.
@@ -411,6 +440,18 @@ impl Registry {
         let entries = self.entries();
         let index = position(&entries, name_or_type)?;
         entries.into_iter().nth(index).map(|entry| entry.spec.name)
+    }
+
+    /// Whether the adapter `name`, as [`find`](Self::find) and
+    /// [`default_for`](Self::default_for) resolve it, is an extension's spec
+    /// held to the [`ExtensionCheck`]: then its every launch is to be held
+    /// to the user's consent too, by the host's launcher, as the check is
+    /// only as fresh as the resolution. Not for one the user's settings
+    /// leave nothing of the extension's to run.
+    pub fn held_to_consent(&self, name: &str) -> bool {
+        self.check.is_some()
+            && (self.entries().iter())
+                .any(|entry| entry.spec.name == name && entry.contributed.is_some())
     }
 
     /// The adapter for debugging `language` with no adapter named: the
@@ -501,6 +542,7 @@ impl Registry {
             mut spec,
             program,
             search,
+            contributed,
             rust_formatters,
             hint,
         } = entry;
@@ -540,6 +582,16 @@ impl Registry {
                 status: Status::NotFound { hint },
             };
         };
+        if let (Some(contributed), Some(check)) = (&contributed, &self.check)
+            && let Err(why) = check(contributed)
+        {
+            spec.command = found;
+            return Adapter {
+                source,
+                spec,
+                status: Status::Refused { why },
+            };
+        }
         spec.command = found;
         if rust_formatters && context.language.as_deref() == Some("rust") {
             spec.init_commands.extend(self.rust_init_commands(context));
@@ -555,33 +607,26 @@ impl Registry {
     /// `search`, then on the `PATH` its `env` sets, else the login
     /// shell's, and only a file that may be run.
     fn lookup(&self, spec: &AdapterSpec, search: &[String], root: &Path) -> Option<PathBuf> {
-        let env_path = spec
-            .env
+        if search.is_empty() {
+            return find_program(&self.login, spec, root);
+        }
+        let rest = env_path(spec)
+            .or_else(|| self.login.path().map(ToOwned::to_owned))
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let dirs = search
             .iter()
-            .rev()
-            .find(|(name, _)| name == "PATH")
-            .map(|(_, path)| OsString::from(path));
-        let path = if search.is_empty() {
-            env_path
-        } else {
-            let rest = env_path
-                .or_else(|| self.login.path().map(ToOwned::to_owned))
-                .or_else(|| std::env::var_os("PATH"))
-                .unwrap_or_default();
-            let dirs = search
-                .iter()
-                .map(PathBuf::from)
-                .chain(std::env::split_paths(&rest).collect::<Vec<_>>());
-            match std::env::join_paths(dirs) {
-                Ok(path) => Some(path),
-                Err(err) => {
-                    log::warn!("debug adapter {}'s path is ignored: {err}", spec.name);
-                    Some(rest)
-                }
+            .map(PathBuf::from)
+            .chain(std::env::split_paths(&rest).collect::<Vec<_>>());
+        let path = match std::env::join_paths(dirs) {
+            Ok(path) => path,
+            Err(err) => {
+                log::warn!("debug adapter {}'s path is ignored: {err}", spec.name);
+                rest
             }
         };
         self.login
-            .resolve(&spec.command, path.as_deref(), root)
+            .resolve(&spec.command, Some(&path), root)
             .filter(|program| is_runnable(program))
     }
 
@@ -604,11 +649,41 @@ impl Registry {
     }
 }
 
+/// Whether any of what `spec`, an extension's, runs is left under
+/// `settings`, the user's over it: its executable, its arguments, or a
+/// variable of its environment.
+fn still_contributes(spec: &AdapterSpec, settings: &DebugAdapterSettings) -> bool {
+    let set = |name: &String| (settings.env.as_ref()).is_some_and(|env| env.contains_key(name));
+    settings.command.is_none()
+        || (settings.args.is_none() && !spec.args.is_empty())
+        || (spec.env.iter()).any(|(name, _)| !set(name))
+}
+
+/// The `PATH` `spec`'s `env` sets, the last one winning.
+fn env_path(spec: &AdapterSpec) -> Option<OsString> {
+    spec.env
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, path)| OsString::from(path))
+}
+
+/// The program `spec.command` runs, as the registry finds it for a spec
+/// the user's settings give no `path`: a bare name looked up on the `PATH`
+/// its `env` sets, else `login`'s; a relative one under `cwd`; and only a
+/// file that may be run. Blocking: may run the login shell.
+pub fn find_program(login: &LoginPath, spec: &AdapterSpec, cwd: &Path) -> Option<PathBuf> {
+    login
+        .resolve(&spec.command, env_path(spec).as_deref(), cwd)
+        .filter(|program| is_runnable(program))
+}
+
 impl Entry {
     /// A host's or an extension's spec, used as it is.
     fn from_spec(source: Source, spec: AdapterSpec) -> Self {
         Self {
             source,
+            contributed: (source == Source::Extension).then(|| spec.clone()),
             spec,
             program: Program::Command,
             search: Vec::new(),
@@ -625,6 +700,8 @@ impl Entry {
             return self;
         };
         self.source = Source::User;
+        // Held while any of what runs is still the extension's.
+        self.contributed = (self.contributed).filter(|spec| still_contributes(spec, settings));
         if let Some(command) = &settings.command {
             self.spec.command = command.into();
             self.program = Program::Command;

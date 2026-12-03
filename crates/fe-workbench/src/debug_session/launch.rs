@@ -26,6 +26,7 @@ use fe_lsp::LoginPath;
 use kiln_l10n::{tr, verbatim};
 use serde_json::{Map, Value};
 
+use crate::debug_consent::HandedAdapters;
 use crate::debug_java::{JavaLaunch, joined_args};
 use crate::launch_defs::{
     AdapterRef, Console, Cwd, LaunchConfig, Pid, Program, Request,
@@ -34,7 +35,7 @@ use crate::launch_defs::{
 
 /// The login shell bare adapter commands are looked up on, as language
 /// servers' are: `$SHELL`, else `/bin/sh` (none on Windows).
-fn login_path() -> Arc<LoginPath> {
+pub(crate) fn login_path() -> Arc<LoginPath> {
     static LOGIN: OnceLock<Arc<LoginPath>> = OnceLock::new();
     LOGIN
         .get_or_init(|| {
@@ -59,7 +60,20 @@ pub(crate) fn registry(
     settings: &DebugSettings,
     login: Option<Arc<LoginPath>>,
 ) -> Registry {
+    registry_with(specs, &HandedAdapters::default(), settings, login)
+}
+
+/// As [`registry`], with the extensions' adapters the user granted
+/// (`extension`), each held to its grant as it's resolved.
+pub(crate) fn registry_with(
+    specs: &[AdapterSpec],
+    extension: &HandedAdapters,
+    settings: &DebugSettings,
+    login: Option<Arc<LoginPath>>,
+) -> Registry {
     let mut registry = Registry::new(login.unwrap_or_else(login_path));
+    // Before the settings, which may name them.
+    extension.hand_to(&mut registry);
     registry.set_settings(settings);
     for spec in specs {
         registry.register(spec.clone());
@@ -103,10 +117,26 @@ pub(crate) fn session_options(resolve: Resolve) -> Result<SessionOptions, String
 /// its start (D21b): java-debug's port for its `Port` adapter, and the
 /// launch arguments jdtls resolved, under the configuration's own. Its
 /// `args` and `vmArgs` go as java-debug reads them, one string each.
+#[cfg(test)]
 pub(crate) fn session_options_with(
     resolve: Resolve,
     java: Option<JavaLaunch>,
 ) -> Result<SessionOptions, String> {
+    session_options_from(resolve, &HandedAdapters::default(), java).map(|(options, _)| options)
+}
+
+/// As [`session_options_with`], with the extensions' adapters the user
+/// granted (`extension`): one no longer running what was granted is
+/// refused, in words. With the options, if their adapter is an
+/// extension's held to its grant, that extension's spec as the registry
+/// was handed it (its command, arguments and environment, without the
+/// user's overrides), which the session's launcher holds its every launch
+/// to ([`crate::debug_consent::gate`]).
+pub(crate) fn session_options_from(
+    resolve: Resolve,
+    extension: &HandedAdapters,
+    java: Option<JavaLaunch>,
+) -> Result<(SessionOptions, Option<AdapterSpec>), String> {
     let Resolve {
         config,
         root,
@@ -136,7 +166,7 @@ pub(crate) fn session_options_with(
             })?
         }
     };
-    let registry = registry(&specs, &settings, login);
+    let registry = registry_with(&specs, extension, &settings, login);
     // Project-specific adapter resources (a root `.venv`, the toolchain
     // `rustc` runs in) are the workspace's, wherever the program runs.
     let context = AdapterContext::new(&root);
@@ -171,14 +201,23 @@ pub(crate) fn session_options_with(
         };
         return Err(tr!("workbench-debug-no-adapter-for", language = language).into());
     };
-    if let Status::NotFound { hint } = &adapter.status {
-        return Err(tr!(
-            "workbench-debug-adapter-not-found",
-            adapter = adapter.spec.name.as_str(),
-            hint = hint.as_str()
-        )
-        .into());
+    match &adapter.status {
+        Status::Found => {}
+        Status::NotFound { hint } => {
+            return Err(tr!(
+                "workbench-debug-adapter-not-found",
+                adapter = adapter.spec.name.as_str(),
+                hint = hint.as_str()
+            )
+            .into());
+        }
+        // An extension's, no longer running what the user allowed.
+        Status::Refused { why } => return Err(why.clone()),
     }
+    let consented = (registry.held_to_consent(&adapter.spec.name))
+        .then(|| (extension.specs.iter()).find(|spec| spec.name == adapter.spec.name))
+        .flatten()
+        .cloned();
     let mut spec = adapter.spec;
     // Only the built-in placeholder port: a host spec's is its own.
     if let Some(java) = &java
@@ -270,7 +309,7 @@ pub(crate) fn session_options_with(
         }
     }
 
-    Ok(SessionOptions {
+    let options = SessionOptions {
         adapter: spec,
         cwd,
         request: match attach {
@@ -288,7 +327,8 @@ pub(crate) fn session_options_with(
         expansions: expansions(&config, &values),
         stack_proves_stop: false,
         timeouts: super::timeouts(&settings),
-    })
+    };
+    Ok((options, consented))
 }
 
 /// The built-in Go adapter's name.

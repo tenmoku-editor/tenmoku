@@ -787,3 +787,28 @@ reason = "A release file's name"
 file = "src/grammar_prompt.rs"
 text = "Tenmoku-language-pack.tar.gz"
 reason = "A release file's name"
+
+[[literal]]
+file = "src/debug_consent.rs"
+text = """
+# The debug adapters your extensions contribute that you allowed or
+# refused to start, each with exactly what it runs. Remove an entry to be
+# asked again.
+
+"""
+reason = "The consent file's header: TOML comments in a state file, which must stay comments whatever the locale"
+
+[[literal]]
+file = "src/debug_consent.rs"
+text = "{hash} {}"
+reason = "A file's or folder's hash and path as the consent file records them, compared on each launch"
+
+[[literal]]
+file = "src/debug_consent.rs"
+text = "{} {path}"
+reason = "A hash and path as the consent file records them, compared on each launch"
+
+[[literal]]
+file = "src/debug_consent.rs"
+text = "links {key}"
+reason = "The key under which a name's symlink chain is recorded in the consent file, compared on each launch"

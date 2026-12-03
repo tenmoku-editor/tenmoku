@@ -36,6 +36,7 @@ mod color_literals;
 mod config_problems;
 pub mod coverage;
 pub mod debug_breakpoints;
+mod debug_consent;
 pub mod debug_gutter;
 mod debug_hover;
 pub mod debug_java;
@@ -183,6 +184,12 @@ use fe_command::{
 use fe_keymap::{CatalogError, CommandCatalog};
 use gpui::App;
 
+pub use debug_consent::{
+    DEBUG_ADAPTERS_KIND, DEBUG_CONSENT_FILE, DebugConsent, ExtensionAdapter, PendingAdapterConsent,
+    adapter_files, debug_adapters_kind, decline_extension_adapter, extension_adapter_specs,
+    extension_adapters, grant_extension_adapter, pending_adapter_consents, set_debug_consent_file,
+    set_extension_adapters,
+};
 pub use dock::{Dock, DockPanel};
 pub use extension_install::{InstallError, Installed, install_extension};
 pub use extension_snippets::{

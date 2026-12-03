@@ -184,6 +184,11 @@ pub(crate) fn config(settings: SettingsStore) -> Config {
 /// thread, for files opened after. Their snippets,
 /// `[[contributes.snippets]]` ([`ExtensionSnippet`]), are offered as
 /// completions in every workbench ([`fe_workbench::set_extension_snippets`]).
+/// Their debug adapters, `[contributes.debug_adapters.<name>]`
+/// ([`fe_workbench::debug_adapters_kind`]), go to every debug session's
+/// adapters ([`fe_workbench::set_extension_adapters`]) once the user
+/// consents to each, as language servers do; a change to a file one names
+/// loads them again, so the change is asked about.
 /// A trusted launch root's own extensions come after the user's, with
 /// [`WORKSPACE_KINDS`] only: their servers' consent is keyed by their own
 /// directories, so a grant to a user's server doesn't cover them. Those
@@ -201,6 +206,7 @@ pub(crate) fn with_extensions(config: Config, dir: PathBuf) -> Config {
     let grammars = schemars::schema_for!(Vec<ExtensionGrammar>).to_value();
     let snippets = schemars::schema_for!(Vec<ExtensionSnippet>).to_value();
     let plugin = fe_workbench::plugin_kind();
+    let debug_adapters = fe_workbench::debug_adapters_kind();
     let mut last_good = LastGoodServers::new();
     config
         .extensions(dir, &fe_config::paths::app_id().short, api)
@@ -208,16 +214,26 @@ pub(crate) fn with_extensions(config: Config, dir: PathBuf) -> Config {
         .extension_kind("grammars", grammars)
         .extension_kind("snippets", snippets)
         .extension_kind(plugin.name, plugin.schema)
+        .extension_kind(debug_adapters.name, debug_adapters.schema)
         .workspace_extensions(WORKSPACE_KINDS)
         .extension_files(|manifest| {
             let mut files = grammar_files(manifest);
             files.extend(server_files(manifest));
+            files.extend(fe_workbench::adapter_files(manifest));
+            // Consent to a debug adapter binds the whole package too.
+            if manifest.app.contains_key(fe_workbench::DEBUG_ADAPTERS_KIND) {
+                let (package, dirs) = package_entries(&manifest.dir);
+                files.extend(package);
+                files.extend(dirs);
+            }
             files.extend(plugin_files(manifest));
             files
         })
         .on_extensions(move |set, cx| {
             let servers = extension_servers(set.extensions(), &mut last_good);
             fe_workbench::set_extension_servers(cx, servers);
+            let adapters = fe_workbench::extension_adapters(set);
+            fe_workbench::set_extension_adapters(cx, adapters);
             fe_workbench::set_extension_snippets(cx, extension_snippets(set.extensions()));
             fe_workbench::set_plugin_extensions(cx, set);
             let grammars = extension_grammars(set.extensions());
@@ -266,7 +282,7 @@ impl kiln::platform::config::ConfigSource for DisabledExtensions {
 
 /// The contribution kinds a trusted folder's own extensions may have
 /// (extensions record §3): never themes, keymaps or menus.
-pub(crate) const WORKSPACE_KINDS: [&str; 3] = ["grammars", "lsp", "snippets"];
+pub(crate) const WORKSPACE_KINDS: [&str; 4] = ["debug_adapters", "grammars", "lsp", "snippets"];
 
 /// One of an extension's `[[contributes.grammars]]`: a tree-sitter grammar
 /// compiled to WebAssembly (`tree-sitter build --wasm`) and its queries,

@@ -180,7 +180,8 @@ Two stages.
    trust (§3). kiln owns the package format, discovery,
    validation, hot reload and the contributions kiln understands (themes,
    keymaps, menus); each app owns the kinds that are its own (fastedit: `lsp`,
-   `grammars`, `snippets`), declared to kiln with a JSON schema.
+   `grammars`, `snippets`, `debug_adapters` (§8)), declared to kiln with a JSON
+   schema.
 2. **Stage 2: code plugins**, as WebAssembly components on wasmtime (§7). Not
    built until the user signs off this record and its stage-2 cards.
 
@@ -573,9 +574,51 @@ separate Lua or scripting layer; mlua is not adopted.
   2 decides signing with the registry).
 - Extensions contributing settings, settings defaults, commands (stage 1 keys
   and menus can only name commands that exist), icon themes, localisation,
-  debug adapters, panels or webviews.
+  panels or webviews. *Amended 2026-11-15:* debug adapters are no longer out of
+  scope; they are a stage-1 kind (below).
 - Replacing a built-in language, grammar or language server.
 - Workspace extensions contributing themes, keymaps or menus.
+
+**Debug adapters, a stage-1 kind (amended 2026-11-15).** The debugger record
+(`r1b9dw3g0g-debugger.md` §3 "Extension-contributed adapters") proposed
+`[contributes.debug_adapters.<name>]`, and the user approved it in that
+record's §13, Q1 (2026-11-13): extensions may contribute debug adapters under
+`lsp`'s consent rules. Card D15 built it:
+
+- **The kind.** `[contributes.debug_adapters.<name>]` with `command` (required),
+  `args`, `env`, `transport` (`stdio`, or `tcp` with `${port}` in `args`),
+  `languages` and `types` (the `launch.json` `type`s it answers to). A relative
+  `command` with a `/` is the extension's own program, under its directory. It
+  is a fastedit kind beside `lsp` (`crates/fastedit/src/config.rs`), its schema
+  and reader in `crates/fe-workbench/src/debug_consent.rs`. The API version
+  stays 1.1: an older app ignores the kind with a warning.
+- **Consent, by §1's rules for `lsp` but for the snapshot.** What's consented
+  to is the effective invocation: the resolved absolute executable (found as
+  the debug registry finds it), the argument vector, the environment, the
+  content hash of each file inside the extension's directory they name, and
+  the hash of the whole package (§1); one that can't be read whole can't be
+  granted. Unlike a server (T2024), an adapter runs from the live extension
+  directory, not a snapshot. An interpreter is flagged.
+  Any change asks again; until the user decides, what was granted is what
+  starts, if it still runs as granted. Decisions are kept in their own state
+  file, `extensions-debug-consent.toml`.
+- **Every launch is checked.** The registry holds an extension's adapter to
+  its grant as a start resolves it (fe-dap's `Status::Refused`), and the
+  session's launcher checks each launch, a relaunch too, against the grant as
+  it is then, so it runs the granted executable by its absolute path or is
+  refused. What it names inside the extension's directory is passed by
+  absolute path, and files an environment variable names are hashed too. A
+  user's `[debug.adapters.<name>]` over it releases only what it replaces: it
+  stays held while its executable, its arguments or a variable of its
+  environment is still the extension's.
+- **Workspace extensions** contribute debug adapters only after folder trust
+  (§3), and need consent of their own, keyed by their directory.
+
+D14's install flow (the debugger record §3 "Installing") writes its adapters as
+such user extensions. The prompt and the extensions list's consent row for
+debug adapters are T800 (until it lands none can be allowed, so none starts);
+`debug_consent.rs` gives them pending,
+grant and decline as `lsp_consent.rs` does.
 
 ## 9. Snippets
 

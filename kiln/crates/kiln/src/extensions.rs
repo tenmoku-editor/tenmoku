@@ -137,6 +137,11 @@ enum EntryKind {
 struct Entry {
     path: PathBuf,
     kind: EntryKind,
+    /// Every symlink resolving it passes through, with what each reads
+    /// ([`symlinks_along`]): a folder link on the way, or one inside
+    /// another's target, pointed elsewhere is a change even when nothing
+    /// it leads to is.
+    links: Vec<(PathBuf, PathBuf)>,
     /// For a regular file, or a link to one, inside the extension's
     /// directory: its canonical path, size and time, which
     /// [`hash_files`] reads.
@@ -149,9 +154,58 @@ type Fingerprints = BTreeMap<PathBuf, Vec<Entry>>;
 /// The hash of each listed file's contents, by canonical path.
 type Hashes = BTreeMap<PathBuf, Option<u64>>;
 
+/// The most links resolving one path follows, as the system's own limit
+/// is, so a loop ends.
+const MAX_LINKS: usize = 40;
+
+/// Every symlink resolving `path` (relative to `dir`, or absolute) passes
+/// through, in order, with what each reads: those along `path` itself,
+/// and, as each is followed the way the system follows it, those along
+/// where it leads, links inside a link's target too. Every mapping on the
+/// way counts, not only where the path ends. Stops at [`MAX_LINKS`] links,
+/// or at a link it can't read.
+pub fn symlinks_along(dir: &Path, path: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut links = Vec::new();
+    follow(dir.to_owned(), path, &mut links);
+    links
+}
+
+/// Resolves `path` from the folder `at`, noting each link on the way in
+/// `links`: where it ends, unless it stops early.
+fn follow(mut at: PathBuf, path: &Path, links: &mut Vec<(PathBuf, PathBuf)>) -> Option<PathBuf> {
+    use std::path::Component;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => at.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::Normal(name) => {
+                let next = at.join(name);
+                let is_link =
+                    fs::symlink_metadata(&next).is_ok_and(|meta| meta.file_type().is_symlink());
+                if !is_link {
+                    at = next;
+                    continue;
+                }
+                let target = fs::read_link(&next).ok()?;
+                links.push((next, target.clone()));
+                if links.len() > MAX_LINKS {
+                    return None;
+                }
+                // A relative target is from the link's own folder.
+                at = follow(at, &target, links)?;
+            }
+        }
+    }
+    Some(at)
+}
+
 /// What is at `dir/path`, with no contents read.
 fn entry_of(dir: &Path, root: Option<&Path>, path: PathBuf) -> Entry {
     let full = dir.join(&path);
+    let links = symlinks_along(dir, &path);
     let path = path
         .strip_prefix(dir)
         .map(Path::to_path_buf)
@@ -181,6 +235,7 @@ fn entry_of(dir: &Path, root: Option<&Path>, path: PathBuf) -> Entry {
     Entry {
         path,
         kind,
+        links,
         content,
     }
 }

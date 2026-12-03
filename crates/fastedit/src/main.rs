@@ -1243,6 +1243,10 @@ fn main() {
         // extensions load, so their servers are checked against it.
         if let Some(dir) = fe_config::paths::state_dir() {
             fe_workbench::set_extension_consent_file(cx, dir.join(fe_workbench::CONSENT_FILE));
+            // And their debug adapters only once the user consents, in a
+            // file of their own.
+            let debug_consent = dir.join(fe_workbench::DEBUG_CONSENT_FILE);
+            fe_workbench::set_debug_consent_file(cx, debug_consent);
             // Fetches, pulls and pushes ask for the credentials git can't
             // find through this executable's askpass mode, over a socket in
             // a private directory of each command's here. Not on Windows.

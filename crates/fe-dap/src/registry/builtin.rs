@@ -30,6 +30,7 @@ pub(super) fn entries() -> Vec<Entry> {
         spec,
         program,
         search: Vec::new(),
+        contributed: None,
         rust_formatters: false,
         hint,
     };

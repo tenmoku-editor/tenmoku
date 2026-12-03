@@ -199,6 +199,14 @@ fn debug_host(cx: &App) -> DebugHost {
     cx.try_global::<DebugHost>().cloned().unwrap_or_default()
 }
 
+/// Where the host's bare adapter commands are looked up: the login shell's
+/// `PATH` unless the host says otherwise.
+pub(crate) fn adapter_login(cx: &App) -> Arc<fe_lsp::LoginPath> {
+    (cx.try_global::<DebugHost>()
+        .and_then(|host| host.login.clone()))
+    .unwrap_or_else(launch::login_path)
+}
+
 /// A session's timeouts, from `settings`.
 fn timeouts(settings: &DebugSettings) -> Timeouts {
     Timeouts {
@@ -1184,6 +1192,7 @@ impl Workbench {
         };
         let files = project_files(cx);
         let DebugHost { specs, login, .. } = debug_host(cx);
+        let extension = crate::debug_consent::handed_adapters(cx);
         let settings = (self.debugger(cx))
             .map(|debugger| debugger.read(cx).settings.clone())
             .unwrap_or_default();
@@ -1197,7 +1206,7 @@ impl Workbench {
                 None => Vec::new(),
             };
             let (tasks, _) = task_defs::load(&*files, &root);
-            let registry = launch::registry(&specs, &settings, login);
+            let registry = launch::registry_with(&specs, &extension, &settings, login);
             let project = launch_defs::Project::new(&*files, &root, &registry)
                 .with_tasks(&tasks)
                 .with_active_language(language)
@@ -1624,7 +1633,13 @@ impl Workbench {
         };
         // A java configuration asks jdtls for its main class, classpath and
         // java-debug's port first (D21b).
-        let java = match crate::debug_java::is_java(&config, &host.specs) {
+        // An extension's adapter named java, granted, replaces the
+        // built-in, so isn't started through jdtls; a host's own comes
+        // before it.
+        let extension = crate::debug_consent::handed_adapters(cx);
+        let replaced = extension.names(fe_dap::registry::JAVA)
+            && !(host.specs.iter()).any(|spec| spec.name == fe_dap::registry::JAVA);
+        let java = match crate::debug_java::is_java(&config, &host.specs) && !replaced {
             true => match self.java_start(&root, &config, &values, cx) {
                 Ok(java) => Some(java),
                 Err(why) => {
@@ -1652,7 +1667,7 @@ impl Workbench {
                 Some(java) => Some(java.run().await?),
                 None => None,
             };
-            launch::session_options_with(resolve, java)
+            launch::session_options_from(resolve, &extension, java)
         });
         let attach = match config.request {
             Request::Attach(Some(Pid::Id(pid))) => Some(pid),
@@ -1698,7 +1713,7 @@ impl Workbench {
             debugger.update(cx, |debugger, cx| debugger.give_up(id, cx));
             toast::show(cx, toast);
         };
-        let options = match options {
+        let (options, consented) = match options {
             Ok(options) => options,
             Err(why) => {
                 let message = tr!("workbench-debug-cant-start", name = name.as_str());
@@ -1781,7 +1796,13 @@ impl Workbench {
         let adapter = options.adapter.clone();
         let adapter_name = adapter.name.clone();
         let (events, mut received) = mpsc::unbounded();
-        let launcher = host.launcher(settings);
+        // Every launch of an extension's adapter, a relaunch too, held to
+        // its grant then.
+        let held = consented.map(|contributed| crate::debug_consent::Held {
+            contributed,
+            resolved: adapter.clone(),
+        });
+        let launcher = crate::debug_consent::gate(cx, host.launcher(settings), held);
         let session = Session::start(options, launcher, host.clock.clone(), {
             move |event| {
                 let _ = events.unbounded_send(event);
@@ -2742,7 +2763,8 @@ struct Resolved {
     /// The process it attaches to, if it's an attach.
     attach: Option<u32>,
     root: PathBuf,
-    options: Result<fe_dap::SessionOptions, String>,
+    /// With the extension's spec its adapter is held to, if it's one.
+    options: Result<(fe_dap::SessionOptions, Option<AdapterSpec>), String>,
     host: DebugHost,
     settings: DebugSettings,
 }

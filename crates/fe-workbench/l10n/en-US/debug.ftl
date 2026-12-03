@@ -476,3 +476,12 @@ workbench-debug-test-not-found = Can't find { $binary }'s test { $name } in this
 # More than one place in the folder is the failed test: $name and $binary
 # as above.
 workbench-debug-test-ambiguous = More than one test in this folder could be { $binary }'s { $name }, so it can't be told which to debug
+
+## Extensions' debug adapters (debug_consent.rs, card D15): why a start of
+## one is refused, as the "can't start" toast's detail says. $adapter is
+## the adapter's name.
+
+# What the adapter runs (its program, arguments, environment or a file of
+# the extension's they name) changed since the user allowed it.
+workbench-debug-consent-changed-since = { $adapter } changed since you allowed it to start, so it doesn't start until you allow it again.
+workbench-debug-consent-not-granted = { $adapter } comes from an extension, and you haven't allowed it to start.
