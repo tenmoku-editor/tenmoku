@@ -1,0 +1,17 @@
+id = "tenmoku.grammar_pascal"
+name = "Pascal syntax"
+version = "1.0.0"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "pascal"
+wasm = "tree-sitter-pascal.wasm"
+extensions = ["pas", "pp", "dpr", "dpk", "lpr"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+line_comment = "//"
+block_comment = ["{", "}"]
+earlier_patterns_win = true
