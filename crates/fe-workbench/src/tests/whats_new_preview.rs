@@ -18,7 +18,8 @@ fn the_tab_shows_a_running_preview_and_not_the_next_stable_draft() {
         .collect();
     assert_eq!(
         headings,
-        ["0.3.1-preview.1", "0.3.0"].map(|version| format!("{} {version}", fe_config::APP_NAME))
+        [("0.3.1-preview.1", " (preview)"), ("0.3.0", "")]
+            .map(|(version, label)| format!("{} {version}{label}", fe_config::APP_NAME))
     );
     assert!(markdown.contains("Preview feature."), "{markdown}");
     assert!(!markdown.contains("Draft feature."), "{markdown}");

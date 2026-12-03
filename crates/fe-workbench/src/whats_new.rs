@@ -28,7 +28,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use fe_config::whats_new::parse_release_version;
+use fe_config::whats_new::{ReleaseVersion, parse_release_version};
 use fe_gpui::{ActivePalette, EditorTheme};
 use fe_markdown::LinkTarget;
 use fe_markdown_view::{MarkdownStyle, MarkdownView, MarkdownViewEvent};
@@ -79,28 +79,49 @@ fn release_notes(cx: &App) -> Vec<(String, String)> {
 }
 
 /// The tab's Markdown: each release up to `running`, newest first, under its
-/// `<app> <version>` heading; `running` with no notes gets its heading and
-/// the no-notes line first.
-pub(crate) fn notes_markdown(notes: &[(String, String)], running: &str) -> String {
+/// `<app> <version>` heading (`<app> <version> (preview)` for a preview);
+/// `running` with no notes gets its heading and the no-notes line first. A
+/// running preview with no file of its own shows the notes of the stable
+/// release it leads to, if there is a file for it.
+pub fn notes_markdown(notes: &[(String, String)], running: &str) -> String {
     let limit = parse_release_version(running);
-    let mut shown: Vec<_> = (notes.iter())
-        .filter_map(|(version, text)| Some((parse_release_version(version)?, version, text)))
+    let mut shown: Vec<(ReleaseVersion, &str, &str)> = (notes.iter())
+        .filter_map(|(version, text)| {
+            Some((
+                parse_release_version(version)?,
+                version.as_str(),
+                text.as_str(),
+            ))
+        })
         .filter(|(release, _, _)| limit.is_none_or(|limit| *release <= limit))
         .collect();
     shown.sort_by_key(|shown| std::cmp::Reverse(shown.0));
     let heading = |version: &str| {
-        let text = tr!(
-            "workbench-workbench-whats-new-heading",
-            app = fe_config::APP_NAME,
-            version = version
-        );
+        let key = match parse_release_version(version) {
+            Some(ReleaseVersion { pre: Some(_), .. }) => {
+                "workbench-workbench-whats-new-heading-preview"
+            }
+            _ => "workbench-workbench-whats-new-heading",
+        };
+        let text = tr!(key, app = fe_config::APP_NAME, version = version);
         format!("# {}\n\n", escape(&text))
     };
     let mut markdown = String::new();
     if !shown.iter().any(|(_, version, _)| *version == running) {
         markdown.push_str(&heading(running));
-        let none = tr!("workbench-workbench-whats-new-none");
-        markdown.push_str(&format!("{}\n\n", escape(&none)));
+        let stable = limit.filter(|limit| limit.pre.is_some()).and_then(|limit| {
+            let stable = ReleaseVersion { pre: None, ..limit };
+            notes
+                .iter()
+                .find(|(version, _)| parse_release_version(version) == Some(stable))
+        });
+        match stable {
+            Some((_, text)) => markdown.push_str(&format!("{}\n\n", text.trim())),
+            None => {
+                let none = tr!("workbench-workbench-whats-new-none");
+                markdown.push_str(&format!("{}\n\n", escape(&none)));
+            }
+        }
     }
     for (_, version, text) in shown {
         markdown.push_str(&heading(version));

@@ -64,6 +64,8 @@ workbench-workbench-preview-untitled = Preview Untitled
 workbench-workbench-whats-new-title = What's New
 # $app is the app's name, $version a release's, as 0.2.3.
 workbench-workbench-whats-new-heading = { $app } { $version }
+# The heading of a preview build's notes.
+workbench-workbench-whats-new-heading-preview = { $app } { $version } (preview)
 workbench-workbench-whats-new-none = There are no release notes for this version.
 
 ## Vim commands the workbench runs: vim's own messages, in nvim's English,
