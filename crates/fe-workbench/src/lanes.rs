@@ -56,11 +56,11 @@ use std::{
 
 use fe_buffer::{BufferId, BufferSnapshot, HunkStatus, Origin, ProposedChange};
 use fe_editor::{
-    BufferSet, Changeset, Counts, EditorModel, FileEntry,
+    BufferSet, Changeset, ChangesetError, Counts, DetachedHunks, EditorModel, FileEntry,
     lane::{Backing, Hunks, Lane, LaneCounts, LaneEvent, LaneId, LaneKind, LaneState, Lanes},
 };
 use fe_gpui::{EditorView, ProposalEvent};
-use gpui::{AnyWindowHandle, Context, Entity, EntityId, Focusable as _, Subscription, Window};
+use gpui::{AnyWindowHandle, App, Context, Entity, EntityId, Focusable as _, Subscription, Window};
 use kiln_l10n::tr;
 
 use crate::{
@@ -69,6 +69,7 @@ use crate::{
     ai_changes_buffers::{Made, with_editors},
     ai_changes_panel::{AiChanges, Returned},
     dock::DockOp,
+    lane_buffers::SharedLaneBuffers,
     lane_record::{
         Claim, ClaimFor, FileNow, LaneOwners, LanePatch, LaneRecord, Loaded, OwnedBy, OwnerGuard,
         PatchChange, PatchFile, RecordError, RecordToken, RecordWorker, Refused, Take, Taken,
@@ -92,6 +93,10 @@ struct Loose {
     /// The file it's for; `None` for an untitled buffer.
     path: Option<PathBuf>,
     proposal: Rc<RefCell<ProposedChange>>,
+    /// Its undecided hunks, with its buffer's text as base, once the last
+    /// editor of the buffer closed (`lane_buffers.rs`): the proposal is
+    /// made again from them on the file's next buffer.
+    detached: Option<DetachedHunks>,
     /// The buffer's text and the proposal over it, as last counted with the
     /// buffer open: what Review makes the proposal again from once no
     /// editor holds the buffer.
@@ -296,8 +301,12 @@ fn same_lane(a: &Lane, b: &Lane) -> bool {
 pub(crate) struct LaneStore {
     lanes: Lanes,
     work: BTreeMap<LaneId, LaneWork>,
-    /// The open editors whose proposal events count the lanes again.
-    followed: HashMap<EntityId, Subscription>,
+    /// The one buffer of each file the lanes use (`lane_buffers.rs`).
+    buffers: SharedLaneBuffers,
+    /// The open editors whose proposal events count the lanes again, and
+    /// the diff views' working sides whose edits do (a tab's are the
+    /// workbench's to follow).
+    followed: HashMap<EntityId, Vec<Subscription>>,
     /// To the pane reading a file Review is opening.
     opening: Option<Subscription>,
     /// Whose the root's lanes are.
@@ -317,6 +326,10 @@ pub(crate) struct LaneStore {
     /// A chat replaced stays until nothing of it is left to decide, settle
     /// or show.
     chats: Vec<Rc<RefCell<ChatProposals>>>,
+    /// The API chats' proposals not handed in yet whose file's last editor
+    /// closed, with their file's key and their hunks then: made again on
+    /// the file's next buffer, as a lane's made outside a turn are.
+    chat_detached: Vec<(Rc<RefCell<ProposedChange>>, PathBuf, DetachedHunks)>,
 }
 
 /// A root left with its lock and record not yet answered: its claim, and
@@ -431,6 +444,7 @@ impl LaneStore {
         Self {
             lanes,
             work: BTreeMap::new(),
+            buffers: SharedLaneBuffers::default(),
             followed: HashMap::new(),
             opening: None,
             owner: Ownership::Unclaimed,
@@ -439,6 +453,7 @@ impl LaneStore {
             loads: 0,
             departing: Vec::new(),
             chats: Vec::new(),
+            chat_detached: Vec::new(),
         }
     }
 
@@ -643,6 +658,7 @@ impl LaneStore {
             path,
             proposal,
             saved: None,
+            detached: None,
         });
     }
 
@@ -837,11 +853,13 @@ impl LaneStore {
             }
             if leaving {
                 // Its requests' numbers go on, so a reply for the old root
-                // is never taken for one for the new.
-                let (window, loads) = (self.window, self.loads);
+                // is never taken for one for the new. The buffers stay, for
+                // the changesets lent them; nothing needs them now.
+                let (window, loads, buffers) = (self.window, self.loads, self.buffers.clone());
                 let departing = std::mem::take(&mut self.departing);
                 *self = Self::new();
-                (self.window, self.loads, self.departing) = (window, loads, departing);
+                (self.window, self.loads, self.departing, self.buffers) =
+                    (window, loads, departing, buffers);
             }
             let root = root?;
             match owners.claim(&root, self.window) {
@@ -1218,10 +1236,448 @@ impl LaneStore {
         self.chats.last().cloned()
     }
 
-    /// Lane `id`'s work restored from the record that no buffer holds yet.
-    #[allow(dead_code)] // One buffer per path (card 8) restores it onto buffers.
+    /// Lane `id`'s work no buffer holds now: restored from the record, or
+    /// detached as its file's last editor closed.
+    #[cfg_attr(not(test), allow(dead_code))] // The Changes panel (card 12) lists it.
     pub(crate) fn detached(&self, id: LaneId) -> &[PatchFile] {
         self.work.get(&id).map_or(&[], |work| &work.detached)
+    }
+}
+
+/// The lanes' buffers (`lane_buffers.rs`).
+impl LaneStore {
+    /// The one buffer of each file the lanes use.
+    pub(crate) fn buffers(&self) -> &SharedLaneBuffers {
+        &self.buffers
+    }
+
+    /// The buffers the lanes' work is on: their kept turns' files, their
+    /// proposals made outside a turn, and the API chats' own (not handed
+    /// in, or in a review given back).
+    pub(crate) fn referenced(&self) -> HashSet<BufferId> {
+        let mut referenced = HashSet::new();
+        for work in self.work.values() {
+            for turn in &work.turns {
+                referenced.extend(turn.changeset.buffers());
+            }
+            let at_hand = work.loose.iter().filter(|loose| loose.detached.is_none());
+            referenced.extend(at_hand.map(|loose| loose.buffer));
+        }
+        referenced.extend(self.chat_proposals_at_hand().map(|(buffer, _)| buffer));
+        referenced
+    }
+
+    /// The API chats' proposals on a buffer at hand ([`Self::referenced`]),
+    /// with their buffers.
+    fn chat_proposals_at_hand(
+        &self,
+    ) -> impl Iterator<Item = (BufferId, Rc<RefCell<ProposedChange>>)> + '_ {
+        (self.chats.iter()).flat_map(move |chat| {
+            let mut chat = chat.borrow_mut();
+            let unhanded = (chat.unhanded().into_iter())
+                .filter(|(_, proposal)| !self.chat_detached_holds(proposal))
+                .map(|(_, proposal)| {
+                    let buffer = proposal.borrow().buffer();
+                    (buffer, proposal)
+                });
+            let returned: Vec<_> = (chat.returned_mut())
+                .flat_map(|changeset| {
+                    (changeset.proposals())
+                        .map(|(_, buffer, proposal)| (buffer, proposal.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            unhanded.chain(returned).collect::<Vec<_>>()
+        })
+    }
+
+    /// The API chats' hunks detached as their file's last editor closed, as
+    /// the record keeps them: their undecided hunks, of proposals not
+    /// handed in and of reviews given back.
+    fn chat_detached_files(&self) -> Vec<PatchFile> {
+        let unhanded = (self.chat_detached.iter()).map(|(_, key, detached)| {
+            (
+                key.clone(),
+                PatchChange::from_hunks(detached.base(), detached.hunks()),
+            )
+        });
+        let returned: Vec<(PathBuf, Option<PatchChange>)> = (self.chats.iter())
+            .flat_map(|chat| {
+                let mut chat = chat.borrow_mut();
+                (chat.returned_mut())
+                    .flat_map(|changeset| {
+                        (changeset.detached())
+                            .map(|(path, base, hunks)| {
+                                (path.to_owned(), PatchChange::from_hunks(base, hunks))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        (unhanded.chain(returned))
+            .filter_map(|(path, change)| {
+                Some(PatchFile {
+                    path,
+                    change: change?,
+                })
+            })
+            .collect()
+    }
+
+    /// Takes the API chats' detached proposals handed in since they were
+    /// detached: `shown`, the changeset the panel shows, or a review given
+    /// back, takes each it holds ([`Changeset::adopt_detached`]), to make
+    /// it again as the file comes back; one none holds is let go.
+    pub(crate) fn hand_over_chat_detached(&mut self, mut shown: Option<&mut Changeset>) {
+        let unhanded: Vec<Rc<RefCell<ProposedChange>>> = (self.chats.iter())
+            .flat_map(|chat| chat.borrow().unhanded())
+            .map(|(_, proposal)| proposal)
+            .collect();
+        let handed: Vec<_> = (self.chat_detached)
+            .extract_if(.., |(proposal, ..)| {
+                !unhanded.iter().any(|held| Rc::ptr_eq(held, proposal))
+            })
+            .collect();
+        for (proposal, _, detached) in handed {
+            if (shown.as_deref_mut())
+                .is_some_and(|shown| shown.adopt_detached(&proposal, detached.clone()))
+            {
+                continue;
+            }
+            for chat in &self.chats {
+                let mut chat = chat.borrow_mut();
+                if (chat.returned_mut())
+                    .any(|kept| kept.adopt_detached(&proposal, detached.clone()))
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The new files the lanes propose still pending: kept turns', and the
+    /// API chats' own.
+    pub(crate) fn pending_new_files(&self) -> Vec<PathBuf> {
+        let turns = (self.work.values())
+            .flat_map(|work| &work.turns)
+            .flat_map(|turn| turn.changeset.pending_new_files().map(Path::to_owned));
+        let chats = (self.chats.iter()).flat_map(|chat| chat.borrow_mut().pending_new_files());
+        turns.chain(chats).collect()
+    }
+
+    /// Whether `proposal` is an API chat's not handed in yet.
+    fn chat_unhanded(&self, proposal: &Rc<RefCell<ProposedChange>>) -> bool {
+        (self.chats.iter()).any(|chat| {
+            (chat.borrow().unhanded().iter()).any(|(_, held)| Rc::ptr_eq(held, proposal))
+        })
+    }
+
+    /// Whether `proposal`, the API chat's, is detached ([`LaneStore::chat_detached`]).
+    fn chat_detached_holds(&self, proposal: &Rc<RefCell<ProposedChange>>) -> bool {
+        (self.chat_detached.iter()).any(|(held, ..)| Rc::ptr_eq(held, proposal))
+    }
+
+    /// Every lane's proposals on `buffer`: made outside a turn, in the
+    /// turns the panel doesn't show (the shown one's are the panel's), and
+    /// in the API chats' reviews given back.
+    pub(crate) fn proposals_on(&self, buffer: BufferId) -> Vec<Rc<RefCell<ProposedChange>>> {
+        let loose = (self.work.values())
+            .flat_map(|work| &work.loose)
+            .filter(|loose| loose.buffer == buffer && loose.detached.is_none())
+            .map(|loose| loose.proposal.clone());
+        let turns = (self.work.values())
+            .flat_map(|work| &work.turns)
+            .flat_map(|turn| turn.changeset.proposals())
+            .filter(|(_, on, _)| *on == buffer)
+            .map(|(_, _, proposal)| proposal.clone());
+        // Not the chat's proposals not handed in yet: until a changeset
+        // takes one, which keeps the checkpoint of its accepts, nothing
+        // decides it (`agent_tools.rs`).
+        let chats = (self.chat_proposals_at_hand())
+            .filter(|(on, proposal)| *on == buffer && !self.chat_unhanded(proposal))
+            .map(|(_, proposal)| proposal);
+        loose.chain(turns).chain(chats).collect()
+    }
+
+    /// Lane `id`'s proposals made outside a turn on a buffer at hand, with
+    /// their buffers.
+    pub(crate) fn loose_of(&self, id: LaneId) -> Vec<(BufferId, Rc<RefCell<ProposedChange>>)> {
+        (self.work.get(&id).into_iter())
+            .flat_map(|work| &work.loose)
+            .filter(|loose| loose.detached.is_none())
+            .map(|loose| (loose.buffer, loose.proposal.clone()))
+            .collect()
+    }
+
+    /// Each lane's detached hunks, by the file they're of: restored from
+    /// the record, and detached as their file's last editor closed, made
+    /// outside a turn, in a turn the panel doesn't show, or by an API chat.
+    fn detached_hunks(&self) -> Vec<PathBuf> {
+        let saved = (self.work.values())
+            .flat_map(|work| &work.detached)
+            .filter(|file| matches!(file.change, PatchChange::Hunks { .. }))
+            .map(|file| file.path.clone());
+        let closed = (self.work.values())
+            .flat_map(|work| &work.loose)
+            .filter(|loose| loose.detached.is_some())
+            .filter_map(|loose| loose.path.clone());
+        let turns = (self.work.values())
+            .flat_map(|work| &work.turns)
+            .flat_map(|turn| turn.changeset.detached())
+            .map(|(path, ..)| path.to_owned());
+        let chats = (self.chat_detached.iter()).map(|(_, key, _)| key.clone());
+        let returned = (self.chats.iter()).flat_map(|chat| {
+            let mut chat = chat.borrow_mut();
+            (chat.returned_mut())
+                .flat_map(|changeset| {
+                    (changeset.detached())
+                        .map(|(path, ..)| path.to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
+        (saved
+            .chain(closed)
+            .chain(turns)
+            .chain(chats)
+            .chain(returned))
+        .collect()
+    }
+
+    /// The keys ([`crate::lane_buffers::key`]) of the files any lane has
+    /// detached hunks of, which a buffer of the file takes back.
+    pub(crate) fn detached_keys(&self) -> HashSet<PathBuf> {
+        (self.detached_hunks().iter())
+            .map(|path| crate::lane_buffers::key(path))
+            .collect()
+    }
+
+    /// Whether any lane has detached hunks.
+    pub(crate) fn has_detached_hunks(&self) -> bool {
+        !self.detached_hunks().is_empty()
+    }
+
+    /// The file `buffer` is now, `path` (whose key is `key`), its editor
+    /// having renamed it or saved it as another: the proposals on it, made
+    /// outside a turn or in a kept turn, are that file's from now on.
+    pub(crate) fn rename_buffer(&mut self, buffer: BufferId, key: &Path, path: &Path) {
+        for work in self.work.values_mut() {
+            let on = (work.loose.iter_mut())
+                .filter(|loose| loose.buffer == buffer && loose.detached.is_none());
+            for loose in on {
+                loose.path = Some(key.to_owned());
+            }
+            for turn in &mut work.turns {
+                turn.changeset.rename_buffer(buffer, path);
+            }
+        }
+        for chat in &self.chats {
+            chat.borrow_mut().rename_buffer(buffer, key, path);
+        }
+    }
+
+    /// Detaches every lane's undecided hunks on `buffer`, the file `key`'s,
+    /// whose last editor closed, `snapshot` (the buffer's text as it went)
+    /// as their base: those made outside a turn kept with their proposal,
+    /// those of a turn the panel doesn't show with the turn. A proposal
+    /// with none undecided leaves as it is counted.
+    pub(crate) fn detach_buffer(
+        &mut self,
+        buffer: BufferId,
+        key: &Path,
+        snapshot: &BufferSnapshot,
+    ) {
+        for work in self.work.values_mut() {
+            let on = (work.loose.iter_mut())
+                .filter(|loose| loose.buffer == buffer && loose.detached.is_none());
+            for loose in on {
+                loose.detached = DetachedHunks::of(&loose.proposal.borrow(), snapshot)
+                    .filter(DetachedHunks::undecided);
+                loose.path = Some(key.to_owned());
+            }
+            for turn in &mut work.turns {
+                turn.changeset.detach(buffer, snapshot);
+            }
+        }
+        for chat in &self.chats {
+            let mut chat = chat.borrow_mut();
+            for (_, proposal) in chat.unhanded() {
+                if proposal.borrow().buffer() != buffer {
+                    continue;
+                }
+                let detached = DetachedHunks::of(&proposal.borrow(), snapshot)
+                    .filter(DetachedHunks::undecided);
+                if let Some(detached) = detached {
+                    (self.chat_detached).retain(|(held, ..)| !Rc::ptr_eq(held, &proposal));
+                    (self.chat_detached).push((proposal, key.to_owned(), detached));
+                }
+            }
+            for changeset in chat.returned_mut() {
+                changeset.detach(buffer, snapshot);
+            }
+        }
+    }
+
+    /// Makes every kept turn's files detached of the file `key` again on
+    /// `buffer` ([`restore_turn`], through `editors` and the lanes'
+    /// buffers), and the API chats' reviews given back's. Before
+    /// [`LaneStore::restore_detached`], as the turn the panel shows is.
+    pub(crate) fn restore_detached_turns(
+        &mut self,
+        key: &Path,
+        buffer: BufferId,
+        editors: &[Entity<EditorView>],
+        cx: &mut App,
+    ) {
+        for work in self.work.values_mut() {
+            for turn in &mut work.turns {
+                restore_turn(turn, key, buffer, editors, cx);
+            }
+        }
+        let mut made = Made::lending(self.buffers.clone());
+        for chat in &self.chats {
+            let mut chat = chat.borrow_mut();
+            for changeset in chat.returned_mut() {
+                let paths: Vec<PathBuf> = (changeset.detached())
+                    .filter(|(path, ..)| same_file(path, key, key))
+                    .map(|(path, ..)| path.to_owned())
+                    .collect();
+                if paths.is_empty() {
+                    continue;
+                }
+                with_editors(editors, &mut made, cx, |set| {
+                    for path in &paths {
+                        follow_turn_file(changeset, set, path, buffer).ok();
+                    }
+                });
+            }
+        }
+    }
+
+    /// Restores every lane's detached hunks of the file `key` made outside
+    /// a turn onto `buffer`, as `snapshot` has it now, by the placement
+    /// rule ([`PatchChange::restore`]), hunks that can't be placed stale:
+    /// a proposal detached as its editor closed is made again in place, so
+    /// whoever holds it follows; one restored from the record becomes a
+    /// proposal made outside a turn. The turns' come back first
+    /// ([`LaneStore::restore_detached_turns`]).
+    pub(crate) fn restore_detached(
+        &mut self,
+        key: &Path,
+        buffer: BufferId,
+        snapshot: &BufferSnapshot,
+    ) {
+        // The API chats' not handed in, as a lane's made outside a turn;
+        // one the chat has let go of since stays let go.
+        let chats = &self.chats;
+        let live = |proposal: &Rc<RefCell<ProposedChange>>| {
+            (chats.iter()).any(|chat| {
+                (chat.borrow().unhanded().iter()).any(|(_, held)| Rc::ptr_eq(held, proposal))
+            })
+        };
+        let chat_files: Vec<_> = (self.chat_detached)
+            .extract_if(.., |(proposal, path, _)| {
+                !live(proposal) || same_file(path, key, key)
+            })
+            .collect();
+        for (proposal, path, detached) in chat_files {
+            if same_file(&path, key, key) && live(&proposal) {
+                let origin = proposal.borrow().origin().clone();
+                *proposal.borrow_mut() = detached.restore(snapshot, origin);
+            }
+        }
+        for (id, work) in &mut self.work {
+            for loose in &mut work.loose {
+                let of_file = (loose.path.as_deref()).is_some_and(|path| same_file(path, key, key));
+                let Some(detached) = loose.detached.take_if(|_| of_file) else {
+                    continue;
+                };
+                // Its accepts too, so what it wrote stays its lane's.
+                let origin = loose.proposal.borrow().origin().clone();
+                *loose.proposal.borrow_mut() = detached.restore(snapshot, origin);
+                loose.buffer = buffer;
+            }
+            let Some(lane) = self.lanes.get(*id) else {
+                continue;
+            };
+            let origin = Origin::Ai {
+                agent: lane.agent.clone(),
+                session: lane.sessions.first().cloned().unwrap_or_default(),
+            };
+            let files: Vec<PatchFile> = (work.detached)
+                .extract_if(.., |file| {
+                    matches!(file.change, PatchChange::Hunks { .. })
+                        && same_file(&file.path, key, key)
+                })
+                .collect();
+            for file in files {
+                let Some(proposal) = file.change.restore(snapshot, origin.clone()) else {
+                    continue;
+                };
+                work.loose.push(Loose {
+                    buffer,
+                    path: Some(key.to_owned()),
+                    proposal: Rc::new(RefCell::new(proposal)),
+                    detached: None,
+                    saved: None,
+                });
+            }
+        }
+    }
+}
+
+/// Whether `saved`, a detached file's path, is the file at `path`, whose key
+/// is `key`: the same path, or the same key, by whatever name (a symlink's
+/// may differ from its target's).
+fn same_file(saved: &Path, path: &Path, key: &Path) -> bool {
+    saved == path || saved == key || crate::lane_buffers::key(saved) == key
+}
+
+/// Makes each of `turn`'s files detached of the file `key` again on
+/// `buffer` ([`follow_turn_file`]), through `editors` and the lanes'
+/// buffers.
+pub(crate) fn restore_turn(
+    turn: &mut AiChanges,
+    key: &Path,
+    buffer: BufferId,
+    editors: &[Entity<EditorView>],
+    cx: &mut App,
+) {
+    let paths: Vec<PathBuf> = (turn.changeset.detached())
+        .filter(|(path, ..)| same_file(path, key, key))
+        .map(|(path, ..)| path.to_owned())
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    let changeset = &mut turn.changeset;
+    with_editors(editors, &mut turn.made, cx, |set| {
+        for path in &paths {
+            follow_turn_file(changeset, set, path, buffer).ok();
+        }
+    });
+}
+
+/// Follows `path` of `changeset` to `buffer`, a new buffer of the file
+/// whose previous one is gone: if its hunks were detached as the old
+/// buffer's last editor closed, they are made again as detached, placed on
+/// the buffer's text by the placement rule, so hunks over edits discarded
+/// come back stale ([`Changeset::reattach`]); else [`Changeset::rebind`]
+/// follows them if they stand where they stood.
+///
+/// # Errors
+/// [`Changeset::reattach`]'s or [`Changeset::rebind`]'s.
+pub(crate) fn follow_turn_file(
+    changeset: &mut Changeset,
+    set: &mut impl BufferSet,
+    path: &Path,
+    buffer: BufferId,
+) -> Result<(), ChangesetError> {
+    if changeset.detached().any(|(known, ..)| known == path) {
+        changeset.reattach(set, path, buffer)
+    } else {
+        changeset.rebind(set, path, buffer)
     }
 }
 
@@ -1241,6 +1697,7 @@ impl LaneStore {
         let mut turn = AiChanges::new(changeset);
         turn.lane = Some(id);
         turn.returned = returned;
+        turn.made.lanes = Some(workbench.lanes.read(cx).buffers.clone());
         if id != chat_lane() {
             workbench
                 .lanes
@@ -1288,7 +1745,7 @@ impl Workbench {
     /// settled first, so what it wrote stays its lane's. The shown turn
     /// is the caller's to take off the panel.
     pub(crate) fn drop_lane_turn(&mut self, turn_id: &str, cx: &mut Context<Self>) {
-        let editors = self.open_editors(cx);
+        let editors = self.file_editors(cx);
         let shown = (self.ai_changes.as_mut())
             .filter(|state| state.changeset.turn_id() == turn_id)
             .and_then(|state| {
@@ -1349,7 +1806,7 @@ impl Workbench {
     /// the lane is counted again. Returns how many hunks are still
     /// undecided after it: none, unless a rejection failed.
     pub(crate) fn reject_lane_work(&mut self, id: LaneId, cx: &mut Context<Self>) -> usize {
-        let editors = self.open_editors(cx);
+        let editors = self.file_editors(cx);
         let remaining = self.lanes.update(cx, |store, cx| {
             let Some(work) = store.work.get_mut(&id) else {
                 return 0;
@@ -1362,6 +1819,7 @@ impl Workbench {
                     let _ = turn.changeset.reject_all(set);
                     turn.changeset.files(set)
                 });
+                turn.changeset.forget_detached();
                 for entry in &entries {
                     match turn.changeset.proposal(&entry.path) {
                         Some((_, proposal)) => {
@@ -1374,10 +1832,11 @@ impl Workbench {
                     }
                 }
             }
-            for loose in &work.loose {
+            for loose in &mut work.loose {
                 let mut proposal = loose.proposal.borrow_mut();
                 proposal.reject_undecided();
                 remaining += undecided(&proposal);
+                loose.detached = None;
             }
             remaining
         });
@@ -1395,9 +1854,10 @@ impl Workbench {
     ///
     /// - hunks in a file go to its editor, brought forward and focused, the
     ///   caret on the first undecided one. A file whose tab was closed is
-    ///   opened again and its hunks followed there; a turn's must find its
-    ///   text as it left it ([`Changeset::rebind`]), a loose proposal's are
-    ///   placed as a saved hunk is, stale where they can't be. An untitled
+    ///   opened again and its hunks followed there; a turn's as
+    ///   [`follow_turn_file`] follows them, a loose proposal's placed as a
+    ///   saved hunk is, stale where they can't be (its hunks detached as
+    ///   the file closed, if they were). An untitled
     ///   buffer's come back in a new one holding its text.
     /// - a kept turn's new file takes the turn back to the panel and is
     ///   reviewed there.
@@ -1487,7 +1947,7 @@ impl Workbench {
     /// Lane `id`'s files and loose proposals with hunks undecided, in the
     /// order Review tries them.
     fn review_targets(&mut self, id: LaneId, cx: &mut Context<Self>) -> Vec<Target> {
-        let editors = self.open_editors(cx);
+        let editors = self.file_editors(cx);
         let targets = |turn: &mut AiChanges, cx: &mut gpui::App| {
             let entries = with_editors(&editors, &mut turn.made, cx, |set| {
                 turn.changeset.files(set)
@@ -1562,12 +2022,46 @@ impl Workbench {
             let loose = (work.loose.iter()).find(|l| Rc::ptr_eq(&l.proposal, proposal))?;
             let saved = (loose.saved.as_ref())
                 .and_then(|(snapshot, saved)| PatchChange::detach(saved, snapshot));
-            Some((loose.buffer, loose.path.clone(), saved))
+            Some((
+                loose.buffer,
+                loose.path.clone(),
+                loose.detached.clone(),
+                saved,
+            ))
         });
-        let Some((buffer, path, saved)) = held else {
+        let Some((buffer, path, detached, saved)) = held else {
             return Reach::No;
         };
         if let Some(editor) = editor_holding(editors, buffer, cx) {
+            return Reach::Editor(editor, proposal.clone());
+        }
+        // Its hunks came off as its file's last editor closed: made again,
+        // decisions and all, on the file's buffer once it's open.
+        if let Some(detached) = detached {
+            let Some(path) = path else {
+                return Reach::No;
+            };
+            let Some(editor) = editor_on(editors, &path, cx) else {
+                return match path.is_file() {
+                    true => Reach::Closed(path),
+                    false => Reach::No,
+                };
+            };
+            let current = editor.read(cx).model().buffer().snapshot();
+            let origin = proposal.borrow().origin().clone();
+            let fresh = detached.restore(&current, origin);
+            self.lanes.update(cx, |store, cx| {
+                let loose = (store.work.get_mut(&id).into_iter())
+                    .flat_map(|work| &mut work.loose)
+                    .find(|l| Rc::ptr_eq(&l.proposal, proposal));
+                if let Some(loose) = loose {
+                    *proposal.borrow_mut() = fresh;
+                    loose.buffer = current.id();
+                    loose.detached = None;
+                    loose.saved = Some((current, proposal.borrow().clone()));
+                    cx.notify();
+                }
+            });
             return Reach::Editor(editor, proposal.clone());
         }
         let Some(saved) = saved else {
@@ -1712,7 +2206,7 @@ impl Workbench {
     /// Lane `id`'s turn starts or ends (`event`): the chat's send, its
     /// reply finishing, failing or being stopped.
     pub(crate) fn lane_turn(&mut self, id: LaneId, event: LaneEvent, cx: &mut Context<Self>) {
-        let editors = self.open_editors(cx);
+        let editors = self.file_editors(cx);
         self.follow_lane_editors(&editors, cx);
         let tally = self.tally(id, &editors, cx);
         let fresh = id == chat_lane() && event == LaneEvent::TurnStarted && tally.pending == 0;
@@ -1760,7 +2254,7 @@ impl Workbench {
     /// buffer's text as base, the API chat's own in lane 1's. Work on a
     /// buffer no longer at hand isn't in it.
     pub(crate) fn lane_record(&mut self, cx: &mut Context<Self>) -> LaneRecord {
-        let editors = self.open_editors(cx);
+        let editors = self.file_editors(cx);
         let mut patches: BTreeMap<LaneId, LanePatch> = BTreeMap::new();
         self.lanes.update(cx, |store, cx| {
             for (id, work) in &mut store.work {
@@ -1770,14 +2264,23 @@ impl Workbench {
                     with_editors(&editors, &mut turn.made, cx, |set| {
                         files.extend(detach_turn(changeset, set));
                     });
+                    files.extend(turn_detached(turn));
                 }
-                let mut made = Made::default();
+                let mut made = Made::lending(store.buffers.clone());
                 with_editors(&editors, &mut made, cx, |set| {
                     for loose in &work.loose {
-                        let Some(buffer) = set.buffer_mut(loose.buffer) else {
+                        let Some(path) = &loose.path else {
                             continue;
                         };
-                        let Some(path) = &loose.path else {
+                        if let Some(detached) = &loose.detached {
+                            let change = PatchChange::from_hunks(detached.base(), detached.hunks());
+                            files.extend(change.map(|change| PatchFile {
+                                path: path.clone(),
+                                change,
+                            }));
+                            continue;
+                        }
+                        let Some(buffer) = set.buffer_mut(loose.buffer) else {
                             continue;
                         };
                         let change =
@@ -1795,14 +2298,16 @@ impl Workbench {
             && let Some(id) = state.lane
         {
             let changeset = &mut state.changeset;
-            let files = with_editors(&editors, &mut state.made, cx, |set| {
+            let mut files = with_editors(&editors, &mut state.made, cx, |set| {
                 detach_turn(changeset, set)
             });
+            files.extend(turn_detached(state));
             patches.entry(id).or_default().files.extend(files);
         }
         let chat = self.chat_work(None, cx);
-        let mut made = Made::default();
-        let files = with_editors(&editors, &mut made, cx, |set| detach_chat(&chat, set));
+        let mut made = Made::lending(self.lane_buffers(cx));
+        let mut files = with_editors(&editors, &mut made, cx, |set| detach_chat(&chat, set));
+        files.extend(self.lanes.read(cx).chat_detached_files());
         patches.entry(chat_lane()).or_default().files.extend(files);
         patches.retain(|_, patch| !patch.is_empty());
         let store = self.lanes.read(cx);
@@ -1815,7 +2320,8 @@ impl Workbench {
     }
 
     /// Runs `change` on the lane store for lane `id`; a lane it moves into
-    /// `PendingReview` says so in a toast, but for the chat's.
+    /// `PendingReview` says so in a toast, but for the chat's, naming how
+    /// many files have hunks to decide, pending or stale.
     fn update_lane<R>(
         &mut self,
         id: LaneId,
@@ -1832,7 +2338,9 @@ impl Workbench {
             && state_of(store) == Some(LaneState::PendingReview)
             && let Some(summary) = store.summaries().into_iter().find(|s| s.id == id)
         {
-            let files = summary.files.iter().filter(|(_, c)| c.pending > 0).count();
+            let files = (summary.files.iter())
+                .filter(|(_, c)| c.pending + c.stale > 0)
+                .count();
             crate::workbench::toast::show_lane_review(cx, id, &summary.name, files);
         }
         result
@@ -1841,7 +2349,8 @@ impl Workbench {
     /// Counts every lane's hunks again, following the open editors'
     /// decisions, and moves each lane's state by what it finds.
     pub(crate) fn sync_lanes(&mut self, cx: &mut Context<Self>) {
-        let editors = self.open_editors(cx);
+        self.sync_lane_buffers(cx);
+        let editors = self.file_editors(cx);
         self.follow_lane_editors(&editors, cx);
         let ids: Vec<LaneId> = (self.lanes.read(cx).lanes.iter())
             .map(|lane| lane.id)
@@ -1857,7 +2366,10 @@ impl Workbench {
     }
 
     /// Follows the proposal events of `editors`, the open ones, and no
-    /// others: a hunk decided in any counts its lane again.
+    /// others: a hunk decided in any counts its lane again. A diff view's
+    /// working side among them is followed for its edits too, as a tab is
+    /// (`Workbench::editor_changed`): text edited under a hunk can make
+    /// it stale.
     fn follow_lane_editors(&mut self, editors: &[Entity<EditorView>], cx: &mut Context<Self>) {
         let live: HashSet<EntityId> = editors.iter().map(Entity::entity_id).collect();
         let followed = &self.lanes.read(cx).followed;
@@ -1865,12 +2377,37 @@ impl Workbench {
             .filter(|editor| !followed.contains_key(&editor.entity_id()))
             .cloned()
             .collect();
-        let subscriptions: Vec<(EntityId, Subscription)> = (new.iter())
+        let tabs = self.open_editors(cx);
+        let subscriptions: Vec<(EntityId, Vec<Subscription>)> = (new.iter())
             .map(|editor| {
-                let subscription = cx.subscribe(editor, |workbench, _, _: &ProposalEvent, cx| {
-                    workbench.sync_lanes(cx)
-                });
-                (editor.entity_id(), subscription)
+                let mut subscriptions =
+                    vec![
+                        cx.subscribe(editor, |workbench, editor, event: &ProposalEvent, cx| {
+                            // An accept in a diff view's working side dirties a
+                            // buffer no tab shows, which hot exit doesn't back
+                            // up: its tab opens at once, as one opens before a
+                            // decision made elsewhere.
+                            if matches!(
+                                event,
+                                ProposalEvent::Accepted { .. }
+                                    | ProposalEvent::AcceptedNoChange { .. }
+                            ) {
+                                let buffer = editor.read(cx).model().buffer().id();
+                                workbench.open_lane_tabs([buffer], cx);
+                            }
+                            workbench.sync_lanes(cx)
+                        }),
+                    ];
+                if !tabs.contains(editor) {
+                    subscriptions.push(cx.observe(editor, |workbench, _, cx| {
+                        if workbench.ai_changes.is_some() {
+                            workbench.sync_ai_changes(cx);
+                        } else {
+                            workbench.sync_lanes(cx);
+                        }
+                    }));
+                }
+                (editor.entity_id(), subscriptions)
             })
             .collect();
         self.lanes.update(cx, |store, _| {
@@ -1951,7 +2488,7 @@ impl Workbench {
                 }
                 tally.add(Some(&file.path), file.change.counts());
             }
-            let mut made = Made::default();
+            let mut made = Made::lending(store.buffers.clone());
             with_editors(editors, &mut made, cx, |set| {
                 work.loose.retain_mut(|loose| {
                     let proposal = loose.proposal.borrow();
@@ -2099,8 +2636,9 @@ fn reach_file(
         };
     };
     let id = editor.read(cx).model().buffer().id();
+    let changeset = &mut turn.changeset;
     let followed = with_editors(editors, &mut turn.made, cx, |set| {
-        turn.changeset.rebind(set, path, id).is_ok()
+        follow_turn_file(changeset, set, path, id).is_ok()
     });
     match followed {
         true => Reach::Editor(editor, proposal),
@@ -2108,9 +2646,21 @@ fn reach_file(
     }
 }
 
+/// `turn`'s files detached as their last editor closed, as the record
+/// keeps them: their undecided hunks.
+fn turn_detached(turn: &AiChanges) -> impl Iterator<Item = PatchFile> + '_ {
+    (turn.changeset.detached()).filter_map(|(path, base, hunks)| {
+        Some(PatchFile {
+            path: path.to_owned(),
+            change: PatchChange::from_hunks(base, hunks)?,
+        })
+    })
+}
+
 /// `changeset`'s undecided files as the record keeps them: a new file
 /// with its text, an existing one's hunks detached from its buffer. A file
-/// whose buffer is gone isn't kept.
+/// whose buffer is gone isn't kept here ([`turn_detached`] keeps its
+/// hunks, if they were detached as it closed).
 fn detach_turn(changeset: &mut Changeset, set: &mut impl BufferSet) -> Vec<PatchFile> {
     let entries = changeset.files(set);
     (entries.into_iter())

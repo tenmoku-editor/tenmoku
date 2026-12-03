@@ -836,7 +836,7 @@ fn prune(store: &BackupStore, corrupt: &[BackupId]) {
 
 #[cfg(test)]
 #[path = "hot_exit_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "hot_exit_reconcile.rs"]

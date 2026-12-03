@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// Runs `git` in `dir`, with the developer's own config shut out.
-fn git(dir: &Path, args: &[&str]) {
+pub(crate) fn git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .args([
             "-c",
@@ -74,7 +74,7 @@ const D: &str = "d\n";
 
 /// A repository with `a.rs` staged and edited again, `b.rs` as committed
 /// and `d.rs` deleted.
-fn fixture() -> tempfile::TempDir {
+pub(crate) fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q"]);
@@ -92,7 +92,7 @@ fn fixture() -> tempfile::TempDir {
 
 /// A window of a workbench rooted at `root`, focused, with vim on, and
 /// `file` open if given.
-fn window(
+pub(crate) fn window(
     cx: &mut TestAppContext,
     root: &Path,
     file: Option<&str>,
@@ -224,7 +224,7 @@ fn active_diff(
     })
 }
 
-fn diff(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Entity<DiffView> {
+pub(crate) fn diff(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Entity<DiffView> {
     active_diff(workbench, cx).expect("a diff view is the active tab")
 }
 
@@ -238,7 +238,10 @@ fn tab_editor(
     })
 }
 
-fn sides(diff: &Entity<DiffView>, cx: &mut VisualTestContext) -> [Entity<EditorView>; 2] {
+pub(crate) fn sides(
+    diff: &Entity<DiffView>,
+    cx: &mut VisualTestContext,
+) -> [Entity<EditorView>; 2] {
     diff.read_with(cx, |diff, _| [diff.left().clone(), diff.right().clone()])
 }
 
@@ -648,7 +651,11 @@ fn refresh_and_navigation(cx: &mut TestAppContext) {
 }
 
 /// Opens the diff of `file`, under the root, against HEAD.
-fn open_head_diff(workbench: &Entity<Workbench>, file: &str, cx: &mut VisualTestContext) {
+pub(crate) fn open_head_diff(
+    workbench: &Entity<Workbench>,
+    file: &str,
+    cx: &mut VisualTestContext,
+) {
     let path = workbench.read_with(cx, |workbench, _| workbench.root().unwrap().join(file));
     cx.update(|window, cx| {
         workbench.update(cx, |workbench, cx| {

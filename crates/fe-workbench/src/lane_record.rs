@@ -53,7 +53,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use fe_buffer::{BufferSnapshot, DetachedHunk, HunkStatus, Origin, ProposedChange};
+use fe_buffer::{BufferSnapshot, DetachedHunk, HunkStatus, HunkView, Origin, ProposedChange};
 use fe_editor::{
     Counts, FilePrecondition, PreconditionCheck,
     lane::{Backing, Lane, LaneId, LaneKind, LaneState, TreeId},
@@ -409,7 +409,13 @@ impl PatchChange {
     /// they stand in `snapshot`, with its text as their base; `None` if it
     /// has none.
     pub(crate) fn detach(proposal: &ProposedChange, snapshot: &BufferSnapshot) -> Option<Self> {
-        let hunks: Vec<SavedHunk> = (proposal.hunks(snapshot).into_iter())
+        Self::from_hunks(&snapshot.text().to_string(), &proposal.hunks(snapshot))
+    }
+
+    /// The undecided ones of `hunks` (pending, and stale until rejected),
+    /// whose ranges are in `base`, with it as their base; `None` if none is.
+    pub(crate) fn from_hunks(base: &str, hunks: &[HunkView]) -> Option<Self> {
+        let hunks: Vec<SavedHunk> = (hunks.iter())
             .filter(|hunk| matches!(hunk.status, HunkStatus::Pending | HunkStatus::Stale))
             .map(|hunk| SavedHunk {
                 start: hunk.range.start,
@@ -420,7 +426,7 @@ impl PatchChange {
             })
             .collect();
         (!hunks.is_empty()).then(|| PatchChange::Hunks {
-            base: snapshot.text().to_string(),
+            base: base.to_owned(),
             hunks,
         })
     }
@@ -499,7 +505,6 @@ impl PatchChange {
     /// good otherwise, as is one saved stale. The hunks aren't found again
     /// by diffing the base with their result, which would let the diff's
     /// alignment choose where a repeated text goes.
-    #[allow(dead_code)] // One buffer per path (card 8) calls it.
     pub(crate) fn restore(
         &self,
         current: &BufferSnapshot,

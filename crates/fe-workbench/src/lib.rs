@@ -70,6 +70,7 @@ mod ignore_assist;
 mod ignore_diagnostics;
 mod inline_edit;
 pub mod l10n;
+mod lane_buffers;
 mod lane_diff;
 mod lane_marks;
 mod lane_record;
@@ -333,6 +334,8 @@ pub fn init(cx: &mut App) {
     chat_panel::init(cx);
     // Each window's claim on its root's lanes, and their record.
     lane_record::init(cx);
+    // One buffer per file for every lane, and the editors taking it.
+    lane_buffers::init(cx);
     // Instrument Sans, Spline Sans Mono and Instrument Serif (fe-fonts).
     if let Err(e) = cx.text_system().add_fonts(fe_fonts::all()) {
         log::error!("the bundled fonts weren't registered: {e:#}");

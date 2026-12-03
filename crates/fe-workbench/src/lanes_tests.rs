@@ -32,7 +32,7 @@ use crate::{
     ai_changes_panel::AiChangesOp,
     chat_panel::{ChatPanel, KeySource},
     lane_record::{LanePatch, LaneRecord, PatchChange, PatchFile},
-    tests::open,
+    tests::{open, toasts},
 };
 
 const MAIN: &str = "func main() {\n    x := 1\n}\n";
@@ -804,4 +804,78 @@ fn a_snapshot_whose_lane_1_started_now_keeps_its_sessions_and_work() {
     assert_eq!(sessions, [Arc::<str>::from("chat-1")]);
     assert_eq!(store.detached(chat_lane()), std::slice::from_ref(&file));
     assert_eq!(store.detached_record().patches[&chat_lane()].files, [file]);
+}
+
+fn done(lane: u32, name: &str, files: usize) -> String {
+    kiln_l10n::tr!(
+        "workbench-toast-lane-done",
+        lane = lane,
+        name = name,
+        files = files
+    )
+    .to_string()
+}
+
+#[gpui::test]
+fn a_file_with_only_stale_hunks_counts_as_one_to_review(cx: &mut TestAppContext) {
+    let dir = project();
+    let root = dir.path();
+    let (workbench, cx) = opened(cx, root);
+    let id = workbench.update(cx, |workbench, cx| {
+        workbench.open_lane(
+            "Claude Agent".into(),
+            "acp.claude-agent".into(),
+            Some("s2".into()),
+            LaneKind::External { host: "acp".into() },
+            Backing::Shared,
+            cx,
+        )
+    });
+    let id = id.unwrap();
+    let origin = Origin::Ai {
+        agent: "acp.claude-agent".into(),
+        session: "s2".into(),
+    };
+    let (main, lib) = (root.join("src/main.go"), root.join("src/lib.go"));
+    for (path, old, new) in [(&main, "x := 1", "x := 2"), (&lib, "return 1", "return 2")] {
+        let origin = origin.clone();
+        let proposed = workbench.update(cx, |workbench, cx| {
+            workbench.lane_propose(
+                id,
+                path,
+                |snapshot| {
+                    let at = snapshot.text().to_string().find(old).unwrap();
+                    fe_buffer::ProposedChange::from_edits(
+                        snapshot,
+                        [(at..at + old.len(), new)],
+                        origin,
+                    )
+                },
+                cx,
+            )
+        });
+        proposed.unwrap();
+    }
+    draw(cx);
+    // main.go's hunk goes stale under the user's edit.
+    let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
+    let opening = main.clone();
+    cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(opening, window, cx)));
+    draw(cx);
+    let at = MAIN.find("1").unwrap();
+    edit(&editor_of(&workbench, &main, cx), at..at + 1, "3", cx);
+    sync(&workbench, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.lane_turn(id, LaneEvent::TurnEnded, cx)
+    });
+    draw(cx);
+    let state = workbench.read_with(cx, |workbench, cx| {
+        workbench.lanes.read(cx).lane(id).unwrap().state
+    });
+    assert_eq!(state, LaneState::PendingReview);
+    assert!(
+        toasts(&workbench, cx).contains(&done(2, "Claude Agent", 2)),
+        "{:?}",
+        toasts(&workbench, cx)
+    );
 }

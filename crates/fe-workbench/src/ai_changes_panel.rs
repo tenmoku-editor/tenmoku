@@ -205,6 +205,12 @@ pub(crate) struct AiChangesPanel {
 }
 
 impl AiChangesPanel {
+    /// What it lists now.
+    #[cfg(test)]
+    pub(crate) fn listed(&self) -> &Listing {
+        &self.listing
+    }
+
     pub(crate) fn new(workbench: WeakEntity<Workbench>, cx: &mut App) -> Self {
         Self {
             workbench,
@@ -771,9 +777,10 @@ impl Workbench {
         }
     }
 
-    /// The open editors, one per buffer.
+    /// The open editors of files: tabs', and diff views' working sides
+    /// ([`Workbench::file_editors`]).
     fn ai_editors(&self, cx: &App) -> Vec<Entity<EditorView>> {
-        self.open_editors(cx)
+        self.file_editors(cx)
     }
 
     /// Lists the changeset into the panel again, and follows the proposal
@@ -788,7 +795,7 @@ impl Workbench {
     /// events of the open editors. Each editor showing a file of the
     /// changeset gets its proposal, and a file reopened after its tab was
     /// closed is followed to its new buffer.
-    fn list_ai_changes(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn list_ai_changes(&mut self, cx: &mut Context<Self>) {
         if self.reviewing() {
             return self.sync_refactor_preview(cx);
         }
@@ -840,7 +847,8 @@ impl Workbench {
                 };
                 if held != *id
                     && fe_editor::BufferSet::buffer_mut(set, held).is_none()
-                    && let Err(error) = state.changeset.rebind(set, path, *id)
+                    && let Err(error) =
+                        crate::lanes::follow_turn_file(&mut state.changeset, set, path, *id)
                 {
                     conflicts.push(error);
                 }
@@ -1015,6 +1023,10 @@ impl Workbench {
         if self.reviewing() {
             return self.decide_refactor_file(path, accept, cx);
         }
+        if accept && let Some(state) = &self.ai_changes {
+            let proposals = state.changeset.proposal(path).into_iter().collect();
+            self.open_lane_tabs_to_accept(proposals, cx);
+        }
         let editors = self.ai_editors(cx);
         let Some(state) = self.ai_changes.as_mut() else {
             return;
@@ -1044,6 +1056,14 @@ impl Workbench {
                 self.decide_refactor_all(op == AiChangesOp::AcceptAll, cx)
             }
             AiChangesOp::AcceptAll | AiChangesOp::RejectAll => {
+                if op == AiChangesOp::AcceptAll
+                    && let Some(state) = &self.ai_changes
+                {
+                    let proposals = (state.changeset.proposals())
+                        .map(|(_, buffer, proposal)| (buffer, proposal.clone()))
+                        .collect();
+                    self.open_lane_tabs_to_accept(proposals, cx);
+                }
                 let editors = self.ai_editors(cx);
                 let Some(state) = self.ai_changes.as_mut() else {
                     return;
@@ -1074,6 +1094,18 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // What a revert edits has a tab first, as an accept's has.
+        let editors = self.ai_editors(cx);
+        let accepted: Vec<BufferId> = match self.ai_changes.as_mut() {
+            Some(state) => with_editors(&editors, &mut state.made, cx, |set| {
+                (state.changeset.files(set).into_iter())
+                    .filter(|entry| entry.counts.accepted > 0)
+                    .filter_map(|entry| Some(state.changeset.proposal(&entry.path)?.0))
+                    .collect()
+            }),
+            None => return,
+        };
+        self.open_lane_tabs(accepted, cx);
         let editors = self.ai_editors(cx);
         let Some(state) = self.ai_changes.as_mut() else {
             return;

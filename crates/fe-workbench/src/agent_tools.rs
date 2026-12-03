@@ -1263,6 +1263,74 @@ impl ChatProposals {
         self.files.values().any(Live::undecided) || !self.inbox.borrow().is_empty()
     }
 
+    /// Its existing files' proposals not handed in yet, by key: no
+    /// changeset follows them to a reopened buffer, so one buffer per path
+    /// (`lane_buffers.rs`) detaches and restores them as their file closes
+    /// and comes back.
+    pub(crate) fn unhanded(&self) -> Vec<(PathBuf, Rc<RefCell<ProposedChange>>)> {
+        (self.files.iter())
+            .filter(|(_, live)| !live.handed_in)
+            .filter_map(|(key, live)| match &live.kind {
+                LiveKind::Existing { proposal, .. } => Some((key.clone(), proposal.clone())),
+                LiveKind::New { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The new files it proposes still pending, not handed in or in a
+    /// review given back, by path.
+    pub(crate) fn pending_new_files(&mut self) -> Vec<PathBuf> {
+        let live = (self.files.values())
+            .filter(|live| matches!(live.kind, LiveKind::New { pending: true, .. }))
+            .map(|live| live.path.clone())
+            .collect::<Vec<_>>();
+        let returned = (self.returned_mut())
+            .flat_map(|changeset| {
+                (changeset.pending_new_files())
+                    .map(Path::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        live.into_iter().chain(returned).collect()
+    }
+
+    /// The changesets the AI Changes panel gave back that it keeps
+    /// ([`ChatProposals::absorb`]): their files detach and come back as a
+    /// kept turn's do.
+    pub(crate) fn returned_mut(&mut self) -> impl Iterator<Item = &mut Changeset> {
+        self.absorb();
+        self.kept.values_mut()
+    }
+
+    /// The file `buffer` is now, `path` (whose key is `key`), its editor
+    /// having renamed it or saved it as another: the chat's proposal on it
+    /// is that file's from now on, as are the returned changesets' files
+    /// on it. A key the chat already proposes to keeps its own.
+    pub(crate) fn rename_buffer(&mut self, buffer: BufferId, key: &Path, path: &Path) {
+        let on = (self.files.iter()).find_map(|(known, live)| match &live.kind {
+            LiveKind::Existing { proposal, .. } if proposal.borrow().buffer() == buffer => {
+                Some(known.clone())
+            }
+            _ => None,
+        });
+        if let Some(old) = on.filter(|old| old != key && !self.files.contains_key(key))
+            && let Some(mut live) = self.files.remove(&old)
+        {
+            live.path = path.to_owned();
+            self.files.insert(key.to_owned(), live);
+            if let Some(turn) = &mut self.turn {
+                for file in &mut turn.files {
+                    if *file == old {
+                        *file = key.to_owned();
+                    }
+                }
+            }
+        }
+        for changeset in self.returned_mut() {
+            changeset.rename_buffer(buffer, path);
+        }
+    }
+
     /// Whether `turn` is one of the chat's turns: one it handed in, or a
     /// review given back not yet looked at may be.
     pub(crate) fn has_turn(&self, turn: &str) -> bool {
@@ -1868,7 +1936,9 @@ fn is_local(workbench: &Entity<Workbench>, editor: &Entity<EditorView>, cx: &App
 
 /// A tab in `workbench`'s active pane for the vetted file: on `buffer`,
 /// read through the vetted handle, or sharing `peer`'s buffer, an editor
-/// of it in another window, so unsaved edits are kept. Its editor.
+/// of it in another window, so unsaved edits are kept. A buffer the lanes
+/// hold for the file (`lane_buffers.rs`) is taken before `buffer`, as any
+/// tab opened on the file takes it. Its editor.
 fn add_tab(
     workbench: &Entity<Workbench>,
     real: &Path,
@@ -1876,7 +1946,8 @@ fn add_tab(
     cx: &mut App,
 ) -> Result<Entity<EditorView>, String> {
     let model = match source {
-        Ok(buffer) => fe_editor::EditorModel::new(buffer, Some(real.to_owned())),
+        Ok(buffer) => (workbench.read(cx).lane_model(real, cx))
+            .unwrap_or_else(|| fe_editor::EditorModel::new(buffer, Some(real.to_owned()))),
         Err(peer) => peer.read(cx).model().split(),
     };
     let path = model.path().map(Path::to_owned);

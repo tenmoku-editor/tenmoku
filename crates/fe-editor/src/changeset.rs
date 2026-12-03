@@ -48,10 +48,12 @@ use std::{
 };
 
 use fe_buffer::{
-    Buffer, BufferId, HunkId, HunkStatus, Origin, ProposalError, ProposedChange, TransactionId,
-    Version,
+    Buffer, BufferId, BufferSnapshot, DetachedMismatch, HunkId, HunkStatus, HunkView, Origin,
+    ProposalError, ProposedChange, RestoredHunk, TransactionId, Version,
 };
 use kiln_l10n::tr;
+
+use crate::lane_project::Placement;
 
 /// The buffers a changeset reaches, by id. The workbench implements this;
 /// tests implement it over a map.
@@ -66,6 +68,13 @@ pub trait BufferSet {
     /// Removes a buffer made by [`BufferSet::create`]. Whether it was there.
     fn remove(&mut self, _id: BufferId) -> bool {
         false
+    }
+
+    /// The one buffer every user of the existing file `path` shares: the
+    /// one held for it, else the file read from disk into a buffer of its
+    /// own. `None` if it can't be read.
+    fn load(&mut self, _path: &Path) -> Option<BufferId> {
+        None
     }
 }
 
@@ -215,6 +224,86 @@ pub struct Changeset {
     /// The hunks' statuses per file as last observed, for following a file
     /// whose tab was closed and reopened ([`Changeset::rebind`]).
     memo: Vec<(PathBuf, Vec<fe_buffer::HunkView>)>,
+    /// The files detached as their buffer went ([`Changeset::detach`]).
+    detached: Vec<(PathBuf, DetachedHunks)>,
+}
+
+/// A proposal's hunks as they stood as their buffer went, decided or not,
+/// with the buffer's text then, which their ranges are in: what makes the
+/// proposal again on the file's next buffer ([`DetachedHunks::restore`]).
+#[derive(Clone, Debug)]
+pub struct DetachedHunks {
+    base: String,
+    hunks: Vec<HunkView>,
+}
+
+impl DetachedHunks {
+    /// `proposal`'s hunks as they stand in `snapshot`, its buffer's text as
+    /// the buffer goes; `None` if it has none.
+    pub fn of(proposal: &ProposedChange, snapshot: &BufferSnapshot) -> Option<Self> {
+        let hunks = proposal.hunks(snapshot);
+        (!hunks.is_empty()).then(|| Self {
+            base: snapshot.text().to_string(),
+            hunks,
+        })
+    }
+
+    /// The text the hunks' ranges are in.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub fn hunks(&self) -> &[HunkView] {
+        &self.hunks
+    }
+
+    /// Whether a hunk is still to decide: pending, or stale until rejected.
+    pub fn undecided(&self) -> bool {
+        (self.hunks.iter())
+            .any(|hunk| matches!(hunk.status, HunkStatus::Pending | HunkStatus::Stale))
+    }
+
+    /// The proposal made again on `current`, the file's text now, under
+    /// `origin`, as the record says, without editing the buffer. Each
+    /// hunk is placed by the placement rule ([`Placement`]) and is then
+    /// what it was: an accepted one stays accepted wherever it's placed,
+    /// whatever its text became (unplaced, it has no range); a pending one
+    /// with its old text there stays pending; a rejected one stays
+    /// rejected; any other is stale for good (a hunk over edits that were
+    /// discarded).
+    pub fn restore(&self, current: &BufferSnapshot, origin: Origin) -> ProposedChange {
+        let rows = self.rows(&current.text().to_string());
+        remake(current, rows, origin)
+            .expect("a placed pending hunk holds its old text")
+            .proposal
+    }
+
+    /// The hunks placed on `now` ([`DetachedHunks::restore`]).
+    fn rows(&self, now: &str) -> Vec<Row> {
+        let placement = Placement::new(&self.base, now);
+        let mut placed_end = 0;
+        (self.hunks.iter())
+            .map(|hunk| {
+                let at = (placement.place(hunk.range.clone()))
+                    .filter(|at| at.start >= placed_end && now.get(at.clone()).is_some());
+                let holds = |text: &str| at.as_ref().is_some_and(|at| now[at.clone()] == *text);
+                let status = match hunk.status {
+                    HunkStatus::Accepted | HunkStatus::Rejected => hunk.status,
+                    HunkStatus::Pending if holds(&hunk.old_text) => HunkStatus::Pending,
+                    _ => HunkStatus::Stale,
+                };
+                if let Some(at) = &at {
+                    placed_end = at.end;
+                }
+                Row {
+                    at,
+                    old_text: hunk.old_text.clone(),
+                    new_text: hunk.new_text.clone(),
+                    status,
+                }
+            })
+            .collect()
+    }
 }
 
 impl Changeset {
@@ -225,6 +314,7 @@ impl Changeset {
             files: Vec::new(),
             armed: Vec::new(),
             memo: Vec::new(),
+            detached: Vec::new(),
         }
     }
 
@@ -483,7 +573,7 @@ impl Changeset {
         let conflict = || ChangesetError::Conflict {
             path: path.to_path_buf(),
         };
-        let file = (self.files.iter_mut())
+        let file = (self.files.iter())
             .find(|file| file.path == path)
             .ok_or_else(|| ChangesetError::NoSuchFile {
                 path: path.to_path_buf(),
@@ -491,9 +581,8 @@ impl Changeset {
         let Kind::Existing {
             buffer: held,
             proposal,
-            checkpoint,
-            last,
-        } = &mut file.kind
+            ..
+        } = &file.kind
         else {
             return Err(ChangesetError::NotPending {
                 path: path.to_path_buf(),
@@ -503,7 +592,6 @@ impl Changeset {
             return Ok(());
         }
         let buf = set.buffer_mut(buffer).ok_or_else(conflict)?;
-        let armed = self.armed.iter().position(|(armed, _)| armed == path);
         let hunks = (self.memo.iter())
             .find(|(known, _)| known == path)
             .map(|(_, hunks)| hunks.clone())
@@ -534,71 +622,269 @@ impl Changeset {
         if !in_place || !ordered || stale {
             return Err(conflict());
         }
-        // The text before the accepts, and each hunk's range in it.
-        let mut before = String::new();
-        let mut edits = Vec::new();
-        let (mut copied, mut shift) = (0usize, 0isize);
-        for hunk in &hunks {
-            let range = hunk.range.clone();
-            before.push_str(&now[copied..range.start]);
-            let start = (range.start as isize + shift) as usize;
-            if hunk.status == HunkStatus::Accepted {
-                before.push_str(&hunk.old_text);
-                edits.push((start..start + hunk.old_text.len(), hunk.new_text.clone()));
-                shift += hunk.old_text.len() as isize - range.len() as isize;
-            } else {
-                before.push_str(&now[range.clone()]);
-                edits.push((start..start + range.len(), hunk.new_text.clone()));
-            }
-            copied = range.end;
-        }
-        before.push_str(&now[copied..]);
-        let accepted = hunks.iter().any(|hunk| hunk.status == HunkStatus::Accepted);
-        if accepted {
-            // Back to the text before the accepts, to accept them again.
-            let len = buf.len();
-            buf.with_transaction_aside(|buf| buf.edit([(0..len, before.as_str())], Origin::User));
-        }
-        let mut fresh = ProposedChange::from_edits_keeping_noops(
-            buf.current(),
-            edits,
-            proposal.borrow().origin().clone(),
-        );
-        let views = fresh.hunks(buf.current());
-        let mut transactions = Vec::new();
-        for (view, old) in views.iter().zip(&hunks) {
-            match old.status {
-                HunkStatus::Rejected => drop(fresh.reject(view.id)),
-                HunkStatus::Accepted => {
-                    // A hunk with nothing to change is accepted all the same.
-                    transactions.extend(fresh.accept_as(buf, view.id, Origin::User).ok());
-                }
-                _ => {}
-            }
-        }
-        *last = Some(count(&fresh.hunks(buf.current())));
+        let rows = (hunks.iter())
+            .map(|hunk| Row {
+                at: Some(hunk.range.clone()),
+                // A pending hunk's old text may be one typed by hand that
+                // equals the new, and a rejected one's what the user left.
+                old_text: match hunk.status {
+                    HunkStatus::Accepted => hunk.old_text.clone(),
+                    _ => now[hunk.range.clone()].into(),
+                },
+                new_text: hunk.new_text.clone(),
+                status: hunk.status,
+            })
+            .collect();
+        let origin = proposal.borrow().origin().clone();
+        let remade = remake(buf.current(), rows, origin).map_err(|_| conflict())?;
+        self.bind(path, buffer, buf, remade);
+        Ok(())
+    }
+
+    /// Takes `remade`, the proposal of `path` made again on `buf`, the
+    /// buffer `buffer`, for the file's: the same shared proposal now holds
+    /// it, and the checkpoint follows its accepts.
+    fn bind(&mut self, path: &Path, buffer: BufferId, buf: &Buffer, remade: Remade) {
+        let Some(File {
+            kind:
+                Kind::Existing {
+                    buffer: held,
+                    proposal,
+                    checkpoint,
+                    last,
+                },
+            ..
+        }) = self.files.iter_mut().find(|file| file.path == path)
+        else {
+            return;
+        };
+        let Remade {
+            proposal: fresh,
+            before,
+        } = remade;
+        let hunks = fresh.hunks(buf.current());
+        *last = Some(count(&hunks));
         *proposal.borrow_mut() = fresh;
         *held = buffer;
         let version = buf.version();
         match checkpoint {
             Some(cp) => {
-                // Text outside the hunks, saved, is still to be asked about.
-                cp.interleaved |= before != cp.text;
-                cp.transactions = transactions;
+                // Text outside the hunks, saved, or an accepted hunk's
+                // edited, is still to be asked about.
+                cp.interleaved |= before.as_ref() != Some(&cp.text);
+                cp.transactions.clear();
                 cp.after = version;
             }
             None => {
-                if let Some(at) = armed {
+                if let Some(at) = self.armed.iter().position(|(armed, _)| armed == path) {
                     let mut kept = self.armed.remove(at).1;
                     // Armed on other text: armed again at the next sync.
-                    if before == kept.text {
+                    if before.as_ref() == Some(&kept.text) {
                         kept.after = version;
                         self.armed.push((path.to_path_buf(), kept));
                     }
                 }
             }
         }
+        match self.memo.iter_mut().find(|(known, _)| known == path) {
+            Some(known) => known.1 = hunks,
+            None => self.memo.push((path.to_path_buf(), hunks)),
+        }
+    }
+
+    /// Follows `path` to the buffer [`BufferSet::load`] gives for it when
+    /// the one it held is gone, as [`Changeset::rebind`] follows a reopened
+    /// tab. A file whose buffer is still there, a new file and one not in
+    /// the changeset are left be.
+    ///
+    /// # Errors
+    /// [`ChangesetError::Conflict`] if the file can't be loaded, or its text
+    /// isn't the one the turn proposed to (see [`Changeset::rebind`]).
+    pub fn follow(&mut self, set: &mut impl BufferSet, path: &Path) -> Result<(), ChangesetError> {
+        let Some((held, _)) = self.proposal(path) else {
+            return Ok(());
+        };
+        if set.buffer_mut(held).is_some() {
+            return Ok(());
+        }
+        let buffer = set.load(path).ok_or_else(|| ChangesetError::Conflict {
+            path: path.to_path_buf(),
+        })?;
+        self.rebind(set, path, buffer)
+    }
+
+    /// Records the hunks of each existing file whose proposal is on
+    /// `buffer` as they stand in `snapshot`, its text as its last editor
+    /// closed and it went: every hunk, decided or not, with that text as
+    /// the base of their ranges, for [`Changeset::reattach`] to make them
+    /// again on the file's next buffer. A file with no hunks isn't recorded.
+    pub fn detach(&mut self, buffer: BufferId, snapshot: &BufferSnapshot) {
+        for file in &mut self.files {
+            let Kind::Existing {
+                buffer: held,
+                proposal,
+                last,
+                ..
+            } = &mut file.kind
+            else {
+                continue;
+            };
+            if *held != buffer {
+                continue;
+            }
+            let detached = DetachedHunks::of(&proposal.borrow(), snapshot);
+            *last = Some(
+                detached
+                    .as_ref()
+                    .map_or_else(Counts::default, |d| count(&d.hunks)),
+            );
+            self.detached.retain(|(known, _)| *known != file.path);
+            (self.detached).extend(detached.map(|detached| (file.path.clone(), detached)));
+        }
+    }
+
+    /// Each file detached ([`Changeset::detach`]) and not made again yet:
+    /// its path, the text its hunks' ranges are in, and its hunks.
+    pub fn detached(&self) -> impl Iterator<Item = (&Path, &str, &[HunkView])> + '_ {
+        (self.detached.iter())
+            .map(|(path, detached)| (path.as_path(), detached.base.as_str(), &detached.hunks[..]))
+    }
+
+    /// Takes `detached`, the hunks of `proposal` as its buffer went, kept
+    /// by whoever held the proposal before this changeset took it, as
+    /// [`Changeset::detach`] would have recorded them: the file comes back
+    /// as recorded ([`Changeset::reattach`]). Whether one of its files
+    /// holds `proposal`.
+    pub fn adopt_detached(
+        &mut self,
+        proposal: &Rc<RefCell<ProposedChange>>,
+        detached: DetachedHunks,
+    ) -> bool {
+        let file = (self.files.iter_mut()).find(|file| {
+            matches!(&file.kind, Kind::Existing { proposal: held, .. } if Rc::ptr_eq(held, proposal))
+        });
+        let Some(File {
+            path,
+            kind: Kind::Existing { last, .. },
+        }) = file
+        else {
+            return false;
+        };
+        *last = Some(count(&detached.hunks));
+        let path = path.clone();
+        self.detached.retain(|(known, _)| *known != path);
+        self.detached.push((path, detached));
+        true
+    }
+
+    /// Forgets what was detached: the files' hunks were all decided as
+    /// recorded.
+    pub fn forget_detached(&mut self) {
+        self.detached.clear();
+    }
+
+    /// Makes the hunks of `path`, detached as its last editor closed
+    /// ([`Changeset::detach`]), again on `buffer`, a new buffer of the
+    /// file, as the record of them says, whatever was known of them
+    /// before: each hunk is placed on the text now by the placement rule
+    /// ([`Placement`]), and is then what it was when detached. An accepted
+    /// one stays accepted wherever it's placed, whatever its text became
+    /// (unplaced, it has no range); a pending one with its old text there
+    /// stays pending; a rejected one stays rejected; any other is stale for
+    /// good (a hunk over edits that were discarded). The buffer isn't
+    /// edited ([`remake`]), so another proposal on it keeps its hunks.
+    /// Whoever holds the proposal follows, and the checkpoint keeps what
+    /// the turn accepted for Revert Turn, which asks first unless the text
+    /// is the accepts' as they landed.
+    ///
+    /// # Errors
+    /// [`ChangesetError::NoSuchFile`] if `path` isn't detached,
+    /// [`ChangesetError::Conflict`] if `buffer` is missing. Then nothing
+    /// changes.
+    pub fn reattach(
+        &mut self,
+        set: &mut impl BufferSet,
+        path: &Path,
+        buffer: BufferId,
+    ) -> Result<(), ChangesetError> {
+        let conflict = || ChangesetError::Conflict {
+            path: path.to_path_buf(),
+        };
+        let at = (self.detached.iter())
+            .position(|(known, _)| known == path)
+            .ok_or_else(|| ChangesetError::NoSuchFile {
+                path: path.to_path_buf(),
+            })?;
+        let Some((_, proposal)) = self.proposal(path) else {
+            return Err(ChangesetError::NoSuchFile {
+                path: path.to_path_buf(),
+            });
+        };
+        let buf = set.buffer_mut(buffer).ok_or_else(conflict)?;
+        let detached = self.detached.remove(at).1;
+        let rows = detached.rows(&buf.text().to_string());
+        let origin = proposal.borrow().origin().clone();
+        let remade = remake(buf.current(), rows, origin).map_err(|_| conflict())?;
+        self.bind(path, buffer, buf, remade);
         Ok(())
+    }
+
+    /// The file `path` is now, the editor of `buffer` having renamed it or
+    /// saved it as another: each existing file whose proposal is on it is
+    /// that file from now on, unless the changeset has a file of that name.
+    pub fn rename_buffer(&mut self, buffer: BufferId, path: &Path) {
+        if self.files.iter().any(|file| file.path == path) {
+            return;
+        }
+        let Some(file) = (self.files.iter_mut()).find(
+            |file| matches!(&file.kind, Kind::Existing { buffer: held, .. } if *held == buffer),
+        ) else {
+            return;
+        };
+        let old = std::mem::replace(&mut file.path, path.to_path_buf());
+        let renamed = |known: &mut PathBuf| {
+            if *known == old {
+                *known = path.to_path_buf();
+            }
+        };
+        self.armed.iter_mut().for_each(|(known, _)| renamed(known));
+        self.memo.iter_mut().for_each(|(known, _)| renamed(known));
+        self.detached
+            .iter_mut()
+            .for_each(|(known, _)| renamed(known));
+    }
+
+    /// The buffers its existing files' proposals are on, as last bound.
+    pub fn buffers(&self) -> impl Iterator<Item = BufferId> + '_ {
+        self.proposals().map(|(_, buffer, _)| buffer)
+    }
+
+    /// Each existing file's path, the buffer its proposal is on as last
+    /// bound, and the proposal.
+    pub fn proposals(
+        &self,
+    ) -> impl Iterator<Item = (&Path, BufferId, &Rc<RefCell<ProposedChange>>)> + '_ {
+        self.files.iter().filter_map(|file| match &file.kind {
+            Kind::Existing {
+                buffer, proposal, ..
+            } => Some((file.path.as_path(), *buffer, proposal)),
+            Kind::New { .. } => None,
+        })
+    }
+
+    /// The new files it proposes still pending.
+    pub fn pending_new_files(&self) -> impl Iterator<Item = &Path> + '_ {
+        (self.files.iter())
+            .filter(|file| {
+                matches!(
+                    file.kind,
+                    Kind::New {
+                        state: NewState::Pending,
+                        ..
+                    }
+                )
+            })
+            .map(|file| file.path.as_path())
     }
 
     /// The whole text of the new file `path`, if it is one.
@@ -1067,6 +1353,66 @@ fn count(hunks: &[fe_buffer::HunkView]) -> Counts {
         }
     }
     counts
+}
+
+/// One hunk to make again on a buffer ([`remake`]): where it is in the
+/// text now, if it is placed, its texts and its status. A placed pending
+/// hunk holds its old text there; an accepted one is where its new text
+/// landed, or what the user made of it.
+struct Row {
+    at: Option<Range<usize>>,
+    old_text: Arc<str>,
+    new_text: Arc<str>,
+    status: HunkStatus,
+}
+
+/// A proposal made again ([`remake`]).
+struct Remade {
+    proposal: ProposedChange,
+    /// The text before its accepts: the text now with each accepted hunk's
+    /// old text back in place of its new. `None` if an accepted hunk's new
+    /// text isn't where it landed any more.
+    before: Option<String>,
+}
+
+/// Makes `rows` (in text order, the placed pending ones not overlapping)
+/// again as one proposal on `current`'s buffer, under `origin`, with their decisions
+/// ([`ProposedChange::from_restored`]), and never edits the buffer, so
+/// every other proposal on it stays as it is.
+fn remake(
+    current: &BufferSnapshot,
+    rows: Vec<Row>,
+    origin: Origin,
+) -> Result<Remade, DetachedMismatch> {
+    let now = current.text().to_string();
+    let mut before = Some(String::new());
+    let mut copied = 0;
+    for row in rows.iter().filter(|row| row.status == HunkStatus::Accepted) {
+        let landed = (row.at.clone()).filter(|at| at.start >= copied);
+        match landed {
+            Some(at) if now.get(at.clone()) == Some(&*row.new_text) => {
+                if let Some(before) = &mut before {
+                    before.push_str(&now[copied..at.start]);
+                    before.push_str(&row.old_text);
+                }
+                copied = at.end;
+            }
+            _ => before = None,
+        }
+    }
+    if let Some(before) = &mut before {
+        before.push_str(&now[copied..]);
+    }
+    let hunks = (rows.into_iter())
+        .map(|row| RestoredHunk {
+            at: row.at,
+            old_text: row.old_text,
+            new_text: row.new_text,
+            status: row.status,
+        })
+        .collect();
+    let proposal = ProposedChange::from_restored(current, hunks, origin)?;
+    Ok(Remade { proposal, before })
 }
 
 /// What an accept would add to the checkpoint, made before it and kept only

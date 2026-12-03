@@ -1,8 +1,9 @@
 //! Open files kept in step with disk, a diff view's working side among
-//! them (`git_diff`'s [`Workbench::file_editors`]): a watcher batch naming
-//! an open editor's file, a rescan, or the window becoming active checks the
-//! buffers shown. A file changed on disk reloads into a clean buffer, and
-//! asks first (Reload or Keep Mine) over unsaved changes, one prompt at a
+//! them (`git_diff`'s [`Workbench::file_editors`]), and the buffers a lane
+//! holds with no editor (`lane_buffers.rs`), always clean: a watcher batch
+//! naming an open editor's or a lane buffer's file, a rescan, or the window
+//! becoming active checks them. A file changed on disk reloads into a
+//! clean buffer, and asks first (Reload or Keep Mine) over unsaved changes, one prompt at a
 //! time. Stats and reads run on the background executor.
 //!
 //! A buffer is checked once however many panes or splits show it, and not
@@ -48,8 +49,8 @@ const SAVE_POLL: Duration = Duration::from_millis(250);
 /// The workbench's part: what's being checked, and what waits.
 pub(crate) struct DiskSync {
     /// Per editor checked: its path, and the canonical path that resolves
-    /// to, as first checked.
-    canonical: HashMap<EntityId, (PathBuf, PathBuf)>,
+    /// to, as first checked. A lane buffer's key is canonical already.
+    canonical: HashMap<Watched, (PathBuf, PathBuf)>,
     /// The buffers being checked (or waiting to ask, or asking), and
     /// whether each is to be checked again once that's done.
     checks: HashMap<BufferId, bool>,
@@ -91,6 +92,24 @@ impl DiskSync {
     }
 }
 
+/// What a watcher batch is matched against: an editor of a file, or a
+/// buffer a lane holds with no editor.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Watched {
+    Editor(EntityId),
+    Lane(BufferId),
+}
+
+/// What a check acts on: an editor of the buffer, else, for a buffer a lane
+/// holds with no editor, the lanes' model of it, which a save never runs
+/// on and which is never dirty. A check begun on the lanes' model goes on
+/// in an editor that takes the buffer meanwhile.
+#[derive(Clone)]
+enum Holder {
+    Editor(Entity<EditorView>),
+    Lane(BufferId),
+}
+
 /// A check of `buffer`, begun when its stamp was `expected` and its file
 /// `path`.
 #[derive(Clone)]
@@ -130,40 +149,59 @@ impl Workbench {
             return;
         }
         let editors = self.file_editors(cx);
-        let open: HashSet<EntityId> = editors.iter().map(Entity::entity_id).collect();
+        let open: HashSet<Watched> = (editors.iter())
+            .map(|editor| Watched::Editor(editor.entity_id()))
+            .collect();
         let canonical = &mut self.disk_sync.canonical;
         canonical.retain(|editor, _| open.contains(editor));
-        let editors: Vec<(EntityId, PathBuf, Option<PathBuf>)> = (editors.iter())
+        let mut watched: Vec<(Watched, PathBuf, Option<PathBuf>)> = (editors.iter())
             .filter_map(|editor| {
                 let path = editor.read(cx).model().path()?.to_owned();
-                let cached = (canonical.get(&editor.entity_id()))
+                let watched = Watched::Editor(editor.entity_id());
+                let cached = (canonical.get(&watched))
                     .filter(|(cached, _)| *cached == path)
                     .map(|(_, canonical)| canonical.clone());
-                Some((editor.entity_id(), path, cached))
+                Some((watched, path, cached))
             })
             .collect();
+        // A lane buffer's key is its file's identity already.
+        let lanes = self.editorless_lane_buffers(cx);
+        watched.extend(
+            (lanes.into_iter())
+                .map(|(buffer, key)| (Watched::Lane(buffer), key.clone(), Some(key))),
+        );
         let changed: Vec<PathBuf> = (changes.iter())
             .filter_map(|change| match change {
                 FsChange::Path(path) => Some(path.clone()),
                 FsChange::Rescan => None,
             })
             .collect();
-        if editors.is_empty() || changed.is_empty() {
+        if watched.is_empty() || changed.is_empty() {
             return;
         }
         let host = self.hosts.fs.clone();
-        let matching = cx.background_spawn(async move { matching(&*host, editors, changed) });
+        let matching = cx.background_spawn(async move { matching(&*host, watched, changed) });
         cx.spawn_in(window, async move |workbench, cx| {
             let (resolved, matched) = matching.await;
             workbench
                 .update_in(cx, |workbench, window, cx| {
-                    for (editor, path, canonical) in resolved {
+                    for (watched, path, canonical) in resolved {
                         let canonical = (path, canonical);
-                        workbench.disk_sync.canonical.insert(editor, canonical);
+                        workbench.disk_sync.canonical.insert(watched, canonical);
                     }
                     let editors = (workbench.file_editors(cx).into_iter())
-                        .filter(|editor| matched.contains(&editor.entity_id()));
-                    workbench.check_buffers(editors, window, cx);
+                        .filter(|editor| matched.contains(&Watched::Editor(editor.entity_id())))
+                        .map(Holder::Editor);
+                    // A lane's buffer matched is checked on whoever holds it
+                    // now: an editor that took it while the match ran, too.
+                    let lanes = (matched.iter())
+                        .filter_map(|watched| match watched {
+                            Watched::Lane(buffer) => workbench.holder(*buffer, cx),
+                            Watched::Editor(_) => None,
+                        })
+                        .collect::<Vec<_>>();
+                    let holders: Vec<Holder> = editors.chain(lanes).collect();
+                    workbench.check_buffers(holders.into_iter(), window, cx);
                 })
                 .ok();
         })
@@ -177,57 +215,110 @@ impl Workbench {
         editors
     }
 
-    /// Checks every open buffer that has a file.
-    pub(crate) fn check_open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let editors = self.file_editors(cx);
-        self.check_buffers(editors.into_iter(), window, cx);
+    /// What a check of `buffer` acts on now: an editor of it, else the
+    /// lanes' model of it, if a lane holds it.
+    fn holder(&self, buffer: BufferId, cx: &gpui::App) -> Option<Holder> {
+        match self.buffer_editors(buffer, cx).into_iter().next() {
+            Some(editor) => Some(Holder::Editor(editor)),
+            None => (self.lane_buffers(cx).borrow().holds(buffer)).then_some(Holder::Lane(buffer)),
+        }
     }
 
-    /// Checks the buffers `editors` show, each once.
-    fn check_buffers(
+    /// Reads `holder`'s model.
+    fn read_model<R>(
+        &self,
+        holder: &Holder,
+        cx: &gpui::App,
+        read: impl FnOnce(&fe_editor::EditorModel) -> R,
+    ) -> Option<R> {
+        match holder {
+            Holder::Editor(editor) => Some(read(editor.read(cx).model())),
+            Holder::Lane(buffer) => self
+                .lane_buffers(cx)
+                .borrow()
+                .with_model(*buffer, |model| read(model)),
+        }
+    }
+
+    /// Changes `holder`'s model; the workbench passes an editor's
+    /// notification on to its splits, and counts a lane buffer's hunks
+    /// again.
+    fn update_model(
         &mut self,
-        editors: impl Iterator<Item = Entity<EditorView>>,
-        window: &mut Window,
+        holder: &Holder,
         cx: &mut Context<Self>,
+        update: impl FnOnce(&mut fe_editor::EditorModel),
     ) {
-        let mut seen = HashSet::new();
-        for editor in editors {
-            if seen.insert(editor.read(cx).model().buffer().id()) {
-                self.check_file(&editor, window, cx);
+        match holder {
+            Holder::Editor(editor) => editor.update(cx, |editor, cx| {
+                update(editor.model_mut());
+                cx.notify();
+            }),
+            Holder::Lane(buffer) => {
+                let buffers = self.lane_buffers(cx);
+                buffers.borrow_mut().with_model_mut(*buffer, update);
+                // As an editor's edit does (`Workbench::editor_changed`):
+                // the panel lists the turn it shows again too.
+                if self.ai_changes.is_some() {
+                    self.sync_ai_changes(cx);
+                } else {
+                    self.sync_lanes(cx);
+                }
             }
         }
     }
 
-    /// Compares the file of `editor`'s buffer with the buffer's stamp, in
+    /// Checks every open buffer that has a file, and every lane buffer.
+    pub(crate) fn check_open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editors = self.file_editors(cx).into_iter().map(Holder::Editor);
+        let lanes =
+            (self.editorless_lane_buffers(cx).into_iter()).map(|(buffer, _)| Holder::Lane(buffer));
+        let holders: Vec<Holder> = editors.chain(lanes).collect();
+        self.check_buffers(holders.into_iter(), window, cx);
+    }
+
+    /// Checks the buffers `holders` hold, each once.
+    fn check_buffers(
+        &mut self,
+        holders: impl Iterator<Item = Holder>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut seen = HashSet::new();
+        for holder in holders {
+            let buffer = self.read_model(&holder, cx, |model| model.buffer().id());
+            if buffer.is_some_and(|buffer| seen.insert(buffer)) {
+                self.check_file(&holder, window, cx);
+            }
+        }
+    }
+
+    /// Compares the file of `holder`'s buffer with the buffer's stamp, in
     /// the background, and acts on what changed. Once more after the check
     /// running, if one is; after the save, if one runs. A buffer that
     /// doesn't know the file it came from (see
     /// [`Buffer::disk_stamp_known`]) isn't checked, as a save doesn't check
     /// it either.
-    fn check_file(
-        &mut self,
-        editor: &Entity<EditorView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let view = editor.read(cx);
-        let Some(path) = view.model().path().map(Path::to_owned) else {
+    fn check_file(&mut self, holder: &Holder, window: &mut Window, cx: &mut Context<Self>) {
+        let check = self.read_model(holder, cx, |model| {
+            let path = model.path()?;
+            (model.buffer().disk_stamp_known()).then(|| Check {
+                buffer: model.buffer().id(),
+                expected: model.buffer().disk_stamp(),
+                path: Rc::from(path),
+            })
+        });
+        let Some(check) = check.flatten() else {
             return;
         };
-        let model = view.model();
-        if !model.buffer().disk_stamp_known() {
-            return;
-        }
-        let check = Check {
-            buffer: model.buffer().id(),
-            expected: model.buffer().disk_stamp(),
-            path: Rc::from(path.as_path()),
-        };
+        let path = check.path.to_path_buf();
         if let Some(again) = self.disk_sync.checks.get_mut(&check.buffer) {
             *again = true;
             return;
         }
-        if view.is_saving() {
+        if let Holder::Editor(editor) = holder
+            && editor.read(cx).is_saving()
+        {
             self.check_after_save(check.buffer, window, cx);
             return;
         }
@@ -331,39 +422,40 @@ impl Workbench {
             return;
         }
         self.disk_sync.after_save.remove(&buffer);
-        if let Some(editor) = editor {
-            self.check_file(&editor, window, cx);
+        if let Some(holder) = self.holder(buffer, cx) {
+            self.check_file(&holder, window, cx);
         }
     }
 
-    /// The editor of `check`'s buffer to act on, as a step of the check
-    /// lands. None if it's closed, if a save of it runs (the check then
-    /// waits for the save), or if its stamp or path isn't the one the check
-    /// began with (a save or reload landed meanwhile, or its file was
+    /// What holds `check`'s buffer to act on, as a step of the check lands
+    /// (see [`Holder`]). None if it's gone, if a save of it runs (the check
+    /// then waits for the save), or if its stamp or path isn't the one the
+    /// check began with (a save or reload landed meanwhile, or its file was
     /// renamed: the check starts over, on the path it has now).
-    fn checked_editor(
+    fn checked_holder(
         &mut self,
         check: &Check,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Entity<EditorView>> {
-        let Some(editor) = self.buffer_editors(check.buffer, cx).into_iter().next() else {
+    ) -> Option<Holder> {
+        let Some(holder) = self.holder(check.buffer, cx) else {
             self.disk_sync.checks.remove(&check.buffer);
             return None;
         };
-        let view = editor.read(cx);
-        let stale = view.model().buffer().disk_stamp() != check.expected
-            || view.model().path() != Some(&*check.path);
-        if view.is_saving() {
+        let stale = self.read_model(&holder, cx, |model| {
+            model.buffer().disk_stamp() != check.expected || model.path() != Some(&*check.path)
+        });
+        let saving = matches!(&holder, Holder::Editor(editor) if editor.read(cx).is_saving());
+        if saving {
             self.disk_sync.checks.remove(&check.buffer);
             self.check_after_save(check.buffer, window, cx);
             None
-        } else if stale {
+        } else if stale != Some(false) {
             self.disk_sync.checks.remove(&check.buffer);
-            self.check_file(&editor, window, cx);
+            self.check_file(&holder, window, cx);
             None
         } else {
-            Some(editor)
+            Some(holder)
         }
     }
 
@@ -378,15 +470,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Next {
-        let Some(editor) = self.checked_editor(&check, window, cx) else {
+        let Some(holder) = self.checked_holder(&check, window, cx) else {
             return Next::Done;
         };
         let next = match stat {
             Ok(stamp) if stamp == check.expected => Next::Done,
             Ok(None) => {
-                editor.update(cx, |editor, _| {
-                    editor.model_mut().buffer_mut().set_disk_stamp(None)
-                });
+                self.set_stamp(&holder, None, cx);
                 Next::Done
             }
             Ok(Some(_)) => Next::Read(path),
@@ -408,33 +498,37 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor) = self.checked_editor(&check, window, cx) else {
+        let Some(holder) = self.checked_holder(&check, window, cx) else {
             return;
         };
         let Ok((file, stamp)) = read else {
             self.finish_check(check.buffer, window, cx);
             return;
         };
-        let (same, dirty) = {
-            let buffer = editor.read(cx).model().buffer();
-            (same_text(buffer.text(), &file.text), buffer.is_dirty())
+        let read = self.read_model(&holder, cx, |model| {
+            let buffer = model.buffer();
+            let same = same_text(buffer.text(), &file.text);
+            (same, buffer.is_dirty(), model.path().map(Path::to_owned))
+        });
+        let Some((same, dirty, path)) = read else {
+            return;
         };
-        if !same && let Some(history) = fe_gpui::pane_item::local_history(cx) {
-            let path = editor.read(cx).model().path().map(Path::to_owned);
-            if let Some(path) = path {
-                fe_gpui::pane_item::record_history(
-                    history,
-                    path,
-                    file.text.clone(),
-                    Reason::External,
-                    cx.background_executor(),
-                );
-            }
+        if !same
+            && let Some(history) = fe_gpui::pane_item::local_history(cx)
+            && let Some(path) = path
+        {
+            fe_gpui::pane_item::record_history(
+                history,
+                path,
+                file.text.clone(),
+                Reason::External,
+                cx.background_executor(),
+            );
         }
         if same {
-            set_stamp(&editor, stamp, cx);
+            self.set_stamp(&holder, Some(stamp), cx);
         } else if !dirty {
-            reload(&editor, file, stamp, cx);
+            self.reload(&holder, file, stamp, cx);
         } else {
             let ask = Ask { check, file, stamp };
             self.disk_sync.asks.push_back(ask);
@@ -450,16 +544,18 @@ impl Workbench {
             let Some(ask) = self.disk_sync.asks.pop_front() else {
                 return;
             };
-            let Some(editor) = self.checked_editor(&ask.check, window, cx) else {
+            let Some(holder) = self.checked_holder(&ask.check, window, cx) else {
                 continue;
             };
-            let (dirty, name) = {
-                let model = editor.read(cx).model();
+            let read = self.read_model(&holder, cx, |model| {
                 (model.is_dirty(), file_name(model.path()))
+            });
+            let Some((dirty, name)) = read else {
+                continue;
             };
             if !dirty {
                 // Saved or undone while it waited.
-                reload(&editor, ask.file, ask.stamp, cx);
+                self.reload(&holder, ask.file, ask.stamp, cx);
                 self.finish_check(ask.check.buffer, window, cx);
                 continue;
             }
@@ -499,10 +595,10 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.disk_sync.asking = false;
-        if let Some(editor) = self.checked_editor(&ask.check, window, cx) {
+        if let Some(holder) = self.checked_holder(&ask.check, window, cx) {
             match answer {
-                Some(RELOAD) => reload(&editor, ask.file, ask.stamp, cx),
-                Some(KEEP_MINE) => set_stamp(&editor, ask.stamp, cx),
+                Some(RELOAD) => self.reload(&holder, ask.file, ask.stamp, cx),
+                Some(KEEP_MINE) => self.set_stamp(&holder, Some(ask.stamp), cx),
                 _ => {}
             }
             self.finish_check(ask.check.buffer, window, cx);
@@ -514,26 +610,37 @@ impl Workbench {
     /// meanwhile.
     fn finish_check(&mut self, buffer: BufferId, window: &mut Window, cx: &mut Context<Self>) {
         if self.disk_sync.checks.remove(&buffer) == Some(true)
-            && let Some(editor) = self.buffer_editors(buffer, cx).into_iter().next()
+            && let Some(holder) = self.holder(buffer, cx)
         {
-            self.check_file(&editor, window, cx);
+            self.check_file(&holder, window, cx);
         }
     }
-}
 
-/// Reloads `editor`'s buffer from `file`, as one undoable edit; the
-/// workbench passes the notification on to its splits.
-fn reload(editor: &Entity<EditorView>, file: DecodedFile, stamp: DiskStamp, cx: &mut gpui::App) {
-    editor.update(cx, |editor, cx| {
-        editor.model_mut().reload(file, Some(stamp));
-        cx.notify();
-    });
-}
+    /// Reloads `holder`'s buffer from `file`, as one undoable edit.
+    fn reload(
+        &mut self,
+        holder: &Holder,
+        file: DecodedFile,
+        stamp: DiskStamp,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_model(holder, cx, |model| {
+            model.reload(file, Some(stamp));
+        });
+    }
 
-fn set_stamp(editor: &Entity<EditorView>, stamp: DiskStamp, cx: &mut gpui::App) {
-    editor.update(cx, |editor, _| {
-        editor.model_mut().buffer_mut().set_disk_stamp(Some(stamp))
-    });
+    fn set_stamp(&mut self, holder: &Holder, stamp: Option<DiskStamp>, cx: &mut Context<Self>) {
+        match holder {
+            Holder::Editor(editor) => editor.update(cx, |editor, _| {
+                editor.model_mut().buffer_mut().set_disk_stamp(stamp)
+            }),
+            Holder::Lane(buffer) => {
+                let buffers = self.lane_buffers(cx);
+                (buffers.borrow_mut())
+                    .with_model_mut(*buffer, |model| model.buffer_mut().set_disk_stamp(stamp));
+            }
+        }
+    }
 }
 
 /// Whether `a` and `b` hold the same text.
@@ -571,11 +678,11 @@ fn same_text(a: &Text, b: &Text) -> bool {
 /// those whose files `changed` names, as given or resolved.
 fn matching(
     fs: &dyn FsHost,
-    editors: Vec<(EntityId, PathBuf, Option<PathBuf>)>,
+    editors: Vec<(Watched, PathBuf, Option<PathBuf>)>,
     changed: Vec<PathBuf>,
-) -> (Vec<(EntityId, PathBuf, PathBuf)>, HashSet<EntityId>) {
+) -> (Vec<(Watched, PathBuf, PathBuf)>, HashSet<Watched>) {
     let mut resolved = Vec::new();
-    let editors: Vec<(EntityId, PathBuf, PathBuf)> = (editors.into_iter())
+    let editors: Vec<(Watched, PathBuf, PathBuf)> = (editors.into_iter())
         .map(|(editor, path, cached)| {
             let canonical = cached.unwrap_or_else(|| {
                 let canonical = canonicalize_on(fs, &path);
@@ -676,7 +783,7 @@ impl TestCounts {
 
 #[cfg(test)]
 #[path = "disk_sync_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "disk_sync_rename_tests.rs"]

@@ -783,7 +783,8 @@ impl Workbench {
     }
 
     /// A new model over the open buffer of the file at `path`, found by its
-    /// real path: a tab's, else a diff view's working side's.
+    /// real path: a tab's, else the one a lane holds for it
+    /// (`lane_buffers.rs`), else a diff view's working side's.
     fn file_model(&self, path: &Path, cx: &App) -> Option<EditorModel> {
         let editors = self.open_editors(cx);
         let path_of =
@@ -796,7 +797,7 @@ impl Workbench {
             });
         match editor {
             Some(editor) => Some(editor.read(cx).model().split()),
-            None => Self::diff_source(path, cx),
+            None => (self.lane_model(path, cx)).or_else(|| Self::diff_source(path, cx)),
         }
     }
 
@@ -1974,4 +1975,4 @@ impl Workbench {
 
 #[cfg(test)]
 #[path = "git_diff_tests.rs"]
-mod git_diff_tests;
+pub(crate) mod git_diff_tests;

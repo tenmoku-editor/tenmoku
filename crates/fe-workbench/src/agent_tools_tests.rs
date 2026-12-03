@@ -1944,16 +1944,21 @@ fn a_stale_hunk_undone_and_closed_reads_as_no_longer_applying(cx: &mut TestAppCo
         buffer.undo(|_| true).unwrap();
     });
     cx.run_until_parked();
+    // Its editor goes with the tab.
+    drop(editor);
     close_active(&workbench, cx);
     assert!(!is_open(&workbench, &a, cx));
     // Read again: the review can't follow a stale hunk, and the chat
-    // doesn't make it pending behind its back.
+    // doesn't make it pending behind its back. The lane kept it, detached
+    // as the tab closed, and it comes back stale on the file read again
+    // (`lane_buffers.rs`).
     proposals.borrow_mut().begin_turn("chat:1", ai());
     assert_eq!(
         read(&workbench, &proposals, "a.txt", cx).unwrap(),
         "[1 of your earlier changes no longer apply]\none\ntwo\n"
     );
-    assert_eq!(proposal.borrow().buffer(), held);
+    assert_ne!(proposal.borrow().buffer(), held);
+    assert_eq!(proposal.borrow().status_count(HunkStatus::Stale), 1);
     assert_eq!(proposal.borrow().status_count(HunkStatus::Pending), 0);
 }
 
@@ -2468,4 +2473,244 @@ fn a_file_only_a_diff_shows_is_proposed_on_a_tab_the_review_reaches(cx: &mut Tes
     });
     cx.run_until_parked();
     assert_eq!(text(cx), "one\ntwo\n");
+}
+
+#[gpui::test]
+fn the_chat_proposing_on_a_file_a_background_lane_holds_shares_its_buffer(cx: &mut TestAppContext) {
+    use fe_editor::lane::{Backing, LaneKind};
+    let dir = folder();
+    let root = dir.path();
+    let path = root.join("a.txt");
+    fs::write(&path, "one\ntwo\nthree\n").unwrap();
+    let (workbench, cx) = opened(cx, root);
+    // Another lane proposes on the file, which no editor shows.
+    let theirs = workbench.update(cx, |workbench, cx| {
+        let id = workbench
+            .open_lane(
+                "Claude Agent".into(),
+                "acp.claude-agent".into(),
+                Some("s2".into()),
+                LaneKind::External { host: "acp".into() },
+                Backing::Shared,
+                cx,
+            )
+            .unwrap();
+        workbench.lane_propose(
+            id,
+            &path,
+            |snapshot| {
+                let at = snapshot.text().to_string().find("two").unwrap();
+                ProposedChange::from_edits(snapshot, [(at..at + 3, "2")], ai())
+            },
+            cx,
+        )
+    });
+    let theirs = theirs.expect("the file reads");
+    cx.run_until_parked();
+    assert!(!is_open(&workbench, &path, cx));
+
+    let proposals = Rc::new(RefCell::new(ChatProposals::new()));
+    proposals.borrow_mut().begin_turn("chat:0", ai());
+    propose_to(
+        &workbench,
+        &proposals,
+        "a.txt",
+        vec![edit("two", "TWO")],
+        cx,
+    )
+    .unwrap();
+    let editor = editor_of(&workbench, &path, cx);
+    let buffer = editor.read_with(cx, |editor, _| editor.model().buffer().id());
+    assert_eq!(buffer, theirs.borrow().buffer(), "the lanes' buffer");
+    let ours = proposals.borrow().proposal(&path).unwrap();
+    assert_eq!(ours.borrow().buffer(), buffer);
+    assert!(hand_in(&workbench, &proposals, cx));
+
+    // Accepting the chat's stales the other lane's, on the one text.
+    editor.update(cx, |editor, cx| {
+        let id = ours.borrow().hunks(editor.model().buffer().current())[0].id;
+        editor.accept_hunk(id, cx).unwrap();
+    });
+    cx.run_until_parked();
+    let current = editor.read_with(cx, |editor, _| editor.model().buffer().current().clone());
+    assert_eq!(theirs.borrow().hunks(&current)[0].status, HunkStatus::Stale);
+}
+
+/// Opens `path` in the active pane.
+fn reopen(workbench: &Entity<Workbench>, path: &Path, cx: &mut VisualTestContext) {
+    let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
+    let path = path.to_owned();
+    cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(path, window, cx)));
+    cx.run_until_parked();
+}
+
+/// The statuses of `proposal`'s hunks in `editor`'s buffer, and whether
+/// it's on that buffer and shown there.
+fn shown_in(
+    editor: &Entity<EditorView>,
+    proposal: &Rc<RefCell<ProposedChange>>,
+    cx: &mut VisualTestContext,
+) -> (bool, Vec<HunkStatus>) {
+    editor.read_with(cx, |editor, _| {
+        let current = editor.model().buffer().current().clone();
+        let on = proposal.borrow().buffer() == current.id()
+            && (editor.proposals().iter()).any(|shown| Rc::ptr_eq(shown, proposal));
+        let statuses = (proposal.borrow().hunks(&current).iter())
+            .map(|hunk| hunk.status)
+            .collect();
+        (on, statuses)
+    })
+}
+
+#[gpui::test]
+fn a_tool_turns_proposal_closed_and_reopened_comes_back_and_is_recorded(cx: &mut TestAppContext) {
+    let dir = folder();
+    let a = dir.path().join("a.txt");
+    fs::write(&a, "one\ntwo\nthree\n").unwrap();
+    let (workbench, cx) = opened(cx, dir.path());
+    let proposals = Rc::new(RefCell::new(ChatProposals::new()));
+    workbench.update(cx, |workbench, cx| {
+        workbench
+            .lanes
+            .update(cx, |store, _| store.follow_chat(&proposals))
+    });
+    proposals.borrow_mut().begin_turn("chat:0", ai());
+    propose_to(
+        &workbench,
+        &proposals,
+        "a.txt",
+        vec![edit("two", "TWO")],
+        cx,
+    )
+    .unwrap();
+    let proposal = proposals.borrow().proposal(&a).unwrap();
+    let first = proposal.borrow().buffer();
+    close_active(&workbench, cx);
+    assert!(!is_open(&workbench, &a, cx));
+
+    // The turn still running: the lane's record keeps its hunk.
+    let record = workbench.update(cx, |workbench, cx| workbench.lane_record(cx));
+    let files = &record.patches[&crate::lanes::chat_lane()].files;
+    assert!(files.iter().any(|file| file.path == a), "{files:?}");
+
+    reopen(&workbench, &a, cx);
+    let editor = editor_of(&workbench, &a, cx);
+    let buffer = editor.read_with(cx, |editor, _| editor.model().buffer().id());
+    assert_ne!(buffer, first, "a new buffer");
+    assert_eq!(proposal.borrow().buffer(), buffer, "followed to it");
+    // Not shown to decide until a changeset takes it, which keeps the
+    // checkpoint of its accepts for Revert Turn.
+    assert_eq!(
+        shown_in(&editor, &proposal, cx),
+        (false, vec![HunkStatus::Pending])
+    );
+    assert!(hand_in(&workbench, &proposals, cx));
+    let id = editor.read_with(cx, |editor, _| {
+        proposal.borrow().hunks(editor.model().buffer().current())[0].id
+    });
+    editor
+        .update(cx, |editor, cx| editor.accept_hunk(id, cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.run_ai_changes_op(crate::ai_changes_panel::AiChangesOp::Revert, window, cx)
+        })
+    });
+    cx.run_until_parked();
+    if cx.pending_prompt().is_some() {
+        cx.simulate_prompt_answer("Revert");
+        cx.run_until_parked();
+    }
+    let text = editor.read_with(cx, |editor, _| editor.model().buffer().text().to_string());
+    assert_eq!(text, "one\ntwo\nthree\n", "Revert Turn has the accept");
+}
+
+#[gpui::test]
+fn a_review_given_back_closed_and_reopened_comes_back_decided(cx: &mut TestAppContext) {
+    let dir = folder();
+    let a = dir.path().join("a.txt");
+    fs::write(&a, "one\ntwo\nthree\n").unwrap();
+    let (workbench, cx) = opened(cx, dir.path());
+    let proposals = Rc::new(RefCell::new(ChatProposals::new()));
+    workbench.update(cx, |workbench, cx| {
+        workbench
+            .lanes
+            .update(cx, |store, _| store.follow_chat(&proposals))
+    });
+    proposals.borrow_mut().begin_turn("chat:0", ai());
+    let edits = vec![edit("one", "ONE"), edit("three", "THREE")];
+    propose_to(&workbench, &proposals, "a.txt", edits, cx).unwrap();
+    assert!(hand_in(&workbench, &proposals, cx));
+    let proposal = proposals.borrow().proposal(&a).unwrap();
+    // Another review replaces the chat's, which is given back.
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_changeset(Changeset::new("review", Origin::User), window, cx)
+        })
+    });
+    cx.run_until_parked();
+    let editor = editor_of(&workbench, &a, cx);
+    let id = editor.read_with(cx, |editor, _| {
+        proposal.borrow().hunks(editor.model().buffer().current())[0].id
+    });
+    editor
+        .update(cx, |editor, cx| editor.reject_hunk(id, cx))
+        .unwrap();
+    cx.run_until_parked();
+    let first = proposal.borrow().buffer();
+    drop(editor);
+    close_active(&workbench, cx);
+    assert!(!is_open(&workbench, &a, cx));
+
+    reopen(&workbench, &a, cx);
+    let editor = editor_of(&workbench, &a, cx);
+    assert_ne!(proposal.borrow().buffer(), first, "a new buffer");
+    assert_eq!(
+        shown_in(&editor, &proposal, cx),
+        (true, vec![HunkStatus::Rejected, HunkStatus::Pending])
+    );
+}
+
+#[gpui::test]
+fn a_proposal_detached_then_handed_in_while_its_file_is_gone_comes_back(cx: &mut TestAppContext) {
+    let dir = folder();
+    let a = dir.path().join("a.txt");
+    fs::write(&a, "one\ntwo\nthree\n").unwrap();
+    let (workbench, cx) = opened(cx, dir.path());
+    let proposals = Rc::new(RefCell::new(ChatProposals::new()));
+    workbench.update(cx, |workbench, cx| {
+        workbench
+            .lanes
+            .update(cx, |store, _| store.follow_chat(&proposals))
+    });
+    proposals.borrow_mut().begin_turn("chat:0", ai());
+    propose_to(
+        &workbench,
+        &proposals,
+        "a.txt",
+        vec![edit("two", "TWO")],
+        cx,
+    )
+    .unwrap();
+    let proposal = proposals.borrow().proposal(&a).unwrap();
+    let first = proposal.borrow().buffer();
+    close_active(&workbench, cx);
+    // Gone as the turn ends: its changeset takes the proposal unopened.
+    fs::remove_file(&a).unwrap();
+    hand_in(&workbench, &proposals, cx);
+    workbench.update(cx, |workbench, cx| workbench.sync_ai_changes(cx));
+    cx.run_until_parked();
+    let record = workbench.update(cx, |workbench, cx| workbench.lane_record(cx));
+    let files = &record.patches[&crate::lanes::chat_lane()].files;
+    assert!(files.iter().any(|file| file.path == a), "{files:?}");
+
+    fs::write(&a, "one\ntwo\nthree\n").unwrap();
+    reopen(&workbench, &a, cx);
+    let editor = editor_of(&workbench, &a, cx);
+    assert_ne!(proposal.borrow().buffer(), first, "a new buffer");
+    assert_eq!(
+        shown_in(&editor, &proposal, cx),
+        (true, vec![HunkStatus::Pending])
+    );
 }

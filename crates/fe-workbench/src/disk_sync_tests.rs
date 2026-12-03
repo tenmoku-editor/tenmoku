@@ -82,7 +82,7 @@ fn batch(workbench: &Entity<Workbench>, changes: Vec<FsChange>, cx: &mut VisualT
 
 /// Writes `text` to `path` as another program would, its modified time
 /// moved on so the change shows however coarse the file system's clock.
-fn rewrite(path: &Path, text: &str) {
+pub(crate) fn rewrite(path: &Path, text: &str) {
     static LATER: AtomicU64 = AtomicU64::new(1);
     fs::write(path, text).unwrap();
     let later = Duration::from_secs(10 * LATER.fetch_add(1, Ordering::Relaxed));

@@ -1581,7 +1581,7 @@ pub(crate) mod vim_host;
 pub(crate) mod git_commands;
 
 #[path = "git_diff.rs"]
-mod git_diff;
+pub(crate) mod git_diff;
 
 #[path = "git_stage.rs"]
 mod git_stage;
@@ -1629,7 +1629,7 @@ mod todo_picker;
 mod todo_commands;
 
 #[path = "hot_exit.rs"]
-mod hot_exit;
+pub(crate) mod hot_exit;
 
 #[path = "toast.rs"]
 pub(crate) mod toast;

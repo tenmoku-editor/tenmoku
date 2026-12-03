@@ -505,3 +505,77 @@ fn a_hunk_that_changes_nothing_accepts_without_a_transaction() {
     );
     assert!(only.is_resolved());
 }
+
+/// Decisions come back as restored, without an edit: an accepted hunk
+/// landed where its text is (or as edited since), a rejected one
+/// rejected, a pending one pending, and one with no place stale.
+#[test]
+fn restored_hunks_keep_their_decisions_without_touching_the_buffer() {
+    use fe_buffer::RestoredHunk;
+    let text = "fn one() {\n    10\n}\n\nfn two() {\n    2\n}\n";
+    let buffer = Buffer::new(text);
+    let current = buffer.snapshot();
+    let at = |needle: &str| {
+        let start = text.find(needle).unwrap();
+        Some(start..start + needle.len())
+    };
+    let hunk = |at, old: &str, new: &str, status| RestoredHunk {
+        at,
+        old_text: old.into(),
+        new_text: new.into(),
+        status,
+    };
+    let proposal = ProposedChange::from_restored(
+        &current,
+        vec![
+            hunk(at("    10\n"), "    1\n", "    10\n", HunkStatus::Accepted),
+            hunk(at("    2\n"), "    2\n", "    20\n", HunkStatus::Pending),
+            hunk(at("fn two"), "fn two", "fn TWO", HunkStatus::Rejected),
+            hunk(None, "gone", "here", HunkStatus::Pending),
+        ],
+        ai(),
+    )
+    .unwrap();
+    assert_eq!(buffer.version(), current.version(), "no edit");
+    let hunks = proposal.hunks(&buffer.snapshot());
+    let statuses: Vec<_> = hunks.iter().map(|hunk| hunk.status).collect();
+    assert_eq!(
+        statuses,
+        [
+            HunkStatus::Accepted,
+            HunkStatus::Pending,
+            HunkStatus::Rejected,
+            HunkStatus::Stale
+        ]
+    );
+    assert_eq!(hunks[0].range, at("    10\n").unwrap());
+    assert_eq!(&*hunks[0].old_text, "    1\n");
+    assert_eq!(proposal.status_count(HunkStatus::Accepted), 1);
+}
+
+/// An accepted hunk restored is undone as one accepted live is: its old
+/// text put back where it landed, and reset, it's pending there.
+#[test]
+fn a_restored_accept_undone_is_pending_again() {
+    use fe_buffer::RestoredHunk;
+    let text = "a\nB\nc\n";
+    let mut buffer = Buffer::new(text);
+    let current = buffer.snapshot();
+    let mut proposal = ProposedChange::from_restored(
+        &current,
+        vec![RestoredHunk {
+            at: Some(2..4),
+            old_text: "b\n".into(),
+            new_text: "B\n".into(),
+            status: HunkStatus::Accepted,
+        }],
+        ai(),
+    )
+    .unwrap();
+    let id = proposal.hunks(&buffer.snapshot())[0].id;
+    buffer.edit([(2..4, "b\n")], Origin::User);
+    proposal.reset_to_pending(id).unwrap();
+    let hunks = proposal.hunks(&buffer.snapshot());
+    assert_eq!(hunks[0].status, HunkStatus::Pending);
+    assert_eq!(hunks[0].range, 2..4);
+}

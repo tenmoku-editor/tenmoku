@@ -315,7 +315,8 @@ impl Workbench {
                 !ours && tab.item().path(cx).is_some_and(|other| same(&other))
             });
         let reading = (panes.iter()).any(|pane| pane.read(cx).reading().any(same));
-        shown || reading || self.launch_reading(cx).is_some_and(same)
+        let lanes = self.lanes_use_file(same, model.buffer().id(), cx);
+        shown || reading || lanes || self.launch_reading(cx).is_some_and(same)
     }
 
     /// After a Save As of `editor`'s buffer: the tabs take its path as it

@@ -998,6 +998,23 @@ fn review_passes_over_work_it_cant_show(cx: &mut TestAppContext) {
     fs::write(&c, "fn other() {}\n").unwrap();
     fs::remove_file(&d).unwrap();
 
+    // The turn whose file changed under it is followed to it as the file
+    // opens, its hunk back stale over the other text (one buffer per path,
+    // card 8): that one it can show, to reject.
+    review(cx);
+    assert_eq!(active(&workbench, cx), (c.clone(), 0));
+    let editor = editor_of(&workbench, &c, cx);
+    editor.read_with(cx, |editor, _| {
+        let current = editor.model().buffer().current().clone();
+        let statuses: Vec<_> = (changed.borrow().hunks(&current).iter())
+            .map(|hunk| hunk.status)
+            .collect();
+        assert_eq!(statuses, [fe_buffer::HunkStatus::Stale]);
+    });
+    drop(editor);
+    close(&workbench, &c, cx);
+    fs::remove_file(&c).unwrap();
+
     review(cx);
     assert_reviewing(&workbench, &a, &loose, cx);
     for proposal in [&gone, &changed, &shown] {

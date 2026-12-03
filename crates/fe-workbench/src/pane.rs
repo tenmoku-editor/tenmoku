@@ -955,7 +955,12 @@ impl Pane {
             }
         };
         let head = viewer.read(cx).model().head();
-        let model = EditorModel::new(buffer, Some(view.path().to_owned()));
+        // The file's buffer another editor, a diff or the lanes hold, if
+        // one does, as any other opening takes it.
+        let path = view.path().to_owned();
+        let model = self
+            .peer_model(&path, window, cx)
+            .unwrap_or_else(|| EditorModel::new(buffer, Some(path)));
         let editor = self.new_editor(model, cx);
         editor.update(cx, |editor, cx| {
             let text = editor.model().text();
@@ -1104,7 +1109,7 @@ impl Pane {
             }
         };
         let model = self
-            .peer_model(&path, cx)
+            .peer_model(&path, window, cx)
             .unwrap_or_else(|| EditorModel::new(loader::buffer_or_new(buffer), Some(path.clone())));
         let editor = self.new_editor(model, cx);
         match ix {
@@ -1371,7 +1376,7 @@ impl Pane {
         // An image opens in its viewer, though another pane has the file open as
         // text (`Pane::open_as_text`): that buffer is shared only by it.
         let peer = self
-            .peer_model(&path, cx)
+            .peer_model(&path, window, cx)
             .filter(|_| !loader::is_image(&path));
         if let Some(model) = peer {
             let ix = if preview {
@@ -1548,7 +1553,7 @@ impl Pane {
                 let ix = open.unwrap_or_else(|| {
                     let item: Box<dyn ItemHandle> = match opened {
                         Opened::Text(buffer) => {
-                            let model = self.peer_model(&path, cx).unwrap_or_else(|| {
+                            let model = self.peer_model(&path, window, cx).unwrap_or_else(|| {
                                 EditorModel::new(loader::buffer_or_new(buffer), Some(path))
                             });
                             Box::new(self.new_editor(model, cx))
@@ -2023,14 +2028,17 @@ impl Pane {
     /// A model over the buffer of another pane's editor for `path`, if one
     /// has it open; or else over the working buffer of a diff view of the
     /// file, found by its real path, which `git_diff` may have read for the
-    /// diff alone. A viewer has no buffer to share.
-    fn peer_model(&self, path: &Path, cx: &App) -> Option<EditorModel> {
+    /// diff alone; or else over the buffer a lane holds for the file
+    /// ([`crate::open::lane_model`]), which a diff view opened on the file
+    /// takes too. A viewer has no buffer to share.
+    fn peer_model(&self, path: &Path, window: &Window, cx: &App) -> Option<EditorModel> {
         let item = self.state.peer_item(cx, |item| {
             item.downcast_ref::<EditorView>().is_some() && item.path(cx).as_deref() == Some(path)
         });
         match item.and_then(|item| item.downcast::<EditorView>()) {
             Some(editor) => Some(editor.read(cx).model().split()),
-            None => crate::Workbench::diff_source(path, cx),
+            None => crate::Workbench::diff_source(path, cx)
+                .or_else(|| crate::open::lane_model(path, window, cx)),
         }
     }
 

@@ -347,7 +347,7 @@ fn lsp_follows(cx: &mut TestAppContext) {
 
 /// Saves `editor` as `path` through the workbench, as the save panel's
 /// answer does, without running the save.
-fn save_as(
+pub(crate) fn save_as(
     workbench: &Entity<Workbench>,
     editor: &Entity<EditorView>,
     path: &Path,

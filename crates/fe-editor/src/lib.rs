@@ -71,7 +71,7 @@ pub mod word_completion;
 pub use agent_rows::{AgentRows, LaneMark};
 pub use auto_indent::IndentSuggestion;
 pub use changeset::{
-    BufferSet, Changeset, ChangesetError, Counts, FileEntry, RevertOutcome, Summary,
+    BufferSet, Changeset, ChangesetError, Counts, DetachedHunks, FileEntry, RevertOutcome, Summary,
 };
 pub use comment::CommentTokens;
 pub use disk::{SaveError, SaveJob, Saved, save_target};

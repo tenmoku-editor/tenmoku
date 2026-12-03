@@ -29,14 +29,14 @@ use crate::{Launch, Workbench};
 
 /// A root holding `a.txt`, its layouts and its backups, in a temporary
 /// state directory.
-pub(super) struct Project {
+pub(crate) struct Project {
     _dir: tempfile::TempDir,
-    pub(super) root: PathBuf,
+    pub(crate) root: PathBuf,
     layouts: LayoutStore,
     backups: BackupStore,
 }
 
-pub(super) fn project() -> Project {
+pub(crate) fn project() -> Project {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("project");
     std::fs::create_dir(&root).unwrap();
@@ -78,7 +78,7 @@ pub(super) fn crash_image(project: &Project) -> Project {
     in_state_dir(image, project.root.clone())
 }
 
-pub(super) fn init(vim: bool, cx: &mut TestAppContext) {
+pub(crate) fn init(vim: bool, cx: &mut TestAppContext) {
     cx.update(|cx| {
         fe_gpui::init(cx);
         crate::init(cx);
@@ -117,7 +117,7 @@ fn open(
 
 /// A launch on the root: its first window, restoring its entry if it has
 /// one.
-pub(super) fn launch(
+pub(crate) fn launch(
     project: &Project,
     cx: &mut TestAppContext,
 ) -> (Entity<Workbench>, VisualTestContext) {
@@ -143,19 +143,24 @@ pub(super) fn open_file(
     project: &Project,
     cx: &mut VisualTestContext,
 ) {
+    open_path(workbench, &project.root.join("a.txt"), cx);
+}
+
+/// Opens the file at `path` in the active pane, focused.
+pub(crate) fn open_path(workbench: &Entity<Workbench>, path: &Path, cx: &mut VisualTestContext) {
     let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
-    let path = project.root.join("a.txt");
+    let path = path.to_owned();
     cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(path, window, cx)));
     draw(cx);
 }
 
-pub(super) fn draw(cx: &mut VisualTestContext) {
+pub(crate) fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.run_until_parked();
 }
 
-fn run(id: &str, cx: &mut VisualTestContext) {
+pub(crate) fn run(id: &str, cx: &mut VisualTestContext) {
     let run = RunCommand(
         Invocation::of(id)
             .unwrap()
@@ -165,7 +170,7 @@ fn run(id: &str, cx: &mut VisualTestContext) {
     draw(cx);
 }
 
-pub(super) fn wait(time: Duration, cx: &mut VisualTestContext) {
+pub(crate) fn wait(time: Duration, cx: &mut VisualTestContext) {
     cx.executor().advance_clock(time);
     draw(cx);
 }
@@ -220,7 +225,7 @@ fn show(workbench: &Entity<Workbench>, ix: usize, cx: &mut VisualTestContext) {
 }
 
 /// The backups' texts, oldest first.
-pub(super) fn backups(project: &Project) -> Vec<String> {
+pub(crate) fn backups(project: &Project) -> Vec<String> {
     (newest(project).into_iter())
         .map(|backup| backup.text.to_string())
         .collect()

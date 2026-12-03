@@ -63,6 +63,19 @@ pub struct DetachedHunk {
     pub stale: bool,
 }
 
+/// One hunk of a proposal saved earlier, decided or not, for
+/// [`ProposedChange::from_restored`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredHunk {
+    /// Where the hunk is in the text it is restored against, or `None` if
+    /// it couldn't be placed: a pending hunk's old text, an accepted one's
+    /// text as it landed (or as edited since).
+    pub at: Option<Range<usize>>,
+    pub old_text: Arc<str>,
+    pub new_text: Arc<str>,
+    pub status: HunkStatus,
+}
+
 /// A placed [`DetachedHunk`] whose old text isn't the text at its range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetachedMismatch {
@@ -258,13 +271,46 @@ impl ProposedChange {
         hunks: Vec<DetachedHunk>,
         origin: Origin,
     ) -> Result<Self, DetachedMismatch> {
+        let hunks = (hunks.into_iter())
+            .map(|hunk| RestoredHunk {
+                at: hunk.at,
+                old_text: hunk.old_text,
+                new_text: hunk.new_text,
+                status: match hunk.stale {
+                    true => HunkStatus::Stale,
+                    false => HunkStatus::Pending,
+                },
+            })
+            .collect();
+        Self::from_restored(current, hunks, origin)
+    }
+
+    /// Restores a proposal saved earlier with its decisions, as hunks in
+    /// `current`, in the order given, without touching the buffer. A
+    /// pending hunk is as in [`ProposedChange::from_detached`]: pending at
+    /// `at`, which must hold its old text, or stale for good if it has no
+    /// `at`. An accepted hunk is accepted, landed at `at` whatever text is
+    /// there now (an empty range at the start if it has none), so a
+    /// revert can find it; a rejected one is rejected; a stale one is
+    /// stale for good.
+    ///
+    /// # Errors
+    /// [`DetachedMismatch`] for the first placed pending hunk whose range
+    /// isn't in `current` or doesn't hold its old text.
+    ///
+    /// # Panics
+    /// If two placed pending hunks overlap, or aren't in text order.
+    pub fn from_restored(
+        current: &BufferSnapshot,
+        hunks: Vec<RestoredHunk>,
+        origin: Origin,
+    ) -> Result<Self, DetachedMismatch> {
         let text = current.text();
         let mut prev_end = 0;
         let mut rows = Vec::with_capacity(hunks.len());
         for (index, hunk) in hunks.into_iter().enumerate() {
-            let stale = hunk.stale || hunk.at.is_none();
-            let range = match hunk.at {
-                Some(at) if !hunk.stale => {
+            let (range, status) = match (hunk.status, hunk.at) {
+                (HunkStatus::Pending, Some(at)) => {
                     let held = clip_range(current, at.clone()) == at
                         && at.start <= at.end
                         && text.range_eq(at.clone(), &hunk.old_text);
@@ -276,16 +322,17 @@ impl ProposedChange {
                         "detached hunks overlap or are unsorted"
                     );
                     prev_end = at.end;
-                    at
+                    (at, HunkStatus::Pending)
                 }
-                Some(at) => clip_range(current, at),
-                None => 0..0,
+                (HunkStatus::Pending, None) => (0..0, HunkStatus::Stale),
+                (status, Some(at)) => (clip_range(current, at), status),
+                (status, None) => (0..0, status),
             };
             rows.push((
                 range,
                 hunk.old_text,
                 normalize_newlines(hunk.new_text),
-                stale,
+                status,
             ));
         }
         let mut change = Self::new(
@@ -295,10 +342,18 @@ impl ProposedChange {
                 .collect(),
             origin,
         );
-        for (hunk, (.., stale)) in change.hunks.iter_mut().zip(&rows) {
-            if *stale {
-                hunk.sticky_stale = true;
-                hunk.status.set(HunkStatus::Stale);
+        for (hunk, (range, .., status)) in change.hunks.iter_mut().zip(&rows) {
+            match status {
+                HunkStatus::Pending => {}
+                HunkStatus::Stale => {
+                    hunk.sticky_stale = true;
+                    hunk.status.set(HunkStatus::Stale);
+                }
+                HunkStatus::Accepted => {
+                    hunk.landed = Some(anchors(current, range.clone()));
+                    hunk.status.set(HunkStatus::Accepted);
+                }
+                HunkStatus::Rejected => hunk.status.set(HunkStatus::Rejected),
             }
         }
         Ok(change)

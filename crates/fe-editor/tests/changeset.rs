@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
 };
 
-use fe_buffer::{Buffer, BufferId, Origin, ProposedChange};
+use fe_buffer::{Buffer, BufferId, HunkStatus, Origin, ProposedChange};
 use fe_editor::{BufferSet, Changeset, ChangesetError, RevertOutcome};
 
 const TWO_FNS: &str = "fn one() {\n    1\n}\n\nfn two() {\n    2\n}\n";
@@ -893,4 +893,102 @@ fn an_arbitrary_manual_replacement_of_a_rejected_hunk_survives_reopening() {
     cs.revert(&mut set);
     assert!(set.text(id).contains("    something else\n"));
     assert!(set.text(id).contains("    1\n"));
+}
+
+#[test]
+fn a_detached_file_reattaches_as_recorded_without_moving_another_proposal() {
+    let (mut set, mut cs, [(a, pa), _]) = fixture();
+    let ids = hunk_ids(&set, a, &pa);
+    cs.accept_hunk(&mut set, Path::new("a.rs"), ids[0]).unwrap();
+    let detached_at = set.buffers[&a].current().clone();
+    cs.detach(a, &detached_at);
+    assert_eq!(
+        cs.detached().map(|(path, ..)| path).collect::<Vec<_>>(),
+        [Path::new("a.rs")]
+    );
+
+    // The file's next buffer, with what was saved, and another proposal
+    // on it already, past the hunks.
+    let saved = set.text(a);
+    set.buffers.remove(&a);
+    let buffer = Buffer::new(&saved);
+    let id = buffer.id();
+    let end = saved.len();
+    let theirs = ProposedChange::from_edits(&buffer.snapshot(), [(end..end, "// end\n")], ai());
+    set.buffers.insert(id, buffer);
+    cs.reattach(&mut set, Path::new("a.rs"), id).unwrap();
+
+    let statuses = |set: &Set, p: &ProposedChange| -> Vec<HunkStatus> {
+        (p.hunks(set.buffers[&id].current()).iter())
+            .map(|h| h.status)
+            .collect()
+    };
+    assert_eq!(pa.borrow().buffer(), id, "whoever holds it follows");
+    assert_eq!(
+        statuses(&set, &pa.borrow()),
+        [HunkStatus::Accepted, HunkStatus::Pending]
+    );
+    assert_eq!(statuses(&set, &theirs), [HunkStatus::Pending]);
+    assert_eq!(set.text(id), saved);
+    assert_eq!(cs.detached().count(), 0);
+    let entry = &cs.files(&mut set)[0];
+    assert_eq!((entry.counts.accepted, entry.counts.pending), (1, 1));
+    // Revert Turn has the accept: the text before it comes back.
+    assert_eq!(
+        cs.revert(&mut set)[0],
+        RevertOutcome::Reverted {
+            path: "a.rs".into(),
+            reapplied: true
+        }
+    );
+    assert_eq!(set.text(id), TWO_FNS);
+}
+
+#[test]
+fn a_detached_file_over_discarded_text_keeps_its_decisions_for_revert() {
+    let (mut set, mut cs, [(a, pa), _]) = fixture();
+    let ids = hunk_ids(&set, a, &pa);
+    cs.accept_hunk(&mut set, Path::new("a.rs"), ids[0]).unwrap();
+    cs.reject_hunk(&mut set, Path::new("a.rs"), ids[1]).unwrap();
+    let detached_at = set.buffers[&a].current().clone();
+    cs.detach(a, &detached_at);
+    // Discarded: the disk still has the text from before the accept.
+    set.buffers.remove(&a);
+    let buffer = Buffer::new(TWO_FNS);
+    let id = buffer.id();
+    set.buffers.insert(id, buffer);
+    cs.reattach(&mut set, Path::new("a.rs"), id).unwrap();
+    let hunks = pa.borrow().hunks(set.buffers[&id].current());
+    let statuses: Vec<_> = hunks.iter().map(|h| h.status).collect();
+    assert_eq!(
+        statuses,
+        [HunkStatus::Accepted, HunkStatus::Rejected],
+        "decided as recorded, though the accept isn't in the text"
+    );
+    // Revert Turn still has it, and asks first.
+    assert_eq!(
+        cs.revert(&mut set)[0],
+        RevertOutcome::NeedsConfirm {
+            path: "a.rs".into()
+        }
+    );
+    assert_eq!(set.text(id), TWO_FNS);
+}
+
+#[test]
+fn renaming_a_buffer_renames_its_file() {
+    let (mut set, mut cs, [(a, _), _]) = fixture();
+    cs.rename_buffer(a, Path::new("moved.rs"));
+    assert!(cs.proposal(Path::new("a.rs")).is_none());
+    assert_eq!(
+        cs.proposal(Path::new("moved.rs")).map(|(id, _)| id),
+        Some(a)
+    );
+    // A name the changeset has already is kept by its own file.
+    cs.rename_buffer(a, Path::new("b.rs"));
+    assert_eq!(
+        cs.proposal(Path::new("moved.rs")).map(|(id, _)| id),
+        Some(a)
+    );
+    assert_eq!(cs.files(&mut set).len(), 2);
 }

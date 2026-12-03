@@ -411,7 +411,7 @@ pub fn open_documents(
 
 #[cfg(test)]
 #[path = "save_as_tests.rs"]
-mod save_as_tests;
+pub(crate) mod save_as_tests;
 
 /// Which file a save to `path` writes, to tell two paths to one file apart
 /// from two files: the target a save follows symlinks to
@@ -419,6 +419,18 @@ mod save_as_tests;
 /// and its folder's symlinks. `None` if that can't be found.
 pub fn file_identity(path: &Path) -> Option<PathBuf> {
     crate::lsp::resolve(&fe_editor::save_target(path).ok()?)
+}
+
+/// The model an editor opening `path` in `window` starts from, where no
+/// other tab has the file: one over the buffer a lane holds for it
+/// (`lane_buffers.rs`), read with no editor or kept for its hunks, so the
+/// editor takes that buffer and shows every lane's proposals on it.
+pub(crate) fn lane_model(
+    path: &Path,
+    window: &gpui::Window,
+    cx: &App,
+) -> Option<fe_editor::EditorModel> {
+    crate::lane_buffers::model_for(path, window.window_handle().window_id(), cx)
 }
 
 /// A Save As destination, held from the moment it's chosen until the
