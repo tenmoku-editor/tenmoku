@@ -88,6 +88,8 @@ pub(crate) fn slashed(shown: impl Into<String>) -> String {
 
 mod activity_rail;
 mod after_frame;
+#[cfg(unix)]
+mod agent_command_env;
 mod bottom_panel_b3;
 mod bottom_panel_groups;
 mod breadcrumb_symbol_icons;

@@ -134,6 +134,10 @@ pub(crate) const CHAT_CAPABILITIES: [&str; 3] =
 /// The environment variable a developer's key comes from (record § 7).
 pub(crate) const KEY_VARIABLE: &str = "ANTHROPIC_API_KEY";
 
+/// The variables the editor reads secrets from: a command the chat runs
+/// doesn't inherit them. Any provider key added later joins this list.
+pub(crate) const SECRET_VARIABLES: [&str; 1] = [KEY_VARIABLE];
+
 /// The chat's key's account in the keychain, under the app id's service.
 pub(crate) const KEY_ACCOUNT: &str = "chat.anthropic";
 

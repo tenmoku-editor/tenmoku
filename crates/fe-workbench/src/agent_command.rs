@@ -644,6 +644,10 @@ fn run(
         .args(&prepared.argv[1..])
         .current_dir(&prepared.cwd)
         .stdin(Stdio::null());
+    // The user's environment, less the editor's own secrets.
+    for variable in crate::chat_panel::SECRET_VARIABLES {
+        command.env_remove(variable);
+    }
     if let Some(path) = &prepared.path {
         command.env("PATH", path);
     }
