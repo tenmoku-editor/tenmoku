@@ -2027,6 +2027,8 @@ fn frame_name(context: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
     use super::*;
 
     fn register(_: &mut App, _: CommandInfo) {}
@@ -2346,8 +2348,28 @@ mod tests {
         });
     }
 
+    /// The process catalogue is global and `cargo test` runs these tests as
+    /// threads of one process, so each one that sets the locale holds this
+    /// for its whole body.
+    static LOCALE: Mutex<()> = Mutex::new(());
+
+    /// Holds `LOCALE`, and puts the default locale back on drop, even when an
+    /// assertion has failed.
+    struct LocaleGuard(#[expect(dead_code, reason = "held for its drop")] MutexGuard<'static, ()>);
+
+    fn locale_guard() -> LocaleGuard {
+        LocaleGuard(LOCALE.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    impl Drop for LocaleGuard {
+        fn drop(&mut self) {
+            kiln_l10n::set_locales(&[]);
+        }
+    }
+
     /// A fake locale, `qps-ploc`, for kiln's unit tests: kiln-command's
-    /// toggle title. No other test here switches to it.
+    /// toggle title. Both locale tests here switch to it, under
+    /// [`locale_guard`].
     static FAKE_TOGGLE: kiln_l10n::Resources = kiln_l10n::Resources {
         crate_name: "kiln-toggle-fake-locale",
         manifest_dir: env!("CARGO_MANIFEST_DIR"),
@@ -2370,6 +2392,7 @@ mod tests {
     /// the fallback, stays the English one it was registered in.
     #[gpui::test]
     fn a_panel_toggle_is_titled_in_the_locale_set(cx: &mut gpui::TestAppContext) {
+        let _locale = locale_guard();
         let (_sender, batches) = kiln_platform::config::batch_channel();
         let config = Config::new("com.example.Notes", "Notes").watch_with(batches);
         cx.update(|cx| {
@@ -2452,6 +2475,7 @@ mod tests {
     /// places it) and a panel's toggle alike.
     #[gpui::test]
     fn a_locale_set_during_init_titles_the_menus(cx: &mut gpui::TestAppContext) {
+        let _locale = locale_guard();
         let english: kiln_l10n::LanguageIdentifier = "en-US".parse().unwrap();
         cx.update(|cx| kiln_platform::locale::set_locale(cx, &[english]));
         let (_sender, batches) = kiln_platform::config::batch_channel();
