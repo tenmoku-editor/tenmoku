@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{configuration, open, root, routed, server, strings, uri};
 use crate::document::language_id;
-use crate::registry::{self, Registry, server_for, server_root};
+use crate::registry::{self, Registry, server_for, server_root, servers_for};
 use crate::tests::ROOT;
 
 const NAME: &str = "vscode-css-language-server";
@@ -65,8 +65,15 @@ fn settings_can_disable_or_override_the_css_server() {
         .insert(NAME.into(), server(json!({ "enabled": false })));
     registry.set_settings(settings);
     let specs = registry.specs();
-    assert!(server_for(&specs, "css").is_none());
-    assert!(server_for(&specs, "scss").is_none());
+    for language in ["css", "scss"] {
+        let servers = servers_for(&specs, language);
+        assert!(servers.primary.is_none(), "{language}");
+        // The built-in add-on stays.
+        assert_eq!(
+            servers.lead().unwrap().name,
+            "css-variables-language-server"
+        );
+    }
 
     let mut settings = LspSettings::default();
     settings

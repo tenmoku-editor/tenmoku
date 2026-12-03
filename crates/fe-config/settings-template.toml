@@ -599,6 +599,13 @@
 # even if it never asks. repoll_ms asks it again that often for the colours,
 # hints, lenses and links of the files shown (0 or unset: never).
 #
+# css-variables-language-server (npm) is a built-in add-on for CSS, SCSS, Less,
+# HTML, JavaScript, TypeScript, TSX, Vue, Svelte and Astro: it completes, hovers,
+# goes to and colours the custom properties its root's stylesheets declare.
+# [lsp.servers.css-variables-language-server] enabled = false turns it off. Its
+# scan is settings.cssVariables, lookupFiles and blacklistFolders; set both, as
+# the settings replace the built-in ones.
+#
 # Python's servers run in the project's Python environment (a virtualenv):
 # one is looked for in its bin before the PATH, and is told of its
 # interpreter. It's $VIRTUAL_ENV, else the project's .venv or venv, unless

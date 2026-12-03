@@ -132,7 +132,8 @@ impl AddOns {
         let settings = format!(
             "[lsp.servers.{PRIMARY}]\ncommand = \"fake-css\"\n\n\
              [lsp.servers.{ADD_ON}]\ncommand = \"fake-vars\"\nlanguages = [\"css\"]\n\
-             add_on = true\nrepoll_ms = {}\n",
+             add_on = true\nrepoll_ms = {}\n\n\
+             [lsp.servers.css-variables-language-server]\nenabled = false\n",
             REPOLL.as_millis()
         );
         fs::write(

@@ -88,6 +88,7 @@ fn stage3_capabilities_are_worded_and_lsp_says_whether_it_is_built_in() {
         "typescript-language-server",
         "typescript-go",
         "vscode-css-language-server",
+        "css-variables-language-server",
         "gopls",
         "jdtls",
         "kotlin-lsp",

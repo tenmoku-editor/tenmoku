@@ -350,7 +350,7 @@ fn capabilities_text(grants: &Grants) -> String {
 
 /// The language servers fastedit ships a spec for, which `lsp:<server>`
 /// may name besides the plugin's own (`fe_lsp`'s built-in registry).
-const BUILT_IN_SERVERS: [&str; 13] = [
+const BUILT_IN_SERVERS: [&str; 14] = [
     "rust-analyzer",
     "pyrefly",
     "ty",
@@ -359,6 +359,7 @@ const BUILT_IN_SERVERS: [&str; 13] = [
     "typescript-language-server",
     "typescript-go",
     "vscode-css-language-server",
+    "css-variables-language-server",
     "gopls",
     "jdtls",
     "kotlin-lsp",

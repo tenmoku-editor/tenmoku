@@ -116,6 +116,26 @@ pub(crate) fn builtin_specs() -> Vec<ServerSpec> {
                 &["css", "scss", "less"],
             )
         },
+        // Completes, hovers, defines and colours the custom properties the
+        // stylesheets under its root declare, beside the language's own
+        // server (docs/decisions/q5j03ax2af-lsp-add-on-servers.md §2). It
+        // watches no files itself, so the watch follows its scan settings,
+        // and says nothing when its index changes, so it's asked again.
+        ServerSpec {
+            root_markers: markers(&["package.json"]),
+            add_on: true,
+            package: Some(CSS_VARIABLES.into()),
+            settings: css_variables_settings(),
+            watch_files_from: Some("/cssVariables/lookupFiles".into()),
+            watch_excludes_from: Some("/cssVariables/blacklistFolders".into()),
+            repoll: Some(Duration::from_millis(3000)),
+            ..spec(
+                CSS_VARIABLES,
+                CSS_VARIABLES,
+                &["--stdio"],
+                &CSS_VARIABLES_LANGUAGES,
+            )
+        },
         // The Homebrew/Mason wrapper script; it speaks LSP on stdio with no
         // args (a non-default `-data <dir>` only moves the workspace cache).
         // The first marker with a match anywhere above the file wins, nearest
@@ -154,6 +174,53 @@ pub(crate) fn builtin_specs() -> Vec<ServerSpec> {
             ..spec("lean", "lake", &["serve"], &["lean"])
         },
     ]
+}
+
+/// The built-in add-on's name, which is its command and npm package too.
+const CSS_VARIABLES: &str = "css-variables-language-server";
+
+/// Its languages: stylesheets, and those that embed CSS.
+const CSS_VARIABLES_LANGUAGES: [&str; 10] = [
+    "css",
+    "scss",
+    "less",
+    "html",
+    "javascript",
+    "typescript",
+    "tsx",
+    "vue",
+    "svelte",
+    "astro",
+];
+
+/// Its settings, written out in full so it never reads a null section: its
+/// own defaults, plus build and worktree folders in `blacklistFolders`
+/// (§2.3, §2.4).
+fn css_variables_settings() -> Value {
+    serde_json::json!({
+        "cssVariables": {
+            "lookupFiles": ["**/*.less", "**/*.scss", "**/*.sass", "**/*.css"],
+            "blacklistFolders": [
+                "**/.cache",
+                "**/.DS_Store",
+                "**/.git",
+                "**/.hg",
+                "**/.next",
+                "**/.svn",
+                "**/bower_components",
+                "**/CVS",
+                "**/dist",
+                "**/node_modules",
+                "**/tests",
+                "**/tmp",
+                "**/target",
+                "**/build",
+                "**/out",
+                "**/vendor",
+                "**/.worktrees",
+            ],
+        },
+    })
 }
 
 /// The root markers of Python's servers, in the order they're tried.

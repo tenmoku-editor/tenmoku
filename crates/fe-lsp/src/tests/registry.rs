@@ -39,6 +39,7 @@ use crate::{LocalLauncher, LoginPath};
 mod add_on;
 mod csharp;
 mod css;
+mod css_variables;
 mod gopls;
 mod java;
 mod language_ids;
@@ -196,6 +197,25 @@ fn builtin_specs() {
                 vec![],
             ),
             (
+                "css-variables-language-server",
+                "css-variables-language-server",
+                strings(&["--stdio"]),
+                strings(&[
+                    "css",
+                    "scss",
+                    "less",
+                    "html",
+                    "javascript",
+                    "typescript",
+                    "tsx",
+                    "vue",
+                    "svelte",
+                    "astro",
+                ]),
+                ReadinessMode::Progress,
+                vec![],
+            ),
+            (
                 "jdtls",
                 "jdtls",
                 vec![],
@@ -246,6 +266,7 @@ fn builtin_specs() {
             "typescript-go",
             "gopls",
             "vscode-css-language-server",
+            "css-variables-language-server",
             "jdtls",
             "kotlin-lsp",
             "csharp-ls",
@@ -309,9 +330,11 @@ fn builtin_specs() {
         let path = format!("{ROOT}/a.ts");
         open(&mut manager, root(), &mut buffer, &path, "typescript").unwrap();
         fake.wait_for_document(&uri(&path), "didOpen", |r| r.is_some());
-        let launched = fake.launched();
+        // The built-in add-on launches beside it.
+        let mut launched = fake.launched();
+        launched.retain(|(spec, _)| !spec.add_on);
         let [(spec, _)] = launched.as_slice() else {
-            panic!("one launch: {launched:?}");
+            panic!("one primary launch: {launched:?}");
         };
         assert_eq!(
             (spec.command.to_str().unwrap(), &spec.args),

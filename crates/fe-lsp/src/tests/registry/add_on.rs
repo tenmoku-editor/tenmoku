@@ -7,6 +7,8 @@ use serde_json::json;
 use crate::ServerSpec;
 use crate::registry::{self, Registry, extension_spec, server_for, servers_for};
 
+const CSS_VARIABLES: &str = "css-variables-language-server";
+
 fn spec(name: &str, language: &str, add_on: bool) -> ServerSpec {
     ServerSpec {
         languages: vec![language.into()],
@@ -112,7 +114,7 @@ fn lead_is_first_non_add_on_and_enabled_false_drops_each() {
         let specs = registry.specs();
         let servers = servers_for(&specs, "tsx");
         assert_eq!(servers.lead().unwrap().name, lead);
-        assert_eq!(names(&servers.add_ons), ["ts-add"]);
+        assert_eq!(names(&servers.add_ons), [CSS_VARIABLES, "ts-add"]);
     }
 
     // The setting turns a built-in into an add-on.
@@ -128,7 +130,10 @@ fn lead_is_first_non_add_on_and_enabled_false_drops_each() {
         "typescript-go is the unchosen one"
     );
     assert_eq!(servers.lead().unwrap().name, "typescript-language-server");
-    assert_eq!(names(&servers.add_ons), ["typescript-language-server"]);
+    assert_eq!(
+        names(&servers.add_ons),
+        ["typescript-language-server", CSS_VARIABLES]
+    );
 }
 
 #[test]

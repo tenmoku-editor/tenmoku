@@ -7,6 +7,10 @@
 //! - `workspace/didChangeConfiguration`, which is sent whenever settings
 //!   change, whatever is registered (its `dynamicRegistration` is false,
 //!   but servers register it anyway);
+//! - `workspace/didChangeWorkspaceFolders`, for which there is never
+//!   anything to send: a session has one root for its life. A server told
+//!   the client has workspace folders registers it, and
+//!   css-variables-language-server's process dies if that's refused;
 //! - `workspace/didChangeWatchedFiles`, whose `registerOptions`
 //!   (`DidChangeWatchedFilesRegistrationOptions`) name the globs and kinds
 //!   of the file changes the server wants (watched_files.rs). Its options
@@ -34,7 +38,9 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use async_lsp::{ErrorCode, ResponseError};
-use lsp_types::notification::{DidChangeConfiguration, DidChangeWatchedFiles, Notification};
+use lsp_types::notification::{
+    DidChangeConfiguration, DidChangeWatchedFiles, DidChangeWorkspaceFolders, Notification,
+};
 use lsp_types::request::{OnTypeFormatting, Request};
 use lsp_types::{
     DidChangeWatchedFilesRegistrationOptions, DocumentOnTypeFormattingRegistrationOptions,
@@ -46,7 +52,8 @@ use crate::glob::LspGlob;
 use crate::launcher::ServerSpec;
 
 /// The methods a server may register.
-const SUPPORTED: [&str; 3] = [
+const SUPPORTED: [&str; 4] = [
+    DidChangeWorkspaceFolders::METHOD,
     DidChangeConfiguration::METHOD,
     DidChangeWatchedFiles::METHOD,
     OnTypeFormatting::METHOD,
@@ -55,6 +62,7 @@ const SUPPORTED: [&str; 3] = [
 /// An accepted registration's method, with what it registered.
 enum Registered {
     Configuration,
+    WorkspaceFolders,
     /// Each watcher's glob and the kinds of change it wants.
     WatchedFiles(Vec<(LspGlob, WatchKind)>),
     /// The documents it's for (`None` for all of the server's), and the
@@ -277,7 +285,9 @@ impl Registrations {
         self.fixed.as_ref().is_some_and(|watch| watch.watches(path))
             || (self.by_id.values())
                 .flat_map(|registered| match registered {
-                    Registered::Configuration | Registered::OnTypeFormatting { .. } => &[][..],
+                    Registered::Configuration
+                    | Registered::WorkspaceFolders
+                    | Registered::OnTypeFormatting { .. } => &[][..],
                     Registered::WatchedFiles(watchers) => watchers,
                 })
                 .any(|(glob, wanted)| wanted.contains(kind) && glob.matches(path))
@@ -314,6 +324,9 @@ impl Registrations {
 
 /// What a registration of a supported method registers.
 fn registered(registration: &Registration) -> Result<Registered, String> {
+    if registration.method == DidChangeWorkspaceFolders::METHOD {
+        return Ok(Registered::WorkspaceFolders);
+    }
     if registration.method == DidChangeConfiguration::METHOD {
         return Ok(Registered::Configuration);
     }

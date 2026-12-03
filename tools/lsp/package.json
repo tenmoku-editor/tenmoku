@@ -4,6 +4,7 @@
   "description": "Language servers for fe-lsp's real-server tests (scripts/lsp-real.sh) only: fastedit never installs them for users.",
   "license": "UNLICENSED",
   "dependencies": {
+    "css-variables-language-server": "2.8.4",
     "pyright": "1.1.414",
     "typescript": "6.0.3",
     "typescript-go": "npm:typescript@7.0.2",

@@ -6,12 +6,14 @@
 #   scripts/lsp-real.sh
 #   FE_LSP_REQUIRE_SERVERS=1 scripts/lsp-real.sh   # a missing server fails
 #
-# - Node (tools/lsp/mise.toml) and the npm servers (tools/lsp/package-lock.json)
+# - Node (tools/lsp/mise.toml) and the npm servers (tools/lsp/package-lock.json:
+#   pyright, the TypeScript servers and css-variables-language-server)
 #   go under tools/lsp, for these tests only: fastedit never installs servers.
 # - rust-analyzer is the pinned toolchain's rustup component. It isn't in
 #   rust-toolchain.toml, so everyday builds don't download it.
-# - FE_LSP_RUST_ANALYZER, FE_LSP_PYRIGHT, FE_LSP_TYPESCRIPT_LANGUAGE_SERVER
-#   and FE_LSP_TYPESCRIPT_GO point a test at another binary.
+# - FE_LSP_RUST_ANALYZER, FE_LSP_PYRIGHT, FE_LSP_TYPESCRIPT_LANGUAGE_SERVER,
+#   FE_LSP_TYPESCRIPT_GO and FE_LSP_CSS_VARIABLES point a test at another
+#   binary.
 #
 # .github/workflows/lsp.yml runs this on demand.
 set -euo pipefail

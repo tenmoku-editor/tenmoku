@@ -1,6 +1,7 @@
 //! fe-lsp against real language servers (docs/decisions/lsp-client.md §6.2,
-//! §6.3): rust-analyzer, pyright, typescript-language-server and
-//! typescript-go, each over a copy of its project in `tests/fixtures/real/`.
+//! §6.3): rust-analyzer, pyright, typescript-language-server,
+//! typescript-go and css-variables-language-server, each over a copy of its
+//! project in `tests/fixtures/real/`.
 //!
 //! Every test is `#[ignore]`d, so the gate runs none of them:
 //! `scripts/lsp-real.sh` installs the servers and runs them. Each test finds
@@ -36,10 +37,10 @@ use fe_lsp::{
 };
 use fe_nav::{FileReferences, NavError, NavRequest, NavigationProvider};
 use futures::{AsyncRead, AsyncWrite};
-use lsp_types::request::GotoDefinition;
+use lsp_types::request::{Completion, DocumentColor, GotoDefinition};
 use lsp_types::{
-    GotoDefinitionParams, GotoDefinitionResponse, Position, TextDocumentIdentifier,
-    TextDocumentPositionParams, Url,
+    CompletionParams, CompletionResponse, DocumentColorParams, GotoDefinitionParams,
+    GotoDefinitionResponse, Position, TextDocumentIdentifier, TextDocumentPositionParams, Url,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -204,6 +205,75 @@ fn real_server_typescript_go() {
     check_server(Server::TypescriptGo, PositionEncoding::Utf8);
 }
 
+/// The built-in add-on, without its primary: the colour of a `var()` and a
+/// completion come from the custom properties of the other stylesheet, which
+/// isn't open.
+#[test]
+#[ignore = "needs language servers: scripts/lsp-real.sh"]
+fn real_server_css_variables() {
+    let Some(s) = Session::start(Server::CssVariables, None) else {
+        return;
+    };
+    s.wait_ready();
+    let main = s.main.text().to_string();
+    let uri = Url::from_file_path(s.root.join(s.server.main())).unwrap();
+    let used = main.find("var(--").unwrap() + "var(".len();
+
+    // Its scan isn't done by `Ready`, so both are asked until they answer.
+    let colors = s.retry("the colour of var(--x)", || {
+        let uri = uri.clone();
+        let reply = s.manager().document_request::<DocumentColor>(
+            s.main.id(),
+            s.main.version(),
+            move |_| DocumentColorParams {
+                text_document: TextDocumentIdentifier { uri },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        );
+        let (reply, _) = async_io::block_on(reply).map_err(|err| err.to_string())?;
+        Ok(reply.result)
+    });
+    let encoding = s.manager().position_encoding(s.id).unwrap();
+    let start = to_lsp(s.main.text(), used, encoding);
+    let color = colors
+        .iter()
+        .find(|color| color.range.start == start)
+        .unwrap_or_else(|| panic!("no colour at var(--x): {colors:?}"));
+    let rgb = [color.color.red, color.color.green, color.color.blue];
+    assert_eq!(rgb, [1.0, 0.0, 0.0], "--x's colour, from vars.css");
+
+    let labels =
+        s.retry("completions", || {
+            let uri = uri.clone();
+            let reply = s.manager().document_request::<Completion>(
+                s.main.id(),
+                s.main.version(),
+                move |at| CompletionParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        position: to_lsp(&at.document.sent.text, used + "--".len(), at.encoding),
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                    context: None,
+                },
+            );
+            let (reply, _) = async_io::block_on(reply).map_err(|err| err.to_string())?;
+            let items = match reply.result {
+                None => Vec::new(),
+                Some(CompletionResponse::Array(items)) => items,
+                Some(CompletionResponse::List(list)) => list.items,
+            };
+            Ok(items.into_iter().map(|item| item.label).collect())
+        });
+    assert!(
+        labels.iter().any(|label| label == "--from-vars"),
+        "the other file's property: {labels:?}"
+    );
+    s.stop_cleanly();
+}
+
 /// Everything one server is checked for, in one session: launch to
 /// `Ready`, the §4.4 columns under `encoding`, definition and references
 /// through [`LspNavigation`], whether its diagnostics carry a version, and
@@ -226,6 +296,7 @@ enum Server {
     Pyright,
     TypescriptLanguageServer,
     TypescriptGo,
+    CssVariables,
 }
 
 impl Server {
@@ -236,6 +307,7 @@ impl Server {
             Self::Pyright => "pyright",
             Self::TypescriptLanguageServer => "typescript-language-server",
             Self::TypescriptGo => "typescript-go",
+            Self::CssVariables => "css-variables-language-server",
         }
     }
 
@@ -246,6 +318,7 @@ impl Server {
             Self::Pyright => "pyright-langserver",
             Self::TypescriptLanguageServer => "typescript-language-server",
             Self::TypescriptGo => "tsc",
+            Self::CssVariables => "css-variables-language-server",
         }
     }
 
@@ -256,6 +329,7 @@ impl Server {
             Self::Pyright => "FE_LSP_PYRIGHT",
             Self::TypescriptLanguageServer => "FE_LSP_TYPESCRIPT_LANGUAGE_SERVER",
             Self::TypescriptGo => "FE_LSP_TYPESCRIPT_GO",
+            Self::CssVariables => "FE_LSP_CSS_VARIABLES",
         }
     }
 
@@ -268,12 +342,14 @@ impl Server {
             Self::Pyright => Some(".bin/pyright-langserver"),
             Self::TypescriptLanguageServer => Some(".bin/typescript-language-server"),
             Self::TypescriptGo => Some("typescript-go/bin/tsc"),
+            Self::CssVariables => Some(".bin/css-variables-language-server"),
         }
     }
 
     /// Its project under `tests/fixtures/real`.
     fn project(self) -> &'static str {
         match self {
+            Self::CssVariables => "css-variables",
             Self::RustAnalyzer => "rust",
             Self::Pyright => "python",
             Self::TypescriptLanguageServer | Self::TypescriptGo => "typescript",
@@ -283,6 +359,7 @@ impl Server {
     /// fe-syntax's name for its files.
     fn language(self) -> &'static str {
         match self {
+            Self::CssVariables => "css",
             Self::RustAnalyzer => "rust",
             Self::Pyright => "python",
             Self::TypescriptLanguageServer | Self::TypescriptGo => "typescript",
@@ -292,6 +369,7 @@ impl Server {
     /// The file holding the §4.4 cases and a call of `hello`.
     fn main(self) -> &'static str {
         match self {
+            Self::CssVariables => "main.css",
             Self::RustAnalyzer => "src/main.rs",
             Self::Pyright => "main.py",
             Self::TypescriptLanguageServer | Self::TypescriptGo => "main.ts",
@@ -301,6 +379,7 @@ impl Server {
     /// The file defining `hello`.
     fn greet(self) -> &'static str {
         match self {
+            Self::CssVariables => "vars.css",
             Self::RustAnalyzer => "src/greet.rs",
             Self::Pyright => "greet.py",
             Self::TypescriptLanguageServer | Self::TypescriptGo => "greet.ts",
@@ -311,6 +390,7 @@ impl Server {
     /// as the probe measured it (§4.2), in `encoding`.
     fn columns(self, encoding: PositionEncoding) -> [u32; 3] {
         match (self, encoding) {
+            (Self::CssVariables, _) => unreachable!("it has no definitions to probe"),
             (Self::Pyright, _) => [11, 17, 11],
             (_, PositionEncoding::Utf8) => [25, 39, 24],
             (_, PositionEncoding::Utf16) => [23, 29, 23],
@@ -325,6 +405,7 @@ impl Server {
     /// (§10, and `real_server_rust_analyzer_unresolved_import_unsaved`).
     fn error(self) -> &'static str {
         match self {
+            Self::CssVariables => unreachable!("it reports no diagnostics"),
             Self::RustAnalyzer => "\nuse crate::missing;\npub fn broken() -> i32 { \"x\" }\n",
             Self::Pyright => "\nbroken: int = \"x\"\n",
             Self::TypescriptLanguageServer | Self::TypescriptGo => {
@@ -340,7 +421,7 @@ impl Server {
         match self {
             Self::Pyright => Some(true),
             Self::TypescriptLanguageServer => Some(false),
-            Self::RustAnalyzer | Self::TypescriptGo => None,
+            Self::RustAnalyzer | Self::TypescriptGo | Self::CssVariables => None,
         }
     }
 
@@ -349,7 +430,7 @@ impl Server {
     fn advertises_pull(self) -> bool {
         match self {
             Self::RustAnalyzer | Self::TypescriptGo => true,
-            Self::Pyright | Self::TypescriptLanguageServer => false,
+            Self::Pyright | Self::TypescriptLanguageServer | Self::CssVariables => false,
         }
     }
 
@@ -361,7 +442,7 @@ impl Server {
     fn pulls_diagnostics(self) -> bool {
         match self {
             Self::RustAnalyzer | Self::TypescriptGo | Self::TypescriptLanguageServer => true,
-            Self::Pyright => false,
+            Self::Pyright | Self::CssVariables => false,
         }
     }
 
@@ -382,6 +463,7 @@ impl Server {
             Self::TypescriptLanguageServer | Self::TypescriptGo => {
                 item.code.as_deref() == Some("2322")
             }
+            Self::CssVariables => false,
         })
     }
 
@@ -452,6 +534,16 @@ fn settings(server: Server, command: &Path, options: Option<Value>) -> LspSettin
     let mut settings = LspSettings::default();
     if server == Server::TypescriptLanguageServer {
         settings.typescript_server = TypescriptServer::TypescriptLanguageServer;
+    }
+    if server == Server::CssVariables {
+        // Alone: its primary isn't among the servers installed.
+        let off = LspServerSettings {
+            enabled: false,
+            ..LspServerSettings::default()
+        };
+        settings
+            .servers
+            .insert("vscode-css-language-server".into(), off);
     }
     let path = env::var("PATH").unwrap_or_default();
     settings.servers.insert(

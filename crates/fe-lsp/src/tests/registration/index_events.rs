@@ -212,8 +212,9 @@ fn repoll_ms_parsed_and_defaults_off() {
     assert_eq!(ServerSpec::new("x", "x").repoll, None);
     assert_eq!(LspServerSettings::default().repoll_ms, None);
     assert!(
-        (crate::registry::builtin_specs().iter()).all(|spec| spec.repoll.is_none()),
-        "no built-in server polls yet"
+        (crate::registry::builtin_specs().iter())
+            .all(|spec| spec.repoll.is_none() || spec.name == "css-variables-language-server"),
+        "only css-variables polls"
     );
 
     let parsed = |table: Value| -> LspServerSettings { serde_json::from_value(table).unwrap() };

@@ -1,6 +1,7 @@
 //! Dynamic registration (§3.6): only `workspace/didChangeConfiguration`,
-//! `workspace/didChangeWatchedFiles` and `textDocument/onTypeFormatting`
-//! are accepted (the last in on_type_formatting_tests.rs), and the
+//! `workspace/didChangeWorkspaceFolders`, `workspace/didChangeWatchedFiles`
+//! and `textDocument/onTypeFormatting` are accepted (the last in
+//! on_type_formatting_tests.rs), and the
 //! configuration notification never depends on its registration. A
 //! spec's static watch is a registration of its own (static_watch.rs), and
 //! each notification sent is reported (index_events.rs).
@@ -75,6 +76,49 @@ impl Settings {
             })
         });
     }
+}
+
+/// css-variables-language-server registers for folder changes, and its
+/// process dies if that's refused. A session's one root never changes, so
+/// it's accepted, alone or beside others, and nothing is sent for it.
+#[test]
+fn workspace_folder_changes_register_and_send_nothing() {
+    const FOLDERS: &str = "workspace/didChangeWorkspaceFolders";
+    let fake = FakeServer::new(Script::default());
+    let (mut manager, events) = manager(fake.launcher(), Some(Arc::new(ManualClock::new())));
+    let mut settings = Settings {
+        settings: LspSettings::default(),
+        generation: 0,
+    };
+    let mut buffer = Buffer::new("fn main() {}\n");
+    let path = format!("{ROOT}/main.rs");
+    let server: ServerId = manager
+        .open(
+            Some(Path::new(ROOT)),
+            buffer.id(),
+            buffer.text().clone(),
+            buffer.version(),
+            buffer.subscribe(),
+            Path::new(&path),
+            "rust",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(events.status(server), ServerStatus::Starting);
+    fake.wait_initialized();
+
+    assert_eq!(
+        register(&fake, &[("c", CONFIGURATION), ("f", FOLDERS)]),
+        Ok(Value::Null)
+    );
+    assert_eq!(manager.registrations(server), ["c", "f"]);
+    settings.change(&fake, &mut manager);
+    assert!(
+        !(fake.records().iter()).any(|record| record.is_notification(FOLDERS)),
+        "no folder change is ever sent"
+    );
+    assert_eq!(unregister(&fake, "f"), Ok(Value::Null));
+    assert_eq!(manager.registrations(server), ["c"]);
 }
 
 #[test]
