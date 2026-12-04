@@ -459,15 +459,6 @@ fn launch(gate: &ConsentGate, recorder: &Recorder, spec: &ServerSpec) -> Option<
     launched
 }
 
-/// Makes `path` an executable file.
-#[cfg(unix)]
-fn executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, "#!/bin/sh\n").unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 /// Grants `server`'s pending invocation.
 fn grant(cx: &mut TestAppContext, server: &ExtensionServer) {
     set(cx, vec![server.clone()]);
@@ -485,8 +476,8 @@ fn every_launch_is_checked_against_the_grant(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let extension = extension(dir.path());
     let (first, second) = (dir.path().join("a"), dir.path().join("b"));
-    executable(&first.join("node"));
-    executable(&second.join("node"));
+    crate::tests::executable(&first.join("node"), "#!/bin/sh\n");
+    crate::tests::executable(&second.join("node"), "#!/bin/sh\n");
     // `node` on the extension's PATH, found in `a` first.
     let path = format!("{}:{}", first.display(), second.display());
     let mut node = server(&extension);

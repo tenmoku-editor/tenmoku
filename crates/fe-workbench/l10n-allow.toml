@@ -463,11 +463,6 @@ text = "{hash} {path}"
 reason = "A script's hash and path as the consent file records them, compared on each launch"
 
 [[literal]]
-file = "src/lsp_consent.rs"
-text = ".{name}.{}.{}.tmp"
-reason = "A temporary file's name"
-
-[[literal]]
 file = "src/plugin_bridge.rs"
 text = "the buffer's file"
 reason = "PluginDenied's &'static str arg, inside kiln-command's own (not yet migrated) English error"

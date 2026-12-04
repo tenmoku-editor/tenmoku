@@ -43,7 +43,11 @@
 //!   declined invocation isn't asked about again until it changes.
 //!
 //! [`ExtensionConsent`] is a [`Global`] that changes with each of these, so
-//! a view can follow it with `cx.observe_global::<ExtensionConsent>`.
+//! a view can follow it with `cx.observe_global::<ExtensionConsent>`. The
+//! consent file, its lock, and the flow that evaluates the servers, records
+//! a decision, applies the decisions and wakes to work them out again are
+//! [`consent_store`]'s, shared with the debug adapters' consent
+//! ([`crate::debug_consent`]).
 //!
 //! The file also keeps the decisions on what a project's task and launch
 //! files run ([`crate::run_consent`]), by folder.
@@ -68,27 +72,29 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
     fs, io,
-    io::Write as _,
     path::{Component, Path, PathBuf},
     pin::Pin,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use fe_lsp::{
     ExitInfo, LaunchCancel, LoginPath, ServerIo, ServerLauncher, ServerProcess, ServerSpec,
 };
-use gpui::{App, AppContext as _, Global, Task};
+use gpui::{App, Global};
 use kiln_core::platform::open_for_reading;
 use kiln_l10n::{tr, verbatim};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use self::lsp_consent_snapshot::{Named, Package, Running, Snapshots};
+pub(crate) use self::consent_store::{Decision, Key};
+use self::{
+    consent_store::{ConsentEntry, Flow, Handed, Kind, evaluate, lock, wake},
+    lsp_consent_snapshot::{Named, Package, Running, Session, Snapshots},
+};
 use crate::{lsp::hand_extension_servers, run_consent::FolderRecord};
 
+#[path = "consent_store.rs"]
+pub(crate) mod consent_store;
 #[path = "lsp_consent_snapshot.rs"]
 pub(crate) mod lsp_consent_snapshot;
 #[cfg(test)]
@@ -629,14 +635,19 @@ fn is_real_dir(path: &Path) -> bool {
 }
 
 /// The SHA-256 of the regular file at `path`, in hex: `None` for anything
-/// else, or a file that can't be read. Never waits on a FIFO.
+/// else (a FIFO, a socket, a device), which is never opened, or a file that
+/// can't be read. Never waits on a FIFO, one swapped in meanwhile either.
 pub(crate) fn hash_file(path: &Path) -> Option<String> {
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     hash_file_or_why(path).ok()
 }
 
+/// The SHA-256 of the regular file at `path`, in hex, or why not: opened
+/// without blocking, and checked once open, so a file swapped for a FIFO
+/// since it was looked at isn't waited on.
 fn hash_file_or_why(path: &Path) -> io::Result<String> {
-    // Without blocking, and checked once open: a file swapped for a FIFO
-    // since it was looked at isn't waited on.
     let mut file = open_for_reading(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other(verbatim!("not a regular file")));
@@ -669,14 +680,6 @@ pub struct PendingConsent {
     pub declined: bool,
 }
 
-/// A decision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Decision {
-    Granted,
-    Declined,
-}
-
 /// The last decision for one extension's server, and what it was for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Entry {
@@ -687,18 +690,23 @@ pub(crate) struct Entry {
     pub(crate) invocation: Invocation,
 }
 
-impl Entry {
+impl ConsentEntry for Entry {
     fn key(&self) -> Key {
         (self.extension_dir.clone(), self.server.clone())
     }
-}
 
-/// An extension's canonical directory and its server's name.
-pub(crate) type Key = (PathBuf, String);
+    fn decision(&self) -> Decision {
+        self.decision
+    }
+
+    fn invocation(&self) -> &Invocation {
+        &self.invocation
+    }
+}
 
 /// The consent file's contents.
 #[derive(Default, Serialize, Deserialize)]
-struct ConsentFile {
+pub(crate) struct ConsentFile {
     #[serde(default)]
     server: Vec<Entry>,
     /// The project settings files whose servers were decided on.
@@ -787,60 +795,29 @@ impl ProjectRecord {
     }
 }
 
-/// The consent file at a path.
-pub(crate) struct ConsentStore {
-    path: PathBuf,
+impl consent_store::ConsentFile for ConsentFile {
+    type Entry = Entry;
+    const HEADER: &'static str = HEADER;
+    const PROGRAMS: &'static str = verbatim!("extensions' language servers");
+    // Writing over it would lose the project files' records, and a project
+    // file with none consents to whatever it runs.
+    const KEEP_UNREADABLE: bool = true;
+
+    fn entries(&mut self) -> &mut Vec<Entry> {
+        &mut self.server
+    }
+
+    fn tidy(&mut self) {
+        self.project.sort_by(|a, b| a.file.cmp(&b.file));
+        self.folder.sort_by(|a, b| a.folder.cmp(&b.folder));
+    }
 }
 
+/// The consent file at a path ([`consent_store::ConsentStore`]), which also
+/// keeps the project settings files' and the folders' records.
+pub(crate) type ConsentStore = consent_store::ConsentStore<ConsentFile>;
+
 impl ConsentStore {
-    pub(crate) fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-
-    /// The decisions in the file: none if it's missing, or, with a warning,
-    /// if it can't be read.
-    pub(crate) fn load(&self) -> BTreeMap<Key, Entry> {
-        self.read().unwrap_or_else(|error| {
-            log::warn!("{error}; asking about extensions' language servers again");
-            BTreeMap::new()
-        })
-    }
-
-    /// The decisions in the file, none if it's missing; why if it can't be
-    /// read or parsed.
-    pub(crate) fn read(&self) -> Result<BTreeMap<Key, Entry>, String> {
-        Ok(self
-            .read_file()?
-            .server
-            .into_iter()
-            .map(|entry| (entry.key(), entry))
-            .collect())
-    }
-
-    /// Why the file can't be read: `error`.
-    fn unreadable(&self, error: &dyn std::fmt::Display) -> String {
-        tr!(
-            "workbench-extensions-lsp-consent-unreadable",
-            path = self.path.display().to_string(),
-            error = error.to_string()
-        )
-        .into()
-    }
-
-    /// Records `entry` over its server's last, keeping every other entry,
-    /// another writer's too: the file is read again and written under a
-    /// lock, through a temporary file renamed over it.
-    pub(crate) fn record(&self, entry: Entry) -> io::Result<()> {
-        self.update(|file| {
-            let mut entries: BTreeMap<Key, Entry> = std::mem::take(&mut file.server)
-                .into_iter()
-                .map(|entry| (entry.key(), entry))
-                .collect();
-            entries.insert(entry.key(), entry);
-            file.server = entries.into_values().collect();
-        })
-    }
-
     /// The record of the project settings file `project`: `None` if it has
     /// none; why if the file can't be read or parsed.
     pub(crate) fn project(&self, project: &Path) -> Result<Option<ProjectRecord>, String> {
@@ -949,105 +926,11 @@ impl ConsentStore {
         }
         self.update(|file| file.folder.retain(|record| !forget(&record.folder)))
     }
-
-    /// The whole file, empty if it's missing; why if it can't be read or
-    /// parsed.
-    fn read_file(&self) -> Result<ConsentFile, String> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(ConsentFile::default());
-            }
-            Err(error) => return Err(self.unreadable(&error)),
-        };
-        toml::from_str(&text).map_err(|error| self.unreadable(&error))
-    }
-
-    /// Changes the file with `change`, under a lock, read again first, then
-    /// written through a temporary file renamed over it. A file that's
-    /// there but can't be read is left as it is, and why is returned:
-    /// writing over it would lose the project files' records, and a
-    /// project file with none consents to whatever it runs.
-    fn update(&self, change: impl FnOnce(&mut ConsentFile)) -> io::Result<()> {
-        locked(&self.path, || {
-            let mut file = self.read_file().map_err(io::Error::other)?;
-            change(&mut file);
-            file.project.sort_by(|a, b| a.file.cmp(&b.file));
-            file.folder.sort_by(|a, b| a.folder.cmp(&b.folder));
-            let text = toml::to_string(&file).map_err(io::Error::other)?;
-            write(&self.path, format!("{HEADER}{text}").as_bytes())
-        })?
-    }
-}
-
-/// Runs `f` holding an exclusive lock on `<path>.lock`, made beside `path`
-/// and never removed, blocking while another, in this process or another,
-/// holds it.
-fn locked<T>(path: &Path, f: impl FnOnce() -> T) -> io::Result<T> {
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(".lock");
-    let lock_path = path.with_file_name(name);
-    create_dir(lock_path.parent().unwrap_or(Path::new(".")))?;
-    let lock = private(
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false),
-    )
-    .open(&lock_path)?;
-    lock.lock()?;
-    // Released when `lock` drops, after `f`.
-    Ok(f())
-}
-
-/// Writes `contents` to `path` through a temporary file beside it, renamed
-/// over it.
-fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    create_dir(dir)?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temporary = dir.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = (|| {
-        let mut file =
-            private(fs::OpenOptions::new().write(true).create_new(true)).open(&temporary)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    written
-}
-
-/// Creates `dir` and its missing ancestors, the new ones only the user's.
-fn create_dir(dir: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
-}
-
-/// `options` making a file only the user may read and write.
-fn private(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
-    options
 }
 
 /// A server as last worked out off the main thread.
 #[derive(Clone)]
-struct Evaluated {
+pub(crate) struct Evaluated {
     server: ExtensionServer,
     invocation: Invocation,
     /// Why its package couldn't be snapshotted, when it couldn't: the step,
@@ -1055,26 +938,25 @@ struct Evaluated {
     unsnapshotted: Option<String>,
 }
 
-impl Evaluated {
+impl consent_store::Evaluated for Evaluated {
     fn key(&self) -> Key {
         (
             self.server.extension_dir.clone(),
             self.server.spec.name.clone(),
         )
     }
-}
 
-/// What an evaluation found.
-struct Evaluation {
-    servers: Vec<Evaluated>,
-    /// The file's decisions.
-    entries: BTreeMap<Key, Entry>,
-    /// For each server whose granted invocation differs from its own,
-    /// whether that granted invocation, worked out again from its command,
-    /// arguments and environment as they'd run now, is still the one
-    /// granted: its executable resolves as it did and every file it names
-    /// reads as it did.
-    intact: HashMap<Key, (Invocation, bool)>,
+    fn extension_id(&self) -> &str {
+        &self.server.extension_id
+    }
+
+    fn invocation(&self) -> &Invocation {
+        &self.invocation
+    }
+
+    fn unsnapshotted(&self) -> Option<&str> {
+        self.unsnapshotted.as_deref()
+    }
 }
 
 /// An extension's server as handed to the managers: what a launch of its
@@ -1097,46 +979,145 @@ type Grants = Arc<Mutex<HashMap<String, Grant>>>;
 /// observe it.
 #[derive(Default)]
 pub struct ExtensionConsent {
-    file: Option<PathBuf>,
+    /// Its decisions and grants. What it [keeps](Flow::kept) of a grant of
+    /// other than what a server runs now is whether that granted
+    /// invocation, worked out again from its command, arguments and
+    /// environment as they'd run now, is still the one granted: its
+    /// executable resolves as it did and every file it names reads as it
+    /// did. What a [`ConsentGate`] [wakes](Flow::wake) it with is a launch
+    /// that found what it would run changed, or was decided under a grant
+    /// since replaced, so the servers are worked out again, and handed
+    /// with their restarts.
+    flow: Flow<ExtensionConsent>,
     /// As the host last gave them.
     servers: Vec<ExtensionServer>,
-    evaluated: Vec<Evaluated>,
-    /// The file's decisions as the last evaluation read them.
-    entries: BTreeMap<Key, Entry>,
-    /// This session's decisions, over the file's.
-    decided: BTreeMap<Key, Entry>,
-    intact: HashMap<Key, (Invocation, bool)>,
     /// What each server was last handed to the managers as, with the
     /// invocation granted for it.
     handed: HashMap<Key, (Invocation, ServerSpec)>,
-    grants: Grants,
-    snapshots: Snapshots,
-    pending: Vec<PendingConsent>,
-    evaluating: Option<Task<()>>,
-    /// What a [`ConsentGate`] tells when a launch finds what it would run
-    /// changed, or was decided under a grant since replaced, so the
-    /// servers are worked out again, and handed with their restarts.
-    wake: Option<async_channel::Sender<()>>,
-    _woken: Option<Task<()>>,
 }
 
 impl Global for ExtensionConsent {}
+
+impl Kind for ExtensionConsent {
+    type File = ConsentFile;
+    type Evaluated = Evaluated;
+    type Pending = PendingConsent;
+    type Grant = Grant;
+    type Spec = ServerSpec;
+    type Kept = (Invocation, bool);
+    type Input = Vec<ExtensionServer>;
+
+    const PROGRAM: &'static str = verbatim!("language server");
+
+    fn flow(&self) -> &Flow<Self> {
+        &self.flow
+    }
+
+    fn flow_mut(&mut self) -> &mut Flow<Self> {
+        &mut self.flow
+    }
+
+    fn begin<'a>(snapshots: &'a Snapshots, file: Option<&Path>) -> io::Result<Session<'a>> {
+        snapshots.begin(file)
+    }
+
+    fn input(cx: &mut App) -> Vec<ExtensionServer> {
+        cx.default_global::<Self>().servers.clone()
+    }
+
+    fn work_out(servers: Vec<ExtensionServer>, store: Option<&mut Session<'_>>) -> Vec<Evaluated> {
+        let mut store = store;
+        (servers.into_iter())
+            .map(|server| evaluated(server, store.as_deref_mut()))
+            .collect()
+    }
+
+    /// Whether `granted` still runs as granted: its snapshot is whole and
+    /// its executable resolves as it did.
+    fn kept(
+        granted: &Invocation,
+        evaluated: &Evaluated,
+        store: Option<&mut Session<'_>>,
+    ) -> Option<(Invocation, bool)> {
+        let kept = granted_spec(granted, &evaluated.server.spec);
+        let same = store.is_some_and(|store| store.verified(&granted.package_hash).is_some())
+            && resolve_command(&kept).unwrap_or_else(|| kept.command.clone()) == granted.command;
+        Some((granted.clone(), same))
+    }
+
+    fn woken(cx: &mut App) {
+        project::read_refused(cx);
+        evaluate::<Self>(cx);
+    }
+
+    fn ask(evaluated: &Evaluated, previous: Option<Invocation>, declined: bool) -> PendingConsent {
+        let server = &evaluated.server;
+        PendingConsent {
+            extension_id: server.extension_id.clone(),
+            extension_name: server.extension_name.clone(),
+            extension_version: server.extension_version.clone(),
+            extension_license: server.extension_license.clone(),
+            extension_dir: server.extension_dir.clone(),
+            server: server.spec.name.clone(),
+            languages: server.spec.languages.clone(),
+            invocation: evaluated.invocation.clone(),
+            previous,
+            declined,
+        }
+    }
+
+    /// A server granted what it runs now is handed its spec. One granted
+    /// before it changed keeps what it was handed as, whole, so the manager
+    /// restarts nothing until the user decides; with nothing of it handed,
+    /// so nothing of it running, it's handed the granted invocation, if
+    /// that can still run as granted.
+    fn hand(&self, evaluated: &Evaluated, granted: &Invocation) -> Option<(Grant, ServerSpec)> {
+        let server = &evaluated.server;
+        let spec = if *granted == evaluated.invocation {
+            server.spec.clone()
+        } else {
+            let key = consent_store::Evaluated::key(evaluated);
+            match self.handed.get(&key) {
+                Some((invocation, spec)) if invocation == granted => spec.clone(),
+                _ => (self.flow.kept.get(&key))
+                    .filter(|(checked, intact)| checked == granted && *intact)
+                    .map(|_| granted_spec(granted, &server.spec))?,
+            }
+        };
+        let grant = Grant {
+            spec: spec.clone(),
+            dir: server.extension_dir.clone(),
+            invocation: granted.clone(),
+        };
+        Some((grant, spec))
+    }
+
+    /// Hands the managers the servers, after their grants, so that every
+    /// launch from then on is checked against them.
+    fn handed(cx: &mut App, handed: Vec<Handed<ServerSpec>>) {
+        let specs = handed.iter().map(|handed| handed.spec.clone()).collect();
+        cx.global_mut::<Self>().handed = (handed.into_iter())
+            .map(|handed| (handed.key, (handed.invocation, handed.spec)))
+            .collect();
+        hand_extension_servers(cx, specs);
+    }
+}
 
 /// Has extensions' servers' decisions read from and written to `path`
 /// (`<state dir>/`[`CONSENT_FILE`]). Without it, decisions last only for
 /// the session. The servers already given are worked out again.
 pub fn set_extension_consent_file(cx: &mut App, path: PathBuf) {
-    let state = cx.default_global::<ExtensionConsent>();
-    state.file = Some(path);
-    state.decided.clear();
+    let flow = &mut cx.default_global::<ExtensionConsent>().flow;
+    flow.file = Some(path);
+    flow.decided.clear();
     project::reset(cx);
-    evaluate(cx);
+    evaluate::<ExtensionConsent>(cx);
 }
 
 /// The consent file decisions are read from and written to, if there's one
 /// ([`set_extension_consent_file`]).
 pub(crate) fn consent_file(cx: &App) -> Option<PathBuf> {
-    cx.try_global::<ExtensionConsent>()?.file.clone()
+    cx.try_global::<ExtensionConsent>()?.flow.file.clone()
 }
 
 /// The language servers extensions contribute, in extension order. Each
@@ -1147,14 +1128,14 @@ pub(crate) fn consent_file(cx: &App) -> Option<PathBuf> {
 /// workbench is being updated.
 pub fn set_extension_servers(cx: &mut App, servers: Vec<ExtensionServer>) {
     cx.default_global::<ExtensionConsent>().servers = servers;
-    evaluate(cx);
+    evaluate::<ExtensionConsent>(cx);
 }
 
 /// The servers waiting for the user's decision, in extension order; one
 /// [declined](PendingConsent::declined) isn't to be asked about again.
 pub fn pending_extension_consents(cx: &App) -> Vec<PendingConsent> {
     cx.try_global::<ExtensionConsent>()
-        .map(|state| state.pending.clone())
+        .map(|state| state.flow.pending.clone())
         .unwrap_or_default()
 }
 
@@ -1178,10 +1159,9 @@ pub(crate) fn granted_extension_servers(cx: &App) -> Vec<GrantedServer> {
         return Vec::new();
     };
     let mut granted = Vec::new();
-    for evaluated in &state.evaluated {
-        let key = evaluated.key();
-        let entry = state.decided.get(&key).or_else(|| state.entries.get(&key));
-        let Some(entry) = entry.filter(|entry| {
+    for evaluated in &state.flow.evaluated {
+        let key = consent_store::Evaluated::key(evaluated);
+        let Some(entry) = state.flow.decision(&key).filter(|entry| {
             entry.decision == Decision::Granted && entry.invocation == evaluated.invocation
         }) else {
             continue;
@@ -1216,14 +1196,8 @@ pub fn grant_extension_server(cx: &mut App, pending: &PendingConsent) -> io::Res
     if pending.invocation.package_hash == PACKAGE_INCOMPLETE {
         // The whole package couldn't be read: nothing complete to consent to.
         let key = (pending.extension_dir.clone(), pending.server.clone());
-        let why = cx
-            .try_global::<ExtensionConsent>()
-            .and_then(|state| {
-                state.evaluated.iter().find(|evaluated| {
-                    evaluated.key() == key && evaluated.invocation == pending.invocation
-                })
-            })
-            .and_then(|evaluated| evaluated.unsnapshotted.clone())
+        let why = (cx.try_global::<ExtensionConsent>())
+            .and_then(|state| state.flow.unsnapshotted(&key, &pending.invocation))
             .unwrap_or_else(|| verbatim!("the package can't be read whole").to_owned());
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1245,12 +1219,7 @@ pub fn decline_extension_server(cx: &mut App, pending: &PendingConsent) -> io::R
     decide(cx, pending, Decision::Declined)
 }
 
-/// Records a decision on `pending`, in this session at once and in the
-/// consent file before returning: on the main thread, as a quit right
-/// after mustn't lose it (a lost decline would let a grant it replaced
-/// start the server again). The file is small and its lock held only to
-/// rewrite it. The servers are then worked out again, so a change made
-/// while the user decided is asked about.
+/// Records a decision on `pending` ([`consent_store::decide`]).
 fn decide(cx: &mut App, pending: &PendingConsent, decision: Decision) -> io::Result<()> {
     let entry = Entry {
         extension_dir: pending.extension_dir.clone(),
@@ -1258,145 +1227,49 @@ fn decide(cx: &mut App, pending: &PendingConsent, decision: Decision) -> io::Res
         decision,
         invocation: pending.invocation.clone(),
     };
-    let state = cx.default_global::<ExtensionConsent>();
-    state.decided.insert(entry.key(), entry.clone());
-    let written = match &state.file {
-        Some(file) => ConsentStore::new(file).record(entry).inspect_err(|error| {
-            log::error!(
-                "can't record the decision on {}'s language server {} in {}: {error}",
-                pending.extension_id,
-                pending.server,
-                file.display()
-            );
-        }),
-        None => Ok(()),
+    consent_store::decide::<ExtensionConsent>(cx, &pending.extension_id, entry)
+}
+
+/// `server`, worked out from the snapshot of its package in `store`; if
+/// there's none, from where it's installed, never to be granted. Blocking.
+fn evaluated(mut server: ExtensionServer, store: Option<&mut Session<'_>>) -> Evaluated {
+    if let Ok(dir) = dunce::canonicalize(&server.extension_dir) {
+        server.extension_dir = dir;
+    }
+    let command = resolve_command(&server.spec);
+    let snapshot = match store {
+        Some(store) => store.snapshot(&server.extension_dir),
+        None => Err(io::Error::other(verbatim!("no snapshot store"))),
     };
-    apply(cx);
-    evaluate(cx);
-    written
-}
-
-/// Works out the servers' invocations and reads the decisions off the main
-/// thread, then [`apply`]s them, dropping an evaluation under way.
-fn evaluate(cx: &mut App) {
-    let state = cx.default_global::<ExtensionConsent>();
-    let servers = state.servers.clone();
-    let file = state.file.clone();
-    let decided = state.decided.clone();
-    let snapshots = state.snapshots.clone();
-    let task = cx.spawn(async move |cx| {
-        let evaluation = cx
-            .background_spawn(async move { evaluation(servers, file, decided, snapshots) })
-            .await;
-        cx.update(|cx| {
-            let state = cx.global_mut::<ExtensionConsent>();
-            state.evaluated = evaluation.servers;
-            state.entries = evaluation.entries;
-            state.intact = evaluation.intact;
-            apply(cx);
-        });
-    });
-    cx.global_mut::<ExtensionConsent>().evaluating = Some(task);
-}
-
-/// What [`evaluate`] works out: blocking. Snapshots each server's package
-/// (its invocation's package hash is the snapshot's), then collects the
-/// snapshots nothing keeps.
-fn evaluation(
-    servers: Vec<ExtensionServer>,
-    file: Option<PathBuf>,
-    decided: BTreeMap<Key, Entry>,
-    snapshots: Snapshots,
-) -> Evaluation {
-    let mut store = snapshots
-        .begin(file.as_deref())
-        .inspect_err(|error| log::warn!("no store for extension package snapshots: {error}"))
-        .ok();
-    let entries = file
-        .map(|file| ConsentStore::new(file).load())
-        .unwrap_or_default();
-    let servers: Vec<Evaluated> = servers
-        .into_iter()
-        .map(|mut server| {
-            if let Ok(dir) = dunce::canonicalize(&server.extension_dir) {
-                server.extension_dir = dir;
-            }
-            let command = resolve_command(&server.spec);
-            let snapshot = match store.as_mut() {
-                Some(store) => store.snapshot(&server.extension_dir),
-                None => Err(io::Error::other(verbatim!("no snapshot store"))),
+    let (invocation, unsnapshotted) = match snapshot {
+        Ok((hash, snapshot)) => (
+            Invocation::read_from(
+                &server.spec,
+                command.unwrap_or_else(|| server.spec.command.clone()),
+                &server.extension_dir,
+                &snapshot,
+                hash,
+            ),
+            None,
+        ),
+        Err(error) => {
+            log::warn!(
+                "can't snapshot extension {}'s package for its language server {}: {error}",
+                server.extension_id,
+                server.spec.name
+            );
+            // Never granted, so it never runs.
+            let invocation = Invocation {
+                package_hash: PACKAGE_INCOMPLETE.to_owned(),
+                ..Invocation::of(&server.spec, &server.extension_dir, command.as_deref())
             };
-            let (invocation, unsnapshotted) = match snapshot {
-                Ok((hash, snapshot)) => (
-                    Invocation::read_from(
-                        &server.spec,
-                        command.unwrap_or_else(|| server.spec.command.clone()),
-                        &server.extension_dir,
-                        &snapshot,
-                        hash,
-                    ),
-                    None,
-                ),
-                Err(error) => {
-                    log::warn!(
-                        "can't snapshot extension {}'s package for its language server {}: {error}",
-                        server.extension_id,
-                        server.spec.name
-                    );
-                    // Never granted, so it never runs.
-                    let invocation = Invocation {
-                        package_hash: PACKAGE_INCOMPLETE.to_owned(),
-                        ..Invocation::of(&server.spec, &server.extension_dir, command.as_deref())
-                    };
-                    (invocation, Some(error.to_string()))
-                }
-            };
-            Evaluated {
-                server,
-                invocation,
-                unsnapshotted,
-            }
-        })
-        .collect();
-    let mut intact = HashMap::new();
-    for server in &servers {
-        let key = server.key();
-        let entry = decided.get(&key).or_else(|| entries.get(&key));
-        if let Some(entry) = entry
-            && entry.decision == Decision::Granted
-            && entry.invocation != server.invocation
-        {
-            let granted = entry.invocation.clone();
-            let kept = granted_spec(&granted, &server.server.spec);
-            // Still runs as granted: its snapshot is whole and its
-            // executable resolves as it did.
-            let same = store
-                .as_mut()
-                .is_some_and(|store| store.verified(&granted.package_hash).is_some())
-                && resolve_command(&kept).unwrap_or_else(|| kept.command.clone())
-                    == granted.command;
-            intact.insert(key, (granted, same));
+            (invocation, Some(error.to_string()))
         }
-    }
-    let mut keep: HashSet<String> = servers
-        .iter()
-        .map(|server| server.invocation.package_hash.clone())
-        .collect();
-    keep.extend(
-        decided
-            .values()
-            .chain(entries.values())
-            .filter(|entry| entry.decision == Decision::Granted)
-            .map(|entry| entry.invocation.package_hash.clone()),
-    );
-    if let Some(mut store) = store {
-        store.keep(keep);
-        store.collect();
-    }
-    Evaluation {
-        servers,
-        entries,
-        intact,
+    };
+    Evaluated {
+        server,
+        invocation,
+        unsnapshotted,
     }
 }
 
@@ -1430,96 +1303,6 @@ fn resolve_command(spec: &ServerSpec) -> Option<PathBuf> {
         return None;
     }
     LoginPath::system().resolve(&spec.command, spec_path.as_deref(), Path::new(""))
-}
-
-/// Hands the managers the servers the decisions allow, with their grants
-/// first, so that every launch from then on is checked against them; and
-/// lists the others as pending.
-fn apply(cx: &mut App) {
-    let state = cx.default_global::<ExtensionConsent>();
-    let mut specs = Vec::new();
-    let mut pending = Vec::new();
-    let mut handed = HashMap::new();
-    let mut grants: HashMap<String, Grant> = HashMap::new();
-    for evaluated in &state.evaluated {
-        let key = evaluated.key();
-        let server = &evaluated.server;
-        let entry = state.decided.get(&key).or_else(|| state.entries.get(&key));
-        let ask = |previous: Option<Invocation>, declined: bool| PendingConsent {
-            extension_id: server.extension_id.clone(),
-            extension_name: server.extension_name.clone(),
-            extension_version: server.extension_version.clone(),
-            extension_license: server.extension_license.clone(),
-            extension_dir: server.extension_dir.clone(),
-            server: server.spec.name.clone(),
-            languages: server.spec.languages.clone(),
-            invocation: evaluated.invocation.clone(),
-            previous,
-            declined,
-        };
-        let spec = match entry {
-            Some(entry) if entry.invocation == evaluated.invocation => match entry.decision {
-                Decision::Granted => Some(server.spec.clone()),
-                Decision::Declined => {
-                    pending.push(ask(None, true));
-                    None
-                }
-            },
-            Some(entry) if entry.decision == Decision::Granted => {
-                pending.push(ask(Some(entry.invocation.clone()), false));
-                let granted = &entry.invocation;
-                match state.handed.get(&key) {
-                    // As handed, whole, so the manager restarts nothing
-                    // until the user decides.
-                    Some((invocation, spec)) if invocation == granted => Some(spec.clone()),
-                    // Nothing of it was handed, so nothing of it runs: the
-                    // granted invocation, if it can still run as granted.
-                    _ => state
-                        .intact
-                        .get(&key)
-                        .filter(|(checked, intact)| checked == granted && *intact)
-                        .map(|_| granted_spec(granted, &server.spec)),
-                }
-            }
-            _ => {
-                pending.push(ask(None, false));
-                None
-            }
-        };
-        let Some(spec) = spec else {
-            continue;
-        };
-        // The managers run only the first of a name, so that's the one its
-        // launches are checked against; a later one isn't handed at all.
-        if grants.contains_key(&spec.name) {
-            log::warn!(
-                "extension {}'s language server {} is ignored: an earlier extension has one \
-                 of that name",
-                server.extension_id,
-                spec.name
-            );
-            continue;
-        }
-        let invocation = entry.expect("granted").invocation.clone();
-        let grant = Grant {
-            spec: spec.clone(),
-            dir: server.extension_dir.clone(),
-            invocation: invocation.clone(),
-        };
-        grants.insert(spec.name.clone(), grant);
-        handed.insert(key, (invocation, spec.clone()));
-        specs.push(spec);
-    }
-    state.handed = handed;
-    state.pending = pending;
-    *lock(&state.grants) = grants;
-    hand_extension_servers(cx, specs);
-    // Tells the views that follow the consents.
-    gpui::BorrowAppContext::update_global::<ExtensionConsent, _>(cx, |_, _| {});
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A manager's launcher, wrapping the host's: a launch of an extension's
@@ -1585,10 +1368,14 @@ impl ConsentGate {
     pub(crate) fn new(cx: &mut App, inner: Arc<dyn ServerLauncher>) -> Self {
         Self {
             inner,
-            grants: cx.default_global::<ExtensionConsent>().grants.clone(),
+            grants: cx.default_global::<ExtensionConsent>().flow.grants.clone(),
             attempts: Arc::default(),
-            wake: wake(cx),
-            snapshots: cx.default_global::<ExtensionConsent>().snapshots.clone(),
+            wake: wake::<ExtensionConsent>(cx),
+            snapshots: cx
+                .default_global::<ExtensionConsent>()
+                .flow
+                .snapshots
+                .clone(),
             project: project::approved(cx),
             project_file: None,
         }
@@ -1688,28 +1475,6 @@ impl ConsentGate {
         }
         id
     }
-}
-
-/// The channel [`ConsentGate`]s wake the app through, listened to the
-/// first time.
-fn wake(cx: &mut App) -> async_channel::Sender<()> {
-    if let Some(wake) = &cx.default_global::<ExtensionConsent>().wake {
-        return wake.clone();
-    }
-    let (sender, woken) = async_channel::unbounded::<()>();
-    let task = cx.spawn(async move |cx| {
-        while woken.recv().await.is_ok() {
-            while woken.try_recv().is_ok() {}
-            cx.update(|cx| {
-                project::read_refused(cx);
-                evaluate(cx);
-            });
-        }
-    });
-    let state = cx.global_mut::<ExtensionConsent>();
-    state.wake = Some(sender.clone());
-    state._woken = Some(task);
-    sender
 }
 
 impl ServerLauncher for ConsentGate {

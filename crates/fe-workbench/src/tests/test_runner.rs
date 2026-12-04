@@ -36,7 +36,7 @@ use crate::{
         DelayHistoryWrites, RunnerPath, Scope, TestOutcome, TestResult, no_cargo_project, plan,
         rust_only, set_history_dir,
     },
-    tests::{open, posix_sh},
+    tests::{executable, open, posix_sh},
     workbench::toast::Level,
 };
 
@@ -136,15 +136,6 @@ fn trusted(cx: &mut TestAppContext) -> Project<'_> {
     project
 }
 
-#[cfg(unix)]
-fn executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-#[cfg(not(unix))]
-fn executable(_: &Path) {}
-
 /// Makes `script` the fake `cargo` in `bin`, and gives the `PATH` the runs
 /// are to find it on: `bin`, then the system's tools it runs, not the
 /// `cargo-nextest` a developer has installed. A bare `cargo` is run on
@@ -153,8 +144,7 @@ fn executable(_: &Path) {}
 /// the `sh` on that `PATH`: [`posix_sh`], whose folder has MSYS's tools.
 pub(super) fn install_fake_cargo(bin: &Path, script: &str) -> OsString {
     let cargo = bin.join("cargo");
-    fs::write(&cargo, script).unwrap();
-    executable(&cargo);
+    executable(&cargo, script);
     if cfg!(windows) {
         fs::copy(fake_cargo_shim(), bin.join("cargo.exe")).unwrap();
         let sh = posix_sh();
@@ -443,8 +433,7 @@ fn nextest_is_used_when_the_root_configures_it(cx: &mut TestAppContext) {
     assert_eq!(project.args(), [TESTS]);
 
     // On the PATH and configured: nextest, read as libtest-json.
-    fs::write(&nextest, "#!/bin/sh\n").unwrap();
-    executable(&nextest);
+    executable(&nextest, "#!/bin/sh\n");
     project.run("runs.test_file");
     let run = project.finished();
     let nextest_run = "nextest run -p p --lib --no-fail-fast --message-format libtest-json";
@@ -667,8 +656,7 @@ fn an_aborted_binary_still_counts_its_failure(cx: &mut TestAppContext) {
 fn a_failure_longer_than_a_line_is_read_whole(cx: &mut TestAppContext) {
     let mut project = trusted(cx);
     let nextest = nextest_in(project.bin.path());
-    fs::write(&nextest, "#!/bin/sh\n").unwrap();
-    executable(&nextest);
+    executable(&nextest, "#!/bin/sh\n");
     let config = project.dir.path().join(".config");
     fs::create_dir(&config).unwrap();
     fs::write(config.join("nextest.toml"), "").unwrap();
@@ -783,7 +771,7 @@ fn nextest_is_found_as_programs_are_run() {
     {
         assert!(!uses(Some(absolute), None));
     }
-    executable(&nextest);
+    executable(&nextest, "#!/bin/sh\n");
     assert!(uses(Some(absolute), None));
 
     // A relative entry is from the command's folder.

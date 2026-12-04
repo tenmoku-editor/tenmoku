@@ -47,12 +47,7 @@ use crate::{
     workbench::toast::Level,
 };
 
-/// A program that may be run, at `path`.
-pub(super) fn executable(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
+pub(super) use super::executable;
 
 /// `text` written to `path`, its folder made.
 pub(super) fn write(path: &Path, text: &str) {
@@ -2750,4 +2745,60 @@ fn a_file_swapped_for_a_fifo_during_a_walk_never_blocks() {
     });
     // A walk waiting on the FIFO, which nothing writes to, never ends.
     assert_eq!(finished.recv_timeout(Duration::from_secs(30)), Ok(()));
+}
+
+/// Where the snapshots' store's path holds a separator, a variable read as a
+/// list that names the package is refused, though it's a list of one: the
+/// snapshot's path would be split into other names (T799 F3). An options
+/// variable's separator outside the word naming the package isn't a list
+/// naming it, and the adapter launches from the snapshot (F4).
+#[gpui::test]
+fn a_separator_in_the_snapshots_path_refuses_only_lists_naming_the_package(
+    cx: &mut TestAppContext,
+) {
+    let dir = temp_dir();
+    let extension = extension(&dir.path().join("dbg"));
+    executable(&extension.join("bin/extdbg"), "#!/bin/sh\n");
+    write(&extension.join("mods/m.py"), "M = 1\n");
+    write(&extension.join("lib/hook.js"), "HOOK = 1\n");
+    let split = dir.path().join("st:a te");
+    fs::create_dir_all(&split).unwrap();
+    cx.update(|cx| set_debug_consent_file(cx, split.join(DEBUG_CONSENT_FILE)));
+    cx.run_until_parked();
+
+    let refused = [
+        ("PYTHONPATH", "mods"),
+        ("LD_PRELOAD", "lib/hook.so"),
+        ("LD_AUDIT", "lib/trace.so"),
+        ("MODS", "mods"),
+    ];
+    for (variable, value) in refused {
+        give(
+            cx,
+            vec![running(&extension, "bin/extdbg", &[], &[(variable, value)])],
+        );
+        let asked = asked(cx, "extdbg");
+        let refused = cx
+            .update(|cx| grant_extension_adapter(cx, &asked))
+            .expect_err(variable);
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::InvalidData,
+            "{variable}"
+        );
+    }
+
+    let options = "--require ./lib/hook.js --inspect=127.0.0.1:9229";
+    let env = [("NODE_OPTIONS", options)];
+    give(cx, vec![running(&extension, "bin/extdbg", &[], &env)]);
+    let spec = grant_asked(cx, "extdbg");
+    let launcher = Arc::new(FakeLauncher::new(Script::default()));
+    let gated = cx.update(|cx| gate(cx, launcher.clone(), Some(spec.clone())));
+    let launched = launched_from_snapshot(&gated, &spec, &launcher, &extension, dir.path());
+    let (_, value) = (launched.env.iter())
+        .find(|(variable, _)| variable == "NODE_OPTIONS")
+        .expect("NODE_OPTIONS");
+    let hook = snapshot_of(&launched).join("lib/hook.js");
+    assert!(value.contains(&*hook.to_string_lossy()), "{value}");
+    assert!(value.ends_with(" --inspect=127.0.0.1:9229"), "{value}");
 }

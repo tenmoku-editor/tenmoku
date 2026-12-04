@@ -32,6 +32,18 @@ pub(crate) fn rooted(command: impl AsRef<std::path::Path>) -> std::path::PathBuf
     }
 }
 
+/// A program that may be run, at `path`: `text` written there, its folder
+/// made, and, on Unix, its mode `0755`.
+pub(crate) fn executable(path: &std::path::Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 /// The POSIX shell to run a test's `sh -c` scripts with: `/bin/sh`, or on
 /// Windows the `sh.exe` on `PATH` (Git for Windows'), whose MSYS tools the
 /// scripts use. Panics if there's none: a test that needs it can't pass.

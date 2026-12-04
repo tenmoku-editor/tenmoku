@@ -86,11 +86,14 @@
 //!   `WORKSPACE_KINDS`), and are keyed by their own directories, so a grant
 //!   to a user's adapter of the same name doesn't cover them.
 //!
-//! Written beside `lsp_consent.rs` rather than generalising it: the two
-//! share [`Invocation`] (which flags interpreters), the package's hash, its
-//! snapshots and the rebasing onto them, and [`Decision`]. The invocation is built here, not by [`Invocation::of`],
-//! so what an adapter names is only ever read by a reader that doesn't
-//! block on a FIFO ([`file_hash`]). Language servers' gate also tracks
+//! Written beside `lsp_consent.rs`, sharing with it [`Invocation`] (which
+//! flags interpreters), the package's hash, its snapshots and the rebasing
+//! onto them, a file's hash ([`hash_file`]), and, in [`consent_store`], the
+//! consent file, its lock, and the flow that evaluates the adapters, records
+//! a [`Decision`], applies the decisions and wakes to work them out again
+//! ([`DebugConsent`]'s [`Kind`]). The invocation is built here, not by
+//! [`Invocation::of`], so what an adapter names is only ever read by a
+//! reader that doesn't block on a FIFO ([`hash_file`]). Language servers' gate also tracks
 //! each root's last launch to restart it under a new grant, while a debug
 //! session is started afresh each time, so there's nothing to restart.
 //!
@@ -102,7 +105,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex},
 };
 
 use fe_config::debug_settings::DebugTransport;
@@ -112,22 +115,21 @@ use fe_dap::{
     registry::{ExtensionCheck, find_program},
 };
 use fe_lsp::LoginPath;
-use gpui::{App, AppContext as _, Global, Task};
+use gpui::{App, AppContext as _, Global};
 use kiln::core::{
     AppKind, ExtensionSet, Manifest,
     extension::{ExtensionSource, MANIFEST_FILE},
 };
-use kiln_core::{
-    platform::{WriteOptions, create_private_dir, private, write_atomic},
-    watch::ConfigWatcher,
-};
+use kiln_core::watch::ConfigWatcher;
 use kiln_l10n::{tr, verbatim};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use crate::lsp_consent::{
-    Decision, Invocation, PACKAGE_INCOMPLETE, hash_file,
+    Decision, Invocation, Key, PACKAGE_INCOMPLETE,
+    consent_store::{self, ConsentEntry, Flow, Handed, Kind, apply, evaluate, lock, wake},
+    hash_file,
     lsp_consent_snapshot::{
         Held as HeldSnapshot, LIST_SEPARATOR, Named, Package, Running, Session, Snapshots, Store,
         resolve,
@@ -511,16 +513,10 @@ fn env_kind(variable: &str) -> EnvKind {
 /// any other at the path list separator, each entry whole, spaces and all.
 /// Neither takes quotes.
 fn split_names(kind: EnvKind, value: &str) -> Vec<std::ops::Range<usize>> {
-    // glibc splits `LD_PRELOAD` at spaces and colons, and only those.
-    let separates = |c: char| match kind {
-        EnvKind::Preload => c == LIST_SEPARATOR || c == ' ',
-        EnvKind::Options => c == ' ',
-        EnvKind::ColonPreload | EnvKind::PathList | EnvKind::Other => c == LIST_SEPARATOR,
-    };
     let mut names = Vec::new();
     let mut start = 0;
     for (at, c) in value.char_indices().chain([(value.len(), ' ')]) {
-        if at < value.len() && !separates(c) {
+        if at < value.len() && !splits_at(kind, c) {
             continue;
         }
         if start < at {
@@ -529,6 +525,27 @@ fn split_names(kind: EnvKind, value: &str) -> Vec<std::ops::Range<usize>> {
         start = at + c.len_utf8();
     }
     names
+}
+
+/// Whether the reader of a variable of `kind` splits its value at `c`
+/// ([`split_names`]).
+fn splits_at(kind: EnvKind, c: char) -> bool {
+    match kind {
+        // glibc splits `LD_PRELOAD` at spaces and colons, and only those.
+        EnvKind::Preload => c == LIST_SEPARATOR || c == ' ',
+        EnvKind::Options => c == ' ',
+        EnvKind::ColonPreload | EnvKind::PathList | EnvKind::Other => c == LIST_SEPARATOR,
+    }
+}
+
+/// Whether the reader of `variable`, not an options variable, would split a
+/// path in `folder` into other names: as [`splits_at`] has it, but dyld
+/// splits `DYLD_INSERT_LIBRARIES` at colons alone.
+fn splits_folder(variable: &str, folder: &str) -> bool {
+    match variable {
+        "DYLD_INSERT_LIBRARIES" => folder.contains(LIST_SEPARATOR),
+        _ => folder.contains(|c| splits_at(env_kind(variable), c)),
+    }
 }
 
 /// How an options variable's reader quotes a word.
@@ -1618,7 +1635,7 @@ fn tree_hash_links(root: &Path, package: &Package) -> (String, Links) {
         hasher.update([0]);
         match &file {
             TreeFile::Inside(path) => {
-                let hash = file_hash(path);
+                let hash = hash_file(path);
                 verified &= hash.is_some();
                 hasher.update(hash.unwrap_or_default().as_bytes());
                 let chain = chain_to(&name);
@@ -1647,17 +1664,6 @@ fn tree_hash_links(root: &Path, package: &Package) -> (String, Links) {
         false => unverifiable(),
     };
     (hash, links)
-}
-
-/// The SHA-256 of the regular file at `path`, in hex: `None` for anything
-/// else (a FIFO, a socket, a device), which is never opened, or a file that
-/// can't be read. A file swapped for a FIFO meanwhile isn't waited on
-/// either ([`hash_file`]).
-fn file_hash(path: &Path) -> Option<String> {
-    if !fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    hash_file(path)
 }
 
 /// `name` by absolute path under `package`'s live directory, if it's relative
@@ -1912,7 +1918,7 @@ fn links_moved(links: &Links) -> bool {
 /// unreadable file or folder, a FIFO or other special file; outside the
 /// extension, a program that isn't a regular file, or a FIFO named) is hashed
 /// [`unverifiable`], so the invocation is never the one granted while it
-/// lasts. Files are read only by [`file_hash`], which never waits on one.
+/// lasts. Files are read only by [`hash_file`], which never waits on one.
 /// Reads those files, so call it off the main thread.
 fn hashes_and_links(spec: &AdapterSpec, package: &Package) -> (BTreeMap<String, String>, Links) {
     let dir = package.snapshot;
@@ -1949,7 +1955,7 @@ fn hashes_and_links(spec: &AdapterSpec, package: &Package) -> (BTreeMap<String, 
         } else {
             // A regular file by its contents; anything else, or one that
             // can't be read, matches nothing.
-            file_hash(&path).unwrap_or_else(unverifiable)
+            hash_file(&path).unwrap_or_else(unverifiable)
         };
         Some(format!("{hash} {}", shown(&path)))
     };
@@ -2000,7 +2006,7 @@ fn hashes_and_links(spec: &AdapterSpec, package: &Package) -> (BTreeMap<String, 
             // Bounded, as a package's is, every link followed.
             Ok(meta) if meta.is_dir() => Some(workspace_tree_hash(&path, "", &|_| true))
                 .filter(|hash| hash != PACKAGE_INCOMPLETE),
-            Ok(_) => file_hash(&path),
+            Ok(_) => hash_file(&path),
             Err(_) => None,
         };
         format!("{} {}", hash.unwrap_or_else(unverifiable), shown(&path))
@@ -2076,20 +2082,30 @@ fn hashes_and_links(spec: &AdapterSpec, package: &Package) -> (BTreeMap<String, 
     // An extension folder, or a snapshot, whose own path a value naming it
     // can't hold: it would be split into names read from the starting folder.
     let (_, whole) = bound(spec.clone(), package);
+    let live = package.live.to_string_lossy();
+    // A word naming the package with another entry beside it.
+    let in_list =
+        |text: &str| text.contains(&*live) && text.replace(&*live, "").contains(LIST_SEPARATOR);
     let split = [package.live, package.snapshot].into_iter().any(|folder| {
         let folder = folder.to_string_lossy();
-        // Any list naming the package, a runtime's or any program's.
-        let live = package.live.to_string_lossy();
-        let lists = (spec.args.iter())
-            .chain(spec.env.iter().map(|(_, value)| value))
-            .any(|text| text.contains(&*live) && text.replace(&*live, "").contains(LIST_SEPARATOR));
-        let listed = (!values.is_empty() || lists) && folder.contains(LIST_SEPARATOR);
-        listed
+        // Any list naming the package, a runtime's or any program's: an
+        // argument, or an options variable's word, by itself; and any value
+        // naming it of a variable read as a list, though it's a list of one.
+        let lists = (spec.args.iter()).any(|arg| in_list(arg))
             || (spec.env.iter()).any(|(variable, value)| {
                 env_kind(variable) == EnvKind::Options
-                    && quoting(variable) == Quoting::Plain
-                    && folder.contains(|c| Quoting::Plain.separates(c))
-                    && value.contains(&*package.live.to_string_lossy())
+                    && (option_words(value, quoting(variable)).iter())
+                        .any(|(word, _)| in_list(word))
+            });
+        let listed = (!values.is_empty() || lists) && folder.contains(LIST_SEPARATOR);
+        listed
+            || (spec.env.iter()).any(|(variable, value)| match env_kind(variable) {
+                EnvKind::Options => {
+                    quoting(variable) == Quoting::Plain
+                        && folder.contains(|c| Quoting::Plain.separates(c))
+                        && value.contains(&*live)
+                }
+                _ => value.contains(&*live) && splits_folder(variable, &folder),
             })
     });
     // What can't all be watched could change unseen.
@@ -2129,7 +2145,7 @@ pub struct PendingAdapterConsent {
 
 /// The last decision for one extension's adapter, and what it was for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Entry {
+pub(crate) struct Entry {
     /// Canonical.
     extension_dir: PathBuf,
     adapter: String,
@@ -2137,116 +2153,51 @@ struct Entry {
     invocation: Invocation,
 }
 
-impl Entry {
+impl ConsentEntry for Entry {
     fn key(&self) -> Key {
         (self.extension_dir.clone(), self.adapter.clone())
     }
-}
 
-/// An extension's canonical directory and its adapter's name.
-type Key = (PathBuf, String);
+    fn decision(&self) -> Decision {
+        self.decision
+    }
+
+    fn invocation(&self) -> &Invocation {
+        &self.invocation
+    }
+}
 
 /// The consent file's contents.
 #[derive(Default, Serialize, Deserialize)]
-struct ConsentFile {
+pub(crate) struct ConsentFile {
     #[serde(default)]
     adapter: Vec<Entry>,
 }
 
+impl consent_store::ConsentFile for ConsentFile {
+    type Entry = Entry;
+    const HEADER: &'static str = HEADER;
+    const PROGRAMS: &'static str = verbatim!("extensions' debug adapters");
+    // It holds nothing but the entries, which reading it lost.
+    const KEEP_UNREADABLE: bool = false;
+
+    fn entries(&mut self) -> &mut Vec<Entry> {
+        &mut self.adapter
+    }
+}
+
 /// The consent file at a path.
-struct ConsentStore {
-    path: PathBuf,
-}
-
-impl ConsentStore {
-    fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-
-    /// The decisions in the file: none if it's missing, or, with a warning,
-    /// if it can't be read.
-    fn load(&self) -> BTreeMap<Key, Entry> {
-        self.read().unwrap_or_else(|error| {
-            log::warn!(
-                "can't read {}: {error}; asking about extensions' debug adapters again",
-                self.path.display()
-            );
-            BTreeMap::new()
-        })
-    }
-
-    /// The decisions in the file, none if it's missing; why if it can't be
-    /// read.
-    fn read(&self) -> io::Result<BTreeMap<Key, Entry>> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(error) => return Err(error),
-        };
-        let file: ConsentFile = toml::from_str(&text).map_err(io::Error::other)?;
-        Ok((file.adapter.into_iter())
-            .map(|entry| (entry.key(), entry))
-            .collect())
-    }
-
-    /// Records `entry` over its adapter's last, keeping every other entry,
-    /// another writer's too: the file is read again and written under a
-    /// lock, through a temporary file renamed over it.
-    fn record(&self, entry: Entry) -> io::Result<()> {
-        locked(&self.path, || {
-            let mut entries = self.load();
-            entries.insert(entry.key(), entry);
-            let file = ConsentFile {
-                adapter: entries.into_values().collect(),
-            };
-            let text = toml::to_string(&file).map_err(io::Error::other)?;
-            // Its folder is there, private, since the lock is in it.
-            let options = WriteOptions {
-                private: true,
-                sync_dir: true,
-                create_dirs: false,
-            };
-            write_atomic(&self.path, format!("{HEADER}{text}").as_bytes(), options)
-        })?
-    }
-}
+type ConsentStore = consent_store::ConsentStore<ConsentFile>;
 
 /// The package hashes the consent file at `file` grants; `None` if it can't be
 /// read.
 fn granted_packages(file: &Path) -> Option<HashSet<String>> {
-    let entries = ConsentStore::new(file).read().ok()?;
-    Some(
-        (entries.into_values())
-            .filter(|entry| entry.decision == Decision::Granted)
-            .map(|entry| entry.invocation.package_hash)
-            .collect(),
-    )
-}
-
-/// Runs `f` holding an exclusive lock on `<path>.lock`, made beside `path`
-/// and never removed, blocking while another, in this process or another,
-/// holds it.
-fn locked<T>(path: &Path, f: impl FnOnce() -> T) -> io::Result<T> {
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(".lock");
-    let lock_path = path.with_file_name(name);
-    create_private_dir(lock_path.parent().unwrap_or(Path::new(".")))?;
-    let lock = private(
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false),
-    )
-    .open(&lock_path)?;
-    lock.lock()?;
-    // Released when `lock` drops, after `f`.
-    Ok(f())
+    ConsentStore::new(file).granted_packages()
 }
 
 /// An adapter as last worked out off the main thread.
 #[derive(Clone)]
-struct Evaluated {
+pub(crate) struct Evaluated {
     /// As the host gave it.
     given: ExtensionAdapter,
     /// Its directory canonical, and what it names there by absolute path
@@ -2265,31 +2216,32 @@ struct Evaluated {
     outside: Vec<PathBuf>,
 }
 
-impl Evaluated {
+impl consent_store::Evaluated for Evaluated {
     fn key(&self) -> Key {
         (
             self.adapter.extension_dir.clone(),
             self.adapter.spec.name.clone(),
         )
     }
-}
 
-/// What an evaluation found.
-struct Evaluation {
-    adapters: Vec<Evaluated>,
-    /// The file's decisions.
-    entries: BTreeMap<Key, Entry>,
-    /// For each adapter whose granted invocation differs from its own, that
-    /// invocation and the spec that runs it from its snapshot, if that's
-    /// still there, whole.
-    kept: HashMap<Key, (Invocation, AdapterSpec)>,
+    fn extension_id(&self) -> &str {
+        &self.adapter.extension_id
+    }
+
+    fn invocation(&self) -> &Invocation {
+        &self.invocation
+    }
+
+    fn unsnapshotted(&self) -> Option<&str> {
+        self.unsnapshotted.as_deref()
+    }
 }
 
 /// What a handed adapter's start is held to: its extension's canonical
 /// directory, where it's installed as kiln gave it, and the invocation
 /// granted.
 #[derive(Clone, Debug)]
-struct Grant {
+pub(crate) struct Grant {
     dir: PathBuf,
     installed: PathBuf,
     invocation: Invocation,
@@ -2314,49 +2266,171 @@ type Grants = Arc<Mutex<HashMap<String, Grant>>>;
 /// a view can observe it.
 #[derive(Default)]
 pub struct DebugConsent {
-    file: Option<PathBuf>,
+    /// Its decisions and grants. What it [keeps](Flow::kept) of a grant of
+    /// other than what an adapter runs now is that invocation and the spec
+    /// that runs it from its snapshot, if that's still there, whole. What a
+    /// check [wakes](Flow::wake) it with is a start that found what it would
+    /// run changed, so the adapters are worked out again and the change
+    /// asked about.
+    flow: Flow<DebugConsent>,
     /// As the host last gave them.
     adapters: Vec<ExtensionAdapter>,
-    evaluated: Vec<Evaluated>,
-    /// The file's decisions as the last evaluation read them.
-    entries: BTreeMap<Key, Entry>,
-    /// This session's decisions, over the file's.
-    decided: BTreeMap<Key, Entry>,
-    /// As the last evaluation found them.
-    kept: HashMap<Key, (Invocation, AdapterSpec)>,
     /// What the registry gets, in extension order.
     handed: Vec<AdapterSpec>,
-    grants: Grants,
-    /// The packages' snapshots, in [`PACKAGES`].
-    snapshots: Snapshots,
-    pending: Vec<PendingAdapterConsent>,
-    evaluating: Option<Task<()>>,
     /// Watches what the adapters read outside their extensions, and wakes
-    /// [`DebugConsent::wake`] when it changes.
+    /// the app ([`wake`]) when it changes.
     outside: Option<ConfigWatcher>,
-    /// What a check tells when a start finds what it would run changed,
-    /// so the adapters are worked out again and the change asked about.
-    wake: Option<async_channel::Sender<()>>,
-    _woken: Option<Task<()>>,
     /// Following kiln ([`follow_kiln`]).
     follower: Option<gpui::Entity<KilnFollower>>,
 }
 
 impl Global for DebugConsent {}
 
+impl Kind for DebugConsent {
+    type File = ConsentFile;
+    type Evaluated = Evaluated;
+    type Pending = PendingAdapterConsent;
+    type Grant = Grant;
+    type Spec = AdapterSpec;
+    type Kept = (Invocation, AdapterSpec);
+    type Input = (Vec<ExtensionAdapter>, Arc<LoginPath>);
+
+    const PROGRAM: &'static str = verbatim!("debug adapter");
+
+    fn flow(&self) -> &Flow<Self> {
+        &self.flow
+    }
+
+    fn flow_mut(&mut self) -> &mut Flow<Self> {
+        &mut self.flow
+    }
+
+    fn begin<'a>(snapshots: &'a Snapshots, file: Option<&Path>) -> io::Result<Session<'a>> {
+        snapshots.begin_in(PACKAGES, file)
+    }
+
+    fn input(cx: &mut App) -> (Vec<ExtensionAdapter>, Arc<LoginPath>) {
+        wake::<Self>(cx);
+        let login = crate::debug_session::adapter_login(cx);
+        (cx.default_global::<Self>().adapters.clone(), login)
+    }
+
+    /// May run the login shell, and reads the files the adapters name.
+    fn work_out(
+        (adapters, login): (Vec<ExtensionAdapter>, Arc<LoginPath>),
+        store: Option<&mut Session<'_>>,
+    ) -> Vec<Evaluated> {
+        let mut store = store;
+        (adapters.into_iter())
+            .map(|given| evaluated(given, store.as_deref_mut(), &login))
+            .collect()
+    }
+
+    /// The invocation `granted` and the spec that runs it from its
+    /// snapshot, if that's still there, whole.
+    fn kept(
+        granted: &Invocation,
+        evaluated: &Evaluated,
+        store: Option<&mut Session<'_>>,
+    ) -> Option<(Invocation, AdapterSpec)> {
+        let snapshot = store?.verified(&granted.package_hash)?;
+        let package = Package {
+            live: &evaluated.adapter.extension_dir,
+            snapshot: &snapshot,
+            recorded: None,
+        };
+        let spec = granted_spec(granted, &evaluated.adapter.spec);
+        let (runs, _) = bound(spec, &package);
+        Some((granted.clone(), runs))
+    }
+
+    fn keeps(&self, evaluated: &Evaluated) -> bool {
+        self.adapters.contains(&evaluated.given)
+    }
+
+    fn evaluated(cx: &mut App) {
+        watch_outside(cx);
+    }
+
+    /// Removed from disk, its installation's symlink too, it's neither
+    /// asked about nor handed, though kiln hasn't yet given the extensions
+    /// without it.
+    fn listed(evaluated: &Evaluated) -> bool {
+        still_installed(
+            &evaluated.given.extension_dir,
+            &evaluated.adapter.extension_dir,
+        )
+    }
+
+    /// A stored grant of what couldn't be verified is no grant.
+    fn holds(entry: &Entry) -> bool {
+        entry.decision != Decision::Granted || verifiable(&entry.invocation)
+    }
+
+    fn ask(
+        evaluated: &Evaluated,
+        previous: Option<Invocation>,
+        declined: bool,
+    ) -> PendingAdapterConsent {
+        let adapter = &evaluated.adapter;
+        PendingAdapterConsent {
+            extension_id: adapter.extension_id.clone(),
+            extension_name: adapter.extension_name.clone(),
+            extension_version: adapter.extension_version.clone(),
+            extension_license: adapter.extension_license.clone(),
+            extension_dir: adapter.extension_dir.clone(),
+            adapter: adapter.spec.name.clone(),
+            languages: adapter.spec.languages.clone(),
+            invocation: evaluated.invocation.clone(),
+            previous,
+            declined,
+        }
+    }
+
+    /// On the snapshot of the package granted. Without it (yet) it's
+    /// handed by where it's installed, which no check lets start.
+    fn hand(&self, evaluated: &Evaluated, granted: &Invocation) -> Option<(Grant, AdapterSpec)> {
+        // A program that wasn't found when it was granted can't run as
+        // granted: whatever is found now is something else.
+        if !granted.command.is_absolute() {
+            return None;
+        }
+        let adapter = &evaluated.adapter;
+        let spec = match self
+            .flow
+            .kept
+            .get(&consent_store::Evaluated::key(evaluated))
+        {
+            _ if *granted == evaluated.invocation => evaluated.bound.clone(),
+            Some((kept, spec)) if kept == granted => spec.clone(),
+            _ => granted_spec(granted, &adapter.spec),
+        };
+        let grant = Grant {
+            dir: adapter.extension_dir.clone(),
+            installed: evaluated.given.extension_dir.clone(),
+            invocation: granted.clone(),
+        };
+        Some((grant, spec))
+    }
+
+    fn handed(cx: &mut App, handed: Vec<Handed<AdapterSpec>>) {
+        cx.global_mut::<Self>().handed = handed.into_iter().map(|handed| handed.spec).collect();
+    }
+}
+
 /// Has the extensions' adapters' decisions read from and written to
 /// `path` (`<state dir>/`[`DEBUG_CONSENT_FILE`]). Without it, decisions last
 /// only for the session. The previous file's grants are withdrawn at once;
 /// the adapters already given are worked out again under the new one's.
 pub fn set_debug_consent_file(cx: &mut App, path: PathBuf) {
-    let state = cx.default_global::<DebugConsent>();
-    state.file = Some(path);
-    state.decided.clear();
-    state.entries.clear();
+    let flow = &mut cx.default_global::<DebugConsent>().flow;
+    flow.file = Some(path);
+    flow.decided.clear();
+    flow.entries.clear();
     // Not asked about before the new file's decisions are read.
-    state.evaluated.clear();
-    apply(cx);
-    evaluate(cx);
+    flow.evaluated.clear();
+    apply::<DebugConsent>(cx);
+    evaluate::<DebugConsent>(cx);
 }
 
 /// The debug adapters extensions contribute, in extension order. One no
@@ -2367,10 +2441,10 @@ pub fn set_debug_consent_file(cx: &mut App, path: PathBuf) {
 pub fn set_extension_adapters(cx: &mut App, adapters: Vec<ExtensionAdapter>) {
     follow_kiln(cx);
     let state = cx.default_global::<DebugConsent>();
-    (state.evaluated).retain(|evaluated| adapters.contains(&evaluated.given));
+    (state.flow.evaluated).retain(|evaluated| adapters.contains(&evaluated.given));
     state.adapters = adapters;
-    apply(cx);
-    evaluate(cx);
+    apply::<DebugConsent>(cx);
+    evaluate::<DebugConsent>(cx);
 }
 
 /// Withdraws at once each adapter `keep` refuses, before kiln's own reload
@@ -2385,11 +2459,11 @@ fn withdraw(cx: &mut App, keep: impl Fn(&ExtensionAdapter) -> bool) {
     }
     let state = cx.global_mut::<DebugConsent>();
     state.adapters.retain(&keep);
-    state.evaluated.retain(|evaluated| keep(&evaluated.given));
+    (state.flow.evaluated).retain(|evaluated| keep(&evaluated.given));
     // An evaluation under way began from the adapters as they were.
-    state.evaluating = None;
-    apply(cx);
-    evaluate(cx);
+    state.flow.evaluating = None;
+    apply::<DebugConsent>(cx);
+    evaluate::<DebugConsent>(cx);
 }
 
 /// Whether `adapter` may stay given now: not of an extension kiln has
@@ -2458,7 +2532,7 @@ pub fn pending_adapter_consents(cx: &App) -> Vec<PendingAdapterConsent> {
         return Vec::new();
     };
     look_again(state);
-    state.pending.clone()
+    state.flow.pending.clone()
 }
 
 /// The first adapter waiting for a first decision that `free` takes, as
@@ -2469,7 +2543,7 @@ pub(crate) fn undecided_adapter(
     cx: &App,
     free: impl Fn(&PendingAdapterConsent) -> bool,
 ) -> Option<PendingAdapterConsent> {
-    (cx.try_global::<DebugConsent>()?.pending.iter())
+    (cx.try_global::<DebugConsent>()?.flow.pending.iter())
         .find(|pending| !pending.declined && free(pending))
         .cloned()
 }
@@ -2493,8 +2567,8 @@ pub fn extension_adapter_specs(cx: &App) -> Vec<AdapterSpec> {
 /// and is refused if one outside it did.
 fn look_again(state: &DebugConsent) {
     // Those asked about or declined too, so a change to them is asked about.
-    let moved = (state.evaluated.iter()).any(|evaluated| links_moved(&evaluated.links));
-    if moved && let Some(wake) = &state.wake {
+    let moved = (state.flow.evaluated.iter()).any(|evaluated| links_moved(&evaluated.links));
+    if moved && let Some(wake) = &state.flow.wake {
         wake.try_send(()).ok();
     }
 }
@@ -2518,12 +2592,7 @@ pub fn grant_extension_adapter(cx: &mut App, pending: &PendingAdapterConsent) ->
         );
         let key = (pending.extension_dir.clone(), pending.adapter.clone());
         let why = (cx.try_global::<DebugConsent>())
-            .and_then(|state| {
-                (state.evaluated.iter()).find(|evaluated| {
-                    evaluated.key() == key && evaluated.invocation == pending.invocation
-                })
-            })
-            .and_then(|evaluated| evaluated.unsnapshotted.clone());
+            .and_then(|state| state.flow.unsnapshotted(&key, &pending.invocation));
         return Err(match why {
             Some(why) => io::Error::new(io::ErrorKind::InvalidData, why),
             None => io::ErrorKind::InvalidData.into(),
@@ -2578,9 +2647,9 @@ impl Check {
         // With no consent state, nothing is granted.
         (cx.try_global::<DebugConsent>())
             .map(|state| Self {
-                grants: state.grants.clone(),
-                snapshots: state.snapshots.clone(),
-                wake: state.wake.clone(),
+                grants: state.flow.grants.clone(),
+                snapshots: state.flow.snapshots.clone(),
+                wake: state.flow.wake.clone(),
             })
             .unwrap_or_default()
     }
@@ -2768,10 +2837,7 @@ impl AdapterProcess for FromSnapshot {
     }
 }
 
-/// Records a decision on `pending`, in this session at once and in the
-/// consent file before returning, on the main thread, so a quit right
-/// after doesn't lose it. The adapters are then worked out again, so a
-/// change made while the user decided is asked about.
+/// Records a decision on `pending` ([`consent_store::decide`]).
 fn decide(cx: &mut App, pending: &PendingAdapterConsent, decision: Decision) -> io::Result<()> {
     let entry = Entry {
         extension_dir: pending.extension_dir.clone(),
@@ -2779,54 +2845,7 @@ fn decide(cx: &mut App, pending: &PendingAdapterConsent, decision: Decision) -> 
         decision,
         invocation: pending.invocation.clone(),
     };
-    let state = cx.default_global::<DebugConsent>();
-    state.decided.insert(entry.key(), entry.clone());
-    let written = match &state.file {
-        Some(file) => ConsentStore::new(file).record(entry).inspect_err(|error| {
-            log::error!(
-                "can't record the decision on {}'s debug adapter {} in {}: {error}",
-                pending.extension_id,
-                pending.adapter,
-                file.display()
-            );
-        }),
-        None => Ok(()),
-    };
-    apply(cx);
-    evaluate(cx);
-    written
-}
-
-/// Works out the adapters' invocations and reads the decisions off the
-/// main thread, then [`apply`]s them, dropping an evaluation under way.
-fn evaluate(cx: &mut App) {
-    wake(cx);
-    let login = crate::debug_session::adapter_login(cx);
-    let state = cx.default_global::<DebugConsent>();
-    let adapters = state.adapters.clone();
-    let file = state.file.clone();
-    let decided = state.decided.clone();
-    let snapshots = state.snapshots.clone();
-    let task = cx.spawn(async move |cx| {
-        let evaluation = cx
-            .background_spawn(
-                async move { evaluation(adapters, file, decided, &snapshots, &login) },
-            )
-            .await;
-        cx.update(|cx| {
-            let state = cx.global_mut::<DebugConsent>();
-            // Only those still given: one withdrawn meanwhile stays out.
-            let given = &state.adapters;
-            state.evaluated = (evaluation.adapters.into_iter())
-                .filter(|evaluated| given.contains(&evaluated.given))
-                .collect();
-            state.entries = evaluation.entries;
-            state.kept = evaluation.kept;
-            apply(cx);
-            watch_outside(cx);
-        });
-    });
-    cx.global_mut::<DebugConsent>().evaluating = Some(task);
+    consent_store::decide::<DebugConsent>(cx, &pending.extension_id, entry)
 }
 
 /// Watches what the adapters just worked out read outside their extensions,
@@ -2834,9 +2853,9 @@ fn evaluate(cx: &mut App) {
 /// reports each path newly watched once, which catches a change made since it
 /// was read.
 fn watch_outside(cx: &mut App) {
-    let wake = wake(cx);
+    let wake = wake::<DebugConsent>(cx);
     let state = cx.global_mut::<DebugConsent>();
-    let mut files: Vec<PathBuf> = (state.evaluated.iter())
+    let mut files: Vec<PathBuf> = (state.flow.evaluated.iter())
         .flat_map(|evaluated| evaluated.outside.iter().cloned())
         .collect();
     files.sort();
@@ -2850,65 +2869,6 @@ fn watch_outside(cx: &mut App) {
     }
     if let Some(watcher) = &state.outside {
         watcher.extra_files().set(files);
-    }
-}
-
-/// What [`evaluate`] works out: blocking, as it may run the login shell
-/// and reads the files the adapters name. Snapshots each adapter's package
-/// (its invocation's package hash is the snapshot's), then collects the
-/// snapshots nothing keeps.
-fn evaluation(
-    adapters: Vec<ExtensionAdapter>,
-    file: Option<PathBuf>,
-    decided: BTreeMap<Key, Entry>,
-    snapshots: &Snapshots,
-    login: &LoginPath,
-) -> Evaluation {
-    let mut store = snapshots
-        .begin_in(PACKAGES, file.as_deref())
-        .inspect_err(|error| log::warn!("no store for extension package snapshots: {error}"))
-        .ok();
-    let entries = file
-        .map(|file| ConsentStore::new(file).load())
-        .unwrap_or_default();
-    let adapters: Vec<Evaluated> = (adapters.into_iter())
-        .map(|given| evaluated(given, store.as_mut(), login))
-        .collect();
-    let mut kept = HashMap::new();
-    for adapter in &adapters {
-        let key = adapter.key();
-        if let Some(entry) = decided.get(&key).or_else(|| entries.get(&key))
-            && entry.decision == Decision::Granted
-            && entry.invocation != adapter.invocation
-            && let Some(snapshot) =
-                (store.as_mut()).and_then(|store| store.verified(&entry.invocation.package_hash))
-        {
-            let package = Package {
-                live: &adapter.adapter.extension_dir,
-                snapshot: &snapshot,
-                recorded: None,
-            };
-            let spec = granted_spec(&entry.invocation, &adapter.adapter.spec);
-            let (runs, _) = bound(spec, &package);
-            kept.insert(key, (entry.invocation.clone(), runs));
-        }
-    }
-    let mut keep: HashSet<String> = (adapters.iter())
-        .map(|adapter| adapter.invocation.package_hash.clone())
-        .collect();
-    keep.extend(
-        (decided.values().chain(entries.values()))
-            .filter(|entry| entry.decision == Decision::Granted)
-            .map(|entry| entry.invocation.package_hash.clone()),
-    );
-    if let Some(mut store) = store {
-        store.keep(keep);
-        store.collect();
-    }
-    Evaluation {
-        adapters,
-        entries,
-        kept,
     }
 }
 
@@ -2982,115 +2942,4 @@ fn granted_spec(granted: &Invocation, spec: &AdapterSpec) -> AdapterSpec {
         env: granted.env.clone().into_iter().collect(),
         ..spec.clone()
     }
-}
-
-/// Hands the registry the adapters the decisions allow, with their grants,
-/// and lists the others as pending.
-fn apply(cx: &mut App) {
-    let state = cx.default_global::<DebugConsent>();
-    let mut handed = Vec::new();
-    let mut pending = Vec::new();
-    let mut grants: HashMap<String, Grant> = HashMap::new();
-    for evaluated in &state.evaluated {
-        let key = evaluated.key();
-        let adapter = &evaluated.adapter;
-        // Removed from disk, its installation's symlink too, it's neither
-        // asked about nor handed, though kiln hasn't yet given the
-        // extensions without it.
-        if !still_installed(&evaluated.given.extension_dir, &adapter.extension_dir) {
-            continue;
-        }
-        let entry = state.decided.get(&key).or_else(|| state.entries.get(&key));
-        let ask = |previous: Option<Invocation>, declined: bool| PendingAdapterConsent {
-            extension_id: adapter.extension_id.clone(),
-            extension_name: adapter.extension_name.clone(),
-            extension_version: adapter.extension_version.clone(),
-            extension_license: adapter.extension_license.clone(),
-            extension_dir: adapter.extension_dir.clone(),
-            adapter: adapter.spec.name.clone(),
-            languages: adapter.spec.languages.clone(),
-            invocation: evaluated.invocation.clone(),
-            previous,
-            declined,
-        };
-        // A stored grant of what couldn't be verified is no grant.
-        let entry = entry
-            .filter(|entry| entry.decision != Decision::Granted || verifiable(&entry.invocation));
-        let granted = match entry {
-            Some(entry) if entry.invocation == evaluated.invocation => match entry.decision {
-                Decision::Granted => &entry.invocation,
-                Decision::Declined => {
-                    pending.push(ask(None, true));
-                    continue;
-                }
-            },
-            // What was granted starts, if it still runs as granted, until
-            // the user decides on the change.
-            Some(entry) if entry.decision == Decision::Granted => {
-                pending.push(ask(Some(entry.invocation.clone()), false));
-                &entry.invocation
-            }
-            _ => {
-                pending.push(ask(None, false));
-                continue;
-            }
-        };
-        // A program that wasn't found when it was granted can't run as
-        // granted: whatever is found now is something else.
-        if !granted.command.is_absolute() {
-            continue;
-        }
-        // The registry uses only the first of a name, so that's the one its
-        // starts are checked against; a later one isn't handed at all.
-        if grants.contains_key(&adapter.spec.name) {
-            log::warn!(
-                "extension {}'s debug adapter {} is ignored: an earlier extension has one of \
-                 that name",
-                adapter.extension_id,
-                adapter.spec.name
-            );
-            continue;
-        }
-        // On the snapshot of the package granted. Without it (yet) it's
-        // handed by where it's installed, which no check lets start.
-        let spec = match state.kept.get(&key) {
-            _ if *granted == evaluated.invocation => evaluated.bound.clone(),
-            Some((kept, spec)) if kept == granted => spec.clone(),
-            _ => granted_spec(granted, &adapter.spec),
-        };
-        let grant = Grant {
-            dir: adapter.extension_dir.clone(),
-            installed: evaluated.given.extension_dir.clone(),
-            invocation: granted.clone(),
-        };
-        grants.insert(adapter.spec.name.clone(), grant);
-        handed.push(spec);
-    }
-    state.handed = handed;
-    state.pending = pending;
-    *lock(&state.grants) = grants;
-    // Tells the views that follow the consents.
-    gpui::BorrowAppContext::update_global::<DebugConsent, _>(cx, |_, _| {});
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The channel checks wake the app through, listened to the first time.
-fn wake(cx: &mut App) -> async_channel::Sender<()> {
-    if let Some(wake) = &cx.default_global::<DebugConsent>().wake {
-        return wake.clone();
-    }
-    let (sender, woken) = async_channel::unbounded::<()>();
-    let task = cx.spawn(async move |cx| {
-        while woken.recv().await.is_ok() {
-            while woken.try_recv().is_ok() {}
-            cx.update(evaluate);
-        }
-    });
-    let state = cx.global_mut::<DebugConsent>();
-    state.wake = Some(sender.clone());
-    state._woken = Some(task);
-    sender
 }

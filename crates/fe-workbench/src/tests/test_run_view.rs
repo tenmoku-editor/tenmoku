@@ -35,7 +35,7 @@ use crate::{
     test_runner::{CargoBinaries, CargoTarget, filterset, reruns, unknown_target},
     test_runner::{RunnerPath, TestOutcome, TestResult, TestTrack, Tracks, set_history_dir},
     tests::{
-        open,
+        executable, open,
         test_runner::{install_fake_cargo, nextest_in},
     },
 };
@@ -328,15 +328,6 @@ fn project_with(cx: &mut TestAppContext, layout: Layout) -> Project<'_> {
     project.run("runs.show");
     project
 }
-
-#[cfg(unix)]
-fn executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-#[cfg(not(unix))]
-fn executable(_: &Path) {}
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
@@ -1025,8 +1016,7 @@ fn a_filtered_nextest_run_reruns_only_its_failed_test(cx: &mut TestAppContext) {
     fs::create_dir(&config).unwrap();
     fs::write(config.join("nextest.toml"), "[profile.default]\n").unwrap();
     let nextest = nextest_in(project.bin.path());
-    fs::write(&nextest, "#!/bin/sh\n").unwrap();
-    executable(&nextest);
+    executable(&nextest, "#!/bin/sh\n");
     project.fail(P_LIB, SHARED);
 
     project.run("runs.test_file");
