@@ -870,7 +870,8 @@ impl Default for StatusBarSettings {
 #[serde(default)]
 pub struct UpdateSettings {
     /// Check for a newer Tenmoku in the background once a day and offer to
-    /// install it. Check for Updates… always works.
+    /// install it. Check for Updates… always works. A project file can't set
+    /// it.
     pub automatic_checks: bool,
     /// Which releases to update to: `stable`, or `preview`, whose builds
     /// arrive more often and may be less polished. Switching back to stable
@@ -2362,7 +2363,7 @@ fn options_for(schemas: Schemas) -> SettingsOptions {
         .project_filter(ProjectFilter::new("extensions", drop_extensions))
         .project_filter(ProjectFilter::new("workbench", drop_workbench_user_only))
         .project_filter(ProjectFilter::new("remote", drop_remote))
-        .project_filter(ProjectFilter::new("update", drop_update_channel))
+        .project_filter(ProjectFilter::new("update", drop_update))
 }
 
 /// [`SCHEMA`], with each server `table` names under `lsp.servers` listed
@@ -2624,6 +2625,7 @@ pub(crate) fn project_warning(en_us: &str) -> String {
         PROJECT_ICON_THEME => tr!("config-project-icon-theme-ignored"),
         PROJECT_REMOTE => tr!("config-project-remote-ignored"),
         PROJECT_UPDATE_CHANNEL => tr!("config-project-update-channel-ignored"),
+        PROJECT_UPDATE => tr!("config-project-update-ignored"),
         _ => return en_us.to_owned(),
     }
     .to_string()
@@ -3315,25 +3317,30 @@ pub fn project_notifications_warning() -> String {
 pub const PROJECT_UPDATE_CHANNEL: &str =
     "update.channel in project files is ignored: the release channel is the same in every window";
 
-/// Drops a project layer's `update.channel` with a [`PROJECT_UPDATE_CHANNEL`]
-/// warning; its other `update` keys stay.
-fn drop_update_channel(layer: &mut Layer) {
+/// The warning for each other `update` key a project file sets, in en-US.
+pub const PROJECT_UPDATE: &str =
+    "update settings in project files are ignored: a folder can't switch off your update checks";
+
+/// Drops a project layer's whole `update` table: a [`PROJECT_UPDATE_CHANNEL`]
+/// warning at `update.channel` and a [`PROJECT_UPDATE`] warning at each other
+/// key it set.
+fn drop_update(layer: &mut Layer) {
     let Some(toml::Value::Table(update)) = layer.table.get_mut("update") else {
-        return;
+        return drop_table(layer, "update", PROJECT_UPDATE);
     };
-    if update.remove("channel").is_none() {
-        return;
+    if update.remove("channel").is_some() {
+        let offset = DeTable::parse(&layer.source).ok().map_or(0, |document| {
+            key_offset(document.get_ref(), "update", &["channel".to_owned()])
+        });
+        let warning = layer.diagnostic_at(
+            Severity::Warning,
+            Some("update.channel".into()),
+            offset,
+            project_warning(PROJECT_UPDATE_CHANNEL),
+        );
+        layer.diagnostics.push(warning);
     }
-    let offset = DeTable::parse(&layer.source).ok().map_or(0, |document| {
-        key_offset(document.get_ref(), "update", &["channel".to_owned()])
-    });
-    let warning = layer.diagnostic_at(
-        Severity::Warning,
-        Some("update.channel".into()),
-        offset,
-        project_warning(PROJECT_UPDATE_CHANNEL),
-    );
-    layer.diagnostics.push(warning);
+    drop_table(layer, "update", PROJECT_UPDATE);
 }
 
 /// The warning for a `workbench.locale` a project file sets.

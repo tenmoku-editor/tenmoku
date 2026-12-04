@@ -1986,7 +1986,7 @@
       "properties": {
         "automatic_checks": {
           "default": true,
-          "description": "Check for a newer Tenmoku in the background once a day and offer to\ninstall it. Check for Updates… always works.",
+          "description": "Check for a newer Tenmoku in the background once a day and offer to\ninstall it. Check for Updates… always works. A project file can't set\nit.",
           "type": "boolean"
         },
         "channel": {

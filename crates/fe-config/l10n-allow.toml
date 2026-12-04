@@ -84,3 +84,8 @@ reason = "PROJECT_ICON_THEME, the en-US text of config-project-icon-theme-ignore
 file = "src/settings.rs"
 text = "update.channel in project files is ignored: the release channel is the same in every window"
 reason = "PROJECT_UPDATE_CHANNEL, the en-US text of config-project-update-channel-ignored"
+
+[[literal]]
+file = "src/settings.rs"
+text = "update settings in project files are ignored: a folder can't switch off your update checks"
+reason = "PROJECT_UPDATE, the en-US text of config-project-update-ignored"

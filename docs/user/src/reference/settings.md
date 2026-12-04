@@ -1387,7 +1387,7 @@ Updates to Tenmoku itself.
 
 ### `update.automatic_checks`
 
-Check for a newer Tenmoku in the background once a day and offer to install it. Check for Updates… always works.
+Check for a newer Tenmoku in the background once a day and offer to install it. Check for Updates… always works. A project file can't set it.
 
 - Type: boolean
 - Default: `true`

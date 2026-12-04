@@ -693,7 +693,8 @@ settings-update = Updates to Tenmoku itself.
 
 settings-update-automatic_checks =
     Check for a newer Tenmoku in the background once a day and offer to
-    install it. Check for Updates… always works.
+    install it. Check for Updates… always works. A project file can't set
+    it.
 
 settings-update-channel =
     Which releases to update to: `stable`, or `preview`, whose builds
