@@ -1,0 +1,17 @@
+{
+  "type": "object",
+  "properties": {
+    "languages": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": ["bash", "c", "cpp", "css", "go", "html", "java", "javascript", "json", "lua", "python", "ruby", "rust", "toml", "tsx", "typescript", "yaml"],
+      "description": "The languages whose string literals are read for paths."
+    },
+    "trigger_characters": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": ["/", "\\"],
+      "description": "Typing one of these asks for completions."
+    }
+  }
+}

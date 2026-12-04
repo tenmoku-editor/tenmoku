@@ -1,0 +1,28 @@
+# Paths, a first-party plugin that completes, opens and sizes the relative paths written in string
+# literals (docs/decisions/dqsjfernkt-plugins-stage-3.md §5.3). Built by `build.zsh` into the
+# checked-in `paths.wasm` that extension.toml names; not a member of the workspace, like the plugin
+# template. Reading the literals (src/paths_core.rs) has no host and is tested natively:
+# `cargo test --manifest-path extensions/plugins/paths/Cargo.toml`.
+[package]
+name = "paths"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde_json = "1"
+# Written here, as the guest crates write it: the root manifest has no entry for the guest side.
+wit-bindgen = "0.57"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

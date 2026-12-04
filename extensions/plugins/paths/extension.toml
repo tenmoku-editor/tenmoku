@@ -1,0 +1,13 @@
+id = "tenmoku.paths"
+name = "Paths"
+version = "0.1.0"
+license = "Apache-2.0"
+description = "Completes the relative paths written in string literals, goes to the files they name and shows their sizes."
+
+[engine]
+tenmoku = "1.1"
+
+[contributes.plugin]
+wasm = "paths.wasm"
+capabilities = ["language", "buffer.read", "fs.read:workspace"]
+settings = "settings.schema.json"
