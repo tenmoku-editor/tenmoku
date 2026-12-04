@@ -26,9 +26,11 @@
 //!   folders hold none, flagged [`UNRESOLVED_NAME`] and unverifiable. What
 //!   these lead to outside the extension, which kiln doesn't watch, is
 //!   watched here ([`outside_files`]). What
-//!   it names inside that directory is passed by absolute path
+//!   it names inside that directory is written by absolute path
 //!   ([`anchored`]), so the adapter reads the files hashed whatever folder
-//!   it starts in. An interpreter's is flagged
+//!   it starts in. All of it is read in a read-only snapshot of the package
+//!   ([`PACKAGES`], [`crate::lsp_consent::lsp_consent_snapshot`]), and shown
+//!   as installed. An interpreter's is flagged
 //!   ([`Invocation::runs_arbitrary_code`]). Its transport, languages and
 //!   `type`s don't change what runs, so aren't part of it.
 //! - **Withheld until granted.** [`set_extension_adapters`] works out each
@@ -46,26 +48,33 @@
 //!   evaluation under way, and an evaluation's result keeps only adapters
 //!   still given whose extension is still on disk.
 //! - **A change asks again.** A granted adapter whose invocation changed is
-//!   handed as it was granted: its granted command, by its absolute path,
-//!   arguments and environment, until the user decides.
+//!   handed, and runs, as it was granted until the user decides.
+//! - **Run from the snapshot.** A granted adapter is handed as [`bound`] has
+//!   it: each path it names in its package is the snapshot's of the package
+//!   granted, by the rebasing the language servers' gate uses ([`Package`]).
+//!   So what the installed directory holds by then, even between a check and
+//!   the launch, isn't what runs. The snapshot is held while its process
+//!   runs ([`Running`]). One that names the installed directory some way that
+//!   can't be rebased can't be granted.
 //! - **Every launch is checked.** The registry holds each handed spec to the
 //!   grant as it resolves it for a start ([`fe_dap::registry::ExtensionCheck`]),
 //!   so a start that would run something else is [refused](fe_dap::Status::Refused)
 //!   in words; and the launcher of a session whose adapter the registry
 //!   held to its grant ([`fe_dap::Registry::held_to_consent`]) is
 //!   [gated](gate) with the extension's spec it resolved, so each of its
-//!   launches, a relaunch too, runs only while that spec, worked out again
-//!   then (never the grant's own record), runs the invocation the adapter
-//!   is granted now and its extension is still installed. A
-//!   refusal works the adapters out again, so the change is asked about.
+//!   launches, a relaunch too, runs only while that spec (never the grant's
+//!   own record) is the one that runs the invocation the adapter is granted
+//!   now from its snapshot, the snapshot, hashed again, is the package
+//!   granted, what the invocation names outside it is as it was, and its
+//!   extension is still installed. A refusal of a granted adapter works the
+//!   adapters out again, so the change is asked about.
 //!   A folder link pointed elsewhere, even at an empty folder or at the
 //!   very files another led to, reaches here from kiln's watching (its
 //!   fingerprint records the folder links along each path
 //!   [`adapter_files`] lists, the links and named folders among them).
 //!   Where each path a hash went through led is kept too ([`Links`]) and
 //!   looked at again at each start and wherever the consents are listed,
-//!   so such an adapter drops out of the registry at once, before kiln's
-//!   reload arrives.
+//!   so such an adapter is asked about before kiln's reload arrives.
 //! - **Decisions persist** in [`DEBUG_CONSENT_FILE`] in the state directory
 //!   ([`set_debug_consent_file`]), apart from the language servers' file:
 //!   the last decision for each (canonical extension directory, adapter
@@ -78,8 +87,8 @@
 //!   to a user's adapter of the same name doesn't cover them.
 //!
 //! Written beside `lsp_consent.rs` rather than generalising it: the two
-//! share [`Invocation`] (which flags interpreters), the package's hash and
-//! [`Decision`]. The invocation is built here, not by [`Invocation::of`],
+//! share [`Invocation`] (which flags interpreters), the package's hash, its
+//! snapshots and the rebasing onto them, and [`Decision`]. The invocation is built here, not by [`Invocation::of`],
 //! so what an adapter names is only ever read by a reader that doesn't
 //! block on a FIFO ([`file_hash`]). Language servers' gate also tracks
 //! each root's last launch to restart it under a new grant, while a debug
@@ -92,12 +101,14 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use fe_config::debug_settings::DebugTransport;
 use fe_dap::{
-    AdapterIo, AdapterLauncher, AdapterSpec, AdapterTransport, LaunchCancel,
+    AdapterIo, AdapterLauncher, AdapterProcess, AdapterSpec, AdapterTransport, ExitInfo,
+    LaunchCancel,
     registry::{ExtensionCheck, find_program},
 };
 use fe_lsp::LoginPath;
@@ -116,11 +127,23 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use crate::lsp_consent::{
-    Decision, Invocation, PACKAGE_INCOMPLETE, hash_file, package_hash, workspace_tree_hash,
+    Decision, Invocation, PACKAGE_INCOMPLETE, hash_file,
+    lsp_consent_snapshot::{
+        Held as HeldSnapshot, LIST_SEPARATOR, Named, Package, Running, Session, Snapshots, Store,
+        resolve,
+    },
+    package_hash, spelling_in_package, stays_inside, under, workspace_tree_hash,
 };
 
 /// The consent file's name in the state directory.
 pub const DEBUG_CONSENT_FILE: &str = "extensions-debug-consent.toml";
+
+/// The store of the packages' snapshots, apart from the language servers', as
+/// each is collected by what its own consent file grants.
+const PACKAGES: Store = Store {
+    dir: "extensions-debug-packages",
+    granted: granted_packages,
+};
 
 /// The `contributes` key of an extension's debug adapters.
 pub const DEBUG_ADAPTERS_KIND: &str = "debug_adapters";
@@ -450,9 +473,6 @@ const PATH_VARIABLES: &[&str] = &[
     "RUBYLIB",
     "GEM_PATH",
 ];
-
-/// The path list separator.
-const LIST_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
 
 /// How a variable's value names files.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -914,29 +934,95 @@ fn dot_relative(name: &str) -> bool {
     matches!(name, "." | "..") || name.starts_with("./") || name.starts_with("../")
 }
 
-/// `value`, a `names`, with what a program would read from the folder it
-/// starts in made the extension's own, by absolute path under `dir`: every
-/// relative entry of a path list, an empty class or library path entry (that
-/// folder) too, and a `-r./x`. A name Ruby looks up stays.
-fn anchored_names(names: Names, value: &str, dir: &Path) -> String {
-    let under = |path: &str| dir.join(path).to_string_lossy().into_owned();
+/// Where in a spec a name stands, which says whether a relative one is the
+/// extension's ([`anchored_name`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// An argument, or its option's value.
+    Argument,
+    /// A word of an options variable, or its option's value.
+    Option,
+    /// An entry of a [`PATH_VARIABLES`] list.
+    Path,
+    /// An entry of a preload list.
+    Preload,
+    /// An entry of any other variable.
+    Other,
+    /// An entry of a `names`, or a name Ruby's `-r` takes.
+    Listed(Names),
+}
+
+/// What a name of a spec is to be instead, if anything else.
+type Placing<'a> = &'a dyn Fn(Place, &str) -> Option<String>;
+
+/// `value`, a `names`, each of its names as `place` has it.
+fn placed_names(names: Names, value: &str, place: Placing) -> String {
+    let placed = |name: &str| place(Place::Listed(names), name).unwrap_or_else(|| name.to_owned());
     if names == Names::Require {
-        return match dot_relative(value) {
-            true => under(value),
-            false => value.to_owned(),
-        };
+        return placed(value);
     }
-    let entries: Vec<String> = (value.split(LIST_SEPARATOR))
-        .map(|entry| match entry {
-            "" if names == Names::IncludePath => String::new(),
-            "" => dir.to_string_lossy().into_owned(),
-            // Ruby expands `~`; the JVM takes it as a folder's name.
-            _ if names == Names::IncludePath && entry.starts_with('~') => entry.to_owned(),
-            _ if Path::new(entry).is_relative() => under(entry),
-            _ => entry.to_owned(),
-        })
-        .collect();
+    let entries: Vec<String> = value.split(LIST_SEPARATOR).map(placed).collect();
     entries.join(&LIST_SEPARATOR.to_string())
+}
+
+/// `name`, where it stands in the spec of the extension installed in
+/// `package`'s live directory, by absolute path there if it's the
+/// extension's: what a program would read from the folder it starts in, as
+/// `place` says, and an absolute path through another spelling of the
+/// directory. What's there is looked up in the snapshot, so what's anchored
+/// is what it holds.
+fn anchored_name(package: &Package, place: Place, name: &str) -> Option<String> {
+    let under = |path: &str| package.live.join(path).to_string_lossy().into_owned();
+    // One path before a list, whose name may hold the separator.
+    let one = match Path::new(name).is_relative() {
+        true => inside(name, package).is_some(),
+        false => read_at(package, name).exists(),
+    };
+    if matches!(place, Place::Argument | Place::Option)
+        && !one
+        && let Some(list) = anchored_list(name, package)
+    {
+        return Some(list);
+    }
+    if Path::new(name).is_absolute() {
+        return respelled(package, name);
+    }
+    let ours = match place {
+        Place::Argument => return inside(name, package),
+        // `./x` or `../x` is the folder the program starts in's; a bare
+        // `x/y` may be a package name (node's `--require @scope/pkg`), so
+        // it's the extension's only if it's there. A switch (`-r./x`) isn't
+        // a path to rewrite.
+        Place::Option if name.starts_with('-') => false,
+        Place::Option if dot_relative(name) => true,
+        Place::Path if !name.starts_with('~') => true,
+        Place::Preload if relative_path(name) => true,
+        Place::Option | Place::Path | Place::Preload | Place::Other => {
+            return inside(name, package);
+        }
+        Place::Listed(Names::Require) => dot_relative(name),
+        // Skipped, and expanded, by Ruby.
+        Place::Listed(Names::IncludePath) => !name.is_empty() && !name.starts_with('~'),
+        // The JVM reads an empty entry as the starting folder, and `~` as a
+        // folder's name.
+        Place::Listed(Names::ClassPath | Names::LibraryPath) => {
+            if name.is_empty() {
+                return Some(package.live.to_string_lossy().into_owned());
+            }
+            true
+        }
+    };
+    ours.then(|| under(name))
+}
+
+/// The absolute `name` by its path under `package`'s live directory, if it's
+/// another spelling of one there.
+fn respelled(package: &Package, name: &str) -> Option<String> {
+    if Path::new(name).is_relative() || Path::new(name).starts_with(package.live) {
+        return None;
+    }
+    let spelled = spelling_in_package(package.live, package.snapshot, name)?;
+    (stays_inside(&spelled)).then(|| under(package.live, spelled).to_string_lossy().into_owned())
 }
 
 /// `path` with a leading `~` made the home folder the program sees: `HOME`
@@ -957,14 +1043,14 @@ fn expand_home(path: &str, env: &[(String, String)]) -> Option<PathBuf> {
     Some(home.join(rest.trim_start_matches('/')))
 }
 
-/// Ruby's `$LOAD_PATH` as far as the invocation sets it, each folder under
-/// `dir` if relative: the command line's `-I`, then `RUBYOPT`'s, then
+/// Ruby's `$LOAD_PATH` as far as the invocation sets it, each folder where
+/// `package`'s is read ([`read_at`]): the command line's `-I`, then `RUBYOPT`'s, then
 /// `RUBYLIB`'s. Ruby's own folders and its gems' follow, which aren't known
 /// without running it.
 fn ruby_load_path(
     found: &[(Option<&str>, Names, String)],
     env: &[(String, String)],
-    dir: &Path,
+    package: &Package,
 ) -> Vec<PathBuf> {
     let mut includes: Vec<_> = (found.iter())
         .filter(|(_, names, _)| *names == Names::IncludePath)
@@ -977,7 +1063,7 @@ fn ruby_load_path(
     (includes.into_iter())
         .flat_map(|(_, names, value)| list_entries(*names, value))
         .filter_map(|entry| expand_home(entry, env))
-        .map(|folder| dir.join(folder))
+        .map(|folder| read_at(package, &folder.to_string_lossy()))
         .collect()
 }
 
@@ -1029,15 +1115,15 @@ fn is_direct(name: &str) -> bool {
 }
 
 /// Where `ruby -r name` looks, in order, with `load` as `$LOAD_PATH`
-/// ([`ruby_load_path`]): an absolute, `~` or `./` name as that path, `./`
-/// under `dir`; else in each folder of `load`, each suffix
+/// ([`ruby_load_path`]): an absolute, `~` or `./` name as that path, where
+/// it's read ([`read_at`]); else in each folder of `load`, each suffix
 /// ([`ruby_features`]) through all of them before the next, as
 /// `rb_find_file_ext` does. `None` for a `~` whose home isn't known.
 fn ruby_candidates(
     name: &str,
     load: &[PathBuf],
     env: &[(String, String)],
-    dir: &Path,
+    package: &Package,
 ) -> Option<Vec<PathBuf>> {
     if name.is_empty() {
         return Some(Vec::new());
@@ -1045,7 +1131,10 @@ fn ruby_candidates(
     let mut candidates = Vec::new();
     for feature in ruby_features(name) {
         match is_direct(name) {
-            true => candidates.push(dir.join(expand_home(&feature, env)?)),
+            true => {
+                let path = expand_home(&feature, env)?;
+                candidates.push(read_at(package, &path.to_string_lossy()));
+            }
             false => candidates.extend(load.iter().map(|folder| folder.join(&feature))),
         }
     }
@@ -1053,8 +1142,13 @@ fn ruby_candidates(
 }
 
 /// The file `ruby -r name` loads: the first of [`ruby_candidates`] there.
-fn ruby_require(name: &str, load: &[PathBuf], env: &[(String, String)], dir: &Path) -> Required {
-    let Some(candidates) = ruby_candidates(name, load, env, dir) else {
+fn ruby_require(
+    name: &str,
+    load: &[PathBuf],
+    env: &[(String, String)],
+    package: &Package,
+) -> Required {
+    let Some(candidates) = ruby_candidates(name, load, env, package) else {
         return Required::Unreadable(PathBuf::from(name));
     };
     // Only the invocation's folders were searched for the `.rb` that would
@@ -1081,26 +1175,26 @@ fn ruby_require(name: &str, load: &[PathBuf], env: &[(String, String)], dir: &Pa
 /// more can't be watched whole, so can't be allowed.
 const WATCHED_OUTSIDE: usize = 10_000;
 
-/// What `spec`, of the extension in the canonical directory `dir`, reads
-/// outside it through its class paths and `-r` names ([`contextual`]), for
+/// What `spec`, of the extension in `package`, reads outside it through its class paths and `-r` names ([`contextual`]), for
 /// kiln, which watches only the extension's own files: each class path entry,
 /// a folder with all under it, `dir/*` with its jars, and each place a `-r`
 /// name is looked for up to where it's found, there or not. With whether
 /// that's all of them, or only the first [`WATCHED_OUTSIDE`].
-fn outside_files(spec: &AdapterSpec, dir: &Path) -> (Vec<PathBuf>, bool) {
+fn outside_files(spec: &AdapterSpec, package: &Package) -> (Vec<PathBuf>, bool) {
+    let dir = package.snapshot;
     let outside = |path: &Path| match dunce::canonicalize(path) {
         Ok(path) => !path.starts_with(dir),
         Err(_) => !path.starts_with(dir),
     };
     let values = contextual(runtime_of_command(&spec.command), &spec.args, &spec.env);
-    let load = ruby_load_path(&values, &spec.env, dir);
+    let load = ruby_load_path(&values, &spec.env, package);
     let mut files = Vec::new();
     for (_, names, value) in &values {
         match names {
             Names::ClassPath => {
                 for entry in list_entries(*names, value) {
                     let folder = without_wildcard(entry);
-                    let path = dir.join(folder);
+                    let path = read_at(package, folder);
                     if !outside(&path) {
                         continue;
                     }
@@ -1114,7 +1208,7 @@ fn outside_files(spec: &AdapterSpec, dir: &Path) -> (Vec<PathBuf>, bool) {
             }
             Names::Require => {
                 for candidate in
-                    (ruby_candidates(value, &load, &spec.env, dir).into_iter()).flatten()
+                    (ruby_candidates(value, &load, &spec.env, package).into_iter()).flatten()
                 {
                     let found = candidate.is_file();
                     if outside(&candidate) {
@@ -1181,6 +1275,15 @@ fn absent(error: &io::Error) -> bool {
     )
 }
 
+/// The package in `dir`, read where it's installed.
+fn live_package(dir: &Path) -> Package<'_> {
+    Package {
+        live: dir,
+        snapshot: dir,
+        recorded: None,
+    }
+}
+
 /// The files and folders the path lists and library names of an invocation
 /// of the extension in `dir` lead to, for [`adapter_files`] to watch: each
 /// entry, an empty one the folder itself, and each file a `-r` name loads,
@@ -1192,14 +1295,15 @@ fn contextual_files(
     dir: &Path,
 ) -> Vec<PathBuf> {
     let found = contextual(runtime, args, env);
-    let load = ruby_load_path(&found, env, dir);
+    let package = &live_package(dir);
+    let load = ruby_load_path(&found, env, package);
     let mut files = Vec::new();
     for (_, names, value) in &found {
         if *names == Names::Require {
             // One outside the extension isn't kiln's to watch: each launch
             // reads it again.
             if let Required::File(file) | Required::Native(file) =
-                ruby_require(value, &load, env, dir)
+                ruby_require(value, &load, env, package)
                 && let Ok(file) = file.strip_prefix(dir)
             {
                 files.push(file.to_owned());
@@ -1305,7 +1409,7 @@ fn without_wildcard(name: &str) -> &str {
 /// list split at colons and white space alike, an options variable word by
 /// word as its reader decodes quotes ([`option_words`], a `--flag=value`'s
 /// value on its own), and any other at the path list separator, each entry
-/// whole, spaces and all. The one reading anchoring ([`anchored_value`]),
+/// whole, spaces and all. The one reading anchoring ([`placed_value`]),
 /// hashing and watching share, so they can't disagree about which files a
 /// value names.
 fn env_names(variable: &str, value: &str) -> Vec<String> {
@@ -1460,8 +1564,8 @@ pub(crate) fn hashed_files(invocation: &Invocation) -> impl Iterator<Item = &str
 }
 
 /// Each symlink resolving `name` from `dir` passes through, with what it
-/// reads ([`kiln::extensions::symlinks_along`]), written out for a hash:
-/// every mapping on the way, not only where it ends.
+/// reads ([`symlinks_along`]), written out for a hash: every mapping on the
+/// way, not only where it ends.
 fn chain_text(links: &[(PathBuf, PathBuf)]) -> String {
     (links.iter())
         .map(|(link, target)| format!("{} => {}", link.display(), target.display()))
@@ -1469,9 +1573,34 @@ fn chain_text(links: &[(PathBuf, PathBuf)]) -> String {
         .join("\n")
 }
 
-/// The hash of each entry under the canonical directory `root` (inside the
-/// canonical extension directory `dir`), with its path under `root`, in one
-/// SHA-256, and the links it went through ([`Links`]): a regular file by its
+/// `path`, if it's in `package`'s snapshot, where that is installed.
+fn installed(package: &Package, path: &Path) -> PathBuf {
+    match path.strip_prefix(package.snapshot) {
+        Ok(rel) => under(package.live, rel),
+        Err(_) => path.to_owned(),
+    }
+}
+
+/// Where `name`, of `package`, is read: in the snapshot if it's the
+/// package's, as a launch is given it ([`bound`]).
+fn read_at(package: &Package, name: &str) -> PathBuf {
+    match Path::new(name).is_absolute() {
+        true => package.rebase(name, Named::FlagValue),
+        false => None,
+    }
+    .unwrap_or_else(|| package.snapshot.join(name))
+}
+
+/// [`kiln::extensions::symlinks_along`], each link in `package`'s snapshot by
+/// where it's installed.
+fn symlinks_along(package: &Package, root: &Path, name: &Path) -> Links {
+    (kiln::extensions::symlinks_along(root, name).into_iter())
+        .map(|(link, target)| (installed(package, &link), target))
+        .collect()
+}
+
+/// The hash of each entry under the canonical directory `root` (inside
+/// `package`'s snapshot), with its path under `root`, in one SHA-256, and the links it went through ([`Links`]): a regular file by its
 /// contents, and, reached through links, by every mapping resolving it
 /// passes through and the canonical file they end at; a symlink, to a
 /// folder inside or out, or to nothing, by every such mapping too; and
@@ -1479,11 +1608,12 @@ fn chain_text(links: &[(PathBuf, PathBuf)]) -> String {
 /// [`unverifiable`]. So a file added, removed, renamed or changed under it
 /// is a change, through a symlinked folder too, and so is any link on the
 /// way pointed elsewhere, even at an identical file.
-fn tree_hash_links(root: &Path, dir: &Path) -> (String, Links) {
+fn tree_hash_links(root: &Path, package: &Package) -> (String, Links) {
     let mut hasher = Sha256::new();
     let mut links = Links::new();
     let mut verified = true;
-    for (name, file) in tree_files(root, dir) {
+    let chain_to = |name: &Path| symlinks_along(package, root, name);
+    for (name, file) in tree_files(root, package.snapshot) {
         hasher.update(name.as_os_str().as_encoded_bytes());
         hasher.update([0]);
         match &file {
@@ -1491,19 +1621,19 @@ fn tree_hash_links(root: &Path, dir: &Path) -> (String, Links) {
                 let hash = file_hash(path);
                 verified &= hash.is_some();
                 hasher.update(hash.unwrap_or_default().as_bytes());
-                let chain = kiln::extensions::symlinks_along(root, &name);
+                let chain = chain_to(&name);
                 if !chain.is_empty() {
                     hasher.update(b"=> ");
-                    hasher.update(path.as_os_str().as_encoded_bytes());
+                    hasher.update(installed(package, path).as_os_str().as_encoded_bytes());
                     hasher.update([0]);
                     hasher.update(chain_text(&chain).as_bytes());
                     links.extend(chain);
                 }
             }
             TreeFile::Alias(target) | TreeFile::Outside(target) | TreeFile::Dangling(target) => {
-                let chain = kiln::extensions::symlinks_along(root, &name);
+                let chain = chain_to(&name);
                 hasher.update(b"=> ");
-                hasher.update(target.as_os_str().as_encoded_bytes());
+                hasher.update(installed(package, target).as_os_str().as_encoded_bytes());
                 hasher.update(chain_text(&chain).as_bytes());
                 links.extend(chain);
             }
@@ -1530,16 +1660,79 @@ fn file_hash(path: &Path) -> Option<String> {
     hash_file(path)
 }
 
-/// `name`, of the extension in the canonical directory `dir`, by absolute
-/// path, if it's relative and names something inside `dir`.
-fn inside(name: &str, dir: &Path) -> Option<String> {
+/// `name` by absolute path under `package`'s live directory, if it's relative
+/// and its snapshot has something inside it by that name.
+fn inside(name: &str, package: &Package) -> Option<String> {
     let path = Path::new(name);
     if name.is_empty() || !path.is_relative() || name.starts_with('~') {
         return None;
     }
-    let joined = dir.join(path);
-    let canonical = dunce::canonicalize(&joined).ok()?;
-    (canonical.starts_with(dir)).then(|| joined.to_string_lossy().into_owned())
+    let canonical = dunce::canonicalize(package.snapshot.join(path)).ok()?;
+    (canonical.starts_with(package.snapshot))
+        .then(|| package.live.join(path).to_string_lossy().into_owned())
+}
+
+/// `list`, the list in an argument or an option's value of any program, with
+/// each relative entry by absolute path under `package`'s live directory, and
+/// each absolute one there by its path there, if some entry is in the package,
+/// so it's a path list of the extension's. One not there yet counts too, as it
+/// would otherwise be read from the folder the program starts in: every
+/// relative entry is, an empty one as the directory itself, a number
+/// (`main.c:12`) or one under `~` too. The first entry may
+/// follow a `key=`, or a switch: a long one's `:` (`-Xbootclasspath/a:x`), or
+/// a one-letter one's letter (`-Ix:y`), there or not.
+fn anchored_list(list: &str, package: &Package) -> Option<String> {
+    let entries: Vec<&str> = list.split(LIST_SEPARATOR).collect();
+    let [first, rest @ ..] = &entries[..] else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let absolute = |entry: &str| match Path::new(entry).starts_with(package.live) {
+        true => Some(entry.to_owned()),
+        false => respelled(package, entry),
+    };
+    let ours = |entry: &str| match Path::new(entry).is_absolute() {
+        true => absolute(entry).is_some(),
+        false => inside(without_wildcard(entry), package).is_some(),
+    };
+    let anchor = |entry: &str| {
+        if Path::new(entry).is_absolute() {
+            return absolute(entry).unwrap_or_else(|| entry.to_owned());
+        }
+        // Every one: an empty one may be the folder the program starts in,
+        // and `~` or a number may name a folder there.
+        match entry.is_empty() {
+            true => package.live.to_string_lossy().into_owned(),
+            false => package.live.join(entry).to_string_lossy().into_owned(),
+        }
+    };
+    // Where the first entry's path starts, if it holds one: past a `key=`;
+    // past a one-letter switch (`-I<path>`); none if it's a long switch
+    // whose list starts after its `:` (`-Xbootclasspath/a:`, `--opt:`).
+    let keyed = first.find('=').map(|at| at + 1);
+    let start = match first.strip_prefix('-') {
+        _ if ours(first) => Some(0),
+        Some(_) if keyed.is_some() => keyed,
+        Some(switch) if switch.starts_with(['-', 'X']) => None,
+        Some(switch) => (switch.chars().next())
+            .map(|letter| 1 + letter.len_utf8())
+            .filter(|at| *at < first.len()),
+        None => keyed.or(Some(0)),
+    };
+    let first_ours = start.is_some_and(|at| ours(&first[at..]));
+    if !first_ours && !rest.iter().any(|entry| ours(entry)) {
+        return None;
+    }
+    let first = match start {
+        Some(at) => format!("{}{}", &first[..at], anchor(&first[at..])),
+        None => (*first).to_owned(),
+    };
+    let words: Vec<String> = std::iter::once(first)
+        .chain(rest.iter().map(|entry| anchor(entry)))
+        .collect();
+    Some(words.join(&LIST_SEPARATOR.to_string()))
 }
 
 /// Whether `name` is a path relative to the folder a program starts in:
@@ -1550,23 +1743,15 @@ fn relative_path(name: &str) -> bool {
 }
 
 /// `value`, of the environment variable `variable`, with each name in it
-/// ([`env_names`]) that the program would read from the folder it starts
-/// in made the extension's own, by absolute path under the canonical
-/// directory `dir`: every relative entry of a known path list; each
-/// relative path (with a `/`) of a preload list or an options variable,
-/// and each of their names that names something in `dir`; and, of any
-/// other variable, an entry that names something in `dir`. A bare preload
-/// name is the loader's to look up, so it stays. The separators are kept.
-/// A class path, and an options variable's path lists and library names,
-/// are anchored as [`anchored_names`] does.
-fn anchored_value(variable: &str, value: &str, dir: &Path) -> String {
+/// ([`env_names`], an options variable's path lists and library names as
+/// [`readings`] finds them) as `place` has it. The separators, and an options
+/// variable's words that don't change, are kept as they were written.
+fn placed_value(variable: &str, value: &str, place: Placing) -> String {
     if let Some(names) = list_variable(variable) {
-        return anchored_names(names, value, dir);
+        return placed_names(names, value, place);
     }
     let kind = env_kind(variable);
     if kind == EnvKind::Options {
-        // Only the words that change are written again, the rest kept as
-        // they were written.
         let quoting = quoting(variable);
         let mut out = value.to_owned();
         let runtime = runtime_of_variable(variable);
@@ -1574,101 +1759,142 @@ fn anchored_value(variable: &str, value: &str, dir: &Path) -> String {
             option_words(value, quoting).into_iter().unzip();
         let found = readings(&words, runtime, true);
         for (i, (word, range)) in words.iter().zip(ranges).enumerate().rev() {
-            if let Some(reading) = found.iter().find(|reading| reading.word == i) {
-                let (before, listed) = word.split_at(reading.at);
-                let anchored = anchored_names(reading.names, listed, dir);
-                if anchored != listed {
-                    let anchored = format!("{before}{anchored}");
-                    out.replace_range(range, &encode_word(&anchored, quoting));
+            let placed = match found.iter().find(|reading| reading.word == i) {
+                Some(reading) => {
+                    let (before, listed) = word.split_at(reading.at);
+                    format!("{before}{}", placed_names(reading.names, listed, place))
                 }
-                continue;
-            }
-            let (before, name, after) = word_parts(word, runtime);
-            // A switch (`-r./x`) isn't a path to rewrite.
-            if name.starts_with('-') {
-                continue;
-            }
-            // `./x` or `../x` is the folder the program starts in's; a
-            // bare `x/y` may be a package name (node's `--require
-            // @scope/pkg`), so it's the extension's only if it's there.
-            let dot_relative = name.starts_with("./") || name.starts_with("../");
-            if dot_relative || inside(name, dir).is_some() {
-                let path = dir.join(name).to_string_lossy().into_owned();
-                let anchored = format!("{before}{path}{after}");
-                out.replace_range(range, &encode_word(&anchored, quoting));
+                None => {
+                    let (before, name, after) = word_parts(word, runtime);
+                    match place(Place::Option, name) {
+                        Some(name) => format!("{before}{name}{after}"),
+                        None => continue,
+                    }
+                }
+            };
+            if placed != *word {
+                out.replace_range(range, &encode_word(&placed, quoting));
             }
         }
         return out;
     }
+    let at = match kind {
+        EnvKind::PathList => Place::Path,
+        EnvKind::Preload | EnvKind::ColonPreload => Place::Preload,
+        EnvKind::Options | EnvKind::Other => Place::Other,
+    };
     let mut out = value.to_owned();
     for range in split_names(kind, value).into_iter().rev() {
-        let name = &value[range.clone()];
-        let anchored = match kind {
-            EnvKind::PathList if Path::new(name).is_relative() && !name.starts_with('~') => {
-                Some(dir.join(name).to_string_lossy().into_owned())
-            }
-            EnvKind::Preload | EnvKind::ColonPreload if relative_path(name) => {
-                Some(dir.join(name).to_string_lossy().into_owned())
-            }
-            _ => inside(name, dir),
-        };
-        if let Some(anchored) = anchored {
-            out.replace_range(range, &anchored);
+        if let Some(name) = place(at, &value[range.clone()]) {
+            out.replace_range(range, &name);
         }
     }
     out
 }
 
-/// `spec`, of the extension in the canonical directory `dir`, with what
-/// it names inside `dir` by absolute path, so the adapter reads the very
-/// files consent hashed whatever folder it starts in: a relative command
-/// with a `/`, each relative argument and `--flag=value`'s value that
-/// names something inside `dir`, its arguments' path lists and `-r./x`
-/// ([`anchored_names`]), and the names its environment holds
-/// ([`anchored_value`]). The rest is as written. Reads the file system.
-fn anchored(mut spec: AdapterSpec, dir: &Path) -> AdapterSpec {
-    spec.command = in_extension(&spec.command, dir);
+/// `spec`'s arguments and environment with each name in them as `place` has
+/// it: an argument whole, or its option's value; its arguments' path lists and
+/// library names; and the names its environment holds ([`placed_value`]).
+/// Its command is the caller's. The one walk anchoring and binding share.
+fn placed(mut spec: AdapterSpec, place: Placing) -> AdapterSpec {
     let runtime = runtime_of_command(&spec.command);
     let found = readings(&spec.args, runtime, false);
     for (i, arg) in spec.args.iter_mut().enumerate() {
         if let Some(reading) = found.iter().find(|reading| reading.word == i) {
             let (before, listed) = arg.split_at(reading.at);
-            *arg = format!("{before}{}", anchored_names(reading.names, listed, dir));
+            *arg = format!("{before}{}", placed_names(reading.names, listed, place));
             continue;
         }
-        if let Some(path) = inside(arg, dir) {
-            *arg = path;
-            continue;
-        }
+        // As its option's value, then whole.
         let (before, name, after) = word_parts(arg, runtime);
         if !before.is_empty()
-            && let Some(path) = inside(name, dir)
+            && let Some(name) = place(Place::Argument, name)
         {
-            *arg = format!("{before}{path}{after}");
+            *arg = format!("{before}{name}{after}");
+        } else if let Some(name) = place(Place::Argument, arg) {
+            *arg = name;
         }
     }
     for (variable, value) in &mut spec.env {
-        *value = anchored_value(variable, value, dir);
+        *value = placed_value(variable, value, place);
     }
     spec
 }
 
-/// What `spec`, of the extension in `dir`, runs: its program as `found`,
-/// else its command as written; its arguments and environment; the hash of
-/// the whole package ([`package_hash`]); and the hash of each file or
-/// directory inside `dir` that its program is, that an argument names, or
-/// that a name its environment holds names ([`env_names`]), keyed
-/// `$NAME=name`. Reads those files, so call it off the main thread.
-fn invocation_of(spec: &AdapterSpec, dir: &Path, found: Option<&Path>) -> Invocation {
-    invocation_and_links(spec, dir, found).0
+/// `spec`, of the extension in `package`, with what it names inside it by
+/// absolute path under its live directory ([`anchored_name`]), so the adapter
+/// reads the very files consent hashed whatever folder it starts in: a
+/// relative command with a `/`, and what its arguments and environment name
+/// ([`placed`]). The rest is as written. Reads the snapshot.
+fn anchored(mut spec: AdapterSpec, package: &Package) -> AdapterSpec {
+    spec.command = in_extension(&spec.command, package.live);
+    if let Some(command) = (spec.command.to_str()).and_then(|name| respelled(package, name)) {
+        spec.command = command.into();
+    }
+    placed(spec, &|place, name| anchored_name(package, place, name))
+}
+
+/// `spec`, [`anchored`] in `package`, with what it names there rebased onto
+/// its snapshot ([`Package::rebase_text`]): what a launch runs. With whether
+/// that's all of it: nothing it names leads to the live directory, or out of
+/// the snapshot.
+fn bound(mut spec: AdapterSpec, package: &Package) -> (AdapterSpec, bool) {
+    let whole = std::cell::Cell::new(true);
+    let live = package.live.to_string_lossy();
+    let bind = |place: Place, name: &str| {
+        let named = match place {
+            Place::Argument => Named::Argument,
+            _ => Named::FlagValue,
+        };
+        // Any relative name left isn't the extension's.
+        let listed = name.contains(LIST_SEPARATOR) && name.contains(&*live);
+        if !Path::new(name).is_absolute() && !listed {
+            return None;
+        }
+        let mut leads = std::iter::once(name).chain(name.split(LIST_SEPARATOR));
+        if package.text_unbound(name, named) || leads.any(|path| leads_to(path, package.live)) {
+            whole.set(false);
+        }
+        package.rebase_text(name, named)
+    };
+    if let Some(command) = bind(Place::Other, &spec.command.to_string_lossy()) {
+        spec.command = command.into();
+    }
+    let spec = placed(spec, &bind);
+    let texts = std::iter::once(spec.command.to_string_lossy().into_owned())
+        .chain(spec.args.iter().cloned())
+        .chain(spec.env.iter().flat_map(|(variable, value)| {
+            let words = option_words(value, quoting(variable));
+            let words = words.into_iter().map(|(word, _)| word);
+            std::iter::once(value.clone()).chain(words)
+        }));
+    let whole = whole.get() && !texts.into_iter().any(|text| names_folder(&text, &live));
+    (spec, whole)
+}
+
+/// Whether the absolute path `name`, not itself under the canonical directory
+/// `live`, leads there through links, whether or not what it names is there.
+fn leads_to(name: &str, live: &Path) -> bool {
+    let path = Path::new(name);
+    path.is_absolute()
+        && !path.starts_with(live)
+        && resolve(Path::new(""), path).is_some_and(|(end, _)| end.starts_with(live))
+}
+
+/// Whether `text` names the folder `folder`, or something in it, anywhere.
+fn names_folder(text: &str, folder: &str) -> bool {
+    text.match_indices(folder).any(|(at, _)| {
+        let next = text[at + folder.len()..].chars().next();
+        !next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    })
 }
 
 /// Every symlink a hash went through, with what it read: each resolving a
 /// name an argument or the environment holds, or the command, and each
 /// under a folder hashed, every one on the way
-/// ([`kiln::extensions::symlinks_along`]). Cheap to look at again
-/// ([`links_moved`]), so a link pointed elsewhere is seen without hashing
-/// anything again.
+/// ([`symlinks_along`]), one in the package by where it's installed. Cheap to
+/// look at again ([`links_moved`]), so a link pointed elsewhere is seen
+/// without hashing anything again.
 type Links = Vec<(PathBuf, PathBuf)>;
 
 /// Whether any of `links` no longer reads what it did.
@@ -1676,37 +1902,28 @@ fn links_moved(links: &Links) -> bool {
     (links.iter()).any(|(link, read)| fs::read_link(link).ok().as_ref() != Some(read))
 }
 
-/// [`invocation_of`], with the [`Links`] it followed. Fails closed: an
-/// input that exists but can't be read or verified (an unreadable file or
-/// folder, a FIFO or other special file; outside the extension, a program
-/// that isn't a regular file, or a FIFO named) is hashed [`unverifiable`],
-/// so the invocation is never the one granted while it lasts. Files are
-/// read only by [`file_hash`], which never waits on one.
-fn invocation_and_links(
-    spec: &AdapterSpec,
-    dir: &Path,
-    found: Option<&Path>,
-) -> (Invocation, Links) {
-    let canonical = dunce::canonicalize(dir);
-    let mut invocation = Invocation {
-        command: found.unwrap_or(&spec.command).to_owned(),
-        args: spec.args.clone(),
-        env: spec.env.iter().cloned().collect(),
-        script_hashes: BTreeMap::new(),
-        package_hash: match &canonical {
-            Ok(dir) => package_hash(dir),
-            Err(_) => PACKAGE_INCOMPLETE.to_owned(),
-        },
-    };
+/// The hash of each file or directory of `package` that `spec`, [`anchored`]
+/// in it and its program found, names: its program, what an argument names,
+/// and what a name its environment holds names ([`env_names`]), keyed
+/// `$NAME=name`, and of what else it leads to outside; with the [`Links`] they
+/// were reached through. Read in the snapshot, and written as installed.
+///
+/// Fails closed: an input that exists but can't be read or verified (an
+/// unreadable file or folder, a FIFO or other special file; outside the
+/// extension, a program that isn't a regular file, or a FIFO named) is hashed
+/// [`unverifiable`], so the invocation is never the one granted while it
+/// lasts. Files are read only by [`file_hash`], which never waits on one.
+/// Reads those files, so call it off the main thread.
+fn hashes_and_links(spec: &AdapterSpec, package: &Package) -> (BTreeMap<String, String>, Links) {
+    let dir = package.snapshot;
+    let mut hashes = BTreeMap::new();
     let links = std::cell::RefCell::new(Links::new());
     let chains = std::cell::RefCell::new(BTreeMap::<String, String>::new());
-    let Ok(dir) = canonical else {
-        return (invocation, links.into_inner());
-    };
+    let shown = |path: &Path| installed(package, path).display().to_string();
     // Every mapping resolving `name` goes through, in the hash and the
     // links, whatever it ends at.
-    let follow = |key: &str, name: &Path| {
-        let chain = kiln::extensions::symlinks_along(&dir, name);
+    let follow = |key: &str, name: &str| {
+        let chain = symlinks_along(package, dir, &read_at(package, name));
         if !chain.is_empty() {
             chains
                 .borrow_mut()
@@ -1714,19 +1931,19 @@ fn invocation_and_links(
             links.borrow_mut().extend(chain);
         }
     };
-    follow("command", found.unwrap_or(&spec.command));
+    follow("command", &spec.command.to_string_lossy());
     // What's at `name` inside the extension; outside it, only a FIFO,
     // which nothing can read as it was consented to.
     let read = |name: &str| -> Option<String> {
-        let path = dunce::canonicalize(dir.join(name)).ok()?;
-        if !path.starts_with(&dir) {
+        let path = dunce::canonicalize(read_at(package, name)).ok()?;
+        if !path.starts_with(dir) {
             return is_fifo(&path).then(|| format!("{} {}", unverifiable(), path.display()));
         }
         let Ok(meta) = fs::metadata(&path) else {
-            return Some(format!("{} {}", unverifiable(), path.display()));
+            return Some(format!("{} {}", unverifiable(), shown(&path)));
         };
         let hash = if meta.is_dir() {
-            let (hash, aliases) = tree_hash_links(&path, &dir);
+            let (hash, aliases) = tree_hash_links(&path, package);
             links.borrow_mut().extend(aliases);
             hash
         } else {
@@ -1734,38 +1951,37 @@ fn invocation_and_links(
             // can't be read, matches nothing.
             file_hash(&path).unwrap_or_else(unverifiable)
         };
-        Some(format!("{hash} {}", path.display()))
+        Some(format!("{hash} {}", shown(&path)))
     };
     let hashed = |name: &str| -> Option<String> {
         let name = without_wildcard(name);
-        follow(name, Path::new(name));
+        follow(name, name);
         read(name)
     };
     // The program, its chain followed above: outside the extension it isn't
     // read, but what isn't a regular file is no program.
-    let command = invocation.command.clone();
-    if command.is_absolute() {
-        let path = command.to_string_lossy().into_owned();
-        let special = fs::metadata(&command).is_ok_and(|meta| !meta.is_file());
+    if spec.command.is_absolute() {
+        let path = spec.command.to_string_lossy().into_owned();
+        let special = fs::metadata(read_at(package, &path)).is_ok_and(|meta| !meta.is_file());
         let hash = match special {
             true => Some(format!("{} {path}", unverifiable())),
             false => read(&path),
         };
         if let Some(hash) = hash {
-            invocation.script_hashes.insert(path, hash);
+            hashes.insert(path, hash);
         }
     }
     // As each argument reads for the program it's given to.
-    let runtime = runtime_of_command(found.unwrap_or(&spec.command));
+    let runtime = runtime_of_command(&spec.command);
     for name in arg_names(&spec.args, runtime) {
         if let Some(hash) = hashed(&name) {
-            invocation.script_hashes.insert(name, hash);
+            hashes.insert(name, hash);
         }
     }
     for (variable, value) in &spec.env {
         for name in env_names(variable, value) {
             if let Some(hash) = hashed(&name) {
-                (invocation.script_hashes).insert(format!("${variable}={name}"), hash);
+                hashes.insert(format!("${variable}={name}"), hash);
             }
         }
     }
@@ -1775,7 +1991,7 @@ fn invocation_and_links(
         if let Some(hash) = hashed(name) {
             return hash;
         }
-        let path = match dunce::canonicalize(dir.join(name)) {
+        let path = match dunce::canonicalize(read_at(package, name)) {
             Ok(path) => path,
             Err(error) if absent(&error) => return marked(MISSING, name),
             Err(_) => return marked(UNVERIFIABLE, name),
@@ -1787,13 +2003,13 @@ fn invocation_and_links(
             Ok(_) => file_hash(&path),
             Err(_) => None,
         };
-        format!("{} {}", hash.unwrap_or_else(unverifiable), path.display())
+        format!("{} {}", hash.unwrap_or_else(unverifiable), shown(&path))
     };
     // `dir/*`: each jar in `dir`, by name and content.
     let wildcard_hash = |entry: &str| -> String {
         let folder = without_wildcard(entry);
-        follow(folder, Path::new(folder));
-        let folder = dir.join(folder);
+        follow(folder, folder);
+        let folder = read_at(package, folder);
         let jars = match jars(&folder) {
             Ok(jars) => jars,
             Err(error) if absent(&error) => return marked(MISSING, entry),
@@ -1815,11 +2031,11 @@ fn invocation_and_links(
         }
     };
     let values = contextual(runtime, &spec.args, &spec.env);
-    let load = ruby_load_path(&values, &spec.env, &dir);
+    let load = ruby_load_path(&values, &spec.env, package);
     for (variable, names, value) in &values {
         let prefix = variable.map(|name| format!("${name}=")).unwrap_or_default();
         let mut insert = |name: &str, hash: String| {
-            (invocation.script_hashes).insert(format!("{prefix}{name}"), hash);
+            hashes.insert(format!("{prefix}{name}"), hash);
         };
         match names {
             Names::ClassPath => {
@@ -1843,41 +2059,49 @@ fn invocation_and_links(
                 }
             }
             Names::Require => {
-                let hash = match ruby_require(value, &load, &spec.env, &dir) {
+                let hash = match ruby_require(value, &load, &spec.env, package) {
                     Required::File(file) => entry_hash(&file.to_string_lossy()),
                     Required::Native(file) => {
                         marked(UNVERIFIABLE, &entry_hash(&file.to_string_lossy()))
                     }
                     Required::Unresolved => marked(UNVERIFIABLE, &marked(UNRESOLVED_NAME, value)),
                     Required::Unreadable(file) => {
-                        format!("{} {}", unverifiable(), file.display())
+                        format!("{} {}", unverifiable(), shown(&file))
                     }
                 };
                 insert(&format!("{}{value}", verbatim!("-r ")), hash);
             }
         }
     }
-    // An extension folder whose own path an anchored value can't hold: it
-    // would be split into names read from the starting folder.
-    let folder = dir.to_string_lossy();
-    let listed = !values.is_empty() && folder.contains(LIST_SEPARATOR);
-    let split = (spec.env.iter()).any(|(variable, value)| {
-        env_kind(variable) == EnvKind::Options
-            && quoting(variable) == Quoting::Plain
-            && folder.contains(|c| Quoting::Plain.separates(c))
-            && value.contains(&*folder)
+    // An extension folder, or a snapshot, whose own path a value naming it
+    // can't hold: it would be split into names read from the starting folder.
+    let (_, whole) = bound(spec.clone(), package);
+    let split = [package.live, package.snapshot].into_iter().any(|folder| {
+        let folder = folder.to_string_lossy();
+        // Any list naming the package, a runtime's or any program's.
+        let live = package.live.to_string_lossy();
+        let lists = (spec.args.iter())
+            .chain(spec.env.iter().map(|(_, value)| value))
+            .any(|text| text.contains(&*live) && text.replace(&*live, "").contains(LIST_SEPARATOR));
+        let listed = (!values.is_empty() || lists) && folder.contains(LIST_SEPARATOR);
+        listed
+            || (spec.env.iter()).any(|(variable, value)| {
+                env_kind(variable) == EnvKind::Options
+                    && quoting(variable) == Quoting::Plain
+                    && folder.contains(|c| Quoting::Plain.separates(c))
+                    && value.contains(&*package.live.to_string_lossy())
+            })
     });
     // What can't all be watched could change unseen.
-    if !outside_files(spec, &dir).1 {
-        let key = verbatim!("outside watch").to_owned();
-        (invocation.script_hashes).insert(key, unverifiable());
+    if !outside_files(spec, package).1 {
+        hashes.insert(verbatim!("outside watch").to_owned(), unverifiable());
     }
-    if listed || split {
-        let key = verbatim!("extension folder").to_owned();
-        (invocation.script_hashes).insert(key, unverifiable());
+    // Nor may a launch reach the live directory.
+    if split || !whole {
+        hashes.insert(verbatim!("extension folder").to_owned(), unverifiable());
     }
-    invocation.script_hashes.extend(chains.into_inner());
-    (invocation, links.into_inner())
+    hashes.extend(chains.into_inner());
+    (hashes, links.into_inner())
 }
 
 /// An adapter waiting for the user's decision.
@@ -1942,26 +2166,27 @@ impl ConsentStore {
     /// The decisions in the file: none if it's missing, or, with a warning,
     /// if it can't be read.
     fn load(&self) -> BTreeMap<Key, Entry> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return BTreeMap::new(),
-            Err(error) => return self.unreadable(&error),
-        };
-        match toml::from_str::<ConsentFile>(&text) {
-            Ok(file) => (file.adapter.into_iter())
-                .map(|entry| (entry.key(), entry))
-                .collect(),
-            Err(error) => self.unreadable(&error),
-        }
+        self.read().unwrap_or_else(|error| {
+            log::warn!(
+                "can't read {}: {error}; asking about extensions' debug adapters again",
+                self.path.display()
+            );
+            BTreeMap::new()
+        })
     }
 
-    /// Logs that the file can't be read: no decisions.
-    fn unreadable(&self, error: &dyn std::fmt::Display) -> BTreeMap<Key, Entry> {
-        log::warn!(
-            "can't read {}: {error}; asking about extensions' debug adapters again",
-            self.path.display()
-        );
-        BTreeMap::new()
+    /// The decisions in the file, none if it's missing; why if it can't be
+    /// read.
+    fn read(&self) -> io::Result<BTreeMap<Key, Entry>> {
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) => return Err(error),
+        };
+        let file: ConsentFile = toml::from_str(&text).map_err(io::Error::other)?;
+        Ok((file.adapter.into_iter())
+            .map(|entry| (entry.key(), entry))
+            .collect())
     }
 
     /// Records `entry` over its adapter's last, keeping every other entry,
@@ -1984,6 +2209,18 @@ impl ConsentStore {
             write_atomic(&self.path, format!("{HEADER}{text}").as_bytes(), options)
         })?
     }
+}
+
+/// The package hashes the consent file at `file` grants; `None` if it can't be
+/// read.
+fn granted_packages(file: &Path) -> Option<HashSet<String>> {
+    let entries = ConsentStore::new(file).read().ok()?;
+    Some(
+        (entries.into_values())
+            .filter(|entry| entry.decision == Decision::Granted)
+            .map(|entry| entry.invocation.package_hash)
+            .collect(),
+    )
 }
 
 /// Runs `f` holding an exclusive lock on `<path>.lock`, made beside `path`
@@ -2016,6 +2253,11 @@ struct Evaluated {
     /// ([`anchored`]).
     adapter: ExtensionAdapter,
     invocation: Invocation,
+    /// The spec that runs it from its package's snapshot ([`bound`]): as its
+    /// invocation names it if there's none.
+    bound: AdapterSpec,
+    /// Why its package couldn't be snapshotted, when it couldn't.
+    unsnapshotted: Option<String>,
     /// The links its invocation was worked out through.
     links: Links,
     /// What it reads outside its extension that's watched here
@@ -2030,6 +2272,17 @@ impl Evaluated {
             self.adapter.spec.name.clone(),
         )
     }
+}
+
+/// What an evaluation found.
+struct Evaluation {
+    adapters: Vec<Evaluated>,
+    /// The file's decisions.
+    entries: BTreeMap<Key, Entry>,
+    /// For each adapter whose granted invocation differs from its own, that
+    /// invocation and the spec that runs it from its snapshot, if that's
+    /// still there, whole.
+    kept: HashMap<Key, (Invocation, AdapterSpec)>,
 }
 
 /// What a handed adapter's start is held to: its extension's canonical
@@ -2069,11 +2322,13 @@ pub struct DebugConsent {
     entries: BTreeMap<Key, Entry>,
     /// This session's decisions, over the file's.
     decided: BTreeMap<Key, Entry>,
+    /// As the last evaluation found them.
+    kept: HashMap<Key, (Invocation, AdapterSpec)>,
     /// What the registry gets, in extension order.
     handed: Vec<AdapterSpec>,
-    /// The links each handed adapter, by name, was last worked out through.
-    handed_links: HashMap<String, Links>,
     grants: Grants,
+    /// The packages' snapshots, in [`PACKAGES`].
+    snapshots: Snapshots,
     pending: Vec<PendingAdapterConsent>,
     evaluating: Option<Task<()>>,
     /// Watches what the adapters read outside their extensions, and wakes
@@ -2196,14 +2451,13 @@ struct KilnFollower {
 /// [declined](PendingAdapterConsent::declined) isn't to be asked about
 /// again.
 ///
-/// Looks again at the links each handed adapter was worked out through
-/// ([`current_specs`]): one pointed elsewhere has them worked out again,
-/// so it's asked about.
+/// Looks again at the links each was worked out through ([`look_again`]): one
+/// pointed elsewhere has them worked out again, so it's asked about.
 pub fn pending_adapter_consents(cx: &App) -> Vec<PendingAdapterConsent> {
     let Some(state) = cx.try_global::<DebugConsent>() else {
         return Vec::new();
     };
-    current_specs(state);
+    look_again(state);
     state.pending.clone()
 }
 
@@ -2221,35 +2475,28 @@ pub(crate) fn undecided_adapter(
 }
 
 /// The extensions' adapter specs the sessions' registry gets, in extension
-/// order: each granted one as granted, but none worked out through a link
-/// since pointed elsewhere ([`current_specs`]).
+/// order: each granted one as granted, run from its package's snapshot.
 pub fn extension_adapter_specs(cx: &App) -> Vec<AdapterSpec> {
     cx.try_global::<DebugConsent>()
-        .map(current_specs)
+        .map(|state| {
+            look_again(state);
+            state.handed.clone()
+        })
         .unwrap_or_default()
 }
 
-/// The handed specs, looking again, at once, at the links each was worked
-/// out through ([`Links`]): one whose link now leads elsewhere, to an
-/// empty folder or to the very files another led to, isn't among them,
-/// and the adapters are worked out again, so it's asked about before any
-/// start can take it. Asked at each start, and wherever the consents are
-/// listed, so no file watcher has to notice.
-fn current_specs(state: &DebugConsent) -> Vec<AdapterSpec> {
+/// Looks again, at once, at the links each adapter was worked out through
+/// ([`Links`]): if one now leads elsewhere, to an empty folder or to the very
+/// files another led to, they're worked out again, so it's asked about. Asked
+/// at each start, and wherever the consents are listed, so no file watcher has
+/// to notice. A start meanwhile runs the snapshot, whose own links don't move,
+/// and is refused if one outside it did.
+fn look_again(state: &DebugConsent) {
     // Those asked about or declined too, so a change to them is asked about.
-    let mut moved = (state.evaluated.iter()).any(|evaluated| links_moved(&evaluated.links));
-    let specs = (state.handed.iter())
-        .filter(|spec| {
-            let gone = (state.handed_links.get(&spec.name)).is_some_and(links_moved);
-            moved |= gone;
-            !gone
-        })
-        .cloned()
-        .collect();
+    let moved = (state.evaluated.iter()).any(|evaluated| links_moved(&evaluated.links));
     if moved && let Some(wake) = &state.wake {
         wake.try_send(()).ok();
     }
-    specs
 }
 
 /// Lets `pending`'s adapter run exactly what it shows, from now on and in
@@ -2260,8 +2507,8 @@ fn current_specs(state: &DebugConsent) -> Vec<AdapterSpec> {
 /// # Errors
 ///
 /// [`io::ErrorKind::InvalidData`], with nothing granted, if any of what it
-/// shows couldn't be read or verified, the whole package included; as the
-/// write's, once granted.
+/// shows couldn't be read or verified, or its package couldn't be snapshotted,
+/// the error then saying why; as the write's, once granted.
 pub fn grant_extension_adapter(cx: &mut App, pending: &PendingAdapterConsent) -> io::Result<()> {
     if !verifiable(&pending.invocation) {
         log::warn!(
@@ -2269,7 +2516,18 @@ pub fn grant_extension_adapter(cx: &mut App, pending: &PendingAdapterConsent) ->
             pending.extension_id,
             pending.adapter
         );
-        return Err(io::ErrorKind::InvalidData.into());
+        let key = (pending.extension_dir.clone(), pending.adapter.clone());
+        let why = (cx.try_global::<DebugConsent>())
+            .and_then(|state| {
+                (state.evaluated.iter()).find(|evaluated| {
+                    evaluated.key() == key && evaluated.invocation == pending.invocation
+                })
+            })
+            .and_then(|evaluated| evaluated.unsnapshotted.clone());
+        return Err(match why {
+            Some(why) => io::Error::new(io::ErrorKind::InvalidData, why),
+            None => io::ErrorKind::InvalidData.into(),
+        });
     }
     decide(cx, pending, Decision::Granted)
 }
@@ -2307,44 +2565,88 @@ impl HandedAdapters {
     }
 }
 
-/// Why a launch of an extension's adapter is refused, if it is: `spec`
-/// is the extension's spec as it was handed (its command, by its absolute
-/// path, arguments and environment), whatever the user's settings put over
-/// it. It's refused unless its adapter has a grant, its extension is still
-/// installed, and what `spec` runs, worked out again now from `spec`
-/// itself, never from what the grant stored, is the invocation granted.
-/// Waking `wake` works the adapters out again, so a change is asked about.
-/// Reads the files it names.
-fn refusal(
-    grants: &Grants,
-    wake: Option<&async_channel::Sender<()>>,
-    spec: &AdapterSpec,
-) -> Option<String> {
-    let grant = lock(grants).get(&spec.name).cloned();
-    let installed = |grant: &Grant| still_installed(&grant.installed, &grant.dir);
-    let Some(grant) = grant.filter(installed) else {
-        return Some(
-            tr!(
+/// What checks each start and launch of the extensions' adapters.
+#[derive(Clone, Default)]
+struct Check {
+    grants: Grants,
+    snapshots: Snapshots,
+    wake: Option<async_channel::Sender<()>>,
+}
+
+impl Check {
+    fn new(cx: &App) -> Self {
+        // With no consent state, nothing is granted.
+        (cx.try_global::<DebugConsent>())
+            .map(|state| Self {
+                grants: state.grants.clone(),
+                snapshots: state.snapshots.clone(),
+                wake: state.wake.clone(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// The snapshot a launch of an extension's adapter runs from, held, or why
+    /// it's refused: `spec` is the extension's spec as it was handed (its
+    /// command, arguments and environment, on the snapshot), whatever the
+    /// user's settings put over it. It's refused unless its adapter has a
+    /// grant, its extension is still installed, the snapshot of the package
+    /// granted is there and whole, hashed again, `spec` is what runs the
+    /// invocation granted from it, and what that names outside the package is
+    /// as it was. A refusal of a granted one works the adapters out again, so
+    /// a change is asked about, and so does a launch whose installed package
+    /// changed since the grant. Reads the package and the files it names.
+    fn held(&self, spec: &AdapterSpec) -> Result<HeldSnapshot, String> {
+        let grant = lock(&self.grants).get(&spec.name).cloned();
+        let installed = |grant: &Grant| still_installed(&grant.installed, &grant.dir);
+        let Some(grant) = grant.filter(installed) else {
+            return Err(tr!(
                 "workbench-debug-consent-not-granted",
                 adapter = spec.name.as_str()
             )
-            .to_string(),
-        );
-    };
-    let now = invocation_of(spec, &grant.dir, Some(&spec.command));
-    if verifiable(&now) && now == grant.invocation {
-        return None;
-    }
-    if let Some(wake) = wake {
-        wake.try_send(()).ok();
-    }
-    Some(
-        tr!(
+            .to_string());
+        };
+        let Some(held) = self.snapshots.hold(&grant.invocation.package_hash) else {
+            self.wake();
+            return Err(tr!(
+                "workbench-debug-consent-snapshot-missing",
+                adapter = spec.name.as_str()
+            )
+            .to_string());
+        };
+        let package = Package {
+            live: &grant.dir,
+            snapshot: &held.dir,
+            recorded: None,
+        };
+        // What was granted, as it's launched, is this very spec: so what
+        // follows, of what was granted, is of what's launched.
+        let granted = granted_spec(&grant.invocation, spec);
+        let (runs, whole) = bound(granted.clone(), &package);
+        if whole
+            && runs == *spec
+            && verifiable(&grant.invocation)
+            && hashes_and_links(&granted, &package).0 == grant.invocation.script_hashes
+        {
+            // The installed package changed since: what was granted runs, and
+            // the change is asked about, with no reload.
+            if package_hash(&grant.dir) != grant.invocation.package_hash {
+                self.wake();
+            }
+            return Ok(held);
+        }
+        self.wake();
+        Err(tr!(
             "workbench-debug-consent-changed-since",
             adapter = spec.name.as_str()
         )
-        .to_string(),
-    )
+        .to_string())
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            wake.try_send(()).ok();
+        }
+    }
 }
 
 /// The granted adapters, as last evaluated, and the check that holds each
@@ -2355,18 +2657,13 @@ pub(crate) fn handed_adapters(cx: &App) -> HandedAdapters {
     let Some(state) = cx.try_global::<DebugConsent>() else {
         return HandedAdapters::default();
     };
-    let wake = state.wake.clone();
-    let grants = state.grants.clone();
-    let check: ExtensionCheck =
-        Arc::new(
-            move |spec: &AdapterSpec| match refusal(&grants, wake.as_ref(), spec) {
-                Some(why) => Err(why),
-                None => Ok(()),
-            },
-        );
+    look_again(state);
+    let check = Check::new(cx);
     HandedAdapters {
-        specs: current_specs(state),
-        check: Some(check),
+        specs: state.handed.clone(),
+        check: Some(Arc::new(move |spec: &AdapterSpec| {
+            check.held(spec).map(|_| ())
+        })),
     }
 }
 
@@ -2406,13 +2703,10 @@ pub(crate) fn gate(
     let Some(held) = held else {
         return inner;
     };
-    let state = cx.try_global::<DebugConsent>();
     Arc::new(ConsentGate {
         inner,
         held: held.into(),
-        // With no consent state, nothing is granted.
-        grants: state.map(|state| state.grants.clone()).unwrap_or_default(),
-        wake: state.and_then(|state| state.wake.clone()),
+        check: Check::new(cx),
     })
 }
 
@@ -2420,8 +2714,7 @@ pub(crate) fn gate(
 struct ConsentGate {
     inner: Arc<dyn AdapterLauncher>,
     held: Held,
-    grants: Grants,
-    wake: Option<async_channel::Sender<()>>,
+    check: Check,
 }
 
 impl AdapterLauncher for ConsentGate {
@@ -2433,23 +2726,45 @@ impl AdapterLauncher for ConsentGate {
     ) -> io::Result<AdapterIo> {
         // Whole, its environment too: the user's overrides are in what the
         // session resolved, and nothing is put over that since.
-        let refused = match *spec == self.held.resolved {
-            true => refusal(&self.grants, self.wake.as_ref(), &self.held.contributed),
-            false => Some(
-                tr!(
-                    "workbench-debug-consent-not-granted",
-                    adapter = spec.name.as_str()
-                )
-                .to_string(),
-            ),
+        let held = match *spec == self.held.resolved {
+            true => self.check.held(&self.held.contributed),
+            false => Err(tr!(
+                "workbench-debug-consent-not-granted",
+                adapter = spec.name.as_str()
+            )
+            .to_string()),
         };
-        if let Some(why) = refused {
-            if let Some(wake) = &self.wake {
-                wake.try_send(()).ok();
-            }
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
-        }
-        self.inner.launch(spec, cwd, cancel)
+        let held = held.map_err(|why| {
+            self.check.wake();
+            io::Error::new(io::ErrorKind::PermissionDenied, why)
+        })?;
+        let mut io = self.inner.launch(spec, cwd, cancel)?;
+        io.process = Box::new(FromSnapshot {
+            inner: io.process,
+            _running: Running::new(held.hold, self.check.snapshots.clone()),
+        });
+        Ok(io)
+    }
+}
+
+/// A gated launch's process: its snapshot is kept until it's gone.
+struct FromSnapshot {
+    inner: Box<dyn AdapterProcess>,
+    /// After `inner`, so let go once the process is torn down.
+    _running: Running,
+}
+
+impl AdapterProcess for FromSnapshot {
+    fn id(&self) -> Option<u32> {
+        self.inner.id()
+    }
+
+    fn exited(&mut self) -> Pin<Box<dyn Future<Output = ExitInfo> + Send + '_>> {
+        self.inner.exited()
+    }
+
+    fn kill(&mut self) {
+        self.inner.kill();
     }
 }
 
@@ -2490,18 +2805,23 @@ fn evaluate(cx: &mut App) {
     let state = cx.default_global::<DebugConsent>();
     let adapters = state.adapters.clone();
     let file = state.file.clone();
+    let decided = state.decided.clone();
+    let snapshots = state.snapshots.clone();
     let task = cx.spawn(async move |cx| {
-        let (evaluated, entries) = cx
-            .background_spawn(async move { evaluation(adapters, file, &login) })
+        let evaluation = cx
+            .background_spawn(
+                async move { evaluation(adapters, file, decided, &snapshots, &login) },
+            )
             .await;
         cx.update(|cx| {
             let state = cx.global_mut::<DebugConsent>();
             // Only those still given: one withdrawn meanwhile stays out.
             let given = &state.adapters;
-            state.evaluated = (evaluated.into_iter())
+            state.evaluated = (evaluation.adapters.into_iter())
                 .filter(|evaluated| given.contains(&evaluated.given))
                 .collect();
-            state.entries = entries;
+            state.entries = evaluation.entries;
+            state.kept = evaluation.kept;
             apply(cx);
             watch_outside(cx);
         });
@@ -2534,36 +2854,124 @@ fn watch_outside(cx: &mut App) {
 }
 
 /// What [`evaluate`] works out: blocking, as it may run the login shell
-/// and reads the files the adapters name.
+/// and reads the files the adapters name. Snapshots each adapter's package
+/// (its invocation's package hash is the snapshot's), then collects the
+/// snapshots nothing keeps.
 fn evaluation(
     adapters: Vec<ExtensionAdapter>,
     file: Option<PathBuf>,
+    decided: BTreeMap<Key, Entry>,
+    snapshots: &Snapshots,
     login: &LoginPath,
-) -> (Vec<Evaluated>, BTreeMap<Key, Entry>) {
+) -> Evaluation {
+    let mut store = snapshots
+        .begin_in(PACKAGES, file.as_deref())
+        .inspect_err(|error| log::warn!("no store for extension package snapshots: {error}"))
+        .ok();
     let entries = file
         .map(|file| ConsentStore::new(file).load())
         .unwrap_or_default();
-    let evaluated = (adapters.into_iter())
-        .map(|given| {
-            let mut adapter = given.clone();
-            if let Ok(dir) = dunce::canonicalize(&adapter.extension_dir) {
-                adapter.extension_dir = dir;
-            }
-            let dir = &adapter.extension_dir;
-            adapter.spec = anchored(adapter.spec, dir);
-            let found = find_program(login, &adapter.spec, dir);
-            let (invocation, links) = invocation_and_links(&adapter.spec, dir, found.as_deref());
-            let (outside, _) = outside_files(&adapter.spec, dir);
-            Evaluated {
-                given,
-                adapter,
-                invocation,
-                links,
-                outside,
-            }
-        })
+    let adapters: Vec<Evaluated> = (adapters.into_iter())
+        .map(|given| evaluated(given, store.as_mut(), login))
         .collect();
-    (evaluated, entries)
+    let mut kept = HashMap::new();
+    for adapter in &adapters {
+        let key = adapter.key();
+        if let Some(entry) = decided.get(&key).or_else(|| entries.get(&key))
+            && entry.decision == Decision::Granted
+            && entry.invocation != adapter.invocation
+            && let Some(snapshot) =
+                (store.as_mut()).and_then(|store| store.verified(&entry.invocation.package_hash))
+        {
+            let package = Package {
+                live: &adapter.adapter.extension_dir,
+                snapshot: &snapshot,
+                recorded: None,
+            };
+            let spec = granted_spec(&entry.invocation, &adapter.adapter.spec);
+            let (runs, _) = bound(spec, &package);
+            kept.insert(key, (entry.invocation.clone(), runs));
+        }
+    }
+    let mut keep: HashSet<String> = (adapters.iter())
+        .map(|adapter| adapter.invocation.package_hash.clone())
+        .collect();
+    keep.extend(
+        (decided.values().chain(entries.values()))
+            .filter(|entry| entry.decision == Decision::Granted)
+            .map(|entry| entry.invocation.package_hash.clone()),
+    );
+    if let Some(mut store) = store {
+        store.keep(keep);
+        store.collect();
+    }
+    Evaluation {
+        adapters,
+        entries,
+        kept,
+    }
+}
+
+/// The adapter `given`, worked out from the snapshot of its package in
+/// `store`; if there's none, from where it's installed, never to be granted.
+fn evaluated(
+    given: ExtensionAdapter,
+    store: Option<&mut Session<'_>>,
+    login: &LoginPath,
+) -> Evaluated {
+    let mut adapter = given.clone();
+    if let Ok(dir) = dunce::canonicalize(&adapter.extension_dir) {
+        adapter.extension_dir = dir;
+    }
+    let live = adapter.extension_dir.clone();
+    let snapshot = match store {
+        Some(store) => store.snapshot(&live),
+        None => Err(io::Error::other(verbatim!("no snapshot store"))),
+    };
+    let (package_hash, snapshot, unsnapshotted) = match snapshot {
+        Ok((hash, snapshot)) => (hash, snapshot, None),
+        Err(error) => {
+            log::warn!(
+                "can't snapshot extension {}'s package for its debug adapter {}: {error}",
+                adapter.extension_id,
+                adapter.spec.name
+            );
+            let hash = PACKAGE_INCOMPLETE.to_owned();
+            (hash, live.clone(), Some(error.to_string()))
+        }
+    };
+    let package = Package {
+        live: &live,
+        snapshot: &snapshot,
+        recorded: None,
+    };
+    adapter.spec = anchored(adapter.spec, &package);
+    // Found as it's launched, where the snapshot is.
+    let (mut runs, _) = bound(adapter.spec.clone(), &package);
+    if let Some(found) = find_program(login, &runs, &snapshot) {
+        adapter.spec.command = installed(&package, &found);
+        runs.command = found;
+    }
+    let (script_hashes, links) = hashes_and_links(&adapter.spec, &package);
+    let (outside, _) = outside_files(&adapter.spec, &package);
+    let invocation = Invocation {
+        command: adapter.spec.command.clone(),
+        args: adapter.spec.args.clone(),
+        env: adapter.spec.env.iter().cloned().collect(),
+        script_hashes,
+        package_hash,
+    };
+    // As a launch works it out again.
+    let (runs, _) = bound(granted_spec(&invocation, &runs), &package);
+    Evaluated {
+        given,
+        adapter,
+        invocation,
+        bound: runs,
+        unsnapshotted,
+        links,
+        outside,
+    }
 }
 
 /// `spec` running `granted`'s command, arguments and environment.
@@ -2583,7 +2991,6 @@ fn apply(cx: &mut App) {
     let mut handed = Vec::new();
     let mut pending = Vec::new();
     let mut grants: HashMap<String, Grant> = HashMap::new();
-    let mut handed_links = HashMap::new();
     for evaluated in &state.evaluated {
         let key = evaluated.key();
         let adapter = &evaluated.adapter;
@@ -2644,18 +3051,22 @@ fn apply(cx: &mut App) {
             );
             continue;
         }
-        let spec = granted_spec(granted, &adapter.spec);
+        // On the snapshot of the package granted. Without it (yet) it's
+        // handed by where it's installed, which no check lets start.
+        let spec = match state.kept.get(&key) {
+            _ if *granted == evaluated.invocation => evaluated.bound.clone(),
+            Some((kept, spec)) if kept == granted => spec.clone(),
+            _ => granted_spec(granted, &adapter.spec),
+        };
         let grant = Grant {
             dir: adapter.extension_dir.clone(),
             installed: evaluated.given.extension_dir.clone(),
             invocation: granted.clone(),
         };
         grants.insert(adapter.spec.name.clone(), grant);
-        handed_links.insert(adapter.spec.name.clone(), evaluated.links.clone());
         handed.push(spec);
     }
     state.handed = handed;
-    state.handed_links = handed_links;
     state.pending = pending;
     *lock(&state.grants) = grants;
     // Tells the views that follow the consents.

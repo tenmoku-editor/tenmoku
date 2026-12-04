@@ -1,5 +1,8 @@
 //! Immutable, content-addressed snapshots of the extension packages whose
-//! language servers the user granted (extensions record §1, Q5).
+//! language servers, or debug adapters ([`crate::debug_consent`]), the user
+//! granted (extensions record §1, Q5), and the rebasing of the paths a launch
+//! names in a package onto its snapshot ([`Package`]). Each has a store of
+//! its own ([`Store`]); what follows is the servers'.
 //!
 //! A granted server runs from `<consent file's dir>/extensions-lsp-packages/
 //! <package hash>/`, never from the extension's live, mutable directory, so
@@ -31,7 +34,7 @@
 //!   after taking that lock exclusively without blocking.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf, Prefix},
@@ -43,9 +46,31 @@ use std::{
 
 use kiln_l10n::verbatim;
 
+use super::{REFUSED, SPELLING, UNRESOLVED, spell, stays_inside, under};
 use crate::lsp_consent::{ConsentStore, Decision, on_path, package_hash_or_why};
 
-/// The store's directory beside the consent file.
+/// Where the snapshots of one kind of program are kept, and which the user's
+/// decisions keep.
+#[derive(Clone, Copy)]
+pub(crate) struct Store {
+    /// Its directory, beside the consent file.
+    pub(crate) dir: &'static str,
+    /// The package hashes the consent file grants; `None` if it can't be
+    /// read, so nothing is removed on a guess.
+    pub(crate) granted: fn(&Path) -> Option<HashSet<String>>,
+}
+
+impl Default for Store {
+    /// The language servers'.
+    fn default() -> Self {
+        Self {
+            dir: STORE_DIR,
+            granted: granted_servers,
+        }
+    }
+}
+
+/// The directory of the language servers' store.
 const STORE_DIR: &str = "extensions-lsp-packages";
 const STAGING: &str = ".staging-";
 /// A lock file's suffix.
@@ -103,6 +128,7 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
+    store: Store,
     consent_file: Option<PathBuf>,
     /// Hashes this session keeps: its servers' current and pending
     /// invocations, and its own decisions.
@@ -123,7 +149,7 @@ impl State {
                 .parent()
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .unwrap_or(Path::new("."))
-                .join(STORE_DIR));
+                .join(self.store.dir));
         }
         if self.temporary.is_none() {
             self.temporary = Some(private_temporary_dir()?);
@@ -185,6 +211,30 @@ pub(crate) struct Hold {
     _lock: fs::File,
 }
 
+/// What a launched process keeps while it runs: its snapshot's lock, let go
+/// when this is dropped, after which what's no longer kept is collected. To
+/// be dropped after the process itself is.
+pub(crate) struct Running {
+    hold: Option<Hold>,
+    snapshots: Snapshots,
+}
+
+impl Running {
+    pub(crate) fn new(hold: Hold, snapshots: Snapshots) -> Self {
+        Self {
+            hold: Some(hold),
+            snapshots,
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.hold = None;
+        self.snapshots.collect_in_background();
+    }
+}
+
 /// A snapshot a launch runs from.
 pub(crate) struct Held {
     pub(crate) hold: Hold,
@@ -204,10 +254,21 @@ impl Snapshots {
             .clone()
     }
 
-    /// Starts work on the store of `consent_file` (or the private one):
-    /// nothing else of this app touches it until the guard drops.
+    /// Starts work on the language servers' store of `consent_file` (or the
+    /// private one): nothing else of this app touches it until the guard
+    /// drops.
     pub(crate) fn begin(&self, consent_file: Option<&Path>) -> io::Result<Session<'_>> {
+        self.begin_in(Store::default(), consent_file)
+    }
+
+    /// As [`Snapshots::begin`], on `store`.
+    pub(crate) fn begin_in(
+        &self,
+        store: Store,
+        consent_file: Option<&Path>,
+    ) -> io::Result<Session<'_>> {
         let mut state = self.state();
+        state.store = store;
         state.consent_file = consent_file.map(Path::to_owned);
         let dir = state.dir();
         *self.0.dir.lock().unwrap_or_else(PoisonError::into_inner) = dir.as_ref().ok().cloned();
@@ -551,12 +612,16 @@ fn collect_snapshot(dir: &Path, hash: &str, state: &State) {
     }
 }
 
-/// The package hashes the consent file grants; `None` if it can't be read,
-/// so nothing is removed on a guess.
+/// The package hashes whose snapshots the decisions keep ([`Store`]).
 fn granted_in_file(state: &State) -> Option<HashSet<String>> {
-    let Some(file) = &state.consent_file else {
-        return Some(HashSet::new());
-    };
+    match &state.consent_file {
+        Some(file) => (state.store.granted)(file),
+        None => Some(HashSet::new()),
+    }
+}
+
+/// The package hashes the language servers' consent file grants.
+fn granted_servers(file: &Path) -> Option<HashSet<String>> {
     let entries = ConsentStore::new(file).read().ok()?;
     Some(
         entries
@@ -954,7 +1019,7 @@ fn set_readonly(path: &Path) -> io::Result<()> {
 
 /// Undoes [`make_readonly_within`] and [`set_readonly`], so the tree can be
 /// removed.
-fn make_writable(dir: &Path) {
+pub(crate) fn make_writable(dir: &Path) {
     let _ = walk(dir, PUBLISH, &mut |path, is_dir| {
         let mut permissions = fs::metadata(path)?.permissions();
         #[cfg(unix)]
@@ -1001,6 +1066,213 @@ fn walk(
         }
     }
     visit(root, is_dir)
+}
+
+/// The path list separator.
+pub(crate) const LIST_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
+
+/// How a launch uses a name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Named {
+    /// The executable, or an argument as a whole: a flag if it starts with
+    /// `-`.
+    Argument,
+    /// The value of a `--flag=value`: a path however it starts.
+    FlagValue,
+}
+
+/// A package, where it's installed and the snapshot of it a launch runs
+/// from: rebases what a launch names in the one onto the other.
+#[derive(Clone, Copy)]
+pub(crate) struct Package<'a> {
+    /// Its canonical installed directory.
+    pub(crate) live: &'a Path,
+    pub(crate) snapshot: &'a Path,
+    /// What a language server's evaluation bound each name to, as its
+    /// invocation's `script_hashes` record it. An adapter's evaluation writes
+    /// its names by their paths under `live`, so binds none.
+    pub(crate) recorded: Option<&'a BTreeMap<String, String>>,
+}
+
+impl Package<'_> {
+    fn recorded(&self, name: &str) -> Option<&str> {
+        Some(self.recorded?.get(name)?.as_str())
+    }
+
+    /// Where `name`, a path in the package, is in the snapshot: the same
+    /// relative path, the package's root being the snapshot's. `None` if it
+    /// doesn't name a path inside the package.
+    pub(crate) fn rebase(&self, name: &str, named: Named) -> Option<PathBuf> {
+        // As evaluation bound it in the snapshot, whatever the live directory
+        // holds now.
+        if let Some(hashed) = self.recorded(name) {
+            // By the spelling evaluation recorded (a symlink's own name, a path
+            // through an alias of the package directory, a `..` after a
+            // symlink), not the canonical target that was hashed: a symlinked
+            // entrypoint then runs as itself, so what it finds relative to `$0`
+            // is where it was written. The snapshot keeps its symlinks, so the
+            // spelling reaches the file hashed. None is recorded when the
+            // canonical path is the spelling.
+            if let Some((_, spelled)) = hashed.split_once(SPELLING) {
+                return Some(under(self.snapshot, spelled));
+            }
+            let recorded = hashed.split_once(' ')?.1;
+            let recorded = Path::new(recorded);
+            return Some(under(self.snapshot, recorded.strip_prefix(self.live).ok()?));
+        }
+        let spelled = self.unrecorded_spelling(name)?;
+        let dot_dot = has_dot_dot(&spelled);
+        let path = under(self.snapshot, spelled);
+        // A path with `..` is bound whether or not the snapshot has it, as the
+        // live directory may come to. A whole flag isn't a path (its value is
+        // bound).
+        let whole_flag = named == Named::Argument && name.starts_with('-');
+        // An absolute name is the package's even if the file is gone from the
+        // snapshot (it then fails there, not in the live directory).
+        ((dot_dot && !whole_flag) || Path::new(name).is_absolute() || path.exists()).then_some(path)
+    }
+
+    /// How `name`, which evaluation recorded nothing for, is spelled in the
+    /// package, `..` kept (it can't be settled without the files, so it's bound
+    /// as spelled and the snapshot resolves it, never collapsed). `None` if it
+    /// isn't a path inside the package, going by its spelling.
+    fn unrecorded_spelling(&self, name: &str) -> Option<PathBuf> {
+        if name.is_empty() || self.recorded(name).is_some() {
+            return None;
+        }
+        let joined = self.live.join(name);
+        let spelled = spell(joined.strip_prefix(self.live).ok()?, |_| false)?;
+        stays_inside(&spelled).then_some(spelled)
+    }
+
+    /// Whether `name` is a path with `..` that [`Package::rebase`] binds as
+    /// spelled but that, followed through the snapshot's links, ends outside
+    /// it: a `..` after a link applies to where the link leads, so
+    /// `link/link/../../x` with `link -> .` leaves the package though it never
+    /// climbs out by its spelling.
+    fn escapes(&self, name: &str) -> bool {
+        // Every spelling `rebase` can bind, a whole argument that starts with
+        // `-` included: it binds one the snapshot has, and a link can lead out.
+        let marked = self
+            .recorded(name)
+            .filter(|hashed| hashed.starts_with(UNRESOLVED))
+            .and_then(|hashed| hashed.split_once(SPELLING))
+            .map(|(_, spelled)| PathBuf::from(spelled));
+        let Some(spelled) = marked.or_else(|| self.unrecorded_spelling(name)) else {
+            return false;
+        };
+        has_dot_dot(&spelled) && link_escapes(self.snapshot, self.live, self.snapshot, &spelled)
+    }
+
+    /// Whether a launch with `name` would reach the live directory or leave the
+    /// snapshot: an absolute path into the live package that
+    /// [`Package::rebase`] can't bind, or a path that
+    /// [escapes](Package::escapes) it.
+    pub(crate) fn unbound(&self, name: &str, named: Named) -> bool {
+        self.recorded(name)
+            .is_some_and(|hashed| hashed.starts_with(REFUSED))
+            || (Path::new(name).starts_with(self.live) && self.rebase(name, named).is_none())
+            || self.escapes(name)
+    }
+
+    /// The entries of `text` if it's a path list with an entry in the live
+    /// package by its absolute path, rather than one path: not one evaluation
+    /// recorded, nor one the snapshot has.
+    fn list<'t>(&self, text: &'t str, named: Named) -> Option<Vec<&'t str>> {
+        if !text.contains(LIST_SEPARATOR) || self.recorded(text).is_some() {
+            return None;
+        }
+        let entries: Vec<&str> = text.split(LIST_SEPARATOR).collect();
+        let listed = (entries.iter()).any(|entry| self.holds(self.entry_path(entry).1));
+        let one = || (self.rebase(text, named)).is_some_and(|path| path.exists());
+        (listed && !one()).then_some(entries)
+    }
+
+    /// Whether `name` is an absolute path in the live package by its spelling.
+    fn holds(&self, name: &str) -> bool {
+        Path::new(name).starts_with(self.live)
+    }
+
+    /// What's before the path in an entry of a list, and the path: an entry in
+    /// the live package by its absolute path may follow a `key=`, or a
+    /// switch's letter (`-I<path>`).
+    fn entry_path<'t>(&self, entry: &'t str) -> (&'t str, &'t str) {
+        let at = (entry.find(&*self.live.to_string_lossy()))
+            .filter(|at| {
+                let before = &entry[..*at];
+                let letter = before.strip_prefix('-').is_some_and(|switch| {
+                    let mut letters = switch.chars();
+                    letters.next().is_some_and(|c| c != '-') && letters.next().is_none()
+                });
+                letter || before.ends_with('=')
+            })
+            .unwrap_or(0);
+        entry.split_at(at)
+    }
+
+    /// `text`, a path or a list of them, with each in the package on the
+    /// snapshot; `None` if none is. Of a list, only absolute entries are the
+    /// package's.
+    pub(crate) fn rebase_text(&self, text: &str, named: Named) -> Option<String> {
+        let Some(entries) = self.list(text, named) else {
+            let path = self.rebase(text, named)?;
+            return Some(path.to_string_lossy().into_owned());
+        };
+        let rebased = entries.into_iter().map(|entry| {
+            let (flag, path) = self.entry_path(entry);
+            (self.holds(path))
+                .then(|| self.rebase(path, Named::FlagValue))
+                .flatten()
+                .map_or(entry.to_owned(), |path| format!("{flag}{}", path.display()))
+        });
+        Some(
+            rebased
+                .collect::<Vec<_>>()
+                .join(LIST_SEPARATOR.encode_utf8(&mut [0; 4])),
+        )
+    }
+
+    /// [`Package::unbound`] of the path `text`, or of an entry of the list.
+    pub(crate) fn text_unbound(&self, text: &str, named: Named) -> bool {
+        match self.list(text, named) {
+            Some(entries) => (entries.into_iter())
+                .map(|entry| self.entry_path(entry).1)
+                .any(|path| self.holds(path) && self.unbound(path, Named::FlagValue)),
+            None => self.unbound(text, named),
+        }
+    }
+
+    /// The argument `arg` with the path, or the paths of the list, it is, or
+    /// its flag's value is, rebased.
+    pub(crate) fn bind_arg(&self, arg: &str) -> String {
+        if let Some(bound) = self.rebase_text(arg, Named::Argument) {
+            return bound;
+        }
+        if let Some((flag, value)) = flag_value(arg)
+            && let Some(bound) = self.rebase_text(value, Named::FlagValue)
+        {
+            return format!("{flag}{bound}");
+        }
+        arg.to_owned()
+    }
+
+    /// [`Package::unbound`] of the argument `arg` or its flag's value.
+    pub(crate) fn arg_unbound(&self, arg: &str) -> bool {
+        self.text_unbound(arg, Named::Argument)
+            || flag_value(arg).is_some_and(|(_, value)| self.text_unbound(value, Named::FlagValue))
+    }
+}
+
+/// A `--flag=value`, split after its `=`.
+fn flag_value(arg: &str) -> Option<(&str, &str)> {
+    let at = arg.strip_prefix('-')?.find('=')?;
+    Some(arg.split_at(at + 2))
+}
+
+fn has_dot_dot(spelled: &Path) -> bool {
+    spelled
+        .components()
+        .any(|part| part == Component::ParentDir)
 }
 
 /// What a test runs in [`staging_slot`] between opening a staging lock file
@@ -1407,5 +1679,59 @@ mod cause_and_race_tests {
                 "{warnings:?}"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod list_tests {
+    use std::{fs, path::Path};
+
+    use super::{Named, Package};
+
+    #[test]
+    fn a_path_list_is_rebased_by_entry() {
+        let snapshot = tempfile::tempdir().unwrap();
+        fs::write(snapshot.path().join("a:b"), "one file").unwrap();
+        let package = Package {
+            live: Path::new("/live/ext"),
+            snapshot: snapshot.path(),
+            recorded: None,
+        };
+        let at = |name: &str| snapshot.path().join(name).display().to_string();
+        let list = "/live/ext/a.jar:lib:/usr/b.jar:/live/ext/missing:/live/ext2/c.jar";
+        let rebased = format!(
+            "{}:lib:/usr/b.jar:{}:/live/ext2/c.jar",
+            at("a.jar"),
+            at("missing")
+        );
+        for (arg, bound) in [
+            (list.to_owned(), rebased.clone()),
+            (format!("--path={list}"), format!("--path={rebased}")),
+            // Attached to its flag, the first entry is the flag's.
+            (
+                "-Xbootclasspath/a:/live/ext/a.jar".to_owned(),
+                format!("-Xbootclasspath/a:{}", at("a.jar")),
+            ),
+            (
+                "-I/live/ext/lib:/live/ext/x".to_owned(),
+                format!("-I{}:{}", at("lib"), at("x")),
+            ),
+            (
+                "mod=/live/ext/lib:/usr/x".to_owned(),
+                format!("mod={}:/usr/x", at("lib")),
+            ),
+            // One path, whose name has the separator.
+            ("/live/ext/a:b".to_owned(), at("a:b")),
+            // None of the package's.
+            ("/usr/a:lib".to_owned(), "/usr/a:lib".to_owned()),
+        ] {
+            assert!(!package.arg_unbound(&arg), "{arg}");
+            assert_eq!(package.bind_arg(&arg), bound);
+        }
+        // An entry that climbs out of the package isn't left to run.
+        let climbs = "/usr/lib:/live/ext/../ext/x";
+        assert!(package.arg_unbound(climbs));
+        assert!(package.arg_unbound(&format!("--path={climbs}")));
+        assert!(package.text_unbound(climbs, Named::FlagValue));
     }
 }

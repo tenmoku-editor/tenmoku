@@ -418,9 +418,10 @@ fn a_changed_package_asks_about_its_debug_adapter_again(cx: &mut TestAppContext)
     launch(cx, &granted[0], dir.path()).expect("launched");
 
     // A file no argument names is added to the package. The start that
-    // finds it is refused, and has it asked about, with no reload.
+    // finds it runs what was granted, from its snapshot (T799), and has the
+    // change asked about, with no reload.
     fs::write(ext.join("module.js"), "module(1)\n").unwrap();
-    assert!(launch(cx, &granted[0], dir.path()).is_err());
+    launch(cx, &granted[0], dir.path()).expect("the snapshot launched");
     cx.run_until_parked();
     let (question, detail) = vcx.pending_prompt().expect("asked again");
     assert_eq!(question, "Allow Zig to run a debug adapter?");
@@ -428,11 +429,12 @@ fn a_changed_package_asks_about_its_debug_adapter_again(cx: &mut TestAppContext)
         detail.contains("This extension's files changed since you allowed it."),
         "{detail}"
     );
-    assert!(launch(cx, &granted[0], dir.path()).is_err());
+    launch(cx, &granted[0], dir.path()).expect("still the snapshot");
     cx.run_until_parked();
 
     // It changes once more while the prompt is up: the answer is to what
-    // was asked, so that's asked about too.
+    // was asked, so that's asked about too. The first grant is replaced, so
+    // its spec no longer launches.
     fs::write(ext.join("module.js"), "module(2)\n").unwrap();
     vcx.simulate_prompt_answer("Allow");
     cx.run_until_parked();

@@ -484,6 +484,7 @@ workbench-debug-test-ambiguous = More than one test in this folder could be { $b
 # What the adapter runs (its program, arguments, environment or a file of
 # the extension's they name) changed since the user allowed it.
 workbench-debug-consent-changed-since = { $adapter } changed since you allowed it to start, so it doesn't start until you allow it again.
+workbench-debug-consent-snapshot-missing = { $adapter } isn't started: the copy of its package you allowed is missing or changed.
 workbench-debug-consent-not-granted = { $adapter } comes from an extension, and you haven't allowed it to start.
 
 ## An extension's debug adapter's consent prompt (lsp_consent_prompt.rs), with

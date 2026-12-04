@@ -26,7 +26,8 @@ the kind's registration in `crates/fastedit/src/config.rs`.
   that spec's invocation, worked out again at the launch, must be the one the
   adapter is granted now. It's never the grant's stored spec, so a session
   resolved before the user granted a changed contribution can't relaunch its
-  old invocation. The extension must still be installed (its manifest on
+  old invocation. Since T799 what's compared is the spec bound to the
+  package's snapshot (below). The extension must still be installed (its manifest on
   disk). An override of the user's releases only what it replaces: the adapter
   stays held while its executable, its arguments or a variable of its
   environment is still the extension's. A built-in, a host spec, or one whose
@@ -58,7 +59,8 @@ the kind's registration in `crates/fastedit/src/config.rs`.
     - each entry of a class, module or library path, as a property, an
       option or the word after `-cp`;
   - for Perl, an attached `-I<dir>`; for Ruby, an attached `-I<dir>` or
-    `-r<file>`. A switch such as `-r./x` is never rewritten. A class path's
+    `-r<file>`. A switch such as `-r./x` is never rewritten,
+  but for a list attached to one. A class path's
   `lib/*` stands for the folder `lib`. Only the words anchoring changes are
   written again, quoted for their runtime; the rest stay as written. Which
   reading applies never depends on whether some entry exists. A
@@ -83,6 +85,40 @@ the kind's registration in `crates/fastedit/src/config.rs`.
   fingerprint records the same chains for every listed path, and the watch
   list holds named folders and every link, inside or leading out. So a
   retarget anywhere on the way reaches the app from the watcher alone.
+- **Run from a snapshot** (T799). The granted package is copied, read-only, to
+  `extensions-debug-packages/<package hash>` beside the consent file, by the
+  language servers' code (`lsp_consent_snapshot.rs`: `Snapshots`, `Session`,
+  `Package`, `Running`). The store is the adapters' own (`Store`), as each is
+  collected by what its own consent file grants.
+  - What's hashed is read in the snapshot and written as installed, so the
+    user is asked about installed paths.
+  - What's handed and launched (`bound`) is the invocation with every path it
+    names in the package on the snapshot: its command, arguments, option
+    values, path lists and environment. Anchoring decides which relative names
+    are the extension's; `Package::rebase_text` rebases what it wrote. A list
+    in an argument or option of a program whose options aren't known is
+    anchored, entry by entry, when some entry is in the package: each relative
+    one is then the extension's, there or not: an empty one is its directory,
+    and one under `~` or a number (`main.c:12`) is under it too. If the
+    extension's directory or its snapshot's holds the separator, an adapter
+    whose arguments or environment hold such a list can't be granted. The first may follow a `key=`, a long
+    switch's `:` (`-Xbootclasspath/a:x:y`) or a one-letter switch, whose path
+    is anchored there or not (`-Ix:y`, as the review of round 3 ruled).
+  - A package changed after the grant, in place or removed, keeps running as
+    granted until the user decides. It's asked about when evaluated again, and
+    a start or launch that finds the installed package's hash changed has it
+    evaluated again at once, with no reload (T800's prompt then asks).
+    A change outside the package (a class path entry, a library Ruby finds)
+    still refuses.
+  - Each launch holds the snapshot, until the process ends, and hashes it again.
+    One missing or changed is refused. The next evaluation makes it again if the
+    installed package is still that one and nothing holds it (a changed one the
+    session holds waits for the next session, as a language server's does).
+  - Not grantable: a package `lsp_consent_snapshot.rs` can't copy (an absolute
+    link into itself, a relative one out of it), or an invocation that would
+    still reach the installed directory: its path inside some other text
+    (`sh -c ". <dir>/x"`), a path that climbs out and back in, or one
+    through a link elsewhere that leads there.
 - **The whole package is bound.** `Invocation::of` (T1978) hashes every file
   under the extension's directory, so a change anywhere in it asks again,
   named or not, and kiln watches every entry of a package that contributes an
@@ -112,10 +148,10 @@ the kind's registration in `crates/fastedit/src/config.rs`.
   manifest and still leads to that directory. So a removed extension, or the
   removed symlink of one installed as a link, is neither asked about nor
   handed, and a launch of it is refused, before kiln's reload arrives.
-- **A granted adapter is handed as granted**, by its granted absolute
-  executable, arguments and environment. One whose invocation changed is asked
-  about and keeps starting as granted only while the checks pass; one whose
-  program wasn't found when granted isn't handed.
+- **A granted adapter is handed as granted**: its granted executable, arguments
+  and environment, on its snapshot. One whose invocation changed is asked about
+  and keeps starting as granted while the checks pass; one whose program wasn't
+  found when granted isn't handed.
 - **An extension's `java` replaces the built-in**, so a start doesn't go
   through jdtls when a granted extension adapter has that name.
 - **The kind's schema and reader are in `debug_consent.rs`** (fe-workbench has
@@ -133,16 +169,9 @@ the kind's registration in `crates/fastedit/src/config.rs`.
 
 ## Known limits
 
-- **T742 (review F16, F19).** JVM class-path lists (`-cp`, `--class-path=`,
-  `-Djava.class.path`, `dir/*`) are hashed and watched but **not anchored**: a
-  relative entry is read from the folder the adapter starts in, not from the
-  extension. Ruby's own library lookup isn't followed.
-- **T743 (review F9 remainder, F18).** The chain of a link ending at a regular
-  file isn't in the named-input hash (the package hash covers one inside the
-  package), and `Invocation::of` still checks a named file and then opens it
-  blocking.
-- **T799: no package snapshot** (user's ruling, 2026-12-02). Language servers run from a read-only snapshot of
-  the granted package since T2024. A debug adapter still runs from the live
-  extension directory: each launch checks the package is the one granted, but
-  a file loaded after that check can have changed.
 - A `DYLD_INSERT_LIBRARIES` path holding a space fails to load (C6's reading).
+- A snapshot's path is the state directory's. If that holds a space, an
+  adapter whose `RUBYOPT` or `PERL5OPT` names its own files can't be granted,
+  as those variables have no quoting.
+- A program that finds its extension's directory some other way (a fixed path
+  built at run time) reads the installed directory.

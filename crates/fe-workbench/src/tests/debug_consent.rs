@@ -16,7 +16,8 @@ use std::{
 };
 
 use fe_dap::{
-    AdapterSpec, AdapterTransport, HostOs, LaunchCancel, Registry, Status, SystemClock,
+    AdapterLauncher, AdapterSpec, AdapterTransport, HostOs, LaunchCancel, Registry, Status,
+    SystemClock,
     fake::{FakeLauncher, Script},
     registry::Context as AdapterContext,
 };
@@ -37,7 +38,9 @@ use crate::{
     debug_session::{DebugHost, set_debug_host},
     decline_extension_adapter, extension_adapter_specs, extension_adapters,
     grant_extension_adapter,
-    lsp_consent::{hash_file, package_hash, workspace_tree_hash},
+    lsp_consent::{
+        hash_file, lsp_consent_snapshot::make_writable, package_hash, workspace_tree_hash,
+    },
     pending_adapter_consents, set_debug_consent_file, set_extension_adapters,
     task_commands::TestFiles,
     tests::Disk,
@@ -45,14 +48,14 @@ use crate::{
 };
 
 /// A program that may be run, at `path`.
-fn executable(path: &Path, text: &str) {
+pub(super) fn executable(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// `text` written to `path`, its folder made.
-fn write(path: &Path, text: &str) {
+pub(super) fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
 }
@@ -67,7 +70,7 @@ fn extension(dir: &Path) -> PathBuf {
     write(&dir.join("lib/trace.so"), "trace 1\n");
     write(&dir.join("pylib/helper.py"), "HELP = 1\n");
     write(&dir.join("shared/pkg/__init__.py"), "PKG = 1\n");
-    std::os::unix::fs::symlink(dir.join("shared/pkg"), dir.join("pylib/pkg")).unwrap();
+    std::os::unix::fs::symlink("../shared/pkg", dir.join("pylib/pkg")).unwrap();
     write(&dir.join(MANIFEST_FILE), "id = \"acme.dbg\"\n");
     dunce::canonicalize(dir).unwrap()
 }
@@ -99,13 +102,32 @@ fn python_adapter(extension: &Path, path: &Path) -> ExtensionAdapter {
     }
 }
 
+/// A temporary directory that goes with the read-only snapshots in it.
+pub(super) struct TempDir(tempfile::TempDir);
+
+pub(super) fn temp_dir() -> TempDir {
+    TempDir(tempfile::tempdir().unwrap())
+}
+
+impl TempDir {
+    pub(super) fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        make_writable(self.0.path());
+    }
+}
+
 /// Gives `adapters` and lets them be worked out.
-fn give(cx: &mut TestAppContext, adapters: Vec<ExtensionAdapter>) {
+pub(super) fn give(cx: &mut TestAppContext, adapters: Vec<ExtensionAdapter>) {
     cx.update(|cx| set_extension_adapters(cx, adapters));
     cx.run_until_parked();
 }
 
-fn pending(cx: &mut TestAppContext) -> Vec<PendingAdapterConsent> {
+pub(super) fn pending(cx: &mut TestAppContext) -> Vec<PendingAdapterConsent> {
     cx.update(|cx| pending_adapter_consents(cx))
 }
 
@@ -121,7 +143,7 @@ fn names(specs: Vec<AdapterSpec>) -> Vec<(String, PathBuf)> {
 }
 
 /// The only adapter asked about, `adapter`.
-fn asked(cx: &mut TestAppContext, adapter: &str) -> PendingAdapterConsent {
+pub(super) fn asked(cx: &mut TestAppContext, adapter: &str) -> PendingAdapterConsent {
     let pending = pending(cx);
     assert_eq!(pending.len(), 1, "{pending:#?}");
     assert_eq!(pending[0].adapter, adapter);
@@ -130,7 +152,7 @@ fn asked(cx: &mut TestAppContext, adapter: &str) -> PendingAdapterConsent {
 
 /// How the registry a start builds now resolves `name`, from the root
 /// `root`: its status and command.
-fn resolved(cx: &mut TestAppContext, name: &str, root: &Path) -> (Status, PathBuf) {
+pub(super) fn resolved(cx: &mut TestAppContext, name: &str, root: &Path) -> (Status, PathBuf) {
     let extension = cx.update(|cx| handed_adapters(cx));
     let login = Arc::new(fe_lsp::LoginPath::new("/nonexistent-shell"));
     let mut registry = Registry::new(login).with_os(HostOs::Linux);
@@ -139,6 +161,32 @@ fn resolved(cx: &mut TestAppContext, name: &str, root: &Path) -> (Status, PathBu
         .find(name, &AdapterContext::new(root))
         .expect("listed");
     (adapter.status, adapter.spec.command)
+}
+
+/// Launches `spec` on `gated` from `root` and returns what `launcher` was
+/// given, which names nothing in the installed `extension`: it runs from the
+/// snapshot of the package granted, whatever `extension` holds now.
+pub(super) fn launched_from_snapshot(
+    gated: &Arc<dyn AdapterLauncher>,
+    spec: &AdapterSpec,
+    launcher: &FakeLauncher,
+    extension: &Path,
+    root: &Path,
+) -> AdapterSpec {
+    let before = launcher.launched().len();
+    if let Err(error) = gated.launch(spec, root, &LaunchCancel::new()) {
+        panic!("not launched: {error}");
+    }
+    let mut launched = launcher.launched();
+    assert_eq!(launched.len(), before + 1);
+    let (launched, _) = launched.remove(before);
+    let ours = extension.to_string_lossy();
+    let named = format!(
+        "{:?} {:?} {:?}",
+        launched.command, launched.args, launched.env
+    );
+    assert!(!named.contains(&*ours), "{named}");
+    launched
 }
 
 /// A decision as the consent file holds it.
@@ -152,7 +200,7 @@ struct StoredGrant {
 
 #[gpui::test]
 fn a_changed_invocation_asks_again(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let extension = extension(&dir.path().join("dbg"));
     let (a, b) = (dir.path().join("a"), dir.path().join("b"));
     executable(&a.join("python3"), "#!/bin/sh\n");
@@ -234,9 +282,7 @@ fn a_changed_invocation_asks_again(cx: &mut TestAppContext) {
     }
 
     // A file the arguments or the environment name changes: asked again,
-    // and the granted invocation no longer starts, as it no longer runs
-    // what was granted.
-    let refused = tr!("workbench-debug-consent-changed-since", adapter = "pydbg").to_string();
+    // and the granted invocation still starts, from its package's snapshot.
     let added = extension.join("pylib/extra.py");
     for (what, file, changed, was) in [
         (
@@ -281,12 +327,7 @@ fn a_changed_invocation_asks_again(cx: &mut TestAppContext) {
         );
         assert_eq!(
             resolved(cx, "pydbg", root),
-            (
-                Status::Refused {
-                    why: refused.clone()
-                },
-                a.join("python3")
-            ),
+            (Status::Found, a.join("python3")),
             "{what}"
         );
         match was {
@@ -362,8 +403,7 @@ fn a_changed_invocation_asks_again(cx: &mut TestAppContext) {
     let gated = cx.update(|cx| gate(cx, launcher.clone(), Some(node_spec.clone())));
     assert!(gated.launch(&node_spec, root, &LaunchCancel::new()).is_ok());
     write(&extension.join("hooks/my hook.js"), "hook(2)\n");
-    let refused = gated.launch(&node_spec, root, &LaunchCancel::new());
-    assert!(refused.is_err(), "a changed required module is refused");
+    launched_from_snapshot(&gated, &node_spec, &launcher, &extension, root);
     give(cx, vec![node]);
     assert!(
         asked(cx, "extdbg").previous.is_some(),
@@ -371,7 +411,7 @@ fn a_changed_invocation_asks_again(cx: &mut TestAppContext) {
     );
 
     // An absolute module path holding a no-break space, which node doesn't
-    // split at: hashed, watched and refused once changed, whole.
+    // split at: hashed, watched and rebased, whole.
     let nbsp = extension.join("hooks/a\u{a0}b.js");
     write(&nbsp, "nbsp(1)\n");
     let options = format!("--require={}", nbsp.display());
@@ -392,11 +432,7 @@ fn a_changed_invocation_asks_again(cx: &mut TestAppContext) {
     let gated = cx.update(|cx| gate(cx, launcher.clone(), Some(node_spec.clone())));
     assert!(gated.launch(&node_spec, root, &LaunchCancel::new()).is_ok());
     write(&nbsp, "nbsp(2)\n");
-    assert!(
-        gated
-            .launch(&node_spec, root, &LaunchCancel::new())
-            .is_err()
-    );
+    launched_from_snapshot(&gated, &node_spec, &launcher, &extension, root);
 
     // JVM options mixing both quotes, while another is made the
     // extension's: only that one is written again, quoted so the JVM
@@ -434,7 +470,7 @@ fn a_changed_invocation_asks_again(cx: &mut TestAppContext) {
     // Each runtime's own forms of naming a file: attached Perl `-I` and
     // Ruby `-r`, a JVM @argfile given to java, and the `==` override of
     // `java.security.properties`; each the extension's, hashed and
-    // watched, and changed, asked about again and refused.
+    // watched, and changed, asked about again, what was granted launched.
     for program in ["bin/perl", "bin/ruby", "bin/java"] {
         executable(&extension.join(program), "#!/bin/sh\n");
     }
@@ -528,10 +564,7 @@ fn a_changed_invocation_asks_again(cx: &mut TestAppContext) {
         );
         let was = fs::read_to_string(&changed).unwrap();
         write(&changed, "changed\n");
-        assert!(
-            gated.launch(&spec, root, &LaunchCancel::new()).is_err(),
-            "{what}"
-        );
+        launched_from_snapshot(&gated, &spec, &launcher, &extension, root);
         give(cx, vec![adapter.clone()]);
         assert!(asked(cx, "extdbg").previous.is_some(), "{what}");
         write(&changed, &was);
@@ -850,6 +883,16 @@ fn dismiss(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) {
     draw(cx);
 }
 
+/// The snapshot `spec` runs from, its program in a folder of the package's.
+pub(super) fn snapshot_of(spec: &AdapterSpec) -> PathBuf {
+    snapshot_dir(&spec.command).to_owned()
+}
+
+/// The folder `program`'s own is in.
+fn snapshot_dir(program: &Path) -> &Path {
+    program.ancestors().nth(2).unwrap()
+}
+
 /// The extension's adapter `name`: `bin/extdbg adapter.py --stdio`.
 fn script_adapter(extension: &Path, name: &str) -> ExtensionAdapter {
     ExtensionAdapter {
@@ -863,7 +906,7 @@ fn script_adapter(extension: &Path, name: &str) -> ExtensionAdapter {
 
 #[gpui::test]
 fn an_ungranted_adapter_never_launches(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let root = canonical(&dir.path().join("project"));
     // The project has a script of the extension's script's name: the
     // adapter is given its own.
@@ -898,7 +941,8 @@ fn an_ungranted_adapter_never_launches(cx: &mut TestAppContext) {
     assert_eq!(launcher.launched().len(), 0, "nothing launched");
     dismiss(&workbench, cx);
 
-    // Granted, it starts, by its absolute path, with its own script.
+    // Granted, it starts, from the snapshot of its package, with its own
+    // script.
     cx.update(|_, cx| grant_extension_adapter(cx, &pending[0]))
         .unwrap();
     draw(cx);
@@ -906,23 +950,27 @@ fn an_ungranted_adapter_never_launches(cx: &mut TestAppContext) {
         launcher.launched().len() == 1
     });
     let (spec, _) = launcher.launched().remove(0);
-    let script = extension.join("adapter.py").to_string_lossy().into_owned();
+    let snapshot = snapshot_of(&spec);
+    assert!(!snapshot.starts_with(&extension));
+    let script = snapshot.join("adapter.py");
+    assert_eq!(fs::read_to_string(&script).unwrap(), "print(1)\n");
+    assert_eq!(spec.command, snapshot.join("bin/extdbg"));
     assert_eq!(
-        (spec.command, spec.args),
-        (
-            extension.join("bin/extdbg"),
-            vec![script, "--stdio".to_owned()]
-        )
+        spec.args,
+        [script.to_string_lossy().into_owned(), "--stdio".to_owned()]
     );
 
-    // Its program changed on disk, with no reload yet: the start is
-    // refused, and the change is asked about.
+    // Its program changed on disk: what was granted still starts, and once
+    // the extension is reloaded the change is asked about.
     executable(&extension.join("bin/extdbg"), "#!/bin/sh\necho changed\n");
-    let changed = tr!("workbench-debug-consent-changed-since", adapter = "extdbg").to_string();
-    start_until(&workbench, cx, "the refusal", |cx| {
-        (errors(&workbench, cx).iter()).any(|(_, detail)| *detail == changed)
+    start_until(&workbench, cx, "a second launch", |_| {
+        launcher.launched().len() == 2
     });
-    assert_eq!(launcher.launched().len(), 1, "no second launch");
+    let (again, _) = launcher.launched().remove(1);
+    assert_eq!(again.command, spec.command);
+    assert_eq!(fs::read_to_string(again.command).unwrap(), "#!/bin/sh\n");
+    cx.update(|_, cx| set_extension_adapters(cx, vec![script_adapter(&extension, "extdbg")]));
+    draw(cx);
     let asked = cx.update(|_, cx| pending_adapter_consents(cx));
     assert_eq!(asked.len(), 1, "{asked:#?}");
     assert!(asked[0].previous.is_some(), "the change is asked about");
@@ -932,20 +980,19 @@ fn an_ungranted_adapter_never_launches(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|_, cx| pending_adapter_consents(cx)), []);
 
     // The session's launcher checks each launch, a relaunch's too, against
-    // the grant as it is then, whatever its start resolved: a script
-    // changed, or a decline, after the spec was resolved stops it.
+    // the grant as it is then, whatever its start resolved: a decline after
+    // the spec was resolved stops it, a script changed runs as granted.
     let resolved = cx.update(|_, cx| extension_adapter_specs(cx)).remove(0);
     let gated = cx.update(|_, cx| gate(cx, launcher.clone(), Some(resolved.clone())));
     let launch = || gated.launch(&resolved, &root, &LaunchCancel::new());
     assert!(launch().is_ok(), "granted");
-    assert_eq!(launcher.launched().len(), 2);
+    assert_eq!(launcher.launched().len(), 3);
     write(&extension.join("adapter.py"), "print('changed')\n");
-    let refused = launch().err().expect("a changed script is refused");
-    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
-    assert_eq!(refused.to_string(), changed);
+    launched_from_snapshot(&gated, &resolved, &launcher, &extension, &root);
+    assert_eq!(fs::read_to_string(&script).unwrap(), "print(1)\n");
     write(&extension.join("adapter.py"), "print(1)\n");
     assert!(launch().is_ok(), "relaunched as granted");
-    assert_eq!(launcher.launched().len(), 3);
+    assert_eq!(launcher.launched().len(), 5);
     assert_eq!(cx.update(|_, cx| pending_adapter_consents(cx)), []);
     // Declined from the extensions' list, say (what it runs is as first
     // asked about): the very spec no longer launches.
@@ -954,7 +1001,7 @@ fn an_ungranted_adapter_never_launches(cx: &mut TestAppContext) {
     draw(cx);
     let declined = launch().err().expect("a declined adapter is refused");
     assert_eq!(declined.kind(), std::io::ErrorKind::PermissionDenied);
-    assert_eq!(launcher.launched().len(), 3, "no launch after the decline");
+    assert_eq!(launcher.launched().len(), 5, "no launch after the decline");
     // A session of an adapter that isn't an extension's isn't gated.
     let ungated = cx.update(|_, cx| gate(cx, launcher.clone(), None::<AdapterSpec>));
     assert!(
@@ -966,16 +1013,14 @@ fn an_ungranted_adapter_never_launches(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn only_an_extensions_adapter_is_held_to_consent(cx: &mut TestAppContext) {
-    let tmp = tempfile::tempdir().unwrap();
-    // Canonical: macOS keeps the temp folder under a symlink (/var -> /private/var).
-    let dir = canonical(tmp.path());
-    let extension = extension(&dir.join("dbg"));
+    let dir = temp_dir();
+    let extension = extension(&dir.path().join("dbg"));
     executable(&extension.join("bin/codelldb"), "#!/bin/sh\n");
-    executable(&dir.join("bin/codelldb"), "#!/bin/sh\n");
-    let builtin = canonical(&dir.join("bin/codelldb"));
+    executable(&dir.path().join("bin/codelldb"), "#!/bin/sh\n");
+    let builtin = canonical(&dir.path().join("bin/codelldb"));
     // The built-in's program, on the login shell's PATH.
-    let shell = dir.join("login-shell");
-    let path = dir.join("bin");
+    let shell = dir.path().join("login-shell");
+    let path = dir.path().join("bin");
     executable(
         &shell,
         &format!("#!/bin/sh\nPATH='{}' /bin/sh -c \"$3\"\n", path.display()),
@@ -992,7 +1037,7 @@ fn only_an_extensions_adapter_is_held_to_consent(cx: &mut TestAppContext) {
         registry.set_settings(&settings);
         registry
     };
-    let context = AdapterContext::new(&dir);
+    let context = AdapterContext::new(dir.path());
 
     // An extension's codelldb, granted, replaces the built-in and is held
     // to its grant.
@@ -1009,7 +1054,8 @@ fn only_an_extensions_adapter_is_held_to_consent(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let held = registry(cx, "");
     let found = held.find("codelldb", &context).unwrap();
-    assert_eq!(found.spec.command, extension.join("bin/codelldb"));
+    assert!(found.spec.command.ends_with("bin/codelldb"));
+    assert!(found.spec.command != builtin && !found.spec.command.starts_with(&extension));
     assert!(held.held_to_consent("codelldb"));
 
     // The user's settings choosing what runs: theirs, not held.
@@ -1029,7 +1075,7 @@ fn only_an_extensions_adapter_is_held_to_consent(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_extension_adapter_named_java_replaces_the_built_in(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let root = canonical(&dir.path().join("project"));
     let extension = extension(&dir.path().join("dbg"));
     executable(&extension.join("bin/extdbg"), "#!/bin/sh\n");
@@ -1048,10 +1094,8 @@ fn an_extension_adapter_named_java_replaces_the_built_in(cx: &mut TestAppContext
         launcher.launched().len() == 1
     });
     let (spec, _) = launcher.launched().remove(0);
-    assert_eq!(
-        (spec.name, spec.command),
-        ("java".into(), extension.join("bin/extdbg"))
-    );
+    assert_eq!(spec.name, "java");
+    assert!(spec.command.ends_with("bin/extdbg"), "{spec:?}");
 }
 
 /// An extension `id` in `extensions/<dir>`, contributing the debug
@@ -1152,16 +1196,14 @@ fn kiln_host_with(dir: &Path, cx: &mut TestAppContext, more: impl FnOnce(&Path))
 
 #[gpui::test]
 fn a_workspace_extension_contributes_only_after_trust(cx: &mut TestAppContext) {
-    let tmp = tempfile::tempdir().unwrap();
-    // Canonical: macOS keeps the temp folder under a symlink (/var -> /private/var).
-    let dir = canonical(tmp.path());
+    let dir = temp_dir();
     let KilnHost {
         root,
         user_dbg,
         workspace_dbg,
         given,
         ..
-    } = kiln_host(&dir, cx);
+    } = kiln_host(dir.path(), cx);
 
     // The user's, read from its manifest, its command under its directory.
     let users = asked(cx, "teamdbg");
@@ -1169,8 +1211,11 @@ fn a_workspace_extension_contributes_only_after_trust(cx: &mut TestAppContext) {
     assert_eq!(users.invocation.command, user_dbg.join("bin/teamdbg"));
     cx.update(|cx| grant_extension_adapter(cx, &users)).unwrap();
     cx.run_until_parked();
-    let user_only = [("teamdbg".to_owned(), user_dbg.join("bin/teamdbg"))];
-    assert_eq!(handed(cx), user_only);
+    // Each on the snapshot of its own package.
+    let user_only = handed(cx);
+    assert_eq!(user_only.len(), 1);
+    assert_eq!(user_only[0].0, "teamdbg");
+    assert!(user_only[0].1.ends_with("bin/teamdbg"));
 
     // The untrusted folder's own contribute nothing: neither asked about
     // nor handed.
@@ -1197,11 +1242,12 @@ fn a_workspace_extension_contributes_only_after_trust(cx: &mut TestAppContext) {
         .unwrap();
     cx.update(|cx| grant_extension_adapter(cx, wsdbg)).unwrap();
     cx.run_until_parked();
-    let both = [
-        user_only[0].clone(),
-        ("wsdbg".to_owned(), workspace_dbg.join("bin/wsdbg")),
-    ];
-    assert_eq!(handed(cx), both);
+    let both = handed(cx);
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0], user_only[0]);
+    assert_eq!(both[1].0, "wsdbg");
+    assert!(both[1].1.ends_with("bin/wsdbg"));
+    assert!(snapshot_dir(&both[1].1) != snapshot_dir(&both[0].1));
 
     // Withdrawn, the workspace's are gone at once, before the rest are
     // worked out again: a session can't take them meanwhile.
@@ -1254,7 +1300,7 @@ fn env_adapter(extension: &Path, env: &[(&str, &str)]) -> ExtensionAdapter {
 }
 
 /// Grants the one adapter asked about and returns the spec handed for it.
-fn grant_asked(cx: &mut TestAppContext, adapter: &str) -> AdapterSpec {
+pub(super) fn grant_asked(cx: &mut TestAppContext, adapter: &str) -> AdapterSpec {
     let asked = asked(cx, adapter);
     cx.update(|cx| grant_extension_adapter(cx, &asked)).unwrap();
     cx.run_until_parked();
@@ -1267,7 +1313,7 @@ fn grant_asked(cx: &mut TestAppContext, adapter: &str) -> AdapterSpec {
 
 #[gpui::test]
 fn a_replacement_grant_refuses_the_old_invocation(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let root = canonical(&{
         let root = dir.path().join("project");
         fs::create_dir_all(&root).unwrap();
@@ -1332,11 +1378,11 @@ fn a_replacement_grant_refuses_the_old_invocation(cx: &mut TestAppContext) {
     assert!(launches(&with_users, &overridden).is_ok());
     let new_session = cx.update(|cx| gate(cx, launcher.clone(), Some(new.clone())));
     assert_eq!(launcher.launched().len(), 2);
-    // Its library changed: refused too.
+    // Its library changed where it's installed: not where it launches from.
     write(&extension.join("lib/new.so"), "new 2\n");
-    assert!(launches(&new_session, &new).is_err());
+    launched_from_snapshot(&new_session, &new, &launcher, &extension, &root);
     write(&extension.join("lib/new.so"), "new 1\n");
-    // Nor an environment other than the session resolved: a variable of
+    // Not an environment other than the session resolved: a variable of
     // the extension's changed, one added, or the user's left out.
     let mut swapped = new.clone();
     swapped.env[0].1 = old.env[0].1.clone();
@@ -1358,7 +1404,7 @@ fn a_replacement_grant_refuses_the_old_invocation(cx: &mut TestAppContext) {
     };
     assert!(launches(&new_session, &other).is_err());
     assert!(launches(&new_session, &new).is_ok());
-    assert_eq!(launcher.launched().len(), 3);
+    assert_eq!(launcher.launched().len(), 4);
 }
 
 /// Into `extensions`, `acme.linked` installed as a symlink to its
@@ -1383,7 +1429,7 @@ fn linked_install(extensions: &Path) {
 
 #[gpui::test]
 fn a_withdrawal_discards_an_in_flight_evaluation(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let host = kiln_host_with(dir.path(), cx, linked_install);
     let root = host.root.clone();
     cx.update(|cx| trust::decide(&root, true, cx));
@@ -1509,7 +1555,7 @@ fn words(value: &str) -> Vec<&str> {
 
 #[gpui::test]
 fn preload_lists_hash_the_same_from_any_directory(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     // The project the adapter starts in has libraries of the same names.
     let root = dir.path().join("project");
     for lib in ["a.so", "b.so", "c.so", "d.dylib", "e.dylib"] {
@@ -1568,7 +1614,8 @@ fn preload_lists_hash_the_same_from_any_directory(cx: &mut TestAppContext) {
         );
     }
 
-    // Launched from the project, it's given only the extension's libraries.
+    // Launched from the project, it's given only the extension's libraries,
+    // as granted.
     let handed = grant_asked(cx, "extdbg");
     let launcher = Arc::new(FakeLauncher::new(Script::default()));
     let gated = cx.update(|cx| gate(cx, launcher.clone(), Some(handed.clone())));
@@ -1578,7 +1625,11 @@ fn preload_lists_hash_the_same_from_any_directory(cx: &mut TestAppContext) {
         let (_, given) = (launched.env.iter())
             .find(|(name, _)| name == variable)
             .expect(variable);
-        assert_eq!(words(given), ours(value), "{variable}");
+        let granted: Vec<String> = (words(value).into_iter())
+            .map(|word| snapshot_of(&launched).join(word.trim_start_matches("./")))
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(words(given), granted, "{variable}");
     }
 
     // A change to any of them asks again, and no launch runs it.
@@ -1587,10 +1638,9 @@ fn preload_lists_hash_the_same_from_any_directory(cx: &mut TestAppContext) {
         write(&file, &format!("{lib} 2\n"));
         give(cx, vec![env_adapter(&extension, &env)]);
         assert!(asked(cx, "extdbg").previous.is_some(), "{lib}");
-        assert!(
-            gated.launch(&handed, &root, &LaunchCancel::new()).is_err(),
-            "{lib}"
-        );
+        let launched = launched_from_snapshot(&gated, &handed, &launcher, &extension, &root);
+        let granted = snapshot_of(&launched).join("lib").join(lib);
+        assert_eq!(fs::read_to_string(granted).unwrap(), format!("{lib} 1\n"));
         write(&file, &format!("{lib} 1\n"));
         give(cx, vec![env_adapter(&extension, &env)]);
         assert_eq!(pending(cx), [], "{lib}");
@@ -1599,7 +1649,7 @@ fn preload_lists_hash_the_same_from_any_directory(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_retargeted_directory_alias_asks_again(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     // A user's extension whose adapter imports from `modules`, where the
     // package `pkg` links to `a`, and from `pylink`, itself a link to `a`.
     // Both `a` and `b` are reachable on their own, and a loop is too.
@@ -1607,7 +1657,7 @@ fn a_retargeted_directory_alias_asks_again(cx: &mut TestAppContext) {
     let modules = ext.join("modules");
     write(&modules.join("a/m.py"), "A = 1\n");
     write(&modules.join("b/m.py"), "B = 1\n");
-    std::os::unix::fs::symlink(&modules, modules.join("loop")).unwrap();
+    std::os::unix::fs::symlink(".", modules.join("loop")).unwrap();
     // Empty folders, and folders whose one file is the same file.
     for folder in ["e1", "e2", "e3"] {
         fs::create_dir_all(modules.join(folder)).unwrap();
@@ -1615,14 +1665,20 @@ fn a_retargeted_directory_alias_asks_again(cx: &mut TestAppContext) {
     write(&modules.join("shared/m.py"), "S = 1\n");
     for folder in ["s1", "s2", "s3"] {
         fs::create_dir_all(modules.join(folder)).unwrap();
-        std::os::unix::fs::symlink(
-            modules.join("shared/m.py"),
-            modules.join(folder).join("m.py"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink("../shared/m.py", modules.join(folder).join("m.py")).unwrap();
     }
+    // Relative inside the extension, as a package that can be snapshotted has
+    // its links.
     let relink = |link: &Path, target: &Path| {
         let _ = fs::remove_file(link);
+        let target = match target.strip_prefix(&ext) {
+            Ok(inner) => {
+                let folder = link.parent().unwrap().strip_prefix(&ext).unwrap();
+                let up: PathBuf = folder.components().map(|_| "..").collect();
+                up.join(inner)
+            }
+            Err(_) => target.to_owned(),
+        };
         std::os::unix::fs::symlink(target, link).unwrap();
     };
     let (pkg, pylink) = (modules.join("pkg"), ext.join("pylink"));
@@ -1654,10 +1710,10 @@ fn a_retargeted_directory_alias_asks_again(cx: &mut TestAppContext) {
         .watch_with(batches);
     cx.update(|cx| assert_eq!(kiln::init(cx, config), []));
     cx.run_until_parked();
-    let ext = canonical(&ext);
+    let installed = canonical(&ext);
     let first = asked(cx, "extdbg");
     for name in ["modules", "pylink"] {
-        let key = format!("$PYTHONPATH={}", ext.join(name).display());
+        let key = format!("$PYTHONPATH={}", installed.join(name).display());
         assert!(first.invocation.script_hashes.contains_key(&key), "{key}");
     }
     let handed = grant_asked(cx, "extdbg");
@@ -1665,31 +1721,21 @@ fn a_retargeted_directory_alias_asks_again(cx: &mut TestAppContext) {
     assert_eq!(resolved(cx, "extdbg", root).0, Status::Found);
     let launcher = Arc::new(FakeLauncher::new(Script::default()));
     let gated = cx.update(|cx| gate(cx, launcher.clone(), Some(handed.clone())));
-    let refused = tr!("workbench-debug-consent-changed-since", adapter = "extdbg").to_string();
 
     for (what, link) in [
         ("a package inside", &pkg),
         ("a folder named directly", &pylink),
     ] {
         // Pointed at b, whose files were hashed anyway: the watcher's
-        // batch alone has it asked about again, and the grant no longer
-        // starts or launches.
+        // batch alone has it asked about again, and what was granted still
+        // starts and launches, as granted.
         relink(link, &modules.join("b"));
         sender.send(vec![extensions.clone()]);
         cx.run_until_parked();
         let again = asked(cx, "extdbg");
         assert_eq!(again.previous.as_ref(), Some(&first.invocation), "{what}");
-        assert_eq!(
-            resolved(cx, "extdbg", root).0,
-            Status::Refused {
-                why: refused.clone()
-            },
-            "{what}"
-        );
-        assert!(
-            gated.launch(&handed, root, &LaunchCancel::new()).is_err(),
-            "{what}"
-        );
+        assert_eq!(resolved(cx, "extdbg", root).0, Status::Found, "{what}");
+        launched_from_snapshot(&gated, &handed, &launcher, &installed, root);
 
         // Pointed back, it's what was granted again.
         relink(link, &modules.join("a"));
@@ -1784,25 +1830,14 @@ fn a_retargeted_directory_alias_asks_again(cx: &mut TestAppContext) {
         let granted = cx.update(|cx| extension_adapter_specs(cx));
         assert_eq!(granted.len(), 1, "{what}");
 
-        // Granted, pointed at y: asked about again, and refused.
+        // Granted, pointed at y: asked about again, what was granted run.
         let asked = retarget(link, &y, cx);
         assert_eq!(asked.len(), 1, "{what}: granted, not asked again");
         let at_y = asked[0].clone();
         assert!(at_y.previous.is_some() && !at_y.declined, "{what}");
-        assert_eq!(
-            resolved(cx, "extdbg", root).0,
-            Status::Refused {
-                why: refused.clone()
-            },
-            "{what}"
-        );
+        assert_eq!(resolved(cx, "extdbg", root).0, Status::Found, "{what}");
         let gated = cx.update(|cx| gate(cx, launcher.clone(), Some(granted[0].clone())));
-        assert!(
-            gated
-                .launch(&granted[0], root, &LaunchCancel::new())
-                .is_err(),
-            "{what}"
-        );
+        launched_from_snapshot(&gated, &granted[0], &launcher, &installed, root);
 
         // Asked about, pointed at z: asked about anew.
         let asked = retarget(link, &z, cx);
@@ -1846,7 +1881,7 @@ fn a_retargeted_directory_alias_asks_again(cx: &mut TestAppContext) {
     write(&branching.join("adapter.py"), "print(1)\n");
     for level in 0..16 {
         let here = chain.join(level.to_string());
-        let next = chain.join((level + 1).to_string());
+        let next = Path::new("..").join((level + 1).to_string());
         std::os::unix::fs::symlink(&next, here.join("x")).unwrap();
         std::os::unix::fs::symlink(&next, here.join("y")).unwrap();
     }
@@ -1872,7 +1907,7 @@ fn a_retargeted_directory_alias_asks_again(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_vertical_tab_separates_jvm_options(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let root = dir.path();
     let extension = extension(&dir.path().join("dbg"));
     executable(&extension.join("bin/extdbg"), "#!/bin/sh\n");
@@ -1926,10 +1961,7 @@ fn a_vertical_tab_separates_jvm_options(cx: &mut TestAppContext) {
             "{case}"
         );
         write(&file, "a = 2\n");
-        assert!(
-            gated.launch(&spec, root, &LaunchCancel::new()).is_err(),
-            "{case}"
-        );
+        launched_from_snapshot(&gated, &spec, &launcher, &extension, root);
         give(cx, vec![adapter.clone()]);
         assert!(asked(cx, "extdbg").previous.is_some(), "{case}");
         write(&file, "a = 1\n");
@@ -1987,10 +2019,7 @@ fn a_vertical_tab_separates_jvm_options(cx: &mut TestAppContext) {
         ("lib/a.jar", "jar 1\n"),
     ] {
         write(&extension.join(file), "changed\n");
-        assert!(
-            gated.launch(&spec, root, &LaunchCancel::new()).is_err(),
-            "{file}"
-        );
+        launched_from_snapshot(&gated, &spec, &launcher, &extension, root);
         give(cx, vec![adapter.clone()]);
         assert!(asked(cx, "extdbg").previous.is_some(), "{file}");
         write(&extension.join(file), was);
@@ -2016,7 +2045,7 @@ fn a_vertical_tab_separates_jvm_options(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_users_override_leaves_the_rest_held_to_consent(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let extension = extension(&dir.path().join("dbg"));
     executable(&extension.join("bin/extdbg"), "#!/bin/sh\n");
     let users = dir.path().join("users/dbg");
@@ -2074,13 +2103,11 @@ fn a_users_override_leaves_the_rest_held_to_consent(cx: &mut TestAppContext) {
         let launch = || gated.launch(&resolved, root, &LaunchCancel::new());
         assert!(launch().is_ok(), "{what}: as granted");
 
-        // A file of the package changed: neither started nor relaunched.
+        // A file of the package changed: what's left of the extension's is
+        // started and relaunched as granted.
         write(&extension.join("pylib/helper.py"), "HELP = 2\n");
-        assert!(launch().is_err(), "{what}: a changed package launched");
-        assert!(
-            matches!(resolve(cx).1.status, Status::Refused { .. }),
-            "{what}: a changed package starts"
-        );
+        launched_from_snapshot(&gated, &resolved, &launcher, &extension, root);
+        assert_eq!(resolve(cx).1.status, Status::Found, "{what}");
         write(&extension.join("pylib/helper.py"), "HELP = 1\n");
         assert!(launch().is_ok(), "{what}: put back");
 
@@ -2092,11 +2119,12 @@ fn a_users_override_leaves_the_rest_held_to_consent(cx: &mut TestAppContext) {
     }
 }
 
-/// `adapter`, asked about and granted, is asked about again, and no launch
-/// of what was granted runs, once `file` holds something else (`None`:
-/// is removed or, where nothing is, made); put back, it's as granted.
+/// `adapter`, asked about and granted, is asked about again once one of
+/// `files` holds something else (is made, where nothing is), and what was
+/// granted launches only if the file is the extension's, its snapshot's as it
+/// was; put back, it's as granted.
 fn asks_again_when_changed(cx: &mut TestAppContext, adapter: &ExtensionAdapter, files: &[&Path]) {
-    let root = tempfile::tempdir().unwrap();
+    let root = temp_dir();
     let spec = grant_asked(cx, "extdbg");
     let launcher = Arc::new(FakeLauncher::new(Script::default()));
     let gated = cx.update(|cx| gate(cx, launcher.clone(), Some(spec.clone())));
@@ -2111,7 +2139,8 @@ fn asks_again_when_changed(cx: &mut TestAppContext, adapter: &ExtensionAdapter, 
         // A folder made for it goes too, being part of the package.
         let made = file.parent().filter(|folder| !folder.exists());
         write(file, "changed\n");
-        assert!(!launches(), "{}", file.display());
+        let ours = file.starts_with(&adapter.extension_dir);
+        assert_eq!(launches(), ours, "{}", file.display());
         give(cx, vec![adapter.clone()]);
         assert!(asked(cx, "extdbg").previous.is_some(), "{}", file.display());
         match was {
@@ -2136,7 +2165,7 @@ fn hash_of<'a>(asked: &'a PendingAdapterConsent, key: &str) -> &'a str {
 }
 
 /// The adapter `extdbg` of the extension: `command` with `args` and `env`.
-fn running(
+pub(super) fn running(
     extension: &Path,
     command: &str,
     args: &[&str],
@@ -2152,7 +2181,7 @@ fn running(
 fn a_ruby_required_library_change_asks_again(cx: &mut TestAppContext) {
     // The watcher of what's outside the extension wakes from its own thread.
     cx.executor().allow_parking();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     // Libraries outside the extension, which the package's hash leaves out.
     let outside = canonical(&{
         let outside = dir.path().join("outside");
@@ -2367,7 +2396,7 @@ fn until_asked(cx: &mut TestAppContext, what: &str, done: impl Fn(&PendingAdapte
 fn jvm_class_path_lists_are_anchored_and_hashed(cx: &mut TestAppContext) {
     // The watcher of what's outside the extension wakes from its own thread.
     cx.executor().allow_parking();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let outside = dir.path().join("outside");
     write(&outside.join("far.jar"), "far 1\n");
     write(&outside.join("libs/one.jar"), "one 1\n");
@@ -2553,7 +2582,7 @@ fn jvm_class_path_lists_are_anchored_and_hashed(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_retargeted_link_chain_to_a_file_asks_again(cx: &mut TestAppContext) {
     use std::os::unix::fs::symlink;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let extension = extension(&dir.path().join("dbg"));
     executable(&extension.join("bin/extdbg"), "#!/bin/sh\n");
     // `mods/m.py -> ../current/m.py`, `current` a link to one of two folders
@@ -2584,13 +2613,11 @@ fn a_retargeted_link_chain_to_a_file_asks_again(cx: &mut TestAppContext) {
         ("the same file through another link", "middle"),
     ] {
         relink("current", target);
-        // Seen at once, before anything is given again.
-        assert_eq!(handed(cx), [], "{what}");
-        assert!(
-            gated.launch(&spec, root, &LaunchCancel::new()).is_err(),
-            "{what}"
-        );
-        give(cx, vec![adapter.clone()]);
+        // What was granted still launches, its own links as they were.
+        launched_from_snapshot(&gated, &spec, &launcher, &extension, root);
+        // Seen before anything is given again, when next looked at.
+        pending(cx);
+        cx.run_until_parked();
         let again = asked(cx, "extdbg");
         assert_eq!(again.previous.as_ref(), Some(&first.invocation), "{what}");
         assert_ne!(hash_of(&again, &key), hash_of(&first, &key), "{what}");
@@ -2614,7 +2641,7 @@ fn a_retargeted_link_chain_to_a_file_asks_again(cx: &mut TestAppContext) {
 fn a_fifo_named_by_an_adapter_never_blocks(cx: &mut TestAppContext) {
     // The watcher of what's outside the extension wakes from its own thread.
     cx.executor().allow_parking();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let extension = extension(&dir.path().join("dbg"));
     executable(&extension.join("bin/extdbg"), "#!/bin/sh\n");
     let fifo = |path: PathBuf| {
@@ -2683,7 +2710,7 @@ fn a_file_swapped_for_a_fifo_during_a_walk_never_blocks() {
         thread,
     };
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let walked = dir.path().join("walked");
     write(&walked.join("m.py"), "M = 1\n");
     let walked = canonical(&walked);

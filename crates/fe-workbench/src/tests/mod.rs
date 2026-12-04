@@ -134,6 +134,9 @@ mod debug_console_refresh;
 // Its adapters are stand-in shell scripts.
 #[cfg(unix)]
 mod debug_consent;
+// As above.
+#[cfg(unix)]
+mod debug_consent_snapshot;
 mod debug_gutter;
 mod debug_hover;
 mod debug_java;

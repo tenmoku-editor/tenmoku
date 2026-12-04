@@ -86,11 +86,11 @@ use kiln_l10n::{tr, verbatim};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use self::lsp_consent_snapshot::{Hold, Snapshots, link_escapes};
+use self::lsp_consent_snapshot::{Named, Package, Running, Snapshots};
 use crate::{lsp::hand_extension_servers, run_consent::FolderRecord};
 
 #[path = "lsp_consent_snapshot.rs"]
-mod lsp_consent_snapshot;
+pub(crate) mod lsp_consent_snapshot;
 #[cfg(test)]
 #[path = "lsp_consent_snapshot_tests.rs"]
 mod lsp_consent_snapshot_tests;
@@ -571,7 +571,7 @@ fn spell(rel: &Path, collapses: impl Fn(&Path) -> bool) -> Option<PathBuf> {
 
 /// Whether the relative path `rel` stays inside the directory it starts in,
 /// going by its spelling alone.
-fn stays_inside(rel: &Path) -> bool {
+pub(crate) fn stays_inside(rel: &Path) -> bool {
     rel.components()
         .try_fold(0_usize, |depth, part| match part {
             Component::ParentDir => depth.checked_sub(1),
@@ -582,7 +582,7 @@ fn stays_inside(rel: &Path) -> bool {
 
 /// `rel` under `base`; `base` itself, with no trailing separator, if `rel`
 /// is empty.
-fn under(base: &Path, rel: impl AsRef<Path>) -> PathBuf {
+pub(crate) fn under(base: &Path, rel: impl AsRef<Path>) -> PathBuf {
     let rel = rel.as_ref();
     if rel.as_os_str().is_empty() {
         base.to_owned()
@@ -598,7 +598,7 @@ fn under(base: &Path, rel: impl AsRef<Path>) -> PathBuf {
 /// into the package by what it leads to. The caller resolves it inside the
 /// package copy `read` and checks it stays there. Reads the live directory,
 /// so only evaluation calls it (a launch binds what evaluation recorded).
-fn spelling_in_package(live: &Path, read: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn spelling_in_package(live: &Path, read: &Path, name: &str) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
@@ -1811,18 +1811,14 @@ impl ServerLauncher for ConsentGate {
                 .to_string(),
             ));
         };
-        let flag_value = |arg: &'_ str| {
-            arg.strip_prefix('-')
-                .and_then(|flag| flag.split_once('='))
-                .map(|(_, value)| value.to_owned())
+        let package = Package {
+            live: &grant.dir,
+            snapshot: &held.dir,
+            recorded: Some(&grant.invocation.script_hashes),
         };
         // Fails closed: nothing that names the live package is run.
-        let names_live = std::iter::once((command.to_string_lossy().into_owned(), Named::Argument))
-            .chain(spec.args.iter().flat_map(|arg| {
-                std::iter::once((arg.clone(), Named::Argument))
-                    .chain(flag_value(arg).map(|value| (value, Named::FlagValue)))
-            }))
-            .any(|(name, named)| unbound(&grant, &name, named, &held.dir));
+        let names_live = package.unbound(&command.to_string_lossy(), Named::Argument)
+            || spec.args.iter().any(|arg| package.arg_unbound(arg));
         if names_live {
             return refuse(
                 self,
@@ -1836,26 +1832,11 @@ impl ServerLauncher for ConsentGate {
                 ),
             );
         }
-        let inside = |name: &str, named| rebase(&grant, name, named, &held.dir);
         let bound = ServerSpec {
-            command: inside(&command.to_string_lossy(), Named::Argument)
-                .map_or(command, PathBuf::from),
-            args: spec
-                .args
-                .iter()
-                .map(|arg| {
-                    if let Some(path) = inside(arg, Named::Argument) {
-                        return path.to_string_lossy().into_owned();
-                    }
-                    if let Some((flag, value)) =
-                        arg.strip_prefix('-').and_then(|flag| flag.split_once('='))
-                        && let Some(path) = inside(value, Named::FlagValue)
-                    {
-                        return format!("-{flag}={}", path.display());
-                    }
-                    arg.clone()
-                })
-                .collect(),
+            command: package
+                .rebase(&command.to_string_lossy(), Named::Argument)
+                .unwrap_or(command),
+            args: spec.args.iter().map(|arg| package.bind_arg(arg)).collect(),
             ..spec.clone()
         };
         let launched = self
@@ -1875,8 +1856,7 @@ impl ServerLauncher for ConsentGate {
             at: (spec.name.clone(), root.to_owned()),
             id,
             attempts: self.attempts.clone(),
-            hold: Some(held.hold),
-            snapshots: self.snapshots.clone(),
+            _running: Running::new(held.hold, self.snapshots.clone()),
         });
         Ok(io)
     }
@@ -1889,9 +1869,9 @@ struct Tracked {
     at: (String, PathBuf),
     id: u64,
     attempts: Arc<Mutex<Attempts>>,
-    /// Keeps its snapshot from being collected while it runs.
-    hold: Option<Hold>,
-    snapshots: Snapshots,
+    /// Keeps its snapshot from being collected while it runs: after `inner`,
+    /// so the process is torn down and reaped before it's let go.
+    _running: Running,
 }
 
 impl ServerProcess for Tracked {
@@ -1908,17 +1888,6 @@ impl ServerProcess for Tracked {
     }
 }
 
-/// What a [`Tracked`] process is once its own has been dropped.
-struct Gone;
-
-impl ServerProcess for Gone {
-    fn exited(&mut self) -> Pin<Box<dyn Future<Output = ExitInfo> + Send + '_>> {
-        Box::pin(std::future::ready(ExitInfo::default()))
-    }
-
-    fn kill(&mut self) {}
-}
-
 impl Drop for Tracked {
     fn drop(&mut self) {
         if let Some(attempt) = lock(&self.attempts).last.get_mut(&self.at)
@@ -1926,106 +1895,5 @@ impl Drop for Tracked {
         {
             attempt.running = None;
         }
-        // The process is torn down and reaped (its own destructor) before
-        // its snapshot is let go, and only then collected.
-        drop(std::mem::replace(&mut self.inner, Box::new(Gone)));
-        self.hold = None;
-        self.snapshots.collect_in_background();
     }
-}
-
-/// How a launch uses a name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Named {
-    /// The executable, or an argument as a whole: a flag if it starts with
-    /// `-`.
-    Argument,
-    /// The value of a `--flag=value`: a path however it starts.
-    FlagValue,
-}
-
-/// Where `name`, a path in `grant`'s package, is in `snapshot`: the same
-/// relative path, the package's root being the snapshot's. `None` if it
-/// doesn't name a path inside the package.
-fn rebase(grant: &Grant, name: &str, named: Named, snapshot: &Path) -> Option<PathBuf> {
-    // As evaluation bound it in the snapshot, whatever the live directory
-    // holds now.
-    if let Some(hashed) = grant.invocation.script_hashes.get(name) {
-        // By the spelling evaluation recorded (a symlink's own name, a path
-        // through an alias of the package directory, a `..` after a
-        // symlink), not the canonical target that was hashed: a symlinked
-        // entrypoint then runs as itself, so what it finds relative to `$0`
-        // is where it was written. The snapshot keeps its symlinks, so the
-        // spelling reaches the file hashed. None is recorded when the
-        // canonical path is the spelling.
-        if let Some((_, spelled)) = hashed.split_once(SPELLING) {
-            return Some(under(snapshot, spelled));
-        }
-        let recorded = hashed.split_once(' ')?.1;
-        let recorded = Path::new(recorded);
-        return Some(under(snapshot, recorded.strip_prefix(&grant.dir).ok()?));
-    }
-    let spelled = unrecorded_spelling(grant, name)?;
-    let dot_dot = has_dot_dot(&spelled);
-    let path = under(snapshot, spelled);
-    // A path with `..` is bound whether or not the snapshot has it, as the
-    // live directory may come to. A whole flag isn't a path (its value is
-    // bound).
-    let whole_flag = named == Named::Argument && name.starts_with('-');
-    // An absolute name is the package's even if the file is gone from the
-    // snapshot (it then fails there, not in the live directory).
-    ((dot_dot && !whole_flag) || Path::new(name).is_absolute() || path.exists()).then_some(path)
-}
-
-/// How `name`, which evaluation recorded nothing for, is spelled in `grant`'s
-/// package, `..` kept (it can't be settled without the files, so it's bound
-/// as spelled and the snapshot resolves it, never collapsed). `None` if it
-/// isn't a path inside the package, going by its spelling.
-fn unrecorded_spelling(grant: &Grant, name: &str) -> Option<PathBuf> {
-    if name.is_empty() || grant.invocation.script_hashes.contains_key(name) {
-        return None;
-    }
-    let joined = grant.dir.join(name);
-    let spelled = spell(joined.strip_prefix(&grant.dir).ok()?, |_| false)?;
-    stays_inside(&spelled).then_some(spelled)
-}
-
-fn has_dot_dot(spelled: &Path) -> bool {
-    spelled
-        .components()
-        .any(|part| part == Component::ParentDir)
-}
-
-/// Whether `name` is a path with `..` that [`rebase`] binds as spelled but
-/// that, followed through the snapshot's links, ends outside it: a `..`
-/// after a link applies to where the link leads, so `link/link/../../x` with
-/// `link -> .` leaves the package though it never climbs out by its spelling.
-fn escapes(grant: &Grant, name: &str, snapshot: &Path) -> bool {
-    // Every spelling `rebase` can bind, a whole argument that starts with `-`
-    // included: it binds one the snapshot has, and a link can lead out.
-    let marked = grant
-        .invocation
-        .script_hashes
-        .get(name)
-        .filter(|hashed| hashed.starts_with(UNRESOLVED))
-        .and_then(|hashed| hashed.split_once(SPELLING))
-        .map(|(_, spelled)| PathBuf::from(spelled));
-    let Some(spelled) = marked.or_else(|| unrecorded_spelling(grant, name)) else {
-        return false;
-    };
-    has_dot_dot(&spelled) && link_escapes(snapshot, &grant.dir, snapshot, &spelled)
-}
-
-/// Whether a launch with `name` would reach the live directory or leave the
-/// snapshot: an absolute path into the live package that [`rebase`] can't
-/// bind, or a path that [`escapes`] it.
-fn unbound(grant: &Grant, name: &str, named: Named, snapshot: &Path) -> bool {
-    grant
-        .invocation
-        .script_hashes
-        .get(name)
-        .is_some_and(|hashed| hashed.starts_with(REFUSED))
-        || (Path::new(name).starts_with(&grant.dir)
-            && rebase(grant, name, named, snapshot).is_none())
-        || escapes(grant, name, snapshot)
 }
