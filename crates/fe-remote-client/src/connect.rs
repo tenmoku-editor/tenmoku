@@ -10,18 +10,19 @@
 
 use crate::bootstrap::{self, Asset, Line, Probe};
 use crate::source::{DevServer, Payload, ServerSource};
-use crate::transport::{Link, RemoteTransport};
+use crate::transport::{Cut, Link, RemoteTransport};
 use fe_git::askpass::Withdrawn;
 use fe_git::{Askpass, AskpassRequest};
 use fe_remote_proto::{Config, HandshakeError, Location, Mux, OPEN_REQUESTS, Welcome};
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
+use std::future::Future;
 use std::io::{self, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// How much of the archive goes in one write, and so how often
@@ -41,6 +42,10 @@ const LOG_LINES: usize = 2000;
 /// How long a failed ssh's stderr is waited on to end, once ssh has exited:
 /// a `ProxyCommand` left running may hold it open.
 const STDERR_WAIT: Duration = Duration::from_secs(2);
+
+/// How often a wait on the child, or on its stderr, looks to see whether
+/// it's over.
+const EXIT_POLL: Duration = Duration::from_millis(20);
 
 /// Where a connect is, as the connect dialog's status line shows it
 /// (design § 2.2). Downloading and verifying a release archive come before
@@ -116,6 +121,122 @@ pub enum ConnectError {
     StillRefused { host: String, theirs: String },
     #[error("Couldn't start tenmoku-server on {host}: {error}")]
     Handshake { host: String, error: HandshakeError },
+    /// The connect's [`Cancel`] was cancelled.
+    #[error("Cancelled the connect to {host}.")]
+    Cancelled { host: String },
+}
+
+/// Stops a connect in progress ([`Connector::connect_until`]): ssh is
+/// killed, a sign-in prompt waiting is withdrawn, and the server's download
+/// ([`crate::Download::release_until`]) or upload stops. Clones share it,
+/// and once cancelled it stays cancelled.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<Mutex<Cancelling>>);
+
+#[derive(Default)]
+struct Cancelling {
+    cancelled: bool,
+    /// What runs once it's cancelled, by [`OnCancel`]'s id.
+    hooks: Vec<(u64, Box<dyn FnOnce() + Send>)>,
+    next: u64,
+}
+
+impl Cancel {
+    pub fn new() -> Cancel {
+        Cancel::default()
+    }
+
+    /// Cancels, running what waits on it on this thread: nothing that
+    /// blocks.
+    pub fn cancel(&self) {
+        let hooks = {
+            let mut state = self.lock();
+            if state.cancelled {
+                return;
+            }
+            state.cancelled = true;
+            std::mem::take(&mut state.hooks)
+        };
+        for (_, hook) in hooks {
+            hook();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
+    /// Resolves once it's cancelled, at once if it is already.
+    pub fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let hook = self.on_cancel(move || {
+            let _ = sender.send(());
+        });
+        async move {
+            let _hook = hook;
+            let _ = receiver.await;
+        }
+    }
+
+    /// Runs `then` once it's cancelled, at once if it is already; never
+    /// once the returned guard has dropped.
+    pub(crate) fn on_cancel(&self, then: impl FnOnce() + Send + 'static) -> OnCancel {
+        let mut state = self.lock();
+        if state.cancelled {
+            drop(state);
+            then();
+            return OnCancel {
+                cancel: self.clone(),
+                id: None,
+            };
+        }
+        let id = state.next;
+        state.next += 1;
+        state.hooks.push((id, Box::new(then)));
+        OnCancel {
+            cancel: self.clone(),
+            id: Some(id),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cancelling> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl std::fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Cancel").field(&self.is_cancelled()).finish()
+    }
+}
+
+/// [`Cancel::on_cancel`]'s hook, which goes as this drops.
+pub(crate) struct OnCancel {
+    cancel: Cancel,
+    /// `None` once it has run.
+    id: Option<u64>,
+}
+
+impl OnCancel {
+    /// Unregisters the hook: true if that was before the cancel, so it
+    /// never runs; false if it has run, or is running, with the cancel.
+    pub(crate) fn disarm(mut self) -> bool {
+        let Some(id) = self.id.take() else {
+            return false;
+        };
+        let mut state = self.cancel.lock();
+        let armed = state.hooks.iter().any(|(hook, _)| *hook == id);
+        state.hooks.retain(|(hook, _)| *hook != id);
+        armed
+    }
+}
+
+impl Drop for OnCancel {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.cancel.lock().hooks.retain(|(hook, _)| *hook != id);
+        }
+    }
 }
 
 /// A failed connect: why, and the connection log for Show Log.
@@ -204,6 +325,26 @@ struct LogLines {
     all: VecDeque<String>,
     /// stderr's alone, to tell why ssh failed.
     stderr: VecDeque<String>,
+    /// Its last line is written: what comes after isn't kept.
+    ended: bool,
+}
+
+impl LogLines {
+    fn push(&mut self, line: String, stderr: bool) {
+        if self.ended {
+            return;
+        }
+        let keep = |lines: &mut VecDeque<String>, line: String| {
+            if lines.len() == LOG_LINES {
+                lines.pop_front();
+            }
+            lines.push_back(line);
+        };
+        if stderr {
+            keep(&mut self.stderr, line.clone());
+        }
+        keep(&mut self.all, line);
+    }
 }
 
 impl Log {
@@ -212,22 +353,19 @@ impl Log {
     }
 
     fn push(&self, line: String, stderr: bool) {
-        let mut lines = self.lock();
-        let keep = |lines: &mut VecDeque<String>, line: String| {
-            if lines.len() == LOG_LINES {
-                lines.pop_front();
-            }
-            lines.push_back(line);
-        };
-        if stderr {
-            keep(&mut lines.stderr, line.clone());
-        }
-        keep(&mut lines.all, line);
+        self.lock().push(line, stderr);
     }
 
     /// A line of the bootstrap's transcript.
     fn boot(&self, line: impl Into<String>) {
         self.push(format!("bootstrap: {}", line.into()), false);
+    }
+
+    /// Writes its last line, `line`, unless that's written.
+    fn end(&self, line: &str) {
+        let mut lines = self.lock();
+        lines.push(line.to_owned(), false);
+        lines.ended = true;
     }
 
     fn text(&self) -> String {
@@ -262,13 +400,26 @@ impl Connector {
         &self,
         on_state: impl Fn(&State) + Send + Sync + 'static,
     ) -> Result<Connection, Failed> {
+        self.connect_until(&Cancel::new(), on_state)
+    }
+
+    /// [`Connector::connect`], until `cancel` is cancelled: then it fails
+    /// soon after with [`ConnectError::Cancelled`], ssh killed and reaped
+    /// and its sign-in prompt withdrawn, its log ending `cancelled` after
+    /// what was logged until then. A connection made as it's cancelled is
+    /// closed.
+    pub fn connect_until(
+        &self,
+        cancel: &Cancel,
+        on_state: impl Fn(&State) + Send + Sync + 'static,
+    ) -> Result<Connection, Failed> {
         let on_state: States = Arc::new(on_state);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let declined = Arc::new(AtomicBool::new(false));
         let askpass = {
-            let (answer, on_state, cancelled) = (
+            let (answer, on_state, declined) = (
                 self.sign_in.answer.clone(),
                 on_state.clone(),
-                cancelled.clone(),
+                declined.clone(),
             );
             Askpass::new(
                 self.sign_in.helper.clone(),
@@ -279,25 +430,81 @@ impl Connector {
                     });
                     let answered = answer(request, withdrawn);
                     if answered.is_none() && !withdrawn.is_withdrawn() {
-                        cancelled.store(true, Ordering::SeqCst);
+                        declined.store(true, Ordering::SeqCst);
                     }
                     answered
                 },
             )
         };
+        let (log, cut) = (Log::default(), Arc::<Mutex<Option<Cut>>>::default());
+        // At the cancel: the log ends, and the link is cut.
+        let hook = cancel.on_cancel({
+            let (log, cut) = (log.clone(), cut.clone());
+            move || {
+                log.end(CANCELLED);
+                run_cut(&cut);
+            }
+        });
         let connect = Connect {
             connector: self,
-            log: Log::default(),
+            log,
             on_state,
             askpass,
-            cancelled,
+            declined,
+            cancel: cancel.clone(),
+            cut,
+            cuttable: AtomicBool::new(false),
         };
-        connect.run().map_err(|error| Failed {
+        let connected = connect.run();
+        // Connected, the cut is still the connection's: cancelled before
+        // this, it's cut, or about to be; after, the connection stands.
+        if !hook.disarm() {
+            run_cut(&connect.cut);
+            if let Ok(connection) = connected {
+                match connect.cuttable.load(Ordering::SeqCst) {
+                    true => abort(connection),
+                    // Nothing waits on it: it hangs up as it drops.
+                    false => drop(connection),
+                }
+            }
+            connect.log.end(CANCELLED);
+            return Err(Failed {
+                error: ConnectError::Cancelled {
+                    host: self.host.clone(),
+                },
+                log: connect.log.text(),
+            });
+        }
+        drop(lock(&connect.cut).take());
+        connected.map_err(|error| Failed {
             error,
             log: connect.log.text(),
         })
     }
 }
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Cuts the link in `cut`, if there's one and it isn't cut yet.
+fn run_cut(cut: &Mutex<Option<Cut>>) {
+    let cut = lock(cut).take();
+    if let Some(cut) = cut {
+        cut();
+    }
+}
+
+/// Ends a connection made as its connect was cancelled, its link cut: the
+/// mux sees the link end, which kills the child, and closing reaps it. A
+/// graceful close would wait for the host to hang up.
+fn abort(connection: Connection) {
+    connection.mux().wait_lost();
+    connection.close();
+}
+
+/// A cancelled connect's last line in its log.
+const CANCELLED: &str = "cancelled";
 
 /// One connect's state.
 struct Connect<'a> {
@@ -305,8 +512,14 @@ struct Connect<'a> {
     log: Log,
     on_state: States,
     askpass: Askpass,
-    /// The user cancelled a sign-in prompt.
-    cancelled: Arc<AtomicBool>,
+    /// The user declined a sign-in prompt.
+    declined: Arc<AtomicBool>,
+    cancel: Cancel,
+    /// The link's [`Cut`], from its spawn until it ends or the connect
+    /// does, run at the cancel.
+    cut: Arc<Mutex<Option<Cut>>>,
+    /// The last link spawned had a cut.
+    cuttable: AtomicBool,
 }
 
 /// A handshake refused by either side, which a reinstall may fix.
@@ -375,6 +588,7 @@ impl Connect<'_> {
             bootstrap::script(&target.dir, reinstall).ok_or_else(|| ConnectError::Build {
                 build: c.mux.build.clone(),
             })?;
+        self.go_on()?;
         self.state(State::Connecting);
         self.log.boot(format!(
             "{} (installing to {}{})",
@@ -389,12 +603,77 @@ impl Connect<'_> {
                 error,
             })?;
         let stderr_done = self.read_stderr(&mut link);
+        // A cancel wakes whatever then waits on the host, which ends the
+        // child.
+        self.cuttable.store(link.cut.is_some(), Ordering::SeqCst);
+        *lock(&self.cut) = link.cut.take();
+        if self.cancel.is_cancelled() {
+            // The hook ran before the cut was there.
+            run_cut(&self.cut);
+        }
         let outcome = self.drive(link, target, reinstall, &stderr_done);
         if !matches!(outcome, Ok(Ok(_))) {
+            drop(lock(&self.cut).take());
             // The child is gone: its last words belong in the log.
-            let _ = stderr_done.recv_timeout(STDERR_WAIT);
+            self.stderr_ended(&stderr_done);
         }
         outcome
+    }
+
+    /// Fails with [`ConnectError::Cancelled`] once cancelled.
+    fn go_on(&self) -> Result<(), ConnectError> {
+        match self.cancel.is_cancelled() {
+            true => Err(ConnectError::Cancelled {
+                host: self.connector.host.clone(),
+            }),
+            false => Ok(()),
+        }
+    }
+
+    /// Hangs up and waits for the child to exit, or, cancelled before it
+    /// has, kills and reaps it: its status, if it exited.
+    fn finish(&self, link: Link) -> Option<ExitStatus> {
+        let Link {
+            reader: _reader,
+            writer,
+            mut child,
+            keep: _keep,
+            cut: _,
+        } = link;
+        drop(writer);
+        let (wake, woken) = mpsc::channel();
+        let _hook = self.cancel.on_cancel(move || {
+            let _ = wake.send(());
+        });
+        loop {
+            if self.cancel.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            let _ = woken.recv_timeout(EXIT_POLL);
+        }
+    }
+
+    /// Waits a while for the child's stderr to end, for its last words, or
+    /// until it's cancelled: what comes after that isn't logged.
+    fn stderr_ended(&self, stderr_done: &mpsc::Receiver<()>) {
+        let deadline = std::time::Instant::now() + STDERR_WAIT;
+        while !self.cancel.is_cancelled() {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            match stderr_done.recv_timeout(left.min(EXIT_POLL)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
     }
 
     /// The rest of [`Connect::attempt`], once the link is up.
@@ -434,6 +713,7 @@ impl Connect<'_> {
         if !probe.present || reinstall {
             let payload = match (&c.source, &target.payload) {
                 (_, Some(payload)) => payload.clone(),
+                // A cancel stops the download, through its own token.
                 (ServerSource::Release(release), None) => {
                     match release(asset).and_then(|archive| Payload::archive(&archive)) {
                         Ok(payload) => payload,
@@ -449,13 +729,19 @@ impl Connect<'_> {
                 }
             };
             sent = self.upload(&mut link.writer, &payload);
+            if let Err(error) = self.go_on() {
+                // The script is still reading the archive, unless the link
+                // was cut.
+                link.abandon();
+                return Err(error);
+            }
         }
 
         match read_line(&mut link.reader).map(|line| line.map(|l| (Line::parse(&l), l))) {
             Ok(Some((Some(Ok(Line::Ready)), line))) => self.log.boot(line),
             Ok(Some((Some(Ok(Line::Error(message))), line))) => {
                 self.log.boot(line);
-                link.finish();
+                self.finish(link);
                 return Err(ConnectError::Install {
                     host: host(),
                     message,
@@ -466,8 +752,8 @@ impl Connect<'_> {
                 return Err(ConnectError::Bootstrap { host: host(), line });
             }
             Ok(None) | Err(_) => {
-                link.finish();
-                let _ = stderr_done.recv_timeout(STDERR_WAIT);
+                self.finish(link);
+                self.stderr_ended(stderr_done);
                 let message = match (sent, self.log.stderr().pop()) {
                     (Err(e), _) => format!("the upload failed: {e}"),
                     (Ok(()), Some(line)) => line,
@@ -556,7 +842,8 @@ impl Connect<'_> {
     }
 
     /// Sends `<size> <sha256>` and the archive, reporting progress. Stops
-    /// at the first failed write: the script has ended, and says why.
+    /// at the first failed write, as the script has ended and says why, or
+    /// once cancelled.
     fn upload(&self, writer: &mut dyn Write, payload: &Payload) -> io::Result<()> {
         let total = payload.bytes.len() as u64;
         self.log
@@ -565,6 +852,9 @@ impl Connect<'_> {
         writer.write_all(format!("{total} {}\n", payload.sha256).as_bytes())?;
         let mut sent = 0;
         for chunk in payload.bytes.chunks(UPLOAD_CHUNK) {
+            if self.cancel.is_cancelled() {
+                return Err(io::Error::other(CANCELLED));
+            }
             writer.write_all(chunk)?;
             sent += chunk.len() as u64;
             self.state(State::Uploading { sent, total });
@@ -574,12 +864,12 @@ impl Connect<'_> {
 
     /// Why ssh ended before the bootstrap spoke (design § 2.4).
     fn ssh_failed(&self, link: Link, stderr_done: &mpsc::Receiver<()>) -> ConnectError {
-        let status = link.finish();
-        let _ = stderr_done.recv_timeout(STDERR_WAIT);
+        let status = self.finish(link);
+        self.stderr_ended(stderr_done);
         let host = self.connector.host.clone();
         let stderr = self.log.stderr();
         let said = |text: &str| stderr.iter().any(|line| line.contains(text));
-        if self.cancelled.load(Ordering::SeqCst) {
+        if self.declined.load(Ordering::SeqCst) {
             return ConnectError::SignIn { host };
         }
         if said("REMOTE HOST IDENTIFICATION HAS CHANGED") {
@@ -670,6 +960,74 @@ fn read_line(reader: &mut dyn Read) -> io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hook_runs_once_at_the_cancel_or_at_once_after_it_and_never_once_dropped() {
+        let cancel = Cancel::new();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let hook = |name: &'static str| {
+            let ran = ran.clone();
+            move || ran.lock().unwrap().push(name)
+        };
+        let _kept = cancel.on_cancel(hook("kept"));
+        drop(cancel.on_cancel(hook("dropped")));
+        cancel.cancel();
+        cancel.cancel();
+        assert_eq!(*ran.lock().unwrap(), ["kept"]);
+        let _after = cancel.on_cancel(hook("after"));
+        assert_eq!(*ran.lock().unwrap(), ["kept", "after"]);
+    }
+
+    #[test]
+    fn nothing_is_logged_after_the_last_line() {
+        let log = Log::default();
+        log.boot("probe");
+        log.end(CANCELLED);
+        log.push("ssh: Killed".into(), true);
+        log.end(CANCELLED);
+        assert_eq!(log.text(), "bootstrap: probe\ncancelled\n");
+        assert_eq!(log.stderr(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_last_line_is_last_and_once_whatever_else_writes_meanwhile() {
+        for _ in 0..50 {
+            let log = Log::default();
+            let writers: Vec<_> = (0..4)
+                .map(|n| {
+                    let log = log.clone();
+                    std::thread::spawn(move || {
+                        for i in 0..200 {
+                            log.push(format!("ssh {n}: {i}"), true);
+                        }
+                    })
+                })
+                .collect();
+            let enders: Vec<_> = (0..2)
+                .map(|_| {
+                    let log = log.clone();
+                    std::thread::spawn(move || log.end(CANCELLED))
+                })
+                .collect();
+            for thread in writers.into_iter().chain(enders) {
+                thread.join().unwrap();
+            }
+            let text = log.text();
+            let lines: Vec<_> = text.lines().collect();
+            assert_eq!(lines.last(), Some(&CANCELLED));
+            assert_eq!(lines.iter().filter(|line| **line == CANCELLED).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_disarmed_hook_says_whether_the_cancel_came_first() {
+        let cancel = Cancel::new();
+        assert!(cancel.on_cancel(|| {}).disarm(), "before");
+        let hook = cancel.on_cancel(|| {});
+        cancel.cancel();
+        assert!(!hook.disarm(), "after");
+        assert!(!cancel.on_cancel(|| {}).disarm(), "made after");
+    }
 
     #[test]
     fn the_client_lets_no_more_requests_wait_than_the_host_asks_at_once() {

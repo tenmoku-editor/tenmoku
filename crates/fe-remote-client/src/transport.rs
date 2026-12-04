@@ -24,7 +24,14 @@ pub struct Link {
     /// What the transport keeps alive for as long as the link, such as
     /// ssh's askpass session.
     pub keep: Option<Box<dyn Send>>,
+    /// Ends the pipe from another thread, waking a read or a write waiting
+    /// on it: how a cancelled connect stops one waiting on the host. `None`
+    /// if the transport can't, when a cancel waits for the pipe to move.
+    pub cut: Option<Cut>,
 }
+
+/// [`Link::cut`].
+pub type Cut = Box<dyn FnOnce() + Send>;
 
 impl Link {
     /// The protocol crate's link over the same pipe and child, and what

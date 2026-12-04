@@ -265,6 +265,7 @@ mod rail_b3;
 mod rail_badge_placement;
 mod references_landing;
 mod references_panel;
+mod remote_connect_cancel;
 mod remote_no_ai;
 mod remote_open_shim;
 mod remote_pill;

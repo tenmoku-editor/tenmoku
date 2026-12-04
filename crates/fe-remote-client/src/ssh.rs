@@ -6,8 +6,11 @@ use crate::transport::{Link, RemoteTransport};
 use fe_git::Askpass;
 use fe_git::askpass::Session;
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Write};
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 
@@ -89,6 +92,10 @@ impl RemoteTransport for SshTransport {
 /// `SSH_ASKPASS_REQUIRE=force` so ssh asks through it even with a terminal
 /// to read from. The command leads a process group of its own, which a
 /// cancelled prompt stops. The session lives as long as the link.
+///
+/// Its stdin and stdout are sockets, not pipes, so the link's
+/// [`Link::cut`] can shut them down from another thread: a read or a write
+/// waiting on the host then returns.
 pub(crate) fn spawn_asking(
     command: &mut Command,
     askpass: &Askpass,
@@ -97,26 +104,53 @@ pub(crate) fn spawn_asking(
     // Without it ssh would prompt on a terminal the app may have, unseen,
     // so a session that can't be set up fails the spawn.
     let session = Session::start(askpass, remote)?;
+    let (stdin, their_stdin) = UnixStream::pair()?;
+    let (stdout, their_stdout) = UnixStream::pair()?;
+    let cut = (stdin.try_clone()?, stdout.try_clone()?);
     command
         .env("SSH_ASKPASS", session.script())
         .env("SSH_ASKPASS_REQUIRE", "force")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdin(OwnedFd::from(their_stdin))
+        .stdout(OwnedFd::from(their_stdout))
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut child = command.spawn()?;
+    let spawned = command.spawn();
+    // The command holds the child's ends until it's dropped: closed now, so
+    // the child's exit is the end of its output.
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    let child = spawned?;
     session.started(child.id());
-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(io::Error::other("the child's stdio wasn't piped"));
-    };
     Ok(Link {
         reader: Box::new(stdout),
-        writer: Box::new(stdin),
+        writer: Box::new(Stdin(stdin)),
         child,
         keep: Some(Box::new(session)),
+        cut: Some(Box::new(move || {
+            let (stdin, stdout) = cut;
+            let _ = stdin.shutdown(Shutdown::Both);
+            let _ = stdout.shutdown(Shutdown::Both);
+        })),
     })
+}
+
+/// The child's stdin, which ends for it as this drops, though the link's
+/// cut holds a clone of the socket.
+struct Stdin(UnixStream);
+
+impl Write for Stdin {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Drop for Stdin {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Write);
+    }
 }
 
 /// `word` as a POSIX shell reads it back: as it is when every byte is

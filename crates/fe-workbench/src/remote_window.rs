@@ -71,6 +71,10 @@ pub struct Dial {
     pub dev_server: Option<PathBuf>,
     /// Told each step, from the connect's threads.
     pub on_state: Arc<dyn Fn(PillState) + Send + Sync>,
+    /// Cancelled by the pill's Cancel, or as the link goes: the connect
+    /// then stops what it's doing (ssh, a sign-in prompt, the server's
+    /// download or upload) and fails soon after.
+    pub cancel: fe_remote_client::Cancel,
 }
 
 /// Connects to a host, blocking until connected or failed: ssh
@@ -166,6 +170,11 @@ pub(crate) struct RemoteLink {
     /// dropped.
     attempt: u64,
     dialing: bool,
+    /// Cancels the connect in progress.
+    cancel: Option<fe_remote_client::Cancel>,
+    /// The connect cancelled last, whose log, ending `cancelled`, Show Log
+    /// shows once it has ended, if no other has started.
+    cancelled: Option<u64>,
     /// Nothing has connected it, or tried to.
     fresh: bool,
     /// What opens ptys for each window it has given hosts to, by the id
@@ -205,6 +214,8 @@ impl RemoteLink {
             log: String::new(),
             attempt: 0,
             dialing: false,
+            cancel: None,
+            cancelled: None,
             fresh: true,
             #[cfg(unix)]
             given: Vec::new(),
@@ -300,6 +311,7 @@ impl RemoteLink {
         self.fresh = false;
         self.attempt += 1;
         self.dialing = true;
+        self.cancelled = None;
         self.prompting = prompting;
         self.state = PillState::Connecting;
         self.log.clear();
@@ -311,25 +323,18 @@ impl RemoteLink {
         let on_state: Arc<dyn Fn(PillState) + Send + Sync> = Arc::new(move |state| {
             states.try_send(state).ok();
         });
-        let sign_in = prompting.and_then(|window| {
-            let workbench = (self.windows.iter())
-                .find(|(w, _)| *w == window)
-                .map(|(_, workbench)| workbench.clone())?;
-            let prompter = crate::git_askpass::prompter(workbench, window, cx)?;
-            Some(fe_remote_client::SignIn {
-                helper: prompter.helper,
-                dir: prompter.dir,
-                answer: signing_in(prompter.answer, on_state.clone()),
-            })
-        });
+        let sign_in = prompting.and_then(|window| self.sign_in(window, on_state.clone(), cx));
         let dev_server = (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
             .and_then(|settings| settings.settings().remote.dev_server.clone());
+        let cancel = fe_remote_client::Cancel::new();
+        self.cancel = Some(cancel.clone());
         let dial = Dial {
             host: self.host.clone(),
             path: self.path.clone(),
             sign_in,
             dev_server,
             on_state,
+            cancel,
         };
         let dialer = dialer(cx);
         let connecting = cx.background_spawn(async move { dialer(dial) });
@@ -360,6 +365,25 @@ impl RemoteLink {
         }));
     }
 
+    /// A connect's sign-in, its prompts in `window`, one of the link's,
+    /// reporting Needs sign-in to `on_state` while one waits.
+    pub(crate) fn sign_in(
+        &self,
+        window: AnyWindowHandle,
+        on_state: Arc<dyn Fn(PillState) + Send + Sync>,
+        cx: &mut App,
+    ) -> Option<fe_remote_client::SignIn> {
+        let workbench = (self.windows.iter())
+            .find(|(w, _)| *w == window)
+            .map(|(_, workbench)| workbench.clone())?;
+        let prompter = crate::git_askpass::prompter(workbench, window, cx)?;
+        Some(fe_remote_client::SignIn {
+            helper: prompter.helper,
+            dir: prompter.dir,
+            answer: signing_in(prompter.answer, on_state),
+        })
+    }
+
     fn is_connected(&self) -> bool {
         matches!(self.state, PillState::Connected { .. })
     }
@@ -380,14 +404,23 @@ impl RemoteLink {
     /// Connect `attempt` ended: connected, or why not.
     fn ended(&mut self, attempt: u64, ended: Result<Connection, Failed>, cx: &mut Context<Self>) {
         if attempt != self.attempt || !self.dialing {
-            // Cancelled meanwhile: the connection goes as it drops.
-            if let Ok(connection) = ended {
-                cx.background_spawn(async move { connection.close() })
-                    .detach();
+            match ended {
+                // Cancelled meanwhile: the connection goes as it drops.
+                Ok(connection) => {
+                    cx.background_spawn(async move { connection.close() })
+                        .detach();
+                }
+                // Its log, up to the cancel, is the link's last.
+                Err(failed) if self.cancelled == Some(attempt) => {
+                    self.log = failed.log;
+                    cx.notify();
+                }
+                Err(_) => {}
             }
             return;
         }
         self.dialing = false;
+        self.cancel = None;
         match ended {
             Ok(connection) => self.connected(connection, cx),
             Err(failed) => {
@@ -491,6 +524,10 @@ impl RemoteLink {
 
     /// Stops the connect in progress, or hangs up.
     pub(crate) fn disconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+            self.cancelled = Some(self.attempt);
+        }
         self.attempt += 1;
         self.note("disconnected");
         self.disconnected(cx);
@@ -511,6 +548,15 @@ impl RemoteLink {
         self.is_connected()
             .then(|| self.pending.ready_host())
             .flatten()
+    }
+}
+
+impl Drop for RemoteLink {
+    /// A connect still going stops with the link.
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
     }
 }
 
@@ -1069,15 +1115,16 @@ fn ssh_dial(dial: Dial) -> Result<Connection, Failed> {
         .cache_dir()
         .map_or_else(std::env::temp_dir, Path::to_path_buf);
     let on_state = dial.on_state.clone();
-    let release = Download::new(BUILD, cache).release(move |_, fetching| {
-        let percent = match fetching {
-            fe_remote_client::Fetching::Downloading { received, total } => {
-                percent(*received, *total)
-            }
-            fe_remote_client::Fetching::Verifying => None,
-        };
-        on_state(PillState::Installing { percent });
-    });
+    let release =
+        Download::new(BUILD, cache).release_until(dial.cancel.clone(), move |_, fetching| {
+            let percent = match fetching {
+                fe_remote_client::Fetching::Downloading { received, total } => {
+                    percent(*received, *total)
+                }
+                fe_remote_client::Fetching::Verifying => None,
+            };
+            on_state(PillState::Installing { percent });
+        });
     let on_state = dial.on_state.clone();
     let connector = Connector {
         transport: Arc::new(ssh),
@@ -1097,7 +1144,7 @@ fn ssh_dial(dial: Dial) -> Result<Connection, Failed> {
             answer: Arc::new(|_, _| None),
         }),
     };
-    connector.connect(move |state| {
+    connector.connect_until(&dial.cancel, move |state| {
         if let Some(state) = pill_state_of(state) {
             on_state(state);
         }

@@ -45,7 +45,7 @@ mod update_signature;
 
 pub use bootstrap::{Asset, Probe};
 pub use connect::{
-    Answer, ConnectError, Connection, Connector, Failed, SignIn, State, server_build,
+    Answer, Cancel, ConnectError, Connection, Connector, Failed, SignIn, State, server_build,
 };
 pub use fetch::{
     CACHE_DIR, Download, DownloadError, FetchError, Fetching, GRANTED_HOSTS, PUBLIC_KEY, RELEASES,
@@ -59,4 +59,4 @@ pub use remote::{
 pub use source::{Archive, DevServer, Payload, Release, ServerSource, is_dev_build, pack};
 #[cfg(unix)]
 pub use ssh::{OPTIONS, SshTransport, remote_word};
-pub use transport::{Link, RemoteTransport};
+pub use transport::{Cut, Link, RemoteTransport};

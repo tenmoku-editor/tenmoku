@@ -18,15 +18,17 @@
 //! [`ServerSource::for_build`]: crate::ServerSource::for_build
 
 use crate::bootstrap::{Asset, safe_name};
-use crate::connect::ConnectError;
+use crate::connect::{Cancel, ConnectError};
 use crate::source::{Archive, Release};
 use crate::update_signature::PublicKey;
+use fe_host::{FsHost as _, LocalFs, WriteError, WriteExpect};
 use fe_net::{Client, GrammarFetchError, grammar_fetch::fetch_bounded, sha256_hex};
+use futures::future::{Either, select};
 use kiln_command::{Capability, Grants};
-use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Where the releases are: `<RELEASES>/v<version>/<file>`.
 pub const RELEASES: &str = "https://github.com/tenmoku-editor/tenmoku/releases/download";
@@ -86,6 +88,9 @@ pub enum FetchError {
         dir: PathBuf,
         error: io::Error,
     },
+    /// Its [`Cancel`] was cancelled. Nothing was cached.
+    #[error("Cancelled the download of tenmoku-server {version}.")]
+    Cancelled { version: String },
 }
 
 /// Why a download failed before anything could be verified.
@@ -153,9 +158,6 @@ pub struct Download {
     pub public_key: Option<String>,
 }
 
-/// Names each cache write's temp file apart from another's in this process.
-static WRITES: AtomicU64 = AtomicU64::new(0);
-
 impl Download {
     /// The release download for `build`, caching in `cache`.
     pub fn new(build: &str, cache: PathBuf) -> Download {
@@ -217,6 +219,18 @@ impl Download {
         asset: Asset,
         on_fetching: &dyn Fn(&Fetching),
     ) -> Result<PathBuf, FetchError> {
+        self.archive_until(asset, &Cancel::new(), on_fetching)
+    }
+
+    /// [`Download::archive`], until `cancel` is cancelled: then the request
+    /// in progress is dropped, closing its connection, and it fails with
+    /// [`FetchError::Cancelled`], having cached nothing.
+    pub fn archive_until(
+        &self,
+        asset: Asset,
+        cancel: &Cancel,
+        on_fetching: &dyn Fn(&Fetching),
+    ) -> Result<PathBuf, FetchError> {
         let failed = |error| FetchError::Download {
             version: self.version().to_owned(),
             error,
@@ -236,9 +250,18 @@ impl Download {
 
         let name = self.archive_name(asset);
         let sums_name = self.sums_name();
+        let cancelled = || FetchError::Cancelled {
+            version: self.version().to_owned(),
+        };
         let get = |file: &str, max_bytes| {
-            futures::executor::block_on(fetch_bounded(&self.client, &self.url(file), max_bytes))
-                .map_err(|error| failed(DownloadError::Fetch(error)))
+            let url = self.url(file);
+            let fetch = pin!(fetch_bounded(&self.client, &url, max_bytes));
+            match futures::executor::block_on(select(fetch, pin!(cancel.cancelled()))) {
+                Either::Left((fetched, _)) => {
+                    fetched.map_err(|error| failed(DownloadError::Fetch(error)))
+                }
+                Either::Right(_) => Err(cancelled()),
+            }
         };
         on_fetching(&Fetching::Downloading {
             received: 0,
@@ -269,11 +292,25 @@ impl Download {
             }));
         }
 
-        write_atomically(&cached, &bytes).map_err(|error| FetchError::Cache {
-            version: self.version().to_owned(),
-            dir: cached.parent().unwrap_or(&cached).to_owned(),
-            error,
-        })?;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        // Never a partial archive at the name: LocalFs writes a new file
+        // beside it, created exclusively, and renames it over.
+        let dir = cached.parent().unwrap_or(&cached);
+        std::fs::create_dir_all(dir)
+            .and_then(
+                |()| match LocalFs.write_atomic(&cached, &bytes, WriteExpect::Overwrite) {
+                    Ok(_) => Ok(()),
+                    Err(WriteError::Io(error)) => Err(error),
+                    Err(conflict) => Err(io::Error::other(conflict)),
+                },
+            )
+            .map_err(|error| FetchError::Cache {
+                version: self.version().to_owned(),
+                dir: dir.to_owned(),
+                error,
+            })?;
         Ok(cached)
     }
 
@@ -286,8 +323,18 @@ impl Download {
         self,
         on_fetching: impl Fn(Asset, &Fetching) + Send + Sync + 'static,
     ) -> Release {
+        self.release_until(Cancel::new(), on_fetching)
+    }
+
+    /// [`Download::release`], each download stopping once `cancel` is
+    /// cancelled: the connect's own, so the connect's cancel stops it.
+    pub fn release_until(
+        self,
+        cancel: Cancel,
+        on_fetching: impl Fn(Asset, &Fetching) + Send + Sync + 'static,
+    ) -> Release {
         Arc::new(move |asset| {
-            self.archive(asset, &|fetching| on_fetching(asset, fetching))
+            self.archive_until(asset, &cancel, &|fetching| on_fetching(asset, fetching))
                 .map(Archive::Path)
                 .map_err(io::Error::other)
         })
@@ -303,28 +350,6 @@ fn sum_for(sums: &str, file: &str) -> Option<String> {
         let valid = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
         (valid && name == file).then(|| hash.to_ascii_lowercase())
     })
-}
-
-/// `bytes` at `path`, by a rename from a temp file beside it, so the name
-/// is never a partial archive.
-fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path.parent().ok_or_else(|| io::Error::other("no folder"))?;
-    std::fs::create_dir_all(dir)?;
-    let temp = dir.join(format!(
-        ".partial-{}-{}",
-        std::process::id(),
-        WRITES.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = (|| {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    written
 }
 
 #[cfg(test)]
