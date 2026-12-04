@@ -24,6 +24,12 @@ from upstream.
 
 `src/lib.rs`:
 
+- `Message::read` caps what a peer can make it allocate: a `Content-Length`
+  over 64 MiB (`MAX_MESSAGE`) is `Error::Protocol` before the body buffer is
+  allocated, and a header line over 8 KiB (`MAX_HEADER_LINE`) is
+  `Error::Protocol`, read with a bounded `take(..).read_line`. The error text
+  names the size. Tests are in `src/frame_cap_tests.rs`, since `Message::read`
+  is private.
 - `impl_socket_wrapper!` gives `ServerSocket` and `ClientSocket` two methods:
   - `request_raw(method: String, params: serde_json::Value) -> Result<serde_json::Value>`
     (async), which sends a request with that method and returns its reply's

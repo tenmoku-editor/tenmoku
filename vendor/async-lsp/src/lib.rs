@@ -414,13 +414,28 @@ impl ResponseError {
 
 impl Message {
     const CONTENT_LENGTH: &'static str = "Content-Length";
+    // fastedit patch: caps on what a peer may make the reader allocate.
+    const MAX_MESSAGE: usize = 64 << 20;
+    const MAX_HEADER_LINE: usize = 8 << 10;
+    // fastedit patch end
 
     async fn read(mut reader: impl AsyncBufRead + Unpin) -> Result<Self> {
         let mut line = String::new();
         let mut content_len = None;
         loop {
             line.clear();
-            reader.read_line(&mut line).await?;
+            // fastedit patch: a bounded read, so a peer cannot grow `line` without end.
+            let n = (&mut reader)
+                .take(Self::MAX_HEADER_LINE as u64 + 1)
+                .read_line(&mut line)
+                .await?;
+            if n > Self::MAX_HEADER_LINE {
+                return Err(Error::Protocol(format!(
+                    "Header line over {} bytes",
+                    Self::MAX_HEADER_LINE
+                )));
+            }
+            // fastedit patch end
             if line.is_empty() {
                 return Err(Error::Eof);
             }
@@ -437,6 +452,14 @@ impl Message {
                 let value = value
                     .parse::<usize>()
                     .map_err(|_| Error::Protocol(format!("Invalid content-length: {value}")))?;
+                // fastedit patch: refuse before allocating the body.
+                if value > Self::MAX_MESSAGE {
+                    return Err(Error::Protocol(format!(
+                        "Content-Length {value} is over the {} byte limit",
+                        Self::MAX_MESSAGE
+                    )));
+                }
+                // fastedit patch end
                 content_len = Some(value);
             }
         }
@@ -922,6 +945,10 @@ impl AnyEvent {
         }
     }
 }
+
+// fastedit patch: tests for the frame caps.
+#[cfg(test)]
+mod frame_cap_tests;
 
 #[cfg(test)]
 mod tests {
