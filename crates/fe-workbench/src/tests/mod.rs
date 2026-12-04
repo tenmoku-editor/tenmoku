@@ -326,6 +326,7 @@ mod whats_new;
 mod whats_new_preview;
 mod window_frame;
 mod window_restore;
+mod workspace_edit_outside_root;
 mod workspace_focus_split;
 
 use std::{cell::Cell, path::Path, rc::Rc};

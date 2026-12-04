@@ -57,7 +57,7 @@ fn in_test_trash(path: &Path, ino: u64) -> bool {
 #[gpui::test]
 #[cfg(unix)]
 fn renames_creates_and_deletes_apply_in_order(cx: &mut gpui::TestAppContext) {
-    let (mut s, _) = setup(cx);
+    let (mut s, server) = setup(cx);
     fs::write(s.path("src/a.rs"), "pub fn a() {}\n").unwrap();
     fs::write(s.path("src/d.rs"), "pub fn d() {}\n").unwrap();
     let d = fs::metadata(s.path("src/d.rs")).unwrap().ino();
@@ -74,8 +74,7 @@ fn renames_creates_and_deletes_apply_in_order(cx: &mut gpui::TestAppContext) {
         s.edit_of("src/c.rs", vec![edit((0, 0), (0, 0), "pub fn c() {}\n")]),
         { "kind": "delete", "uri": s.uri("src/d.rs") },
     ]);
-    let answer = s.push_changes(changes);
-    assert_eq!(answer, json!({ "applied": true }));
+    s.apply_changes(server, changes).unwrap();
 
     // a.rs's editor followed it to b.rs, and took the edit there.
     let shown = a.read_with(&s.cx, |view, _| view.model().path().map(Path::to_owned));
@@ -91,7 +90,7 @@ fn renames_creates_and_deletes_apply_in_order(cx: &mut gpui::TestAppContext) {
 
 #[gpui::test]
 fn a_failing_operation_aborts_the_rest(cx: &mut gpui::TestAppContext) {
-    let (mut s, _) = setup(cx);
+    let (mut s, server) = setup(cx);
     let lib = s.bytes("src/lib.rs");
     let other = s.bytes("src/other.rs");
 
@@ -100,17 +99,16 @@ fn a_failing_operation_aborts_the_rest(cx: &mut gpui::TestAppContext) {
         { "kind": "create", "uri": s.uri("src/other.rs") },
         s.edit_of("src/lib.rs", vec![edit((0, 7), (0, 8), "renamed")]),
     ]);
-    let answer = s.push_changes(changes);
-    assert_eq!(answer["applied"], json!(false), "{answer}");
-    let reason = answer["failureReason"].as_str().unwrap();
-    assert!(reason.contains("other.rs already exists"), "{answer}");
+    let reason = s.apply_changes(server, changes).unwrap_err();
+    assert!(reason.contains("other.rs already exists"), "{reason}");
     assert_eq!(s.bytes("src/other.rs"), other);
     assert_eq!(s.bytes("src/lib.rs"), lib);
 }
 
 impl Lsp {
     /// `changes`, a `documentChanges` array, decoded against what `server`
-    /// has open, then applied.
+    /// has open, then applied as the user's: a rename or a picked code
+    /// action. (A pushed edit with operations and closed targets is refused.)
     fn apply_changes(
         &mut self,
         server: fe_lsp::ServerId,
@@ -120,7 +118,10 @@ impl Lsp {
         let decoded = (self.workbench)
             .read_with(&self.cx, |w, _| w.lsp_decode_edit(server, edit))
             .expect("decoded");
-        self.apply(decoded)
+        let workbench = self.workbench.clone();
+        let applied = workbench.update(&mut self.cx, |w, cx| w.apply_user_file_edits(decoded, cx));
+        self.draw();
+        applied
     }
 }
 
@@ -203,7 +204,7 @@ fn a_rename_onto_an_open_file_is_refused(cx: &mut gpui::TestAppContext) {
 /// edits after it go to its buffer.
 #[gpui::test]
 fn an_operation_skipped_for_an_open_file_keeps_its_buffer(cx: &mut gpui::TestAppContext) {
-    let (mut s, _) = setup(cx);
+    let (mut s, server) = setup(cx);
     let main = s.editor();
     fs::write(s.path("src/p.rs"), "pub fn p() {}\n").unwrap();
     let changes = json!([
@@ -213,7 +214,7 @@ fn an_operation_skipped_for_an_open_file_keeps_its_buffer(cx: &mut gpui::TestApp
           "options": { "ignoreIfExists": true } },
         s.edit_of("src/main.rs", vec![edit((1, 4), (1, 5), "g")]),
     ]);
-    assert_eq!(s.push_changes(changes), json!({ "applied": true }));
+    s.apply_changes(server, changes).unwrap();
     assert_eq!(s.text(&main), "fn start() {\n    g();\n}\n");
     assert_eq!(s.bytes("src/main.rs"), b"fn main() {\n    f();\n}\n");
     assert!(s.path("src/p.rs").is_file());
@@ -448,7 +449,7 @@ fn another_windows_editor_follows_and_takes_the_edits(cx: &mut gpui::TestAppCont
 /// edits, and the target's go to its file.
 #[gpui::test]
 fn a_skippable_rename_goes_either_way(cx: &mut gpui::TestAppContext) {
-    let (mut s, _) = setup(cx);
+    let (mut s, server) = setup(cx);
     fs::write(s.path("src/a.rs"), "pub fn a() {}\n").unwrap();
     fs::write(s.path("src/t.rs"), "pub fn t() {}\n").unwrap();
     s.open("src/a.rs");
@@ -467,7 +468,7 @@ fn a_skippable_rename_goes_either_way(cx: &mut gpui::TestAppContext) {
         s.edit_of("src/a.rs", vec![edit((0, 0), (0, 0), "// kept\n")]),
         s.edit_of("src/t.rs", vec![edit((0, 7), (0, 8), "u")]),
     ]);
-    assert_eq!(s.push_changes(changes), json!({ "applied": true }));
+    s.apply_changes(server, changes).unwrap();
     let shown = a.read_with(&s.cx, |view, _| view.model().path().map(Path::to_owned));
     assert_eq!(shown, Some(s.path("src/a.rs")));
     assert_eq!(s.text(&a), "// kept\npub fn a() {}\n");
@@ -479,7 +480,7 @@ fn a_skippable_rename_goes_either_way(cx: &mut gpui::TestAppContext) {
         rename(&s, "src/b.rs"),
         s.edit_of("src/b.rs", vec![edit((1, 7), (1, 8), "b")]),
     ]);
-    assert_eq!(s.push_changes(changes), json!({ "applied": true }));
+    s.apply_changes(server, changes).unwrap();
     let shown = a.read_with(&s.cx, |view, _| view.model().path().map(Path::to_owned));
     assert_eq!(shown, Some(s.path("src/b.rs")));
     assert_eq!(s.text(&a), "// kept\npub fn b() {}\n");
@@ -490,7 +491,7 @@ fn a_skippable_rename_goes_either_way(cx: &mut gpui::TestAppContext) {
 /// each one's own outcome, so it lands in the buffer the first moved.
 #[gpui::test]
 fn a_repeated_skippable_rename_resolves_each_occurrence(cx: &mut gpui::TestAppContext) {
-    let (mut s, _) = setup(cx);
+    let (mut s, server) = setup(cx);
     fs::write(s.path("src/a.rs"), "pub fn a() {}\n").unwrap();
     s.open("src/a.rs");
     (s.fake)
@@ -507,7 +508,7 @@ fn a_repeated_skippable_rename_resolves_each_occurrence(cx: &mut gpui::TestAppCo
         rename(&s),
         s.edit_of("src/b.rs", vec![edit((0, 7), (0, 8), "b")]),
     ]);
-    assert_eq!(s.push_changes(changes), json!({ "applied": true }));
+    s.apply_changes(server, changes).unwrap();
     let shown = a.read_with(&s.cx, |view, _| view.model().path().map(Path::to_owned));
     assert_eq!(shown, Some(s.path("src/b.rs")));
     assert_eq!(s.text(&a), "pub fn b() {}\n");
@@ -531,4 +532,24 @@ fn a_create_over_a_file_keeps_its_permissions(cx: &mut gpui::TestAppContext) {
     assert_eq!(s.bytes("src/tool.sh"), b"#!/bin/bash\n");
     let mode = fs::metadata(&tool).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o750);
+}
+
+#[gpui::test]
+fn a_pushed_edit_to_a_closed_file_outside_the_root_makes_no_earlier_operation(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (mut s, _) = setup(cx);
+    let folder = tempfile::tempdir().unwrap();
+    let out = folder.path().join("out.txt");
+    fs::write(&out, "a\n").unwrap();
+    let uri = lsp_types::Url::from_file_path(&out).unwrap();
+
+    let changes = json!([
+        { "kind": "create", "uri": s.uri("src/c.rs") },
+        { "textDocument": { "uri": uri, "version": null }, "edits": [edit((0, 0), (0, 1), "b")] },
+    ]);
+    let answer = s.push_changes(changes);
+    assert_eq!(answer["applied"], json!(false));
+    assert!(!s.path("src/c.rs").exists());
+    assert_eq!(fs::read_to_string(&out).unwrap(), "a\n");
 }

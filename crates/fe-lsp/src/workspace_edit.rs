@@ -145,6 +145,19 @@ impl FileEdits {
             ..self
         }
     }
+
+    /// `target`'s entry for `path` with `operation`, whatever it is: for
+    /// tests outside the crate that build a decoded edit by hand, a
+    /// [`Depends`](EditTarget::Depends) graph say, without a server.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn entry(path: PathBuf, target: EditTarget, operation: Option<OperationId>) -> Self {
+        Self {
+            path,
+            target,
+            operation,
+            plugin: None,
+        }
+    }
 }
 
 /// The identity of one file operation in a decoded workspace edit, which
@@ -153,6 +166,13 @@ impl FileEdits {
 pub struct OperationId(u64);
 
 impl OperationId {
+    /// A fresh identity, for tests outside the crate that build the
+    /// operations of a decoded edit by hand.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fresh() -> Self {
+        Self::mint()
+    }
+
     fn mint() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))

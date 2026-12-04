@@ -142,6 +142,63 @@ enum Made {
     Nothing,
 }
 
+/// Whether `path` is outside `root`: its nearest existing ancestor (itself
+/// if it exists), canonicalized as the host does the root (`dunce`, no
+/// verbatim prefix on Windows), isn't under it.
+fn outside_root(path: &Path, root: Option<&Path>) -> bool {
+    let Some(full) = path
+        .ancestors()
+        .find_map(|dir| dunce::canonicalize(dir).ok())
+    else {
+        return false;
+    };
+    !root.is_some_and(|root| full.starts_with(root))
+}
+
+/// The first file of `edits` that makes a pushed workspace edit refused
+/// whole, before any operation runs: with a resource operation in it, any
+/// text edit to a file that isn't an open buffer; without, a closed one
+/// outside `root`.
+fn refused_edit<'a>(edits: &'a [FileEdits], root: Option<&Path>) -> Option<&'a Path> {
+    let operations = edits.iter().any(|file| {
+        matches!(
+            file.target,
+            EditTarget::Create { .. } | EditTarget::Rename { .. } | EditTarget::Delete { .. }
+        )
+    });
+    let mut visited = HashSet::new();
+    edits.iter().find_map(|file| {
+        let mut pending = vec![&file.target];
+        while let Some(target) = pending.pop() {
+            match target {
+                EditTarget::Closed { .. } => {
+                    if operations || outside_root(&file.path, root) {
+                        return Some(file.path.as_path());
+                    }
+                }
+                EditTarget::Depends { made, skipped, .. } => {
+                    for branch in [made, skipped] {
+                        if let Ok(target) = &**branch
+                            && visited.insert((Arc::as_ptr(branch) as usize, file.path.as_path()))
+                        {
+                            pending.push(target);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+fn outside_message(path: &Path) -> String {
+    String::from(tr!(
+        "workbench-workbench-edit-outside",
+        path = path.display().to_string()
+    ))
+}
+
 impl Workbench {
     /// Applies `edits`, a language server's workspace edit, in order: see
     /// the [module](self). Each run of text edits is checked before any of
@@ -172,6 +229,9 @@ impl Workbench {
         by_user: bool,
         cx: &mut Context<Self>,
     ) -> Result<AppliedEdits, String> {
+        if !by_user {
+            self.refuse_outside_root(&edits)?;
+        }
         let mut applied = AppliedEdits { files: 0, edits: 0 };
         let mut edited = HashMap::new();
         let others = Self::other_workbenches(cx);
@@ -215,6 +275,24 @@ impl Workbench {
         Ok(applied)
     }
 
+    /// The project's canonical root, if it has one.
+    fn canonical_root(&self) -> Option<PathBuf> {
+        let host = self.hosts.fs.clone();
+        self.root().and_then(|root| host.canonicalize(root).ok())
+    }
+
+    /// Refuses the whole of `edits`, a pushed workspace edit, if it edits
+    /// a closed file outside the project's canonical root, as its file
+    /// operations are, before any of it changes ([`refused_edit`]); so is
+    /// one that also makes file operations and edits a file that isn't an
+    /// open buffer. Each run is checked again as it applies.
+    fn refuse_outside_root(&self, edits: &[FileEdits]) -> Result<(), String> {
+        match refused_edit(edits, self.canonical_root().as_deref()) {
+            Some(path) => Err(outside_message(path)),
+            None => Ok(()),
+        }
+    }
+
     /// Applies `run`, text edits between two operations, once each is
     /// checked, counting them in `applied`; `edited` has the buffers
     /// earlier runs changed, and gets this one's. With `by_user`, notes
@@ -234,7 +312,14 @@ impl Workbench {
             .collect();
         let mut targets = HashSet::new();
         let (mut open, mut closed) = (Vec::new(), Vec::new());
+        let root = self.canonical_root();
         for (path, target) in run {
+            if !by_user
+                && matches!(target, EditTarget::Closed { .. })
+                && outside_root(&path, root.as_deref())
+            {
+                return Err(outside_message(&path));
+            }
             applied.files += 1;
             applied.edits += match &target {
                 EditTarget::Open { edits, .. } => edits.len(),
@@ -877,3 +962,57 @@ pub(crate) mod refactor_preview;
 #[cfg(test)]
 #[path = "workspace_edit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod refusal_tests {
+    //! Which pushed edits are refused whole, with the entries of a decoded
+    //! edit built by hand: no server, no window.
+
+    use fe_lsp::PositionEncoding;
+
+    use super::*;
+
+    fn closed(path: &Path) -> FileEdits {
+        FileEdits::closed(path.to_path_buf(), Vec::new(), PositionEncoding::Utf8)
+    }
+
+    #[test]
+    fn an_operation_with_an_edit_to_a_closed_file_is_refused_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+        fs::write(&a, "a\n").unwrap();
+        let delete = EditTarget::Delete {
+            recursive: false,
+            ignore_if_not_exists: true,
+        };
+        let operation = FileEdits::entry(b, delete, Some(OperationId::fresh()));
+        // Even a closed file inside the root: with an operation, no closed
+        // text edit goes.
+        let edits = [operation, closed(&a)];
+        assert_eq!(refused_edit(&edits, Some(&root)), Some(a.as_path()));
+        assert_eq!(refused_edit(&edits[1..], Some(&root)), None);
+    }
+
+    #[test]
+    fn a_closed_target_outside_the_root_is_refused_by_its_nearest_existing_ancestor() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = dunce::canonicalize(root.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let inside = root_path.join("in.txt");
+        fs::write(&inside, "a\n").unwrap();
+        let out = outside.path().join("out.txt");
+        fs::write(&out, "a\n").unwrap();
+        let missing = outside.path().join("new/dir/f.txt");
+
+        assert_eq!(refused_edit(&[closed(&inside)], Some(&root_path)), None);
+        assert_eq!(
+            refused_edit(&[closed(&inside), closed(&out)], Some(&root_path)),
+            Some(out.as_path())
+        );
+        assert_eq!(
+            refused_edit(&[closed(&missing)], Some(&root_path)),
+            Some(missing.as_path())
+        );
+    }
+}

@@ -1317,7 +1317,9 @@ pub(super) fn apply_edits(edits: Vec<FileEdits>, window: &Window, cx: &mut gpui:
     let Some(workbench) = window.root::<Workbench>().flatten() else {
         return;
     };
-    let applied = workbench.update(cx, |workbench, cx| workbench.apply_file_edits(edits, cx));
+    let applied = workbench.update(cx, |workbench, cx| {
+        workbench.apply_user_file_edits(edits, cx)
+    });
     if let Err(error) = applied {
         log::warn!("the rename's edits weren't made: {error}");
     }
