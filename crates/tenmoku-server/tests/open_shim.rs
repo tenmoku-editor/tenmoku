@@ -81,6 +81,9 @@ fn sh(client: &Mux, script: &str, cwd: &Path, env: &[(&str, &str)]) -> Stream {
         panic!("the pty didn't open");
     };
     let opened: Opened = reply.decode(&body).unwrap();
+    // Dropping the request before its `End` cancels it, and the server then
+    // hangs the shell up before it can send `Exited`.
+    assert_eq!(reply.recv(), Some(Event::End(Status::Ok)));
     client.stream(opened.chan).unwrap()
 }
 
