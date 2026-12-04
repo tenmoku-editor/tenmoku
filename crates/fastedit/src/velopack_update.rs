@@ -306,6 +306,8 @@ pub(crate) enum Refusal {
         "{file} is not in the last verified feed (by name, SHA-256 and size), so it was not downloaded"
     )]
     NotInVerifiedFeed { file: String },
+    #[error("the packages directory {dir} is {why}, so nothing was downloaded")]
+    PackagesDirNotPrivate { dir: String, why: String },
     #[error(
         "the package {file} does not match the signed feed's size and SHA-256, so it was deleted"
     )]
@@ -455,6 +457,33 @@ pub(crate) struct Install {
 }
 
 impl Install {
+    /// Makes the packages directory one only this user can write, before a
+    /// download: the AppImage's is under the user's cache, and another user's
+    /// directory there is refused (on macOS too, where the path is unchanged and only
+    /// its mode and trust are). The config then names the directory by its
+    /// resolved path, so a link in the cache's path swapped afterwards
+    /// changes neither the download nor the apply. Windows keeps
+    /// velopack's. Call before `manager`, which copies the config.
+    pub(crate) fn prepare_packages_dir(&mut self) -> Result<(), Error> {
+        #[cfg(unix)]
+        if matches!(self.os, Os::Linux | Os::Mac) {
+            // SAFETY: getuid has no preconditions and cannot fail.
+            let uid = unsafe { libc::getuid() };
+            // The cache is `packages`' parent's parent's parent: <cache>/velopack/<id>/packages,
+            // `~/Library/Caches/velopack/<id>/packages` on macOS, where it stays.
+            let packages = &self.config.PackagesDir;
+            // Only a layout of that shape: a config built by hand for a test isn't.
+            let shaped = packages
+                .ancestors()
+                .nth(2)
+                .is_some_and(|dir| dir.ends_with("velopack"));
+            if let Some(cache) = packages.ancestors().nth(3).filter(|_| shaped) {
+                self.config.PackagesDir = ensure_private_dir(packages, cache, uid)?;
+            }
+        }
+        Ok(())
+    }
+
     fn locate() -> Option<Install> {
         let os = Os::current();
         let exe = std::env::current_exe().ok()?;
@@ -488,7 +517,7 @@ impl Install {
         let config = match os {
             Os::Mac => mac_layout(exe, home?)?,
             Os::Windows => windows_layout(exe)?,
-            Os::Linux => appimage_layout(exe, appimage?)?,
+            Os::Linux => appimage_layout(exe, appimage?, home)?,
             Os::Other => return None,
         };
         Some(Install {
@@ -610,9 +639,15 @@ fn windows_layout(exe: &Path) -> Option<VelopackLocatorConfig> {
 
 /// `<mount>/usr/bin/<exe>`, with UpdateNix and sq.version beside it, and the
 /// AppImage file itself at `appimage` (`$APPIMAGE`), which UpdateNix replaces;
-/// packages in `/var/tmp/velopack/<id>/packages`, as velopack's own locator
-/// keeps them.
-fn appimage_layout(exe: &Path, appimage: &Path) -> Option<VelopackLocatorConfig> {
+/// packages in `$XDG_CACHE_HOME/velopack/<id>/packages` (else
+/// `<home>/.cache/...`), not velopack's world-writable `/var/tmp/velopack`,
+/// where another local user could swap a verified package before it applies.
+/// With neither, the AppImage isn't located.
+fn appimage_layout(
+    exe: &Path,
+    appimage: &Path,
+    home: Option<&Path>,
+) -> Option<VelopackLocatorConfig> {
     let bin = exe.parent().filter(|dir| dir.ends_with("usr/bin"))?;
     let update = bin.join("UpdateNix");
     let manifest = bin.join("sq.version");
@@ -620,14 +655,95 @@ fn appimage_layout(exe: &Path, appimage: &Path) -> Option<VelopackLocatorConfig>
         return None;
     }
     let id = manifest_id(&manifest)?;
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| home.map(|home| home.join(".cache")))?;
     Some(VelopackLocatorConfig {
         RootAppDir: appimage.to_owned(),
         UpdateExePath: update,
-        PackagesDir: Path::new("/var/tmp/velopack").join(id).join("packages"),
+        PackagesDir: cache.join("velopack").join(id).join("packages"),
         ManifestPath: manifest,
         CurrentBinaryDir: bin.to_owned(),
         IsPortable: true,
     })
+}
+
+/// `dir` and its missing parents created 0700, then made trustworthy, and
+/// `dir` returned by its resolved path:
+///
+/// - `base` (the user's cache) is resolved, and it and each of its ancestors
+///   must be owned by `uid` or root and not writable by group or other, unless
+///   sticky (as `/tmp` is): else another user could rename what's below it.
+/// - Each directory from `base` (exclusive) down to `dir` must be a real
+///   directory (a link isn't followed) owned by `uid`. The topmost one with
+///   any group or other access (not 0700) is renamed aside, before anything changes its mode,
+///   and replaced by a fresh private one, since another user could have
+///   planted what's in it. A rename that fails, or a run cut short before it,
+///   leaves the directory as it was, so the next run finds it untrusted again.
+#[cfg(unix)]
+pub(crate) fn ensure_private_dir(dir: &Path, base: &Path, uid: u32) -> Result<PathBuf, Error> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let refuse = |at: &Path, why: String| {
+        Error::from(Refusal::PackagesDirNotPrivate {
+            dir: at.display().to_string(),
+            why,
+        })
+    };
+    let below = dir.strip_prefix(base).unwrap_or(dir);
+    kiln::core::platform::create_private_dir(base)?;
+    let base = std::fs::canonicalize(base)?;
+    for ancestor in base.ancestors() {
+        let meta = std::fs::metadata(ancestor)?;
+        if meta.uid() != uid && meta.uid() != 0 {
+            return Err(refuse(
+                ancestor,
+                format!("owned by user {}, not {uid}", meta.uid()),
+            ));
+        }
+        if meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0 {
+            return Err(refuse(ancestor, "writable by other users".into()));
+        }
+    }
+    let dir = base.join(below);
+    kiln::core::platform::create_private_dir(&dir)?;
+    let mut untrusted = None;
+    let mut at = base;
+    for part in below.components() {
+        at.push(part);
+        // symlink_metadata: a link planted in place of the directory isn't followed.
+        let meta = std::fs::symlink_metadata(&at)?;
+        if !meta.is_dir() {
+            return Err(refuse(&at, "not a directory".into()));
+        }
+        if meta.uid() != uid {
+            return Err(refuse(
+                &at,
+                format!("owned by user {}, not {uid}", meta.uid()),
+            ));
+        }
+        // Any group or other access, not only write: a package made under umask
+        // 0002 is 0664, which a group member could write through a 0755 directory.
+        if meta.mode() & 0o077 != 0 {
+            untrusted.get_or_insert_with(|| at.clone());
+        }
+    }
+    if let Some(old) = untrusted {
+        let mut name = old.file_name().unwrap_or_default().to_owned();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.subsec_nanos());
+        name.push(format!(".untrusted-{}-{nanos}", std::process::id()));
+        let aside = old.with_file_name(name);
+        std::fs::rename(&old, &aside)
+            .map_err(|error| refuse(&old, format!("writable by other users ({error})")))?;
+        kiln::core::platform::create_private_dir(&dir)?;
+        // Best effort: what's planted and can't be removed stays out of the way,
+        // in a directory only this user can enter.
+        std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o700)).ok();
+        std::fs::remove_dir_all(&aside).ok();
+    }
+    Ok(dir)
 }
 
 /// The baked preview feed, if it is an https URL or an absolute path.
@@ -724,7 +840,32 @@ pub(crate) fn download_checked(
 /// match is deleted, so nothing applies it.
 pub(crate) fn check_package(packages: &Path, target: &VelopackAsset) -> Result<(), Error> {
     let path = packages.join(velopack::misc::get_safe_filename(&target.FileName));
-    let size = path.metadata()?.len();
+    // A link (planted before the directory was ours) isn't followed.
+    let meta = std::fs::symlink_metadata(&path)?;
+    if !meta.is_file() {
+        std::fs::remove_file(&path).ok();
+        return Err(Refusal::PackageMismatch {
+            file: target.FileName.clone(),
+        }
+        .into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        // Not another user's file, nor one with a second name they could write through. Its
+        // mode is no matter: velopack creates it by the umask (0664 under 0002), in a
+        // directory only this user can enter.
+        if meta.uid() != uid || meta.nlink() != 1 {
+            std::fs::remove_file(&path).ok();
+            return Err(Refusal::PackageMismatch {
+                file: target.FileName.clone(),
+            }
+            .into());
+        }
+    }
+    let size = meta.len();
     let (_, sha256) = velopack::misc::calculate_sha1_sha256(&path)?;
     if size == target.Size
         && !target.SHA256.is_empty()
@@ -807,9 +948,14 @@ pub(crate) fn update_now(
         }
     };
     let Some(install) = install else { return 1 };
-    let (install, feed, why) = choose_feed(install, &feed, preview_feed(preview).as_ref(), channel);
+    let (mut install, feed, why) =
+        choose_feed(install, &feed, preview_feed(preview).as_ref(), channel);
     if let Some(why) = why {
         say(&format!("checking stable: {why}"));
+    }
+    if let Err(error) = install.prepare_packages_dir() {
+        say(&format!("error: {error}"));
+        return 1;
     }
     let install = &install;
     let manager = match install.manager(&feed, &key) {
@@ -896,7 +1042,9 @@ fn check_in_background(install: Install, feed: Feed, key: PublicKey, cx: &mut Ap
     }
     let checking = Checking;
     let work = cx.background_executor().spawn(async move {
+        let mut install = install;
         let outcome = (|| {
+            install.prepare_packages_dir()?;
             let manager = install.manager(&feed, &key)?;
             let say = |line: &str| log::info!(target: "fastedit", "Velopack: {line}");
             let packages = &install.config.PackagesDir;
@@ -932,4 +1080,274 @@ fn check_in_background(install: Install, feed: Feed, key: PublicKey, cx: &mut Ap
         }
     })
     .detach();
+}
+
+#[cfg(all(test, unix))]
+mod packages_dir_tests {
+    use std::{
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        path::Path,
+    };
+
+    use super::ensure_private_dir;
+
+    fn mode(path: &Path) -> u32 {
+        path.metadata().unwrap().permissions().mode() & 0o777
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_missing_packages_dir_is_created_0700() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let dir = root.path().join("velopack").join("Id").join("packages");
+        ensure_private_dir(&dir, root.path(), uid).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(dir.parent().unwrap()), 0o700);
+        assert_eq!(mode(dir.parent().unwrap().parent().unwrap()), 0o700);
+    }
+
+    #[test]
+    fn a_writable_packages_dir_of_the_users_is_set_0700_and_emptied() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let dir = root.path().join("velopack").join("Id").join("packages");
+        std::fs::create_dir_all(&dir).unwrap();
+        chmod(&dir, 0o777);
+        // A package link another user planted, and a folder.
+        std::os::unix::fs::symlink("/etc/hostname", dir.join("Id-2.0.0-full.nupkg")).unwrap();
+        std::fs::create_dir(dir.join("VelopackTemp")).unwrap();
+        ensure_private_dir(&dir, root.path(), uid).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        // Nothing planted is left beside it either, where one could be found again.
+        assert_eq!(std::fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_trusted_packages_dir_keeps_its_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let dir = root.path().join("velopack").join("Id").join("packages");
+        ensure_private_dir(&dir, root.path(), uid).unwrap();
+        std::fs::write(dir.join("a.nupkg"), b"x").unwrap();
+        ensure_private_dir(&dir, root.path(), uid).unwrap();
+        assert!(dir.join("a.nupkg").exists());
+    }
+
+    #[test]
+    fn a_writable_ancestor_of_the_users_is_set_0700() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let id = root.path().join("velopack").join("Id");
+        let dir = id.join("packages");
+        std::fs::create_dir_all(&dir).unwrap();
+        chmod(&id, 0o777);
+        std::fs::write(dir.join("a.nupkg"), b"x").unwrap();
+        ensure_private_dir(&dir, root.path(), uid).unwrap();
+        assert_eq!(mode(&id), 0o700);
+        // Whatever was reachable through it can't be trusted.
+        assert!(!dir.join("a.nupkg").exists());
+    }
+
+    #[test]
+    fn another_users_dir_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let dir = root.path().join("velopack").join("Id").join("packages");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The ownership check on a uid that isn't the owner's, the leaf and an ancestor.
+        let error = ensure_private_dir(&dir, root.path(), uid + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nothing was downloaded"), "{error}");
+        assert!(error.contains("owned by user"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_cleanup_leaves_nothing_to_accept_later() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let dir = root.path().join("velopack").join("Id").join("packages");
+        std::fs::create_dir_all(&dir).unwrap();
+        chmod(&dir, 0o777);
+        // A planted hard link, and a folder that can't be listed or removed.
+        std::fs::write(root.path().join("external"), b"x").unwrap();
+        std::fs::hard_link(
+            root.path().join("external"),
+            dir.join("Id-2.0.0-full.nupkg"),
+        )
+        .unwrap();
+        let stuck = dir.join("stuck");
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("x"), b"x").unwrap();
+        chmod(&stuck, 0o000);
+        ensure_private_dir(&dir, root.path(), uid).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        // Again, as after an interrupted run: still nothing.
+        ensure_private_dir(&dir, root.path(), uid).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        for entry in std::fs::read_dir(dir.parent().unwrap()).unwrap() {
+            let path = entry.unwrap().path();
+            if path != dir {
+                chmod(&path.join("stuck"), 0o700);
+            }
+        }
+    }
+
+    #[test]
+    fn a_writable_cache_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let cache = root.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        chmod(&cache, 0o777);
+        let dir = cache.join("velopack").join("Id").join("packages");
+        let error = ensure_private_dir(&dir, &cache, uid)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("writable by other users"), "{error}");
+        assert!(!cache.join("velopack").exists());
+    }
+
+    #[test]
+    fn a_cache_reached_through_a_link_is_judged_where_it_lands() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        chmod(&shared, 0o777);
+        let cache = root.path().join("cache");
+        std::os::unix::fs::symlink(&shared, &cache).unwrap();
+        let dir = cache.join("velopack").join("Id").join("packages");
+        assert!(ensure_private_dir(&dir, &cache, uid).is_err());
+    }
+
+    #[test]
+    fn a_rename_that_fails_leaves_the_dir_untrusted_for_the_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        if uid == 0 {
+            return; // root renames anywhere
+        }
+        let cache = root.path().join("cache");
+        let velopack = cache.join("velopack");
+        let dir = velopack.join("Id").join("packages");
+        std::fs::create_dir_all(&dir).unwrap();
+        chmod(&velopack, 0o777);
+        std::fs::write(dir.join("Id-2.0.0-full.nupkg"), b"planted").unwrap();
+        // The cache can't be renamed in: velopack can't move aside.
+        chmod(&cache, 0o500);
+        assert!(ensure_private_dir(&dir, &cache, uid).is_err());
+        // Nothing was changed to look trusted.
+        assert_eq!(mode(&velopack), 0o777);
+        assert!(dir.join("Id-2.0.0-full.nupkg").exists());
+        chmod(&cache, 0o700);
+        ensure_private_dir(&dir, &cache, uid).unwrap();
+        assert_eq!(mode(&velopack), 0o700);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_dir_is_returned_resolved_so_a_swapped_cache_link_changes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let real = std::fs::canonicalize(root.path()).unwrap().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let cache = root.path().join("cache");
+        std::os::unix::fs::symlink(&real, &cache).unwrap();
+        let dir = cache.join("velopack").join("Id").join("packages");
+        let resolved = ensure_private_dir(&dir, &cache, uid).unwrap();
+        assert_eq!(resolved, real.join("velopack").join("Id").join("packages"));
+        // Pointed elsewhere afterwards, the returned path still names the checked one.
+        std::fs::remove_file(&cache).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        assert!(resolved.is_dir());
+        assert!(!resolved.starts_with(&cache));
+    }
+
+    #[test]
+    fn a_package_made_under_umask_0002_passes_the_check() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("Id-2.0.0-full.nupkg");
+        std::fs::write(&file, b"package").unwrap();
+        chmod(&file, 0o664);
+        let (_, sha256) = velopack::misc::calculate_sha1_sha256(&file).unwrap();
+        let target = velopack::VelopackAsset {
+            FileName: "Id-2.0.0-full.nupkg".into(),
+            Size: 7,
+            SHA256: sha256,
+            ..Default::default()
+        };
+        super::check_package(root.path(), &target).unwrap();
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn a_readable_packages_dir_is_replaced_not_trusted() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let dir = root.path().join("velopack").join("Id").join("packages");
+        std::fs::create_dir_all(&dir).unwrap();
+        chmod(&dir, 0o755);
+        // Cached by an earlier run, where a group member could write it.
+        std::fs::write(dir.join("Id-2.0.0-full.nupkg"), b"x").unwrap();
+        chmod(&dir.join("Id-2.0.0-full.nupkg"), 0o664);
+        ensure_private_dir(&dir, root.path(), uid).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_mac_packages_dir_is_made_private_where_it_is() {
+        use super::{Install, Os};
+        let home = tempfile::tempdir().unwrap();
+        let exe = home.path().join("Tenmoku.app/Contents/MacOS/tenmoku");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"not run").unwrap();
+        std::fs::write(exe.parent().unwrap().join("UpdateMac"), b"not run").unwrap();
+        std::fs::write(
+            exe.parent().unwrap().join("sq.version"),
+            b"<?xml version=\"1.0\" encoding=\"utf-8\"?><package><metadata><id>TenmokuMac</id>\
+              <version>1.0.0</version></metadata></package>",
+        )
+        .unwrap();
+        let mut install = Install::locate_at(Os::Mac, "aarch64", &exe, None, Some(home.path()))
+            .expect("the mac install");
+        let packages = install.config.PackagesDir.clone();
+        assert!(packages.starts_with(home.path().join("Library/Caches/velopack")));
+        // An exposed one from an earlier run, with a package made under umask 0002.
+        std::fs::create_dir_all(&packages).unwrap();
+        chmod(&packages, 0o755);
+        std::fs::write(packages.join("TenmokuMac-2.0.0-full.nupkg"), b"x").unwrap();
+        chmod(&packages.join("TenmokuMac-2.0.0-full.nupkg"), 0o664);
+        install.prepare_packages_dir().unwrap();
+        assert_eq!(mode(&install.config.PackagesDir), 0o700);
+        assert_eq!(
+            std::fs::read_dir(&install.config.PackagesDir)
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_packages_dir_or_an_ancestor_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let real = root.path().join("real");
+        std::fs::create_dir_all(real.join("Id").join("packages")).unwrap();
+        let cache = root.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::os::unix::fs::symlink(&real, cache.join("velopack")).unwrap();
+        let dir = cache.join("velopack").join("Id").join("packages");
+        assert!(ensure_private_dir(&dir, &cache, uid).is_err());
+        let other = root.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&other, cache.join("packages")).unwrap();
+        assert!(ensure_private_dir(&cache.join("packages"), &cache, uid).is_err());
+    }
 }

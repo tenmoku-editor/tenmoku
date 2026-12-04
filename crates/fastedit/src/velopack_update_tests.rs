@@ -952,8 +952,9 @@ fn appimage_install_is_located_through_appimage() {
         .join("Tenmoku-1.0.0-linux-x86_64.AppImage");
     let exe = appimage_tree(&mount, &file, "linux-x86_64-stable");
     let bin = mount.join("usr").join("bin");
+    let home = dir.path().join("home");
     let locate = |arch: &str, exe: &Path, appimage: Option<&Path>| {
-        Install::locate_at(Os::Linux, arch, exe, appimage, None)
+        Install::locate_at(Os::Linux, arch, exe, appimage, Some(&home))
     };
 
     let install = locate("x86_64", &exe, Some(&file)).expect("the AppImage install");
@@ -961,11 +962,13 @@ fn appimage_install_is_located_through_appimage() {
     // UpdateNix replaces the AppImage file itself.
     assert_eq!(config.RootAppDir, file);
     assert_eq!(config.UpdateExePath, bin.join("UpdateNix"));
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| home.join(".cache"));
     assert_eq!(
         config.PackagesDir,
-        Path::new("/var/tmp/velopack")
-            .join(PACK_ID)
-            .join("packages")
+        cache.join("velopack").join(PACK_ID).join("packages")
     );
     assert_eq!(config.ManifestPath, bin.join("sq.version"));
     assert_eq!(config.CurrentBinaryDir, bin);
@@ -1102,7 +1105,13 @@ fn unsigned_feed_is_refused_on_every_platform() {
         ),
         (
             "linux x86_64",
-            Install::locate_at(Os::Linux, "x86_64", &linux, Some(&appimage), None),
+            Install::locate_at(
+                Os::Linux,
+                "x86_64",
+                &linux,
+                Some(&appimage),
+                Some(dir.path()),
+            ),
         ),
         (
             "macos",
@@ -1111,7 +1120,7 @@ fn unsigned_feed_is_refused_on_every_platform() {
     ];
     for (platform, install) in installs {
         let mut install = install.unwrap_or_else(|| panic!("{platform}: no install"));
-        // Kept in the test's folder: the AppImage's is under /var/tmp.
+        // Kept in the test's folder.
         install.config.PackagesDir = dir.path().join(format!("{platform} packages"));
         let channel = install.channel.unwrap_or(CHANNEL);
         // The feed as vpk writes it, with no .sig: what the release job

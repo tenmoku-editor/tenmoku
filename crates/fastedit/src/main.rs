@@ -36,6 +36,8 @@ mod theme;
 // The signer example shares the file; only the tests sign here.
 #[cfg_attr(not(test), allow(dead_code))]
 mod update_signature;
+#[cfg(test)]
+mod velopack_packages_dir_tests;
 mod velopack_update;
 #[cfg(test)]
 mod velopack_update_tests;
