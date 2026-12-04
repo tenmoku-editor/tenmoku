@@ -292,25 +292,25 @@ impl<'p, 't> Matcher<'_, 'p, 't, '_> {
     }
 
     /// Whether the cursor node's children, extras skipped, match `pattern`'s
-    /// pairwise, trivia skipped, and are as many (or more, for a pattern
-    /// node whose text ended before its parse did).
+    /// pairwise, trivia skipped, with none left over but the suffix the
+    /// pattern's parse [omitted](PatternNode::omitted).
     fn children_match(&mut self, pattern: &'p PatternNode) -> bool {
         let mut wanted = pattern
             .children
             .iter()
             .filter(|child| !is_pattern_trivia(child));
+        let mut suffix = pattern.omitted.iter();
         if self.cursor.goto_first_child() {
             loop {
                 if self.tick() {
                     return false;
                 }
                 if !self.cursor.node().is_extra() {
-                    let Some(child) = wanted.next() else {
-                        let more = pattern.open_end;
-                        self.cursor.goto_parent();
-                        return more;
+                    let matched = match wanted.next() {
+                        Some(child) => self.matches(child),
+                        None => is_suffix(&mut suffix, self.cursor.node()),
                     };
-                    if !self.matches(child) {
+                    if !matched {
                         return false;
                     }
                 }
@@ -322,6 +322,16 @@ impl<'p, 't> Matcher<'_, 'p, 't, '_> {
         }
         wanted.next().is_none()
     }
+}
+
+/// Whether `node` is one of the omitted suffix nodes still in `suffix`,
+/// which is left after it: asked of siblings in order (or, with `suffix`
+/// reversed, from the last back).
+pub(crate) fn is_suffix<'p>(
+    suffix: &mut impl Iterator<Item = &'p PatternNode>,
+    node: Node<'_>,
+) -> bool {
+    suffix.any(|omitted| same_kind(omitted, node))
 }
 
 /// For a named leaf, whether `node` has its text.

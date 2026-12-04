@@ -74,9 +74,12 @@ Choices the spec left open, or where the code departs from its wording.
   metavariables). JavaScript `import $A from $B` (identifier, then string)
   and JSON `{$K: $V}` (two strings) need this.
 - A pattern child that is only the parse suffix (`;`, a newline) is left
-  out of the copied tree and of `literals()`, and its parent gets
-  `PatternNode::open_end`: a file node may have more children after the
-  pattern's. `let $X = 1` matches `let a = 1;`.
+  out of the copied tree's children and of `literals()`, and kept in its
+  parent's `PatternNode::omitted`: after the pattern's children a file node
+  may have those (by kind, in order, any absent) and nothing else (T818).
+  `let $X = 1` matches `let a = 1;`, not `let a = 1 else { return; };`. A
+  list's last multi wildcard stops before them, so `let $X = $$$V` captures
+  `1`, without the `;`.
 
 ## Constraints (`constraints.rs`)
 

@@ -322,3 +322,24 @@ fn a_pattern_ended_by_the_parse_matches_without_the_suffix() {
     let found = pattern.find_in_text(source).unwrap();
     assert_eq!(texts(source, &found), ["let a = 1;"]);
 }
+
+#[test]
+fn last_multi_wildcard_leaves_the_omitted_semicolon() {
+    // T710 F5.
+    let source = "fn f() { let x = 1; let y = foo(2) /* c */; }";
+    let found = pattern("let $X = $$$VALUE").find_in_text(source).unwrap();
+    assert_eq!(
+        texts(source, &found),
+        ["let x = 1;", "let y = foo(2) /* c */;"]
+    );
+    assert_eq!(capture(source, &found[0], "VALUE"), "1");
+    assert_eq!(capture(source, &found[1], "VALUE"), "foo(2)");
+}
+
+#[test]
+fn a_list_holding_a_multi_wildcard_rejects_other_trailing_syntax() {
+    // T710 F4, on the backtracking path.
+    let source = "fn f() { let a = foo(1); let b = foo(2) else { return; }; }";
+    let found = pattern("let $X = foo($$$A)").find_in_text(source).unwrap();
+    assert_eq!(texts(source, &found), ["let a = foo(1);"]);
+}

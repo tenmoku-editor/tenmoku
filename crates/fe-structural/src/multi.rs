@@ -5,7 +5,10 @@
 //! children, trivia and extras skipped. A multi wildcard takes as few
 //! siblings as it can (lazily), more only when the rest of the pattern
 //! doesn't match; two in a row are allowed, the first the lazier. A run may
-//! hold anything, separators included, but no MISSING node.
+//! hold anything, separators included, but no MISSING node. A multi that is
+//! the list's last pattern child takes everything left but the suffix the
+//! pattern's parse [omitted](PatternNode::omitted) (a `;` the pattern
+//! doesn't spell).
 //!
 //! The rest of the pattern is passed down as a continuation ([`Cont`]): a
 //! list's choice stands only if everything after it, in this list and in
@@ -37,7 +40,7 @@ use std::{
 use tree_sitter::Node;
 
 use crate::{
-    matcher::{Matcher, is_pattern_trivia, leaf_text_matches, same_kind},
+    matcher::{Matcher, is_pattern_trivia, is_suffix, leaf_text_matches, same_kind},
     pattern::{PatternNode, Wildcard},
 };
 
@@ -233,6 +236,9 @@ pub(crate) struct List<'p, 't> {
     start: usize,
     /// Its children, extras skipped.
     nodes: Vec<Node<'t>>,
+    /// Where the pattern's own children must have got to: the trailing
+    /// `nodes` from here on are the omitted suffix.
+    end: usize,
 }
 
 impl<'p, 't> List<'p, 't> {
@@ -264,6 +270,12 @@ impl<'p, 't> List<'p, 't> {
                 }
             }
         }
+        let mut suffix = pattern.omitted.iter().rev();
+        let trailing = nodes
+            .iter()
+            .rev()
+            .take_while(|node| is_suffix(&mut suffix, **node))
+            .count();
         Some(List {
             pattern,
             wanted,
@@ -271,6 +283,7 @@ impl<'p, 't> List<'p, 't> {
             fixed_after,
             id: node.id(),
             start: node.start_byte(),
+            end: nodes.len() - trailing,
             nodes,
         })
     }
@@ -297,9 +310,8 @@ impl<'p, 't> List<'p, 't> {
         }
         let saved = m.bindings.len();
         let matched = if i == self.wanted.len() {
-            // Siblings left over are fine only where the pattern's text
-            // ended inside the node.
-            (j == n || self.pattern.open_end) && resume(m, then)
+            // Only the omitted suffix may be left over.
+            j >= self.end && resume(m, then)
         } else {
             match self.multis[i] {
                 Some(wildcard) => self.run(m, wildcard, i, j, then),
@@ -355,8 +367,12 @@ impl<'p, 't> List<'p, 't> {
     ) -> bool {
         let n = self.nodes.len();
         let mut last = n - self.fixed_after[i + 1];
-        // The list's last child takes everything left.
-        let mut first = if i + 1 == self.wanted.len() { last } else { j };
+        // The list's last child takes everything left but the suffix.
+        let mut first = j;
+        if i + 1 == self.wanted.len() {
+            last = self.end.max(j);
+            first = last;
+        }
         let bound = if wildcard.anonymous {
             None
         } else {

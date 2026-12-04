@@ -65,11 +65,11 @@ pub struct PatternNode {
     /// An extra of the grammar (a comment, as [`Node::is_extra`] says):
     /// skipped when matching, as the file's extras are.
     pub extra: bool,
-    /// The pattern's text ended inside this node: the parse needed a
-    /// suffix (`;`, a newline) the pattern doesn't hold, and the children
-    /// that are only suffix were left out. A file node may have more
-    /// children after the ones the pattern gives.
-    pub open_end: bool,
+    /// Children that are only the suffix (`;`, a newline) the parse needed
+    /// and the pattern doesn't hold, in order, left out of
+    /// [`children`](Self::children). After the ones the pattern gives, a
+    /// file node may have these, any of them absent, and nothing else.
+    pub omitted: Vec<PatternNode>,
     /// The text of a leaf, as the pattern spells it (`$$` already a `$`).
     /// `None` for a node with children and for a wildcard.
     pub text: Option<Box<str>>,
@@ -723,7 +723,7 @@ fn copy(
         named: node.is_named(),
         field,
         extra: node.is_extra(),
-        open_end: false,
+        omitted: Vec::new(),
         text: None,
         children: Vec::new(),
         wildcard: None,
@@ -736,13 +736,14 @@ fn copy(
     if cursor.goto_first_child() {
         loop {
             let child = cursor.node();
-            if child.start_byte() >= end && child.end_byte() > child.start_byte() {
-                // Only the suffix the parse needed, not the pattern's.
-                out.open_end = true;
+            // Only the suffix the parse needed, not the pattern's.
+            let suffix = child.start_byte() >= end && child.end_byte() > child.start_byte();
+            let field = cursor.field_name().map(|field| names.get(field));
+            let copied = copy(child, field, text, end, wildcards, names);
+            if suffix {
+                out.omitted.push(copied);
             } else {
-                let field = cursor.field_name().map(|field| names.get(field));
-                out.children
-                    .push(copy(child, field, text, end, wildcards, names));
+                out.children.push(copied);
             }
             if !cursor.goto_next_sibling() {
                 break;

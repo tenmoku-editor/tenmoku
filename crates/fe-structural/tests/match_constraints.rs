@@ -204,3 +204,13 @@ fn text_and_regex_values_keep_trailing_spaces() {
         .unwrap();
     assert_eq!(texts(UNWRAPS, &found), ["a.unwrap()"]);
 }
+
+#[test]
+fn a_constraint_on_a_last_multi_wildcard_does_not_see_the_omitted_semicolon() {
+    // T710 F5.
+    let pattern = Pattern::compile(rust(), "let $X = $$$VALUE\nwhere\n$VALUE: text=1").unwrap();
+    let source = "fn f() { let x = 1; let y = 2; }";
+    let found = pattern.find_in_text(source).unwrap();
+    let ranges: Vec<_> = found.iter().map(|m| &source[m.range.clone()]).collect();
+    assert_eq!(ranges, ["let x = 1;"]);
+}

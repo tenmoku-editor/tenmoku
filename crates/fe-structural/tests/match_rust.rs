@@ -168,3 +168,11 @@ fn missing_tokens_from_error_recovery_never_match() {
     let found = pattern("foo($A)").find_in_text(source).unwrap();
     assert!(found.is_empty(), "{:?}", texts(source, &found));
 }
+
+#[test]
+fn an_omitted_semicolon_does_not_accept_other_trailing_syntax() {
+    // T710 F4: the parse needed a `;` the pattern doesn't hold.
+    let source = "fn f() { let a = 1; let b = 1 else { return; }; let c = 1 /* c */; }";
+    let found = pattern("let $X = 1").find_in_text(source).unwrap();
+    assert_eq!(texts(source, &found), ["let a = 1;", "let c = 1 /* c */;"]);
+}
