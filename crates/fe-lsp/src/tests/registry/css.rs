@@ -7,7 +7,7 @@ use fe_buffer::Buffer;
 use fe_config::settings::LspSettings;
 use serde_json::{Value, json};
 
-use super::{configuration, open, root, routed, server, strings, uri};
+use super::{configuration, open, root, routed, server, strings, uri, wait_until};
 use crate::document::language_id;
 use crate::registry::{self, Registry, server_for, server_root, servers_for};
 use crate::tests::ROOT;
@@ -122,8 +122,14 @@ fn css_settings_sections_come_from_user_settings() {
         let mut buffer = Buffer::new("a {}\n");
         let name = format!("{ROOT}/a.css");
         open(&mut manager, root(), &mut buffer, &name, "css").unwrap();
-        fake.wait_initialized();
-        let answers = configuration(&fake, 1, &[Some("css"), Some("scss")]);
+        // The css-variables add-on starts beside it, in either order.
+        wait_until("both servers", || fake.launches() == 2);
+        let launch = 1
+            + (fake.launched().iter())
+                .position(|(spec, _)| spec.name == NAME)
+                .unwrap();
+        fake.wait_initialized_at(launch);
+        let answers = configuration(&fake, launch, &[Some("css"), Some("scss")]);
         (answers, fake, manager, buffer)
     };
 
