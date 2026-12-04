@@ -109,7 +109,14 @@ struct App {
     _dir: tempfile::TempDir,
 }
 
-const PREVIEW: &str = "[extensions]\nplugins_preview = true\n";
+/// The settings every run of the app has: plugins on, and the plugin's calls
+/// given the longest deadline a user can give them. A call that asks the main
+/// thread for something, as opening a place does, waits under that deadline
+/// while a debug build draws the panel's thousand rows, and on a loaded
+/// machine that overruns the default 100 ms, which unloads the plugin. No test
+/// here is about the call deadline.
+const PREVIEW: &str = "[extensions]\nplugins_preview = true\n\n\
+    [extensions.plugin_limits.\"tenmoku.todos\"]\ncall_deadline_ms = 1000\n";
 
 /// The app on a project `fixture` fills, the user's settings for the plugin
 /// being `settings`.
