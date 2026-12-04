@@ -27,3 +27,22 @@
 (style_element
   (raw_text) @injection.content
   (#set! injection.language "css"))
+
+; Ours (T810): the template islands, shaded among the component's HTML
+; (`@template.island`, which injecting ignores): the frontmatter with its
+; fences, `attr={...}`, and of a `{...}` among elements its braces and
+; expression text but not the elements it holds, which are markup (and may
+; hold islands of their own); and the code of <script> and <style>, shaded
+; as a plain HTML file's are.
+(frontmatter) @template.island
+(attribute_interpolation) @template.island
+(html_interpolation
+  [
+    "{"
+    "}"
+    (permissible_text)
+  ] @template.island)
+(script_element
+  (raw_text) @template.island)
+(style_element
+  (raw_text) @template.island)

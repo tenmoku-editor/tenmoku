@@ -11,3 +11,13 @@
 ((content) @injection.content
  (#set! injection.language "html")
  (#set! injection.combined))
+
+; Ours (T810): Jinja's own code, the template islands shaded among its HTML
+; (`@template.island`, which injecting ignores). The whole template is the
+; island less its text, the HTML (`@template.text`): {{ }}, {% %} and {# #},
+; and a block's opening and closing statements, which the tree splits into
+; the delimiters and the statement between them. A {% raw %} block's body is
+; the template's text, printed as it is.
+(source) @template.island
+(content) @template.text
+(raw_body) @template.text

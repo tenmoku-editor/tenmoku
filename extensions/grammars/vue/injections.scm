@@ -182,3 +182,18 @@
 (directive_attribute
   (attribute_value) @injection.content
   (#set! injection.language "javascript"))
+
+; Ours (T810): the template islands, shaded among the component's HTML
+; (`@template.island`, which injecting ignores): {{ }} with its braces, a
+; directive's value (v-if="...", :prop="...", @event="..."), and the code of
+; <script> and <style>, shaded as a plain HTML file's are.
+(interpolation) @template.island
+(directive_attribute
+  (quoted_attribute_value
+    (attribute_value) @template.island))
+(directive_attribute
+  (attribute_value) @template.island)
+(script_element
+  (raw_text) @template.island)
+(style_element
+  (raw_text) @template.island)

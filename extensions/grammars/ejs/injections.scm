@@ -10,3 +10,9 @@
 ((code) @injection.content
  (#set! injection.language "javascript")
  (#set! injection.combined))
+
+; Ours (T810): the directives, the template islands shaded among its HTML
+; (`@template.island`, which injecting ignores): the whole template less its
+; text (`@template.text`), so <% %>, <%= %> and <%# %>, delimiters and all.
+(template) @template.island
+(content) @template.text

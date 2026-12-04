@@ -144,3 +144,36 @@
   (#eq? @_attr "lang")
   (#any-of? @_lang "js" "javascript")
   (#set! injection.language "javascript"))
+
+;;; Ours (T810): the template islands, shaded among the component's HTML
+;;; (`@template.island`, which injecting ignores): {expression}, the tags
+;;; opening, continuing and closing a block ({#if ...}, {:else}, {/if}), and
+;;; {@html}, {@const}, {@render} and {@debug}, braces and all, and the code
+;;; of <script> and <style>, shaded as a plain HTML file's are. A block
+;;; whole isn't one, as its body is markup.
+[
+  (expression)
+  (if_start)
+  (else_if_start)
+  (else_start)
+  (if_end)
+  (each_start)
+  (each_end)
+  (await_start)
+  (then_start)
+  (catch_start)
+  (await_end)
+  (key_start)
+  (key_end)
+  (snippet_start)
+  (snippet_end)
+  (html_tag)
+  (const_tag)
+  (render_tag)
+  (debug_tag)
+] @template.island
+
+(script_element
+  (raw_text) @template.island)
+(style_element
+  (raw_text) @template.island)

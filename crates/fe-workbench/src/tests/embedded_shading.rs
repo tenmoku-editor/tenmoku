@@ -293,3 +293,6 @@ fn an_edit_with_the_islands_not_found_takes_the_old_marks_away(cx: &mut TestAppC
         )]
     );
 }
+
+#[path = "embedded_shading_islands2.rs"]
+mod islands2;

@@ -4,3 +4,12 @@
 ((text) @injection.content
  (#set! injection.language "html")
  (#set! injection.combined))
+
+; Ours (T810): Handlebars' own code, the template islands shaded among its
+; HTML (`@template.island`, which injecting ignores): the whole template less
+; its text (`@template.text`), so {{ }}, {{{ }}}, blocks' openings and
+; closings, partials and comments. A {{{{raw}}}} block's body is text, printed
+; as it is.
+(template) @template.island
+(text) @template.text
+(raw_block_content) @template.text
