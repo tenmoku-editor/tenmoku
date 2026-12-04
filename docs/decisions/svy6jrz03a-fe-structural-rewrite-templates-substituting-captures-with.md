@@ -55,12 +55,13 @@ choices the spec left open, or where the code departs from its wording.
   starts with less than the base indent, or with different whitespace,
   only the common prefix is taken off; deeper indentation stays as the
   file spells it (tabs under a spaces target stay tabs).
-- The target is the indent of the output line the capture lands on, as it
-  will stand in the file: for the template's first line that is the
-  match's start line's indent (the spec's rule); for a later template line
-  it is the whitespace that line starts with, as written, since the
-  template's own lines aren't moved to the match's depth either (F1). A
-  single-line template gives exactly the spec's rule.
+- The target is the indent of the match's start line (the spec's rule),
+  for a capture on any template line (T819, T711 review F5). Whitespace
+  the template writes before a capture is literal text: it is kept, and
+  doesn't change where the capture's later lines go. So on a later
+  template line indented unlike the match, the capture's first line stands
+  where the template puts it and its later lines at the match's depth,
+  since the template's own lines aren't moved there (F1).
 - When base and target are equal the capture is copied untouched (the
   common in-place case, `call(|| {…})` → `run(|| {…})`), so string literals
   spanning lines are only changed when the capture really moves. A capture

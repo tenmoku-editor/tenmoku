@@ -17,10 +17,9 @@
 //!
 //! Indentation: a capture spanning several lines has its own base indent
 //! (the leading whitespace of the line it starts on in the file) taken off
-//! each of its later lines, and the indent of the line it lands on in the
-//! output put on instead: on the template's first line that is the match's
-//! start line's indent, on a later one the whitespace that template line
-//! starts with. Lines left empty get no indent.
+//! each of its later lines, and the indent of the match's start line put on
+//! instead, whichever template line the capture stands on. Lines left empty
+//! get no indent.
 
 use std::ops::Range;
 
@@ -195,19 +194,9 @@ impl Rewrite {
     /// The text that replaces `matched` (a match's range) in `source`, with
     /// `captures` substituted and reindented.
     fn expand(&self, source: &str, matched: &Range<usize>, captures: &crate::Captures) -> String {
-        let match_line = line_start(source, matched.start);
-        // The output's current line as it will stand in the file, for the
-        // indent a capture's later lines take.
+        // What a capture's later lines are indented by.
+        let target = leading_whitespace(&source[line_start(source, matched.start)..]);
         let mut out = String::new();
-        let current_indent = |out: &str| -> String {
-            match out.rfind('\n') {
-                Some(at) => leading_whitespace(&out[at + 1..]).to_owned(),
-                None => {
-                    let line = format!("{}{out}", &source[match_line..matched.start]);
-                    leading_whitespace(&line).to_owned()
-                }
-            }
-        };
         for part in &self.parts {
             match part {
                 Part::Literal(text) => out.push_str(text),
@@ -223,11 +212,10 @@ impl Rewrite {
                         continue;
                     }
                     let base = leading_whitespace(&source[line_start(source, range.start)..]);
-                    let target = current_indent(&out);
                     if base == target {
                         out.push_str(text);
                     } else {
-                        push_indented(&mut out, text, &target, base);
+                        push_indented(&mut out, text, target, base);
                     }
                 }
             }

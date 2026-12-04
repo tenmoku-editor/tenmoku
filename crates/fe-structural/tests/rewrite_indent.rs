@@ -59,15 +59,47 @@ fn a_capture_starting_on_the_match_line_keeps_its_lines() {
 }
 
 #[test]
-fn template_text_is_kept_and_a_capture_takes_its_template_line_s_indent() {
+fn template_text_is_kept_and_a_capture_takes_the_match_line_s_indent() {
     // The template's later lines stay as written; the capture's later lines
-    // take the indent of the template line it stands on (4), not the
-    // closure's in the file (12).
+    // take the indent of the match's start line (8), not that of the
+    // template line it stands on (4) or the closure's in the file (12).
     let source = "fn f() {\n    if x {\n        call(\n            || {\n                a();\n            }\n        );\n    }\n}\n";
     let template = "{\n    let g = $A;\n\n    g()\n}";
     assert_eq!(
         rewritten("rust", "call($A)", template, source),
-        "fn f() {\n    if x {\n        {\n    let g = || {\n        a();\n    };\n\n    g()\n};\n    }\n}\n"
+        "fn f() {\n    if x {\n        {\n    let g = || {\n            a();\n        };\n\n    g()\n};\n    }\n}\n"
+    );
+}
+
+#[test]
+fn a_capture_on_a_later_template_line_indented_unlike_the_match() {
+    // T711 F5: a template line indented less (0, 4) or more (12) than the
+    // match's start line (8) doesn't change where the capture's later lines
+    // go.
+    let source = "fn f() {\n        call(\n            || {\n                a();\n            }\n        );\n}\n";
+    for indent in ["", "    ", "            "] {
+        let template = format!("run(\n{indent}$A,\n)");
+        assert_eq!(
+            rewritten("rust", "call($A)", &template, source),
+            format!(
+                "fn f() {{\n        run(\n{indent}|| {{\n            a();\n        }},\n);\n}}\n"
+            )
+        );
+    }
+    // Tabs, the same.
+    let source = "fn f() {\n\t\tcall(\n\t\t\t|| {\n\t\t\t\ta();\n\t\t\t}\n\t\t);\n}\n";
+    assert_eq!(
+        rewritten("rust", "call($A)", "run(\n\t$A,\n)", source),
+        "fn f() {\n\t\trun(\n\t|| {\n\t\t\ta();\n\t\t},\n);\n}\n"
+    );
+}
+
+#[test]
+fn whitespace_before_a_capture_on_the_first_template_line_adds_no_indent() {
+    let source = "fn f() {\n    call(\n        || {\n            a();\n        }\n    );\n}\n";
+    assert_eq!(
+        rewritten("rust", "call($A)", "  run($A)", source),
+        "fn f() {\n      run(|| {\n        a();\n    });\n}\n"
     );
 }
 
