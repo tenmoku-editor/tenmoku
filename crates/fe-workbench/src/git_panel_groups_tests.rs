@@ -1803,7 +1803,8 @@ mod lane_groups {
     #[gpui::test]
     fn a_file_closed_before_the_panel_is_first_drawn_keeps_its_lines(cx: &mut TestAppContext) {
         let dir = committed();
-        let root = dir.path();
+        // Canonical, as the editor's path is: macOS's temp folder is a link.
+        let root = &dunce::canonicalize(dir.path()).unwrap();
         let (workbench, panel, cx) = open_hidden(cx, root);
         workbench.update(cx, |workbench, cx| {
             workbench.lanes.update(cx, |store, cx| {

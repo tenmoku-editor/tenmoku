@@ -922,9 +922,11 @@ fn a_diff_views_working_side_and_the_lanes_share_one_buffer(cx: &mut TestAppCont
     };
     // A lane first, then the diff.
     let dir = fixture();
-    let (workbench, mut cx) = window(cx, dir.path(), None);
+    // Canonical, as the editor's path is: macOS's temp folder is a link.
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let (workbench, mut cx) = window(cx, &root, None);
     let cx = &mut cx;
-    let path = dir.path().join("a.rs");
+    let path = root.join("a.rs");
     let id = lane(&workbench, "s2", cx);
     let proposal = propose(&workbench, (id, "s2"), &path, &[("line 5", "LINE 5")], cx);
     open_head_diff(&workbench, "a.rs", cx);
