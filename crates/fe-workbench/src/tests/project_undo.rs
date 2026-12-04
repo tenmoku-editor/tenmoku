@@ -702,6 +702,100 @@ fn a_moved_entry_gone_leaves_the_rest_of_its_step(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_renamed_entry_gone_is_dropped_though_its_old_name_is_taken(cx: &mut TestAppContext) {
+    let (_dir, root) = project(&["a.txt"]);
+    let (workbench, panel, cx) = open(cx, &root);
+    run("project_panel.new_file", cx);
+    name("older.txt", cx);
+    focus(&workbench, cx);
+    select(&panel, &root, "a.txt", cx);
+    run("project_panel.rename", cx);
+    name("b.txt", cx);
+    fs::remove_file(root.join("b.txt")).unwrap();
+    fs::write(root.join("a.txt"), "theirs").unwrap();
+
+    press("cmd-z", cx);
+
+    assert_eq!(
+        toasts(&workbench, cx),
+        ["“b.txt” was moved, replaced or deleted since, so it was left as it is."]
+    );
+    assert_eq!(depth(&panel, cx), (1, 0));
+    // The older step isn't blocked.
+    press("cmd-z", cx);
+    assert!(!root.join("older.txt").exists());
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "theirs");
+    assert_eq!(depth(&panel, cx), (0, 1));
+}
+
+#[gpui::test]
+fn a_moved_entry_gone_with_its_old_path_taken_or_unreachable(cx: &mut TestAppContext) {
+    let (_dir, root) = project(&["dst/", "one/a.txt", "b.txt", "c.txt"]);
+    let (workbench, panel, cx) = open(cx, &root);
+    select(&panel, &root, "one/a.txt", cx);
+    press("shift-down", cx);
+    press("shift-down", cx);
+    run("project_panel.cut", cx);
+    select(&panel, &root, "dst", cx);
+    run("project_panel.paste", cx);
+    // Two are gone, one's old path out of reach, the other's taken.
+    fs::remove_file(root.join("dst/a.txt")).unwrap();
+    let one = root.join("one");
+    fs::set_permissions(&one, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::remove_file(root.join("dst/b.txt")).unwrap();
+    fs::write(root.join("b.txt"), "theirs").unwrap();
+
+    press("cmd-z", cx);
+    writable(&one, true);
+
+    assert_eq!(
+        toasts(&workbench, cx),
+        ["2 items couldn’t be put back."],
+        "both dropped"
+    );
+    assert!(root.join("c.txt").is_file(), "the other went back");
+    assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "theirs");
+    assert_eq!(depth(&panel, cx), (0, 1));
+}
+
+#[gpui::test]
+fn a_redone_move_s_entry_gone_with_its_new_path_taken_or_unreachable(cx: &mut TestAppContext) {
+    let (_dir, root) = project(&["dst/", "one/a.txt", "b.txt", "c.txt"]);
+    let (_workbench, panel, cx) = open(cx, &root);
+    select(&panel, &root, "one/a.txt", cx);
+    press("shift-down", cx);
+    press("shift-down", cx);
+    run("project_panel.cut", cx);
+    select(&panel, &root, "dst", cx);
+    run("project_panel.paste", cx);
+    press("cmd-z", cx);
+    assert_eq!(depth(&panel, cx), (0, 1));
+    // One is gone, the path it would go to again taken.
+    fs::remove_file(root.join("one/a.txt")).unwrap();
+    fs::write(root.join("dst/a.txt"), "theirs").unwrap();
+
+    press("cmd-shift-z", cx);
+
+    assert!(root.join("dst/b.txt").is_file(), "the others went again");
+    assert!(root.join("dst/c.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(root.join("dst/a.txt")).unwrap(),
+        "theirs"
+    );
+    assert_eq!(depth(&panel, cx), (1, 0));
+
+    // Gone, and the folder it would go to again out of reach.
+    press("cmd-z", cx);
+    fs::remove_file(root.join("b.txt")).unwrap();
+    fs::remove_file(root.join("c.txt")).unwrap();
+    let dst = root.join("dst");
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o000)).unwrap();
+    press("cmd-shift-z", cx);
+    writable(&dst, true);
+    assert_eq!(depth(&panel, cx), (0, 0), "nothing left to wait for");
+}
+
+#[gpui::test]
 fn an_entry_emptied_from_the_trash_leaves_the_rest_of_its_step(cx: &mut TestAppContext) {
     let (_dir, root) = project(&["two/"]);
     // Names of the test's own, to find them in the test trash by.

@@ -555,6 +555,9 @@ impl ProjectPanel {
             Step::Moved(moved) => (moved.iter())
                 .map(|moved| {
                     let member = match (probe(&moved.from), probe(&moved.to)) {
+                        // Gone, it never goes back, whatever is at its old
+                        // path.
+                        (_, Probe::Missing) => what(&moved.to, moved.identity),
                         (Probe::Unknown, _) => unreachable(&moved.from),
                         // The entry itself under another case, on a volume
                         // that ignores it, isn't another there.
