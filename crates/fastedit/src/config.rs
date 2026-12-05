@@ -181,7 +181,8 @@ pub(crate) fn config(settings: SettingsStore) -> Config {
 /// arguments name loads them again, so the change is asked about. Their
 /// tree-sitter grammars, `[[contributes.grammars]]`
 /// ([`ExtensionGrammar`]), are registered with fe-syntax on a background
-/// thread, for files opened after. Their snippets,
+/// thread, for files opened after; plain tabs open before one registers are
+/// detected again once it does. Their snippets,
 /// `[[contributes.snippets]]` ([`ExtensionSnippet`]), are offered as
 /// completions in every workbench ([`fe_workbench::set_extension_snippets`]).
 /// Their debug adapters, `[contributes.debug_adapters.<name>]`
@@ -240,8 +241,14 @@ pub(crate) fn with_extensions(config: Config, dir: PathBuf) -> Config {
             // Newer than any batch still registering, which then stops. An
             // empty one still withdraws what extensions registered before.
             let batch = GRAMMAR_BATCH.fetch_add(1, Ordering::SeqCst) + 1;
-            cx.background_spawn(async move { register_grammars(batch, grammars) })
-                .detach();
+            let registering =
+                cx.background_spawn(async move { register_grammars(batch, grammars) });
+            cx.spawn(async move |cx| {
+                if registering.await {
+                    cx.update(detect_plain_tabs_again);
+                }
+            })
+            .detach();
         })
         .source(DisabledExtensions)
 }
@@ -571,7 +578,8 @@ static GRAMMAR_BATCH: AtomicU64 = AtomicU64::new(0);
 /// Batches run one at a time, and one stops once a newer one starts, which
 /// then withdraws what the stopped one registered and shouldn't have: the
 /// extensions' latest grammars are the ones kept.
-fn register_grammars(batch: u64, grammars: Vec<Grammar>) {
+/// Whether it ran to the end: not if a newer batch stopped it.
+fn register_grammars(batch: u64, grammars: Vec<Grammar>) -> bool {
     /// Each language extensions' grammars registered, by name, with the
     /// directory of the extension it's from.
     static REGISTERED: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
@@ -579,7 +587,7 @@ fn register_grammars(batch: u64, grammars: Vec<Grammar>) {
     let _registering = REGISTERING.lock().unwrap_or_else(PoisonError::into_inner);
     let stale = || GRAMMAR_BATCH.load(Ordering::SeqCst) != batch;
     if stale() {
-        return;
+        return false;
     }
     let mut registered = REGISTERED.lock().unwrap_or_else(PoisonError::into_inner);
     let listed: BTreeSet<(&str, &Path)> = (grammars.iter())
@@ -595,13 +603,50 @@ fn register_grammars(batch: u64, grammars: Vec<Grammar>) {
     });
     for Grammar { id, dir, spec } in grammars {
         if stale() {
-            return;
+            return false;
         }
         match fe_syntax::register_language(&spec) {
             Ok(_) => {
                 registered.insert(spec.language.clone(), dir);
             }
             Err(error) => log::warn!("extension {id}'s grammar {}: {error}", spec.language),
+        }
+    }
+    !stale()
+}
+
+/// Detects again the language of each plain-text tab editor in every
+/// window, and of each side of a diff that has a file: a grammar may have
+/// registered since it opened. Tabs with a language, loading one or with one
+/// chosen by hand are left, as is a diff side with no file.
+fn detect_plain_tabs_again(cx: &mut App) {
+    let workbenches = (cx.windows().into_iter())
+        .filter_map(|window| window.downcast::<fe_workbench::Workbench>());
+    for window in workbenches.collect::<Vec<_>>() {
+        let found = window.read_with(cx, |workbench, cx| {
+            let mut editors = Vec::new();
+            for pane in workbench.pane_group(cx).panes() {
+                for tab in pane.read(cx).tabs() {
+                    editors.extend(tab.editor().cloned());
+                    if let Some(diff) = tab.item().downcast_ref::<fe_gpui::DiffView>() {
+                        let diff = diff.read(cx);
+                        let sides = [diff.left().clone(), diff.right().clone()];
+                        editors.extend(
+                            (sides.into_iter())
+                                .filter(|side| side.read(cx).language_path().is_some()),
+                        );
+                    }
+                }
+            }
+            editors
+        });
+        for editor in found.unwrap_or_default() {
+            let plain = editor.read_with(cx, |view, _| {
+                view.syntax().is_none() && !view.is_loading_language() && !view.is_language_chosen()
+            });
+            if plain {
+                editor.update(cx, |view, cx| view.detect_language(cx));
+            }
         }
     }
 }
