@@ -19,6 +19,21 @@ What differs here:
 - Other hosts (neon, argon, helium) have their own leads and boards; reach them over ssh with
   `herdr agent prompt`.
 
+## Filing cards
+
+- **Scope comes from the closest landed precedent**, not from the design doc's file list. Read the
+  precedent's landing commit (`git show --stat <sha>`) and copy the files it really touched:
+  interface files (`.wit`), host runners (`plugin_host.rs`), and the merge and dispatch sites the
+  change flows through. T1710 and T1711 each blocked on day one because the design's A1/A2 rows
+  missed these.
+- **Size:** no card is readied at `l` or `xl`. Split it into `s`/`m` cards, each landable on its own
+  and joined by `--depends-on`, before readying. A ready card found at `l` goes back to the inbox
+  (`rgt task inbox`) until it is split.
+- **Bugfixes must keep existing tests compiling against the base API.** A fix that breaks existing
+  tests under `**/tests/**` is a problem because the regression stage overlays every `tests/**` file
+  onto the base. Put test-only switches in a test-support file (e.g. `src/tests/mod.rs`) and read
+  them from the fix under `#[cfg(test)]` (T2302 r4).
+
 ## Host batches
 
 Mac cards lent to a host come back as a batch: the host lead cherry-picks the finished work onto
@@ -41,4 +56,7 @@ events, so a READY batch waits until a lead looks. Batches have sat unlanded for
   Mac copies of the landed cards (the lent copies were blocked when lent), fix dependents whose
   dependency is now abandoned (abandoned is not satisfied), tell each host lead, and remove the
   worktree after `cargo clean`.
+- **No stack gate during a finish.** Never run a stack gate on the Mac while a Mac lane's
+  `rgt finish` is running. Wait for the finishes to end or go idle. Concurrent gates pushed finishes
+  past the stage timeout (T2055, T2302).
 - **Carry unlanded batches in the handoff** under "Requests awaiting reply", by branch and SHA.

@@ -16,7 +16,9 @@ commit = true
 [timeouts]
 # A cold build of GPUI takes several minutes.
 setup = "20m"
-stage = "30m"
+# User-approved 2026-12-02: the T2055 and T2302 finish runs timed out at 30 min under
+# load, while their runs on a quiet Mac took ~25 min.
+stage = "45m"
 # Codex timed out twice at 15m reviewing T174's ~1,500-line diff (2026-10-08).
 review = "30m"
 
