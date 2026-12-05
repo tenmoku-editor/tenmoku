@@ -334,6 +334,9 @@ fn the_header_decides_what_is_decoded() {
 
 #[gpui::test]
 fn clear_outputs_drops_decoded_images(cx: &mut TestAppContext) {
+    // Checked before the run: a fast kernel can finish the cell, and decode
+    // both pictures, inside `run_all`'s draw.
+    assert_eq!(notebook_images::live(), 0);
     let f = run_all(cx, "# %%\ndisplay(png(30, 30))\ndisplay(png(30, 30))\n");
     let (editor, cx) = (f.editor.clone(), f.cx);
     let window = cx.update(|window, _| window.window_handle().window_id());
@@ -344,7 +347,6 @@ fn clear_outputs_drops_decoded_images(cx: &mut TestAppContext) {
             .filter(|(_, id)| *id == window)
             .count()
     };
-    assert_eq!(notebook_images::live(), 0);
     until(cx, "two pictures", |_| notebook_images::live() == 2);
     let before = atlas(cx);
     dispatch("notebook.clear_outputs", None, cx);
