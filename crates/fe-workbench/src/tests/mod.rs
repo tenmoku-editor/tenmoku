@@ -47,6 +47,26 @@ pub(crate) fn posix_sh() -> std::path::PathBuf {
     }
 }
 
+/// Whether process `pid`, as a [`posix_sh`] script's `$$` or `$!` gives it,
+/// is gone: no longer there, or a zombie. On Windows those are MSYS pids, so
+/// the same sh asks after it.
+pub(crate) fn script_process_gone(pid: &str) -> bool {
+    if cfg!(windows) {
+        let kill = std::process::Command::new(posix_sh())
+            .args(["-c", "kill -0 \"$1\" 2>/dev/null", "sh", pid])
+            .status()
+            .unwrap();
+        !kill.success()
+    } else {
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&ps.stdout);
+        stat.trim().is_empty() || stat.trim().starts_with('Z')
+    }
+}
+
 /// Terminal settings for a shell that prints `word` (if any), then runs until
 /// [`SHELL_END`] is typed: `sh` running `cat`, or on Windows `cmd`.
 pub(crate) fn printing_shell(word: &str) -> fe_config::TerminalSettings {
@@ -90,6 +110,7 @@ mod activity_rail;
 mod after_frame;
 #[cfg(unix)]
 mod agent_command_env;
+mod agent_command_tree;
 mod bottom_panel_b3;
 mod bottom_panel_groups;
 mod breadcrumb_symbol_icons;

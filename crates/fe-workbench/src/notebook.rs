@@ -1531,7 +1531,7 @@ impl Hub {
                     let name = file_name(Some(path));
                     let status = match status {
                         Some(status) => {
-                            match (status.code(), crate::process_group::signal_of(&status)) {
+                            match (status.code(), crate::agent_command::signal_of(&status)) {
                                 (Some(code), _) => {
                                     tr!(
                                         "workbench-lens-notebook-exit-code",

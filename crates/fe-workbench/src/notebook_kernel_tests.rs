@@ -2,6 +2,7 @@
 //! the Python tasks use (`python3` on the `PATH`: these tests need it, and
 //! fail without it rather than skip).
 
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -509,7 +510,7 @@ fn kernel_death_fails_running_and_queued_cells() {
         panic!("expected the kernel to die");
     };
     assert_eq!(cause, DeathCause::Exited);
-    let signal = status.and_then(|status| crate::process_group::signal_of(&status));
+    let signal = status.and_then(|status| status.signal());
     assert_eq!(signal, Some(libc::SIGKILL));
     for cell in 1..=3 {
         assert_eq!(

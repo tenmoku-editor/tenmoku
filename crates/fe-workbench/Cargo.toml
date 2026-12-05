@@ -115,13 +115,12 @@ swift = ["fe-syntax/swift"]
 ruby = ["fe-syntax/ruby"]
 php = ["fe-syntax/php"]
 
-# Commands run as a process tree, stopped together (src/process_group.rs).
+# The memory report's processes and their memory (src/memory_report.rs).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
-    # The memory report's working sets (src/memory_report.rs).
     "Win32_System_ProcessStatus",
 ] }
 

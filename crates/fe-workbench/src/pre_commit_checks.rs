@@ -53,6 +53,7 @@ use gpui::{
     Task, WeakEntity, Window, div, px, svg,
 };
 use kiln::core::trust::canonical;
+use kiln_core::platform::without_console_window;
 use kiln_l10n::tr;
 
 use crate::{
@@ -738,7 +739,7 @@ fn staged_content(root: &Path, grant: &Grant) -> Option<Vec<u8>> {
     let read = |args: &[&str]| {
         // Nothing once the root's grant is revoked.
         grant.check().ok()?;
-        let output = crate::process_group::no_window(&mut Command::new("git"))
+        let output = without_console_window(&mut Command::new("git"))
             .current_dir(root)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .args(["-c", "core.fsmonitor=false"])

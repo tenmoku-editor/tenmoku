@@ -20,20 +20,21 @@
 //! - **Running** ([`RunningCommand::start`]). The resolved path runs, with
 //!   the name asked for as its `argv[0]`, so a program that dispatches on
 //!   its name (rustup's `cargo`) runs as asked. It runs on a thread of its
-//!   own, leading a process group of its own ([`crate::process_group`]), in
-//!   the folder, with stdin closed and stdout and stderr on one pipe, so
-//!   their output interleaves as it was written. Past [`Limits::timeout`],
-//!   or once cancelled ([`RunningCommand::cancel`], or dropping it), the
-//!   group gets `SIGTERM`, and once none of it is left, or
-//!   [`Limits::grace`] later, `SIGKILL`: a member cleaning up has the grace
-//!   even if the leader ended at once. When the program ends, whatever it
-//!   left running in its group is killed with it. The leader isn't reaped
-//!   before its group is last signalled, so the group's id can't pass to
-//!   another process meanwhile. The pipe is read on the runner's thread
-//!   without blocking, at most [`PUMP_BYTES`] between looks at the
-//!   deadlines, so a program writing without pause can't hold them off; it
-//!   is closed [`DRAIN`] after the group is gone, so a process that left the
-//!   group holding it keeps nothing of Tenmoku's.
+//!   own, as a process tree of its own (kiln-core's [`ProcessTree`]: a
+//!   process group on Unix, a job object on Windows), in the folder, with
+//!   stdin closed and stdout and stderr on one pipe, so their output
+//!   interleaves as it was written. Past [`Limits::timeout`], or once
+//!   cancelled ([`RunningCommand::cancel`], or dropping it), the tree is
+//!   cancelled with [`Limits::grace`]: on Unix the group gets `SIGTERM`, and
+//!   once nothing of it runs, or the grace later, `SIGKILL`: a member
+//!   cleaning up has the grace even if the leader ended at once; on Windows
+//!   the job is terminated at once. When the program ends, whatever it left
+//!   running in its tree is killed with it. The pipe is read on the runner's
+//!   thread without blocking, at most [`PUMP_BYTES`] between looks at the
+//!   deadlines, so a program writing without pause can't hold them off; the
+//!   reading goes on through the grace, and the pipe is closed [`DRAIN`]
+//!   after the tree is gone, so a process that left the tree holding it
+//!   keeps nothing of Tenmoku's.
 //! - **Output** ([`Capture`]): at most [`HEAD`] bytes from the start and
 //!   [`TAIL`] from the end are kept, so a chatty program never fills
 //!   memory; past [`HEAD`] + [`TAIL`] the result has `[N bytes omitted]`
@@ -49,7 +50,7 @@ use std::{
     fmt,
     io::Read as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -63,8 +64,9 @@ use fe_chat::{
     permissions::{Level, Policy, Reason, Request},
 };
 use kiln::command::{Capability, Grants};
+use kiln_core::platform::ProcessTree;
 
-use crate::{chat_panel::chat_apply::locate, process_group};
+use crate::chat_panel::chat_apply::locate;
 
 #[cfg(test)]
 #[path = "agent_command_tests.rs"]
@@ -76,18 +78,15 @@ pub(crate) const HEAD: usize = 8 << 10;
 pub(crate) const TAIL: usize = 24 << 10;
 
 /// How long a stopped command's group has between `SIGTERM` and `SIGKILL`.
-pub(crate) const GRACE: Duration = Duration::from_secs(2);
+pub(crate) const GRACE: Duration = ProcessTree::GRACE;
 
-/// How often the runner's thread looks for the program's exit, a cancel and
-/// the deadline.
+/// How often the runner's thread looks for the program's exit, a cancel, the
+/// deadline and, once stopping it, the end of its tree.
 const POLL: Duration = Duration::from_millis(5);
 
 /// How long the output is read for once the group is gone: a process that
 /// left it can still hold the pipe, which is closed on it then.
 const DRAIN: Duration = Duration::from_millis(250);
-
-/// How often a stopped group is looked at during its grace.
-const GRACE_POLL: Duration = Duration::from_millis(20);
 
 /// The `PATH` bare programs are looked up on: the login shell's
 /// ([`fe_lsp::LoginPath::system`]), else this process's. Runs the login
@@ -544,7 +543,7 @@ impl Ran {
 pub(crate) struct RunningCommand {
     cancel: Arc<AtomicBool>,
     done: async_channel::Receiver<Ran>,
-    group: Arc<Mutex<Option<process_group::GroupId>>>,
+    group: Arc<Mutex<Option<i32>>>,
 }
 
 impl RunningCommand {
@@ -580,8 +579,9 @@ impl RunningCommand {
         self.cancel.clone()
     }
 
-    /// The group it leads, once it has started, while it runs.
-    pub(crate) fn group(&self) -> Option<process_group::GroupId> {
+    /// Its program's process id, which on Unix names the group it leads,
+    /// once it has started, while it runs.
+    pub(crate) fn group(&self) -> Option<i32> {
         *self
             .group
             .lock()
@@ -620,7 +620,7 @@ fn run(
     prepared: &Prepared,
     limits: Limits,
     cancel: &AtomicBool,
-    leader: &Mutex<Option<process_group::GroupId>>,
+    leader: &Mutex<Option<i32>>,
 ) -> Ran {
     let start = Instant::now();
     let not_started = |why: String| Ran {
@@ -659,13 +659,12 @@ fn run(
     // that dispatches on its name (rustup's `cargo`, busybox) runs as asked.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::arg0(&mut command, &prepared.argv[0]);
-    process_group::lead_group(&mut command);
-    let spawned = command.spawn();
+    let spawned = ProcessTree::spawn(&mut command);
     // The pipe's writing ends are the program's alone now, so the reader
     // sees its end once the program and what it started are gone.
     drop(command);
-    let mut child = match spawned {
-        Ok(child) => child,
+    let mut tree = match spawned {
+        Ok(tree) => tree,
         Err(error) => {
             return not_started(format!(
                 "`{}` couldn't start: {error}",
@@ -673,20 +672,16 @@ fn run(
             ));
         }
     };
-    let group = process_group::group_of(&child);
     *leader
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = group;
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = i32::try_from(tree.id()).ok();
 
     let mut output = match Output::new(reader) {
         Ok(output) => output,
         Err(error) => {
             // With nothing reading it the pipe would fill and the program
             // wait for ever: stop it now.
-            if let Some(group) = group {
-                process_group::kill(group);
-            }
-            let _ = child.wait();
+            drop(tree);
             return not_started(format!("The command's output couldn't be read: {error}"));
         }
     };
@@ -694,7 +689,7 @@ fn run(
     let deadline = start + limits.timeout;
     let killed = loop {
         output.pump(POLL);
-        if process_group::exited(&child) {
+        if matches!(tree.try_wait(), Ok(Some(_))) {
             break None;
         }
         if cancel.load(Ordering::SeqCst) {
@@ -704,31 +699,22 @@ fn run(
             break Some(KillReason::Timeout);
         }
     };
-    if let Some(group) = group {
-        if killed.is_some() {
-            // The whole group has the grace, not just the leader: what is
-            // cleaning up after SIGTERM may outlive it.
-            process_group::terminate(group);
-            let grace_end = Instant::now() + limits.grace;
-            while group_alive(group, &child) && Instant::now() < grace_end {
-                output.pump(GRACE_POLL);
-            }
-        }
-        // Whatever is left of the group: what ignored SIGTERM, and what the
-        // program left running when it ended.
-        process_group::kill(group);
-    }
-    let status = child.wait();
+    let status = if killed.is_some() {
+        end_within(&mut tree, limits.grace, &mut output)
+    } else {
+        // Kills what the program left running, and reaps it.
+        tree.wait()
+    };
     *leader
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    // A process that left the group can still hold the pipe: what it writes
+    // A process that left the tree can still hold the pipe: what it writes
     // within the drain is read, then the pipe is closed on it.
     output.drain(DRAIN);
     let output = output.finish();
     let end = match (killed, status) {
         (Some(reason), _) => End::Killed(reason),
-        (None, Ok(status)) => match (status.code(), process_group::signal_of(&status)) {
+        (None, Ok(status)) => match (status.code(), signal_of(&status)) {
             (Some(code), _) => End::Exited(code),
             (None, Some(signal)) => End::Signalled(signal),
             (None, None) => End::Exited(-1),
@@ -743,47 +729,32 @@ fn run(
     }
 }
 
-/// Whether any of group `group` is left alive but its leader `child`,
-/// which isn't reaped: the leader runs, or (on Linux) another member that
-/// isn't a zombie does. Elsewhere on Unix, any member, so the leader's
-/// zombie keeps the grace going to its end.
-fn group_alive(group: process_group::GroupId, child: &std::process::Child) -> bool {
-    if !process_group::exited(child) {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return true;
-        };
-        entries.flatten().any(|entry| {
-            let Some(pid) = (entry.file_name().to_str()).and_then(|name| name.parse::<i32>().ok())
-            else {
-                return false;
-            };
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                return false;
-            };
-            // `pid (comm) state ppid pgrp …`; comm may hold spaces and `)`.
-            let Some((_, rest)) = stat.rsplit_once(") ") else {
-                return false;
-            };
-            let mut fields = rest.split(' ');
-            let state = fields.next();
-            let pgrp = fields.nth(1).and_then(|pgrp| pgrp.parse::<i32>().ok());
-            pgrp == Some(group) && !matches!(state, Some("Z" | "X" | "x"))
-        })
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        // SAFETY: signal 0 only asks whether the group has a member; its
-        // leader isn't reaped, so it keeps its id.
-        unsafe { libc::kill(-group, 0) == 0 }
-    }
+/// Cancels `tree` with `grace`, reading `output` meanwhile: what is cleaning
+/// up after `SIGTERM` would otherwise block on a full pipe.
+fn end_within(
+    tree: &mut ProcessTree,
+    grace: Duration,
+    output: &mut Output,
+) -> std::io::Result<ExitStatus> {
+    thread::scope(|scope| {
+        let ending = scope.spawn(|| tree.cancel_within(grace));
+        while !ending.is_finished() {
+            output.pump(POLL);
+        }
+        ending
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// The signal that ended a process, if one did: never, on Windows.
+pub(crate) fn signal_of(status: &ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    return std::os::unix::process::ExitStatusExt::signal(status);
     #[cfg(windows)]
     {
-        let _ = group;
-        false
+        let _ = status;
+        None
     }
 }
 
