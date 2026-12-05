@@ -1,7 +1,7 @@
 # Downloads by platform
 
 Each GitHub Release of Tenmoku carries one download per platform, each with a `.sha256` beside
-it, built by `.github/workflows/release.yml` (one job per platform, then one publish job; see
+it, built by `.github/workflows/release.yml` (one job or matrix leg per platform, then one publish job; see
 [macos-signing.md](macos-signing.md), "Releasing"):
 
 | Download | For | What it is |
@@ -12,13 +12,15 @@ it, built by `.github/workflows/release.yml` (one job per platform, then one pub
 | `Tenmoku-X.Y.Z-windows-x64.zip`, `-windows-arm64.zip` | the same PCs | a portable folder: `tenmoku.exe` and `Licenses\` |
 | `Tenmoku-X.Y.Z-linux-x86_64.AppImage` | Linux on x86_64 with glibc (the release notes name the oldest glibc) | **one file to run**, which updates itself |
 | `Tenmoku-X.Y.Z-linux-x86_64.tar.gz` | the same | a portable folder: `tenmoku`, a desktop entry, the icon, `install.sh` and `Licenses/` |
+| `Tenmoku-X.Y.Z-linux-arm64.AppImage` | Linux on ARM64 (aarch64) with glibc, such as Asahi Linux, a Raspberry Pi 5 or an ARM cloud VM (the release notes name the oldest glibc) | the same, built for ARM64 |
+| `Tenmoku-X.Y.Z-linux-arm64.tar.gz` | the same | the same portable folder, built for ARM64 |
 
 The installers are made by [Velopack](https://velopack.io) (`vpk`), which also does the updates
 on Windows and Linux. Its update feeds are release files too: `releases.<os>-<arch>-stable.json`
-(`windows-x64`, `windows-arm64`, `linux-x86_64`), the `-preview.json` ones beside them, and the
+(`windows-x64`, `windows-arm64`, `linux-x86_64`, `linux-arm64`), the `-preview.json` ones beside them, and the
 `.nupkg` each lists; you never download those by hand. Nothing here needs administrator
 rights. Every build job runs what it built before uploading it: `--version` on each binary, a silent install, run and uninstall of each Setup.exe,
-and a 5 s launch under Xvfb of the Linux binary and of the AppImage.
+and a 5 s launch under Xvfb of each Linux binary and AppImage, on its own architecture.
 
 **These builds are not signed with a publisher certificate yet** (no Authenticode certificate,
 and the macOS app is ad-hoc signed until the Developer ID secrets exist). The OS warns the first
@@ -95,10 +97,15 @@ The app needs a GPU with Direct3D 11, which every supported Windows PC has.
 
 ## Linux
 
+There is a build for each architecture: `linux-x86_64` (Intel and AMD) and `linux-arm64`
+(aarch64). `uname -m` says which you have: `x86_64`, or `aarch64` for the arm64 build. The
+commands below are for x86_64; for ARM64, write `linux-arm64` where they say `linux-x86_64`.
+Check for Updates keeps each on its own architecture's feed.
+
 **The AppImage (recommended).** One file, nothing to unpack:
 
 ```sh
-chmod +x Tenmoku-X.Y.Z-linux-x86_64.AppImage
+chmod +x Tenmoku-X.Y.Z-linux-x86_64.AppImage   # or Tenmoku-X.Y.Z-linux-arm64.AppImage
 ./Tenmoku-X.Y.Z-linux-x86_64.AppImage
 ```
 
@@ -115,8 +122,8 @@ integrator (such as Gear Lever or AppImageLauncher), or the tar.gz's `install.sh
 
 ```sh
 mkdir -p ~/.local/opt   # or anywhere
-tar -xzf Tenmoku-X.Y.Z-linux-x86_64.tar.gz -C ~/.local/opt
-~/.local/opt/Tenmoku-X.Y.Z-linux-x86_64/install.sh
+tar -xzf Tenmoku-X.Y.Z-linux-x86_64.tar.gz -C ~/.local/opt   # or -linux-arm64.tar.gz
+~/.local/opt/Tenmoku-X.Y.Z-linux-x86_64/install.sh             # or -linux-arm64/install.sh
 ```
 
 `install.sh` links `~/.local/bin/tenmoku` to the binary and puts the desktop entry and icon under
@@ -130,7 +137,8 @@ desktop installs have, and loads the Vulkan loader (`libvulkan1`) and a Vulkan d
 starts: Mesa's on most distributions (`mesa-vulkan-drivers` on Debian and Ubuntu,
 `vulkan-radeon` or `vulkan-intel` on Arch). It runs on X11 and on Wayland. A distribution
 whose glibc is older than the release notes name cannot run it (0.2.x is built on Ubuntu
-24.04 and needs glibc 2.39: Ubuntu 24.04, Debian 13, Fedora 40 or later).
+24.04, x86_64 and ARM64 alike, and needs glibc 2.39: Ubuntu 24.04, Debian 13, Fedora 40 or
+later).
 
 The Velopack feed URL is baked in at build time from `github.repository`
 (`https://github.com/<owner>/<repo>/releases/latest/download`), so builds made

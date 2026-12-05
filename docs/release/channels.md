@@ -68,7 +68,7 @@ These steps cut `0.3.1-preview.1`; use the version you are cutting.
    git push origin v0.3.1-preview.1
    ```
 
-`.github/workflows/release.yml` then builds the same four platforms as a stable release,
+`.github/workflows/release.yml` then builds the same five platforms as a stable release,
 publishes a GitHub prerelease with the preview feeds only, and its `preview-feed` job copies those
 feeds to the rolling `preview` release (below).
 
@@ -110,13 +110,13 @@ While they are repository secrets, a branch with an edited workflow can still re
 | Sparkle (macOS) | `https://github.com/tenmoku-editor/tenmoku/releases/latest/download/appcast.xml` | `https://github.com/tenmoku-editor/tenmoku/releases/download/preview/appcast-preview.xml` |
 | Velopack (Windows, Linux) | `https://github.com/tenmoku-editor/tenmoku/releases/latest/download/releases.<os>-<arch>-stable.json` | `https://github.com/tenmoku-editor/tenmoku/releases/download/preview/releases.<os>-<arch>-preview.json` |
 
-`<os>-<arch>` is `windows-x64`, `windows-arm64` or `linux-x86_64`.
+`<os>-<arch>` is `windows-x64`, `windows-arm64`, `linux-x86_64` or `linux-arm64`.
 
 GitHub's `releases/latest/download` never serves a prerelease, so the preview feeds are in one
 **rolling prerelease tagged `preview`**. After every tagged release, preview or stable,
 `scripts/publish-preview-feed.sh` replaces what is there with that build's preview feeds, so the
 preview feed carries each stable release too (unless it is older than what the channel holds). The
-release holds `appcast-preview.xml`, the three Velopack preview feeds with their `.sig` files
+release holds `appcast-preview.xml`, the four Velopack preview feeds with their `.sig` files
 when signed, and the `.nupkg` packages they list. The macOS zip stays in the tagged release,
 which the appcast points to. The first tagged release to run the job creates the rolling release;
 until then the preview URLs answer 404.

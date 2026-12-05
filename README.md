@@ -10,8 +10,8 @@ pre-1.0: expect rough edges, and settings and the plugin API may change.
 
 ## Install
 
-Releases are built for four platforms: macOS on Apple Silicon, Windows x64,
-Windows ARM64 and Linux x86_64. See
+Releases are built for five platforms: macOS on Apple Silicon, Windows x64,
+Windows ARM64, Linux x86_64 and Linux ARM64. See
 [docs/release/platforms.md](docs/release/platforms.md) for each download.
 
 1. On macOS, download `Tenmoku-<version>-macos-arm64.zip` from the

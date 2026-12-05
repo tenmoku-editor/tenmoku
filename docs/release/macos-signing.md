@@ -111,7 +111,7 @@ expected for local builds.
 ## Releasing
 
 `.github/workflows/release.yml` does the steps above on a GitHub macOS arm64 runner, beside
-jobs that build the Windows x64, Windows ARM64 and Linux x86_64 downloads
+jobs that build the Windows x64, Windows ARM64, Linux x86_64 and Linux ARM64 downloads
 ([platforms.md](platforms.md)); one publish job attaches every job's files. To cut a
 release `X.Y.Z` (for a preview, `X.Y.Z-preview.N`, and what each channel gets, see
 [channels.md](channels.md)):
