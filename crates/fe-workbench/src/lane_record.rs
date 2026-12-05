@@ -867,7 +867,7 @@ pub(crate) enum RecordError {
     Stale,
     /// The worker was shut down.
     Closed,
-    /// The record couldn't be read.
+    /// The record couldn't be read or written.
     Io(io::Error),
     /// The lock couldn't be made or taken.
     Lock(io::Error),
@@ -1076,15 +1076,47 @@ impl RecordWorker {
     /// Writes `record` under `token`, unless a newer save of its folder is
     /// queued behind it. Nothing depends on the caller once it is queued.
     pub(crate) fn save(&self, token: RecordToken, record: LaneRecord) {
+        self.queue_save(token, record, None);
+    }
+
+    /// Writes `record` under `token` in its turn, even with a newer save
+    /// queued behind it (which may yet be refused), and says whether it is
+    /// on disk: for what may only start once it is.
+    pub(crate) fn persist(
+        &self,
+        token: RecordToken,
+        record: LaneRecord,
+    ) -> impl Future<Output = Result<(), RecordError>> + use<> {
+        let (tx, rx) = oneshot::channel();
+        self.queue_save(token, record, Some(tx));
+        async move { rx.await.unwrap_or(Err(RecordError::Closed)) }
+    }
+
+    /// [`RecordWorker::save`]'s job, and with `reply`
+    /// [`RecordWorker::persist`]'s.
+    fn queue_save(
+        &self,
+        token: RecordToken,
+        record: LaneRecord,
+        reply: Option<oneshot::Sender<Result<(), RecordError>>>,
+    ) {
         let seq = 1 + self.saves.fetch_add(1, Ordering::SeqCst);
         lock(&self.shared.newest).insert(token.dir.clone(), seq);
         self.submit(Box::new(move |shared| {
             let newest = lock(&shared.newest).get(&token.dir) == Some(&seq);
-            if !newest || !shared.allows(&token) || !shared.holds(&token) {
+            if !newest && reply.is_none() {
                 return;
             }
-            if let Err(error) = write_record(&token.dir, &record) {
+            let written = if shared.allows(&token) && shared.holds(&token) {
+                write_record(&token.dir, &record).map_err(RecordError::Io)
+            } else {
+                Err(RecordError::Stale)
+            };
+            if let Err(RecordError::Io(error)) = &written {
                 log::warn!("lanes: {}: {error}", token.dir.display());
+            }
+            if let Some(reply) = reply {
+                reply.send(written).ok();
             }
         }));
     }

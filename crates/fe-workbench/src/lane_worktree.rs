@@ -29,7 +29,9 @@
 //! - **In the background** ([`Jobs`]): a lane's freezes run one at a time,
 //!   and each completion (a worktree made, a revision frozen, a tree
 //!   checked) lands only if its lane and root still await it. A cleared
-//!   lane's worktree and refs stay in the record until they are removed.
+//!   lane's worktree and refs stay in the record until they are removed,
+//!   and so does a worktree being made, written there before git starts,
+//!   until it is its lane's or removed.
 
 use std::{
     cell::RefCell,
@@ -57,7 +59,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Workbench,
     ai_changes_buffers::{Made, with_editors},
-    lane_record::Refused,
+    lane_record::{RecordError, RecordWorker, Refused},
     lanes::LaneStore,
 };
 
@@ -809,8 +811,8 @@ pub(crate) struct Jobs {
     /// Cleared lanes' worktrees and refs, until removed: kept in the
     /// record, so a removal that couldn't run or failed is tried again. A
     /// worktree being made is here too until it is its lane's, so one made
-    /// for a request no longer awaited (the root left, the window closed)
-    /// is removed by the root's next owner.
+    /// for a request no longer awaited (the root left, the window closed),
+    /// or by a git that then failed, is removed by the root's next owner.
     pub(crate) cleared: Vec<WorktreeRefs>,
     /// Those being removed now, by namespace.
     removing: BTreeSet<String>,
@@ -852,8 +854,9 @@ impl Jobs {
     }
 }
 
-/// The worktrees being made in this process, by path: a cleared one is
-/// not removed while git is making it, whichever store asked.
+/// The worktrees being made in this process, by path: one is not removed
+/// from when it is asked for until its completion has been taken in,
+/// whichever store asked.
 static MAKING: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
 
 /// `path` noted as being made ([`MAKING`]) while this lives.
@@ -897,7 +900,8 @@ pub(crate) struct Asked {
 /// Why a lane's worktree wasn't made.
 #[derive(Debug)]
 pub(crate) enum MadeError {
-    /// The root's record isn't this window's, or the folder isn't trusted.
+    /// The root's record isn't this window's, the folder isn't trusted,
+    /// or the worktree couldn't be written there as to remove.
     Refused,
     /// The lane or the root went while it was being made: it was removed
     /// again.
@@ -957,6 +961,10 @@ impl Workbench {
             self.lane_not_made(id, cx);
             return Task::ready(Err(MadeError::Git(GitError::Gix(format!("lanes/{key}")))));
         };
+        let Some(token) = self.lanes.read(cx).record_token() else {
+            self.lane_not_made(id, cx);
+            return Task::ready(Err(MadeError::Refused));
+        };
         // Saved as to remove until it is the lane's: whatever becomes of
         // this request, the root's owner removes what it made.
         let pending = WorktreeRefs {
@@ -978,55 +986,103 @@ impl Workbench {
             ticket,
             namespace: namespace.as_str().to_owned(),
         };
-        let made = cx.background_spawn(async move {
-            let _making = making;
-            let repo = repo_at(&root, &grant)?;
-            LaneWorktree::make(&repo, &dir, &key, id)
-        });
+        // Git starts only once that is on disk: a save left to the store's
+        // next change is dropped if trust goes first.
+        let record = self.lane_record(cx);
+        let recorded = RecordWorker::of(cx).persist(token, record);
         cx.spawn(async move |this, cx| {
-            let made = made.await;
+            let recorded = recorded.await;
+            let making = this
+                .update(cx, |workbench, cx| {
+                    workbench.worktree_recorded(id, &asked, making, recorded, cx)
+                })
+                .unwrap_or(Err(MadeError::Superseded))?;
+            // The guard goes with git's result to where it is taken in: no
+            // cleanup runs on the worktree in between.
+            let made = cx.background_spawn(async move {
+                let made = repo_at(&root, &grant)
+                    .and_then(|repo| LaneWorktree::make(&repo, &dir, &key, id));
+                (making, made)
+            });
+            let (making, made) = made.await;
             this.update(cx, |workbench, cx| {
-                workbench.worktree_made(id, asked, made, cx)
+                workbench.worktree_made(id, asked, making, made, cx)
             })
             // The window went: what was made is in the record to remove.
             .unwrap_or(Err(MadeError::Superseded))
         })
     }
 
+    /// Whether lane `id`'s worktree is still awaited for the request
+    /// `asked`, under the ownership that asked.
+    fn awaits(&self, id: LaneId, asked: &Asked, cx: &gpui::App) -> bool {
+        let jobs = &self.lanes.read(cx).worktree_jobs;
+        jobs.generation == asked.generation
+            && (jobs.making.get(&id)).is_some_and(|(held, _)| *held == asked.ticket)
+    }
+
+    /// The write of lane `id`'s worktree as to remove came back as
+    /// `recorded`: `making` is handed back if git is to start. Not if it
+    /// couldn't be written (the creation is refused, and there is nothing
+    /// to remove), nor if it is no longer awaited or the lane went.
+    fn worktree_recorded(
+        &mut self,
+        id: LaneId,
+        asked: &Asked,
+        making: Making,
+        recorded: Result<(), RecordError>,
+        cx: &mut Context<Self>,
+    ) -> Result<Making, MadeError> {
+        let awaited = self.awaits(id, asked, cx);
+        if let Err(error) = recorded {
+            log::warn!("lane {}: worktree not recorded: {error:?}", id.get());
+            self.lanes.update(cx, |store, _| {
+                let jobs = &mut store.worktree_jobs;
+                jobs.cleared
+                    .retain(|held| held.namespace != asked.namespace);
+            });
+            if awaited {
+                self.lanes.update(cx, |store, _| {
+                    store.worktree_jobs.making.remove(&id);
+                });
+                self.lane_not_made(id, cx);
+            }
+            return Err(MadeError::Refused);
+        }
+        if !awaited {
+            return Err(MadeError::Superseded);
+        }
+        if self.lanes.read(cx).lane(id).is_none() {
+            self.lanes.update(cx, |store, cx| {
+                store.worktree_jobs.making.remove(&id);
+                cx.notify();
+            });
+            return Err(MadeError::Superseded);
+        }
+        Ok(making)
+    }
+
     /// Lane `id`'s worktree made (or not) for the request `asked`: held as
     /// the lane's if the request is still the lane's, under the ownership
-    /// that asked. Otherwise it stays in the record of the ownership that
-    /// asked, to remove ([`Jobs::cleared`]). One not made is dropped from
-    /// there: git made nothing.
+    /// that asked. Otherwise, and when git failed (a `post-checkout` hook
+    /// fails with the worktree made), it stays in the record of the
+    /// ownership that asked, to remove ([`Jobs::cleared`]). `making` is
+    /// held until it is the lane's or left to remove.
     fn worktree_made(
         &mut self,
         id: LaneId,
         asked: Asked,
+        making: Making,
         made: Result<WorktreeRefs, GitError>,
         cx: &mut Context<Self>,
     ) -> Result<PathBuf, MadeError> {
-        let Asked {
-            generation,
-            ticket,
-            namespace,
-        } = asked;
-        let asked = self.lanes.update(cx, |store, _| {
-            let jobs = &mut store.worktree_jobs;
-            let current = jobs.generation == generation
-                && jobs
-                    .making
-                    .get(&id)
-                    .is_some_and(|(held, _)| *held == ticket);
-            current
-                .then(|| jobs.making.remove(&id))
-                .flatten()
-                .map(|(_, asked)| asked)
-        });
-        let Some(asked) = asked else {
-            return Err(made.map_or_else(MadeError::Git, |_| MadeError::Superseded));
-        };
-        match made {
-            Ok(refs) if self.lanes.read(cx).lane(id).is_some() => {
+        let awaited = self.awaits(id, &asked, cx);
+        let turn_ended = awaited
+            && (self.lanes)
+                .update(cx, |store, _| store.worktree_jobs.making.remove(&id))
+                .is_some_and(|(_, turn_ended)| turn_ended);
+        let made = match made {
+            Ok(refs) if awaited && self.lanes.read(cx).lane(id).is_some() => {
                 let path = refs.path.clone();
                 self.lanes.update(cx, |store, cx| {
                     let jobs = &mut store.worktree_jobs;
@@ -1034,24 +1090,23 @@ impl Workbench {
                     store.set_worktree(LaneWorktree::restored(id, refs, Ledger::default()));
                     cx.notify();
                 });
-                if asked {
+                if turn_ended {
                     self.end_worktree_turn(id, cx).detach();
                 }
-                Ok(path)
+                return Ok(path);
             }
-            // The lane was cleared meanwhile: it is removed with the rest.
-            Ok(_) => {
-                self.clear_lane_worktrees(cx);
-                Err(MadeError::Superseded)
-            }
+            // No longer awaited, or the lane was cleared meanwhile.
+            Ok(_) => Err(MadeError::Superseded),
             Err(error) => {
-                self.lanes.update(cx, |store, _| {
-                    (store.worktree_jobs.cleared).retain(|held| held.namespace != namespace);
-                });
-                self.lane_not_made(id, cx);
+                if awaited {
+                    self.lane_not_made(id, cx);
+                }
                 Err(MadeError::Git(error))
             }
-        }
+        };
+        drop(making);
+        self.clear_lane_worktrees(cx);
+        made
     }
 
     /// Worktree lane `id`, its worktree not made: it ends and is cleared,

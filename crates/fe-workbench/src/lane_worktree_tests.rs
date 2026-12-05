@@ -29,7 +29,7 @@ use crate::{
     ai_changes_panel::AiChangesOp,
     lane_buffers::SharedLaneBuffers,
     lane_record::{
-        LaneRecord,
+        LaneRecord, RECORD, RecordWorker,
         lane_record_tests::{close, draw, set_root, setup},
         read_record, record_dir, write_record,
     },
@@ -608,18 +608,70 @@ fn a_worktree_made_after_its_root_is_left_is_removed_by_the_roots_next_owner(
     assert!(cleared_on_disk(root.path(), state.path()).is_empty());
 }
 
+/// Runs the work one task at a time, the record worker's when no task is
+/// ready, until git has made the worktree at `path`: its completion isn't
+/// taken in yet.
+fn run_until_made(path: &Path, cx: &mut VisualTestContext) {
+    while !path.exists() {
+        if !cx.executor().tick() {
+            let ran = cx.update(|_, cx| RecordWorker::of(cx).run_pending());
+            assert!(ran > 0, "nothing left to run, and no worktree");
+        }
+    }
+}
+
+/// Where lane `id`'s worktree of the repository at `root` goes.
+fn worktree_dir(root: &Path, state: &Path, id: LaneId) -> PathBuf {
+    record_dir(state, root).join(id.get().to_string())
+}
+
+/// What `made` came to, its work and what it starts run.
+fn outcome(
+    made: gpui::Task<Result<PathBuf, MadeError>>,
+    workbench: &Entity<Workbench>,
+    cx: &mut VisualTestContext,
+) -> Result<PathBuf, MadeError> {
+    let result = Rc::new(RefCell::new(None));
+    let out = result.clone();
+    workbench.update(cx, |_, cx| {
+        cx.spawn(async move |_, _| *out.borrow_mut() = Some(made.await))
+            .detach()
+    });
+    draw(cx);
+    result.take().expect("done")
+}
+
 #[gpui::test]
-fn a_worktree_made_after_trust_went_is_not_the_lanes(cx: &mut TestAppContext) {
+fn a_worktree_made_is_not_removed_before_it_is_the_lanes(cx: &mut TestAppContext) {
     let (root, state) = (repo(), tempfile::tempdir().unwrap());
     let (workbench, cx) = workbench_on(root.path(), state.path(), cx);
     let (id, made) = open_worktree_lane(&workbench, cx);
-    // Git has made it; its completion lands once trust went.
-    let path = make(root.path(), state.path(), id).refs.path;
+    let path = worktree_dir(root.path(), state.path(), id);
+    run_until_made(&path, cx);
+    assert_eq!(worktree_path(&workbench, id, cx), None, "not taken in yet");
 
-    cx.update(|_, cx| kiln_shell::trust::decide(root.path(), false, cx));
+    // A cleanup now, as a save of the lanes runs.
+    workbench.update(cx, |workbench, cx| workbench.clear_lane_worktrees(cx));
+    assert_eq!(outcome(made, &workbench, cx).unwrap(), path);
+    assert!(path.join("a.txt").exists());
+    assert_eq!(worktree_path(&workbench, id, cx), Some(path));
+    assert!(cleared_on_disk(root.path(), state.path()).is_empty());
+}
+
+#[gpui::test]
+fn a_worktree_made_after_trust_went_is_not_the_lanes(cx: &mut TestAppContext) {
+    let (root, state) = (repo(), tempfile::tempdir().unwrap());
+    let (mut app, mut b_app) = (cx.clone(), cx.clone());
+    let (workbench, a_cx) = workbench_on(root.path(), state.path(), cx);
+    let (id, made) = open_worktree_lane(&workbench, a_cx);
+    // Git has made it; its completion lands once trust went.
+    let path = worktree_dir(root.path(), state.path(), id);
+    run_until_made(&path, a_cx);
+
+    a_cx.update(|_, cx| kiln_shell::trust::decide(root.path(), false, cx));
     made.detach();
-    draw(cx);
-    assert_eq!(worktree_path(&workbench, id, cx), None);
+    draw(a_cx);
+    assert_eq!(worktree_path(&workbench, id, a_cx), None);
     assert!(
         path.exists(),
         "kept to remove: nothing runs for the root now"
@@ -633,7 +685,91 @@ fn a_worktree_made_after_trust_went_is_not_the_lanes(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>()
         })
     };
-    assert_eq!(jobs(&workbench, cx), std::slice::from_ref(&path));
+    assert_eq!(jobs(&workbench, a_cx), std::slice::from_ref(&path));
+
+    // The window closes, and nothing it held in memory is left: the
+    // root's next owner removes it by the record.
+    close(workbench, a_cx, &mut app);
+    assert_eq!(
+        cleared_on_disk(root.path(), state.path()),
+        std::slice::from_ref(&path)
+    );
+    app.update(|cx| kiln_shell::trust::decide(root.path(), true, cx));
+    let (_workbench, b_cx) = open_root(&mut b_app, root.path());
+    draw(b_cx);
+    assert!(!path.exists());
+    assert!(cleared_on_disk(root.path(), state.path()).is_empty());
+}
+
+#[gpui::test]
+fn a_worktree_asked_for_as_trust_goes_is_not_started(cx: &mut TestAppContext) {
+    let (root, state) = (repo(), tempfile::tempdir().unwrap());
+    let (workbench, cx) = workbench_on(root.path(), state.path(), cx);
+    let (id, made) = open_worktree_lane(&workbench, cx);
+    // Before its write to the record has run.
+    cx.update(|_, cx| kiln_shell::trust::decide(root.path(), false, cx));
+    assert!(matches!(
+        outcome(made, &workbench, cx),
+        Err(MadeError::Refused)
+    ));
+    assert!(!worktree_dir(root.path(), state.path(), id).exists());
+}
+
+#[gpui::test]
+fn a_worktree_that_cant_be_recorded_is_refused(cx: &mut TestAppContext) {
+    let (root, state) = (repo(), tempfile::tempdir().unwrap());
+    let (workbench, cx) = workbench_on(root.path(), state.path(), cx);
+    // The record can't be written: a directory is in its place.
+    let record = record_dir(state.path(), root.path()).join(RECORD);
+    fs::remove_file(&record).ok();
+    fs::create_dir_all(record.join("in-the-way")).unwrap();
+    let (id, made) = open_worktree_lane(&workbench, cx);
+    assert!(matches!(
+        outcome(made, &workbench, cx),
+        Err(MadeError::Refused)
+    ));
+    assert!(!worktree_dir(root.path(), state.path(), id).exists());
+    assert!(lane_of(&workbench, id, cx).is_none());
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_worktree_whose_post_checkout_hook_fails_is_kept_until_removed(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (root, state) = (repo(), tempfile::tempdir().unwrap());
+    // The hook fails with the worktree made, and locks it, so it can't be
+    // removed at once.
+    let hook = root.path().join(".git/hooks/post-checkout");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\ngit worktree lock \"$PWD\"\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let (workbench, cx) = workbench_on(root.path(), state.path(), cx);
+    let (id, made) = open_worktree_lane(&workbench, cx);
+    let path = worktree_dir(root.path(), state.path(), id);
+    assert!(matches!(
+        outcome(made, &workbench, cx),
+        Err(MadeError::Git(_))
+    ));
+    assert!(lane_of(&workbench, id, cx).is_none());
+    assert!(path.join("a.txt").exists());
+    assert_eq!(
+        cleared_on_disk(root.path(), state.path()),
+        std::slice::from_ref(&path)
+    );
+
+    // Unlocked, the next save removes it.
+    fs::remove_file(&hook).unwrap();
+    let held = path.to_str().unwrap();
+    git(root.path(), &["worktree", "unlock", held]);
+    workbench.update(cx, |workbench, cx| {
+        workbench.lanes.update(cx, |_, cx| cx.notify())
+    });
+    draw(cx);
+    assert!(!path.exists());
+    assert!(cleared_on_disk(root.path(), state.path()).is_empty());
+    let listed = git(root.path(), &["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains(held), "{listed}");
 }
 
 #[gpui::test]
