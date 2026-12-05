@@ -28,7 +28,7 @@ use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tenmoku_server::Hosts;
@@ -67,13 +67,55 @@ fn mapped(host_port: u16) -> PortSpec {
     }
 }
 
-/// A port nothing listens on here now.
+/// A port nothing listens on here now, and no other test is given.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    loop {
+        let port = reserve(1);
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// The first of `n` adjacent ports that are this caller's alone, among the
+/// tests of this process and of any running beside it. A port the system
+/// picks (`:0`) isn't: once let go for a forward to listen on, it can be
+/// picked again, by another test or as a connection's own port. So these sit
+/// below 32768, outside the ephemeral ranges of Linux (32768-60999) and
+/// macOS (49152-65535), in blocks a process claims by holding the first
+/// port of each until it exits.
+fn reserve(n: u16) -> u16 {
+    const BASE: u16 = 20_000;
+    const BLOCK: u16 = 100;
+    const BLOCKS: u16 = 80;
+    struct Claimed {
+        held: Vec<TcpListener>,
+        next: u16,
+        end: u16,
+    }
+    static CLAIMED: Mutex<Claimed> = Mutex::new(Claimed {
+        held: Vec::new(),
+        next: 0,
+        end: 0,
+    });
+    let mut claimed = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+    if claimed.end - claimed.next < n {
+        // Processes started together look from different places.
+        let from = (std::process::id() % u32::from(BLOCKS)) as u16;
+        let (first, listener) = (0..BLOCKS)
+            .find_map(|i| {
+                let first = BASE + (from + i) % BLOCKS * BLOCK;
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, first)).ok()?;
+                Some((first, listener))
+            })
+            .expect("a block of ports to claim");
+        claimed.held.push(listener);
+        claimed.next = first + 1;
+        claimed.end = first + BLOCK;
+    }
+    let port = claimed.next;
+    claimed.next += n;
+    port
 }
 
 /// Cuts the link, and waits until the client has seen it go.
@@ -110,18 +152,26 @@ fn read_to_close(tcp: &mut TcpStream) -> Vec<u8> {
 fn connect(forward: &Forward, app: &TcpListener) -> (TcpStream, TcpStream) {
     let mut local = TcpStream::connect(forward.local).unwrap();
     local.write_all(b"?").unwrap();
-    let mut b = [0];
     let mut remote = loop {
         let (mut remote, _) = app.accept().unwrap();
-        // Off Linux, a forward of a port the program holds here probes it
-        // first: that connection closes with nothing sent.
-        if remote.read(&mut b).unwrap_or(0) == 1 {
+        remote.set_read_timeout(Some(WAIT_LIMIT)).unwrap();
+        // Others reach the program's port too: off Linux, a forward of a
+        // port it holds here probes it first, sending nothing, and another
+        // test process may still take the port for one of its own (an HTTP
+        // client's request).
+        let mut b = [0];
+        if remote.read(&mut b).is_ok_and(|n| n == 1) && &b == b"?" {
             break remote;
         }
     };
+    remote.set_read_timeout(None).unwrap();
     remote.write_all(b"!").unwrap();
+    // An answer that never comes fails the test rather than hanging it.
+    local.set_read_timeout(Some(WAIT_LIMIT)).unwrap();
+    let mut b = [0];
     local.read_exact(&mut b).unwrap();
     assert_eq!(&b, b"!");
+    local.set_read_timeout(None).unwrap();
     (local, remote)
 }
 
@@ -377,9 +427,6 @@ fn forwarding_a_port_forwarded_already_keeps_the_forward() {
 fn remote_ports_are_forwarded_on_every_connect() {
     let s = served();
     let conn = Conn::new(s.connection);
-    // The local port first: macOS hands out ports in order, and `same`
-    // can't listen on its own port here (the host app holds it), so it
-    // takes the next free one, which a later `free_port` would be.
     let local = free_port();
     let (same_app, same) = host_app();
     let (mapped_app, mapped) = host_app();
@@ -416,6 +463,14 @@ fn remote_ports_are_forwarded_on_every_connect() {
 
 #[test]
 fn a_remote_port_that_cant_listen_is_reported_and_retried_on_the_next_connection() {
+    // One run of this at a time, among processes too: between letting the
+    // last port go and the retry, another run would take it. Held by a port
+    // of its own, below [`reserve`]'s blocks.
+    let mut turn = None;
+    eventually("this run's turn at the last port", || {
+        turn = TcpListener::bind((Ipv4Addr::LOCALHOST, 19_999)).ok();
+        turn.is_some()
+    });
     // The last port: there's no next one to move to. Held here, by this
     // test or by something else.
     let held = TcpListener::bind("127.0.0.1:65535");
@@ -508,9 +563,9 @@ fn a_port_a_program_holds_on_ipv6_loopback_counts_as_in_use() {
 #[test]
 fn the_next_free_port_is_found_past_a_long_run_in_use() {
     const RUN: u16 = 80;
-    // Below the systems' ephemeral ranges, so no other test's port lands
-    // in the run.
-    let (base, _run) = (20_000..30_000u16)
+    // Below the systems' ephemeral ranges and past [`reserve`]'s blocks, so
+    // no other test's port lands in the run.
+    let (base, _run) = (28_000..30_000u16)
         .step_by(usize::from(RUN) + 17)
         .find_map(|base| {
             let run: Option<Vec<TcpListener>> = (base..base + RUN)
@@ -767,38 +822,16 @@ fn an_error_from_the_host_ends_a_connection_short_of_credit() {
 }
 
 /// A listener on a port, and the port above it, free now, and the one above
-/// that free too, for a fallback to land on. All three sit
-/// below 32768, outside the ephemeral ranges of Linux (32768-60999) and macOS
-/// (49152-65535, handed out in ascending order, so a freed port above ours
-/// would be taken by the next connection). Each call steps a process-wide
-/// cursor by two, so tests running in parallel never share a candidate.
+/// that free too, for a fallback to land on. All three are this caller's
+/// ([`reserve`]).
 fn adjacent_pair() -> (TcpListener, u16) {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    const BASE: u16 = 20000;
-    const SPAN: u16 = 10000;
     loop {
-        let mut step = NEXT.load(Ordering::Relaxed);
-        if step == 0 {
-            // Different processes (parallel gates) start at different places.
-            let start = 1 + (std::process::id() % u32::from(SPAN / 2 - 1)) as u16 * 2;
-            step = match NEXT.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => start,
-                Err(now) => now,
-            };
-        }
-        let step = NEXT.fetch_add(2, Ordering::Relaxed);
-        let port = BASE + step % SPAN;
-        if port + 2 >= BASE + SPAN {
-            continue;
-        }
-        let Ok(low) = TcpListener::bind(("127.0.0.1", port)) else {
+        let port = reserve(3);
+        let bind = |p| TcpListener::bind((Ipv4Addr::LOCALHOST, p));
+        let Ok(low) = bind(port) else {
             continue;
         };
-        let (Ok(_above), Ok(_fallback)) = (
-            TcpListener::bind(("127.0.0.1", port + 1)),
-            TcpListener::bind(("127.0.0.1", port + 2)),
-        ) else {
+        let (Ok(_above), Ok(_fallback)) = (bind(port + 1), bind(port + 2)) else {
             continue;
         };
         return (low, port + 1);

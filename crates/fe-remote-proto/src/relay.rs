@@ -229,6 +229,9 @@ impl Shared {
                 Ok(0) => return self.end(Status::Ok),
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // Nor is its error: data reaching a socket shut both ways
+                // is answered with a reset, which the read may see first.
+                Err(_) if self.aborted() => return self.end(Status::Cancelled),
                 Err(e) => {
                     self.drop_connection();
                     return self.end(Status::Error(IoError::from(&e)));
