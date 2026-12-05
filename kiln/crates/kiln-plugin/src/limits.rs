@@ -2,9 +2,10 @@
 
 //! How far a plugin may go: how long a call into it runs, how much memory it holds, how many
 //! events wait for it and how much the host reads for it; and the limiter that holds its store
-//! to them. The call deadline bounds a call's wasm and its other imports; the programs a call
-//! runs (`process.spawn`) have their own [`PROGRAM_DEADLINE`], which the call deadline doesn't
-//! count.
+//! to them. The call deadline bounds the plugin's own time: its wasm and its imports' own work.
+//! What a call waits on outside the plugin, the programs it runs (`process.spawn`), its
+//! `net.fetch`es and the app's answers to it (`commands.invoke`, and the app's main thread), comes
+//! out of its own [`PROGRAM_DEADLINE`] share instead, which the call deadline doesn't count.
 
 use std::time::Duration;
 
@@ -12,15 +13,16 @@ use serde::{Deserialize, Serialize};
 
 use wasmtime::{ResourceLimiter, StoreLimits, StoreLimitsBuilder};
 
-/// How long one call into a plugin may run before it is interrupted and the plugin unloaded.
-/// Time spent waiting on a program the call runs, or on a `net.fetch`, isn't counted: both
-/// count against [`PROGRAM_DEADLINE`] instead.
+/// How long one call into a plugin may run before it is interrupted and the plugin unloaded: the
+/// plugin's own time. Time spent waiting on a program the call runs, on a `net.fetch`, or on the
+/// app (a `commands.invoke`, or an import the app hands to its main thread) isn't counted: it
+/// counts against [`PROGRAM_DEADLINE`] instead.
 pub const CALL_DEADLINE: Duration = Duration::from_millis(100);
 
-/// How long a plugin's program runs and `net.fetch`es may take, all of one call together (each
-/// run is killed, and each fetch's timeout capped, at what is left of the call's share). The call's
-/// [`CALL_DEADLINE`] doesn't count that time, so a call holds its thread at most
-/// `CALL_DEADLINE + PROGRAM_DEADLINE`.
+/// How long a plugin's program runs, `net.fetch`es and waits on the app may take, all of one call
+/// together (each run is killed, each fetch's timeout capped, and each wait on the app given up,
+/// at what is left of the call's share). The call's [`CALL_DEADLINE`] doesn't count that time, so
+/// a call holds its thread at most `CALL_DEADLINE + PROGRAM_DEADLINE`.
 pub const PROGRAM_DEADLINE: Duration = Duration::from_secs(10);
 
 /// The most linear memory a plugin's store holds, across all its memories.

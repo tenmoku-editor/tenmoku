@@ -242,6 +242,7 @@ mod pane_toolbar;
 mod pane_toolbar_no_path_item;
 mod pdf_notice;
 mod plugin_edit_origin;
+mod plugin_main_thread_wait;
 mod pre_commit_checks;
 mod problems_ask_agent;
 mod problems_b3;

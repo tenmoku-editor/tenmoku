@@ -14,7 +14,9 @@
 //! goes to the app's [`Dispatcher`] as a [`Request`], which the app runs on its registry; the
 //! registry authorizes it against the plugin's grants, with the [`CommandHost`] as its
 //! [`PluginPolicy`], and a refusal reaches the plugin as `denied`, naming what it lacks. The
-//! plugin waits for the answer only until its call's deadline.
+//! plugin waits for the answer only until its call's deadline, which in an interactive call
+//! doesn't count the wait: that comes out of the call's program share
+//! ([`PROGRAM_DEADLINE`](crate::limits::PROGRAM_DEADLINE)), as a `net.fetch` does.
 //!
 //! Each load of a plugin is one attachment to the host. Unloading revokes it: whatever the
 //! plugin's store still holds can then register, invoke and run nothing, even once the same id
@@ -44,7 +46,7 @@ use crate::runner::{Call, CallError, Plugin, Reply};
 
 /// Takes the invocations plugins make to the app, which runs each on its registry and
 /// answers it. It is called on the invoking plugin's thread and must not wait on the app: the
-/// plugin waits for the answer itself, up to its call's deadline.
+/// plugin waits for the answer itself, up to its call's deadline and its program share.
 pub trait Dispatcher: Send + Sync {
     fn dispatch(&self, request: Request);
 }
@@ -883,10 +885,29 @@ impl Host for HostState {
     }
 
     fn invoke(&mut self, id: String, args: String) -> Result<(), Error> {
-        match &self.commands.attached {
-            Some(attached) => attached.invoke(&id, &args, self.deadline, self.jobs.control()),
-            None => unimplemented("kiln:extension/commands.invoke"),
-        }
+        let Some(attached) = &self.commands.attached else {
+            return unimplemented("kiln:extension/commands.invoke");
+        };
+        let stop = self.jobs.control();
+        // An interactive call's wait for the app isn't charged to the call, as a fetch's isn't:
+        // it waits into the call's program share, and its wall time moves the call's deadline
+        // back. A job's waits count against its wall time. What the app's own imports charged
+        // since moves the deadline back first.
+        let elsewhere = self.program_runs.take_elsewhere();
+        self.deadline = self
+            .deadline
+            .and_then(|deadline| deadline.checked_add(elsewhere));
+        let (Some(deadline), None, Some(share)) =
+            (self.deadline, stop, self.program_runs.remaining())
+        else {
+            return attached.invoke(&id, &args, self.deadline, stop);
+        };
+        let started = Instant::now();
+        let waited = deadline.checked_add(share).unwrap_or(deadline);
+        let invoked = attached.invoke(&id, &args, Some(waited), None);
+        let charged = self.program_runs.charge(started.elapsed());
+        self.deadline = deadline.checked_add(charged);
+        invoked
     }
 }
 
@@ -987,6 +1008,77 @@ mod tests {
             );
             assert!(!invoking());
         });
+    }
+
+    #[test]
+    fn an_interactive_invoke_waits_into_the_program_share() {
+        let withheld = Arc::new(Withheld::default());
+        let host = CommandHost::new([], Arc::clone(&withheld) as Arc<dyn Dispatcher>);
+        let grants: Grants = [Capability::Commands].into_iter().collect();
+        let mut state = HostState::new(Box::new(|_, _| {}));
+        state.commands = State::new("acme.tool", &grants, &host).unwrap();
+        state.program_runs.arm(Duration::from_secs(10));
+        let deadline = Instant::now() + Duration::from_millis(50);
+        state.deadline = Some(deadline);
+        let late = Duration::from_millis(200);
+        let invoked = thread::scope(|scope| {
+            // The app answers well after the call's own deadline, within its share.
+            scope.spawn(|| {
+                while held(&withheld) == 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                thread::sleep(late);
+                let request = lock(&withheld.0).pop().unwrap();
+                request.run(|_| Ok(()));
+            });
+            Host::invoke(&mut state, "x.later".to_owned(), "{}".to_owned())
+        });
+        let returned = Instant::now();
+        assert_eq!(invoked, Ok(()));
+        // The wait was charged to the share, and the call's deadline moved back by it.
+        let charged = state.program_runs.spent();
+        assert!(charged >= late, "{charged:?}");
+        assert_eq!(state.deadline, deadline.checked_add(charged));
+        assert!(state.deadline.unwrap() > returned);
+    }
+
+    #[test]
+    fn an_invoke_after_a_wait_charged_elsewhere_has_what_is_left_of_the_share() {
+        let withheld = Arc::new(Withheld::default());
+        let host = CommandHost::new([], Arc::clone(&withheld) as Arc<dyn Dispatcher>);
+        let grants: Grants = [Capability::Commands].into_iter().collect();
+        let mut state = HostState::new(Box::new(|_, _| {}));
+        state.commands = State::new("acme.tool", &grants, &host).unwrap();
+        state.program_runs.arm(Duration::from_secs(1));
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(50);
+        state.deadline = Some(deadline);
+        // As an import the app serves waits 600 ms on its main thread and charges it.
+        let waited = Duration::from_millis(600);
+        thread::sleep(waited);
+        let elsewhere = state.program_runs.charge_elsewhere(started.elapsed());
+        assert!(elsewhere >= waited, "{elsewhere:?}");
+        // The app answers the invoke 150 ms on: past the call's deadline and what is left of
+        // the share counted from it, but within the share once the wait moved the deadline.
+        let late = Duration::from_millis(150);
+        let invoked = thread::scope(|scope| {
+            scope.spawn(|| {
+                while held(&withheld) == 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                thread::sleep(late);
+                let request = lock(&withheld.0).pop().unwrap();
+                request.run(|_| Ok(()));
+            });
+            Host::invoke(&mut state, "x.later".to_owned(), "{}".to_owned())
+        });
+        let returned = Instant::now();
+        assert_eq!(invoked, Ok(()));
+        // Each charge moved the store's deadline once, as it moved the runner's.
+        let spent = state.program_runs.spent();
+        assert_eq!(state.deadline, deadline.checked_add(spent));
+        assert!(state.deadline.unwrap() > returned);
+        assert_eq!(state.program_runs.take_elsewhere(), Duration::ZERO);
     }
 
     #[test]

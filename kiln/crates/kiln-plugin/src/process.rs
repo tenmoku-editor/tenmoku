@@ -45,8 +45,10 @@ use crate::process_stream::{self, Streams};
 /// What the program runs of the call now running have used of its share, and what is left.
 ///
 /// The runner arms it at each call's start with the call's budget and disarms it at the end;
-/// [`HostState`]'s `spawn` charges each run's wall time to it, and the runner moves the call's
-/// deadline back by that time. Armed, a run is killed at the earlier of its own deadline and the
+/// [`HostState`]'s `spawn` charges each run's wall time to it, `net.fetch` each fetch's, and an
+/// interactive call's waits on the app (`commands.invoke`, and the app's own imports that hand
+/// work to its main thread) the time they waited. The runner moves the call's deadline back by
+/// that time. Armed, a run is killed at the earlier of its own deadline and the
 /// budget left. Unarmed, as with a [`State`] used without a runner, each run has its own deadline.
 /// Clones share one budget.
 #[derive(Clone, Default)]
@@ -59,6 +61,9 @@ struct BudgetCells {
     budget: AtomicU64,
     /// Nanoseconds the call's runs have taken.
     spent: AtomicU64,
+    /// Nanoseconds of `spent` charged by [`ProgramBudget::charge_elsewhere`] and not yet taken by
+    /// [`ProgramBudget::take_elsewhere`].
+    elsewhere: AtomicU64,
 }
 
 fn nanos(duration: Duration) -> u64 {
@@ -69,6 +74,7 @@ impl ProgramBudget {
     /// Starts a call whose runs may take `budget` in all.
     pub fn arm(&self, budget: Duration) {
         self.0.spent.store(0, Ordering::Release);
+        self.0.elsewhere.store(0, Ordering::Release);
         self.0.budget.store(nanos(budget), Ordering::Release);
         self.0.armed.store(true, Ordering::Release);
     }
@@ -77,6 +83,7 @@ impl ProgramBudget {
     pub fn disarm(&self) {
         self.0.armed.store(false, Ordering::Release);
         self.0.spent.store(0, Ordering::Release);
+        self.0.elsewhere.store(0, Ordering::Release);
     }
 
     /// How long the running call's program runs have taken.
@@ -90,8 +97,9 @@ impl ProgramBudget {
         deadline?.checked_add(self.spent())
     }
 
-    /// What is left of the call's share, if a call is running.
-    pub(crate) fn remaining(&self) -> Option<Duration> {
+    /// What is left of the call's share, if a call is running: how much longer than its own
+    /// deadline the call may still wait, on a program, a fetch or the app's main thread.
+    pub fn remaining(&self) -> Option<Duration> {
         self.0.armed.load(Ordering::Acquire).then(|| {
             let left = (self.0.budget.load(Ordering::Acquire))
                 .saturating_sub(self.0.spent.load(Ordering::Acquire));
@@ -99,10 +107,11 @@ impl ProgramBudget {
         })
     }
 
-    /// Charges `taken` to the call's share, no more than is left of it, and returns what was
-    /// charged: the time the call's deadline moves back by, so the time a call can exclude from
-    /// its deadline is capped at its budget however many runs or refusals it makes.
-    pub(crate) fn charge(&self, taken: Duration) -> Duration {
+    /// Charges `taken`, time the call waited on something other than itself, to the call's
+    /// share, no more than is left of it, and returns what was charged: the time the call's
+    /// deadline moves back by, so the time a call can exclude from its deadline is capped at its
+    /// budget however many runs, fetches, waits or refusals it makes.
+    pub fn charge(&self, taken: Duration) -> Duration {
         let armed = self.0.armed.load(Ordering::Acquire);
         let budget = self.0.budget.load(Ordering::Acquire);
         let mut charged = 0;
@@ -119,6 +128,22 @@ impl ProgramBudget {
                 Some(spent.saturating_add(charged))
             });
         Duration::from_nanos(charged)
+    }
+
+    /// [`Self::charge`], by an import that can't move the store's [`HostState::deadline`] back
+    /// itself, such as one the app serves outside this crate: what it charged is held until
+    /// [`Self::take_elsewhere`] moves that deadline back by it, so every charge moves it once.
+    pub fn charge_elsewhere(&self, taken: Duration) -> Duration {
+        let charged = self.charge(taken);
+        self.0.elsewhere.fetch_add(nanos(charged), Ordering::AcqRel);
+        charged
+    }
+
+    /// What [`Self::charge_elsewhere`] charged since it was last taken, which the store's
+    /// [`HostState::deadline`] doesn't count yet: an import that waits by that deadline moves it
+    /// back by this first.
+    pub fn take_elsewhere(&self) -> Duration {
+        Duration::from_nanos(self.0.elsewhere.swap(0, Ordering::AcqRel))
     }
 }
 

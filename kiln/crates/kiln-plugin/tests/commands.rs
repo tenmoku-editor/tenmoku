@@ -24,7 +24,7 @@ use kiln_plugin::{
     bindings::{self, Error, Extension, HostState, Level},
     commands::{AttachError, CommandHost, Dispatcher, PluginCommand, PluginHandle, Request, State},
     engine::PluginEngine,
-    limits::Limits,
+    limits::{Limits, PROGRAM_DEADLINE},
     runner::{LoadError, Plugin},
 };
 use serde_json::{Value, json};
@@ -451,16 +451,19 @@ fn running_a_plugin_command_calls_run_command_under_the_deadline() {
     let after = hello.run(&Value::Null).unwrap_err();
     assert!(after.0.contains("unloaded"), "{after}");
 
-    // An invoke the app never answers ends at the deadline too, and its request is cancelled.
+    // An invoke the app never answers waits out the deadline and the call's program share, then
+    // the call times out, and its request is cancelled.
     let (host, withheld) = withholding();
     let (handle, _) = loaded(&host, deadline);
     let invoke = command(&host.commands(PLUGIN, &handle), "acme.tool.invoke");
-    let (error, took) = bounded(move || {
-        let started = Instant::now();
-        (invoke.run(&Value::Null).unwrap_err(), started.elapsed())
-    });
+    let started = Instant::now();
+    let error = invoke.run(&Value::Null).unwrap_err();
+    let took = started.elapsed();
     assert!(error.0.contains("timed out"), "{error}");
-    assert!(took >= deadline, "stopped after {took:?}");
+    assert!(
+        took >= deadline + PROGRAM_DEADLINE,
+        "stopped after {took:?}"
+    );
     assert_eq!(
         withheld.cancelled(),
         [true],

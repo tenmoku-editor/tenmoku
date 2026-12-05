@@ -12,10 +12,14 @@
 //! - **Buffers.** The buffers live on the main thread, where their views
 //!   are, and a plugin calls on its own thread, so each call is handed off
 //!   to the main thread with a bounded wait: the plugin waits for it until
-//!   its call's deadline ([`CallDeadline`]), which doesn't count the time
-//!   the call's program runs took, and no longer, the import
-//!   failing then. A call the main thread hasn't started by then never
-//!   runs ([`Handoff`]). A read gives the text, version, path
+//!   its call's deadline ([`CallDeadline`]), which counts only the
+//!   plugin's own time, plus what is left of the call's program share
+//!   ([`kiln_plugin::limits::PROGRAM_DEADLINE`]), and no longer, the import
+//!   failing then. The time it waited is charged to that share, as a
+//!   program run's or a `net.fetch`'s is, so a stalled main thread doesn't
+//!   run the call past its deadline. A background job's waits count against
+//!   its wall time instead. A call the main thread hasn't started by then
+//!   never runs ([`Handoff`]). A read gives the text, version, path
 //!   and language; an edit goes in through [`fe_buffer::Buffer::edit_from`]
 //!   under `Origin::Host("<id>")`, one undo step, refused as a conflict
 //!   once the buffer has moved past the version the plugin named; a
@@ -270,7 +274,11 @@ impl Bridge {
 const CANCEL_CHECK: Duration = Duration::from_millis(25);
 
 /// A job handed to the main thread, and what came of it. The plugin waits
-/// for it until the deadline and no longer, whether or not it has started.
+/// for it until the deadline and no longer, whether or not it has started:
+/// in an interactive call, the call's own deadline plus what is left of its
+/// program share, which the wait is then charged to, so the call's deadline
+/// moves back by it; in a background job, its deadline, the wait counting
+/// against the job's wall time.
 /// The main thread doesn't start it once the deadline has passed or the
 /// plugin has stopped waiting; one it started before then runs to its end,
 /// as nothing on the main thread stops halfway, and what it returns is
@@ -379,8 +387,9 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// When a plugin's running call must end, which its runner sets and clears
-/// around each call, moved back by the time the call's program runs took,
-/// as the runner's is. Clones share it.
+/// around each call, moved back by what the call's program share was
+/// charged (its program runs, fetches and waits on the app), as the
+/// runner's is. Clones share it.
 #[derive(Clone, Default)]
 pub(crate) struct CallDeadline {
     deadline: Arc<Mutex<Option<Instant>>>,
@@ -388,7 +397,7 @@ pub(crate) struct CallDeadline {
 }
 
 impl CallDeadline {
-    /// One the call's program runs, charged to `program_runs`, move back.
+    /// One that what is charged to `program_runs` moves back.
     pub(crate) fn new(program_runs: ProgramBudget) -> Self {
         Self {
             deadline: Arc::default(),
@@ -654,14 +663,31 @@ impl Buffers {
         &self,
         job: impl FnOnce(&mut App) -> R + Send + 'static,
     ) -> Result<R, Error> {
-        let deadline = (self.deadline.get()).unwrap_or_else(|| Instant::now() + self.fallback);
-        match &self.cancelled {
-            Some(cancelled) => {
-                (self.bridge)
-                    .on_main_cancelled_by(deadline, cancelled.clone(), move |_, cx| job(cx))
-            }
-            None => (self.bridge).on_main_unless(deadline, None, move |_, cx| job(cx)),
+        let deadline = self.deadline.get();
+        let fallback = || Instant::now() + self.fallback;
+        if let Some(cancelled) = &self.cancelled {
+            // A background job's waits count against its wall time.
+            let deadline = deadline.unwrap_or_else(fallback);
+            return (self.bridge).on_main_cancelled_by(
+                deadline,
+                cancelled.clone(),
+                move |_, cx| job(cx),
+            );
         }
+        let program_runs = &self.deadline.program_runs;
+        let (Some(deadline), Some(share)) = (deadline, program_runs.remaining()) else {
+            let deadline = deadline.unwrap_or_else(fallback);
+            return (self.bridge).on_main_unless(deadline, None, move |_, cx| job(cx));
+        };
+        // An interactive call's wait on the main thread isn't the plugin's own time: it waits
+        // into the call's program share, and what it waited is charged there, which moves the
+        // call's deadline back, as a program run's or a fetch's does: the runner's, and the
+        // store's for its own imports, which take it from `charge_elsewhere`.
+        let started = Instant::now();
+        let waited = deadline.checked_add(share).unwrap_or(deadline);
+        let returned = (self.bridge).on_main_unless(waited, None, move |_, cx| job(cx));
+        program_runs.charge_elsewhere(started.elapsed());
+        returned
     }
 }
 
