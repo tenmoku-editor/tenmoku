@@ -234,6 +234,10 @@ pub(crate) const ICON_NAMES: &[(&str, Icon)] = &[
     ("requirements.in", Icon::Package),
     ("requirements-dev.in", Icon::Package),
     ("constraints.txt", Icon::Package),
+    // Helm.
+    ("_helpers.tpl", Icon::Braces),
+    // ssh_config.
+    ("ssh_config", Icon::FileKey),
 ];
 
 /// Extensions without the dot, ASCII lowercase, whose icon isn't Lucide's:
@@ -434,6 +438,11 @@ pub(crate) const ICON_EXTENSIONS: &[(&str, Icon)] = &[
     ("tmpl", Icon::Braces),
     ("cshtml", Icon::Braces),
     ("razor", Icon::Braces),
+    // Pug.
+    ("pug", Icon::Braces),
+    ("jade", Icon::Braces),
+    // Helm.
+    ("tpl", Icon::Braces),
     // Lisps, in Racket's glyph.
     ("rktl", Icon::Parentheses),
     ("rktd", Icon::Parentheses),
@@ -522,11 +531,12 @@ pub(crate) const ICON_EXTENSIONS: &[(&str, Icon)] = &[
     ("rest", Icon::Globe),
     ("lean", Icon::LetterL),
     ("m", Icon::Apple),
+    // Objective-C++.
+    ("mm", Icon::Apple),
     ("nim", Icon::Crown),
     ("nims", Icon::Crown),
     ("nimble", Icon::Crown),
     ("pas", Icon::Calculator),
-    ("pp", Icon::Calculator),
     ("dpr", Icon::Calculator),
     ("dpk", Icon::Calculator),
     ("lpr", Icon::Calculator),
@@ -549,6 +559,10 @@ pub(crate) const ICON_EXTENSIONS: &[(&str, Icon)] = &[
     ("cls", Icon::Sigma),
     ("awk", Icon::FileTerminal),
     ("gawk", Icon::FileTerminal),
+    // Tcl.
+    ("tcl", Icon::FileTerminal),
+    ("tm", Icon::FileTerminal),
+    ("tk", Icon::FileTerminal),
     ("cue", Icon::SlidersHorizontal),
     ("service", Icon::SlidersHorizontal),
     ("timer", Icon::SlidersHorizontal),
@@ -556,6 +570,11 @@ pub(crate) const ICON_EXTENSIONS: &[(&str, Icon)] = &[
     ("mount", Icon::SlidersHorizontal),
     ("path", Icon::SlidersHorizontal),
     ("target", Icon::SlidersHorizontal),
+    // Puppet.
+    ("pp", Icon::SlidersHorizontal),
+    // Jsonnet.
+    ("jsonnet", Icon::SlidersHorizontal),
+    ("libsonnet", Icon::SlidersHorizontal),
     ("wit", Icon::FileBox),
     ("escript", Icon::LetterE),
     ("gvy", Icon::LetterG),
@@ -776,6 +795,10 @@ pub(crate) const FILE_NAMES: &[(&str, &str)] = &[
     ("requirements.in", SCRIPT),
     ("requirements-dev.in", SCRIPT),
     ("constraints.txt", SCRIPT),
+    // Helm.
+    ("_helpers.tpl", WEB),
+    // ssh_config.
+    ("ssh_config", CONFIG),
 ];
 
 /// Extensions without the dot, ASCII lowercase, to tints. A two-part key
@@ -990,6 +1013,11 @@ pub(crate) const EXTENSIONS: &[(&str, &str)] = &[
     ("tmpl", WEB),
     ("cshtml", WEB),
     ("razor", WEB),
+    // Pug.
+    ("pug", WEB),
+    ("jade", WEB),
+    // Helm.
+    ("tpl", WEB),
     ("rktl", CODE),
     ("rktd", CODE),
     ("scm", CODE),
@@ -1071,11 +1099,12 @@ pub(crate) const EXTENSIONS: &[(&str, &str)] = &[
     ("rest", WEB),
     ("lean", CODE),
     ("m", CODE),
+    // Objective-C++.
+    ("mm", CODE),
     ("nim", CODE),
     ("nims", CODE),
     ("nimble", CODE),
     ("pas", CODE),
-    ("pp", CODE),
     ("dpr", CODE),
     ("dpk", CODE),
     ("lpr", CODE),
@@ -1097,6 +1126,10 @@ pub(crate) const EXTENSIONS: &[(&str, &str)] = &[
     ("cls", MARKDOWN),
     ("awk", SCRIPT),
     ("gawk", SCRIPT),
+    // Tcl.
+    ("tcl", SCRIPT),
+    ("tm", SCRIPT),
+    ("tk", SCRIPT),
     ("cue", CONFIG),
     ("service", CONFIG),
     ("timer", CONFIG),
@@ -1104,6 +1137,11 @@ pub(crate) const EXTENSIONS: &[(&str, &str)] = &[
     ("mount", CONFIG),
     ("path", CONFIG),
     ("target", CONFIG),
+    // Puppet.
+    ("pp", CONFIG),
+    // Jsonnet.
+    ("jsonnet", CONFIG),
+    ("libsonnet", CONFIG),
     ("wit", DATA),
     ("escript", CODE),
     ("gvy", CODE),

@@ -411,7 +411,7 @@ const LANGUAGES: &[Language] = &[
         "pascal",
         Icon::Calculator,
         CODE,
-        &["pas", "pp", "dpr", "dpk", "lpr"],
+        &["pas", "dpr", "dpk", "lpr"],
         &[],
     ),
     (
