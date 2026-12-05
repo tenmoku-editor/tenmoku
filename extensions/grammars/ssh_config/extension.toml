@@ -1,0 +1,17 @@
+id = "tenmoku.grammar_ssh_config"
+name = "SSH config syntax"
+version = "0.5.0"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "ssh_config"
+wasm = "tree-sitter-ssh-config.wasm"
+extensions = []
+file_names = ["ssh_config"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+earlier_patterns_win = false
+line_comment = "#"

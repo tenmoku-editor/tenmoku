@@ -1,0 +1,12 @@
+# Where this extension's WebAssembly grammar comes from:
+# tree-sitter-ssh-config's repository at this commit, whose tree has the
+# generated parser.c, which scripts/build-grammar-wasm.sh fetches whole and
+# compiles. It has no scanner.
+git = "https://github.com/tree-sitter-grammars/tree-sitter-ssh-config"
+# The full 40-hex commit (version 0.5.0).
+rev = "0c35b243392268f48fd096607da192d76c843398"
+# The directory holding parser.c, relative to the repository.
+src = "src"
+# The export tree_sitter_<grammar>, which fixes the file name
+# tree-sitter-<grammar>.wasm (with - for _).
+grammar = "ssh_config"

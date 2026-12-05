@@ -1,0 +1,64 @@
+# System-wide OpenSSH client settings.
+# The first value found for a keyword wins, so defaults come last.
+
+Include ~/.ssh/config.d/*
+
+# Work machines, all but the jump host.
+Host *.work.example.com build-?? !bastion
+  HostName %h.internal.example.com
+  User deploy
+  Port 2222
+  IdentityFile ~/.ssh/id_ed25519
+  IdentityFile %d/.ssh/keys/%h_ed25519
+  IdentitiesOnly yes
+  ProxyJump admin@bastion:22
+  ForwardAgent no
+
+Host bastion # the way in
+  HostName bastion.example.com
+  User=admin
+  Port = 22
+  identityfile "~/.ssh/bastion key"
+  SERVERALIVEINTERVAL 60
+  serveraliveCountMax=3
+
+Host db
+  HostName 10.0.4.12
+  ProxyCommand ssh -W %h:%p bastion
+  LocalForward 8080 localhost:80
+  LocalForward *:5432 db.internal:5432
+  RemoteForward 9000 localhost:9000
+  DynamicForward 1080
+  PermitLocalCommand yes
+  LocalCommand echo "connected to %n" >> ~/.ssh/log
+
+Match host *.example.com,!bastion.example.com exec "test -f ~/.x"
+  ForwardX11 no
+  RemoteCommand tmux new-session -A -s main
+  RequestTTY force
+
+Match originalhost gh user git
+  KnownHostsCommand /usr/bin/printf '%s\n' "$HOME"
+  UserKnownHostsFile ~/.ssh/known_hosts ${HOME}/.ssh/known_hosts2
+
+Match final all
+  CanonicalizeHostname always
+  Compression yes
+
+Host *
+  AddKeysToAgent yes
+  ServerAliveInterval 60
+  StrictHostKeyChecking accept-new
+  SetEnv FOO=bar
+  SendEnv LANG LC_*
+  ControlMaster auto
+  ControlPath ~/.ssh/control/%r@%h:%p
+  ControlPersist 10m
+  # Seconds.
+  ConnectTimeout 15
+  RekeyLimit 1G 1h
+  HostKeyAlgorithms +ssh-ed25519,rsa-sha2-512
+  KexAlgorithms curve25519-sha256
+  PreferredAuthentications publickey,keyboard-interactive
+  IdentityAgent SSH_AUTH_SOCK
+  LogLevel VERBOSE
