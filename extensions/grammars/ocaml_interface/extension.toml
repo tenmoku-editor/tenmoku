@@ -1,0 +1,17 @@
+id = "tenmoku.grammar_ocaml_interface"
+name = "OCaml interface syntax"
+version = "0.26.0"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "ocaml_interface"
+wasm = "tree-sitter-ocaml-interface.wasm"
+extensions = ["mli"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+packs = ["functional"]
+earlier_patterns_win = false
+block_comment = ["(*", "*)"]

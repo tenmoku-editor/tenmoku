@@ -31,7 +31,11 @@ fn vs_code_json_extensions_and_names_are_json() {
         );
     }
     assert_eq!(language_name_for_path(Path::new("proj/yarn.lock")), None);
-    assert_eq!(language_name_for_path(Path::new("proj/x.jsonl")), None);
+    // JSON Lines is JSON too: tests/file_mappings.rs.
+    assert_eq!(
+        language_name_for_path(Path::new("proj/x.jsonl")),
+        Some("json")
+    );
 }
 
 #[cfg(feature = "toml")]

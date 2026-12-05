@@ -9,7 +9,13 @@ tenmoku = "1.0"
 [[contributes.grammars]]
 language = "objc"
 wasm = "tree-sitter-objc.wasm"
-extensions = ["m"]
+# `mm` is Objective-C++. tree-sitter-objc is Objective-C over tree-sitter-c,
+# not C++: in a .mm file the Objective-C and C parts highlight, while C++-only
+# constructs (namespaces, templates, `::` qualified names, `class`,
+# references, lambdas) parse as errors and stay plain or partly coloured.
+# There is no Objective-C++ tree-sitter grammar, and C++'s can't parse
+# `@interface` or `[obj msg]`, so Objective-C is the better owner.
+extensions = ["m", "mm"]
 highlights = "highlights.scm"
 injections = "injections.scm"
 packs = ["mobile", "systems"]

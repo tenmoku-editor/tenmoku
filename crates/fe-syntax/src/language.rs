@@ -146,7 +146,17 @@ impl std::fmt::Debug for Language {
 }
 
 /// Files whose name alone doesn't say what they are, by the end of their path:
-/// `(tail, language)`. Checked before file names and extensions.
+/// `(tail, language)`. Checked before file names and extensions, the first
+/// matching rule whose language is there winning.
+///
+/// A tail's components match the path's last ones, ignoring ASCII case; in
+/// its last component, `*` matches any run of characters but `/` (no other
+/// glob syntax). A rule naming a built-in language always applies; one naming
+/// a [registered](crate::register_language) language (Helm's, SSH config's)
+/// applies only while that language is registered, and until then the file
+/// goes by its name and extension (a chart's `templates/deploy.yaml` is
+/// `yaml` until Helm is installed). `files.associations` still win over
+/// these, as over everything else.
 const PATH_SUFFIXES: &[(&str, &str)] = &[
     (".git/config", "gitconfig"),
     (".config/git/config", "gitconfig"),
@@ -154,6 +164,13 @@ const PATH_SUFFIXES: &[(&str, &str)] = &[
     (".config/git/attributes", "gitattributes"),
     (".git/info/exclude", "gitignore"),
     (".config/git/ignore", "gitignore"),
+    // A YAML file in a `templates` folder that isn't Helm's highlights the
+    // same as `helm`, whose text is injected YAML.
+    ("templates/*.yaml", "helm"),
+    ("templates/*.yml", "helm"),
+    ("templates/*.tpl", "helm"),
+    (".ssh/config", "ssh_config"),
+    ("ssh_config.d/*.conf", "ssh_config"),
 ];
 
 /// Files named by how their name starts, whatever follows: `(prefix, language)`,
@@ -161,20 +178,51 @@ const PATH_SUFFIXES: &[(&str, &str)] = &[
 const FILE_NAME_PREFIXES: &[(&str, &str)] = &[(".env.", "dotenv"), ("Procfile.", "yaml")];
 
 /// Whether `path` ends with the components of `tail`, ignoring ASCII case as
-/// file names do.
+/// file names do, a `*` in its last component matching any run of
+/// characters.
 fn path_ends_with(path: &Path, tail: &str) -> bool {
     let mut components = path.components().rev();
-    tail.rsplit('/').all(|part| {
-        matches!(
-            components.next(),
-            Some(Component::Normal(name)) if name.eq_ignore_ascii_case(part)
-        )
+    tail.rsplit('/').enumerate().all(|(ix, part)| {
+        let Some(Component::Normal(name)) = components.next() else {
+            return false;
+        };
+        if ix == 0 {
+            name.to_str()
+                .is_some_and(|name| wildcard_match(part.as_bytes(), name.as_bytes()))
+        } else {
+            name.eq_ignore_ascii_case(part)
+        }
     })
 }
 
-/// The name of the language for a file, chosen by the end of its path, its
-/// extension or its name: a built-in language's, else a
-/// [registered](crate::register_language) one's, else by how its name starts.
+/// Whether `name` matches `pattern`, in which `*` matches any run of bytes
+/// and every other byte itself, ignoring ASCII case.
+fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|skip| wildcard_match(rest, &name[skip..])),
+        Some((first, rest)) => name.split_first().is_some_and(|(own, tail)| {
+            own.eq_ignore_ascii_case(first) && wildcard_match(rest, tail)
+        }),
+    }
+}
+
+/// The language the first rule of [`PATH_SUFFIXES`] matching `path` names,
+/// among those whose language is built in or registered now.
+fn language_by_path_suffix(path: &Path) -> Option<&'static str> {
+    PATH_SUFFIXES
+        .iter()
+        .filter(|(tail, _)| path_ends_with(path, tail))
+        .find_map(|(_, language)| {
+            built_in_name(language).or_else(|| runtime::by_name(language).map(Language::name))
+        })
+}
+
+/// The name of the language for a file, chosen by the end of its path
+/// (`.git/config`, a Helm chart's `templates/*.yaml` while Helm is
+/// registered; see [`PATH_SUFFIXES`]), its extension or its name: a built-in
+/// language's, else a [registered](crate::register_language) one's, else by
+/// how its name starts.
 /// A compound extension (`blade.php`) wins over a plain one (`php`), and the
 /// longest compound one wins; see [`Language::file_has_extension`].
 pub fn language_name_for_path(path: &Path) -> Option<&'static str> {
@@ -194,12 +242,11 @@ enum Owner {
 /// Who the file at `path` is for, were a language claiming `newcomer`, an
 /// extension, [registered](crate::register_language) after the rest.
 fn owner_for_path(path: &Path, newcomer: Option<&str>) -> Option<Owner> {
-    let by_tail = PATH_SUFFIXES
-        .iter()
-        .filter(|(tail, _)| path_ends_with(path, tail))
-        .find_map(|(_, language)| listed().find(|def| def.name == *language));
-    if let Some(def) = by_tail {
-        return Some(Owner::Known(def.name));
+    // A path rule's language, built in or registered, takes the file before
+    // any claim of its name or extension, the newcomer's too; a rule naming a
+    // language not there yet passes the file on.
+    if let Some(name) = language_by_path_suffix(path) {
+        return Some(Owner::Known(name));
     }
     let file_name = path.file_name()?.to_str()?;
     // A compound extension's language takes the file from any claiming its
@@ -372,6 +419,9 @@ const ALIASES: &[(&str, &str)] = &[
     ("javascriptreact", "javascript"),
     ("typescriptreact", "tsx"),
     ("jsonc", "json"),
+    ("jsonl", "json"),
+    ("ndjson", "json"),
+    ("jsonlines", "json"),
     ("xhtml", "html"),
     ("shtml", "html"),
     ("php3", "php"),
@@ -570,6 +620,9 @@ const DEFS: &[Def] = &[
         extensions: &[
             "json",
             "jsonc",
+            // JSON Lines: tree-sitter-json's document is any number of values.
+            "jsonl",
+            "ndjson",
             "webmanifest",
             "har",
             "jsonld",
