@@ -163,6 +163,8 @@ mod default_fonts;
 mod default_keymaps;
 mod dock_titles_locale;
 mod draft_commit_message;
+#[cfg(unix)]
+mod draft_type_change;
 mod editor_menu;
 mod editor_menu_context;
 mod editorconfig_clean_open;

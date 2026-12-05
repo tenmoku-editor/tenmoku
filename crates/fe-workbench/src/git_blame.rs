@@ -1298,7 +1298,7 @@ fn blame_row(
 /// A path as git writes it: as it is, or, if it has bytes git quotes
 /// (`core.quotePath`), in double quotes with C escapes: `\"`, `\\`, `\t`
 /// and the like, and each other byte as three octal digits.
-fn unquote(name: &[u8]) -> PathBuf {
+pub(super) fn unquote(name: &[u8]) -> PathBuf {
     let quoted = (name.strip_prefix(b"\"")).and_then(|name| name.strip_suffix(b"\""));
     let bytes = match quoted {
         None => name.to_vec(),

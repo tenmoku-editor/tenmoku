@@ -51,6 +51,7 @@
 //! the chat's key are checked again before anything is sent.
 
 use std::{
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -72,7 +73,7 @@ use gpui::{
 use kiln_l10n::tr;
 
 use super::{
-    Workbench,
+    Workbench, git_blame,
     git_commands::{self, GitCommand, GitOp, Owner, git_untrusted},
     git_stage,
 };
@@ -694,7 +695,7 @@ fn staged_files(
         let denied = chat_context::refusal(root.as_deref(), &real_workdir.join(relative));
         let diff = match denied {
             Some(_) => StagedDiff::Denied,
-            None => staged_diff(&repo, &status.path, change)?,
+            None => staged_diff(&repo, &status.path, relative, change)?,
         };
         let path = (relative.components())
             .map(|component| component.as_os_str().to_string_lossy())
@@ -709,7 +710,13 @@ fn staged_files(
 /// shown. Binary by the blobs' bytes, HEAD's or the index's, as git
 /// would judge them, whatever the patch shows: a mode change alone, or
 /// `.gitattributes` asking for a textual diff, doesn't send one.
-fn staged_diff(repo: &Repo, path: &Path, change: StagedChange) -> Result<StagedDiff, GitError> {
+/// `relative` is `path` in the working tree.
+fn staged_diff(
+    repo: &Repo,
+    path: &Path,
+    relative: &Path,
+    change: StagedChange,
+) -> Result<StagedDiff, GitError> {
     let most = chat_context::MAX_FILE as u64;
     let head_size = match change {
         StagedChange::Added => None,
@@ -729,16 +736,43 @@ fn staged_diff(repo: &Repo, path: &Path, change: StagedChange) -> Result<StagedD
         return Ok(StagedDiff::Binary);
     }
     let patch = repo.staged_patch(path)?;
-    // One file's patch has one header, and no line of a hunk starts so:
-    // more would be files that weren't vetted.
-    let headers = patch.lines().filter(|line| line.starts_with("diff --git "));
-    if headers.count() > 1 {
+    if !names_only(&patch, relative) {
         return Ok(StagedDiff::Denied);
     }
     Ok(match is_binary(&patch) {
         true => StagedDiff::Binary,
         false => StagedDiff::Text(patch),
     })
+}
+
+/// Whether every `diff --git` header of `patch` names the file at
+/// `relative`, so no file that wasn't vetted is in it. One file may have
+/// two: a file become a symlink, or the reverse, is deleted and added. No
+/// line of a hunk starts so.
+fn names_only(patch: &str, relative: &Path) -> bool {
+    // As git names it, with `/`.
+    let name = (relative.components())
+        .map(|component| component.as_os_str())
+        .collect::<Vec<_>>()
+        .join(OsStr::new("/"));
+    let side = |prefix: &str| {
+        let mut side = OsString::from(prefix);
+        side.push(&name);
+        side
+    };
+    let (old, new) = (side("a/"), side("b/"));
+    let plain = format!("{} {}", old.to_string_lossy(), new.to_string_lossy());
+    (patch.lines())
+        .filter_map(|line| line.strip_prefix("diff --git "))
+        .all(|names| {
+            // Both in quotes, or neither: a quote inside one is escaped.
+            names == plain
+                || names.find("\" \"").is_some_and(|at| {
+                    let (first, second) = (&names[..=at], &names[at + 2..]);
+                    git_blame::unquote(first.as_bytes()).as_os_str() == old
+                        && git_blame::unquote(second.as_bytes()).as_os_str() == new
+                })
+        })
 }
 
 /// Whether `patch`, git's, is of a binary file: it says so, and has no
@@ -793,3 +827,45 @@ fn truncated(text: &str, most: usize) -> String {
 #[cfg(test)]
 #[path = "git_commit_tests.rs"]
 mod git_commit_tests;
+
+#[cfg(test)]
+mod header_tests {
+    use std::path::Path;
+
+    use super::names_only;
+
+    fn header(names: &str) -> String {
+        format!("diff --git {names}\n@@ -1 +1 @@\n-diff --git a/x b/x\n+two\n")
+    }
+
+    #[test]
+    fn only_headers_naming_the_file_are_accepted() {
+        let path = Path::new("dir/a b.rs");
+        let own = header("a/dir/a b.rs b/dir/a b.rs");
+        assert!(names_only(&own, path));
+        assert!(names_only(&format!("{own}{own}"), path));
+        for other in [
+            "a/.env b/.env",
+            "a/dir/a b.rs b/.env",
+            "a/.env b/dir/a b.rs",
+            "a/dir/a b.rs/.env b/dir/a b.rs/.env",
+            "\"a/.env\" \"b/.env\"",
+        ] {
+            let other = header(other);
+            assert!(!names_only(&other, path), "{other}");
+            assert!(!names_only(&format!("{own}{other}"), path), "{other}");
+            assert!(!names_only(&format!("{other}{own}"), path), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_header_names_the_file() {
+        let path = Path::new("é\" \"x.rs");
+        let own = header(r#""a/\303\251\" \"x.rs" "b/\303\251\" \"x.rs""#);
+        assert!(names_only(&own, path));
+        assert!(!names_only(&own, Path::new("é.rs")));
+        // As with `core.quotePath` off.
+        let raw = header(r#""a/é\" \"x.rs" "b/é\" \"x.rs""#);
+        assert!(names_only(&raw, path));
+    }
+}
