@@ -276,9 +276,8 @@ pub(crate) fn clock(
 
 /// Whether `span` was cut short by its build's end: it was still being
 /// compiled in the last snapshot read, or it was compiled (not fresh) but
-/// never got an artifact, which a finished timeline leaves ending where it
-/// started, a compiled crate's artifact coming only after its `Compiling`
-/// line.
+/// never got an artifact (in a failed build, none but its build script's),
+/// which a finished timeline leaves ending where it started.
 fn cut_short(span: &fe_runlog::CrateSpan) -> bool {
     span.running || (!span.fresh && span.end <= span.start)
 }
@@ -814,7 +813,7 @@ impl BuildTimelineView {
     }
 
     /// Shows the Problems panel with the crate `span`'s first message
-    /// selected, if the panel lists one.
+    /// selected, if it has one with a place.
     fn open(&mut self, span: usize, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(run), Some(workbench)) = (self.run(), self.workbench.upgrade()) else {
             return;

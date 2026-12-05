@@ -73,6 +73,7 @@ fn span(name: &str, start: u64, end: u64, fresh: bool, dir: Option<&Path>) -> Cr
 fn warning(line: usize, text: &str) -> BuildMessage {
     BuildMessage {
         package: String::new(),
+        span: None,
         level: "warning".to_owned(),
         file: Some("src/main.rs".to_owned()),
         line: Some(line),

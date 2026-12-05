@@ -341,3 +341,137 @@ fn a_local_crate_has_its_folder() {
         ]
     );
 }
+
+fn target_artifact(id: &str, kind: &str, fresh: bool) -> String {
+    format!(
+        r#"{{"reason":"compiler-artifact","package_id":"{id}","target":{{"kind":["{kind}"]}},"fresh":{fresh}}}"#
+    )
+}
+
+/// The only crate of `parser`'s snapshot: whether it's running and fresh,
+/// and its start and end.
+fn only_crate(parser: &CargoParser) -> (bool, bool, Duration, Duration) {
+    let snapshot = parser.snapshot();
+    assert_eq!(snapshot.spans.len(), 1);
+    let span = &snapshot.spans[0];
+    (span.running, span.fresh, span.start, span.end)
+}
+
+#[test]
+fn a_cached_build_script_leaves_its_crate_to_run() {
+    let id = "path+file:///w/a#a@1.0.0";
+    let mut parser = CargoParser::new();
+    parser.feed_stdout(&target_artifact(id, "custom-build", true), ms(1));
+    parser.feed_stderr("   Compiling a v1.0.0 (/w/a)", ms(4));
+    assert_eq!(only_crate(&parser), (true, false, ms(4), ms(4)));
+    parser.feed_stdout(&target_artifact(id, "lib", false), ms(9));
+    assert_eq!(only_crate(&parser), (false, false, ms(4), ms(9)));
+    // A later target's artifact lengthens it.
+    parser.feed_stdout(&target_artifact(id, "bin", false), ms(12));
+    assert_eq!(only_crate(&parser), (false, false, ms(4), ms(12)));
+}
+
+#[test]
+fn a_build_script_compiled_for_its_crate_doesnt_end_it() {
+    let id = "path+file:///w/a#a@1.0.0";
+    let mut parser = CargoParser::new();
+    parser.feed_stderr("   Compiling a v1.0.0 (/w/a)", ms(1));
+    parser.feed_stdout(&target_artifact(id, "custom-build", false), ms(3));
+    parser.feed_stdout(
+        &format!(r#"{{"reason":"build-script-executed","package_id":"{id}"}}"#),
+        ms(5),
+    );
+    assert_eq!(only_crate(&parser), (true, false, ms(1), ms(5)));
+    // Cut short here, it ends where it started, as one with no artifact.
+    let mut failed = CargoParser::new();
+    failed.feed_stderr("   Compiling a v1.0.0 (/w/a)", ms(1));
+    failed.feed_stdout(&target_artifact(id, "custom-build", false), ms(3));
+    let span = &failed.finish().spans[0];
+    assert_eq!((span.running, span.start, span.end), (false, ms(1), ms(1)));
+
+    parser.feed_stdout(&target_artifact(id, "lib", false), ms(9));
+    assert_eq!(only_crate(&parser), (false, false, ms(1), ms(9)));
+}
+
+#[test]
+fn an_up_to_date_librarys_artifact_leaves_its_crate_to_run() {
+    let id = "path+file:///w/a#a@1.0.0";
+    let mut parser = CargoParser::new();
+    parser.feed_stdout(&target_artifact(id, "lib", true), ms(1));
+    parser.feed_stderr("   Compiling a v1.0.0 (/w/a)", ms(4));
+    assert!(only_crate(&parser).0);
+    parser.feed_stdout(&target_artifact(id, "bin", false), ms(9));
+    assert!(!only_crate(&parser).0);
+}
+
+#[test]
+fn an_artifact_read_before_its_compiling_line_ends_the_crate() {
+    let id = "path+file:///w/a#a@1.0.0";
+    let mut parser = CargoParser::new();
+    parser.feed_stdout(&target_artifact(id, "lib", false), ms(3));
+    parser.feed_stderr("   Compiling a v1.0.0 (/w/a)", ms(4));
+    assert!(!only_crate(&parser).0);
+}
+
+#[test]
+fn stderr_diagnostics_find_their_downloaded_crate() {
+    const INDEX: &str = "/home/u/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f";
+    let mut parser = CargoParser::new();
+    for line in [
+        "   Compiling dup v1.0.0",
+        "   Compiling dup v2.0.0",
+        "   Compiling dup v1.0.0 (https://example.com/dup.git#1a2b3c4d)",
+        "   Compiling one v0.1.0 (https://example.com/many?branch=main#99887766)",
+        "   Compiling two v0.1.0 (https://example.com/many?branch=main#99887766)",
+    ] {
+        parser.feed_stderr(line, ms(1));
+    }
+    let files = [
+        format!("{INDEX}/dup-2.0.0/src/lib.rs"),
+        format!("{INDEX}/dup-1.0.0/src/lib.rs"),
+        r"C:\u\.cargo\registry\src\index.crates.io-6f17d22bba15001f\dup-2.0.0\src\lib.rs"
+            .to_owned(),
+        "/home/u/.cargo/git/checkouts/dup-0123456789abcdef/1a2b3c4/src/lib.rs".to_owned(),
+        "/home/u/.cargo/git/checkouts/many-0123456789abcdef/9988776/two/src/lib.rs".to_owned(),
+        // Of neither of the repository's packages by name, another
+        // revision, another version, and the user's own.
+        "/home/u/.cargo/git/checkouts/many-0123456789abcdef/9988776/src/lib.rs".to_owned(),
+        "/home/u/.cargo/git/checkouts/dup-0123456789abcdef/fffffff/src/lib.rs".to_owned(),
+        format!("{INDEX}/dup-3.0.0/src/lib.rs"),
+        "src/lib.rs".to_owned(),
+    ];
+    for file in &files {
+        parser.feed_stderr("error: broken", ms(2));
+        parser.feed_stderr(&format!("  --> {file}:1:1"), ms(2));
+    }
+    let expected = [
+        Some(1),
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(4),
+        None,
+        None,
+        None,
+        None,
+    ];
+    let spans = |timeline: BuildTimeline| -> Vec<Option<usize>> {
+        timeline.messages.iter().map(|m| m.span).collect()
+    };
+    assert_eq!(spans(parser.snapshot()), expected);
+    assert_eq!(spans(parser.finish()), expected);
+}
+
+#[test]
+fn a_json_diagnostic_is_its_package_ids_crate() {
+    let mut parser = CargoParser::new();
+    parser.feed_stdout(&artifact(REG, false), ms(1));
+    parser.feed_stdout(&artifact(GIT, false), ms(2));
+    parser.feed_stdout(
+        &format!(
+            r#"{{"reason":"compiler-message","package_id":"{GIT}","message":{{"message":"unused","level":"warning","spans":[],"rendered":"warning: unused\n"}}}}"#
+        ),
+        ms(3),
+    );
+    assert_eq!(parser.finish().messages[0].span, Some(1));
+}

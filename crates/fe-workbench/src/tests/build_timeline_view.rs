@@ -65,6 +65,7 @@ fn span(name: &str, start: Duration, end: Duration, fresh: bool, dir: Option<&Pa
 fn message(level: &str, file: &str, line: usize, text: &str) -> BuildMessage {
     BuildMessage {
         package: String::new(),
+        span: None,
         level: level.to_owned(),
         file: Some(file.to_owned()),
         line: Some(line),
@@ -569,6 +570,120 @@ fn a_crate_row_selects_its_messages_in_problems(cx: &mut TestAppContext) {
         (project.workbench).read_with(project.cx, |workbench, _| workbench.terminal_dock().clone());
     let shown = bottom.read_with(project.cx, |dock, _| dock.dock().rail_highlighted());
     assert_eq!(shown, Some(crate::DockPanel::Problems.id()));
+}
+
+#[test]
+fn a_dependencys_messages_count_for_the_exact_crate() {
+    let dir = PathBuf::from("/w/app");
+    let mut timeline = timeline(&dir);
+    // A second `serde`, and a second local `app` in its own folder.
+    timeline
+        .spans
+        .push(span("serde", secs(1), secs(2), false, None));
+    let other = PathBuf::from("/w/other");
+    timeline
+        .spans
+        .push(span("app", secs(1), secs(2), false, Some(&other)));
+    let mut told = message("error", "/registry/serde/src/lib.rs", 1, "told");
+    told.span = Some(3);
+    // Named, but by a name two crates share: its file's folder tells.
+    let mut named = message("warning", "/w/other/src/lib.rs", 1, "named");
+    named.package = "app".to_owned();
+    // Nothing tells which `serde`.
+    let mut unknown = message("warning", "/elsewhere/lib.rs", 1, "unknown");
+    unknown.package = "serde".to_owned();
+    timeline.messages = vec![told, named, unknown];
+    assert_eq!(
+        crate_counts(&timeline, std::slice::from_ref(&dir)),
+        [(0, 0), (0, 0), (0, 0), (0, 1), (1, 0)]
+    );
+}
+
+/// The problem the Problems panel has selected, as its row shows it.
+fn selected_problem(project: &mut Project) -> Option<String> {
+    let panel = (project.workbench).read_with(project.cx, |workbench, cx| {
+        workbench.dock().read(cx).problems().clone()
+    });
+    panel.read_with(project.cx, |panel, _| {
+        let selected = panel.selected()?;
+        match &panel.shown_rows()[selected] {
+            ShownRow::Problem(_, message, ..) => Some(message.clone()),
+            _ => None,
+        }
+    })
+}
+
+/// Clicks the waterfall's `ix`th row.
+fn click_row(project: &mut Project, ix: usize) {
+    let row = project.cx.debug_bounds(row_selector(ix).leak()).unwrap();
+    project.cx.simulate_click(row.center(), Modifiers::none());
+    draw(project.cx);
+}
+
+#[gpui::test]
+fn an_older_builds_crate_row_lists_its_problems(cx: &mut TestAppContext) {
+    let mut project = project(cx, "#!/bin/sh\n");
+    let older = project.record();
+    let mut newer = timeline(project.dir.path());
+    newer.messages = vec![message("warning", "src/main.rs", 2, "newer")];
+    (project.workbench).update(project.cx, |workbench, cx| {
+        let end = RunEnd::Passed;
+        workbench.record_build_run("cargo build", newer, output(), end, cx)
+    });
+    let panel = (project.workbench).read_with(project.cx, |workbench, cx| {
+        workbench.dock().read(cx).problems().clone()
+    });
+    project.wait_until("the newer build's problems", |project| {
+        panel.read_with(project.cx, |panel, _| panel.shown_rows().len()) == 2
+    });
+    (project.workbench).update(project.cx, |workbench, cx| {
+        assert!(workbench.select_run(older, cx));
+    });
+    draw(project.cx);
+    draw(project.cx);
+    click_row(&mut project, 2);
+    project.wait_until("the older build's problem", |project| {
+        selected_problem(project).as_deref() == Some("unused variable: `x`")
+    });
+}
+
+/// A fake `cargo` that warns in `app` and waits for `go` beside it before
+/// `app`'s artifact.
+const WARNS: &str = r#"#!/bin/sh
+bin=$(dirname "$0")
+here=${FAKE_CARGO_PWD:-$(pwd)}
+echo "   Compiling app v0.1.0 ($here)" >&2
+echo "warning: early" >&2
+echo "  --> src/main.rs:2:9" >&2
+while [ ! -e "$bin/go" ]; do sleep 0.01; done
+printf '%s\n' '{"reason":"compiler-artifact","package_id":"path+file://'"$here"'#app@0.1.0","fresh":false}'
+printf '%s\n' '{"reason":"build-finished","success":true}'
+"#;
+
+#[gpui::test]
+fn a_running_builds_crate_row_lists_its_problems(cx: &mut TestAppContext) {
+    let mut project = project(cx, WARNS);
+    project.run("runs.build");
+    project.wait_until("the build to start", |project| {
+        project.newest_run().is_some()
+    });
+    let run = project.newest_run().unwrap().id;
+    project.workbench.update(project.cx, |workbench, cx| {
+        workbench.select_run(run, cx);
+    });
+    project.wait_until("app's warning", |project| {
+        project.rows().iter().any(|row| row.warnings == 1)
+    });
+    draw(project.cx);
+    click_row(&mut project, 0);
+    project.wait_until("the live problem", |project| {
+        selected_problem(project).as_deref() == Some("early")
+    });
+    assert!(project.newest_run().unwrap().status.is_running());
+    fs::write(project.bin.path().join("go"), "").unwrap();
+    project.wait_until("the build to end", |project| {
+        (project.newest_run()).is_some_and(|run| !run.status.is_running())
+    });
 }
 
 /// A fake `cargo` that starts `app` (in the folder it runs in) after

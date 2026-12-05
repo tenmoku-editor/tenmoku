@@ -43,7 +43,8 @@ pub struct CrateSpan {
     /// that failed may never be named).
     pub dir: Option<PathBuf>,
     /// In a [`CargoParser::snapshot`], it's being compiled: its `Compiling`
-    /// line has come and its artifact hasn't. Never in a finished timeline.
+    /// line has come and no artifact but its build script's has since. Never
+    /// in a finished timeline.
     pub running: bool,
 }
 
@@ -57,8 +58,13 @@ impl CrateSpan {
 /// A warning or error the compiler printed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildMessage {
-    /// The package it came from.
+    /// The package it came from, empty when cargo didn't say.
     pub package: String,
+    /// The index in [`BuildTimeline::spans`] of the very crate it came from:
+    /// the one its package id names, or the registry or git one whose
+    /// downloaded source has its file. None when neither tells, as for a
+    /// path package's diagnostic read from stderr.
+    pub span: Option<usize>,
     /// `warning`, `error`, …, as rustc says.
     pub level: String,
     /// The primary span's file, line and column (1-based), if it has one.
@@ -93,6 +99,9 @@ struct Entry {
     timed: Option<Duration>,
     /// A `compiler-artifact` has said whether the crate was fresh.
     artifact: bool,
+    /// An artifact of a target other than its build script has come: its
+    /// compiling is done.
+    done: bool,
     /// The package id, once an artifact, message or timing record named it.
     id: Option<String>,
     /// A `Compiling` line has said when the crate started.
@@ -109,7 +118,7 @@ impl Entry {
     /// crate's span is zero-length.
     fn finished(&self) -> CrateSpan {
         let mut span = self.span.clone();
-        if !self.artifact {
+        if !self.artifact || self.compiling {
             span.fresh = false;
         }
         if let Some(end) = self.timed.and_then(|timed| span.start.checked_add(timed)) {
@@ -162,6 +171,9 @@ impl CargoParser {
                     let fresh = message.get("fresh").and_then(Value::as_bool) == Some(true);
                     entry.span.fresh = (!entry.artifact || entry.span.fresh) && fresh;
                     entry.artifact = true;
+                    // Once it's being compiled, an up to date target's
+                    // artifact isn't what its `Compiling` line announced.
+                    entry.done |= !is_build_script(&message) && !(fresh && entry.compiling);
                 }
             }
             "timing-info" => {
@@ -220,6 +232,10 @@ impl CargoParser {
             if let Some(index) = existing {
                 let entry = &mut self.entries[index];
                 entry.compiling = true;
+                // Targets that were up to date don't end it. One already
+                // rebuilt does: its artifact overtook this line, the two
+                // streams being read apart.
+                entry.done &= !entry.span.fresh;
                 entry.span.start = at;
                 entry.span.end = entry.span.end.max(at);
                 entry.span.fresh = false;
@@ -242,6 +258,7 @@ impl CargoParser {
                 },
                 timed: None,
                 artifact: false,
+                done: false,
                 id: None,
                 compiling: true,
                 path,
@@ -260,6 +277,7 @@ impl CargoParser {
             }
             self.timeline.messages.push(BuildMessage {
                 package: String::new(),
+                span: None,
                 level: if is_error { "error" } else { "warning" }.to_owned(),
                 file: None,
                 line: None,
@@ -300,25 +318,86 @@ impl CargoParser {
             message.rendered.truncate(message.rendered.trim_end().len());
         }
         timeline.spans = (self.entries.iter())
-            .map(|entry| entry.finished())
+            .map(|entry| {
+                let mut span = entry.finished();
+                // A failed build cut this one short, perhaps after its build
+                // script: it ends where it started, as one with no artifact.
+                if !timeline.success && entry.compiling && !entry.done {
+                    span.end = span.start;
+                }
+                span
+            })
             .collect();
+        self.attribute(&mut timeline.messages);
         timeline
     }
 
     /// The build so far, for a waterfall that grows as it runs: the
     /// timeline [`CargoParser::finish`] would return if the build ended
-    /// now, but that a crate whose `Compiling` line has come and whose
-    /// artifact hasn't is [`CrateSpan::running`], and a diagnostic still
-    /// being read may have more lines to come.
+    /// now, but that a crate whose `Compiling` line has come and that has
+    /// had no artifact since, but its build script's, is
+    /// [`CrateSpan::running`] and ends at its latest artifact, and a
+    /// diagnostic still being read may have more lines to come.
     pub fn snapshot(&self) -> BuildTimeline {
         let mut timeline = self.timeline.clone();
         timeline.spans = (self.entries.iter())
             .map(|entry| CrateSpan {
-                running: entry.compiling && !entry.artifact,
+                running: entry.compiling && !entry.done,
                 ..entry.finished()
             })
             .collect();
+        self.attribute(&mut timeline.messages);
         timeline
+    }
+
+    /// Gives each message read from stderr, which names no package, the
+    /// registry or git crate whose downloaded source has its file.
+    fn attribute(&self, messages: &mut [BuildMessage]) {
+        for message in messages.iter_mut().filter(|m| m.span.is_none()) {
+            message.span = (message.file.as_deref()).and_then(|file| self.downloaded(file));
+        }
+    }
+
+    /// The only entry whose source cargo downloaded `file` is in:
+    /// `…/registry/src/<index>/<name>-<version>/…`, or
+    /// `…/git/checkouts/<repository>-<hash>/<revision>/…`, where of a
+    /// repository's packages it's the one a folder of the file is named for.
+    fn downloaded(&self, file: &str) -> Option<usize> {
+        let parts: Vec<&str> = file.split(['/', '\\']).collect();
+        let after = |first: &str, second: &str| {
+            (parts.windows(2))
+                .rposition(|pair| pair == [first, second])
+                .map(|at| &parts[at + 2..])
+        };
+        let only = |mut found: Vec<usize>| (found.len() == 1).then(|| found.remove(0));
+        let entries = || self.entries.iter().enumerate();
+        if let Some([_index, folder, ..]) = after("registry", "src") {
+            let found = entries().filter(|(_, entry)| {
+                let registry = match &entry.id {
+                    Some(id) => source_matches(None, id),
+                    None => entry.path.is_none(),
+                };
+                registry && *folder == format!("{}-{}", entry.span.name, entry.span.version)
+            });
+            return only(found.map(|(ix, _)| ix).collect());
+        }
+        let Some([checkout, revision, rest @ ..]) = after("git", "checkouts") else {
+            return None;
+        };
+        let (repository, _hash) = checkout.rsplit_once('-')?;
+        let found: Vec<usize> = entries()
+            .filter(|(_, entry)| {
+                // Only a compiled crate has errors, and its `Compiling`
+                // line's url ends in the revision.
+                (entry.path.as_deref()).is_some_and(|url| is_checkout_of(url, repository, revision))
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        let folders = &rest[..rest.len().saturating_sub(1)];
+        let named = folders.iter().rev().find_map(|folder| {
+            (found.iter().copied()).find(|&ix| self.entries[ix].span.name == *folder)
+        });
+        named.or_else(|| only(found))
     }
 
     /// The entry of package `id`: the one already bound to it, else the
@@ -350,6 +429,7 @@ impl CargoParser {
                 },
                 timed: None,
                 artifact: false,
+                done: false,
                 id: None,
                 compiling: false,
                 path: None,
@@ -381,12 +461,10 @@ impl CargoParser {
                 .find(|span| span.get("is_primary").and_then(Value::as_bool) == Some(true))
         });
         let package = package_id(message).map(split_package_id);
-        if let Some(id) = package_id(message) {
-            // Only so the crate starts no later than its first message: cargo
-            // replays a cached crate's warnings, so a message says nothing
-            // about freshness (its artifact does).
-            self.entry(id, at);
-        }
+        // Also so the crate starts no later than its first message: cargo
+        // replays a cached crate's warnings, so a message says nothing
+        // about freshness (its artifact does).
+        let span = package_id(message).map(|id| self.entry(id, at));
         if primary.is_none() && is_summary(field("message").unwrap_or_default()) {
             return;
         }
@@ -405,6 +483,7 @@ impl CargoParser {
         };
         self.timeline.messages.push(BuildMessage {
             package: package.map(|(name, _)| name).unwrap_or_default(),
+            span,
             level: level.to_owned(),
             file: primary
                 .and_then(|span| span.get("file_name"))
@@ -419,6 +498,29 @@ impl CargoParser {
 
 fn package_id(message: &serde_json::Map<String, Value>) -> Option<&str> {
     message.get("package_id").and_then(Value::as_str)
+}
+
+/// Whether a `compiler-artifact` is a build script's.
+fn is_build_script(message: &serde_json::Map<String, Value>) -> bool {
+    (message.get("target"))
+        .and_then(|target| target.get("kind"))
+        .and_then(Value::as_array)
+        .is_some_and(|kinds| kinds.iter().any(|kind| kind == "custom-build"))
+}
+
+/// Whether a git `Compiling` line's url, `…/repo.git?branch=x#1a2b3c4d`, is
+/// what cargo checked out as `<repository>-<hash>/<revision>`.
+fn is_checkout_of(url: &str, repository: &str, revision: &str) -> bool {
+    let Some((url, commit)) = url.rsplit_once('#') else {
+        return false;
+    };
+    let url = url.split('?').next().unwrap_or(url).trim_end_matches('/');
+    let name = url.rsplit('/').next().unwrap_or(url);
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    url.contains("://")
+        && name.eq_ignore_ascii_case(repository)
+        && !revision.is_empty()
+        && (commit.starts_with(revision) || revision.starts_with(commit))
 }
 
 /// Whether a `Compiling` line's parenthesised source (a path, a git url, or

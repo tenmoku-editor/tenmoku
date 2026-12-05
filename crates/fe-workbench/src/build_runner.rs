@@ -27,10 +27,12 @@
 //! for the screenshots ([`Workbench::record_build_run`]) has no program:
 //! its output and its timeline are given.
 //!
-//! A message is a crate's ([`message_crate`]) if cargo named its package,
+//! A message is a crate's ([`message_crate`]) if the parser told which
+//! ([`BuildMessage::span`]), else if only one crate has its package's name,
 //! else if its file is in the crate's folder, the innermost one that has
 //! it. A crate row of the waterfall selects its messages in the Problems
-//! panel ([`Workbench::show_crate_problems`]).
+//! panel ([`Workbench::show_crate_problems`]), listing that build's there
+//! first, whether it's an older one or still running, if they aren't.
 //!
 //! Once a build that wasn't cancelled ends, the messages the compiler gave a
 //! file and a line become problems in the Problems panel, as one source with
@@ -466,20 +468,28 @@ fn build_problems(
     (problems, of)
 }
 
-/// The crate in `spans` that `message` is of: the one cargo named, if it
-/// named one, else the local crate whose folder has its file, the innermost
-/// if they nest, a relative file being in one of `dirs` (the folders a
-/// relative file's looked for in). Nothing's read: a file in two of them
-/// goes to the innermost crate either has it in.
+/// The crate in `spans` that `message` is of: the one the parser told it
+/// came from; else the only one of its package's name, if cargo named it;
+/// else the local crate (of that name, if named) whose folder has its file,
+/// the innermost if they nest, a relative file being in one of `dirs` (the
+/// folders a relative file's looked for in). Nothing's read: a file in two
+/// of them goes to the innermost crate either has it in.
 pub(crate) fn message_crate(
     message: &BuildMessage,
     spans: &[CrateSpan],
     dirs: &[PathBuf],
 ) -> Option<usize> {
+    if let Some(ix) = message.span.filter(|&ix| ix < spans.len()) {
+        return Some(ix);
+    }
+    let named = |span: &CrateSpan| message.package.is_empty() || span.name == message.package;
     if !message.package.is_empty() {
-        let named = |span: &&CrateSpan| span.name == message.package;
-        let local = (spans.iter()).position(|span| span.local && named(&span));
-        return local.or_else(|| spans.iter().position(|span| named(&span)));
+        let mut found = (spans.iter().enumerate()).filter(|(_, span)| named(span));
+        match (found.next(), found.next()) {
+            (Some((ix, _)), None) => return Some(ix),
+            (None, _) => return None,
+            _ => {}
+        }
     }
     let file = Path::new(message.file.as_deref()?);
     let candidates: Vec<PathBuf> = match file.is_absolute() {
@@ -487,6 +497,7 @@ pub(crate) fn message_crate(
         false => dirs.iter().map(|dir| dir.join(file)).collect(),
     };
     (spans.iter().enumerate())
+        .filter(|(_, span)| named(span))
         .filter_map(|(ix, span)| Some((ix, span.dir.as_deref()?)))
         .filter(|(_, dir)| candidates.iter().any(|path| path.starts_with(dir)))
         .max_by_key(|(_, dir)| dir.components().count())
@@ -552,6 +563,13 @@ struct Kept {
     source: Option<u64>,
     /// The build whose problems it lists.
     listed: Option<RunId>,
+    /// How many of that build's messages there were when they were read.
+    listed_from: usize,
+    /// The newest build whose problems its end has listed: an older one's
+    /// end doesn't list over them, whatever a crate row has listed since.
+    newest_ended: Option<RunId>,
+    /// Reading the problems a crate row asked for, the last one's.
+    opening: Option<Task<()>>,
     /// The index of the message of the build each problem it lists is.
     listed_messages: Vec<usize>,
     /// Drops the builds whose runs [`Runs`](crate::runs::Runs) no longer
@@ -690,6 +708,9 @@ impl Workbench {
                 builds: Vec::new(),
                 source: None,
                 listed: None,
+                listed_from: 0,
+                newest_ended: None,
+                opening: None,
                 listed_messages: Vec::new(),
                 _changed: app.subscribe(&runs, move |runs, _: &RunsEvent, cx| {
                     prune(key, &runs, cx);
@@ -754,11 +775,12 @@ impl Workbench {
         };
         let title = title.unwrap_or_default();
         let listing = cx.spawn(async move |workbench, cx| {
+            let from = messages.len();
             let reading =
                 cx.background_spawn(async move { build_problems(&messages, &title, &dirs) });
             let (problems, messages) = reading.await;
             let listed = workbench.update(cx, |workbench, cx| {
-                workbench.list_build_problems(run, &root, problems, messages, cx)
+                workbench.list_ended_build(run, &root, problems, messages, from, cx)
             });
             listed.ok();
         });
@@ -769,26 +791,45 @@ impl Workbench {
         }
     }
 
-    /// Lists `problems`, those of the build `run` of `root`, in place of
-    /// what the last build listed, unless the root's changed or a build
-    /// started after it has listed its own.
-    fn list_build_problems(
+    /// Lists the problems of the build `run` of `root`, which has ended,
+    /// unless a build started after it has ended and listed its own: though
+    /// it does over what a crate row listed of `run` while it ran.
+    fn list_ended_build(
         &mut self,
         run: RunId,
         root: &Path,
         problems: Vec<SourceProblem>,
         messages: Vec<usize>,
+        from: usize,
         cx: &mut Context<Self>,
     ) {
         if self.root() != Some(root) {
             return;
         }
+        let Some(kept) = self.kept_builds_mut(cx) else {
+            return;
+        };
+        if kept.newest_ended.is_some_and(|newest| newest > run) && kept.listed != Some(run) {
+            return;
+        }
+        kept.newest_ended = kept.newest_ended.max(Some(run));
+        self.list_build_problems(run, problems, messages, from, cx);
+    }
+
+    /// Lists `problems`, those of the first `from` messages of the build
+    /// `run`, in place of what the panel listed of builds. `messages` is the
+    /// index of the message each is.
+    fn list_build_problems(
+        &mut self,
+        run: RunId,
+        problems: Vec<SourceProblem>,
+        messages: Vec<usize>,
+        from: usize,
+        cx: &mut Context<Self>,
+    ) {
         let Some(kept) = self.kept_builds(cx) else {
             return;
         };
-        if kept.listed.is_some_and(|listed| listed > run) {
-            return;
-        }
         let panel = self.dock().read(cx).problems().clone();
         let source = match kept.source {
             Some(source) => source,
@@ -797,6 +838,7 @@ impl Workbench {
         if let Some(kept) = self.kept_builds_mut(cx) {
             kept.source = Some(source);
             kept.listed = Some(run);
+            kept.listed_from = from;
             kept.listed_messages = messages;
         }
         panel.update(cx, |panel, _| panel.set_source(source, problems));
@@ -852,11 +894,72 @@ impl Workbench {
         Some((timeline, build.crate_dirs.clone()))
     }
 
-    /// Shows the Problems panel with the first problem it lists of the
-    /// crate `span` of the build `run` selected: the first of its messages
-    /// with a file and a line. False, and nothing shown, if the panel
-    /// doesn't list that build's problems or none is the crate's.
+    /// Shows the Problems panel with the first problem of the crate `span`
+    /// of the build `run` selected: the first of its messages with a file
+    /// and a line. If the panel doesn't list it, as for an older build or
+    /// one still running, that build's problems, as far as it's got, are
+    /// read off the main thread and listed first. Nothing happens if the
+    /// crate has no such message.
     pub(crate) fn show_crate_problems(
+        &mut self,
+        run: RunId,
+        span: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A later row's click is the one wanted.
+        if let Some(kept) = self.kept_builds_mut(cx) {
+            kept.opening = None;
+        }
+        let Some((timeline, dirs)) = self.build_shown(run, cx) else {
+            return;
+        };
+        let located = timeline.messages.iter().any(|message| {
+            message.file.is_some()
+                && message.line.is_some()
+                && message_crate(message, &timeline.spans, &dirs) == Some(span)
+        });
+        if !located || self.select_crate_problem(run, span, window, cx) {
+            return;
+        }
+        let Some(build) = self.build(run, cx) else {
+            return;
+        };
+        let (root, manifest_dirs) = (build.root.clone(), build.manifest_dirs.clone());
+        if self.root() != Some(root.as_path()) {
+            return;
+        }
+        let title = (self.runs().read(cx).get(run)).map(|run| run.title.clone());
+        let title = title.unwrap_or_default();
+        let messages = timeline.messages;
+        let opening = cx.spawn_in(window, async move |workbench, cx| {
+            let from = messages.len();
+            let reading = cx
+                .background_spawn(async move { build_problems(&messages, &title, &manifest_dirs) });
+            let (problems, messages) = reading.await;
+            let shown = workbench.update_in(cx, |workbench, window, cx| {
+                if workbench.root() != Some(root.as_path()) || workbench.build(run, cx).is_none() {
+                    return;
+                }
+                // Its end may have listed more of it meanwhile.
+                let fuller = (workbench.kept_builds(cx))
+                    .is_some_and(|kept| kept.listed == Some(run) && kept.listed_from > from);
+                if !fuller {
+                    workbench.list_build_problems(run, problems, messages, from, cx);
+                }
+                workbench.select_crate_problem(run, span, window, cx);
+            });
+            shown.ok();
+        });
+        if let Some(kept) = self.kept_builds_mut(cx) {
+            kept.opening = Some(opening);
+        }
+    }
+
+    /// Shows the Problems panel with the first problem it lists of the
+    /// crate `span` of the build `run` selected. False, and nothing shown,
+    /// if it doesn't list that build's problems or none is the crate's.
+    fn select_crate_problem(
         &mut self,
         run: RunId,
         span: usize,
@@ -874,10 +977,7 @@ impl Workbench {
                 .and_then(|message| message_crate(message, &timeline.spans, &dirs))
                 == Some(span)
         });
-        let Some((problem, _)) = first else {
-            return false;
-        };
-        let Some(source) = kept.source else {
+        let (Some((problem, _)), Some(source)) = (first, kept.source) else {
             return false;
         };
         self.run_dock_op(DockOp::Problems(ProblemsOp::Show), window, cx);
