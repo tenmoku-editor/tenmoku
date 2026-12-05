@@ -13,7 +13,8 @@
 //! - **Servers.** First-that-answers (§5): see
 //!   [`signature_help`](LspManager::signature_help). Trigger and retrigger
 //!   characters are each server's, and a typed one asks only the servers
-//!   listing it. External sources ([`crate::external`]) are asked after
+//!   listing it, as a retrigger character only while help is showing (a
+//!   lead placed alone is asked whatever it lists). External sources ([`crate::external`]) are asked after
 //!   every server, so one is used only when no server has help.
 //! - **Failures.** A timeout (`lsp.timeouts.signature_help`, 3 s) is no help. Other
 //!   failures are errors, if no other server has help.
@@ -130,10 +131,12 @@ impl LspManager {
     /// its `version`: sent only if the server has that version, as any
     /// [`document_request`](Self::document_request) is.
     ///
-    /// First-that-answers (§5): a buffer on one server asks it, whatever
-    /// it advertises, as ever. One on several asks, at once, each that has
+    /// First-that-answers (§5): a buffer on its lead alone asks it,
+    /// whatever it advertises, as ever. Any other asks, at once, each of
+    /// its servers (add-ons without the lead included) that has
     /// `signatureHelpProvider` and, for a typed character, lists it among
-    /// its trigger or retrigger characters; the first help in server order
+    /// its trigger characters, or, if help is already showing
+    /// (`is_retrigger`), its retrigger ones; the first help in server order
     /// (the lead first) is taken, waiting for each earlier server first.
     ///
     /// `Ok(None)` if no server has signatures, or none says within the
@@ -147,7 +150,8 @@ impl LspManager {
         context: SignatureContext,
     ) -> impl Future<Output = Result<Option<SignatureHelp>, LspError>> + Send + 'static + use<>
     {
-        let lone = self.servers_of(buffer).len() == 1;
+        let lone_lead = self.lead_of(buffer).is_some() && self.servers_of(buffer).len() == 1;
+        let is_retrigger = context.is_retrigger;
         let typed = match context.trigger {
             SignatureTrigger::Character(c) => Some(c),
             _ => None,
@@ -159,13 +163,15 @@ impl LspManager {
                 work_done_progress_params: Default::default(),
                 context: Some(request_context(&context)),
             };
-            let reply = if lone {
+            let reply = if lone_lead {
                 self.document_request_on::<SignatureHelpRequest>(server, buffer, version, params)
                     .boxed()
             } else {
                 let asked = move |capabilities: &ServerCapabilities| {
                     (triggers(capabilities)).is_some_and(|(triggers, retriggers)| {
-                        typed.is_none_or(|c| triggers.contains(&c) || retriggers.contains(&c))
+                        typed.is_none_or(|c| {
+                            triggers.contains(&c) || (is_retrigger && retriggers.contains(&c))
+                        })
                     })
                 };
                 self.document_request_if_provided_on::<SignatureHelpRequest>(

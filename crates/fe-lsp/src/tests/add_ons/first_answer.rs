@@ -8,14 +8,14 @@ use std::time::Duration;
 
 use fe_buffer::Buffer;
 use futures::FutureExt;
-use lsp_types::{OneOf, RenameOptions, ServerCapabilities, Url};
+use lsp_types::{OneOf, RenameOptions, ServerCapabilities, SignatureHelpOptions, Url};
 use serde_json::{Value, json};
 
 use super::{Fixture, ROOT, answer};
 use crate::fake::{Reply, Scripted};
 use crate::rename::RenameTarget;
 use crate::workspace_edit::EditTarget;
-use crate::{DocumentHighlight, HighlightKind, LspError};
+use crate::{DocumentHighlight, HighlightKind, LspError, SignatureContext, SignatureTrigger};
 
 const HIGHLIGHT: &str = "textDocument/documentHighlight";
 const PREPARE: &str = "textDocument/prepareRename";
@@ -209,4 +209,46 @@ fn rename_to_restarted_owner_is_unavailable_and_sends_nothing() {
     for name in ["css", "vars"] {
         assert!(f.asked(name, RENAME).is_empty(), "{name} got a rename");
     }
+}
+
+#[test]
+fn retrigger_characters_ask_only_while_help_is_showing() {
+    const SIGNATURE: &str = "textDocument/signatureHelp";
+    fn lists(
+        trigger: &'static str,
+        retrigger: &'static str,
+    ) -> impl FnOnce(&mut ServerCapabilities) {
+        move |capabilities| {
+            capabilities.signature_help_provider = Some(SignatureHelpOptions {
+                trigger_characters: Some(vec![trigger.into()]),
+                retrigger_characters: Some(vec![retrigger.into()]),
+                ..Default::default()
+            });
+        }
+    }
+    // Each server's trigger is the other's retrigger.
+    let mut f = Fixture::css_and_vars_with(lists("(", ")"), lists(")", "("));
+    let mut buffer = Buffer::new("a {}\n");
+    f.open_on_both(&mut buffer);
+    let servers = ["css", "vars"].map(|name| f.placed(&buffer, name).unwrap());
+    for name in ["css", "vars"] {
+        f.fake(name)
+            .set_reply(SIGNATURE, Scripted::now(Reply::Result(json!(null))));
+    }
+    // How many requests css and vars have had after typing `c`.
+    let typed = |c: char, is_retrigger: bool| {
+        let context = SignatureContext {
+            is_retrigger,
+            ..SignatureContext::new(SignatureTrigger::Character(c))
+        };
+        let help = answer((f.manager).signature_help(buffer.id(), buffer.version(), 0, context));
+        assert_eq!(help, Ok(None));
+        servers.iter().for_each(|&server| f.barrier(server));
+        ["css", "vars"].map(|name| f.asked(name, SIGNATURE).len())
+    };
+
+    assert_eq!(typed('(', false), [1, 0]);
+    assert_eq!(typed(')', false), [1, 1]);
+    assert_eq!(typed('(', true), [2, 2]);
+    assert_eq!(typed(')', true), [3, 3]);
 }

@@ -11,9 +11,12 @@ use fe_buffer::Buffer;
 use lsp_types::Url;
 use tempfile::TempDir;
 
-use super::{CSS, Fixture, route, settle, spec};
+use super::{CSS, Fixture, answer, route, settle, spec};
 use crate::fake::{FakeServer, Script};
-use crate::{LaunchCancel, ServerId, ServerIo, ServerLauncher, ServerSpec, ServerStatus};
+use crate::{
+    LaunchCancel, ServerId, ServerIo, ServerLauncher, ServerSpec, ServerStatus, SignatureContext,
+    SignatureTrigger,
+};
 
 /// A project at `t/proj`, whose `vars.json` marks the add-on's root, with
 /// a stylesheet at `t/proj/src/a.css`: the primary, with no markers, runs
@@ -124,6 +127,33 @@ fn untrusted_primary_still_places_trusted_add_on() {
     let css = f.placed(&buffer, "css").unwrap();
     assert_eq!(f.manager.lead_of(buffer.id()), Some(css));
     assert!(f.manager.servers_of(alias.id()).is_empty());
+}
+
+#[test]
+fn lone_add_on_without_signature_help_is_not_asked_for_it() {
+    let (_dir, proj, path) = tree();
+    let uri = Url::from_file_path(&path).unwrap();
+    let mut f = Fixture::css_and_vars();
+    f.manager.register_spec(vars_spec());
+    let trusted = proj.clone();
+    f.manager.set_trust(move |root| root == trusted.as_path());
+
+    let mut buffer = Buffer::new("a {}\n");
+    f.open_at(None, &mut buffer, &path, CSS);
+    f.wait_synced("vars", &uri, &buffer);
+    let vars = assert_add_on_only(&f, &buffer, path.parent().unwrap(), &proj, None);
+
+    for trigger in [SignatureTrigger::Invoked, SignatureTrigger::Character('(')] {
+        let help = answer(f.manager.signature_help(
+            buffer.id(),
+            buffer.version(),
+            0,
+            SignatureContext::new(trigger),
+        ));
+        assert_eq!(help, Ok(None));
+    }
+    f.barrier(vars);
+    assert!(f.asked("vars", "textDocument/signatureHelp").is_empty());
 }
 
 #[test]
