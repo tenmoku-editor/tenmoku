@@ -16,6 +16,7 @@ use kiln_shell::PaneView as _;
 
 use crate::{
     Launch, Workbench,
+    tests::committed_repo as repo,
     workbench::git_commands::{GitCommand, GitOp},
 };
 
@@ -150,21 +151,6 @@ fn send(id: &str, cx: &mut VisualTestContext) {
             .context(ContextStack::new().with(ContextFrame::new("workbench"))),
     );
     cx.update(|window, cx| window.dispatch_action(Box::new(run), cx));
-}
-
-/// A repository with `files` committed, as `(path, text)`.
-fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    git(root, &["init", "-q"]);
-    for (path, text) in files {
-        let path = root.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-    git(root, &["add", "."]);
-    git(root, &["commit", "-q", "-m", "init"]);
-    dir
 }
 
 /// Types `:{line}` and Enter.

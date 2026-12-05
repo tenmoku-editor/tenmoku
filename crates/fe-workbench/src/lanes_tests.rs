@@ -798,6 +798,8 @@ fn a_snapshot_whose_lane_1_started_now_keeps_its_sessions_and_work() {
             },
         )]),
         accepted: BTreeSet::new(),
+        worktrees: BTreeMap::new(),
+        cleared: Vec::new(),
     };
     let store = LaneStore::from_snapshot(snapshot);
     let sessions = store.lane(chat_lane()).unwrap().sessions.clone();

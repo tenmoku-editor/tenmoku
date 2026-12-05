@@ -11,15 +11,28 @@
 //!
 //! [`BufferSet::load`] gives a file's one buffer: an editor's, a lane's,
 //! else the file read into a buffer the lanes then hold, with no editor.
+//! A new file's and a deletion's preconditions read the file through
+//! [`BufferSet::file_now`], from that buffer if there is one, else from
+//! disk (a buffer only read-only editors show, as a new file's review copy,
+//! is passed over); an accepted deletion moves the file to the Trash and
+//! removes its buffer: an editor's tab closes, and a lane's buffer is
+//! retired ([`LaneBuffers::retire`]), every proposal on it detached until
+//! the file is back.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use fe_buffer::{Buffer, BufferId, Origin};
-use fe_editor::{BufferMut, BufferSet};
+use fe_editor::{BufferMut, BufferSet, changeset::FileNow};
 use fe_gpui::EditorView;
 use gpui::{App, Entity};
 
-use crate::lane_buffers::{self, LaneBuffers, SharedLaneBuffers};
+use crate::{
+    lane_buffers::{self, LaneBuffers, SharedLaneBuffers},
+    lane_record,
+};
 
 /// Buffers made for new files, not yet in an editor, and the buffers the
 /// changeset asked to remove; and the lanes' buffers, lent with them.
@@ -35,6 +48,9 @@ pub(crate) struct Made {
     /// Files read by [`BufferSet::load`], by key, until the lanes hold
     /// them, as they do once the set is let go.
     loaded: Vec<(PathBuf, Buffer)>,
+    /// Every buffer the changeset removed, kept after [`Made::removed`] is
+    /// taken: one whose tab is yet to close holds no file.
+    gone: Vec<BufferId>,
 }
 
 impl Made {
@@ -64,6 +80,9 @@ pub(crate) struct Editors<'a, 'b> {
     rest: Option<&'b mut (dyn BufferSet + 'b)>,
     made: Option<&'b mut Made>,
     root: Option<&'b mut Root<'a>>,
+    /// Buffers every editor of which is read-only, as a pending new file's
+    /// review copy is: never the user's text for the file.
+    copies: Rc<[BufferId]>,
 }
 
 impl BufferSet for Editors<'_, '_> {
@@ -117,7 +136,10 @@ impl BufferSet for Editors<'_, '_> {
             Some(at) => {
                 made.buffers.remove(at);
             }
-            None => made.removed.push(id),
+            None => {
+                made.removed.push(id);
+                made.gone.push(id);
+            }
         }
         true
     }
@@ -126,25 +148,71 @@ impl BufferSet for Editors<'_, '_> {
         if let Some(rest) = self.rest.as_deref_mut() {
             return rest.load(path);
         }
-        let root = self.root.as_deref_mut()?;
-        let made = self.made.as_deref_mut()?;
-        let key = lane_buffers::key(path);
-        let editor =
-            (root.files.iter()).find(|(file, _)| file == path || lane_buffers::key(file) == key);
-        let found = (editor.or_else(|| root.held.iter().find(|(held, _)| *held == key)))
-            .map(|(_, id)| *id)
-            .or_else(|| {
-                (made.loaded.iter())
-                    .find(|(loaded, _)| *loaded == key)
-                    .map(|(_, buffer)| buffer.id())
-            });
-        if found.is_some() {
-            return found;
+        if let Some(found) = self.held(path) {
+            return Some(found);
         }
+        let key = lane_buffers::key(path);
+        let made = self.made.as_deref_mut()?;
         let buffer = lane_buffers::read(&key).ok()?;
         let id = buffer.id();
         made.loaded.push((key, buffer));
         Some(id)
+    }
+
+    /// The buffer that holds the file `path`, if any: an editor's, a
+    /// lane's, one read for it, or a new file's made; not one the changeset
+    /// has removed, whose tab is yet to close.
+    fn held(&mut self, path: &Path) -> Option<BufferId> {
+        if let Some(rest) = self.rest.as_deref_mut() {
+            return rest.held(path);
+        }
+        let root = self.root.as_deref()?;
+        let made = self.made.as_deref()?;
+        let key = lane_buffers::key(path);
+        let same = |file: &Path| file == path || lane_buffers::key(file) == key;
+        (root.files.iter().find(|(file, _)| same(file)))
+            .or_else(|| root.held.iter().find(|(held, _)| *held == key))
+            .map(|(_, id)| *id)
+            .or_else(|| {
+                (made.loaded.iter().chain(&made.buffers))
+                    .find(|(file, _)| same(file))
+                    .map(|(_, buffer)| buffer.id())
+            })
+            .filter(|id| !made.gone.contains(id))
+    }
+
+    /// The buffer holding `path`, unsaved edits and all, else the disk; a
+    /// read-only copy (a new file's own preview) is passed over for disk.
+    fn file_now(&mut self, path: &Path) -> FileNow {
+        match self.held(path).filter(|id| !self.copies.contains(id)) {
+            Some(id) => (self.buffer_mut(id)).map_or(FileNow::Unknown, |buffer| {
+                FileNow::Text(buffer.text().to_string())
+            }),
+            None => lane_record::disk_now(path),
+        }
+    }
+
+    /// Deletes the file as the user has it: on disk, moved to the Trash (a
+    /// deletion accepted by mistake can be taken back from there), and its
+    /// buffer, an editor's or a lane's, removed with it, its tab closed; a
+    /// file only an unsaved buffer holds is that buffer. Whether either was
+    /// there to go.
+    fn delete(&mut self, path: &Path) -> bool {
+        let held = self.held(path);
+        let on_disk = !matches!(lane_record::disk_now(path), FileNow::Absent);
+        if on_disk {
+            let trashed = (path.parent())
+                .map(|folder| fe_project::fs_ops::trash(folder, &[path]))
+                .unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into()));
+            if let Err(error) = trashed {
+                log::warn!("lanes: {}: {error}", path.display());
+                return false;
+            }
+        }
+        if let Some(id) = held {
+            self.remove(id);
+        }
+        on_disk || held.is_some()
     }
 }
 
@@ -160,15 +228,23 @@ pub(crate) fn with_editors<R>(
 ) -> R {
     let mut distinct: Vec<(BufferId, Entity<EditorView>)> = Vec::new();
     let mut files = Vec::new();
+    let mut writable = Vec::new();
     for editor in editors {
-        let model = editor.read(cx).model();
+        let view = editor.read(cx);
+        let model = view.model();
         let id = model.buffer().id();
+        if !view.is_read_only() {
+            writable.push(id);
+        }
         if distinct.iter().all(|(held, _)| *held != id) {
             distinct.push((id, editor.clone()));
             files.extend(model.path().map(|path| (path.to_owned(), id)));
         }
     }
     let shown: Vec<BufferId> = distinct.iter().map(|(id, _)| *id).collect();
+    let copies: Rc<[BufferId]> = (shown.iter().copied())
+        .filter(|id| !writable.contains(id))
+        .collect();
     let editors: Vec<Entity<EditorView>> = distinct.into_iter().map(|(_, editor)| editor).collect();
     let lanes = made.lanes.clone();
     let result = {
@@ -185,12 +261,17 @@ pub(crate) fn with_editors<R>(
             rest: None,
             made: Some(made),
             root: Some(&mut root),
+            copies,
         };
         descend(&editors, &mut top, cx, f)
     };
     if let Some(lanes) = lanes {
         let loaded = std::mem::take(&mut made.loaded);
-        lanes.borrow_mut().absorb(loaded);
+        let mut lanes = lanes.borrow_mut();
+        lanes.absorb(loaded);
+        // A lane's buffer whose file was deleted through it goes, and the
+        // proposals other lanes have on it are detached.
+        lanes.retire(&made.gone);
     }
     result
 }
@@ -207,11 +288,13 @@ fn descend<R>(
     first.update(cx, |view, cx| {
         let guard = view.model_mut().buffer_mut();
         let id = guard.id();
+        let copies = parent.copies.clone();
         let mut node = Editors {
             slot: Some((id, guard)),
             rest: Some(parent),
             made: None,
             root: None,
+            copies,
         };
         descend(rest, &mut node, cx, f)
     })

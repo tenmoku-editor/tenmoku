@@ -467,6 +467,23 @@ pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+/// A repository with `files` committed, as `(path, text)`, under the real
+/// temp folder, so its path is canonical, as a workbench's root is.
+pub(crate) fn committed_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let temp = dunce::canonicalize(std::env::temp_dir()).unwrap();
+    let dir = tempfile::tempdir_in(temp).unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    for (path, text) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    dir
+}
+
 /// The path of the active tab's file in `workbench`'s pane, if it has one.
 #[cfg(unix)]
 pub(crate) fn active_path(

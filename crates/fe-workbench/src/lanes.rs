@@ -57,7 +57,9 @@ use std::{
 use fe_buffer::{BufferId, BufferSnapshot, HunkStatus, Origin, ProposedChange};
 use fe_editor::{
     BufferSet, Changeset, ChangesetError, Counts, DetachedHunks, EditorModel, FileEntry,
-    lane::{Backing, Hunks, Lane, LaneCounts, LaneEvent, LaneId, LaneKind, LaneState, Lanes},
+    lane::{
+        Backing, Hunks, Lane, LaneCounts, LaneEvent, LaneId, LaneKind, LaneState, Lanes, TreeId,
+    },
 };
 use fe_gpui::{EditorView, ProposalEvent};
 use gpui::{AnyWindowHandle, App, Context, Entity, EntityId, Focusable as _, Subscription, Window};
@@ -75,6 +77,7 @@ use crate::{
         PatchChange, PatchFile, RecordError, RecordToken, RecordWorker, Refused, Take, Taken,
         open_texts,
     },
+    lane_worktree::{self, LaneWorktree, Ledger, WorktreeRefs},
     workbench::toast::{self, Toast},
 };
 
@@ -330,6 +333,12 @@ pub(crate) struct LaneStore {
     /// closed, with their file's key and their hunks then: made again on
     /// the file's next buffer, as a lane's made outside a turn are.
     chat_detached: Vec<(Rc<RefCell<ProposedChange>>, PathBuf, DetachedHunks)>,
+    /// Each worktree lane's worktree, revisions and decision ledger
+    /// (`lane_worktree.rs`): its work persists as those, not as a patch.
+    worktrees: BTreeMap<LaneId, LaneWorktree>,
+    /// The worktree lanes' work in the background, and cleared lanes'
+    /// worktrees until removed.
+    pub(crate) worktree_jobs: lane_worktree::Jobs,
 }
 
 /// A root left with its lock and record not yet answered: its claim, and
@@ -454,6 +463,8 @@ impl LaneStore {
             departing: Vec::new(),
             chats: Vec::new(),
             chat_detached: Vec::new(),
+            worktrees: BTreeMap::new(),
+            worktree_jobs: lane_worktree::Jobs::default(),
         }
     }
 
@@ -483,6 +494,8 @@ impl LaneStore {
             next,
             patches,
             accepted,
+            worktrees,
+            cleared,
         } = record;
         let saved = normalized(saved);
         let ours =
@@ -549,7 +562,9 @@ impl LaneStore {
             lanes.push(lane);
         }
         let pending: HashMap<LaneId, usize> = (patches.iter())
-            .filter_map(|(id, patch)| Some((*numbered.get(id)?, patch.undecided())))
+            .map(|(id, patch)| (id, patch.undecided()))
+            .chain((worktrees.iter()).map(|(id, (_, ledger))| (id, ledger.undecided())))
+            .filter_map(|(id, pending)| Some((*numbered.get(id)?, pending)))
             .collect();
         let was_accepted: BTreeSet<LaneId> = (accepted.iter())
             .filter_map(|id| numbered.get(id).copied())
@@ -579,6 +594,15 @@ impl LaneStore {
         for id in was_accepted {
             self.work.entry(id).or_default().settled = true;
         }
+        self.worktrees.retain(|id, _| held.contains(id));
+        for (id, (refs, ledger)) in worktrees {
+            if let Some(id) = numbered.get(&id) {
+                (self.worktrees).insert(*id, LaneWorktree::restored(*id, refs, ledger));
+            }
+        }
+        for refs in cleared {
+            self.worktree_jobs.clear(refs);
+        }
         self.lanes = restored;
         true
     }
@@ -597,6 +621,8 @@ impl LaneStore {
         }
         self.lanes = lanes;
         self.work.retain(|id, _| *id == chat);
+        self.worktrees.clear();
+        self.worktree_jobs = lane_worktree::Jobs::default();
     }
 
     /// Lane 1 as made: Accepted, nothing pending, until the first send.
@@ -774,7 +800,20 @@ impl LaneStore {
     pub(crate) fn clear(&mut self, id: LaneId) -> Option<Lane> {
         let lane = self.lanes.clear(id)?;
         self.work.remove(&id);
+        // Its worktree and its revisions' refs go, and no other lane's:
+        // kept in the record until they are removed
+        // ([`Workbench::clear_lane_worktrees`]).
+        if let Some(worktree) = self.worktrees.remove(&id) {
+            self.worktree_jobs.clear(worktree.refs);
+        }
         Some(lane)
+    }
+
+    /// Ends lane `id` (its worktree not made) and clears it, its number
+    /// spent.
+    pub(crate) fn end_and_clear(&mut self, id: LaneId) {
+        self.lanes.apply(id, &LaneEvent::Ended, Hunks::default());
+        self.clear(id);
     }
 
     /// Each file a lane wrote, with the lanes that did: accepted hunks in
@@ -800,6 +839,11 @@ impl LaneStore {
     /// Notes the window the store is in.
     pub(crate) fn set_window(&mut self, window: Option<AnyWindowHandle>) {
         self.window = window;
+    }
+
+    /// The window the store is in.
+    pub(crate) fn window(&self) -> Option<AnyWindowHandle> {
+        self.window
     }
 
     /// The root whose lanes it holds, or holds its own store on.
@@ -904,6 +948,7 @@ impl LaneStore {
                 worker.set_trusted(dir, guard.root(), false);
                 guard.let_go();
                 *record = Record::Forfeited;
+                self.worktree_jobs.renew();
                 None
             }
             _ => None,
@@ -1128,7 +1173,16 @@ impl LaneStore {
             next: self.lanes.next_number(),
             patches,
             accepted: self.accepted(),
+            worktrees: self.worktree_record(),
+            cleared: self.worktree_jobs.cleared.clone(),
         }
+    }
+
+    /// The worktree lanes' worktrees and ledgers, as the record keeps them.
+    fn worktree_record(&self) -> BTreeMap<LaneId, (WorktreeRefs, Ledger)> {
+        (self.worktrees.iter())
+            .map(|(id, worktree)| (*id, (worktree.refs.clone(), worktree.ledger.clone())))
+            .collect()
     }
 
     fn set_record(&mut self, new: Record) {
@@ -1694,10 +1748,8 @@ impl LaneStore {
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) {
-        let mut turn = AiChanges::new(changeset);
-        turn.lane = Some(id);
+        let mut turn = workbench.lanes.read(cx).lane_turn(id, changeset);
         turn.returned = returned;
-        turn.made.lanes = Some(workbench.lanes.read(cx).buffers.clone());
         if id != chat_lane() {
             workbench
                 .lanes
@@ -1705,6 +1757,98 @@ impl LaneStore {
             return workbench.sync_lanes(cx);
         }
         workbench.show_turn(turn, window, cx);
+    }
+
+    /// `changeset` as a turn of lane `id`'s, lending the lanes' buffers.
+    fn lane_turn(&self, id: LaneId, changeset: Changeset) -> AiChanges {
+        let mut turn = AiChanges::new(changeset);
+        turn.lane = Some(id);
+        turn.made.lanes = Some(self.buffers.clone());
+        turn
+    }
+
+    /// Keeps `changeset`, a turn of lane `id`'s (not the chat's), in its
+    /// work, as [`LaneStore::set_changeset`] does, where no window is at
+    /// hand.
+    pub(crate) fn keep_changeset(&mut self, id: LaneId, changeset: Changeset) {
+        let turn = self.lane_turn(id, changeset);
+        self.keep_turn(id, turn);
+    }
+}
+
+/// Worktree lanes (`lane_worktree.rs`).
+impl LaneStore {
+    /// The folder the record is kept in, while it is held: where the
+    /// owner's worktrees go.
+    pub(crate) fn record_dir(&self) -> Option<&Path> {
+        match &self.owner {
+            Ownership::Owner {
+                record: Record::Held { dir, .. },
+                trusted: true,
+                ..
+            } => Some(dir),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn worktree(&self, id: LaneId) -> Option<&LaneWorktree> {
+        self.worktrees.get(&id)
+    }
+
+    pub(crate) fn worktrees(&self) -> impl Iterator<Item = &LaneWorktree> {
+        self.worktrees.values()
+    }
+
+    /// The ids of lane `id`'s kept turns, oldest first.
+    pub(crate) fn turn_ids(&self, id: LaneId) -> Vec<String> {
+        (self.work.get(&id).into_iter().flat_map(|work| &work.turns))
+            .map(|turn| turn.changeset.turn_id().to_owned())
+            .collect()
+    }
+
+    /// The origins of lane `id`'s kept turns, oldest first.
+    #[cfg(test)]
+    pub(crate) fn turn_origins(&self, id: LaneId) -> Vec<Origin> {
+        (self.work.get(&id).into_iter().flat_map(|work| &work.turns))
+            .map(|turn| turn.changeset.origin().clone())
+            .collect()
+    }
+
+    /// Holds `worktree` as its lane's, if the lane is here.
+    pub(crate) fn set_worktree(&mut self, worktree: LaneWorktree) {
+        if self.lanes.get(worktree.lane).is_some() {
+            self.worktrees.insert(worktree.lane, worktree);
+        }
+    }
+
+    /// Worktree lane `id` frozen at `tree`, its newest revision: a running
+    /// turn ends, a decided lane with new hunks goes back to review
+    /// ([`Lane::freeze`]), its hunks as last counted.
+    pub(crate) fn freeze(&mut self, id: LaneId, tree: TreeId) -> Option<LaneState> {
+        let work = self.work.get(&id);
+        let hunks = Hunks {
+            pending: self.lanes.get(id)?.pending,
+            any_accepted: work.is_some_and(|work| {
+                work.settled || work.files.iter().any(|(_, counts)| counts.accepted > 0)
+            }),
+        };
+        self.lanes.get_mut(id)?.freeze(tree, hunks)
+    }
+
+    /// The live tree of worktree lane `id`'s worktree is `live`: if it no
+    /// longer equals its newest revision's, the agent wrote again and its
+    /// next turn starts ([`Lane::observe_tree`]).
+    pub(crate) fn observe_tree(&mut self, id: LaneId, live: &TreeId) -> Option<LaneState> {
+        let started = self.lanes.get_mut(id)?.observe_tree(live)?;
+        let work = self.work.entry(id).or_default();
+        if work
+            .files
+            .iter()
+            .all(|(_, counts)| counts.pending + counts.stale == 0)
+        {
+            work.settled = false;
+        }
+        Some(started)
     }
 }
 
@@ -2153,9 +2297,10 @@ impl Workbench {
         let wait = cx.observe_in(&pane, window, move |workbench, pane, window, cx| {
             let pane = pane.read(cx);
             let (now, moved) = asked(pane);
-            // An SVG's read for text isn't an open, so a tab shown since
-            // counts too.
-            let current = now == serial && (!svg || moved == navigations);
+            // A tab shown since, by the user, ends the wait as an open
+            // does: switching tabs mid-read clears the open, not its serial
+            // (and an SVG's read for text isn't an open at all).
+            let current = now == serial && moved == navigations;
             if current && reading(pane) {
                 return;
             }
@@ -2228,7 +2373,10 @@ impl Workbench {
     }
 
     /// Opens a lane as [`LaneStore::open_lane`] does; the record is written
-    /// as the store notifies.
+    /// as the store notifies. A worktree lane's worktree is made in the
+    /// background ([`Workbench::open_worktree_lane`], whose task says when
+    /// and whether): its path is the store's once made
+    /// ([`LaneStore::worktree`]).
     #[allow(dead_code)] // `lane.open` and New agent terminal (cards 19, 20) call it.
     pub(crate) fn open_lane(
         &mut self,
@@ -2239,14 +2387,27 @@ impl Workbench {
         backing: Backing,
         cx: &mut Context<Self>,
     ) -> Result<LaneId, Refused> {
+        if backing == Backing::Worktree {
+            let (id, made) = self.open_worktree_lane(name, agent, session, kind, cx)?;
+            cx.spawn(async move |_, _| match made.await {
+                Ok(_) => {}
+                Err(lane_worktree::MadeError::Git(error)) => {
+                    log::warn!("lane {}: {error}", id.get())
+                }
+                Err(error) => log::warn!("lane {}: {error:?}", id.get()),
+            })
+            .detach();
+            return Ok(id);
+        }
         let started = SystemTime::now();
-        (self.lanes).update(cx, |store, cx| {
+        let id = (self.lanes).update(cx, |store, cx| {
             let opened = store.open_lane(name, agent, session, kind, backing, started);
             if opened.is_ok() {
                 cx.notify();
             }
             opened
-        })
+        })?;
+        Ok(id)
     }
 
     /// The record as this window's lanes stand: each lane, the next number,
@@ -2259,7 +2420,10 @@ impl Workbench {
         self.lanes.update(cx, |store, cx| {
             for (id, work) in &mut store.work {
                 let files = &mut patches.entry(*id).or_default().files;
-                for turn in &mut work.turns {
+                // A worktree lane's turns are rebuilt from its revisions
+                // and ledger.
+                let worktree = store.worktrees.contains_key(id);
+                for turn in work.turns.iter_mut().filter(|_| !worktree) {
                     let changeset = &mut turn.changeset;
                     with_editors(&editors, &mut turn.made, cx, |set| {
                         files.extend(detach_turn(changeset, set));
@@ -2316,6 +2480,8 @@ impl Workbench {
             next: store.lanes.next_number(),
             patches,
             accepted: store.accepted(),
+            worktrees: store.worktree_record(),
+            cleared: store.worktree_jobs.cleared.clone(),
         }
     }
 
@@ -2433,10 +2599,16 @@ impl Workbench {
             let Some(work) = store.work.get_mut(&id) else {
                 return;
             };
+            let mut worktree = store.worktrees.get_mut(&id);
             work.turns.retain_mut(|turn| {
                 let entries = with_editors(editors, &mut turn.made, cx, |set| {
                     // What a tab closed from here on is followed by.
                     turn.changeset.observe(set);
+                    // A worktree lane's decisions go in its ledger before a
+                    // turn they resolve leaves its work.
+                    if let Some(worktree) = worktree.as_deref_mut() {
+                        worktree.observe(&mut turn.changeset, set);
+                    }
                     turn.changeset.files(set)
                 });
                 tally.add_entries(&entries);
@@ -2658,7 +2830,8 @@ fn turn_detached(turn: &AiChanges) -> impl Iterator<Item = PatchFile> + '_ {
 }
 
 /// `changeset`'s undecided files as the record keeps them: a new file
-/// with its text, an existing one's hunks detached from its buffer. A file
+/// with its text, a deletion with the text it was made against, an
+/// existing one's hunks detached from its buffer. A file
 /// whose buffer is gone isn't kept here ([`turn_detached`] keeps its
 /// hunks, if they were detached as it closed).
 fn detach_turn(changeset: &mut Changeset, set: &mut impl BufferSet) -> Vec<PatchFile> {
@@ -2669,6 +2842,11 @@ fn detach_turn(changeset: &mut Changeset, set: &mut impl BufferSet) -> Vec<Patch
             let change = if entry.is_new {
                 PatchChange::New {
                     text: changeset.new_file_text(&entry.path)?.to_owned(),
+                    stale: entry.counts.stale > 0,
+                }
+            } else if entry.is_deleted {
+                PatchChange::Deleted {
+                    expected: changeset.deleted_file_text(&entry.path)?.to_owned(),
                     stale: entry.counts.stale > 0,
                 }
             } else {

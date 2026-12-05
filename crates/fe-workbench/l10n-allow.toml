@@ -812,3 +812,22 @@ reason = "A hash and path as the consent file records them, compared on each lau
 file = "src/debug_consent.rs"
 text = "links {key}"
 reason = "The key under which a name's symlink chain is recorded in the consent file, compared on each launch"
+
+# A worktree lane's names, not text: the ref namespace its revisions are
+# frozen under, a revision's turn id, and its worktree's folder in the
+# state directory (lane_worktree.rs).
+
+[[literal]]
+file = "src/lane_worktree.rs"
+text = "refs/tenmoku/lanes/{key}/{}"
+reason = "A git ref namespace per root and lane, never shown"
+
+[[literal]]
+file = "src/lane_worktree.rs"
+text = "lane-{}-r{k}"
+reason = "A revision's turn id, matched to read the revision back, not shown"
+
+[[literal]]
+file = "src/lane_worktree.rs"
+text = "lanes/{key}"
+reason = "The lane worktrees' folder under the state directory, not shown"

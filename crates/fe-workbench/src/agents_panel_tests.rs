@@ -891,6 +891,41 @@ fn review_reopens_a_kept_turns_closed_file(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn review_goes_no_further_once_a_tab_is_shown_while_it_opens_a_file(cx: &mut TestAppContext) {
+    let dir = project();
+    let (workbench, cx, [a, b]) = two_files(dir.path(), cx);
+    let c = dir.path().join("c.rs");
+    fs::write(&c, "fn c() {}\n").unwrap();
+    activate(&workbench, &c, cx);
+    lanes(&workbench, cx).update(cx, |store, _| store.claim(chat_lane(), "chat-1".into()));
+    chat_turn(&workbench, "chat-1:b", &b, cx);
+    chat_turn(&workbench, "chat-1:c", &c, cx);
+    decided_turn(&workbench, &a, cx);
+    close(&workbench, &b, cx);
+    close(&workbench, &c, cx);
+
+    // The user shows a's tab while Review reads the first closed file:
+    // Review stops there, opening no other file over a.
+    let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert!(workbench.review_lane(chat_lane(), window, cx));
+        let at = pane.read(cx).position(&a).expect("a's tab");
+        pane.update(cx, |pane, cx| pane.activate(at, window, cx));
+    });
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(active(&workbench, cx).0, a);
+    let tabs = pane.read_with(cx, |pane, _| {
+        [&b, &c].map(|path| pane.position(path).is_some())
+    });
+    assert_ne!(
+        tabs,
+        [true, true],
+        "only the file being read when a was shown lands"
+    );
+}
+
+#[gpui::test]
 fn review_reopens_a_loose_proposals_closed_file(cx: &mut TestAppContext) {
     let dir = project();
     let (workbench, cx, [a, b]) = two_files(dir.path(), cx);

@@ -65,7 +65,7 @@ fn project() -> tempfile::TempDir {
 }
 
 /// Has the app keep lane records in `state`, and trusts `root`.
-fn setup(cx: &mut TestAppContext, state: &Path, root: &Path) {
+pub(crate) fn setup(cx: &mut TestAppContext, state: &Path, root: &Path) {
     cx.update(|cx| {
         fe_gpui::init(cx);
         crate::init(cx);
@@ -75,7 +75,7 @@ fn setup(cx: &mut TestAppContext, state: &Path, root: &Path) {
 }
 
 /// Runs the windows' work and the record worker's until neither has any.
-fn run(cx: &mut VisualTestContext) {
+pub(crate) fn run(cx: &mut VisualTestContext) {
     loop {
         cx.run_until_parked();
         let ran = cx.update(|_, cx| RecordWorker::of(cx).run_pending());
@@ -85,7 +85,7 @@ fn run(cx: &mut VisualTestContext) {
     }
 }
 
-fn draw(cx: &mut VisualTestContext) {
+pub(crate) fn draw(cx: &mut VisualTestContext) {
     run(cx);
     cx.update(|window, cx| window.draw(cx).clear(cx));
     run(cx);
@@ -135,7 +135,11 @@ fn window(cx: &mut VisualTestContext) -> AnyWindowHandle {
 
 /// Closes the window, and lets go of the test's handle on its workbench:
 /// `app` (the window's) releases it and then what it held.
-fn close(workbench: Entity<Workbench>, cx: &mut VisualTestContext, app: &mut TestAppContext) {
+pub(crate) fn close(
+    workbench: Entity<Workbench>,
+    cx: &mut VisualTestContext,
+    app: &mut TestAppContext,
+) {
     cx.update(|window, _| window.remove_window());
     drop(workbench);
     cx.run_until_parked();
@@ -172,6 +176,8 @@ fn record_with(files: Vec<PatchFile>) -> LaneRecord {
         next: Some(3),
         patches: BTreeMap::from([(LaneId::from_number(2).unwrap(), LanePatch { files })]),
         accepted: BTreeSet::new(),
+        worktrees: BTreeMap::new(),
+        cleared: Vec::new(),
     }
 }
 
@@ -650,7 +656,7 @@ fn the_record_keeps_every_lane_and_the_next_number() {
 // --- Handing the lanes on, and leaving a root ---------------------------------
 
 /// Switches `workbench`'s root to `root`, as Open Folder does.
-fn set_root(workbench: &Entity<Workbench>, root: &Path, cx: &mut VisualTestContext) {
+pub(crate) fn set_root(workbench: &Entity<Workbench>, root: &Path, cx: &mut VisualTestContext) {
     cx.update(|window, cx| {
         workbench.update(cx, |workbench, cx| {
             workbench.set_root(root.to_owned(), window, cx)

@@ -91,6 +91,11 @@ struct Held {
     /// Whether it was held since the lanes last followed the editors: it
     /// stays for its lane to propose on, though nothing is on it yet.
     fresh: bool,
+    /// Whether its file was deleted through it (an accepted deletion): it
+    /// holds no file now, and goes when the lanes next follow the editors,
+    /// the proposals on it detached, to come back on the file's next
+    /// buffer.
+    retired: bool,
 }
 
 /// The identity of the file at `path`, by which its one buffer is found:
@@ -116,7 +121,7 @@ impl LaneBuffers {
     /// The buffer held for the file `key` is.
     pub(crate) fn buffer(&self, key: &Path) -> Option<BufferId> {
         (self.held.iter())
-            .find(|held| held.key == key)
+            .find(|held| held.key == key && !held.retired)
             .map(|held| held.model.buffer().id())
     }
 
@@ -129,11 +134,20 @@ impl LaneBuffers {
         (self.held.iter()).find(|held| held.model.buffer().id() == buffer)
     }
 
-    /// The file and buffer of each buffer held.
+    /// The file and buffer of each buffer held, but those retired.
     pub(crate) fn keys(&self) -> Vec<(PathBuf, BufferId)> {
         (self.held.iter())
+            .filter(|held| !held.retired)
             .map(|held| (held.key.clone(), held.model.buffer().id()))
             .collect()
+    }
+
+    /// Retires each of `buffers` held: their files were deleted through
+    /// them ([`Held::retired`]).
+    pub(crate) fn retire(&mut self, buffers: &[BufferId]) {
+        for held in &mut self.held {
+            held.retired |= buffers.contains(&held.model.buffer().id());
+        }
     }
 
     /// The file `buffer` is held for.
@@ -181,6 +195,7 @@ impl LaneBuffers {
             path,
             shown,
             fresh: true,
+            retired: false,
         });
         id
     }
@@ -712,7 +727,7 @@ impl Workbench {
                 let id = held.model.buffer().id();
                 let closed = held.shown && !shown.contains(&id);
                 let unused = !referenced.contains(&id) && !detached.contains(&held.key);
-                closed || (unused && !held.fresh)
+                closed || (unused && !held.fresh) || (held.retired && !shown.contains(&id))
             }));
         }
         let mut detaching = false;

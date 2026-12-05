@@ -74,6 +74,7 @@ mod lane_buffers;
 mod lane_diff;
 mod lane_marks;
 mod lane_record;
+mod lane_worktree;
 mod lanes;
 mod language_picker;
 pub mod launch_defs;

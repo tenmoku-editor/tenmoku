@@ -38,6 +38,19 @@
 //! (insertions that user edits had merged into one point become one
 //! insertion). Its hunk ids are new, and every hunk, stale or rejected
 //! earlier, is pending again.
+//!
+//! # New and deleted files
+//!
+//! A file the turn creates ([`Changeset::add_new_file`]) or deletes
+//! ([`Changeset::add_deleted_file`]) is one hunk, decided whole, and carries
+//! a precondition (`docs/designs/agent-lanes.md` § New and deleted files),
+//! checked against the file as [`BufferSet::file_now`] finds it each time
+//! the changeset is listed and again at accept: a new file's path must not
+//! exist (add/add), a deletion's file must still hold the text it was made
+//! against (delete/modify). One broken is stale for good: it can only be
+//! rejected. A deletion of a file the user deleted already is accepted
+//! changing nothing. Reverting an accepted deletion makes the file again as
+//! an unsaved buffer ([`BufferSet::create`]).
 
 use std::{
     cell::RefCell,
@@ -53,7 +66,7 @@ use fe_buffer::{
 };
 use kiln_l10n::tr;
 
-use crate::lane_project::Placement;
+use crate::lane_project::{FilePrecondition, Placement, PreconditionCheck};
 
 /// The buffers a changeset reaches, by id. The workbench implements this;
 /// tests implement it over a map.
@@ -75,6 +88,50 @@ pub trait BufferSet {
     /// own. `None` if it can't be read.
     fn load(&mut self, _path: &Path) -> Option<BufferId> {
         None
+    }
+
+    /// The buffer held for the existing file `path`, if one is, without
+    /// reading the file.
+    fn held(&mut self, _path: &Path) -> Option<BufferId> {
+        None
+    }
+
+    /// The file `path` as the user has it now, for a new file's or a
+    /// deletion's precondition: its buffer's text if one holds it, else the
+    /// disk's. A set that can't tell finds every path absent.
+    fn file_now(&mut self, _path: &Path) -> FileNow {
+        FileNow::Absent
+    }
+
+    /// Deletes the user's file `path`, accepting a deletion whose
+    /// precondition holds. Whether it went.
+    fn delete(&mut self, _path: &Path) -> bool {
+        false
+    }
+}
+
+/// A file as a whole-file change's precondition finds it now
+/// (`docs/designs/agent-lanes.md` § New and deleted files).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileNow {
+    /// Neither on disk nor as a buffer.
+    Absent,
+    /// Its text: its buffer's, else the disk's.
+    Text(String),
+    /// There, or perhaps there, but not readable as text: no precondition
+    /// holds against it.
+    Unknown,
+}
+
+impl FileNow {
+    /// What `precondition` finds of the file: an unknown one breaks every
+    /// precondition.
+    pub fn check(&self, precondition: &FilePrecondition) -> PreconditionCheck {
+        match self {
+            FileNow::Absent => precondition.check(None),
+            FileNow::Text(text) => precondition.check(Some(text)),
+            FileNow::Unknown => PreconditionCheck::Stale,
+        }
     }
 }
 
@@ -139,6 +196,8 @@ pub struct FileEntry {
     pub path: PathBuf,
     /// A file the turn creates; it counts as one hunk.
     pub is_new: bool,
+    /// A file the turn deletes; it counts as one hunk.
+    pub is_deleted: bool,
     /// The buffer is gone, so `counts` is as last read.
     pub missing: bool,
     pub counts: Counts,
@@ -162,7 +221,8 @@ pub enum RevertOutcome {
     Reverted { path: PathBuf, reapplied: bool },
     /// Edited since the last accept; [`Changeset::revert_forced`] overwrites.
     NeedsConfirm { path: PathBuf },
-    /// The file's buffer is gone; nothing to revert.
+    /// The file's buffer is gone; nothing to revert. For a deleted file:
+    /// its path holds other text again, the user's, left as it is.
     Conflict { path: PathBuf },
 }
 
@@ -178,17 +238,39 @@ enum Kind {
         text: String,
         state: NewState,
     },
+    /// A file the turn deletes, made against `expected`, the text the user's
+    /// file must still hold.
+    Deleted {
+        expected: String,
+        state: DeletedState,
+    },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum NewState {
     Pending,
+    /// The path exists (add/add): it can only be rejected.
+    Stale,
     /// `version` is the buffer's as accepted or reopened; `None` once it
     /// held text other than the file's proposal when it was bound, so it
     /// counts as edited whatever its version.
     Accepted {
         buffer: BufferId,
         version: Option<Version>,
+    },
+    Rejected,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DeletedState {
+    Pending,
+    /// The user's text is no longer the one the deletion was made against
+    /// (delete/modify): it can only be rejected.
+    Stale,
+    /// `removed`: the file was deleted by the accept; not when the user had
+    /// deleted it already, and the accept changed nothing.
+    Accepted {
+        removed: bool,
     },
     Rejected,
 }
@@ -368,7 +450,10 @@ impl Changeset {
         }
     }
 
-    /// Adds a file the turn creates, with its whole `text`.
+    /// Adds a file the turn creates, with its whole `text`. Its path must
+    /// not exist, on disk or as a buffer: it is checked as the changeset is
+    /// listed and again at accept, and a file there makes it stale
+    /// (add/add), so it can only be rejected.
     pub fn add_new_file(&mut self, path: impl Into<PathBuf>, text: impl Into<String>) {
         self.files.push(File {
             path: path.into(),
@@ -377,6 +462,62 @@ impl Changeset {
                 state: NewState::Pending,
             },
         });
+    }
+
+    /// Adds a file the turn deletes, made against `expected`, the text the
+    /// user's file must still hold: checked as the changeset is listed and
+    /// again at accept. Edited since (delete/modify), the deletion is stale,
+    /// so it can only be rejected; already deleted, accepting it changes
+    /// nothing and decides it.
+    pub fn add_deleted_file(&mut self, path: impl Into<PathBuf>, expected: impl Into<String>) {
+        self.files.push(File {
+            path: path.into(),
+            kind: Kind::Deleted {
+                expected: expected.into(),
+                state: DeletedState::Pending,
+            },
+        });
+    }
+
+    /// Makes the pending new file or deletion at `path` stale for good, as
+    /// one saved stale is restored: shown and rejectable, never acceptable,
+    /// whatever the file does later.
+    pub fn set_stale(&mut self, path: &Path) {
+        for file in self.files.iter_mut().filter(|file| file.path == path) {
+            match &mut file.kind {
+                Kind::New {
+                    state: state @ NewState::Pending,
+                    ..
+                } => *state = NewState::Stale,
+                Kind::Deleted {
+                    state: state @ DeletedState::Pending,
+                    ..
+                } => *state = DeletedState::Stale,
+                _ => {}
+            }
+        }
+    }
+
+    /// Takes out the new file or deletion at `path` if it is undecided
+    /// (pending or stale), nothing having been done for it: so its path
+    /// can be proposed again another way. Whether it was taken out.
+    pub fn remove_undecided(&mut self, path: &Path) -> bool {
+        let undecided = |file: &File| {
+            file.path == path
+                && matches!(
+                    file.kind,
+                    Kind::New {
+                        state: NewState::Pending | NewState::Stale,
+                        ..
+                    } | Kind::Deleted {
+                        state: DeletedState::Pending | DeletedState::Stale,
+                        ..
+                    }
+                )
+        };
+        let before = self.files.len();
+        self.files.retain(|file| !undecided(file));
+        self.files.len() != before
     }
 
     /// The buffer and the shared proposal of the existing file `path`, for a
@@ -868,7 +1009,7 @@ impl Changeset {
             Kind::Existing {
                 buffer, proposal, ..
             } => Some((file.path.as_path(), *buffer, proposal)),
-            Kind::New { .. } => None,
+            Kind::New { .. } | Kind::Deleted { .. } => None,
         })
     }
 
@@ -895,6 +1036,14 @@ impl Changeset {
         })
     }
 
+    /// The text the deletion of `path` was made against, if it is one.
+    pub fn deleted_file_text(&self, path: &Path) -> Option<&str> {
+        self.files.iter().find_map(|file| match &file.kind {
+            Kind::Deleted { expected, .. } if file.path == path => Some(expected.as_str()),
+            _ => None,
+        })
+    }
+
     /// The files in insertion order with their counts.
     pub fn files(&mut self, set: &mut impl BufferSet) -> Vec<FileEntry> {
         self.files
@@ -902,6 +1051,7 @@ impl Changeset {
             .map(|file| FileEntry {
                 path: file.path.clone(),
                 is_new: matches!(file.kind, Kind::New { .. }),
+                is_deleted: matches!(file.kind, Kind::Deleted { .. }),
                 missing: file.is_missing(set),
                 counts: file.counts(set),
                 counts_known: file.counts_known(),
@@ -922,7 +1072,10 @@ impl Changeset {
     pub fn is_resolved(&self) -> bool {
         self.files.iter().all(|file| match &file.kind {
             Kind::Existing { proposal, .. } => proposal.borrow().is_resolved(),
-            Kind::New { state, .. } => *state != NewState::Pending,
+            Kind::New { state, .. } => !matches!(state, NewState::Pending | NewState::Stale),
+            Kind::Deleted { state, .. } => {
+                !matches!(state, DeletedState::Pending | DeletedState::Stale)
+            }
         })
     }
 
@@ -1006,7 +1159,7 @@ impl Changeset {
                 *last = Some(count(&proposal.hunks(buf.current())));
                 result
             }
-            Kind::New { .. } => Err(ChangesetError::NotPending {
+            Kind::New { .. } | Kind::Deleted { .. } => Err(ChangesetError::NotPending {
                 path: path.to_path_buf(),
             }),
         }
@@ -1176,6 +1329,32 @@ impl Changeset {
                         reapplied: false,
                     });
                 }
+                // A file the accept deleted comes back as a buffer holding
+                // its text, unsaved, as an accepted new file is one: saving
+                // it makes the file again. One the user had deleted already
+                // had nothing done to it. A path the user has filled again
+                // since, on disk or in a buffer, is theirs: back with the
+                // deleted text already, nothing is made; with other text, a
+                // conflict, never a second buffer over their work.
+                Kind::Deleted { expected, state } => {
+                    if *state != (DeletedState::Accepted { removed: true }) {
+                        continue;
+                    }
+                    let held = FilePrecondition::Text(expected.as_str().into());
+                    let restored = match set.file_now(&path) {
+                        FileNow::Absent => set.create(&path, expected).is_some(),
+                        now => now.check(&held) == PreconditionCheck::Holds,
+                    };
+                    if !restored {
+                        out.push(RevertOutcome::Conflict { path });
+                        continue;
+                    }
+                    *state = DeletedState::Pending;
+                    out.push(RevertOutcome::Reverted {
+                        path,
+                        reapplied: false,
+                    });
+                }
             }
         }
         out
@@ -1199,30 +1378,68 @@ impl File {
                 NewState::Accepted { buffer, .. } => set.buffer_mut(buffer).is_none(),
                 _ => false,
             },
+            Kind::Deleted { .. } => false,
         }
     }
 
     fn counts_known(&self) -> bool {
         match &self.kind {
             Kind::Existing { last, .. } => last.is_some(),
-            Kind::New { .. } => true,
+            Kind::New { .. } | Kind::Deleted { .. } => true,
         }
     }
 
-    fn counts(&mut self, set: &mut impl BufferSet) -> Counts {
-        match &mut self.kind {
-            Kind::New { state, .. } => {
-                let mut counts = Counts {
-                    hunks: 1,
-                    ..Counts::default()
-                };
-                match state {
-                    NewState::Pending => counts.pending = 1,
-                    NewState::Accepted { .. } => counts.accepted = 1,
-                    NewState::Rejected => counts.rejected = 1,
-                }
-                counts
+    /// A pending new file's or deletion's precondition checked against the
+    /// file as `set` finds it now: one broken goes stale, for good. What the
+    /// check found; `None` for hunks and a decided or stale change.
+    fn recheck(&mut self, set: &mut impl BufferSet) -> Option<PreconditionCheck> {
+        let precondition = match &self.kind {
+            Kind::New {
+                state: NewState::Pending,
+                ..
+            } => FilePrecondition::Absent,
+            Kind::Deleted {
+                expected,
+                state: DeletedState::Pending,
+            } => FilePrecondition::Text(expected.as_str().into()),
+            _ => return None,
+        };
+        let check = set.file_now(&self.path).check(&precondition);
+        if check == PreconditionCheck::Stale {
+            match &mut self.kind {
+                Kind::New { state, .. } => *state = NewState::Stale,
+                Kind::Deleted { state, .. } => *state = DeletedState::Stale,
+                Kind::Existing { .. } => {}
             }
+        }
+        Some(check)
+    }
+
+    /// Its counts, a new file or deletion one hunk, its precondition
+    /// checked again while it is pending ([`File::recheck`]).
+    fn counts(&mut self, set: &mut impl BufferSet) -> Counts {
+        self.recheck(set);
+        let one = |field: fn(&mut Counts) -> &mut usize| {
+            let mut counts = Counts {
+                hunks: 1,
+                ..Counts::default()
+            };
+            *field(&mut counts) = 1;
+            counts
+        };
+        match &mut self.kind {
+            Kind::New { state, .. } => one(match state {
+                NewState::Pending => |c| &mut c.pending,
+                NewState::Stale => |c| &mut c.stale,
+                NewState::Accepted { .. } => |c| &mut c.accepted,
+                NewState::Rejected => |c| &mut c.rejected,
+            }),
+            Kind::Deleted { state, .. } => one(match state {
+                DeletedState::Pending => |c| &mut c.pending,
+                DeletedState::Stale => |c| &mut c.stale,
+                DeletedState::Accepted { .. } => |c| &mut c.accepted,
+                DeletedState::Rejected => |c| &mut c.rejected,
+            }),
             Kind::Existing {
                 buffer,
                 proposal,
@@ -1241,8 +1458,28 @@ impl File {
         let conflict = ChangesetError::Conflict {
             path: self.path.clone(),
         };
+        // A path made meanwhile (add/add) or a file edited since
+        // (delete/modify) is stale: nothing is applied.
+        let check = self.recheck(set);
+        if check == Some(PreconditionCheck::Stale) {
+            return Err(conflict);
+        }
         match &mut self.kind {
+            Kind::Deleted { state, .. } => match *state {
+                DeletedState::Pending => {
+                    // Deleted by the user already: the accept changes nothing.
+                    let removed = check != Some(PreconditionCheck::AlreadyDone);
+                    if removed && !set.delete(&self.path) {
+                        return Err(conflict);
+                    }
+                    *state = DeletedState::Accepted { removed };
+                    Ok(Vec::new())
+                }
+                DeletedState::Stale => Err(conflict),
+                DeletedState::Accepted { .. } | DeletedState::Rejected => Ok(Vec::new()),
+            },
             Kind::New { text, state } => match *state {
+                NewState::Stale => Err(conflict),
                 NewState::Pending => {
                     let id = set.create(&self.path, text).ok_or(conflict)?;
                     let buf = set.buffer_mut(id).ok_or(conflict_for(&self.path))?;
@@ -1290,8 +1527,14 @@ impl File {
 
     fn reject(&mut self, set: &mut impl BufferSet) -> Result<(), ChangesetError> {
         match &mut self.kind {
+            Kind::Deleted { state, .. } => {
+                if matches!(state, DeletedState::Pending | DeletedState::Stale) {
+                    *state = DeletedState::Rejected;
+                }
+                Ok(())
+            }
             Kind::New { state, .. } => match *state {
-                NewState::Pending => {
+                NewState::Pending | NewState::Stale => {
                     *state = NewState::Rejected;
                     Ok(())
                 }

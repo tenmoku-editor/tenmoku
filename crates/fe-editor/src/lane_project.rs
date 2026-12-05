@@ -351,7 +351,7 @@ impl<'a> Lines<'a> {
 }
 
 /// `text` with `\r\n` and `\r` as `\n`, as a buffer holds it.
-fn lf(text: &str) -> std::borrow::Cow<'_, str> {
+pub fn lf(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains('\r') {
         text.replace("\r\n", "\n").replace('\r', "\n").into()
     } else {

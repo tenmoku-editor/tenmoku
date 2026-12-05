@@ -18,7 +18,9 @@
 //!   them and restores the record. A window already open keeps its local
 //!   store.
 //! - **The record**: `lanes.json` beside the lock (each lane, whether it
-//!   has accepted anything, and the next number) and `<lane>.patch.json`
+//!   has accepted anything, a worktree lane's worktree and revisions'
+//!   refs, and the next number), a worktree lane's decision ledger in
+//!   `<lane>.ledger.json` (`lane_worktree.rs`), and `<lane>.patch.json`
 //!   per lane with undecided work ([`LanePatch`]): a file's hunks with the
 //!   whole base text they are ranges of, and whole-file operations with
 //!   their texts and preconditions. Written atomically, 0600, by the owner
@@ -66,7 +68,11 @@ use kiln::core::platform;
 use kiln_l10n::tr;
 use serde::{Deserialize, Serialize};
 
-use crate::{Workbench, workbench::RootChanged};
+use crate::{
+    Workbench,
+    lane_worktree::{LEDGER, Ledger, WorktreeRefs},
+    workbench::RootChanged,
+};
 
 /// The record of a root's lanes.
 pub(crate) const RECORD: &str = "lanes.json";
@@ -319,6 +325,13 @@ pub(crate) struct LaneRecord {
     /// pending, so that deciding the rest picks Accepted, not Rejected:
     /// accepted hunks aren't in their patches.
     pub(crate) accepted: BTreeSet<LaneId>,
+    /// Each worktree lane's worktree and revisions (in `lanes.json`) and
+    /// decision ledger (`<lane>.ledger.json`): its pending work, rebuilt
+    /// from them, not from a patch.
+    pub(crate) worktrees: BTreeMap<LaneId, (WorktreeRefs, Ledger)>,
+    /// Cleared lanes' worktrees and refs not removed yet (in
+    /// `lanes.json`): removed when the record is next held.
+    pub(crate) cleared: Vec<WorktreeRefs>,
 }
 
 /// One lane's undecided work, as `<lane>.patch.json` holds it: by file, in
@@ -359,16 +372,7 @@ pub(crate) struct SavedHunk {
 }
 
 /// A file as a whole-file precondition finds it now.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum FileNow {
-    /// Neither on disk nor as a buffer.
-    Absent,
-    /// Its text: its open buffer's, else the disk's.
-    Text(String),
-    /// There, or perhaps there, but not readable as text: no precondition
-    /// holds against it.
-    Unknown,
-}
+pub(crate) use fe_editor::changeset::FileNow;
 
 impl LanePatch {
     pub(crate) fn is_empty(&self) -> bool {
@@ -472,14 +476,9 @@ impl PatchChange {
     /// comes later (a hot-exit backup restored after the record) is still
     /// checked. Hunks come back as they are.
     pub(crate) fn rechecked(self, now: &FileNow) -> Self {
-        let check = |precondition: &FilePrecondition| match now {
-            FileNow::Absent => precondition.check(None),
-            FileNow::Text(text) => precondition.check(Some(text)),
-            FileNow::Unknown => PreconditionCheck::Stale,
-        };
         let broke = self
             .precondition()
-            .is_some_and(|held| check(&held) == PreconditionCheck::Stale);
+            .is_some_and(|held| now.check(&held) == PreconditionCheck::Stale);
         match self {
             change @ PatchChange::Hunks { .. } => change,
             PatchChange::New { text, stale } => PatchChange::New {
@@ -552,6 +551,8 @@ struct RecordFile {
     version: u32,
     next: Option<u32>,
     lanes: Vec<SavedLane>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cleared: Vec<WorktreeRefs>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -570,6 +571,9 @@ struct SavedLane {
     /// Whether it has accepted a hunk ([`LaneRecord::accepted`]).
     #[serde(default)]
     accepted: bool,
+    /// A worktree lane's worktree and revisions' refs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree: Option<WorktreeRefs>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -598,7 +602,7 @@ enum SavedState {
 }
 
 impl SavedLane {
-    fn new(lane: &Lane, accepted: bool) -> Self {
+    fn new(lane: &Lane, accepted: bool, worktree: Option<WorktreeRefs>) -> Self {
         SavedLane {
             id: lane.id.get(),
             name: lane.name.to_string(),
@@ -627,6 +631,7 @@ impl SavedLane {
             }),
             revision: lane.revision.as_ref().map(|tree| tree.0.to_string()),
             accepted,
+            worktree,
         }
     }
 
@@ -664,6 +669,10 @@ fn patch_file(dir: &Path, id: LaneId) -> PathBuf {
     dir.join(format!("{}{PATCH}", id.get()))
 }
 
+fn ledger_file(dir: &Path, id: LaneId) -> PathBuf {
+    dir.join(format!("{}{LEDGER}", id.get()))
+}
+
 fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
@@ -699,22 +708,31 @@ pub(crate) fn write_record(dir: &Path, record: &LaneRecord) -> io::Result<()> {
             write_private(dir, &patch_file(dir, *id), &bytes)?;
         }
     }
-    let held = |name: &str| {
+    for (id, (_, ledger)) in &record.worktrees {
+        let bytes = serde_json::to_vec(ledger).map_err(invalid)?;
+        write_private(dir, &ledger_file(dir, *id), &bytes)?;
+    }
+    let lane_of = |name: &str, suffix: &str| {
         let id = name
-            .strip_suffix(PATCH)
+            .strip_suffix(suffix)
             .and_then(|id| id.parse::<u32>().ok());
-        id.and_then(LaneId::from_number).is_some_and(|id| {
+        id.and_then(LaneId::from_number)
+    };
+    let held = |name: &str| {
+        let patch = lane_of(name, PATCH).is_some_and(|id| {
             record
                 .patches
                 .get(&id)
                 .is_some_and(|patch| !patch.is_empty())
-        })
+        });
+        let ledger = lane_of(name, LEDGER).is_some_and(|id| record.worktrees.contains_key(&id));
+        patch || ledger
     };
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.ends_with(PATCH) && !held(&name) {
+            if (name.ends_with(PATCH) || name.ends_with(LEDGER)) && !held(&name) {
                 fs::remove_file(entry.path()).ok();
             }
         }
@@ -723,8 +741,12 @@ pub(crate) fn write_record(dir: &Path, record: &LaneRecord) -> io::Result<()> {
         version: VERSION,
         next: record.next,
         lanes: (record.lanes.iter())
-            .map(|lane| SavedLane::new(lane, record.accepted.contains(&lane.id)))
+            .map(|lane| {
+                let worktree = record.worktrees.get(&lane.id).map(|(refs, _)| refs.clone());
+                SavedLane::new(lane, record.accepted.contains(&lane.id), worktree)
+            })
             .collect(),
+        cleared: record.cleared.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&file).map_err(invalid)?;
     write_private(dir, &dir.join(RECORD), &bytes)
@@ -746,15 +768,29 @@ pub(crate) fn read_record(dir: &Path) -> io::Result<Option<LaneRecord>> {
     }
     let mut accepted = BTreeSet::new();
     let mut lanes = Vec::new();
-    for saved in file.lanes {
+    let mut refs = BTreeMap::new();
+    for mut saved in file.lanes {
         let was_accepted = saved.accepted;
+        let worktree = saved.worktree.take();
         let Some(lane) = saved.into_lane() else {
             continue;
         };
         if was_accepted {
             accepted.insert(lane.id);
         }
+        if let Some(worktree) = worktree {
+            refs.insert(lane.id, worktree);
+        }
         lanes.push(lane);
+    }
+    let mut worktrees = BTreeMap::new();
+    for (id, refs) in refs {
+        let ledger = match fs::read(ledger_file(dir, id)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(invalid)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ledger::default(),
+            Err(error) => return Err(error),
+        };
+        worktrees.insert(id, (refs, ledger));
     }
     let mut patches = BTreeMap::new();
     for lane in &lanes {
@@ -773,6 +809,8 @@ pub(crate) fn read_record(dir: &Path) -> io::Result<Option<LaneRecord>> {
         next: file.next,
         patches,
         accepted,
+        worktrees,
+        cleared: file.cleared,
     }))
 }
 
@@ -1295,6 +1333,7 @@ impl Workbench {
             self.claim_lanes(cx);
         } else if held {
             self.sync_lanes(cx);
+            self.restore_lane_worktrees(cx);
         }
     }
 
@@ -1310,9 +1349,10 @@ impl Workbench {
         };
         let record = self.lane_record(cx);
         RecordWorker::of(cx).save(token, record);
+        self.clear_lane_worktrees(cx);
     }
 }
 
 #[cfg(test)]
 #[path = "lane_record_tests.rs"]
-mod lane_record_tests;
+pub(crate) mod lane_record_tests;
