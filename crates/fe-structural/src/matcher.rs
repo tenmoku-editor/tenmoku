@@ -70,6 +70,24 @@ impl Pattern {
         opts: &MatchOptions,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<Match>, Stopped> {
+        self.find_up_to(source, tree, opts, usize::MAX, stop)
+    }
+
+    /// The first `limit` matches [`find_all`](Self::find_all) would give:
+    /// the search ends at the last of them, so ask for one more than are
+    /// wanted to learn whether there are more.
+    pub fn find_up_to(
+        &self,
+        source: &str,
+        tree: &Tree,
+        opts: &MatchOptions,
+        limit: usize,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Match>, Stopped> {
+        let mut found = Vec::new();
+        if limit == 0 {
+            return Ok(found);
+        }
         let root = self.root();
         let constraints = self.constraints();
         let mut matcher = Matcher {
@@ -82,7 +100,6 @@ impl Pattern {
             steps: 0,
             cancelled: false,
         };
-        let mut found = Vec::new();
         let mut cursor = tree.walk();
         loop {
             if matcher.tick() {
@@ -100,6 +117,9 @@ impl Pattern {
                     range: node.byte_range(),
                     captures: self.captures(&matcher.bindings),
                 });
+                if found.len() == limit {
+                    return Ok(found);
+                }
             }
             if (!matched || opts.nested) && cursor.goto_first_child() {
                 continue;
@@ -326,12 +346,13 @@ impl<'p, 't> Matcher<'_, 'p, 't, '_> {
 
 /// Whether `node` is one of the omitted suffix nodes still in `suffix`,
 /// which is left after it: asked of siblings in order (or, with `suffix`
-/// reversed, from the last back).
+/// reversed, from the last back). A MISSING node, put in by error recovery,
+/// is none: the text isn't there to leave out.
 pub(crate) fn is_suffix<'p>(
     suffix: &mut impl Iterator<Item = &'p PatternNode>,
     node: Node<'_>,
 ) -> bool {
-    suffix.any(|omitted| same_kind(omitted, node))
+    !node.is_missing() && suffix.any(|omitted| same_kind(omitted, node))
 }
 
 /// For a named leaf, whether `node` has its text.

@@ -346,6 +346,27 @@ fn scan_skips_files_over_the_size_cap_and_unparsable_files_and_reports_them_in_t
 }
 
 #[test]
+fn scan_searches_utf8_files_holding_a_nul() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "string.rs", "fn s() { foo(\"a\0b\"); }\n");
+    write(root, "comment.rs", "// \0\nfn c() { foo(1); }\n");
+    let pattern = Pattern::compile(rust(), "foo($A)").unwrap();
+    let (files, summary) = run(
+        root,
+        &pattern,
+        &ScanOptions::default(),
+        &PathFilter::default(),
+    );
+    assert_eq!(
+        rels(&files),
+        [PathBuf::from("comment.rs"), PathBuf::from("string.rs")]
+    );
+    assert_eq!(files[1].matches[0].captures[0].1, "\"a\0b\"");
+    assert_eq!(summary.non_utf8, 0);
+}
+
+#[test]
 fn scan_with_one_thread_is_in_path_order() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

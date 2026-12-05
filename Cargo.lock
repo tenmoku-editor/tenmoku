@@ -2797,6 +2797,7 @@ dependencies = [
  "fe-project",
  "fe-structural",
  "fe-syntax",
+ "fe-text",
  "log",
  "memchr",
  "regex",

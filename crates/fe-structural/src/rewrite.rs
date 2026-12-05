@@ -26,7 +26,7 @@ use std::ops::Range;
 use tree_sitter::{Node, Tree};
 
 use crate::{
-    matcher::{MatchOptions, Stopped},
+    matcher::{Match, MatchOptions, Stopped},
     pattern::Pattern,
 };
 
@@ -376,8 +376,22 @@ impl Pattern {
     ) -> Result<Edits, EditsError> {
         rewrite.fits(self).map_err(EditsError::WrongPattern)?;
         let found = self.find_all(source, tree, opts, stop)?;
+        Ok(self.edits_for(rewrite, source, tree, &found, stop)?)
+    }
+
+    /// [`edits`](Self::edits) for the matches `found` alone, in tree order,
+    /// of this pattern in `tree`, with a `rewrite` that fits it: the reparse
+    /// check is over their edits.
+    pub(crate) fn edits_for(
+        &self,
+        rewrite: &Rewrite,
+        source: &str,
+        tree: &Tree,
+        found: &[Match],
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Edits, Stopped> {
         let mut edits: Vec<Edit> = Vec::with_capacity(found.len());
-        for matched in &found {
+        for matched in found {
             if let Some(last) = edits.last() {
                 let inside = matched.range.start < last.range.end
                     || (matched.range.start == last.range.start && matched.range.is_empty());

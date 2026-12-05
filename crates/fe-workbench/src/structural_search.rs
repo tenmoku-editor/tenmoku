@@ -45,11 +45,11 @@
 //!   as they are are in: it parses and matches each file's text as it is
 //!   then, and leaves flagged matches out, which the outcome names. A match
 //!   row's Replace takes the match at the row's line and column if its whole
-//!   text is still the row's ([`identity`]); else the file is skipped.
+//!   text is still the row's ([`match_identity`], taken by the scan from the
+//!   file as it scanned it); else the file is skipped.
 
 use std::{
     collections::{HashMap, HashSet},
-    hash::{DefaultHasher, Hash as _, Hasher as _},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -61,14 +61,15 @@ use std::{
 use fe_buffer::Buffer;
 use fe_editor::EditorModel;
 use fe_gpui::{EditorSettings, EditorTheme, EditorView, commands::RunCommand};
-use fe_host::{FsHost, OpenRead, ReadAt, SearchFailed};
+use fe_host::{FsHost, OpenRead, SearchFailed};
 use fe_project::{
     FileMatches, GlobError, LineMatch, PathFilter, SearchSummary, WalkControl, relative_path,
     walk_files,
 };
 use fe_structural::{
-    CHECK_LIMIT, Edit, EditsError, FIRST_LINE_BYTES, FileResult, Match, MatchOptions, MatchRow,
-    Pattern, PatternError, PatternErrorKind, Rewrite, RewriteError, RewriteErrorKind, ScanOptions,
+    CHECK_LIMIT, Edit, EditsError, FileResult, Match, MatchOptions, Pattern, PatternError,
+    PatternErrorKind, Rewrite, RewriteError, RewriteErrorKind, ScanOptions, first_line,
+    match_identity,
 };
 use fe_text::Text;
 use fe_ui::{
@@ -86,9 +87,8 @@ use kiln_l10n::tr;
 #[cfg(doc)]
 use super::search_replace;
 use super::{
-    Boundary, CHECK_BYTES, Checked, LINE_NUMBER_WIDTH, MakeEdits, Replacement, ResultRow,
-    RunCancel, SearchPanel, Status, Target, bad_glob, drop_bom, field, no_press, read_exact_at,
-    read_line, verbatim_label,
+    Boundary, Checked, LINE_NUMBER_WIDTH, MakeEdits, Replacement, ResultRow, RunCancel,
+    SearchPanel, Status, Target, bad_glob, drop_bom, field, no_press, read_line, verbatim_label,
 };
 use crate::{Workbench, status_bar::language_label};
 
@@ -138,6 +138,8 @@ pub(crate) struct StructuralState {
     /// The files dismissed from the results, which a run of the same pattern
     /// for another template leaves out too.
     dismissed: HashSet<PathBuf>,
+    /// Those the run about to start is to leave out.
+    carried: HashSet<PathBuf>,
     /// Told once the run's results are all in, unless another starts first.
     finished: Option<async_channel::Sender<()>>,
     /// What's shown under the replace field for a template that didn't
@@ -485,10 +487,10 @@ impl SearchPanel {
     pub(super) fn rerun_structural(&mut self, cx: &mut Context<Self>) {
         let same = (self.structural.ran.as_ref()).is_some_and(|ran| *ran == self.pattern_text(cx));
         let dismissed = std::mem::take(&mut self.structural.dismissed);
-        self.run(cx);
         if same {
-            self.structural.dismissed = dismissed;
+            self.structural.carried = dismissed;
         }
+        self.run(cx);
     }
 
     /// The files at `paths` were dismissed from the results.
@@ -648,6 +650,7 @@ impl SearchPanel {
     /// and one that doesn't compile clears them and says why.
     pub(super) fn run_structural(&mut self, cx: &mut Context<Self>) {
         let generation = self.restart(cx);
+        self.structural.dismissed = std::mem::take(&mut self.structural.carried);
         self.notice = None;
         self.structural.debounce = None;
         self.structural.error = None;
@@ -706,6 +709,7 @@ impl SearchPanel {
         self.boundary = Boundary::on(self.hosts.fs.clone(), &root).ok();
         self.status = Status::Searching;
         let dirty = self.dirty_buffers(&root, name, cx);
+        let dismissed = self.structural.dismissed.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = RunCancel {
             run: cancel.clone(),
@@ -724,7 +728,7 @@ impl SearchPanel {
                 (&pattern, rewrite.as_ref()),
                 &options,
                 &globs,
-                &dirty,
+                (&dirty, &dismissed),
                 &*fs,
                 &cancel,
                 |batch| {
@@ -1216,7 +1220,7 @@ fn rewrite_error_text(error: &RewriteError, template: &str) -> SharedString {
 }
 
 /// Where a match row's match is, to replace it alone: its line, from 1, the
-/// byte in it it starts at, and its [`identity`].
+/// byte in it it starts at, and its [`match_identity`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Place {
     line: u64,
@@ -1224,48 +1228,9 @@ pub(super) struct Place {
     identity: u64,
 }
 
-/// What tells a match from another at its place: its whole text, with its
-/// line endings made `\n`, as a buffer's are.
-fn identity(text: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    if text.contains('\r') {
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        text.hash(&mut hasher);
-    } else {
-        text.hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
-/// [`identity`] of `matched` in `source`.
+/// [`match_identity`] of `matched` in `source`.
 fn identity_in(source: &str, matched: &Match) -> u64 {
-    identity(source.get(matched.range.clone()).unwrap_or_default())
-}
-
-/// [`identity`] of a scanned match, the rest of its text read again from its
-/// file, `source`, if its first line as the scan has it isn't all of it.
-/// `None` if that can't be read, or isn't the scan's any more: too short, or
-/// with another first line or number of lines.
-fn scanned_identity(
-    source: Option<&dyn ReadAt>,
-    row: &MatchRow,
-    cancelled: &dyn Fn() -> bool,
-) -> Option<u64> {
-    if row.first_line.len() == row.range.len() {
-        return Some(identity(&row.first_line));
-    }
-    let mut bytes = vec![0; row.range.len()];
-    let mut at = row.range.start as u64;
-    for chunk in bytes.chunks_mut(CHECK_BYTES) {
-        if cancelled() {
-            return None;
-        }
-        read_exact_at(source?, chunk, at).ok()?;
-        at += chunk.len() as u64;
-    }
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let same = first_line(text) == row.first_line && lines_past_first(text) + 1 == row.line_count;
-    same.then(|| identity(text))
+    match_identity(source.get(matched.range.clone()).unwrap_or_default())
 }
 
 /// Where byte `at` of `source` is: its line, from 1, and the byte in it.
@@ -1362,7 +1327,7 @@ pub(crate) struct ScannedFile {
     pub(crate) found: Vec<Found>,
 }
 
-/// A match as its row keeps it: its [`identity`], if it's known, and what
+/// A match as its row keeps it: its [`match_identity`], if it's known, and what
 /// it's rewritten to, with a template.
 pub(crate) struct Found {
     identity: Option<u64>,
@@ -1518,8 +1483,9 @@ fn eligible<'a>(
 /// ([`eligible`]), and its file is excluded from the scan, so it neither
 /// shows nor counts towards [`ScanOptions::max_matches`], which the two
 /// share: past it, as the scan does, the last file's matches are cut and the
-/// search ends truncated. A dirty file no glob can name is scanned all the
-/// same and its matches dropped: the scan's own limit, which would count
+/// search ends truncated. The `dismissed` files, by path, are left out of
+/// both, and of the count. A dirty or dismissed file no glob can name is
+/// scanned all the same and its matches dropped: the scan's own limit, which would count
 /// them, is lifted then, and the room kept as they come, so `cancel` is set
 /// once there's none. With a `rewrite`, each match's is worked out too.
 /// Stops once `cancel` is set.
@@ -1529,7 +1495,7 @@ fn scan_project(
     (pattern, rewrite): (&Pattern, Option<&Rewrite>),
     options: &ScanOptions,
     (include, exclude): &(Vec<String>, Vec<String>),
-    dirty: &[Dirty],
+    (dirty, dismissed): (&[Dirty], &HashSet<PathBuf>),
     fs: &dyn FsHost,
     cancel: &Arc<AtomicBool>,
     mut send: impl FnMut(Vec<ScannedFile>),
@@ -1548,6 +1514,9 @@ fn scan_project(
     for buffer in eligible(root, include, exclude, dirty, cancel) {
         if cancelled() || summary.truncated {
             break;
+        }
+        if dismissed.contains(&buffer.path) {
+            continue;
         }
         let source = buffer.text.to_string();
         let opts = MatchOptions::default();
@@ -1582,17 +1551,29 @@ fn scan_project(
         summary.cancelled = cancelled();
         return summary;
     }
-    let skipped: HashSet<&Path> = dirty.iter().map(|buffer| buffer.path.as_path()).collect();
+    // The files the scan mustn't report: by path, and from the root.
+    let skipped: HashMap<&Path, &Path> = (dirty.iter())
+        .map(|buffer| (buffer.path.as_path(), buffer.rel_path.as_path()))
+        .chain((dismissed.iter()).filter_map(|path| {
+            let rel = path.strip_prefix(root).ok()?;
+            Some((path.as_path(), rel))
+        }))
+        .collect();
     let unskipped = || filter_of(root, include, exclude.iter().cloned());
-    let named = dirty.iter().filter_map(Dirty::named).map(literal_glob);
+    // An empty path from the root is the root, a file: no glob names it.
+    let name = |rel: &Path| {
+        let named = rel.to_str().is_some() && !rel.as_os_str().is_empty();
+        named.then(|| literal_glob(&relative_path(Path::new(""), rel)))
+    };
+    let named = skipped.values().filter_map(|rel| name(rel));
     let filter = filter_of(root, include, exclude.iter().cloned().chain(named));
     let Ok(filter) = filter.or_else(|_| unskipped()) else {
         return summary;
     };
-    // A dirty file no glob names is scanned, its matches dropped as they
+    // A skipped file no glob names is scanned, its matches dropped as they
     // come, so they mustn't count towards the scan's own limit: the room is
     // kept here instead, and the scan stopped once it's out.
-    let unnamed = dirty.iter().any(|buffer| buffer.named().is_none());
+    let unnamed = skipped.values().any(|rel| name(rel).is_none());
     let options = ScanOptions {
         max_matches: if unnamed { usize::MAX } else { room },
         ..options.clone()
@@ -1608,7 +1589,7 @@ fn scan_project(
         |files| {
             let mut kept = Vec::new();
             for mut file in files {
-                if cut || skipped.contains(file.path.as_path()) {
+                if cut || skipped.contains_key(file.path.as_path()) {
                     continue;
                 }
                 if file.matches.len() > room {
@@ -1757,7 +1738,7 @@ fn from_disk(fs: &dyn FsHost, file: FileResult, cancelled: &dyn Fn() -> bool) ->
         let past_first = row.line_count.saturating_sub(1);
         more.push(past_first);
         found.push(Found {
-            identity: scanned_identity(source.as_deref(), row, cancelled),
+            identity: Some(row.identity),
             rewrite: (row.rewritten.as_ref()).map(|text| RowRewrite::of(text, row.flagged)),
         });
     }
@@ -1802,15 +1783,6 @@ pub(crate) fn match_line(
         preview,
         preview_start,
     }
-}
-
-/// A match's text up to the end of its first line (without the line break,
-/// or a `\r` before it), cut to [`FIRST_LINE_BYTES`] on a char boundary, as
-/// the scan's rows have it.
-fn first_line(text: &str) -> &str {
-    let cut = text.floor_char_boundary(FIRST_LINE_BYTES.min(text.len()));
-    let first = text[..cut].split('\n').next().unwrap_or_default();
-    first.strip_suffix('\r').unwrap_or(first)
 }
 
 /// How many lines a match's `text` runs on past its first: a line break
@@ -1908,5 +1880,83 @@ impl SearchPanel {
     pub(crate) fn rewrite_error_shown(&self) -> Option<String> {
         let error = self.structural.rewrite_error.as_ref();
         (error.filter(|_| self.structural.enabled && self.replace_offered())).map(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use fe_host::LocalFs;
+
+    use super::*;
+
+    fn pattern(source: &str) -> Pattern {
+        let rust = fe_syntax::language_by_name("rust").expect("a default feature of fe-syntax");
+        Pattern::compile(rust, source).unwrap()
+    }
+
+    #[test]
+    fn a_rows_identity_is_of_the_file_as_it_was_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let text =
+            |argument: &str| format!("fn a() {{\n    foo(\n        {argument}\n    );\n}}\n");
+        let path = dir.path().join("a.rs");
+        fs::write(&path, text("one")).unwrap();
+        let pattern = pattern("foo($_)");
+        let mut files = Vec::new();
+        fe_structural::scan(
+            dir.path(),
+            &pattern,
+            None,
+            &ScanOptions::default(),
+            &PathFilter::default(),
+            Arc::new(AtomicBool::new(false)),
+            |batch| files.extend(batch),
+        );
+        // Changed before the rows are made: same length, first line and
+        // number of lines.
+        fs::write(&path, text("two")).unwrap();
+        let file = from_disk(&LocalFs, files.remove(0), &|| false);
+        let scanned = match_identity("foo(\n        one\n    )");
+        assert_eq!(file.found[0].identity, Some(scanned));
+    }
+
+    #[test]
+    fn dismissed_files_take_none_of_the_scans_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            fs::write(root.join(name), "fn f() { foo(1); foo(2); }\n").unwrap();
+        }
+        let dismissed: HashSet<PathBuf> = [root.join("a.rs"), root.join("b.rs")].into();
+        let options = ScanOptions {
+            threads: Some(1),
+            max_matches: 2,
+            ..ScanOptions::default()
+        };
+        // A dismissed file with unsaved edits too.
+        let dirty = [Dirty {
+            path: root.join("a.rs"),
+            rel: "a.rs".to_owned(),
+            rel_path: "a.rs".into(),
+            text: Text::new("fn f() { foo(3); }\n"),
+        }];
+        for dirty in [&dirty[..0], &dirty[..]] {
+            let mut shown = Vec::new();
+            let summary = scan_project(
+                root,
+                (&pattern("foo($A)"), None),
+                &options,
+                &Default::default(),
+                (dirty, &dismissed),
+                &LocalFs,
+                &Arc::new(AtomicBool::new(false)),
+                |batch| shown.extend(batch.into_iter().map(|file| file.matched.file.rel)),
+            );
+            assert_eq!(shown, ["c.rs"]);
+            assert_eq!((summary.files_matched, summary.matches), (1, 2));
+            assert!(!summary.truncated);
+        }
     }
 }

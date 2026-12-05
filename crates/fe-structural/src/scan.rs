@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashMap,
+    hash::{DefaultHasher, Hasher as _},
     io::Read,
     ops::Range,
     path::{Path, PathBuf},
@@ -17,12 +18,13 @@ use std::{
 };
 
 use fe_project::{PathFilter, WalkControl, WalkedFile, walk_files};
+use fe_text::FileEncoding;
 
 use crate::{
     matcher::{Match, MatchOptions, Stopped},
     pattern::Pattern,
     prefilter::Prefilter,
-    rewrite::{Edit, EditsError, Rewrite, RewriteError},
+    rewrite::{Edit, Rewrite, RewriteError},
 };
 
 /// The most bytes of a match's first line kept in [`MatchRow::first_line`].
@@ -105,10 +107,11 @@ pub struct MatchRow {
     pub start_line: usize,
     /// The byte in that line it starts at, zero-based.
     pub start_col: usize,
-    /// The match's text up to the end of its first line (without the line
-    /// break, or a `\r` before it), cut to at most [`FIRST_LINE_BYTES`] on a
-    /// char boundary.
+    /// The [`first_line`] of the match's text.
     pub first_line: String,
+    /// The [`match_identity`] of the match's text, in the file as it was
+    /// scanned.
+    pub identity: u64,
     /// The lines the match spans, at least one. A line break ending the
     /// match doesn't start another.
     pub line_count: usize,
@@ -145,8 +148,9 @@ pub struct ScanSummary {
     pub timed_out: usize,
     /// Files over [`ScanOptions::max_file_bytes`], skipped unread.
     pub too_large: usize,
-    /// Files that aren't UTF-8 text, skipped: invalid UTF-8, or holding a
-    /// NUL byte (UTF-16 with or without a byte order mark, binary files).
+    /// Files that aren't UTF-8 text, skipped: invalid UTF-8, or UTF-16
+    /// without a byte order mark, told by its zero bytes as the editor tells
+    /// it ([`FileEncoding::detect`]). Other files holding a NUL are searched.
     pub non_utf8: usize,
     /// Matches reported to the sink.
     pub matches: usize,
@@ -166,8 +170,10 @@ pub struct ScanSummary {
 /// pattern's language by path. Each file under the size cap is read,
 /// checked to be UTF-8 and to hold every literal of the pattern
 /// ([`crate::prefilter_literals`]), then parsed and searched with
-/// [`ScanOptions::file_deadline`] for both. With `rewrite`, each match's
-/// replacement is worked out too, as [`Pattern::edits`] does.
+/// [`ScanOptions::file_deadline`] for both. A file is searched no further
+/// than one match past what [`ScanOptions::max_matches`] leaves room for.
+/// With `rewrite`, each reported match's replacement is worked out too, as
+/// [`Pattern::edits`] does, its reparse check over the reported ones.
 ///
 /// Files with matches are handed to `sink` on the calling thread, in
 /// batches as the workers finish them, each file whole in one batch: in
@@ -357,10 +363,8 @@ impl Shared<'_> {
         let Some(bytes) = self.read(walked)? else {
             return Err(Ended::Skip);
         };
-        // A NUL byte: UTF-16 (or UTF-32) without a byte order mark, whose
-        // ASCII is valid UTF-8 between its zero bytes, or a binary file.
         let source = match std::str::from_utf8(&bytes) {
-            Ok(source) if memchr::memchr(0, &bytes).is_none() => source,
+            Ok(source) if !is_utf16(&bytes) => source,
             _ => {
                 bump(&self.counts.non_utf8);
                 return Err(Ended::Skip);
@@ -399,33 +403,39 @@ impl Shared<'_> {
             return Err(Ended::Skip);
         };
         let opts = &self.options.match_options;
-        let found = self.pattern.find_all(source, &tree, opts, &mut stop);
         // What's left under the cap; it only shrinks as other files report.
         let budget = self
             .options
             .max_matches
             .saturating_sub(self.reported.load(Ordering::Relaxed));
-        let edits = match (&found, self.rewrite) {
-            (Ok(found), Some(rewrite)) if !found.is_empty() && budget > 0 => {
-                match self.pattern.edits(rewrite, source, &tree, opts, &mut stop) {
-                    Ok(edits) => Ok(edits.edits),
-                    Err(EditsError::Stopped(stopped)) => Err(stopped),
-                    // Checked before the scan started.
-                    Err(EditsError::WrongPattern(_)) => Ok(Vec::new()),
-                }
-            }
-            _ => Ok(Vec::new()),
-        };
-        let (found, edits) = match (found, edits) {
-            (Ok(found), Ok(edits)) => (found, edits),
-            (Err(Stopped::Cancelled), _) | (_, Err(Stopped::Cancelled)) => {
+        // One more than fits, to learn that some are left out.
+        let limit = budget.saturating_add(1);
+        let searched = self
+            .pattern
+            .find_up_to(source, &tree, opts, limit, &mut stop)
+            .and_then(|found| {
+                let take = found.len().min(budget);
+                let edits = match self.rewrite {
+                    // It fits: checked before the scan started.
+                    Some(rewrite) if take > 0 => {
+                        self.pattern
+                            .edits_for(rewrite, source, &tree, &found[..take], &mut stop)?
+                            .edits
+                    }
+                    _ => Vec::new(),
+                };
+                Ok((found, edits))
+            });
+        let (found, edits) = match searched {
+            Ok(searched) => searched,
+            Err(Stopped::Cancelled) => {
                 return Err(if self.stopping() {
                     Ended::Stop
                 } else {
                     timed_out()
                 });
             }
-            (Err(Stopped::ParseFailed), _) | (_, Err(Stopped::ParseFailed)) => {
+            Err(Stopped::ParseFailed) => {
                 bump(&self.counts.parse_failed);
                 return Err(Ended::Skip);
             }
@@ -502,67 +512,155 @@ impl Shared<'_> {
     }
 }
 
-/// How many rows are built between asks of the stop callback.
-const ROWS_STOP_EVERY: usize = 256;
+/// The most work [`rows`] does between asks of the stop callback, in bytes
+/// of text looked at or copied.
+const ROWS_STOP_BYTES: usize = 64 << 10;
+
+/// What a row, an edit or a capture costs besides its text, so that many
+/// small ones are asked about too: every 256.
+const ROWS_ITEM_BYTES: usize = ROWS_STOP_BYTES / 256;
+
+/// Asks the stop callback before the first work and then every
+/// [`ROWS_STOP_BYTES`] of it.
+struct Pace<'a> {
+    stop: &'a mut dyn FnMut() -> bool,
+    /// Work done since `stop` was last asked.
+    spent: usize,
+}
+
+impl Pace<'_> {
+    /// Accounts for work about to be done: `None` once `stop` says `true`.
+    fn spend(&mut self, bytes: usize) -> Option<()> {
+        if self.spent >= ROWS_STOP_BYTES {
+            self.ask()?;
+        }
+        self.spent = self.spent.saturating_add(bytes);
+        Some(())
+    }
+
+    /// Asks `stop` now: `None` if it says `true`.
+    fn ask(&mut self) -> Option<()> {
+        self.spent = 0;
+        (!(self.stop)()).then_some(())
+    }
+
+    /// The line breaks in `bytes`: how many, and where the last one is.
+    fn line_breaks(&mut self, bytes: &[u8]) -> Option<(usize, Option<usize>)> {
+        let (mut count, mut last) = (0, None);
+        for (ix, chunk) in bytes.chunks(ROWS_STOP_BYTES).enumerate() {
+            self.spend(chunk.len())?;
+            count += memchr::memchr_iter(b'\n', chunk).count();
+            if let Some(nl) = memchr::memrchr(b'\n', chunk) {
+                last = Some(ix * ROWS_STOP_BYTES + nl);
+            }
+        }
+        Some((count, last))
+    }
+
+    /// The [`match_identity`] of `text`.
+    fn identity(&mut self, text: &str) -> Option<u64> {
+        let mut hasher = DefaultHasher::new();
+        // The last chunk ended in a `\r`: a `\n` starting this one is its.
+        let mut after_return = false;
+        for mut chunk in text.as_bytes().chunks(ROWS_STOP_BYTES) {
+            self.spend(chunk.len())?;
+            if std::mem::take(&mut after_return) {
+                chunk = chunk.strip_prefix(b"\n").unwrap_or(chunk);
+            }
+            while let Some(cr) = memchr::memchr(b'\r', chunk) {
+                hasher.write(&chunk[..cr]);
+                hasher.write(b"\n");
+                chunk = &chunk[cr + 1..];
+                after_return = chunk.is_empty();
+                chunk = chunk.strip_prefix(b"\n").unwrap_or(chunk);
+            }
+            hasher.write(chunk);
+        }
+        Some(hasher.finish())
+    }
+
+    /// A copy of `text`.
+    fn copy(&mut self, mut text: &str) -> Option<String> {
+        let mut out = String::with_capacity(text.len());
+        while !text.is_empty() {
+            let (chunk, rest) = text.split_at(text.floor_char_boundary(ROWS_STOP_BYTES));
+            self.spend(chunk.len())?;
+            out.push_str(chunk);
+            text = rest;
+        }
+        Some(out)
+    }
+}
 
 /// The rows for `found`, matches in `source`, with `edits` (in file order,
 /// from [`Pattern::edits`]) given to the matches they replace. `stop` is
-/// asked before the first row and every [`ROWS_STOP_EVERY`]; `None` once it
-/// says `true`.
+/// asked before any work, every [`ROWS_STOP_BYTES`] of it, and once the rows
+/// are built; `None` once it says `true`.
 fn rows(
     source: &str,
     found: &[Match],
     edits: Vec<Edit>,
     stop: &mut dyn FnMut() -> bool,
 ) -> Option<Vec<MatchRow>> {
-    let mut edits: HashMap<(usize, usize), Edit> = edits
-        .into_iter()
-        .map(|edit| ((edit.range.start, edit.range.end), edit))
-        .collect();
+    let mut pace = Pace {
+        stop,
+        spent: ROWS_STOP_BYTES,
+    };
+    let mut by_range: HashMap<(usize, usize), Edit> = HashMap::new();
+    for edit in edits {
+        pace.spend(ROWS_ITEM_BYTES)?;
+        by_range.insert((edit.range.start, edit.range.end), edit);
+    }
     let bytes = source.as_bytes();
     // Matches come in tree order, so their starts never go back: the line
     // and its start are carried forward, each byte looked at once.
     let (mut at, mut line, mut line_start) = (0, 0, 0);
     let mut out = Vec::with_capacity(found.len());
-    for (ix, matched) in found.iter().enumerate() {
-        if ix.is_multiple_of(ROWS_STOP_EVERY) && stop() {
-            return None;
-        }
+    for matched in found {
+        pace.spend(ROWS_ITEM_BYTES)?;
         let Range { start, end } = matched.range.clone();
         if start < at {
             (at, line, line_start) = (0, 0, 0);
         }
-        let skipped = &bytes[at..start];
-        line += memchr::memchr_iter(b'\n', skipped).count();
-        if let Some(nl) = memchr::memrchr(b'\n', skipped) {
+        let (breaks, last) = pace.line_breaks(&bytes[at..start])?;
+        line += breaks;
+        if let Some(nl) = last {
             line_start = at + nl + 1;
         }
         at = start;
-        out.push({
-            let text = &source[start..end];
-            // Cut first, so a long line is never looked at past the cut.
-            let first = truncate(text, FIRST_LINE_BYTES);
-            let first = first.split('\n').next().unwrap_or_default();
-            let first = first.strip_suffix('\r').unwrap_or(first);
-            let spanned = text.strip_suffix('\n').unwrap_or(text);
-            let edit = edits.remove(&(start, end));
-            MatchRow {
-                range: start..end,
-                start_line: line,
-                start_col: start - line_start,
-                first_line: first.to_owned(),
-                line_count: 1 + memchr::memchr_iter(b'\n', spanned.as_bytes()).count(),
-                captures: matched
-                    .captures
-                    .iter()
-                    .map(|(name, ranges)| (name.to_owned(), capture_text(source, ranges)))
-                    .collect(),
-                flagged: edit.as_ref().is_some_and(|edit| edit.flagged),
-                rewritten: edit.map(|edit| edit.text),
-            }
+        let text = &source[start..end];
+        let spanned = text.strip_suffix('\n').unwrap_or(text);
+        let line_count = 1 + pace.line_breaks(spanned.as_bytes())?.0;
+        let mut captures = Vec::new();
+        for (name, ranges) in matched.captures.iter() {
+            pace.spend(ROWS_ITEM_BYTES)?;
+            captures.push((name.to_owned(), pace.copy(capture_text(source, ranges))?));
+        }
+        let edit = by_range.remove(&(start, end));
+        out.push(MatchRow {
+            range: start..end,
+            start_line: line,
+            start_col: start - line_start,
+            first_line: first_line(text).to_owned(),
+            identity: pace.identity(text)?,
+            line_count,
+            captures,
+            flagged: edit.as_ref().is_some_and(|edit| edit.flagged),
+            rewritten: edit.map(|edit| edit.text),
         });
     }
+    // The last row's work may have run past the deadline.
+    pace.ask()?;
     Some(out)
+}
+
+/// Whether `bytes`, valid UTF-8, are UTF-16 without a byte order mark all the
+/// same, its ASCII being valid UTF-8 between its zero bytes: as the editor
+/// would read them.
+fn is_utf16(bytes: &[u8]) -> bool {
+    memchr::memchr(0, bytes).is_some()
+        && FileEncoding::detect(bytes)
+            .is_ok_and(|found| found.encoding.name().starts_with("UTF-16"))
 }
 
 /// [`fe_syntax::parse_str`], or, with the `test-support` feature, a failure
@@ -615,26 +713,44 @@ pub mod testing {
 }
 
 /// What a capture's ranges cover: from the first's start to the last's end.
-fn capture_text(source: &str, ranges: &[Range<usize>]) -> String {
+fn capture_text<'s>(source: &'s str, ranges: &[Range<usize>]) -> &'s str {
     match (ranges.first(), ranges.last()) {
-        (Some(first), Some(last)) => source
-            .get(first.start..last.end)
-            .unwrap_or_default()
-            .to_owned(),
-        _ => String::new(),
+        (Some(first), Some(last)) => source.get(first.start..last.end).unwrap_or_default(),
+        _ => "",
     }
+}
+
+/// What tells a match's `text` from another's, within one run of the
+/// program: a hash of it with its line endings made `\n`, so a file's text
+/// and a buffer's of it are alike.
+pub fn match_identity(text: &str) -> u64 {
+    let mut never = || false;
+    let mut pace = Pace {
+        stop: &mut never,
+        spent: 0,
+    };
+    // Never stopped.
+    pace.identity(text).unwrap_or_default()
+}
+
+/// A match's `text` up to the end of its first line, without the line break
+/// or a `\r` ending that line, cut to at most [`FIRST_LINE_BYTES`] on a char
+/// boundary.
+pub fn first_line(text: &str) -> &str {
+    // Room for a `\r\n` right after the cut; a long line is looked at no
+    // further.
+    let window = &text.as_bytes()[..text.len().min(FIRST_LINE_BYTES + 2)];
+    let line = match memchr::memchr(b'\n', window) {
+        Some(nl) => &text[..nl],
+        None if window.len() == text.len() => text,
+        None => return truncate(text, FIRST_LINE_BYTES),
+    };
+    truncate(line.strip_suffix('\r').unwrap_or(line), FIRST_LINE_BYTES)
 }
 
 /// `text` cut to at most `max` bytes, on a char boundary.
 fn truncate(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    &text[..text.floor_char_boundary(max)]
 }
 
 #[cfg(test)]
@@ -664,6 +780,89 @@ mod tests {
         let pattern = rust_pattern("foo($A)");
         let matches = found(&pattern, source);
         assert!(rows(source, &matches, Vec::new(), &mut || true).is_none());
+    }
+
+    #[test]
+    fn rows_are_asked_about_after_the_last_one() {
+        let source = "fn a() { foo(1); }\n";
+        let pattern = rust_pattern("foo($A)");
+        let matches = found(&pattern, source);
+        let mut asks = 0;
+        let mut second = || {
+            asks += 1;
+            asks == 2
+        };
+        assert!(rows(source, &matches, Vec::new(), &mut second).is_none());
+    }
+
+    #[test]
+    fn rows_are_asked_about_within_a_large_match() {
+        // One match, its lines and its capture each several steps long.
+        let argument = format!("\"{}\"", "é\n".repeat(ROWS_STOP_BYTES));
+        let source = format!("fn a() {{ foo({argument}); }}\n");
+        let pattern = rust_pattern("foo($A)");
+        let matches = found(&pattern, &source);
+        let mut asks = 0;
+        let mut count = || {
+            asks += 1;
+            false
+        };
+        let built = rows(&source, &matches, Vec::new(), &mut count).unwrap();
+        assert_eq!(built[0].line_count, 1 + ROWS_STOP_BYTES);
+        assert_eq!(built[0].captures[0].1, argument);
+        assert!(asks > 5, "{asks}");
+        for last in 1..=asks {
+            let mut asked = 0;
+            let mut stop = || {
+                asked += 1;
+                asked == last
+            };
+            assert!(rows(&source, &matches, Vec::new(), &mut stop).is_none());
+        }
+    }
+
+    #[test]
+    fn rows_count_lines_across_steps() {
+        let source = format!("fn a() {{\n{}foo(1); }}\n", "//\n".repeat(ROWS_STOP_BYTES));
+        let pattern = rust_pattern("foo($A)");
+        let rows = rows(&source, &found(&pattern, &source), Vec::new(), &mut || {
+            false
+        })
+        .unwrap();
+        assert_eq!(
+            (rows[0].start_line, rows[0].start_col),
+            (ROWS_STOP_BYTES + 1, 0)
+        );
+    }
+
+    #[test]
+    fn first_line_drops_only_a_carriage_return_ending_the_line() {
+        assert_eq!(first_line("a\r\nb"), "a");
+        assert_eq!(first_line("a\r"), "a");
+        assert_eq!(first_line("a\rb\n"), "a\rb");
+        // A `\r` as the last byte kept, on a line that goes on.
+        let head = "x".repeat(FIRST_LINE_BYTES - 1) + "\r";
+        assert_eq!(first_line(&format!("{head}y")), head);
+        assert_eq!(first_line(&format!("{head}y\nz")), head);
+        assert_eq!(first_line(&format!("{head}{}", "y".repeat(100))), head);
+        // Ending the line there, or just past the cut: a line break's.
+        assert_eq!(first_line(&format!("{head}\nz")), &head[..head.len() - 1]);
+        let full = "x".repeat(FIRST_LINE_BYTES);
+        assert_eq!(first_line(&format!("{full}\r\nz")), full);
+    }
+
+    #[test]
+    fn identity_takes_line_endings_alike() {
+        // A `\r\n` astride two steps too.
+        let head = "x".repeat(ROWS_STOP_BYTES - 1);
+        for (dos, unix) in [
+            ("a\r\nb\rc\r".to_owned(), "a\nb\nc\n".to_owned()),
+            (format!("{head}\r\ny"), format!("{head}\ny")),
+            (format!("{head}\ry"), format!("{head}\ny")),
+        ] {
+            assert_eq!(match_identity(&dos), match_identity(&unix));
+        }
+        assert_ne!(match_identity("a\n\nb"), match_identity("a\nb"));
     }
 
     #[test]

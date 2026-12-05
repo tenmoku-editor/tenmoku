@@ -22,4 +22,7 @@ pub use rewrite::{
 };
 #[cfg(feature = "test-support")]
 pub use scan::testing;
-pub use scan::{FIRST_LINE_BYTES, FileResult, MatchRow, ScanOptions, ScanSummary, scan};
+pub use scan::{
+    FIRST_LINE_BYTES, FileResult, MatchRow, ScanOptions, ScanSummary, first_line, match_identity,
+    scan,
+};

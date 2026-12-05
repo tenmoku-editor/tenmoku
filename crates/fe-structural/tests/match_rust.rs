@@ -176,3 +176,41 @@ fn an_omitted_semicolon_does_not_accept_other_trailing_syntax() {
     let found = pattern("let $X = 1").find_in_text(source).unwrap();
     assert_eq!(texts(source, &found), ["let a = 1;", "let c = 1 /* c */;"]);
 }
+
+#[test]
+fn find_up_to_ends_at_the_last_match_wanted() {
+    let pattern = Pattern::compile(rust(), "foo($A)").unwrap();
+    let source = format!("fn f() {{\n{}}}\n", "    foo(1);\n".repeat(2000));
+    let tree = fe_syntax::parse_str(rust(), &source, || false).unwrap();
+    let opts = MatchOptions::default();
+    let up_to = |limit| {
+        let mut asks = 0;
+        let found = pattern
+            .find_up_to(&source, &tree, &opts, limit, &mut || {
+                asks += 1;
+                false
+            })
+            .unwrap();
+        (found, asks)
+    };
+    let (all, asks_for_all) = up_to(usize::MAX);
+    assert_eq!(all.len(), 2000);
+    let (first, asks) = up_to(3);
+    assert_eq!(first, all[..3]);
+    assert!(asks < asks_for_all, "{asks} of {asks_for_all}");
+    assert!(up_to(0).0.is_empty());
+}
+
+#[test]
+fn a_missing_semicolon_is_no_omitted_suffix() {
+    // The pattern's parse omits the `;`, and recovery puts a MISSING one in.
+    let source = "fn f() { let x = 1 }\n";
+    let tree = fe_syntax::parse_str(rust(), source, || false).unwrap();
+    assert!(tree.root_node().to_sexp().contains("MISSING \";\""));
+    for pattern in ["let x = $A", "let x = $$$A", "let $$$A = $B"] {
+        let pattern = Pattern::compile(rust(), pattern).unwrap();
+        assert!(pattern.find_in_text(source).unwrap().is_empty());
+        let whole = "fn f() { let x = 1; }\n";
+        assert_eq!(pattern.find_in_text(whole).unwrap().len(), 1);
+    }
+}

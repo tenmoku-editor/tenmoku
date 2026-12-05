@@ -35,31 +35,37 @@
   rewrite check; a file past it is dropped and counted in `timed_out` (apart
   from `parse_failed`, which is the parser giving up). The deadline is checked
   before parsing too, so a zero deadline is deterministic.
-- **Non-UTF-8**, UTF-16 included, is skipped and counted in `non_utf8`. A
-  file holding a NUL byte counts too: BOM-less UTF-16 of ASCII text is valid
-  UTF-8 between its zero bytes (review F1), and a NUL marks binary files.
+- **Non-UTF-8**, UTF-16 included, is skipped and counted in `non_utf8`.
+  BOM-less UTF-16 of ASCII text is valid UTF-8 between its zero bytes (review
+  F1), so a file holding a NUL is asked of `fe_text::FileEncoding::detect`,
+  the editor's own rule (zeros at exactly the odd or even places of the first
+  512 bytes). Any other valid UTF-8 with a NUL, in a string or comment, is
+  searched (T821). What the rule misses (BOM-less UTF-32, or UTF-16 whose
+  start isn't all one-byte chars) the editor reads as UTF-8 too.
 - **Parse failures in tests.** A built-in grammar never fails to parse, so the
   `test-support` feature (on only in this crate's own tests, through a
   self dev-dependency as fe-project does) adds `testing::fail_parses_named`,
   which makes the parse of a file by that name fail as a parser giving up does
   (review F4).
-- **Rows** are built under the file's deadline and the cancel flag (asked
-  every 256 rows), and only for the matches the cap leaves room for; the line
+- **Rows** are built under the file's deadline and the cancel flag, asked
+  every 64 KiB of text looked at or copied (a row, edit or capture counting
+  as 256 bytes besides) and once after the last row, before any match is
+  reserved (T821); only for the matches the cap leaves room for; the line
   and its start are carried forward, so no prefix is scanned twice (review
   F3).
-- **Rows.** `start_col` is a byte column; `first_line` is the match's own text
-  up to its first line break (a `\r` before it dropped), cut to 512 bytes on a
-  char boundary. With a rewrite the edits come from `Pattern::edits` (a second
-  search of the file) so nested matches get `rewritten: None` and the reparse
-  check's `flagged` carries over. A rewrite compiled for another pattern is
-  caught up front (`ScanSummary::rewrite_error`), nothing scanned.
-
-## Known limits
-
-- One file's `find_all` result (and, with a rewrite, its `Pattern::edits` and
-  reparse check) is computed whole before the cap cuts it (review F2): a
-  pattern matching nearly every node of a 2 MiB file holds that many `Match`es
-  until the per-file deadline or the file ends. Bounding it needs a limit in
-  `find_all` (matcher.rs) and `edits` (rewrite.rs), outside this card's scope,
-  which the card forbids widening: a follow-up. The rewrite check is skipped
-  once the cap is reached.
+- **Rows.** `start_col` is a byte column; `first_line` (the function of that
+  name) is the match's own text up to its first line break, a `\r` ending that
+  line dropped, then cut to 512 bytes on a char boundary. With a rewrite the
+  edits come from the same search's matches, those under the cap
+  (`Pattern::edits_for`, T821), so nested matches get `rewritten: None` and
+  the reparse check's `flagged` carries over. A rewrite compiled for another pattern is caught up front
+  (`ScanSummary::rewrite_error`), nothing scanned.
+- **The cap bounds a file's work** (T821): a file is searched with
+  `Pattern::find_up_to` for one match more than the cap leaves room for, which
+  is how `truncated` is learned, and rewrites and the reparse check are over
+  the reported matches alone. So `flagged` in a cut file is judged against
+  those edits: two that only parse together, one of them cut off, differ from
+  the whole file's check, which Replace runs again anyway.
+- **`MatchRow::identity`** (`match_identity`, line endings made `\n`) is taken
+  from the scanned text, so a caller never rereads the file to learn what it
+  showed (T821, T714 review F2).

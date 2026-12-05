@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 fe-project.workspace = true
 fe-syntax.workspace = true
+# BOM-less UTF-16, told from UTF-8 as the editor tells it.
+fe-text.workspace = true
 log.workspace = true
 # The scan's literal prefilter (already in the lock).
 memchr = "2.8"
