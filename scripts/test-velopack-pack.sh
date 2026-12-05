@@ -1,5 +1,5 @@
 #!/bin/sh
-# Channel sets for scripts/velopack-pack.sh --linux and scripts/velopack-pack.ps1 (T1998): the vpk
+# Channel sets (and, T2284, --arch) for scripts/velopack-pack.sh --linux and scripts/velopack-pack.ps1 (T1998): the vpk
 # argument lists and signer steps of their --dry-run for a stable version (stable, both) and a
 # preview one, then a pack through a fake vpk and signer showing which files each leaves. No
 # real vpk runs. The .ps1 cases need PowerShell (pwsh, or PWSH=path); without it they are skipped
@@ -69,9 +69,10 @@ linux_dry() { env -u TENMOKU_UPDATE_PRIVATE_KEY_FILE VPK=/opt/vpk "$sh_pack" --l
 	--out /dist --dry-run "$@"; }
 cross=""
 [ "$(uname -s)" = Linux ] || cross=" '[linux]'"
-# linux_vpk V CHANNEL: the vpk command line --linux runs for that channel.
+# linux_vpk V CHANNEL [RUNTIME]: the vpk command line --linux runs for that channel (runtime
+# linux-x64 unless given).
 linux_vpk() {
-	echo "/opt/vpk$cross pack --packId Tenmoku --packVersion $1 --packDir WORK/app --mainExe tenmoku --channel $2 --runtime linux-x64 --packTitle Tenmoku --packAuthors Tenmoku --icon ROOT/crates/fastedit/assets/icon/fastedit-1024.png --categories 'Development;TextEditor;' --delta None --outputDir WORK/vpk-${2##*-}"
+	echo "/opt/vpk$cross pack --packId Tenmoku --packVersion $1 --packDir WORK/app --mainExe tenmoku --channel $2 --runtime ${3:-linux-x64} --packTitle Tenmoku --packAuthors Tenmoku --icon ROOT/crates/fastedit/assets/icon/fastedit-1024.png --categories 'Development;TextEditor;' --delta None --outputDir WORK/vpk-${2##*-}"
 }
 signs() { echo "<private key from TENMOKU_UPDATE_PRIVATE_KEY> | /opt/sign sign /dist/releases.$1.json"; }
 keys() { TENMOKU_UPDATE_PRIVATE_KEY=secretseed TENMOKU_UPDATE_PUBLIC_KEY=AbCd= "$@"; }
@@ -125,6 +126,39 @@ if TENMOKU_UPDATE_PRIVATE_KEY='' linux_dry --version 1.2.3 --channel-set beta >"
 fi
 ok "--linux refuses versions other than X.Y.Z and X.Y.Z-preview.N, and channel sets other than stable, preview, both"
 
+# --arch arm64 (T2284): runtime linux-arm64 and linux-arm64-<set> channels. The x86_64 cases above
+# pass no --arch, so they are the default's.
+arm() { keys linux_dry --arch arm64 --signer /opt/sign "$@"; }
+arm --version 1.2.3 >"$t/log" 2>&1 || { cat "$t/log"; fail "arm64 stable dry run exited non-zero"; }
+{ linux_vpk 1.2.3 linux-arm64-stable linux-arm64; signs linux-arm64-stable; } >"$t/want"
+norm "$t/log" | diff -u "$t/want" - || fail "--linux --arch arm64, stable: not one linux-arm64 stable pack and signature"
+arm --version 1.2.3 --channel-set both >"$t/log" 2>&1 || { cat "$t/log"; fail "arm64 both dry run exited non-zero"; }
+{ linux_vpk 1.2.3 linux-arm64-stable linux-arm64; signs linux-arm64-stable
+	linux_vpk 1.2.3 linux-arm64-preview linux-arm64; signs linux-arm64-preview; } >"$t/want"
+norm "$t/log" | diff -u "$t/want" - || fail "--linux --arch arm64 --channel-set both: not stable then preview, each signed"
+arm --version 1.2.3 --channel-set preview >"$t/log" 2>&1 || { cat "$t/log"; fail "arm64 preview set dry run exited non-zero"; }
+{ linux_vpk 1.2.3 linux-arm64-preview linux-arm64; signs linux-arm64-preview; } >"$t/want"
+norm "$t/log" | diff -u "$t/want" - || fail "--linux --arch arm64 --channel-set preview: not one preview pack"
+arm --version 1.2.3-preview.2 --channel-set both >"$t/log" 2>&1 || { cat "$t/log"; fail "arm64 preview version dry run exited non-zero"; }
+{ linux_vpk 1.2.3-preview.2 linux-arm64-preview linux-arm64; signs linux-arm64-preview; } >"$t/want"
+norm "$t/log" | diff -u "$t/want" - || fail "--linux --arch arm64, preview version: not one preview pack"
+grep -q x86_64 "$t/log" && fail "an arm64 dry run names x86_64: $(cat "$t/log")"
+ok "--linux --arch arm64: vpk --runtime linux-arm64 on linux-arm64-stable, both, or linux-arm64-preview, each feed signed"
+
+keys linux_dry --arch x86_64 --version 1.2.3 --signer /opt/sign --channel-set both >"$t/log" 2>&1 ||
+	{ cat "$t/log"; fail "explicit --arch x86_64 dry run exited non-zero"; }
+{ linux_vpk 1.2.3 linux-x86_64-stable; signs linux-x86_64-stable
+	linux_vpk 1.2.3 linux-x86_64-preview; signs linux-x86_64-preview; } >"$t/want"
+norm "$t/log" | diff -u "$t/want" - || fail "--arch x86_64 differs from the default"
+for a in aarch64 x64 amd64 ARM64 linux-arm64; do
+	if keys linux_dry --arch "$a" --version 1.2.3 --signer /opt/sign >"$t/log" 2>&1; then
+		fail "--linux took --arch '$a'"
+	fi
+	grep -q -x -F "velopack-pack: --arch must be x86_64 or arm64, got '$a'" "$t/log" ||
+		fail "the --arch '$a' refusal says: $(cat "$t/log")"
+done
+ok "--linux --arch x86_64 is the default's run; aarch64, x64, amd64, ARM64 and linux-arm64 are refused"
+
 # --- velopack-pack.sh --linux through the fake vpk -----------------------------------------
 # linux_run OUT V SET: a real (not dry) pack into OUT; prints the files left there, sorted.
 linux_run() {
@@ -172,6 +206,22 @@ if keys env FAKE_PUBLIC=abCd= VPK="$t/bin/vpk" "$sh_pack" --linux --pack-dir "$t
 fi
 ls "$t/l-bad"/*.sig >/dev/null 2>&1 && fail "a .sig was left after a key mismatch"
 ok "--linux refuses a key whose public half differs in case only, and leaves no .sig"
+
+linux_run "$t/l-arm" 1.2.3 --channel-set both --arch arm64 >"$t/got"
+cat >"$t/want" <<'EOF'
+Tenmoku-1.2.3-linux-arm64-preview-full.nupkg
+Tenmoku-1.2.3-linux-arm64-stable-full.nupkg
+Tenmoku-1.2.3-linux-arm64.AppImage
+Tenmoku-1.2.3-linux-arm64.AppImage.sha256
+releases.linux-arm64-preview.json
+releases.linux-arm64-preview.json.sig
+releases.linux-arm64-stable.json
+releases.linux-arm64-stable.json.sig
+EOF
+diff -u "$t/want" "$t/got" || fail "--linux --arch arm64 1.2.3 both left other files"
+[ "$(cat "$t/l-arm/Tenmoku-1.2.3-linux-arm64.AppImage")" = linux-arm64-stable ] || fail "the arm64 AppImage is not the stable pack's"
+(cd "$t/l-arm" && shasum -a 256 -c Tenmoku-1.2.3-linux-arm64.AppImage.sha256 >/dev/null) || fail "the arm64 AppImage's .sha256"
+ok "--linux --arch arm64 1.2.3 both, through a fake vpk: the linux-arm64 AppImage, both channels' feeds, .nupkg and .sig"
 
 # --- velopack-pack.ps1 ---------------------------------------------------------------------
 pwsh=${PWSH:-$(command -v pwsh || true)}

@@ -12,19 +12,22 @@ usage() {
 Usage: scripts/velopack-pack.sh --version X.Y.Z --feed DIR|URL --out DIR
                                 [--channel NAME] [--pack-id ID] [--dry-run]
        scripts/velopack-pack.sh --linux --pack-dir DIR --version V --out DIR
-                                [--channel-set stable|preview|both] [--signer FILE] [--dry-run]
+                                [--arch x86_64|arm64] [--channel-set stable|preview|both]
+                                [--signer FILE] [--dry-run]
 
---linux: the release's AppImage (T1909). DIR is the unpacked linux-x86_64 tar.gz
+--linux: the release's AppImage (T1909). DIR is the unpacked linux-<arch> tar.gz
 folder, whose tenmoku was built with TENMOKU_UPDATE_FEED (and TENMOKU_UPDATE_PUBLIC_KEY,
 when set) baked in; its tenmoku and Licenses/ are packed. No cargo run. V is X.Y.Z or
-X.Y.Z-preview.N. vpk packs with pack id Tenmoku, once per channel of --channel-set:
-  stable (the default)  linux-x86_64-stable; a preview version is refused
-  preview               linux-x86_64-preview
+X.Y.Z-preview.N. --arch is the binary's architecture: x86_64 (the default; vpk's
+runtime linux-x64) or arm64 (linux-arm64); any other is refused. vpk packs with pack
+id Tenmoku, once per channel of --channel-set:
+  stable (the default)  linux-<arch>-stable; a preview version is refused
+  preview               linux-<arch>-preview
   both                  a stable version on both channels, so the preview feed carries
-                        it too; a preview version on linux-x86_64-preview only
+                        it too; a preview version on linux-<arch>-preview only
 (what the release workflow passes). A preview version never reaches the stable channel.
 The script leaves in --out:
-  Tenmoku-<v>-linux-x86_64.AppImage and its .sha256, from the stable pack when there is one,
+  Tenmoku-<v>-linux-<arch>.AppImage and its .sha256, from the stable pack when there is one,
   and per channel releases.<channel>.json, the full .nupkg it lists, and the feed's .sig
   when signed: with TENMOKU_UPDATE_PRIVATE_KEY (or _FILE) and TENMOKU_UPDATE_PUBLIC_KEY set,
   --signer (sign_update_feed) signs each feed. Without a private key the feeds are left
@@ -171,25 +174,26 @@ vpk_pack() {
 	set -- "$vpk"
 	[ "$(uname -s)" = Linux ] || set -- "$@" "[linux]"
 	set -- "$@" pack --packId Tenmoku --packVersion "$version" --packDir "$work/app" \
-		--mainExe tenmoku --channel "linux-x86_64-$c" --runtime linux-x64 --packTitle Tenmoku \
+		--mainExe tenmoku --channel "linux-$arch-$c" --runtime "$runtime" --packTitle Tenmoku \
 		--packAuthors Tenmoku --icon "$root/crates/fastedit/assets/icon/fastedit-1024.png" \
 		--categories 'Development;TextEditor;' --delta None --outputDir "$work/vpk-$c"
 	if [ -n "$dry_run" ]; then
 		show "$@"
 	else
-		"$@" || die "vpk pack failed for linux-x86_64-$c"
+		"$@" || die "vpk pack failed for linux-$arch-$c"
 	fi
 }
 
 # --linux: the release's AppImage and feeds from an unpacked tar.gz folder.
 pack_linux() {
-	version="" pack_dir="" out="" signer="" dry_run="" channel_set=stable
+	version="" pack_dir="" out="" signer="" dry_run="" channel_set=stable arch=x86_64
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--version) need_arg "$@"; version=$2; shift 2 ;;
 		--pack-dir) need_arg "$@"; pack_dir=$2; shift 2 ;;
 		--out) need_arg "$@"; out=$2; shift 2 ;;
 		--channel-set) need_arg "$@"; channel_set=$2; shift 2 ;;
+		--arch) need_arg "$@"; arch=$2; shift 2 ;;
 		--signer) need_arg "$@"; signer=$2; shift 2 ;;
 		--dry-run) dry_run=1; shift ;;
 		-h | --help) usage; exit 0 ;;
@@ -199,6 +203,12 @@ pack_linux() {
 	[ -n "$version" ] || die "--version is required (see --help)"
 	[ -n "$pack_dir" ] || die "--pack-dir is required (see --help)"
 	[ -n "$out" ] || die "--out is required (see --help)"
+	# The release's names (linux-<arch>) and vpk's runtime for them.
+	case "$arch" in
+	x86_64) runtime=linux-x64 ;;
+	arm64) runtime=linux-arm64 ;;
+	*) die "--arch must be x86_64 or arm64, got '$arch'" ;;
+	esac
 	channels=$(channels_for "$channel_set" "$version") || exit 1
 	[ -f "$pack_dir/tenmoku" ] || die "no tenmoku in $pack_dir"
 	[ -d "$pack_dir/Licenses" ] || die "no Licenses/ in $pack_dir"
@@ -222,7 +232,7 @@ pack_linux() {
 	if [ -n "$dry_run" ]; then
 		for c in $channels; do
 			vpk_pack "$c"
-			feed_file="releases.linux-x86_64-$c.json"
+			feed_file="releases.linux-$arch-$c.json"
 			if [ -n "$key_from" ]; then
 				printf '%s | %s\n' "<private key from $key_from>" "$(show "$signer" sign "$out/$feed_file")"
 			else
@@ -237,11 +247,11 @@ pack_linux() {
 	cp "$pack_dir/tenmoku" "$work/app/tenmoku"
 	chmod 755 "$work/app/tenmoku"
 	cp -R "$pack_dir/Licenses" "$work/app/Licenses"
-	name="Tenmoku-$version-linux-x86_64.AppImage"
+	name="Tenmoku-$version-linux-$arch.AppImage"
 	files="$name $name.sha256"
 	for c in $channels; do
 		vpk_pack "$c"
-		channel="linux-x86_64-$c"
+		channel="linux-$arch-$c"
 		feed_file="releases.$channel.json"
 		nupkg="Tenmoku-$version-$channel-full.nupkg"
 		[ -f "$work/vpk-$c/$feed_file" ] || die "vpk wrote no $feed_file"
