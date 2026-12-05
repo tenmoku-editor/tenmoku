@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use fe_buffer::Buffer;
 use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_editor::EditorModel;
-use fe_gpui::{EditorSettings, EditorTheme, EditorView, commands::RunCommand, set_vim_enabled};
+use fe_gpui::{
+    EditorSettings, EditorTheme, EditorView, commands::RunCommand, set_vim_enabled, set_vim_remaps,
+};
+use fe_vim::{Remap, RemapMode};
 use gpui::{
     AnyWindowHandle, Entity, Focusable as _, SharedString, TestAppContext, VisualTestContext,
 };
@@ -599,3 +602,38 @@ mod pick_tests;
 
 #[path = "vim_filter_tests.rs"]
 mod vim_filter_tests;
+
+/// A map that stops at a command says why, in one sentence for a quit and
+/// another for a command that finishes later.
+#[gpui::test]
+fn a_stopped_map_says_why(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, &["a.txt", "b.txt"]);
+    let (workbench, mut vcx) = window(cx, root, &["a.txt", "b.txt"]);
+    let cx = &mut vcx;
+    for (to, said) in [
+        (":e a.txt<CR>dd", "a command that finishes later"),
+        (":q<CR>dd", "a quit"),
+    ] {
+        let editor = active(&workbench, cx);
+        let map = Remap {
+            modes: vec![RemapMode::Normal],
+            from: "X".into(),
+            to: to.into(),
+            recursive: false,
+        };
+        cx.update(|_, cx| set_vim_remaps(cx, &[map], ","));
+        draw(cx);
+        cx.simulate_keystrokes("shift-x");
+        draw(cx);
+        let message = editor.read_with(cx, |editor, _| {
+            editor.vim_state()?.message().map(str::to_owned)
+        });
+        assert_eq!(
+            message,
+            Some(format!("a map's keys after {said} aren't run")),
+            "{to}"
+        );
+    }
+}

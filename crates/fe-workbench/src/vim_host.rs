@@ -162,16 +162,16 @@ impl Workbench {
                         ..
                     })
             );
-        let what = match command {
+        let not_run = match command {
             HostCommand::Quit { .. }
             | HostCommand::WriteQuit { .. }
-            | HostCommand::QuitAll { .. } => tr!("workbench-workbench-vim-what-quit"),
-            _ => tr!("workbench-workbench-vim-what-later"),
+            | HostCommand::QuitAll { .. } => tr!("workbench-workbench-vim-map-stopped-quit"),
+            _ => tr!("workbench-workbench-vim-map-stopped-later"),
         };
         self.run_host_command(editor.clone(), command, window, cx);
         editor.update(cx, |editor, cx| match reports {
             true => editor.settle_vim_host(cx),
-            false => editor.end_vim_host(&what, cx),
+            false => editor.end_vim_host(not_run, cx),
         });
     }
 

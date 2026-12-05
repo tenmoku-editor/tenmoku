@@ -91,7 +91,6 @@ gpui-vim-mode-jump-query = JUMP { $query }
 
 # After `E21: `, which stays as nvim has it.
 gpui-vim-e21 = Cannot make changes, 'modifiable' is off
-gpui-vim-map-keys-not-run = a map's keys after { $what } aren't run
 gpui-vim-map-keys-after-host-command = a map's keys after a file or window command aren't run
 # `$command` is `fe:` and a command's id.
 gpui-vim-command-failed = { $command }: { $error }

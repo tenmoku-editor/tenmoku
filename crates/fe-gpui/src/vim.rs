@@ -810,10 +810,11 @@ impl EditorView {
     }
 
     /// Ends the map waiting for the command the host just ran, which
-    /// finishes on its own time with no report (`what`, such as `:e`): the
-    /// keys after it aren't run, and the status bar says so, unless the
-    /// command left a message of its own.
-    pub fn end_vim_host(&mut self, what: &str, cx: &mut Context<Self>) {
+    /// finishes on its own time with no report (such as `:e`): the keys
+    /// after it aren't run, and the status bar says `not_run`, the host's
+    /// whole sentence for that, unless the command left a message of its
+    /// own.
+    pub fn end_vim_host(&mut self, not_run: impl Into<String>, cx: &mut Context<Self>) {
         if self.vim.as_ref().is_none_or(VimState::has_host_command) {
             return;
         }
@@ -831,7 +832,7 @@ impl EditorView {
             .is_some_and(|state| state.message().is_none());
         self.finish_vim_host(VimHostHold(token), false, cx);
         if unsaid && let Some(state) = &mut self.vim {
-            state.set_host_message(tr!("gpui-vim-map-keys-not-run", what = what).to_string());
+            state.set_host_message(not_run);
         }
     }
 

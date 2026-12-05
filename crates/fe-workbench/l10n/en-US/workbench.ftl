@@ -244,11 +244,10 @@ workbench-workbench-todo-no-more = No more TODO comments
 workbench-workbench-todo-not-yet = TODO comments aren't known yet: the file is still being parsed
 workbench-workbench-todo-too-big = This file is too big to look for TODO comments in
 
-## What a vim map's keys stopped after, inside fe-gpui's
-## gpui-vim-map-keys-not-run ("a map's keys after { $what } aren't run").
+## Why the rest of a vim map's keys didn't run, on the status bar.
 
-workbench-workbench-vim-what-quit = a quit
-workbench-workbench-vim-what-later = a command that finishes later
+workbench-workbench-vim-map-stopped-quit = a map's keys after a quit aren't run
+workbench-workbench-vim-map-stopped-later = a map's keys after a command that finishes later aren't run
 
 ## Show Memory Usage (memory_report.rs): the report tab and tenmoku --perf's
 ## table. Sizes are in megabytes (MiB); "~" marks an estimate.
