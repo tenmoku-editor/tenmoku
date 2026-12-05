@@ -152,7 +152,13 @@ fn steps_in_order() {
     // Yohen or Hakuji, shows while its slot is unset.
     assert_eq!(
         labels(&choices, ControlId::LightTheme),
-        ["Light 2026", "Catppuccin Latte", "Tenmoku Light", "Hakuji"]
+        [
+            "Light 2026",
+            "Catppuccin Latte",
+            "Tenmoku Light",
+            "Hakuji",
+            "Kohiki"
+        ]
     );
     assert_eq!(shown(&choices, ControlId::LightTheme), "Hakuji");
     assert_eq!(shown(&choices, ControlId::DarkTheme), "Yohen");

@@ -1,0 +1,351 @@
+# Kohiki: Tenmoku's warm-paper light theme, beside Hakuji and softer than
+# its white. Kohiki (粉引) is white slip brushed over iron-bearing clay: a
+# warm off-white ground (#f4efe6, CIE L* 94.6), warm greys, a soft ink
+# (#2b2620, 13.1:1 rather than black) and hare's fur kept as the one brand
+# thread. Every key Hakuji sets is set here, so nothing falls back to
+# Hakuji's white-tuned colours.
+#
+# The ground, surfaces, text, accent and syntax are the user's chosen
+# values (docs/specs/v7m4enec0j-kohiki-a-warm-paper-light-theme-f4efe6.md).
+# Every other role is Hakuji's, re-derived for the paper ground:
+# - Signals (shinsha, kiseto, celadon, ruri, oil spot) move in OKLab
+#   lightness alone until they keep, on #f4efe6, the contrast Hakuji's have
+#   on white; where sRGB runs out at their hue, their chroma gives way.
+#   Shinsha and oil spot go a little further, so that celadon and shinsha,
+#   and hare's fur and oil spot, stay 0.05 apart in OKLab L.
+# - Soft grounds sit as far under the ground in OKLab L as Hakuji's sit
+#   under white (0.051), with celadon-soft's share of the signal's chroma,
+#   in their own signal's hue.
+# - Greys are taken from the faint text's warm hue, at the contrast
+#   Hakuji's cool greys have on white.
+#
+# Colours are "#rgb", "#rrggbb" or "#rrggbbaa".
+
+kiln_theme = 1
+name = "Kohiki"
+appearance = "light"
+
+[surface]
+# Editor: the paper.
+background = "#f4efe6"
+# Tool window: sidebars and bottom panels.
+panel = "#ebe5da"
+# Chrome: title bar, rail, tab strip and status bar.
+chrome = "#e4ddd0"
+# Overlay: popups, hover cards, menus and toasts (with a shadow).
+raised = "#f4efe6"
+# The modal scrim, Kiln Light's.
+overlay = "#0000004d"
+
+[text]
+# Ink, muted and faint.
+primary = "#2b2620"
+muted = "#4d463c"
+faint = "#5c554b"
+# On the hare's fur accent.
+on_accent = "#ffffff"
+
+[border]
+# Line: hairlines between regions.
+default = "#d6cdbd"
+# Control border: inputs and secondary buttons.
+control = "#bfb5a4"
+
+[accent]
+# Hare's fur, one step deeper than Hakuji's.
+base = "#9a4313"
+
+[state]
+# Hover: rows and ghost buttons.
+hover = "#e5dfd3"
+# Selected: a row without focus, and a pressed segment.
+selected_inactive = "#e1dacd"
+pressed = "#e1dacd"
+# Focused selection: a row with focus (rust tint).
+selected = "#efd9c6"
+# The focus ring is 2 px rust.
+focus_ring = "#9a4313"
+
+[status]
+# Shinsha, kiseto and celadon.
+error = "#910004"
+warning = "#6c6000"
+success = "#026d36"
+# Ruri: modified files and lines.
+modified = "#135ec5"
+# The design names no information role: ruri, the blue.
+info = "#135ec5"
+success_soft = "#d5e3d8"
+error_soft = "#f3d8d4"
+warning_soft = "#e1dfd2"
+modified_soft = "#d2e0f5"
+
+[list]
+# The tree's indent guides: the line.
+indent_guide = "#d6cdbd"
+chevron = "#4d463c"
+# Folders go neutral, the muted text, as in Hakuji.
+folder_icon = "#4d463c"
+
+# File-type icons sit in the palette, folders tint by role and go neutral
+# as in Hakuji (docs/design/design-system.md, Workbench anatomy: Icons).
+[file_icon]
+# Muted kaki: hare's fur 40% of the way to the muted text.
+rust = "#7b4423"
+# Jun, the keyword glaze, for the compiled languages.
+code = "#6f3096"
+# Grey: the faint text.
+toml = "#5c554b"
+# Lapis.
+markdown = "#214db0"
+# The others in the syntax glazes: muted for configuration, ame for data,
+# oribe for scripts, seiji for the web, peach bloom for media.
+config = "#4d463c"
+data = "#7f4f00"
+script = "#2a641b"
+web = "#0a625a"
+image = "#952a60"
+# Any other file: the muted text.
+default = "#4d463c"
+# Every folder the muted text, as list.folder_icon.
+folder_source = "#4d463c"
+folder_tests = "#4d463c"
+folder_docs = "#4d463c"
+folder = "#4d463c"
+
+[tab]
+active_text = "#2b2620"
+# The tab strip is chrome.
+inactive = "#e4ddd0"
+
+# Oil spot: agents, never the accent.
+[agent]
+base = "#305476"
+soft = "#d9e0e7"
+
+[editor]
+background = "#f4efe6"
+# Variable: ink.
+foreground = "#2b2620"
+gutter_foreground = "#5c554b"
+gutter_active_foreground = "#2b2620"
+# Cursor line.
+active_line = "#ece6db"
+# Hare's fur at a fifth, as a selection's tint.
+selection = "#9a431333"
+cursor = "#9a4313"
+error = "#910004"
+warning = "#6c6000"
+information = "#135ec5"
+hint = "#5c554b"
+# Overlay, edged by the line (its shadow is the window's).
+popover_background = "#f4efe6"
+popover_border = "#d6cdbd"
+# Jump labels: jun live, kiseto for the preview, white glyphs.
+jump_label = "#6f3096"
+jump_label_preview = "#6c6000"
+jump_label_foreground = "#ffffff"
+# Hare's fur, faint.
+vim_yank_highlight = "#9a431338"
+# Quick-scope: celadon, then ruri.
+quick_scope_primary = "#026d36"
+quick_scope_secondary = "#135ec5"
+# The change bar: added celadon, modified ruri, deleted shinsha.
+change_added = "#026d36"
+change_modified = "#135ec5"
+change_deleted = "#910004"
+# A diff's rows on the soft grounds (celadon-soft, shinsha-soft), and its
+# changed words in the signal over them, at most a fifth: each word's alpha
+# is the highest at which a comment keeps 65% of its contrast on the bare
+# editor (docs/decisions/0xqbkrz0yh-default-themes.md).
+diff_added_row = "#d5e3d8"
+diff_removed_row = "#f3d8d4"
+diff_added_word = "#026d3633"
+diff_removed_word = "#91000425"
+diff_filler = "#2b26201f"
+# Indent guides as Hakuji's, 63% of the way from the ground to the line;
+# the caret's block is one step darker, halfway to the control border.
+indent_guide = "#e1dacc"
+indent_guide_active = "#d0c8b8"
+# Whitespace marks: faint text, quiet. Rulers: the line.
+whitespace = "#5c554b59"
+ruler = "#d6cdbd"
+# Sticky scroll: the editor's ground, no line, the line's colour as its
+# shadow, and the hover surface under the pointer.
+sticky_scroll_background = "#f4efe6"
+sticky_scroll_border = "#00000000"
+sticky_scroll_shadow = "#d6cdbd"
+sticky_scroll_hover = "#e5dfd3"
+# The vim mode's segment: NORMAL hare's fur, INSERT celadon, VISUAL jun,
+# REPLACE shinsha, COMMAND kiseto.
+vim_mode_normal = "#9a4313"
+vim_mode_insert = "#026d36"
+vim_mode_visual = "#6f3096"
+vim_mode_replace = "#910004"
+vim_mode_command = "#6c6000"
+vim_mode_foreground = "#ffffff"
+# Brackets by depth: function, keyword and type colours.
+bracket_1 = "#7f4f00"
+bracket_2 = "#6f3096"
+bracket_3 = "#0a625a"
+# The current match is Yohen's kiseto at 40% over the paper, as Hakuji's
+# is over white. The other matches and the identifier's uses are
+# kiseto-soft; a hovered fold's tile is the hover surface; an agent's lane
+# is oil spot.
+find_match = "#efd7a4"
+find_match_other = "#e1dfd2"
+identifier_highlight = "#e1dfd2"
+agent_lane = "#305476"
+# Behind an agent's pending rows: its soft ground, agent.soft.
+agent_row = "#d9e0e7"
+fold_hover = "#e5dfd3"
+# The debugger (design-system.md, Debugger): the stopped line's band
+# (Hakuji's rust tint at the cursor line's OKLab lightness) and a caller
+# frame's, each with an edge in the accent or muted text at the code's
+# left; an enabled breakpoint (shinsha's value, its own role), a disabled
+# one (the faint text's hue at the contrast Hakuji's grey has on white),
+# and the frame arrows and the current line's edge (hare's fur, the accent).
+debug_current_line = "#efe4dd"
+debug_frame_line = "#ece6db"
+debug_breakpoint = "#910004"
+debug_breakpoint_disabled = "#7e766c"
+debug_frame_arrow = "#9a4313"
+# Behind injected code and template islands (editor.shade_embedded): the
+# foreground at 5%, so a change of language shows and its text keeps its contrast.
+embedded_background = "#2b26200d"
+# Test coverage beside the change bar: seiji (the type colour), shinsha, kiseto; covered is
+# not the git green, and each clears 3:1 on the editor.
+coverage_covered = "#0a625a"
+coverage_uncovered = "#910004"
+coverage_partial = "#6c6000"
+# The minimap: the editor's ground; the slider in faint text at rising
+# strength; the selection the focused selection's rust tint; marks in the
+# signals (find matches kiseto, errors shinsha, warnings kiseto) and the
+# change bar's colours.
+minimap_background = "#f4efe6"
+minimap_slider = "#5c554b33"
+minimap_slider_hover = "#5c554b59"
+minimap_slider_active = "#5c554b80"
+minimap_selection = "#efd9c6"
+minimap_find_match = "#6c6000"
+minimap_error = "#910004"
+minimap_warning = "#6c6000"
+minimap_gutter_added = "#026d36"
+minimap_gutter_modified = "#135ec5"
+minimap_gutter_deleted = "#910004"
+
+# Colour-blind mode (workbench.color_blind_mode): blue for celadon (added,
+# passed, INSERT) and orange for shinsha (removed, failed, errors, REPLACE):
+# Hakuji's Okabe-Ito blue (#0072b2) and vermillion (#d55e00), moved in
+# OKLab lightness as the signals are, at their hue and as much of their
+# chroma as sRGB has there, the blue darker than ruri and the orange darker
+# than kiseto. Each clears 4.5:1 on every surface and on its soft ground,
+# and they're at least 0.05 apart in OKLab L. Their soft grounds and diff
+# words are made as celadon's and shinsha's are. Kiseto and ruri stay.
+[color_blind.status]
+success = "#00456e"
+error = "#823600"
+success_soft = "#d6e0e9"
+error_soft = "#ecdbd3"
+
+[color_blind.editor]
+error = "#823600"
+change_added = "#00456e"
+change_deleted = "#823600"
+diff_added_row = "#d6e0e9"
+diff_removed_row = "#ecdbd3"
+diff_added_word = "#00456e2b"
+diff_removed_word = "#8236002d"
+vim_mode_insert = "#00456e"
+vim_mode_replace = "#823600"
+minimap_error = "#823600"
+minimap_gutter_added = "#00456e"
+minimap_gutter_deleted = "#823600"
+
+[terminal]
+# The same signals; the bright set one step lighter in hue: Hakuji's
+# brights, moved as the signals are and held to 4.5:1 on the paper.
+ansi_0 = "#2b2620"  # black
+ansi_1 = "#910004"  # shinsha
+ansi_2 = "#026d36"  # celadon
+ansi_3 = "#6c6000"  # kiseto
+ansi_4 = "#135ec5"  # ruri
+ansi_5 = "#6f3096"  # jun
+ansi_6 = "#0a625a"  # seiji
+ansi_7 = "#4d463c"  # ink
+ansi_8 = "#8c857a"  # bright black
+ansi_9 = "#a80f12"  # shinsha, one step lighter
+ansi_10 = "#09773f"  # celadon, one step lighter
+ansi_11 = "#786c00"  # kiseto, one step lighter
+ansi_12 = "#2568cb"  # ruri, one step lighter
+ansi_13 = "#8040ae"  # jun, one step lighter
+ansi_14 = "#05716a"  # seiji, one step lighter
+ansi_15 = "#5c554b"  # ink, one step lighter
+
+# Highlight captures by dotted name, mapped as Hakuji maps them, in
+# Hakuji's hues one step deeper. A capture without its own colour takes
+# the colour of its longest listed prefix: "function.method" uses
+# "function". A variable is the foreground, ink. The captures the design's
+# table doesn't name take the nearest token's colour: constructors, modules
+# and type parameters the type's; escapes, placeholders and enum members
+# the constant's; labels and links the macro's; operators the
+# punctuation's; builtin variables and special punctuation the keyword's;
+# tags the type's, so markup stands apart from a template's syntax. Markup
+# insertions and deletions are celadon and shinsha.
+# Markdown's strong and emphasised text is ink, in its bold and italic faces;
+# struck text the comment's; quotes the string's; list markers the
+# keyword's, as special punctuation; link labels the link's.
+[syntax]
+"attribute" = "#214db0"
+"comment" = "#635c52"
+# TODO-style comment badges by meaning (docs/decisions/246q270zwp-*.md):
+# FIXME shinsha, HACK and WARN kiseto, NOTE and TODO ruri, PERF keyword (jun).
+"comment.fixme" = "#910004"
+"comment.hack" = "#6c6000"
+"comment.note" = "#135ec5"
+"comment.perf" = "#6f3096"
+"comment.todo" = "#135ec5"
+"comment.warn" = "#6c6000"
+"comment.documentation.code" = "#2b2620"
+"constant" = "#952a60"
+"constant.enum_member" = "#952a60"
+"constructor" = "#0a625a"
+"escape" = "#952a60"
+"function" = "#7f4f00"
+"function.macro" = "#214db0"
+"keyword" = "#6f3096"
+"label" = "#214db0"
+"markup.deleted" = "#910004"
+"markup.heading" = "#7f4f00"
+"markup.inserted" = "#026d36"
+"markup.italic" = "#2b2620"
+"markup.link" = "#214db0"
+"markup.link.label" = "#214db0"
+"markup.link.url" = "#0a625a"
+"markup.list" = "#6f3096"
+"markup.quote" = "#2a641b"
+"markup.raw" = "#2a641b"
+"markup.strikethrough" = "#635c52"
+"markup.strong" = "#2b2620"
+"module" = "#0a625a"
+"number" = "#952a60"
+"operator" = "#544e45"
+"property" = "#214db0"
+"punctuation" = "#544e45"
+"punctuation.special" = "#6f3096"
+"string" = "#2a641b"
+"string.placeholder" = "#952a60"
+"string.special" = "#0a625a"
+"string.special.key" = "#214db0"
+"tag" = "#0a625a"
+"type" = "#0a625a"
+"type.parameter" = "#0a625a"
+"variable.builtin" = "#6f3096"
+"variable.parameter" = "#2b2620"
+
+# Font styles for captures (docs/design/design-system.md#syntax): comments
+# italic, function definitions bold. Markup's styles (strong bold, emphasis
+# italic, headings bold, struck text struck through) are every theme's.
+[syntax_style]
+"comment" = "italic"
+"function.definition" = "bold"

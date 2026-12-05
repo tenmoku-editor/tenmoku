@@ -36,7 +36,7 @@ fn notice_reserves_nothing() {
 
 /// Bundled theme files written for Tenmoku without a `tenmoku-` name, so
 /// nothing to credit.
-const FIRST_PARTY: &[&str] = &["yohen.toml", "hakuji.toml"];
+const FIRST_PARTY: &[&str] = &["yohen.toml", "hakuji.toml", "kohiki.toml"];
 
 #[test]
 fn third_party_themes_are_credited() {

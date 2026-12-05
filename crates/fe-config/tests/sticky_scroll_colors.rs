@@ -38,7 +38,7 @@ fn every_bundled_theme_sets_vscode_s_sticky_scroll_colours() {
         .position(|&key| key == "indent_guide_active")
         .unwrap();
     assert_eq!(EditorColors::KEYS[at + 1..at + 5], KEYS);
-    let want: [(&str, [u32; 4]); 13] = [
+    let want: [(&str, [u32; 4]); 14] = [
         ("vscode-2026-dark", [0x121314FF, 0, 0x191B1D4D, 0x2A2D2EFF]),
         (
             "vscode-dark-modern",
@@ -60,6 +60,7 @@ fn every_bundled_theme_sets_vscode_s_sticky_scroll_colours() {
         // shadow of black, or of Hakuji's line.
         ("yohen", [0x1C1613FF, 0, 0x000000FF, 0x2B221DFF]),
         ("hakuji", [0xFFFFFFFF, 0, 0xE1E3E7FF, 0xEBECEFFF]),
+        ("kohiki", [0xF4EFE6FF, 0, 0xD6CDBDFF, 0xE5DFD3FF]),
     ];
     assert_eq!(bundled_themes().len(), want.len());
     for (id, want) in want {

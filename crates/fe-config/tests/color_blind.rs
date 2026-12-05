@@ -2,7 +2,7 @@
 //! `[color_blind]` table swaps the signals that tell green from red for
 //! blue and orange (docs/design/design-system.md, Colour: "A colour-blind
 //! mode swaps green and red for blue and orange as its own setting").
-//! Yohen and Hakuji carry the table; a theme without one is unchanged.
+//! Yohen, Hakuji and Kohiki carry the table; a theme without one is unchanged.
 //! Contrast is WCAG 2's, from relative luminance; lightness and hue are
 //! OKLab's.
 
@@ -71,8 +71,11 @@ fn color_at(data: &ThemeData, palette: &EditorPalette, place: &str) -> Option<Co
     }
 }
 
-fn both() -> [Theme; 2] {
-    [Theme::load("yohen"), Theme::load("hakuji")]
+/// The bundled themes that carry a `[color_blind]` table.
+const CARRYING: [&str; 3] = ["yohen", "hakuji", "kohiki"];
+
+fn carrying() -> [Theme; 3] {
+    CARRYING.map(Theme::load)
 }
 
 /// Where the green meaning is drawn: added, passed (a test that passed is
@@ -197,7 +200,7 @@ fn off_by_default() {
     );
 
     // Off, the table changes nothing: the palette is the theme's own.
-    for theme in both() {
+    for theme in carrying() {
         assert!(theme.plain.extension(COLOR_BLIND).is_some(), "{}", theme.id);
         assert_eq!(theme.plain("status.success"), theme.plain("vcs.added"));
         assert_ne!(theme.plain("status.success"), theme.blue(), "{}", theme.id);
@@ -206,7 +209,7 @@ fn off_by_default() {
 
 #[test]
 fn on_replaces_added_passed_insert_and_removed_failed_error_in_yohen_and_hakuji() {
-    for theme in both() {
+    for theme in carrying() {
         let id = theme.id;
         let (blue, orange) = (theme.blue(), theme.orange());
         let (green, red) = (theme.plain("status.success"), theme.plain("status.error"));
@@ -278,7 +281,7 @@ fn palette_slot<'a>(palette: &'a mut EditorPalette, key: &str) -> &'a mut Color 
 
 #[test]
 fn soft_grounds_follow() {
-    for theme in both() {
+    for theme in carrying() {
         let id = theme.id;
         for (signal, soft, row, word) in [
             (
@@ -323,7 +326,7 @@ fn soft_grounds_follow() {
 fn a_theme_without_the_table_is_unchanged() {
     for theme in themes::bundled_themes() {
         let data = ThemeData::from_file(&theme.file());
-        if ["yohen", "hakuji"].contains(&theme.id) {
+        if CARRYING.contains(&theme.id) {
             continue;
         }
         assert!(data.extension(COLOR_BLIND).is_none(), "{}", theme.id);
@@ -364,7 +367,7 @@ fn a_theme_without_the_table_is_unchanged() {
 
 #[test]
 fn replacements_differ_in_oklab_l_by_at_least_0_05_and_clear_4_5_on_their_surfaces() {
-    for theme in both() {
+    for theme in carrying() {
         let id = theme.id;
         let (blue, orange) = (theme.blue(), theme.orange());
         let apart = (oklab(blue)[0] - oklab(orange)[0]).abs();

@@ -67,6 +67,7 @@ const BUNDLED: &[(&str, &str)] = &[
     ),
     ("yohen", include_str!("../themes/yohen.toml")),
     ("hakuji", include_str!("../themes/hakuji.toml")),
+    ("kohiki", include_str!("../themes/kohiki.toml")),
 ];
 
 /// D0's values (`docs/decisions/skgc7fe5z9-debugger-design.md`): current

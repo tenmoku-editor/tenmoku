@@ -65,6 +65,7 @@ const BUNDLED: &[(&str, &str)] = &[
     ),
     ("yohen", include_str!("../themes/yohen.toml")),
     ("hakuji", include_str!("../themes/hakuji.toml")),
+    ("kohiki", include_str!("../themes/kohiki.toml")),
 ];
 
 /// Yohen's and Hakuji's: seiji (the type colour, a teal apart from

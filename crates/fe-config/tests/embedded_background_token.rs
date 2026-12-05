@@ -38,7 +38,7 @@ fn every_bundled_theme_sets_a_faint_embedded_background() {
     // Before the minimap's, which come last.
     assert!(at(KEY).unwrap() < at("minimap_background").unwrap());
     let themes = bundled();
-    assert_eq!(themes.len(), 13);
+    assert_eq!(themes.len(), 14);
     for (id, source) in themes {
         let (file, diagnostics) = ThemeFile::parse(Path::new("t.toml"), &source, EXTENSIONS);
         assert_eq!(diagnostics, [], "{id}");

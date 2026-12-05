@@ -42,7 +42,7 @@ fn a_theme_without_the_table_inherits_the_defaults() {
         let want = match (theme.id, appearance) {
             ("tenmoku-dark", _) => DARK.map(Color::rgb),
             ("tenmoku-light", _) => LIGHT.map(Color::rgb),
-            ("yohen" | "hakuji", _) => continue,
+            ("yohen" | "hakuji" | "kohiki", _) => continue,
             (_, Appearance::Dark) => {
                 inheriting += 1;
                 yohen.terminal.ansi
@@ -56,7 +56,7 @@ fn a_theme_without_the_table_inherits_the_defaults() {
         assert_eq!(palette.terminal.foreground, None, "{}", theme.id);
     }
     // Ember and the eight themes from elsewhere have no table.
-    assert_eq!(inheriting, bundled_themes().len() - 4);
+    assert_eq!(inheriting, bundled_themes().len() - 5);
 }
 
 /// WCAG 2 contrast ratio.
@@ -78,7 +78,7 @@ fn contrast(a: Color, b: Color) -> f64 {
 
 #[test]
 fn yohen_and_hakuji_ansi_clear_4_5_on_the_editor() {
-    for id in ["yohen", "hakuji"] {
+    for id in ["yohen", "hakuji", "kohiki"] {
         let (palette, _) = palette(id);
         let ground = palette.editor.background;
         for (index, color) in palette.terminal.ansi.iter().enumerate() {

@@ -38,6 +38,10 @@
 //! (`icons_scene`), then a file per language glyph and family the grammars
 //! added (`language_icons_scene`).
 //!
+//! Then the workbench in Kohiki, the warm-paper light theme, chosen by
+//! `[theme] light` (`kohiki_scene`): the tree, and a Rust file with its
+//! comment, a selection and the cursor line.
+//!
 //! `audit <out-dir>` compares nothing: it writes every surface the UI polish
 //! audit looks at, dark (Yohen) and light (Hakuji), as
 //! `<out-dir>/<surface>_<dark|light>.png`, and the chrome under every bundled
@@ -54,6 +58,8 @@
 mod audit_scenes;
 #[cfg(target_os = "macos")]
 mod icons_scene;
+#[cfg(target_os = "macos")]
+mod kohiki_scene;
 #[cfg(target_os = "macos")]
 mod language_icons_scene;
 #[cfg(target_os = "macos")]

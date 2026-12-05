@@ -35,7 +35,7 @@ fn every_bundled_theme_sets_every_minimap_key() {
     }
     // Appended at the end of the table.
     assert_eq!(EditorColors::KEYS[EditorColors::KEYS.len() - 11..], KEYS);
-    assert_eq!(bundled_themes().len(), 13);
+    assert_eq!(bundled_themes().len(), 14);
     for theme in bundled_themes() {
         let file = theme.file();
         let editor = &file.extensions["editor"];
@@ -62,8 +62,8 @@ fn minimap_colours_are_vscode_s() {
         );
         assert_eq!(colors.minimap_gutter_deleted, colors.change_deleted, "{id}");
         let (error, find_match) = match id {
-            // Yohen and Hakuji mark errors in shinsha, matches in kiseto.
-            "yohen" | "hakuji" => (colors.error, colors.warning),
+            // Yohen, Hakuji and Kohiki mark errors in shinsha, matches in kiseto.
+            "yohen" | "hakuji" | "kohiki" => (colors.error, colors.warning),
             _ => (Color::rgba(0xFF1212B3), Color::rgb(0xD18616)),
         };
         assert_eq!(colors.minimap_error, error, "{id}");
@@ -90,6 +90,7 @@ fn minimap_colours_are_vscode_s() {
             // Faint text at rising strength, and the focused selection.
             ("yohen", _) => [0xA0908033, 0xA0908059, 0xA0908080, 0x3E2717FF],
             ("hakuji", _) => [0x5F667033, 0x5F667059, 0x5F667080, 0xFBE7DAFF],
+            ("kohiki", _) => [0x5C554B33, 0x5C554B59, 0x5C554B80, 0xEFD9C6FF],
             // scrollbarSlider.* at half alpha, editor.selectionBackground.
             (_, Appearance::Dark) => [0x79797933, 0x64646459, 0xBFBFBF33, 0x264F78FF],
             (_, Appearance::Light) => [0x64646433, 0x64646459, 0x0000004D, 0xADD6FFFF],

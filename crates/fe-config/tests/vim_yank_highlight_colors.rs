@@ -19,6 +19,7 @@ const BUNDLED: &[&str] = &[
     include_str!("../themes/vscode-monokai.toml"),
     include_str!("../themes/yohen.toml"),
     include_str!("../themes/hakuji.toml"),
+    include_str!("../themes/kohiki.toml"),
 ];
 
 fn parse(source: &str) -> ThemeData {

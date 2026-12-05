@@ -95,9 +95,10 @@ run without bundling, use `cargo run --release -p fastedit -- path/to/project`.
 - **Git**: gutter change bar, line blame, diffs, stash, branch create and switch.
 - **Terminal** and **Markdown preview**.
 - **Claude chat** panel (needs your own Anthropic API key).
-- **Themes**: Yohen and Hakuji (the defaults), Tenmoku Dark, Light and Ember,
-  Dark Modern, Dark 2026, Light 2026, the four Catppuccin flavours and Monokai;
-  dark and light can follow the system.
+- **Themes**: Yohen and Hakuji (the defaults), Kohiki (warm paper, softer than
+  Hakuji's white), Tenmoku Dark, Light and Ember, Dark Modern, Dark 2026,
+  Light 2026, the four Catppuccin flavours and Monokai; dark and light can
+  follow the system.
 - **Extensions** for themes and grammars, and a preview of WebAssembly plugins,
   off by default: see [docs/plugins/authoring.md](docs/plugins/authoring.md).
 - **Setup wizard** on first launch, and a `tenmoku` command line:

@@ -278,6 +278,7 @@ fn choosing_a_bundled_theme_applies_and_keeps_it(cx: &mut TestAppContext) {
             row("Tenmoku Ember", Appearance::Dark, true),
             row("Yohen", Appearance::Dark, false),
             row("Hakuji", Appearance::Light, false),
+            row("Kohiki", Appearance::Light, false),
             row("Acme Midnight", Appearance::Dark, false),
             row("Acme Noon", Appearance::Light, false),
         ]

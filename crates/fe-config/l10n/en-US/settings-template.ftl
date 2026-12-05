@@ -386,11 +386,11 @@ settings-template-theme-light =
     own light theme.
 
 settings-template-theme-name =
-    A bundled theme by name: Yohen, Hakuji, Dark Modern, Dark 2026, Light 2026,
-    Catppuccin Latte, Catppuccin Frappe, Catppuccin Macchiato, Catppuccin Mocha,
-    Monokai, Tenmoku Dark, Tenmoku Light or Tenmoku Ember ("dark" and "light"
-    are Yohen and Hakuji). It's the dark or the light theme, as its appearance
-    is; dark or light, if set, wins for that one.
+    A bundled theme by name: Yohen, Hakuji, Kohiki, Dark Modern, Dark 2026,
+    Light 2026, Catppuccin Latte, Catppuccin Frappe, Catppuccin Macchiato,
+    Catppuccin Mocha, Monokai, Tenmoku Dark, Tenmoku Light or Tenmoku Ember
+    ("dark" and "light" are Yohen and Hakuji). It's the dark or the light theme,
+    as its appearance is; dark or light, if set, wins for that one.
 
 settings-template-terminal-shell =
     The program the terminal runs. Empty runs your login shell. A project file

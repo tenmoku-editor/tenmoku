@@ -61,6 +61,7 @@ const BUNDLED: &[BundledTheme] = &[
     bundled!("Tenmoku Ember", "tenmoku-ember", Dark),
     bundled!("Yohen", "yohen", Dark),
     bundled!("Hakuji", "hakuji", Light),
+    bundled!("Kohiki", "kohiki", Light),
 ];
 
 /// Every bundled theme, in the order a list of them shows.
