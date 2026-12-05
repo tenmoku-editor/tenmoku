@@ -97,16 +97,20 @@ fn python_adapter(extension: &Path, path: &Path) -> ExtensionAdapter {
     }
 }
 
-/// A temporary directory that goes with the read-only snapshots in it.
-pub(super) struct TempDir(tempfile::TempDir);
+/// A temporary directory that goes with the read-only snapshots in it. Its
+/// path is canonical: macOS keeps the temp folder under a symlink
+/// (/var -> /private/var), and resolved paths must compare equal to it.
+pub(super) struct TempDir(tempfile::TempDir, PathBuf);
 
 pub(super) fn temp_dir() -> TempDir {
-    TempDir(tempfile::tempdir().unwrap())
+    let dir = tempfile::tempdir().unwrap();
+    let path = dunce::canonicalize(dir.path()).unwrap();
+    TempDir(dir, path)
 }
 
 impl TempDir {
     pub(super) fn path(&self) -> &Path {
-        self.0.path()
+        &self.1
     }
 }
 
