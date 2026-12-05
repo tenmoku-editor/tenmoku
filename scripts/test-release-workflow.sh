@@ -196,8 +196,10 @@ ok "contents: write only in the publish and preview-feed jobs' permissions; the 
 # The jobs: one per platform, then publish, then preview-feed (scripts/test-publish-preview-feed.sh
 # checks that one). job NAME prints that job's lines.
 job() { awk -v j="  $1:" '/^jobs:$/ { in_jobs = 1 } in_jobs && $0 == j { on = 1; next } on && /^  [^ ]/ { exit } on' "$wf"; }
+# step JOB NAME prints that step of the job, from its name line to the next step.
+step() { job "$1" | awk -v n="      - name: $2" 'index($0, n) == 1 { on = 1; print; next } on && /^      - / { exit } on'; }
 jobs=$(awk '/^jobs:$/ { on = 1; next } on && /^  [A-Za-z0-9_-]+:$/' "$wf" | tr -d ' :' | tr '\n' ' ')
-[ "$jobs" = "version macos-arm64 windows linux-x86_64 tenmoku-server tenmoku-server-sums publish preview-feed " ] || fail "the jobs are: $jobs"
+[ "$jobs" = "version macos-arm64 windows linux tenmoku-server tenmoku-server-sums publish preview-feed " ] || fail "the jobs are: $jobs"
 job_has() { job "$1" | grep -q -E -- "$2" || fail "job $1 lacks /$2/ ($3)"; }
 job_has macos-arm64 "^    runs-on: macos-latest$" "Apple Silicon runner"
 job_has windows "^    name: windows-\\\$\{\{ matrix.arch \}\}$" "a job per arch, named windows-<arch>"
@@ -210,15 +212,25 @@ job "windows" | awk '
 ' || fail "the windows matrix is not x64 on windows-2025 and arm64 on windows-11-arm"
 job_has windows "cargo build --release -p fastedit --locked --target \\\$\{\{ matrix.target \}\} --bin tenmoku --example sign_update_feed$" "the arch's build"
 job_has windows "scripts/package-windows.ps1 -Arch " "packaging"
-job_has linux-x86_64 "^    runs-on: ubuntu-24.04$" "x86_64 runner"
-job_has linux-x86_64 "run: cargo build --release -p fastedit --locked --bin tenmoku --example sign_update_feed$" "the release build"
-job_has linux-x86_64 "scripts/package-linux.sh " "packaging"
-job_has linux-x86_64 "mesa-vulkan-drivers xvfb$" "Xvfb and software Vulkan"
-ok "jobs version, macos-arm64, windows (x64 on windows-2025, arm64 on windows-11-arm), linux-x86_64 on ubuntu-24.04, publish"
+# Linux (T2284): a matrix like windows', each arch built natively on its own runner.
+job_has linux "^    name: linux-\\\$\{\{ matrix.arch \}\}$" "a job per arch, named linux-<arch>"
+job_has linux "^    runs-on: \\\$\{\{ matrix.runner \}\}$" "the arch's runner"
+job_has linux "^      fail-fast: false$" "one arch's failure does not cancel the other"
+job linux | awk '
+	/- arch: x86_64$/ { a = "x86_64" } /- arch: arm64$/ { a = "arm64" } /- arch: / { n++ }
+	/^ +runner: / { r[a] = $2 } /^ +machine: / { m[a] = $0; sub(/^ *machine: /, "", m[a]) }
+	END { exit !(n == 2 && r["x86_64"] == "ubuntu-24.04" && m["x86_64"] == "Advanced Micro Devices X86-64" &&
+		r["arm64"] == "ubuntu-24.04-arm" && m["arm64"] == "AArch64") }
+' || fail "the linux matrix is not x86_64 on ubuntu-24.04 and arm64 on ubuntu-24.04-arm, with their ELF machines"
+job_has linux "run: cargo build --release -p fastedit --locked --bin tenmoku --example sign_update_feed$" "the native release build"
+job linux | grep -q -e '--target\|sysroot\|CARGO_BUILD_TARGET\|cross' && fail "the linux build is not native: $(job linux | grep -n -e '--target\|sysroot\|CARGO_BUILD_TARGET\|cross')"
+job_has linux "scripts/package-linux.sh --arch \\\$\{\{ matrix.arch \}\} " "packaging for the arch"
+job_has linux "mesa-vulkan-drivers xvfb$" "Xvfb and software Vulkan"
+ok "jobs version, macos-arm64, windows (x64 on windows-2025, arm64 on windows-11-arm), linux (x86_64 on ubuntu-24.04, arm64 on ubuntu-24.04-arm), publish"
 
 # Each build job needs the version, smoke-tests its binary before uploading, and uploads its
 # files as an artifact on every run, the dispatch included.
-for j in macos-arm64 windows linux-x86_64; do
+for j in macos-arm64 windows linux; do
 	body=$(job "$j")
 	echo "$body" | grep -q -x '    needs: version' || fail "$j does not need the version job"
 	smoke=$(echo "$body" | awk '/^      - name: Smoke test/ { on = 1; print; next } on && /^      - / { exit } on')
@@ -228,7 +240,8 @@ for j in macos-arm64 windows linux-x86_64; do
 	echo "$smoke" | grep -q 'if:' && fail "$j's smoke step is conditional"
 	echo "$body" | awk '/Smoke test/ && !s { s = NR } /actions\/upload-artifact@/ && !u { u = NR } END { exit !(s && u && s < u) }' ||
 		fail "$j does not smoke-test before uploading"
-	upload=$(echo "$body" | awk '/^      - name: Upload/ { on = 1 } on')
+	# The first upload step: the Tenmoku-* artifact.
+	upload=$(echo "$body" | awk '!on && /^      - name: Upload/ { on = 1; print; next } on && /^      - / { exit } on')
 	echo "$upload" | grep -q 'if:' && fail "$j's upload is conditional: a dispatch must upload too"
 	echo "$upload" | grep -q -E '^          name: Tenmoku-\$\{\{ (needs\.version|steps\.bundle)\.outputs\.version \}\}-' ||
 		fail "$j's artifact is not named Tenmoku-<v>-..."
@@ -240,11 +253,28 @@ job windows | grep -q -x '          RUSTFLAGS: -C target-feature=+crt-static' ||
 job windows | grep -q -F '& $dumpbin /nologo /dependents $exe' || fail "the windows smoke step does not list the exe's DLLs"
 job windows | grep -q -F "throw \"tenmoku.exe needs the Visual C++ runtime" ||
 	fail "the windows smoke step does not refuse a Visual C++ runtime import"
-linux_smoke=$(job linux-x86_64 | awk '/- name: Smoke test/ { on = 1 } on && /- name: Upload/ { exit } on')
-for word in 'Xvfb :99' 'DISPLAY=:99' 'sleep 5' 'kill -0 "$app"' "grep -n 'panicked'"; do
+linux_smoke=$(job linux | awk '/- name: Smoke test/ { on = 1 } on && /- name: Upload/ { exit } on')
+for word in 'Xvfb :99' 'DISPLAY=:99' 'sleep 5' 'kill -0 "$app"' "grep -n 'panicked'" \
+	'sha256sum -c "$NAME.tar.gz.sha256"' 'machine=$(readelf -h "$bin" | sed -n '; do
 	echo "$linux_smoke" | grep -q -F -- "$word" || fail "the linux smoke step lacks $word"
 done
-job linux-x86_64 | grep -q -F 'glibc=$glibc' || fail "the linux job does not output its minimum glibc"
+# The ELF check, on every leg (the matrix's machine), like windows' PE check.
+step linux "Smoke test the packed binary" | grep -q -F -- "[ \"\$machine\" = '\${{ matrix.machine }}' ] || { echo \"::error::tenmoku is for machine" ||
+	fail "the linux smoke step does not check the binary's ELF machine against the matrix's"
+[ "$(job linux | grep -E '^ +if: ')" = "        if: matrix.arch == 'x86_64'" ] ||
+	fail "a linux step other than the signer upload is conditional: every leg smoke-tests and uploads"
+# Each leg's glibc floor, in its own artifact (matrix outputs are not per leg), never a Tenmoku-* one.
+job linux | grep -q -F 'echo "$glibc" >"$RUNNER_TEMP/glibc/${{ matrix.arch }}"' || fail "the linux job does not keep its minimum glibc"
+glibc_up=$(step linux "Upload the glibc floor for publish")
+for line in '          name: linux-glibc-${{ matrix.arch }}' '          path: ${{ runner.temp }}/glibc/${{ matrix.arch }}' \
+	'          retention-days: 1' '          if-no-files-found: error'; do
+	printf '%s\n' "$glibc_up" | grep -q -x -F -- "$line" || fail "the glibc upload lacks: $line"
+done
+job linux | grep -q -E '^    outputs:' && fail "the linux matrix has job outputs: they would be one leg's"
+# The feed signer: one copy, the x86_64 leg's, for tenmoku-server-sums on ubuntu-24.04.
+signer_up=$(step linux "Upload the feed signer for the server sums job")
+printf '%s\n' "$signer_up" | grep -q -x -F "        if: matrix.arch == 'x86_64'" || fail "the signer upload is not x86_64-only"
+printf '%s\n' "$signer_up" | grep -q -x -F '          name: sign_update_feed-linux-x86_64' || fail "the signer artifact is renamed"
 ok "each build job smoke-tests --version (linux also a 5 s launch under Xvfb) before uploading its artifact"
 
 # Velopack: vpk at the velopack crate's pin, in the Windows and Linux jobs, packing what the
@@ -255,9 +285,7 @@ pin=$(sed -n 's/^velopack = { version = "=\([^"]*\)".*/\1/p' "$root/Cargo.toml")
 feed_default="\${{ vars.TENMOKU_UPDATE_FEED || format('https://github.com/{0}/releases/latest/download', github.repository) }}"
 # gated NAME is the one form a secret takes: read only when the version job says this run signs.
 gated() { printf "%s: \${{ needs.version.outputs.sign == 'true' && secrets.%s || '' }}" "$1" "$1"; }
-# step JOB NAME prints that step of the job, from its name line to the next step.
-step() { job "$1" | awk -v n="      - name: $2" 'index($0, n) == 1 { on = 1; print; next } on && /^      - / { exit } on'; }
-for j in windows linux-x86_64; do
+for j in windows linux; do
 	body=$(job "$j")
 	echo "$body" | grep -q -x -E '      - uses: actions/setup-dotnet@[0-9a-f]{40} # v5' || fail "$j does not set up .NET for vpk"
 	install=$(step "$j" "Install vpk at the velopack crate's pin")
@@ -283,18 +311,18 @@ for j in windows linux-x86_64; do
 	echo "$pack" | grep -q 'if:' && fail "$j's pack step is conditional: a dispatch must pack too"
 done
 step windows "Pack Setup.exe" | grep -q 'scripts/velopack-pack.ps1 -Arch \${{ matrix.arch }} ' || fail "the windows job does not run velopack-pack.ps1"
-step linux-x86_64 "Pack the AppImage" | grep -q 'scripts/velopack-pack.sh --linux ' || fail "the linux job does not run velopack-pack.sh --linux"
+step linux "Pack the AppImage" | grep -q 'scripts/velopack-pack.sh --linux --arch \${{ matrix.arch }} ' || fail "the linux job does not run velopack-pack.sh --linux --arch <arch>"
 setup_smoke=$(step windows "Smoke test Setup.exe")
 for word in "-ArgumentList '--silent'" '$env:LOCALAPPDATA Tenmoku' "current\\tenmoku.exe" '--version' \
 	'Start Menu\Programs' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' \
 	'QuietUninstallString' "throw \"the uninstall left \$exe\"" 'the uninstall left the Add/Remove Programs entry'; do
 	printf "%s\n" "$setup_smoke" | grep -q -F -- "$word" || fail "the Setup.exe smoke step lacks $word"
 done
-appimage_smoke=$(step linux-x86_64 "Smoke test the AppImage")
-for word in 'sha256sum -c' '"$appimage" --version' 'Xvfb :98' 'DISPLAY=:98' 'sleep 5' 'kill -0 "$app"' "grep -n 'panicked'"; do
+appimage_smoke=$(step linux "Smoke test the AppImage")
+for word in 'sha256sum -c "$NAME.AppImage.sha256"' 'appimage="$PWD/dist/$NAME.AppImage"' '"$appimage" --version' 'Xvfb :98' 'DISPLAY=:98' 'sleep 5' 'kill -0 "$app"' "grep -n 'panicked'"; do
 	printf "%s\n" "$appimage_smoke" | grep -q -F -- "$word" || fail "the AppImage smoke step lacks $word"
 done
-job linux-x86_64 | grep -q 'apt-get install -y squashfs-tools fuse3 libfuse2t64' || fail "the linux job lacks vpk's mksquashfs or FUSE"
+job linux | grep -q 'apt-get install -y squashfs-tools fuse3 libfuse2t64' || fail "the linux job lacks vpk's mksquashfs or FUSE"
 ok "windows and linux install vpk $pin, bake in the feed and key, pack, then install or launch the pack before uploading"
 
 # The feeds' signing secret reaches only the two pack steps and the server's sums step, through env:.
@@ -308,7 +336,7 @@ ok "TENMOKU_UPDATE_PRIVATE_KEY reaches the pack steps and the server's sums step
 
 # The channels: velopack-pack.sh and .ps1 pack on the ones the app reads (release_channel).
 rs="$root/crates/fastedit/src/velopack_update.rs"
-for c in windows-x64-stable windows-arm64-stable linux-x86_64-stable; do
+for c in windows-x64-stable windows-arm64-stable linux-x86_64-stable linux-arm64-stable; do
 	grep -q -F "Some(\"$c\")" "$rs" || fail "velopack_update.rs does not read channel $c"
 done
 ps1="$here/velopack-pack.ps1"
@@ -345,16 +373,20 @@ if TENMOKU_UPDATE_PRIVATE_KEY='' linux_pack --channel stable >"$t/vpk.log" 2>&1;
 	fail "velopack-pack.sh --linux took another channel"
 fi
 shellcheck "$here/velopack-pack.sh" >/dev/null 2>&1 || ! command -v shellcheck >/dev/null || fail "shellcheck velopack-pack.sh"
-ok "velopack-pack.sh --linux packs Tenmoku on linux-x86_64-stable and signs the feed only with both keys"
+TENMOKU_UPDATE_PRIVATE_KEY='' TENMOKU_UPDATE_PUBLIC_KEY='' linux_pack --arch arm64 >"$t/vpk.log" 2>&1 ||
+	{ cat "$t/vpk.log"; fail "velopack-pack.sh --linux --arch arm64 --dry-run exited non-zero"; }
+grep -q -F -- " --channel linux-arm64-stable --runtime linux-arm64 " "$t/vpk.log" ||
+	fail "velopack-pack.sh --linux --arch arm64 does not pack linux-arm64-stable on runtime linux-arm64: $(cat "$t/vpk.log")"
+ok "velopack-pack.sh --linux packs Tenmoku on linux-x86_64-stable (linux-arm64-stable with --arch arm64) and signs the feed only with both keys"
 
 # Publish: after every build job, on tag pushes only, and the only job with gh release.
 publish_job=$(job publish)
-echo "$publish_job" | grep -q -x '    needs: \[version, macos-arm64, windows, linux-x86_64, tenmoku-server-sums\]' || fail "publish does not need every build job"
+echo "$publish_job" | grep -q -x '    needs: \[version, macos-arm64, windows, linux, tenmoku-server-sums\]' || fail "publish does not need every build job"
 echo "$publish_job" | grep -q -x "    if: github.event_name == 'push' && github.ref_type == 'tag'" ||
 	fail "publish is not limited to tag pushes"
 echo "$publish_job" | grep -q -E 'actions/download-artifact@[0-9a-f]{40} # v8' || fail "publish does not download the build jobs' files"
 echo "$publish_job" | grep -q -x '          merge-multiple: true' || fail "publish does not merge the artifacts into dist/"
-for j in version macos-arm64 windows linux-x86_64 tenmoku-server tenmoku-server-sums; do
+for j in version macos-arm64 windows linux tenmoku-server tenmoku-server-sums; do
 	job "$j" | grep -q 'gh release' && fail "$j runs gh release: only publish may"
 done
 # The body: the tag's notes file then the downloads text, as --notes-file on create and edit.
@@ -374,12 +406,15 @@ fi
 if echo "$publish_job" | grep -n -e '--notes "'; then
 	fail "publish still passes --notes text (line above)"
 fi
-echo "$publish_job" | grep -q -F 'needs glibc $GLIBC or later' || echo "$publish_job" | grep -q -F 'needing glibc $GLIBC or later' ||
-	fail "the release notes do not name the minimum glibc"
-for word in windows-x64-Setup.exe windows-arm64-Setup.exe linux-x86_64.AppImage; do
+for word in 'needing glibc $glibc_x86_64 or later' 'needing glibc $glibc_arm64 or later' 'Linux on ARM64 (aarch64)'; do
+	echo "$publish_job" | grep -q -F "$word" || fail "the release notes do not say: $word"
+done
+printf '%s\n' "$(step publish "Download the Linux builds' glibc floors")" | grep -q -x '          pattern: linux-glibc-\*' ||
+	fail "publish does not download the Linux legs' glibc floors"
+for word in windows-x64-Setup.exe windows-arm64-Setup.exe linux-x86_64.AppImage linux-x86_64.tar.gz linux-arm64.AppImage linux-arm64.tar.gz; do
 	echo "$publish_job" | grep -q -F "$word" || fail "the release notes do not name $word"
 done
-ok "publish needs all four builds, runs on tag pushes only, and is the only job that publishes"
+ok "publish needs every build job (the linux matrix too), runs on tag pushes only, and is the only job that publishes"
 
 # No secret inside a run: block; each secret is a gated env-style KEY: line.
 awk '
@@ -424,7 +459,7 @@ ok "make-appcast.sh does not touch the private key"
 # environment; no job restores a build cache; every action is pinned to a commit.
 sign_output="      sign: \${{ (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}"
 job version | grep -q -x -F -- "$sign_output" || fail "the version job's sign output is not tag pushes and default-branch dispatches"
-for j in macos-arm64 windows linux-x86_64 tenmoku-server-sums; do
+for j in macos-arm64 windows linux tenmoku-server-sums; do
 	job "$j" | grep -q -x -F -- "    environment: \${{ needs.version.outputs.sign == 'true' && 'release' || '' }}" ||
 		fail "$j is not in the release environment when it signs"
 done
@@ -553,7 +588,10 @@ tag=v1.2.3
 # and each FILE (empty); and $tag's notes.
 stage() {
 	rm -rf "$t/run" "$t/gh.log" "$t/gh.log.body" "$t/runner"
-	mkdir -p "$t/run/dist" "$t/run/release-notes" "$t/runner"
+	mkdir -p "$t/run/dist" "$t/run/release-notes" "$t/runner" "$t/run/linux-glibc"
+	# Each Linux leg's glibc floor, as publish downloads them; distinct, so each lands in its place.
+	echo 2.39 >"$t/run/linux-glibc/x86_64"
+	echo 2.38 >"$t/run/linux-glibc/arm64"
 	: >"$t/gh.log"
 	: >"$t/run/dist/Tenmoku-${tag#v}-macos-arm64.zip"
 	[ "${1-}" != appcast ] || : >"$t/run/dist/appcast.xml"
@@ -569,14 +607,14 @@ publish() {
 # The publish step again on the same folder.
 publish_again() {
 	(cd "$t/run" && PATH="$t/bin:$PATH" GITHUB_REF_NAME=$tag FAKE_GH_LOG="$t/gh.log" RUNNER_TEMP="$t/runner" \
-		GH_REPO=owner/repo GLIBC=2.39 bash -e "$t/publish-step.sh") >"$t/publish.log" 2>&1
+		GH_REPO=owner/repo bash -e "$t/publish-step.sh") >"$t/publish.log" 2>&1
 }
 # The body gh was last given: the notes file, a blank line, then the downloads paragraph.
 body_is_notes() {
 	[ -f "$t/gh.log.body" ] || fail "$1: gh got no --notes-file"
 	{
 		printf '%s\n\n' "$good"
-		echo "Downloads: macOS on Apple Silicon (macos-arm64.zip); Windows on x64 or ARM64, an installer (windows-x64-Setup.exe, windows-arm64-Setup.exe) or a portable zip (windows-x64.zip, windows-arm64.zip); Linux on x86_64, an AppImage (linux-x86_64.AppImage) or a portable archive (linux-x86_64.tar.gz), both needing glibc 2.39 or later. The releases.*.json and .nupkg files are the Windows and Linux update feeds. The tenmoku-server archives are the remote development server for Linux (x86_64, aarch64) and macOS hosts, which Tenmoku installs on a host itself after checking them against the signed SHA256SUMS. How to install, update and uninstall each, and to open a build the OS warns is unsigned: https://github.com/owner/repo/blob/v1.2.3/docs/release/platforms.md"
+		echo "Downloads: macOS on Apple Silicon (macos-arm64.zip); Windows on x64 or ARM64, an installer (windows-x64-Setup.exe, windows-arm64-Setup.exe) or a portable zip (windows-x64.zip, windows-arm64.zip); Linux on x86_64, an AppImage (linux-x86_64.AppImage) or a portable archive (linux-x86_64.tar.gz), both needing glibc 2.39 or later; Linux on ARM64 (aarch64), an AppImage (linux-arm64.AppImage) or a portable archive (linux-arm64.tar.gz), both needing glibc 2.38 or later. The releases.*.json and .nupkg files are the Windows and Linux update feeds. The tenmoku-server archives are the remote development server for Linux (x86_64, aarch64) and macOS hosts, which Tenmoku installs on a host itself after checking them against the signed SHA256SUMS. How to install, update and uninstall each, and to open a build the OS warns is unsigned: https://github.com/owner/repo/blob/v1.2.3/docs/release/platforms.md"
 	} >"$t/body.expected"
 	cmp -s "$t/body.expected" "$t/gh.log.body" || fail "$1: the body is not the notes then the downloads: $(diff "$t/body.expected" "$t/gh.log.body")"
 }
@@ -652,7 +690,7 @@ ok "notes with no final newline still get a blank line before the downloads, on 
 # -e lets a failed redirect of a { } group go on).
 : >"$t/gh.log"
 if (cd "$t/run" && PATH="$t/bin:$PATH" GITHUB_REF_NAME=v1.2.3 FAKE_GH_LOG="$t/gh.log" RUNNER_TEMP="$t/absent" \
-	GH_REPO=owner/repo GLIBC=2.39 bash -e "$t/publish-step.sh") >"$t/publish.log" 2>&1; then
+	GH_REPO=owner/repo bash -e "$t/publish-step.sh") >"$t/publish.log" 2>&1; then
 	fail "the publish step went on with no body written"
 fi
 grep -q 'could not write the release body' "$t/publish.log" || fail "no reason given: $(cat "$t/publish.log")"
@@ -667,6 +705,19 @@ fi
 grep -q 'no release-notes/1.2.3.md at v1.2.3' "$t/publish.log" || fail "no reason given: $(cat "$t/publish.log")"
 [ ! -s "$t/gh.log" ] || fail "a release with no notes was changed: $(cat "$t/gh.log")"
 ok "publish refuses a tag with no notes file and changes nothing"
+# A Linux leg's glibc floor missing (or empty) stops the step before gh: the paragraph would
+# name no glibc for it.
+for arch in x86_64 arm64; do
+	stage
+	: >"$t/run/linux-glibc/$arch"
+	[ "$arch" = arm64 ] && rm "$t/run/linux-glibc/$arch"
+	if publish_again; then
+		fail "the publish step went on with no glibc floor for linux-$arch"
+	fi
+	grep -q -x -F "::error::no glibc floor for linux-$arch" "$t/publish.log" || fail "no reason given: $(cat "$t/publish.log")"
+	[ ! -s "$t/gh.log" ] || fail "a missing glibc floor still changed the release: $(cat "$t/gh.log")"
+done
+ok "publish stops before gh when a Linux leg's glibc floor is missing or empty"
 
 # Preview tags (vX.Y.Z-preview.N): the trigger takes them, the version job's check passes one at
 # Cargo.toml's version, and they build in the same four jobs (no job is limited to stable tags).
@@ -688,11 +739,11 @@ echo "$bundle_env" | grep -q -F -- "TENMOKU_PREVIEW_FEED_URL: \${{ vars.TENMOKU_
 	fail "the bundle step does not set the preview appcast's URL"
 job_has macos-arm64 'scripts/bundle-macos.sh --version "\$\{GITHUB_REF_NAME#v\}"$' "the tag's version, a preview's too, to the bundle"
 preview_feed="TENMOKU_UPDATE_FEED_PREVIEW: \${{ vars.TENMOKU_UPDATE_FEED_PREVIEW || format('https://github.com/{0}/releases/download/preview', github.repository) }}"
-for j in windows linux-x86_64; do
+for j in windows linux; do
 	step "$j" "Build the release binary" | grep -q -F -- "$preview_feed" || fail "$j does not bake in the preview feed"
 done
 step windows "Pack Setup.exe" | grep -q -e '-ChannelSet both$' || fail "the windows pack does not pass -ChannelSet both"
-step linux-x86_64 "Pack the AppImage" | grep -q -e '--channel-set both$' || fail "the linux pack does not pass --channel-set both"
+step linux "Pack the AppImage" | grep -q -e '--channel-set both$' || fail "the linux pack does not pass --channel-set both"
 ok "the builds bake in the preview feeds; the packs put a stable on both channels and a preview on its own"
 
 # publish's flags: a preview is a prerelease and never latest, on create and re-run; a new
@@ -940,12 +991,12 @@ printf '%s\n' "$upload" | grep -q -x '          name: tenmoku-server-${{ needs.v
 ok "tenmoku-server builds linux-x86_64 and linux-aarch64 (musl) and macos-arm64 on every run, checks --version is the commit's build, then uploads"
 
 sums=$(job tenmoku-server-sums)
-printf '%s\n' "$sums" | grep -q -x '    needs: \[version, tenmoku-server, linux-x86_64\]' || fail "tenmoku-server-sums does not need the archives and the signer"
+printf '%s\n' "$sums" | grep -q -x '    needs: \[version, tenmoku-server, linux\]' || fail "tenmoku-server-sums does not need the archives and the signer"
 printf '%s\n' "$sums" | grep -q 'if:' && fail "a tenmoku-server-sums step is conditional"
 printf '%s\n' "$sums" | grep -q -x '          pattern: tenmoku-server-\*' || fail "tenmoku-server-sums does not download the archives"
 printf '%s\n' "$sums" | grep -q -x '          name: sign_update_feed-linux-x86_64' || fail "tenmoku-server-sums does not download the feed signer"
-step linux-x86_64 "Upload the feed signer" | grep -q -x '          path: target/release/examples/sign_update_feed' ||
-	fail "the linux job does not upload the feed signer it built"
+step linux "Upload the feed signer" | grep -q -x '          path: target/release/examples/sign_update_feed' ||
+	fail "the linux x86_64 leg does not upload the feed signer it built"
 sums_step=$(step tenmoku-server-sums "Write and sign the tenmoku-server SHA256SUMS")
 for word in "$(gated TENMOKU_UPDATE_PRIVATE_KEY)" 'TENMOKU_UPDATE_PUBLIC_KEY: ${{ vars.TENMOKU_UPDATE_PUBLIC_KEY }}' \
 	'scripts/build-tenmoku-server.sh --sums --signer "$signer" "$@" --version "$VERSION" --out dist' \

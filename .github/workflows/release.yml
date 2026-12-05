@@ -1,11 +1,12 @@
 name: Release
 
-# A vX.Y.Z tag builds Tenmoku on four platforms, one job each, and the publish job attaches
-# their files to a GitHub Release: Tenmoku-<v>-macos-arm64.zip (Tenmoku.app),
-# Tenmoku-<v>-windows-x64.zip, Tenmoku-<v>-windows-arm64.zip and
-# Tenmoku-<v>-linux-x86_64.tar.gz, each with a .sha256, and Sparkle's appcast.xml and
+# A vX.Y.Z tag builds Tenmoku on five platforms, a job or matrix leg each, and the publish job
+# attaches their files to a GitHub Release: Tenmoku-<v>-macos-arm64.zip (Tenmoku.app),
+# Tenmoku-<v>-windows-x64.zip, Tenmoku-<v>-windows-arm64.zip, Tenmoku-<v>-linux-x86_64.tar.gz and
+# Tenmoku-<v>-linux-arm64.tar.gz, each with a .sha256, and Sparkle's appcast.xml and
 # appcast-preview.xml; and, packed by Velopack (vpk), Tenmoku-<v>-windows-x64-Setup.exe,
-# Tenmoku-<v>-windows-arm64-Setup.exe and Tenmoku-<v>-linux-x86_64.AppImage, each with a .sha256,
+# Tenmoku-<v>-windows-arm64-Setup.exe, Tenmoku-<v>-linux-x86_64.AppImage and
+# Tenmoku-<v>-linux-arm64.AppImage, each with a .sha256,
 # and the Velopack feeds of each: releases.<os>-<arch>-stable.json and
 # releases.<os>-<arch>-preview.json and the full .nupkg each lists. A vX.Y.Z-preview.N tag builds
 # the same jobs and publishes a GitHub prerelease, never marked latest (so releases/latest, where
@@ -342,14 +343,28 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  linux-x86_64:
+  # Linux on x86_64 and ARM64, each a native build on its own architecture's runner (no --target,
+  # no sysroot), so the smoke tests run the real binary: a tar.gz from package-linux.sh and an
+  # AppImage with its Velopack feeds (linux-<arch>-stable and -preview) from velopack-pack.sh.
+  linux:
     needs: version
+    name: linux-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # machine: what readelf -h says of the binary's ELF header.
+          - arch: x86_64
+            runner: ubuntu-24.04
+            machine: Advanced Micro Devices X86-64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            machine: AArch64
+    runs-on: ${{ matrix.runner }}
     environment: ${{ needs.version.outputs.sign == 'true' && 'release' || '' }}
-    runs-on: ubuntu-24.04
-    outputs:
-      glibc: ${{ steps.package.outputs.glibc }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      NAME: Tenmoku-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install GPUI's libraries, and Xvfb and Mesa's Vulkan for the launch
@@ -371,24 +386,30 @@ jobs:
           TENMOKU_UPDATE_PUBLIC_KEY: ${{ vars.TENMOKU_UPDATE_PUBLIC_KEY }}
         run: cargo build --release -p fastedit --locked --bin tenmoku --example sign_update_feed
       - name: Pack the binary and its checksum
-        id: package
         run: |
-          scripts/package-linux.sh --version "$VERSION" --out dist
-          cat "dist/Tenmoku-$VERSION-linux-x86_64.tar.gz.sha256"
+          scripts/package-linux.sh --arch ${{ matrix.arch }} --version "$VERSION" --out dist
+          cat "dist/$NAME.tar.gz.sha256"
           # The newest glibc symbol version the binary links against: the oldest glibc it runs on.
           glibc=$(objdump -T target/release/tenmoku | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1)
           [ -n "$glibc" ] || { echo "::error::no GLIBC_ symbol versions in the binary"; exit 1; }
           echo "needs glibc $glibc or later; built on $(getconf GNU_LIBC_VERSION); links:"
           objdump -p target/release/tenmoku | grep NEEDED
-          echo "glibc=$glibc" >>"$GITHUB_OUTPUT"
+          # For publish's Downloads paragraph: a matrix job's outputs are one leg's, not each arch's.
+          mkdir -p "$RUNNER_TEMP/glibc"
+          echo "$glibc" >"$RUNNER_TEMP/glibc/${{ matrix.arch }}"
       - name: Smoke test the packed binary
         env:
           TENMOKU_NO_IPC: 1
         run: |
           smoke="$RUNNER_TEMP/smoke"
           mkdir -p "$smoke/config" "$smoke/state" "$smoke/project"
-          tar -xzf "dist/Tenmoku-$VERSION-linux-x86_64.tar.gz" -C "$smoke"
-          bin="$smoke/Tenmoku-$VERSION-linux-x86_64/tenmoku"
+          (cd dist && sha256sum -c "$NAME.tar.gz.sha256")
+          tar -xzf "dist/$NAME.tar.gz" -C "$smoke"
+          bin="$smoke/$NAME/tenmoku"
+          # The ELF header's machine, as the Windows legs check the PE header's.
+          machine=$(readelf -h "$bin" | sed -n 's/^ *Machine: *//p')
+          echo "machine: $machine"
+          [ "$machine" = '${{ matrix.machine }}' ] || { echo "::error::tenmoku is for machine '$machine', not '${{ matrix.machine }}'"; exit 1; }
           got=$("$bin" --version)
           echo "$got"
           [ "$got" = "tenmoku $VERSION" ] || { echo "::error::--version printed '$got', not 'tenmoku $VERSION'"; exit 1; }
@@ -422,7 +443,7 @@ jobs:
           [ -n "$pin" ] || { echo "::error::no pinned velopack version in Cargo.toml"; exit 1; }
           dotnet tool install vpk --version "$pin" --tool-path "$RUNNER_TEMP/vpk"
           echo "$RUNNER_TEMP/vpk" >>"$GITHUB_PATH"
-      # Both channel sets, as on Windows: a preview version packs linux-x86_64-preview only.
+      # Both channel sets, as on Windows: a preview version packs linux-<arch>-preview only.
       - name: Pack the AppImage and the Velopack feed
         env:
           TENMOKU_UPDATE_PUBLIC_KEY: ${{ vars.TENMOKU_UPDATE_PUBLIC_KEY }}
@@ -430,16 +451,16 @@ jobs:
         run: |
           unpacked="$RUNNER_TEMP/pack"
           mkdir -p "$unpacked"
-          tar -xzf "dist/Tenmoku-$VERSION-linux-x86_64.tar.gz" -C "$unpacked"
-          scripts/velopack-pack.sh --linux --pack-dir "$unpacked/Tenmoku-$VERSION-linux-x86_64" \
+          tar -xzf "dist/$NAME.tar.gz" -C "$unpacked"
+          scripts/velopack-pack.sh --linux --arch ${{ matrix.arch }} --pack-dir "$unpacked/$NAME" \
             --version "$VERSION" --out dist --signer target/release/examples/sign_update_feed --channel-set both
-          cat "dist/Tenmoku-$VERSION-linux-x86_64.AppImage.sha256"
+          cat "dist/$NAME.AppImage.sha256"
       - name: Smoke test the AppImage
         env:
           TENMOKU_NO_IPC: 1
         run: |
-          appimage="$PWD/dist/Tenmoku-$VERSION-linux-x86_64.AppImage"
-          (cd dist && sha256sum -c "Tenmoku-$VERSION-linux-x86_64.AppImage.sha256")
+          appimage="$PWD/dist/$NAME.AppImage"
+          (cd dist && sha256sum -c "$NAME.AppImage.sha256")
           got=$("$appimage" --version)
           echo "$got"
           [ "$got" = "tenmoku $VERSION" ] || { echo "::error::the AppImage's --version printed '$got', not 'tenmoku $VERSION'"; exit 1; }
@@ -466,12 +487,23 @@ jobs:
       - name: Upload the archive, AppImage and feed as a workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: Tenmoku-${{ needs.version.outputs.version }}-linux-x86_64
+          name: Tenmoku-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
+      # This leg's oldest glibc, for publish's Downloads paragraph. Not a Tenmoku-* artifact, so
+      # never published.
+      - name: Upload the glibc floor for publish
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-glibc-${{ matrix.arch }}
+          path: ${{ runner.temp }}/glibc/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
       # The feed signer, for the server sums job to sign with: building it there would build the
-      # whole app's dependencies again. Not a Tenmoku-* artifact, so never published.
+      # whole app's dependencies again. Not a Tenmoku-* artifact, so never published. One is
+      # enough: the sums job runs on ubuntu-24.04, so the x86_64 leg's.
       - name: Upload the feed signer for the server sums job
+        if: matrix.arch == 'x86_64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sign_update_feed-linux-x86_64
@@ -537,7 +569,7 @@ jobs:
   # (D § 4). One Tenmoku-* artifact holds all five, so publish takes the archives and their sums
   # together or not at all. Without the secret the sums are left unsigned, as the feeds are.
   tenmoku-server-sums:
-    needs: [version, tenmoku-server, linux-x86_64]
+    needs: [version, tenmoku-server, linux]
     environment: ${{ needs.version.outputs.sign == 'true' && 'release' || '' }}
     runs-on: ubuntu-24.04
     env:
@@ -585,7 +617,7 @@ jobs:
   publish:
     # Tag pushes only: a manual run leaves its files as the build jobs' artifacts.
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [version, macos-arm64, windows, linux-x86_64, tenmoku-server-sums]
+    needs: [version, macos-arm64, windows, linux, tenmoku-server-sums]
     environment: release
     runs-on: ubuntu-24.04
     permissions:
@@ -604,12 +636,26 @@ jobs:
           merge-multiple: true
       - name: List the release files
         run: ls -l dist
+      # Each Linux leg's oldest glibc, a file named for its arch, outside dist/ so never attached.
+      - name: Download the Linux builds' glibc floors
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: linux-glibc-*
+          path: linux-glibc
+          merge-multiple: true
       - name: Publish the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          GLIBC: ${{ needs.linux-x86_64.outputs.glibc }}
         run: |
+          glibc_x86_64=$(cat linux-glibc/x86_64 2>/dev/null || true)
+          glibc_arm64=$(cat linux-glibc/arm64 2>/dev/null || true)
+          for floor in "x86_64 $glibc_x86_64" "arm64 $glibc_arm64"; do
+            case "${floor#* }" in
+            [0-9]*.[0-9]*) ;;
+            *) echo "::error::no glibc floor for linux-${floor%% *}"; exit 1 ;;
+            esac
+          done
           # The body: the release notes (the version job refused a tag without them), then where
           # each download is for.
           version="${GITHUB_REF_NAME#v}"
@@ -621,7 +667,7 @@ jobs:
             # A blank line between, whether or not the file ends in a newline.
             [ -z "$(tail -c 1 "$notes")" ] || echo
             echo
-            echo "Downloads: macOS on Apple Silicon (macos-arm64.zip); Windows on x64 or ARM64, an installer (windows-x64-Setup.exe, windows-arm64-Setup.exe) or a portable zip (windows-x64.zip, windows-arm64.zip); Linux on x86_64, an AppImage (linux-x86_64.AppImage) or a portable archive (linux-x86_64.tar.gz), both needing glibc $GLIBC or later. The releases.*.json and .nupkg files are the Windows and Linux update feeds. The tenmoku-server archives are the remote development server for Linux (x86_64, aarch64) and macOS hosts, which Tenmoku installs on a host itself after checking them against the signed SHA256SUMS. How to install, update and uninstall each, and to open a build the OS warns is unsigned: https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/docs/release/platforms.md"
+            echo "Downloads: macOS on Apple Silicon (macos-arm64.zip); Windows on x64 or ARM64, an installer (windows-x64-Setup.exe, windows-arm64-Setup.exe) or a portable zip (windows-x64.zip, windows-arm64.zip); Linux on x86_64, an AppImage (linux-x86_64.AppImage) or a portable archive (linux-x86_64.tar.gz), both needing glibc $glibc_x86_64 or later; Linux on ARM64 (aarch64), an AppImage (linux-arm64.AppImage) or a portable archive (linux-arm64.tar.gz), both needing glibc $glibc_arm64 or later. The releases.*.json and .nupkg files are the Windows and Linux update feeds. The tenmoku-server archives are the remote development server for Linux (x86_64, aarch64) and macOS hosts, which Tenmoku installs on a host itself after checking them against the signed SHA256SUMS. How to install, update and uninstall each, and to open a build the OS warns is unsigned: https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/docs/release/platforms.md"
           } >"$body" || { echo "::error::could not write the release body to $body"; exit 1; }
           # A preview tag is a prerelease, never latest, on create and on a re-run:
           # releases/latest/download, where the stable feeds are read, must never serve it. It
