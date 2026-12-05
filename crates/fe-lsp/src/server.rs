@@ -1689,7 +1689,13 @@ impl Actor {
     }
 
     async fn initialize(&mut self, loop_done: &mut LoopDone, exited: &mut Exited<'_>) -> Started {
-        let params = initialize_params(&self.spec, &self.folder);
+        let mut params = initialize_params(&self.spec, &self.folder);
+        if self.spec.settings_in_initialization_options {
+            // This session's settings: a crash restart has the latest.
+            let settings = self.settings.borrow().clone();
+            params.initialization_options =
+                with_settings_in_options(params.initialization_options, settings);
+        }
         self.take_id();
         let reply = send_request::<InitializeJson>(&self.socket, initialize_json(params)).fuse();
         let timeout = self.clock.sleep(INITIALIZE_TIMEOUT).fuse();
@@ -2592,6 +2598,25 @@ pub(crate) fn initialize_params(spec: &ServerSpec, folder: &WorkspaceFolder) -> 
         capabilities: client_capabilities(),
         ..InitializeParams::default()
     }
+}
+
+/// `options` with `settings` as their `settings`, for a spec whose
+/// [`settings_in_initialization_options`](ServerSpec::settings_in_initialization_options)
+/// is set: none, or null, become `{ "settings": … }`. Options that already
+/// have a `settings` key keep theirs, and options that aren't a table are
+/// left as they are.
+pub(crate) fn with_settings_in_options(
+    options: Option<serde_json::Value>,
+    settings: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let mut options = match options {
+        None | Some(serde_json::Value::Null) => serde_json::Value::Object(serde_json::Map::new()),
+        Some(options) => options,
+    };
+    if let serde_json::Value::Object(map) = &mut options {
+        map.entry("settings").or_insert(settings);
+    }
+    Some(options)
 }
 
 fn client_capabilities() -> ClientCapabilities {

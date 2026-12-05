@@ -111,6 +111,13 @@ pub struct ServerSpec {
     /// `python.pythonPath`, unless `settings` has a value there. `None`
     /// (the default) adds nothing.
     pub interpreter_setting: Option<String>,
+    /// Whether each session's `initialize` carries the server's settings,
+    /// as configured then, under `initializationOptions.settings`, unless
+    /// the options already have a `settings` key: for a server that reads
+    /// them there and never asks `workspace/configuration` (LemMinX).
+    /// Changes after it still go by `didChangeConfiguration`. `false` (the
+    /// default) sends the options as they are.
+    pub settings_in_initialization_options: bool,
     /// The Python environment of this launch: on the spec fe-lsp hands a
     /// launcher, [`Chosen`](PythonEnvChoice::Chosen), the one it found for
     /// a server of Python's just before the launch (none, for any other).
@@ -164,6 +171,7 @@ impl ServerSpec {
             repoll: None,
             python_environment: None,
             interpreter_setting: None,
+            settings_in_initialization_options: false,
             python_env_choice: PythonEnvChoice::Find,
         }
     }

@@ -44,6 +44,7 @@ mod gopls;
 mod java;
 mod language_ids;
 mod lean;
+mod lemminx;
 mod outside_root;
 mod root_markers;
 mod routed_save;
@@ -216,6 +217,14 @@ fn builtin_specs() {
                 vec![],
             ),
             (
+                "lemminx",
+                "lemminx",
+                vec![],
+                strings(&["xml", "xslt"]),
+                ReadinessMode::Progress,
+                vec![],
+            ),
+            (
                 "jdtls",
                 "jdtls",
                 vec![],
@@ -267,6 +276,7 @@ fn builtin_specs() {
             "gopls",
             "vscode-css-language-server",
             "css-variables-language-server",
+            "lemminx",
             "jdtls",
             "kotlin-lsp",
             "csharp-ls",

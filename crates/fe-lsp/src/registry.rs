@@ -136,6 +136,22 @@ pub(crate) fn builtin_specs() -> Vec<ServerSpec> {
                 &CSS_VARIABLES_LANGUAGES,
             )
         },
+        // Eclipse LemMinX, Red Hat's GraalVM native build (no Java needed),
+        // on stdio with no args. fe-syntax's `xml` covers .xsd, .wsdl, .svg
+        // and the rest; `xslt` opens as `xsl` (document.rs). It needs no
+        // root, so it keeps ServerSpec's default markers, and it reads its
+        // settings only from `initializationOptions.settings` and
+        // didChangeConfiguration, never asking workspace/configuration, so
+        // each session's initialize carries them
+        // (docs/decisions/k8wtx096gg-lemminx-server.md).
+        ServerSpec {
+            install: Some(lemminx_install(
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )),
+            settings_in_initialization_options: true,
+            ..spec(LEMMINX, "lemminx", &[], &["xml", "xslt"])
+        },
         // The Homebrew/Mason wrapper script; it speaks LSP on stdio with no
         // args (a non-default `-data <dir>` only moves the workspace cache).
         // The first marker with a match anywhere above the file wins, nearest
@@ -174,6 +190,45 @@ pub(crate) fn builtin_specs() -> Vec<ServerSpec> {
             ..spec("lean", "lake", &["serve"], &["lean"])
         },
     ]
+}
+
+/// The built-in XML server.
+pub(crate) const LEMMINX: &str = "lemminx";
+
+/// Where vscode-xml publishes LemMinX's native binaries.
+const LEMMINX_RELEASES: &str = "https://github.com/redhat-developer/vscode-xml/releases";
+
+/// How to install LemMinX on a machine of `os` and `arch`
+/// (`std::env::consts`): the release zip built for it, whose one binary goes
+/// on the `PATH` as `lemminx`. One line, after "install it with".
+pub(crate) fn lemminx_install(os: &str, arch: &str) -> String {
+    let arch = match arch {
+        "aarch64" => Some("aarch_64"),
+        "x86_64" => Some("x86_64"),
+        _ => None,
+    };
+    let zip = match (os, arch) {
+        ("macos", Some(arch)) => Some(format!("lemminx-osx-{arch}.zip")),
+        ("linux", Some(arch)) => Some(format!("lemminx-linux-{arch}.zip")),
+        // x64 only; Windows on Arm runs it under emulation.
+        ("windows", Some(_)) => Some("lemminx-win32.zip".to_owned()),
+        _ => None,
+    };
+    let binary = if os == "windows" {
+        "lemminx.exe"
+    } else {
+        "lemminx"
+    };
+    match zip {
+        Some(zip) => {
+            format!("{zip} from {LEMMINX_RELEASES}, its binary unzipped onto your PATH as {binary}")
+        }
+        // No native build: the uber jar, through the command override.
+        None => "org.eclipse.lemminx-uber.jar (Java 11+) from \
+                 https://github.com/eclipse-lemminx/lemminx, run by [lsp.servers.lemminx] \
+                 command = \"java\", args = [\"-jar\", \"<the jar>\"]"
+            .to_owned(),
+    }
 }
 
 /// The built-in add-on's name, which is its command and npm package too.

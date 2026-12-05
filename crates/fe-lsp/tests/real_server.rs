@@ -1,14 +1,16 @@
 //! fe-lsp against real language servers (docs/decisions/lsp-client.md §6.2,
 //! §6.3): rust-analyzer, pyright, typescript-language-server,
-//! typescript-go and css-variables-language-server, each over a copy of its
-//! project in `tests/fixtures/real/`.
+//! typescript-go, css-variables-language-server and LemMinX, each over a
+//! copy of its project in `tests/fixtures/real/`.
 //!
 //! Every test is `#[ignore]`d, so the gate runs none of them:
 //! `scripts/lsp-real.sh` installs the servers and runs them. Each test finds
 //! its server from `FE_LSP_<SERVER>`, then `tools/lsp/node_modules`, then
 //! `rustup which`. One that's missing prints
 //! `skipped: <bin> not found (run scripts/lsp-real.sh)` and passes, unless
-//! `FE_LSP_REQUIRE_SERVERS=1`, which makes it fail.
+//! `FE_LSP_REQUIRE_SERVERS=1`, which makes it fail. LemMinX, which the
+//! script doesn't install, is found from `FE_LSP_LEMMINX`, then the `PATH`,
+//! and always skips when missing.
 //!
 //! The servers start from the built-in specs, through the `[lsp]` settings
 //! a user would write (`command` and `env`), and a launcher that wraps
@@ -32,15 +34,17 @@ use std::{env, fs, io};
 use fe_buffer::{Buffer, Origin};
 use fe_config::settings::{LspServerSettings, LspSettings, TypescriptServer};
 use fe_lsp::{
-    ExitInfo, LaunchCancel, LocalLauncher, LspEvent, LspManager, LspNavigation, PositionEncoding,
-    ServerId, ServerIo, ServerLauncher, ServerProcess, ServerSpec, ServerStatus, from_lsp, to_lsp,
+    ExitInfo, LaunchCancel, LocalLauncher, LoginPath, LspEvent, LspManager, LspNavigation,
+    PositionEncoding, ServerId, ServerIo, ServerLauncher, ServerProcess, ServerSpec, ServerStatus,
+    from_lsp, to_lsp,
 };
 use fe_nav::{FileReferences, NavError, NavRequest, NavigationProvider};
 use futures::{AsyncRead, AsyncWrite};
-use lsp_types::request::{Completion, DocumentColor, GotoDefinition};
+use lsp_types::request::{Completion, DocumentColor, GotoDefinition, HoverRequest};
 use lsp_types::{
     CompletionParams, CompletionResponse, DocumentColorParams, GotoDefinitionParams,
-    GotoDefinitionResponse, Position, TextDocumentIdentifier, TextDocumentPositionParams, Url,
+    GotoDefinitionResponse, HoverContents, HoverParams, MarkedString, Position,
+    TextDocumentIdentifier, TextDocumentPositionParams, Url,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -274,6 +278,133 @@ fn real_server_css_variables() {
     s.stop_cleanly();
 }
 
+/// LemMinX over an XML file whose `xsi:noNamespaceSchemaLocation` names an
+/// XSD beside it: the schema's validation error for an element it doesn't
+/// allow, completion of an element only the schema names, the schema's
+/// documentation as hover, and definition to the schema's declaration.
+#[test]
+#[ignore = "needs language servers: scripts/lsp-real.sh"]
+fn real_server_lemminx() {
+    let Some(s) = Session::start(Server::Lemminx, None) else {
+        return;
+    };
+    s.wait_ready();
+    let main = s.main.text().to_string();
+    let xsd = fs::read_to_string(s.root.join(s.server.greet())).unwrap();
+    let schema = Url::from_file_path(s.root.join(s.server.greet())).unwrap();
+
+    let items = s.wait_diagnostics(&s.main, "the schema's validation error", |items| {
+        items
+            .iter()
+            .any(|item| item.code.as_deref() == Some("cvc-complex-type.2.4.a"))
+    });
+    let invalid = items
+        .iter()
+        .find(|item| item.code.as_deref() == Some("cvc-complex-type.2.4.a"))
+        .unwrap();
+    assert!(invalid.message.contains("bogus"), "{invalid:?}");
+    assert_eq!(invalid.severity, Some(fe_lsp::Severity::Error));
+    assert_eq!(&main[invalid.range.clone()], "bogus", "{invalid:?}");
+
+    // At `<bogus`, after `from`, the schema allows only `body`, a name the
+    // document doesn't hold.
+    let at = main.find("<bogus").unwrap() + 1;
+    let labels = s.retry("completions", || {
+        let reply = s.manager().document_request::<Completion>(
+            s.main.id(),
+            s.main.version(),
+            move |admitted| CompletionParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: admitted.document.uri.clone(),
+                    },
+                    position: to_lsp(&admitted.document.sent.text, at, admitted.encoding),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+                context: None,
+            },
+        );
+        let (reply, _) = async_io::block_on(reply).map_err(|err| err.to_string())?;
+        let items = match reply.result {
+            None => Vec::new(),
+            Some(CompletionResponse::Array(items)) => items,
+            Some(CompletionResponse::List(list)) => list.items,
+        };
+        Ok(items.into_iter().map(|item| item.label).collect())
+    });
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.trim_start_matches('<') == "body"),
+        "the schema's element: {labels:?}"
+    );
+
+    let to = main.find("<to>").unwrap() + 1;
+    let position = move |at: &fe_lsp::Admitted| TextDocumentPositionParams {
+        text_document: TextDocumentIdentifier {
+            uri: at.document.uri.clone(),
+        },
+        position: to_lsp(&at.document.sent.text, to, at.encoding),
+    };
+    let hover = s.retry("hover", || {
+        let reply = s.manager().document_request::<HoverRequest>(
+            s.main.id(),
+            s.main.version(),
+            move |at| HoverParams {
+                text_document_position_params: position(at),
+                work_done_progress_params: Default::default(),
+            },
+        );
+        let (reply, _) = async_io::block_on(reply).map_err(|err| err.to_string())?;
+        Ok(reply
+            .result
+            .map(|hover| hover_text(hover.contents))
+            .into_iter()
+            .collect())
+    });
+    assert!(
+        hover[0].contains("Who the note is for."),
+        "the schema's documentation: {hover:?}"
+    );
+
+    let found = s.retry("definition", || {
+        let reply = s.manager().document_request::<GotoDefinition>(
+            s.main.id(),
+            s.main.version(),
+            move |at| GotoDefinitionParams {
+                text_document_position_params: position(at),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        );
+        let (reply, _) = async_io::block_on(reply).map_err(|err| err.to_string())?;
+        Ok(targets(reply.result))
+    });
+    let declared = xsd.find("name=\"to\"").unwrap();
+    let line = u32::try_from(xsd[..declared].matches('\n').count()).unwrap();
+    assert!(
+        found
+            .iter()
+            .any(|(uri, start)| *uri == schema && start.line == line),
+        "to's declaration, line {line} of the schema: {found:?}"
+    );
+    s.stop_cleanly();
+}
+
+/// A hover's text, its parts joined.
+fn hover_text(contents: HoverContents) -> String {
+    let marked = |part: MarkedString| match part {
+        MarkedString::String(text) => text,
+        MarkedString::LanguageString(code) => code.value,
+    };
+    match contents {
+        HoverContents::Scalar(part) => marked(part),
+        HoverContents::Array(parts) => parts.into_iter().map(marked).collect::<Vec<_>>().join("\n"),
+        HoverContents::Markup(markup) => markup.value,
+    }
+}
+
 /// Everything one server is checked for, in one session: launch to
 /// `Ready`, the §4.4 columns under `encoding`, definition and references
 /// through [`LspNavigation`], whether its diagnostics carry a version, and
@@ -297,6 +428,7 @@ enum Server {
     TypescriptLanguageServer,
     TypescriptGo,
     CssVariables,
+    Lemminx,
 }
 
 impl Server {
@@ -308,6 +440,7 @@ impl Server {
             Self::TypescriptLanguageServer => "typescript-language-server",
             Self::TypescriptGo => "typescript-go",
             Self::CssVariables => "css-variables-language-server",
+            Self::Lemminx => "lemminx",
         }
     }
 
@@ -319,6 +452,7 @@ impl Server {
             Self::TypescriptLanguageServer => "typescript-language-server",
             Self::TypescriptGo => "tsc",
             Self::CssVariables => "css-variables-language-server",
+            Self::Lemminx => "lemminx",
         }
     }
 
@@ -330,6 +464,7 @@ impl Server {
             Self::TypescriptLanguageServer => "FE_LSP_TYPESCRIPT_LANGUAGE_SERVER",
             Self::TypescriptGo => "FE_LSP_TYPESCRIPT_GO",
             Self::CssVariables => "FE_LSP_CSS_VARIABLES",
+            Self::Lemminx => "FE_LSP_LEMMINX",
         }
     }
 
@@ -338,7 +473,7 @@ impl Server {
     /// 6.0.3 has a `tsc` bin too.
     fn in_node_modules(self) -> Option<&'static str> {
         match self {
-            Self::RustAnalyzer => None,
+            Self::RustAnalyzer | Self::Lemminx => None,
             Self::Pyright => Some(".bin/pyright-langserver"),
             Self::TypescriptLanguageServer => Some(".bin/typescript-language-server"),
             Self::TypescriptGo => Some("typescript-go/bin/tsc"),
@@ -350,6 +485,7 @@ impl Server {
     fn project(self) -> &'static str {
         match self {
             Self::CssVariables => "css-variables",
+            Self::Lemminx => "lemminx",
             Self::RustAnalyzer => "rust",
             Self::Pyright => "python",
             Self::TypescriptLanguageServer | Self::TypescriptGo => "typescript",
@@ -360,6 +496,7 @@ impl Server {
     fn language(self) -> &'static str {
         match self {
             Self::CssVariables => "css",
+            Self::Lemminx => "xml",
             Self::RustAnalyzer => "rust",
             Self::Pyright => "python",
             Self::TypescriptLanguageServer | Self::TypescriptGo => "typescript",
@@ -370,16 +507,18 @@ impl Server {
     fn main(self) -> &'static str {
         match self {
             Self::CssVariables => "main.css",
+            Self::Lemminx => "note.xml",
             Self::RustAnalyzer => "src/main.rs",
             Self::Pyright => "main.py",
             Self::TypescriptLanguageServer | Self::TypescriptGo => "main.ts",
         }
     }
 
-    /// The file defining `hello`.
+    /// The file defining `hello`; LemMinX's schema.
     fn greet(self) -> &'static str {
         match self {
             Self::CssVariables => "vars.css",
+            Self::Lemminx => "note.xsd",
             Self::RustAnalyzer => "src/greet.rs",
             Self::Pyright => "greet.py",
             Self::TypescriptLanguageServer | Self::TypescriptGo => "greet.ts",
@@ -390,7 +529,9 @@ impl Server {
     /// as the probe measured it (§4.2), in `encoding`.
     fn columns(self, encoding: PositionEncoding) -> [u32; 3] {
         match (self, encoding) {
-            (Self::CssVariables, _) => unreachable!("it has no definitions to probe"),
+            (Self::CssVariables | Self::Lemminx, _) => {
+                unreachable!("it has no definitions to probe")
+            }
             (Self::Pyright, _) => [11, 17, 11],
             (_, PositionEncoding::Utf8) => [25, 39, 24],
             (_, PositionEncoding::Utf16) => [23, 29, 23],
@@ -406,6 +547,7 @@ impl Server {
     fn error(self) -> &'static str {
         match self {
             Self::CssVariables => unreachable!("it reports no diagnostics"),
+            Self::Lemminx => unreachable!("its own test checks its diagnostics"),
             Self::RustAnalyzer => "\nuse crate::missing;\npub fn broken() -> i32 { \"x\" }\n",
             Self::Pyright => "\nbroken: int = \"x\"\n",
             Self::TypescriptLanguageServer | Self::TypescriptGo => {
@@ -421,7 +563,7 @@ impl Server {
         match self {
             Self::Pyright => Some(true),
             Self::TypescriptLanguageServer => Some(false),
-            Self::RustAnalyzer | Self::TypescriptGo | Self::CssVariables => None,
+            Self::RustAnalyzer | Self::TypescriptGo | Self::CssVariables | Self::Lemminx => None,
         }
     }
 
@@ -430,7 +572,9 @@ impl Server {
     fn advertises_pull(self) -> bool {
         match self {
             Self::RustAnalyzer | Self::TypescriptGo => true,
-            Self::Pyright | Self::TypescriptLanguageServer | Self::CssVariables => false,
+            Self::Pyright | Self::TypescriptLanguageServer | Self::CssVariables | Self::Lemminx => {
+                false
+            }
         }
     }
 
@@ -442,7 +586,7 @@ impl Server {
     fn pulls_diagnostics(self) -> bool {
         match self {
             Self::RustAnalyzer | Self::TypescriptGo | Self::TypescriptLanguageServer => true,
-            Self::Pyright | Self::CssVariables => false,
+            Self::Pyright | Self::CssVariables | Self::Lemminx => false,
         }
     }
 
@@ -463,15 +607,25 @@ impl Server {
             Self::TypescriptLanguageServer | Self::TypescriptGo => {
                 item.code.as_deref() == Some("2322")
             }
-            Self::CssVariables => false,
+            Self::CssVariables | Self::Lemminx => false,
         })
     }
 
     /// Its binary: `FE_LSP_<SERVER>`, then `tools/lsp/node_modules`, then
-    /// `rustup which`.
+    /// `rustup which`; LemMinX's from the `PATH` instead.
     fn find(self) -> Option<PathBuf> {
         if let Some(path) = env::var_os(self.var()).filter(|path| !path.is_empty()) {
             return Some(path.into());
+        }
+        if self == Self::Lemminx {
+            // As a launch looks a bare command up, on this process's PATH:
+            // only a file it may run, and `lemminx.exe` on Windows.
+            let path = env::var_os("PATH").unwrap_or_default();
+            return LoginPath::system().resolve(
+                Path::new(self.bin()),
+                Some(&path),
+                &manifest_dir(),
+            );
         }
         if let Some(rel) = self.in_node_modules() {
             let path = manifest_dir()
@@ -489,6 +643,11 @@ impl Server {
     fn command(self) -> Option<PathBuf> {
         if let Some(path) = self.find() {
             return Some(path);
+        }
+        if self == Self::Lemminx {
+            // scripts/lsp-real.sh doesn't install it, so it never fails.
+            println!("skipped: lemminx not found on the PATH (see README.md)");
+            return None;
         }
         let missing = format!("{} not found (run scripts/lsp-real.sh)", self.bin());
         assert!(

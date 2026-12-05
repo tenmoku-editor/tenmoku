@@ -74,8 +74,8 @@ run without bundling, use `cargo run --release -p fastedit -- path/to/project`.
   a file of one opens. The [language pack](docs/release/language-pack.md)
   tarballs are the same files for machines that can't reach GitHub.
 - **Language servers**: rust-analyzer, pyright, typescript-language-server (or
-  typescript-go), gopls, the CSS server, jdtls, kotlin-lsp, csharp-ls and the
-  Lean 4 server (`lake serve`),
+  typescript-go), gopls, the CSS server, LemMinX (XML), jdtls, kotlin-lsp,
+  csharp-ls and the Lean 4 server (`lake serve`),
   found on your `PATH`, with diagnostics, hover, completion, go to definition,
   references, rename, code actions, inlay hints, code lenses, semantic
   highlighting and format on save. For C#, run
@@ -87,7 +87,16 @@ run without bundling, use `cargo run --release -p fastedit -- path/to/project`.
   loses its imports), build or fetch its dependencies first (opening a file
   builds out-of-date imports), expect a slow first start to hit the 30 s
   initialize timeout, and there is no goal view yet
-  ([decision](docs/decisions/0gv784tycy-lean-server.md)).
+  ([decision](docs/decisions/0gv784tycy-lean-server.md)). For XML, XSD, WSDL,
+  SVG and XSLT (validation against schemas, schema-driven completion, hover,
+  go to definition), download your machine's `lemminx-<platform>.zip` (say
+  `lemminx-osx-aarch_64.zip`) from the
+  [vscode-xml releases](https://github.com/redhat-developer/vscode-xml/releases),
+  unzip it and put the binary on your `PATH` as `lemminx`; no Java needed. On
+  macOS, if Gatekeeper refuses it, run `xattr -d com.apple.quarantine` on it.
+  To run the Java uber jar instead, set `[lsp.servers.lemminx]`
+  `command = "java"` and `args = ["-jar", "/path/to/org.eclipse.lemminx-uber.jar"]`
+  ([decision](docs/decisions/k8wtx096gg-lemminx-server.md)).
 - **Navigation**: peek definition and references, symbol picker, workspace
   symbols, project tree, find and replace, project-wide search.
 - **Editing**: multiple cursors, soft wrap, sticky scroll, minimap.

@@ -11,7 +11,7 @@ use fe_config::settings::{LspServerSettings, LspSettings};
 use lsp_types::{ExecuteCommandOptions, PositionEncodingKind};
 use serde_json::{Value, json};
 
-use super::{Events, ROOT, answer, manager};
+use super::{Events, ROOT, answer, initialization_options, manager};
 use crate::fake::{
     Echo, FakeServer, InitializeReply, Record, Reply, Script, Scripted, initialize_result,
 };
@@ -70,21 +70,6 @@ fn jdtls_settings(value: Value) -> LspSettings {
     let server: LspServerSettings = serde_json::from_value(value).unwrap();
     settings.servers.insert(JDTLS.into(), server);
     settings
-}
-
-/// The `initializationOptions` launch `launch` (1-based) was initialized
-/// with.
-fn initialization_options(fake: &FakeServer, launch: usize) -> Value {
-    fake.wait_initialized_at(launch);
-    (fake.records_of(launch).into_iter())
-        .find_map(|record| match record {
-            Record::Request { method, params, .. } if method == "initialize" => Some(params),
-            _ => None,
-        })
-        .expect("an initialize request")
-        .get("initializationOptions")
-        .cloned()
-        .unwrap_or(Value::Null)
 }
 
 /// The params of each `workspace/executeCommand` the fake got.

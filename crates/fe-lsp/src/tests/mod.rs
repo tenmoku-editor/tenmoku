@@ -294,6 +294,21 @@ impl Clocked {
     }
 }
 
+/// The `initializationOptions` launch `launch` (1-based) was initialized
+/// with.
+pub(crate) fn initialization_options(fake: &FakeServer, launch: usize) -> Value {
+    fake.wait_initialized_at(launch);
+    (fake.records_of(launch).into_iter())
+        .find_map(|record| match record {
+            Record::Request { method, params, .. } if method == "initialize" => Some(params),
+            _ => None,
+        })
+        .expect("an initialize request")
+        .get("initializationOptions")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
 /// Waits for `reply`; panics after [`WAIT`] of real time.
 fn answer<T>(reply: impl Future<Output = T>) -> T {
     let reply = reply.fuse();
