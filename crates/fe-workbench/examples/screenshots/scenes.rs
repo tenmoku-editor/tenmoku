@@ -227,6 +227,54 @@ pub(crate) fn goldens() -> Goldens {
     Goldens::new(env!("CARGO_MANIFEST_DIR"), "examples/screenshots/golden")
 }
 
+/// A project tree's scenes, `<name>_dark` and `<name>_light`: the default
+/// dark and light themes, the Start page off (it would fill the empty pane,
+/// and its recent folders list the scene's temporary directory), and the
+/// default `workbench.icon_theme`. `files` are written, empty, under a `demo`
+/// folder, their folders made as needed, and the tree shows `reveal`
+/// revealed, in a window of `size`. Returns whether both matched their
+/// goldens.
+pub(crate) fn check_tree(
+    cx: &mut VisualTestAppContext,
+    name: &str,
+    size: Size<Pixels>,
+    files: &[&str],
+    reveal: &str,
+) -> Result<bool> {
+    let goldens = goldens();
+    let mut matched = true;
+    for (mode, theme, settings) in [
+        (
+            "dark",
+            themes::DEFAULT_DARK,
+            "[workbench]\nstart_page = false\n",
+        ),
+        (
+            "light",
+            themes::DEFAULT_LIGHT,
+            "[theme]\nmode = \"light\"\n\n[workbench]\nstart_page = false\n",
+        ),
+    ] {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("demo");
+        for rel in files {
+            let path = root.join(rel);
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            fs::write(path, "")?;
+        }
+        let palette = use_settings(cx, parent.path(), theme, settings)?;
+        let reveal = root.join(reveal);
+        let image = capture_with(cx, &root, size, false, &palette, |workbench, _, cx| {
+            let panel = workbench.panel().clone();
+            panel.update(cx, |panel, cx| panel.reveal(reveal, cx));
+        })?;
+        matched &= goldens.check(&format!("{name}_{mode}"), &image)?;
+    }
+    Ok(matched)
+}
+
 /// Renders the scene, in the default dark theme (Yohen), and compares it with
 /// its golden, or rewrites the golden. Returns whether it matched. Failures go
 /// to the output directory fe-gpui's scenes share, as `workbench.actual.png`
@@ -273,7 +321,8 @@ pub(crate) fn main() -> ExitCode {
             .and_then(|matched| Ok(crate::plugin_panel_scene::check(&mut cx)? && matched))
             .and_then(|matched| Ok(crate::remote_scene::check(&mut cx)? && matched))
             .and_then(|matched| Ok(crate::setup_scene::check(&mut cx)? && matched))
-            .and_then(|matched| Ok(crate::icons_scene::check(&mut cx)? && matched)),
+            .and_then(|matched| Ok(crate::icons_scene::check(&mut cx)? && matched))
+            .and_then(|matched| Ok(crate::language_icons_scene::check(&mut cx)? && matched)),
         Some(_) => {
             Err("usage: screenshots [render <out.png> <dir> [--size WxH] | audit <out-dir>]".into())
         }

@@ -148,6 +148,7 @@ same "$root/LICENSES/Apache-2.0.txt" LICENSES/Apache-2.0.txt
 same "$root/LICENSES/MIT.txt" LICENSES/MIT.txt
 same "$root/THIRD_PARTY.md" THIRD_PARTY.md
 same "$root/kiln/crates/kiln-ui/assets/icons/LICENSE" icons-LICENSE.txt
+same "$root/kiln/crates/kiln-ui/assets/tabler-icons/LICENSE" tabler-icons-LICENSE.txt
 same "$root/kiln/crates/kiln-ui/assets/file-icons/LICENSE" file-icons-LICENSE.txt
 same "$root/vendor/tree-sitter/LICENSE" tree-sitter-LICENSE.txt
 for dir in "$root"/vendor/tree-sitter-*/; do

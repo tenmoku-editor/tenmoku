@@ -110,6 +110,7 @@ ship "$root/LICENSES/Apache-2.0.txt" LICENSES/Apache-2.0.txt
 ship "$root/LICENSES/MIT.txt" LICENSES/MIT.txt
 ship "$root/THIRD_PARTY.md" THIRD_PARTY.md
 ship "$root/kiln/crates/kiln-ui/assets/icons/LICENSE" icons-LICENSE.txt
+ship "$root/kiln/crates/kiln-ui/assets/tabler-icons/LICENSE" tabler-icons-LICENSE.txt
 ship "$root/kiln/crates/kiln-ui/assets/file-icons/LICENSE" file-icons-LICENSE.txt
 ship "$root/vendor/tree-sitter/LICENSE" tree-sitter-LICENSE.txt
 for grammar in "$root"/vendor/tree-sitter-*/; do

@@ -484,8 +484,8 @@ By use, the literal sizes were 12 (24 times), 11 (8), 13 (4), 10 (2), 14 (1) and
 
 ## Icons
 
-- **Set:** Lucide, redrawn at the design's 1.75 stroke, 120 SVGs in `kiln/crates/kiln-ui/assets/icons/`,
-  and 32 of Tabler Icons' language marks at the same stroke in
+- **Set:** Lucide, redrawn at the design's 1.75 stroke, 160 SVGs in `kiln/crates/kiln-ui/assets/icons/`,
+  and 50 of Tabler Icons' language marks and monograms at the same stroke in
   `kiln/crates/kiln-ui/assets/tabler-icons/`, all named by
   `kiln/crates/kiln-ui/src/file_icons.rs:Icon` and served under `kiln-ui/icons/`. `FILE_NAMES` and `EXTENSIONS` map a
   file to its icon. An app can swap the set with `set_icon_set`
@@ -517,6 +517,20 @@ By use, the literal sizes were 12 (24 times), 11 (8), 13 (4), 10 (2), 14 (1) and
   `IconRef::Tinted`, drawn in the token's colour whatever tint the surface draws with;
   an ignored row fades them as it does a coloured icon. Tenmoku installs it by default
   (`workbench.icon_theme = "tenmoku"`); `"minimal"` is plain Lucide.
+- **Tinted families:** every language Tenmoku highlights, built in or a first-party
+  grammar, has a glyph. Where no mark fits, it takes its family's: Template `braces`
+  (web: EJS, Handlebars, Liquid, Jinja, Go templates, Razor, ERB, Blade, HEEx), Lisp
+  `parentheses` (code: Racket, Scheme, Common Lisp, Emacs Lisp, Clojure), Shader/GPU
+  `gpu` (GLSL, HLSL, WGSL, CUDA), Hardware `microchip` (Verilog, VHDL, Devicetree),
+  Low-level `binary` (assembly, WebAssembly text), BASIC Tabler `letter-b` (VBA,
+  VB.NET, VBScript), all in code, and Diagram `workflow` (markdown: Mermaid,
+  Graphviz). Shell `file-terminal` (Awk), build `hammer` (Meson), config
+  `sliders-horizontal` (CUE) and IDL `file-box` (WIT) take members too, and a dialect
+  takes its parent's glyph (Cython, Luau, BibTeX, Less). A file's icon comes from its
+  name, never the grammar installed, so `.m` is Objective-C's `apple` for MATLAB too.
+  `kiln/crates/kiln-ui/src/tests/tinted_grammar_icons.rs` holds the table, and
+  `crates/fe-workbench/src/tests/grammar_file_icons.rs` fails for a grammar added
+  without its rows.
 - **Second set, for files and folders:** a curated subset of Material Icon Theme, MIT,
   unmodified, 142 SVGs in `kiln/crates/kiln-ui/assets/file-icons/`
   (`kiln/crates/kiln-ui/src/file_icons_coloured.rs:ColouredIcons`): an icon per

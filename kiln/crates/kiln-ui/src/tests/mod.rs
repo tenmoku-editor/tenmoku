@@ -30,6 +30,7 @@ mod text_input;
 mod text_input_a11y;
 mod text_input_ime;
 mod theme_tokens;
+mod tinted_grammar_icons;
 mod tinted_icon_set;
 mod tinted_language_icons;
 mod tinted_project_icons;

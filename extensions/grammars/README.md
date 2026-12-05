@@ -43,7 +43,16 @@ built-in language's), holding:
 Nothing else: no module (`*.wasm`), and no other file or directory. Then
 append the language's row to `THIRD_PARTY.md`'s "Grammars shipped as
 WebAssembly", giving the source as `grammar-source.toml` does and the licence.
-That's all: no script, test, workflow or Rust table changes.
+
+Give every extension and file name the manifest claims an icon in the default
+icon set: a glyph row (`ICON_EXTENSIONS` or `ICON_NAMES`) and a tint row
+(`EXTENSIONS` or `FILE_NAMES`) in `kiln/crates/kiln-ui/src/file_icons_tinted.rs`,
+and the language's row in `kiln/crates/kiln-ui/src/tests/tinted_grammar_icons.rs`.
+Where the language has no mark of its own, its family's glyph will do (`braces`
+for a template language, `parentheses` for a Lisp, `gpu` for a shader language;
+`docs/design-language.md`'s Icons section lists them). Without them fe-workbench's
+`tests::grammar_file_icons` fails. That's all: no script, workflow or other Rust
+table changes.
 
 One grammar may back several languages: each gets its own directory, with the
 same `grammar-source.toml` source (`wasm_parity.rs` requires it) and its own

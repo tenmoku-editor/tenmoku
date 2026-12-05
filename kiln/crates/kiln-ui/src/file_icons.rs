@@ -255,6 +255,21 @@ icons! {
         FolderClock => "folder-clock",
         // Module and solution folders, from their build files.
         FolderRoot => "folder-root",
+        // TintedIcons' grammar languages: the shader, hardware, low-level and
+        // diagram families' glyphs, and a few languages' own.
+        Gpu => "gpu",
+        Microchip => "microchip",
+        Binary => "binary",
+        Workflow => "workflow",
+        Gamepad2 => "gamepad-2",
+        Apple => "apple",
+        Crown => "crown",
+        Radical => "radical",
+        Landmark => "landmark",
+        Languages => "languages",
+        ShieldCheck => "shield-check",
+        Globe => "globe",
+        Calculator => "calculator",
     }
     // Tabler Icons 3.50.0: TintedIcons' marks for the languages and tools
     // Lucide has none for, brands and monograms.
@@ -299,6 +314,19 @@ icons! {
         LetterP => "letter-p",
         LetterR => "letter-r",
         LetterV => "letter-v",
+        // TintedIcons' grammar languages: their marks, monograms and the
+        // BASIC family's glyph.
+        BrandAngular => "brand-angular",
+        BrandGraphql => "brand-graphql",
+        BrandPrisma => "brand-prisma",
+        BrandAzure => "brand-azure",
+        BrandFortnite => "brand-fortnite",
+        LetterA => "letter-a",
+        LetterB => "letter-b",
+        LetterD => "letter-d",
+        LetterL => "letter-l",
+        LetterT => "letter-t",
+        LetterW => "letter-w",
     }
 }
 

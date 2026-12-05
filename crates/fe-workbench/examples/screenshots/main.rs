@@ -35,7 +35,8 @@
 //! scenes before them have no settings and stay on the line icons.
 //!
 //! Last, the project tree's file and folder icons, dark and light
-//! (`icons_scene`).
+//! (`icons_scene`), then a file per language glyph and family the grammars
+//! added (`language_icons_scene`).
 //!
 //! `audit <out-dir>` compares nothing: it writes every surface the UI polish
 //! audit looks at, dark (Yohen) and light (Hakuji), as
@@ -53,6 +54,8 @@
 mod audit_scenes;
 #[cfg(target_os = "macos")]
 mod icons_scene;
+#[cfg(target_os = "macos")]
+mod language_icons_scene;
 #[cfg(target_os = "macos")]
 mod markdown_scene;
 #[cfg(target_os = "macos")]

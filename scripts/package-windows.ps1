@@ -76,6 +76,7 @@ try {
     Ship (Join-Path $root 'LICENSES\MIT.txt') 'LICENSES\MIT.txt'
     Ship (Join-Path $root 'THIRD_PARTY.md') 'THIRD_PARTY.md'
     Ship (Join-Path $root 'kiln\crates\kiln-ui\assets\icons\LICENSE') 'icons-LICENSE.txt'
+    Ship (Join-Path $root 'kiln\crates\kiln-ui\assets\tabler-icons\LICENSE') 'tabler-icons-LICENSE.txt'
     Ship (Join-Path $root 'kiln\crates\kiln-ui\assets\file-icons\LICENSE') 'file-icons-LICENSE.txt'
     Ship (Join-Path $root 'vendor\tree-sitter\LICENSE') 'tree-sitter-LICENSE.txt'
     foreach ($grammar in Get-ChildItem (Join-Path $root 'vendor') -Directory -Filter 'tree-sitter-*') {
