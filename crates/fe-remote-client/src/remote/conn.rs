@@ -163,6 +163,15 @@ impl Conn {
         self.tell_watchers();
     }
 
+    /// Hangs up the connection now, if any, even while a watch, a forward
+    /// or a call in flight holds it: they end with [`LinkError`]. Run it
+    /// before [`Conn::disconnected`] where a link is ended on purpose.
+    pub fn shutdown(&self) {
+        if let Some(connection) = self.current() {
+            connection.shutdown();
+        }
+    }
+
     /// No next connection is coming (the grace ended, say, or the window
     /// closed): the reads waiting for one fail with
     /// [`LinkError::Disconnected`], as does every call until

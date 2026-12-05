@@ -514,6 +514,9 @@ impl RemoteLink {
                     let notes = std::mem::replace(&mut self.log, kept);
                     self.log.push_str(&notes);
                 }
+                // Hang up first: a watch or forward holding the connection
+                // would keep the mux, ssh and the session up.
+                conn.shutdown();
                 conn.disconnected();
             }
             self.pending.failed();

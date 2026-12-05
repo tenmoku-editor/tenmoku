@@ -575,6 +575,126 @@ mod tests {
         assert!(error.to_string().contains(what), "{error}");
     }
 
+    /// `Conn::shutdown` hangs the link up while another clone of its
+    /// connection and a read in flight hold it: the read ends with a
+    /// `LinkError`.
+    #[test]
+    fn shutdown_ends_a_read_in_flight_on_a_link_others_hold() {
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let (began, started) = std::sync::mpsc::channel::<()>();
+        let remote = host(std::iter::from_fn(move || {
+            let _ = began.send(());
+            let _ = parked.recv();
+            None
+        }));
+        let conn = remote.conn.clone();
+        let held = conn.current().unwrap();
+        let reading = thread::spawn(move || remote.read(Path::new("/f")));
+        started.recv().unwrap();
+        conn.shutdown();
+        conn.disconnected();
+        let error = reading.join().unwrap().expect_err("the read fails");
+        assert!(crate::LinkError::of(&error).is_some(), "{error}");
+        assert!(held.mux().lost().is_some(), "hung up despite the clone");
+        drop(release);
+    }
+
+    /// A session of this machine's files, served in this process.
+    fn served() -> Connection {
+        use fe_remote_proto::{Location, Mux as ClientMux};
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = tenmoku_server::socket_link(server).unwrap();
+        thread::spawn(move || tenmoku_server::serve(server, tenmoku_server::Config::default()));
+        let config = Config {
+            heartbeat: None,
+            ..Config::default()
+        };
+        let location = Location {
+            destination: "test".into(),
+            path: PathBytes(b"/".to_vec()),
+        };
+        let link = tenmoku_server::socket_link(client).unwrap();
+        let (mux, welcome) = ClientMux::client(link, config, location, None).unwrap();
+        Connection::over(mux, welcome)
+    }
+
+    /// `Conn::shutdown` with a watch and a forward live and another clone of
+    /// the connection held: the link goes, the watch and the forward end,
+    /// and calls after it fail with `LinkError::Disconnected`.
+    #[test]
+    fn shutdown_ends_a_watch_and_a_forward_and_later_calls_fail() {
+        use crate::{Forwards, LinkError, PortSpec};
+        use fe_host::WatchHost as _;
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let conn = Conn::new(served());
+        let remote = RemoteHost::new(conn.clone());
+        let watch = remote.watch(&root).unwrap();
+        let app = TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let spec = PortSpec {
+            host: app.local_addr().unwrap().port(),
+            local: free.local_addr().unwrap().port(),
+        };
+        drop(free);
+        let forwards = Forwards::new(conn.clone(), vec![spec]);
+        assert_eq!(forwards.list().len(), 1, "{:?}", forwards.unbound());
+        // A relay through the forward, with traffic flowing both ways: the
+        // host's app echoes a byte.
+        let echo = thread::spawn(move || {
+            let (mut host_side, _) = app.accept().unwrap();
+            let mut byte = [0u8; 1];
+            host_side.read_exact(&mut byte).unwrap();
+            host_side.write_all(&byte).unwrap();
+            // Held until the relay is cut: the read ends at EOF or a reset.
+            let mut rest = Vec::new();
+            let _ = host_side.read_to_end(&mut rest);
+        });
+        let mut through = std::net::TcpStream::connect(("127.0.0.1", spec.local)).unwrap();
+        through
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        through.write_all(b"x").unwrap();
+        let mut got = [0u8; 1];
+        through.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"x", "traffic flows through the forward");
+        let held = conn.current().unwrap();
+
+        conn.shutdown();
+        conn.disconnected();
+        held.mux().wait_lost();
+
+        // The watch ends, in bounded time.
+        let (done, ended) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for _ in watch {}
+            let _ = done.send(());
+        });
+        ended
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the watch ends");
+        // The relay ends: our end reads EOF or a reset, and the host's end
+        // of it is closed too, so its thread finishes.
+        let mut rest = Vec::new();
+        match through.read_to_end(&mut rest) {
+            Ok(_) => {}
+            Err(error) => assert_ne!(error.kind(), io::ErrorKind::WouldBlock, "{error}"),
+        }
+        echo.join().unwrap();
+        // The forward goes with the disconnect.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !forwards.list().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the forward stays");
+            thread::yield_now();
+        }
+        let error = remote.read(Path::new("/f")).unwrap_err();
+        assert_eq!(LinkError::of(&error), Some(&LinkError::Disconnected));
+    }
+
     #[test]
     fn a_read_whose_length_is_past_the_cap_is_an_error_before_its_bytes() {
         // No bytes follow: the length alone is refused.

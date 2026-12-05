@@ -310,6 +310,13 @@ impl Connection {
         self.log.text()
     }
 
+    /// Hangs up through a shared reference: a clone of the `Arc` held by a
+    /// watch, a forward or a call in flight no longer keeps the link up.
+    /// Those end with a lost link.
+    pub fn shutdown(&self) {
+        self.mux.hang_up();
+    }
+
     /// Hangs up.
     pub fn close(self) {
         self.mux.close();

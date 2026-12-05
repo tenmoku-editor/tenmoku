@@ -606,7 +606,10 @@ impl Mux {
         poll_fn(|cx| self.poll_lost(cx)).await
     }
 
-    fn hang_up(&self) {
+    /// Hangs up through a shared reference: sends fail from now on, what's
+    /// queued goes, and the link ends, whoever else still holds the mux
+    /// (a watch's `Arc`, say). [`Mux::close`] also waits for it.
+    pub fn hang_up(&self) {
         let mut st = self.shared.lock();
         st.closing = true;
         // Sends fail from now on: whoever waits for credit should see so.
