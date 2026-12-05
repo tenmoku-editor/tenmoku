@@ -271,8 +271,8 @@ tree-sitter = { version = "0.27", features = ["wasm"] }
 # Plugin host (kiln-plugin). The one wasmtime in the tree: tree-sitter's `wasm`
 # feature links the same 48 through wasmtime-c-api-impl, so a plugin `Engine`
 # is tree-sitter's `wasmtime::Engine`. Tests add the `wat` feature.
-wasmtime = { version = "48.0.10", default-features = false, features = ["component-model", "cranelift", "runtime", "std"] }
-wasmtime-wasi = "48.0.10"
+wasmtime = { version = "48.0.11", default-features = false, features = ["component-model", "cranelift", "runtime", "std"] }
+wasmtime-wasi = "48.0.11"
 sha2 = "0.10"
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
