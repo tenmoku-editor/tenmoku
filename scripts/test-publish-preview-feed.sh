@@ -95,7 +95,7 @@ EOF
 chmod +x "$t/bin/gh"
 export PATH="$t/bin:$PATH" GH_STATE="$t/state" GH_LOG="$t/log" GH_REPO_EXPECTED=$repo
 
-platforms="linux-x86_64 windows-x64 windows-arm64"
+platforms="linux-x86_64 linux-arm64 windows-x64 windows-arm64"
 
 # dist VERSION [unsigned] [no-appcast]: a fresh $t/dist as the publish job has it for VERSION: the
 # zip and installers; per platform the preview feed and its package, and for a stable version the
@@ -231,7 +231,7 @@ for p in $platforms; do
   before "upload preview releases.$p-preview.json.sig" "delete-asset preview Tenmoku-1.2.0-preview.1-$p-preview-full.nupkg"
   before "edit preview" "upload preview releases.$p-preview.json"
 done
-before "upload preview Tenmoku-1.2.0-preview.2-linux-x86_64-preview-full.nupkg Tenmoku-1.2.0-preview.2-windows-arm64-preview-full.nupkg Tenmoku-1.2.0-preview.2-windows-x64-preview-full.nupkg" \
+before "upload preview Tenmoku-1.2.0-preview.2-linux-arm64-preview-full.nupkg Tenmoku-1.2.0-preview.2-linux-x86_64-preview-full.nupkg Tenmoku-1.2.0-preview.2-windows-arm64-preview-full.nupkg Tenmoku-1.2.0-preview.2-windows-x64-preview-full.nupkg" \
   "upload preview releases.linux-x86_64-preview.json"
 ok "preview after preview: the old .sig removed before its new feed is uploaded, the new packages before the feeds, the old packages only after; the release holds only the new build's"
 
@@ -287,7 +287,7 @@ for elsewhere in "https://github.com/$repo/releases/download/v1.2.0/" \
 done
 [ ! -s "$t/log" ] && cmp -s "$t/state/preview.notes" "$t/notes.before" || fail "a refused enclosure changed the release"
 ok "appcast-preview.xml's enclosure must be exactly the tagged release's zip: not the rolling release, another tag's, another repository's or another host's"
-refused 1.3.0-preview.1 "has releases.linux-x86_64-preview.json.sig and this build's releases.linux-x86_64-preview.json is unsigned" unsigned
+refused 1.3.0-preview.1 "has releases.linux-arm64-preview.json.sig and this build's releases.linux-arm64-preview.json is unsigned" unsigned
 refused 1.3.0-preview.1 "has appcast-preview.xml and this build made none" no-appcast
 dist 1.3.0-preview.1
 rm "$t/dist/releases.windows-arm64-preview.json" "$t/dist/releases.windows-arm64-preview.json.sig"
