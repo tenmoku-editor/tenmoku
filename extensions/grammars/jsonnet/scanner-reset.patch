@@ -1,0 +1,18 @@
+The scanner keeps its state in globals, and deserialize leaves them alone
+when it's given no state, as at the start of a parse. After a parse that ends
+inside a string, every later parse begins inside it, and `|||` text blocks are
+errors. Reset the globals first. See docs/decisions/jsonnet-scanner-state.md.
+
+diff --git a/src/scanner.c b/src/scanner.c
+index 8c14636..772005e 100644
+--- a/src/scanner.c
++++ b/src/scanner.c
+@@ -62,6 +62,8 @@ unsigned tree_sitter_jsonnet_external_scanner_serialize(void *payload, char *buf
+ }
+ 
+ void tree_sitter_jsonnet_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {
++  // An empty state is the start of a parse: forget the last one's.
++  reset_state();
+   if (length == 0) return;
+   inside_node = buffer[0];
+   if (length == 1) return;
