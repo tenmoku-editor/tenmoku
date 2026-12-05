@@ -974,8 +974,13 @@ fn appimage_install_is_located_through_appimage() {
     assert_eq!(config.CurrentBinaryDir, bin);
     assert!(config.IsPortable);
     assert_eq!(install.channel, Some("linux-x86_64-stable"));
+    // The arm64 release's channel on aarch64 (T2284).
+    assert_eq!(
+        locate("aarch64", &exe, Some(&file)).unwrap().channel,
+        Some("linux-arm64-stable")
+    );
     // No release ships for another arch: its own packed channel stands.
-    assert_eq!(locate("aarch64", &exe, Some(&file)).unwrap().channel, None);
+    assert_eq!(locate("riscv64", &exe, Some(&file)).unwrap().channel, None);
 
     // No $APPIMAGE, or one that isn't an absolute path to a file.
     assert!(locate("x86_64", &exe, None).is_none());
@@ -1036,12 +1041,16 @@ fn feed_url_per_os_and_arch() {
         url(Os::Linux, "x86_64"),
         Some(format!("{base}/releases.linux-x86_64-stable.json"))
     );
+    assert_eq!(
+        url(Os::Linux, "aarch64"),
+        Some(format!("{base}/releases.linux-arm64-stable.json"))
+    );
     // No release on these: macOS ships Sparkle, and no build is made for the rest.
     for (os, arch) in [
         (Os::Mac, "aarch64"),
         (Os::Mac, "x86_64"),
         (Os::Windows, "x86"),
-        (Os::Linux, "aarch64"),
+        (Os::Linux, "riscv64"),
         (Os::Other, "x86_64"),
     ] {
         assert_eq!(url(os, arch), None, "{os:?} {arch}");
@@ -1093,6 +1102,12 @@ fn unsigned_feed_is_refused_on_every_platform() {
     let windows_arm64 = windows_tree(&dir.path().join("arm64"), "windows-arm64-stable");
     let appimage = dir.path().join("Tenmoku.AppImage");
     let linux = appimage_tree(&dir.path().join("mount"), &appimage, "linux-x86_64-stable");
+    let arm_appimage = dir.path().join("Tenmoku-arm64.AppImage");
+    let linux_arm64 = appimage_tree(
+        &dir.path().join("mount-arm64"),
+        &arm_appimage,
+        "linux-arm64-stable",
+    );
     let mac = mac_tree(&dir.path().join("mac"), CHANNEL);
     let installs = [
         (
@@ -1111,6 +1126,16 @@ fn unsigned_feed_is_refused_on_every_platform() {
                 &linux,
                 Some(&appimage),
                 Some(dir.path()),
+            ),
+        ),
+        (
+            "linux arm64",
+            Install::locate_at(
+                Os::Linux,
+                "aarch64",
+                &linux_arm64,
+                Some(&arm_appimage),
+                None,
             ),
         ),
         (
@@ -1235,6 +1260,12 @@ fn preview_channel_names_per_os_and_arch() {
             "linux-x86_64-stable",
             "linux-x86_64-preview",
         ),
+        (
+            Os::Linux,
+            "aarch64",
+            "linux-arm64-stable",
+            "linux-arm64-preview",
+        ),
     ] {
         assert_eq!(
             release_channel(os, arch, ReleaseChannel::Stable),
@@ -1245,7 +1276,11 @@ fn preview_channel_names_per_os_and_arch() {
             Some(preview)
         );
     }
-    for (os, arch) in [(Os::Mac, "aarch64"), (Os::Linux, "aarch64")] {
+    for (os, arch) in [
+        (Os::Mac, "aarch64"),
+        (Os::Linux, "riscv64"),
+        (Os::Linux, "arm"),
+    ] {
         assert_eq!(release_channel(os, arch, ReleaseChannel::Preview), None);
     }
     // The setting is read per check: one install follows it both ways.

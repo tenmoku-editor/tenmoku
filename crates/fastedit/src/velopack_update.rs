@@ -149,8 +149,8 @@ impl Os {
 }
 
 /// The Velopack channel that the release of this OS and arch (a Rust
-/// `target_arch`) is packed on, named as its downloads are, so the three
-/// share one release's assets: `releases.<channel>.json` and the packages it
+/// `target_arch`) is packed on, named as its downloads are, so each Windows
+/// and Linux build shares one release's assets: `releases.<channel>.json` and the packages it
 /// lists. None where no release ships one: macOS stays on Sparkle, and its
 /// spike build reads the channel it was packed with.
 pub(crate) fn release_channel(os: Os, arch: &str, channel: ReleaseChannel) -> Option<&'static str> {
@@ -162,6 +162,8 @@ pub(crate) fn release_channel(os: Os, arch: &str, channel: ReleaseChannel) -> Op
         (Os::Windows, "aarch64") => Some("windows-arm64-stable"),
         (Os::Linux, "x86_64") if preview => Some("linux-x86_64-preview"),
         (Os::Linux, "x86_64") => Some("linux-x86_64-stable"),
+        (Os::Linux, "aarch64") if preview => Some("linux-arm64-preview"),
+        (Os::Linux, "aarch64") => Some("linux-arm64-stable"),
         _ => None,
     }
 }
