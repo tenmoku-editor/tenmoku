@@ -222,14 +222,7 @@ impl App<'_> {
             if done(self) {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {what}: {:?}, {:?}, {:?}, {:#?}",
-                self.shown(),
-                self.editor().map(|_| self.text()),
-                self.editor().map(|_| (self.offered(), self.hints())),
-                self.cx.update(|_, cx| plugin_states(cx))
-            );
+            self.assert_before(deadline, what);
             if asked.elapsed() > Duration::from_secs(1) {
                 again(self);
                 asked = Instant::now();
@@ -237,6 +230,18 @@ impl App<'_> {
             self.cx.executor().advance_clock(Duration::from_millis(50));
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Panics with the usual dump when `deadline` has passed.
+    fn assert_before(&mut self, deadline: Instant, what: &str) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}: {:?}, {:?}, {:?}, {:#?}",
+            self.shown(),
+            self.editor().map(|_| self.text()),
+            self.editor().map(|_| (self.offered(), self.hints())),
+            self.cx.update(|_, cx| plugin_states(cx))
+        );
     }
 
     fn editor(&mut self) -> Option<Entity<EditorView>> {
@@ -316,12 +321,15 @@ impl App<'_> {
 
     /// [`definitions`](Self::definitions), asked until there is one.
     fn found(&mut self, needle: &str) -> Vec<PathBuf> {
-        let mut found = Vec::new();
-        self.until("a definition", |app| {
-            found = app.definitions(needle);
-            !found.is_empty()
-        });
-        found
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let found = self.definitions(needle);
+            if !found.is_empty() {
+                return found;
+            }
+            self.assert_before(deadline, "a definition");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The files Go to Definition answers with the caret just inside the literal of the active
@@ -369,7 +377,14 @@ impl App<'_> {
         };
         let asked =
             std::thread::spawn(move || navigation.definitions(&request, &AtomicBool::new(false)));
-        self.until("the definitions", |_| asked.is_finished());
+        // Serving the plugin's main-thread handoffs is all the thread does meanwhile: a draw
+        // here would sit in the 100 ms the plugin's call has.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !asked.is_finished() {
+            self.cx.run_until_parked();
+            self.assert_before(deadline, "the definitions");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         // No source finding anything is an answer the search would be asked after.
         let found = asked.join().unwrap().map(|found| found.items);
         (found.unwrap_or_default().into_iter())
