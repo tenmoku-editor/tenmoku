@@ -513,6 +513,26 @@ pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+/// kiln's settings service over a user settings file in `dir` holding
+/// `text`: the file's path, and the sender that reloads it (send the path
+/// after rewriting the file). Call before opening a window.
+pub(crate) fn settings_file(
+    dir: &std::path::Path,
+    text: &str,
+    cx: &mut TestAppContext,
+) -> (std::path::PathBuf, kiln::platform::config::BatchSender) {
+    let path = dir.join(fe_config::paths::SETTINGS_FILE);
+    std::fs::write(&path, text).unwrap();
+    let store = fe_config::SettingsStore::load(Some(path.clone()), None);
+    let (sender, batches) = kiln::platform::config::batch_channel();
+    let config = kiln::Config::new("dev.fastedit.test", "fastedit")
+        .settings_store(store.into_inner())
+        .watch_with(batches);
+    cx.update(|cx| assert_eq!(kiln::init(cx, config), []));
+    cx.run_until_parked();
+    (path, sender)
+}
+
 /// A repository with `files` committed, as `(path, text)`, under the real
 /// temp folder, so its path is canonical, as a workbench's root is.
 pub(crate) fn committed_repo(files: &[(&str, &str)]) -> tempfile::TempDir {

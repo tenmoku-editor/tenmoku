@@ -826,3 +826,27 @@ reason = "A revision's turn id, matched to read the revision back, not shown"
 file = "src/lane_worktree.rs"
 text = "lanes/{key}"
 reason = "The lane worktrees' folder under the state directory, not shown"
+
+# Claude Agent's failures that aren't one of the record's § 4 states: the
+# details of an `AgentState::Failed`, as fe-acp's own are, which the chat
+# panel shows under the state's text (card AG12).
+
+[[literal]]
+file = "src/acp_host.rs"
+text = "{chat} isn't a Claude Agent chat"
+reason = "An AgentState::Failed's details, like fe-acp's: shown under the panel's state text"
+
+[[literal]]
+file = "src/acp_host.rs"
+text = "{chat} has a turn running"
+reason = "An AgentState::Failed's details, like fe-acp's: shown under the panel's state text"
+
+[[literal]]
+file = "src/acp_host.rs"
+text = "the window or its folder changed"
+reason = "An AgentState::Failed's details, like fe-acp's: shown under the panel's state text"
+
+[[literal]]
+file = "src/acp_host.rs"
+text = "Claude Agent runs only in a trusted folder"
+reason = "An AgentState::Failed's details, like fe-acp's: shown under the panel's state text"

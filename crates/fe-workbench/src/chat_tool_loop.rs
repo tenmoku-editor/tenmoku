@@ -1169,7 +1169,7 @@ fn audit_call(turn: &LoopTurn, call: &Call, verdict: Verdict, by: &Decider, cx: 
 }
 
 /// The `[agents]` settings now.
-fn agent_settings(cx: &App) -> AgentSettings {
+pub(crate) fn agent_settings(cx: &App) -> AgentSettings {
     kiln::platform::config::settings::<fe_config::Settings>(cx)
         .agents
         .clone()
@@ -1177,7 +1177,7 @@ fn agent_settings(cx: &App) -> AgentSettings {
 
 /// Sets `policy`'s levels and patterns from `permissions`, keeping its
 /// memory.
-fn set_policy(policy: &mut Policy, permissions: &AgentPermissions) {
+pub(crate) fn set_policy(policy: &mut Policy, permissions: &AgentPermissions) {
     let level = |level: AgentLevel| match level {
         AgentLevel::Allow => Level::Allow,
         AgentLevel::Ask => Level::Ask,
@@ -1200,7 +1200,7 @@ fn set_policy(policy: &mut Policy, permissions: &AgentPermissions) {
 }
 
 /// Who decided, by the policy's reason.
-fn decider(reason: Reason) -> Decider {
+pub(crate) fn decider(reason: Reason) -> Decider {
     match reason {
         Reason::Class => Decider::Policy,
         Reason::Pattern(pattern) => Decider::Rule(pattern),

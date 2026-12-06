@@ -1065,6 +1065,30 @@ impl ClaudeAgent {
         ids
     }
 
+    /// Closes a session (`session/close`). It leaves the open sessions at
+    /// once, before the returned future is polled: [`watched`](Self::watched)
+    /// no longer has its files, [`shutdown`](Self::shutdown) doesn't close
+    /// it again, and a prompt waiting for its reconfiguration fails with no
+    /// open session. A load or resume, sent after this or waiting then,
+    /// opens it again: close a session once its caller is done with it.
+    ///
+    /// # Errors
+    ///
+    /// The state the request failed with.
+    pub fn close_session(
+        &self,
+        session_id: impl Into<SessionId>,
+    ) -> impl Future<Output = Result<(), AgentState>> + Send + 'static {
+        let session_id = session_id.into();
+        // Dropping its waiters wakes them to find it gone.
+        lock(&self.inner.sessions).remove(&session_id);
+        let agent = self.clone();
+        async move {
+            let closed = agent.inner.client.close_session(session_id).await;
+            agent.result(closed).await
+        }
+    }
+
     /// The paths a settings watcher must watch for every open session.
     #[must_use]
     pub fn watched(&self) -> Vec<PathBuf> {

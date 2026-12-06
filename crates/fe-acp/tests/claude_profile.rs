@@ -1492,6 +1492,79 @@ fn cancelled_answers_after_cancel() {
     assert_eq!(answers[0].1, json!({"outcome": "cancelled"}));
 }
 
+#[test]
+fn auth_updates_tell_of_a_log_out_after_the_session_opened() {
+    let fixture = Fixture::new();
+    let lane = fixture.lane();
+    run(
+        fixture.environment(),
+        AgentSettings::default(),
+        fake::Script {
+            auth_status: Some("account".into()),
+            turns: vec![fake::Turn {
+                auth_status: Some("none".into()),
+                ..fake::Turn::default()
+            }],
+            ..script(&fixture)
+        },
+        async |agent: ClaudeAgent, _incoming| {
+            agent.initialize().await.expect("initialize");
+            let mut updates = agent.client().auth_updates();
+            let id = agent.new_session(&lane).await.expect("new").session_id;
+            assert_eq!(updates.next().await, Some(fe_acp::AuthKind::Account));
+            assert_eq!(agent.auth_state(), None);
+            agent.prompt(id, text("hi")).await.expect("prompt");
+            assert_eq!(updates.next().await, Some(fe_acp::AuthKind::None));
+            assert_eq!(agent.auth_state(), Some(AgentState::NotLoggedIn));
+            // The stream ends with the connection, and one watched after
+            // it ended is empty.
+            agent.client().shutdown();
+            assert_eq!(updates.next().await, None);
+            assert_eq!(agent.client().auth_updates().next().await, None);
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Closing a session
+
+#[test]
+fn a_closed_session_leaves_the_open_sessions_and_the_watched_files_at_once() {
+    let fixture = Fixture::new();
+    let lane = fixture.lane();
+    let other = Lane {
+        root: fixture.repo.clone(),
+        worktree: fixture.worktree("other"),
+    };
+    let record = fixture.record();
+    run(
+        fixture.environment(),
+        AgentSettings::default(),
+        script(&fixture),
+        async |agent: ClaudeAgent, _incoming| {
+            agent.initialize().await.expect("initialize");
+            let id = agent.new_session(&lane).await.expect("new").session_id;
+            agent.load_session("other", &other).await.expect("load");
+            let ours = lane.worktree.join(".claude").join("settings.json");
+            let theirs = other.worktree.join(".claude").join("settings.json");
+            assert!(agent.watched().contains(&ours));
+            let closing = agent.close_session(id.clone());
+            // Gone before session/close is sent.
+            assert_eq!(agent.sessions(), vec![SessionId::from("other")]);
+            assert!(!agent.watched().contains(&ours));
+            assert!(agent.watched().contains(&theirs));
+            closing.await.expect("close");
+            // Shutdown closes only the session still open.
+            agent.shutdown().await;
+            let closed: Vec<Value> = (recorded(&record).into_iter())
+                .filter(|(method, _)| method == "session/close")
+                .map(|(_, params)| params["sessionId"].clone())
+                .collect();
+            assert_eq!(closed, vec![json!(id.0.as_ref()), json!("other")]);
+        },
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Review round 1 (F1–F5)
 

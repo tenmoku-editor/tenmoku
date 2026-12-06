@@ -101,7 +101,7 @@ pub fn connect(
     let updates_tx = incoming_tx.clone();
     let permissions_tx = incoming_tx;
     let permissions = pending.clone();
-    let auth = Arc::new(Mutex::new(None));
+    let auth = Arc::new(Mutex::new(Auth::default()));
     let auth_status = auth.clone();
     let driver = Client
         .v1()
@@ -110,7 +110,11 @@ pub fn connect(
             async move |status: AuthStatusUpdate, _connection| {
                 let kind = AuthKind::from_wire(status.kind.as_deref());
                 log::debug!("fe-acp: Claude Code's auth status is {kind:?}");
-                *lock(&auth_status) = Some(kind);
+                let mut auth = lock(&auth_status);
+                auth.kind = Some(kind);
+                // A watcher whose receiver is gone stops watching.
+                auth.watchers
+                    .retain(|watcher| watcher.unbounded_send(kind).is_ok());
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -150,6 +154,15 @@ pub fn connect(
             future::select(close_rx, closed).await;
             Ok(())
         });
+    let ended = auth.clone();
+    let driver = async move {
+        let result = driver.await;
+        // The auth watchers' streams end with the connection.
+        let mut auth = lock(&ended);
+        auth.ended = true;
+        auth.watchers.clear();
+        result
+    };
 
     let client = AcpClient {
         connection: connection_rx.shared(),
@@ -168,6 +181,15 @@ pub fn connect(
 struct AuthStatusUpdate {
     #[serde(default)]
     kind: Option<String>,
+}
+
+/// The adapter's latest auth status, and who watches it.
+#[derive(Default)]
+struct Auth {
+    kind: Option<AuthKind>,
+    watchers: Vec<mpsc::UnboundedSender<AuthKind>>,
+    /// The connection ended: no update comes any more.
+    ended: bool,
 }
 
 /// How Claude Code is logged in, from the adapter's `_auth/status_update`.
@@ -209,7 +231,7 @@ pub struct AcpClient {
     connection: Shared<oneshot::Receiver<ConnectionTo<Agent>>>,
     pending: Pending,
     close: Arc<Mutex<Option<oneshot::Sender<()>>>>,
-    auth: Arc<Mutex<Option<AuthKind>>>,
+    auth: Arc<Mutex<Auth>>,
 }
 
 impl std::fmt::Debug for AcpClient {
@@ -284,7 +306,21 @@ impl AcpClient {
     /// one. [`AuthKind::None`] means Claude Code isn't logged in.
     #[must_use]
     pub fn auth_kind(&self) -> Option<AuthKind> {
-        *lock(&self.auth)
+        lock(&self.auth).kind
+    }
+
+    /// The `kind` of each `_auth/status_update` the adapter sends from now
+    /// on, as it arrives: the status changes after a session opened, when
+    /// Claude Code logs in or out. Read [`auth_kind`](Self::auth_kind) for
+    /// the one before. The stream ends with the connection.
+    #[must_use]
+    pub fn auth_updates(&self) -> mpsc::UnboundedReceiver<AuthKind> {
+        let (tx, rx) = mpsc::unbounded();
+        let mut auth = lock(&self.auth);
+        if !auth.ended {
+            auth.watchers.push(tx);
+        }
+        rx
     }
 
     /// Sends `session/prompt` and waits for the turn to end: the response's

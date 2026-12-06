@@ -17,6 +17,9 @@ fe-buffer.workspace = true
 fe-chat.workspace = true
 fe-chat-anthropic.workspace = true
 fe-chat-view.workspace = true
+# Claude Agent over ACP (src/acp_host.rs): the adapter, its sessions, the
+# security profile and the inherited-settings check.
+fe-acp.workspace = true
 fe-net.workspace = true
 fe-command.workspace = true
 fe-config.workspace = true
@@ -146,6 +149,10 @@ gpui_platform = { workspace = true, features = ["test-support"] }
 # The screenshots example's harness: settling, comparison and goldens.
 kiln-platform = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+# fe-acp's fake agent, which the Claude Agent host's tests include and run
+# as the adapter (src/acp_host_tests.rs).
+agent-client-protocol.workspace = true
+async-io.workspace = true
 # A remote window's tests serve their session in process (tests/remote_window.rs).
 tenmoku-server.workspace = true
 # The bundled fonts' glyph advances, to tell a bundled face from a fallback.

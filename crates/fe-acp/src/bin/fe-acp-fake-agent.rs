@@ -9,24 +9,27 @@
 //! - an error for `session/new` or `session/load` (`authRequired`, a
 //!   sandbox that can't run);
 //! - one [`Turn`] per prompt: updates to send, a permission request and the
-//!   option it expects back, waiting for a cancel, an error, a stop reason,
-//!   or exiting mid-turn;
+//!   option it expects back, a `SandboxNetworkAccess` request, a Bash call
+//!   (run as Claude Code runs it, in the session's `cwd`), waiting for a
+//!   cancel, an error, a stop reason, or exiting mid-turn;
 //! - lines to write to stderr, a child to start in its process group, and
 //!   whether it lingers after its stdin closes.
 //!
 //! It records what it received as JSON lines in the script's `record` file:
 //! `{"method", "params"}` for each request and notification,
-//! `"answer:<tool call>"` for each answer to a permission request, and
-//! `"started"` (its environment and arguments) and `"child"` (the child's
-//! pid) for the process tests.
+//! `"answer:<tool call>"` for each answer to a permission request,
+//! `"bash"` for each Bash call run (in the background or not, and where),
+//! and `"started"` (its environment and arguments) and `"child"` (the
+//! child's pid) for the process tests.
 //!
 //! In-process tests run [`serve`] over `Channel::duplex()` (they include
 //! this file as a module); process tests run the binary through
-//! `CARGO_BIN_EXE_fe-acp-fake-agent`.
+//! `CARGO_BIN_EXE_fe-acp-fake-agent`, or, in another crate that includes
+//! this file, their own test binary calling [`run`].
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -38,7 +41,7 @@ use fe_acp::schema::{
     LoadSessionResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
     PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionRequest,
     ResumeSessionRequest, ResumeSessionResponse, SessionNotification, SessionUpdate, StopReason,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use futures::channel::{mpsc, oneshot};
 use futures::{SinkExt as _, StreamExt as _};
@@ -66,6 +69,10 @@ pub(crate) struct Script {
     pub(crate) load_error: Option<ScriptError>,
     /// `session/load` waits until this file exists before it answers.
     pub(crate) load_gate: Option<PathBuf>,
+    /// `initialize` waits until this file exists before it answers.
+    pub(crate) initialize_gate: Option<PathBuf>,
+    /// `session/new` waits until this file exists before it answers.
+    pub(crate) new_gate: Option<PathBuf>,
     /// `(byte, count)`: written to stderr at start, first, with no newline.
     pub(crate) stderr_fill: Option<(u8, usize)>,
     /// Raw bytes written to stderr at start, after the fill.
@@ -90,6 +97,8 @@ impl Default for Script {
             new_error: None,
             load_error: None,
             load_gate: None,
+            initialize_gate: None,
+            new_gate: None,
             stderr_fill: None,
             stderr_bytes: Vec::new(),
             stderr: Vec::new(),
@@ -114,10 +123,24 @@ pub(crate) struct ScriptError {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Turn {
+    /// Sends `_auth/status_update` with this kind first: Claude Code logged
+    /// in or out mid-session.
+    pub(crate) auth_status: Option<String>,
     /// Agent message chunks to send.
     pub(crate) updates: Vec<String>,
-    /// Exits the process with this code, after the updates and a line on
-    /// stderr.
+    /// Asks permission for Claude Code's live sandbox network request to
+    /// this host (tool `SandboxNetworkAccess`, kind `Other`), as tool call
+    /// `network`, and records the answer.
+    pub(crate) network: Option<String>,
+    /// Asks permission for Claude Code's Edit of this path (relative to
+    /// the session's `cwd`, or absolute), as tool call `edit`, and records
+    /// the answer. Nothing is written.
+    pub(crate) edit: Option<String>,
+    /// A Bash call, tool call `bash`: asks permission for it and, allowed,
+    /// runs it.
+    pub(crate) bash: Option<Bash>,
+    /// Exits the process with this code, after the updates, the network
+    /// request, the edit and the Bash call, and a line on stderr.
     pub(crate) exit: Option<i32>,
     /// Fails the prompt with this.
     pub(crate) error: Option<ScriptError>,
@@ -141,6 +164,28 @@ pub(crate) struct Turn {
     /// The stop reason: `end_turn` (the default), `max_tokens`,
     /// `refusal`, `cancelled`.
     pub(crate) stop: Option<String>,
+}
+
+/// A Bash call, as Claude Code's Bash tool takes it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Bash {
+    /// The command, run with `sh -c` in the session's `cwd`.
+    pub(crate) command: String,
+    /// Asks to run it in the background. As Claude Code does, it runs in
+    /// the background only when `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` isn't
+    /// `1`: then the turn ends without waiting for it. Otherwise it runs in
+    /// the foreground, and the turn ends after it.
+    pub(crate) run_in_background: bool,
+}
+
+/// Waits until `gate`, if there is one, exists.
+async fn wait_for(gate: Option<&Path>) {
+    if let Some(gate) = gate {
+        while !gate.exists() {
+            async_io::Timer::after(std::time::Duration::from_millis(10)).await;
+        }
+    }
 }
 
 /// Appends what the fake received to the record file.
@@ -256,22 +301,140 @@ async fn ask(
             .kind(ToolKind::Execute)
             .raw_input(json!({ "command": tool })),
     );
+    ask_call(cx, recorder, session, call, expect).await;
+}
+
+/// Asks permission for `call` and records the answer under its id. Returns
+/// the option selected, if one was.
+async fn ask_call(
+    cx: &ConnectionTo<Client>,
+    recorder: &Recorder,
+    session: &str,
+    call: ToolCallUpdate,
+    expect: Option<&str>,
+) -> Option<String> {
+    let tool = call.tool_call_id.0.to_string();
     let request = RequestPermissionRequest::new(session.to_owned(), call, permission_options());
     match cx.send_request(request).block_task().await {
         Ok(response) => {
             let outcome = serde_json::to_value(&response.outcome).unwrap_or(Value::Null);
+            let selected = outcome
+                .get("optionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             if let Some(expect) = expect
-                && outcome.get("optionId").and_then(Value::as_str) != Some(expect)
+                && selected.as_deref() != Some(expect)
             {
                 recorder.push(&format!("unexpected:{tool}"), outcome.clone());
             }
             recorder.push(&format!("answer:{tool}"), outcome);
+            selected
         }
-        Err(err) => recorder.push(
-            &format!("answer:{tool}"),
-            json!({ "error": err.code.value() }),
-        ),
+        Err(err) => {
+            recorder.push(
+                &format!("answer:{tool}"),
+                json!({ "error": err.code.value() }),
+            );
+            None
+        }
     }
+}
+
+/// Claude Code's live sandbox network request for `host`.
+/// Sends `_auth/status_update` with `kind`, and the account details the
+/// client must never keep.
+fn send_auth_status(
+    cx: &ConnectionTo<Client>,
+    kind: &str,
+) -> Result<(), agent_client_protocol::Error> {
+    cx.send_notification(UntypedMessage::new(
+        "_auth/status_update",
+        json!({
+            "kind": kind,
+            "email": "someone@example.com",
+            "organization": "Example",
+        }),
+    )?)
+}
+
+async fn ask_network(cx: &ConnectionTo<Client>, recorder: &Recorder, session: &str, host: &str) {
+    let call = ToolCallUpdate::new(
+        "network",
+        ToolCallUpdateFields::new()
+            .title("SandboxNetworkAccess")
+            .kind(ToolKind::Other)
+            .raw_input(json!({ "host": host })),
+    );
+    ask_call(cx, recorder, session, call, None).await;
+}
+
+/// Plays a Bash call, tool call `bash`: its row, the permission request,
+/// and, allowed once, the command run in `cwd` (see [`Bash`]), then its row
+/// completed.
+async fn run_bash(
+    cx: &ConnectionTo<Client>,
+    recorder: &Recorder,
+    session: &str,
+    bash: &Bash,
+    cwd: Option<&Path>,
+) -> Result<(), Error> {
+    let input = json!({
+        "command": bash.command,
+        "run_in_background": bash.run_in_background,
+    });
+    cx.send_notification(SessionNotification::new(
+        session.to_owned(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("bash", "Bash")
+                .kind(ToolKind::Execute)
+                .raw_input(input.clone()),
+        ),
+    ))?;
+    let call = ToolCallUpdate::new(
+        "bash",
+        ToolCallUpdateFields::new()
+            .title("Bash")
+            .kind(ToolKind::Execute)
+            .raw_input(input),
+    );
+    let selected = ask_call(cx, recorder, session, call, None).await;
+    let status = if selected.as_deref() == Some("allow-once") {
+        let disabled = std::env::var("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").as_deref() == Ok("1");
+        let background = bash.run_in_background && !disabled;
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", &bash.command])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        recorder.push("bash", json!({ "background": background, "cwd": cwd }));
+        let mut child = command.spawn().expect("starting sh");
+        if background {
+            // Never waited for, as a background task outlives its turn.
+            std::mem::forget(child);
+        } else {
+            // Waited for on a thread, so the connection goes on meanwhile.
+            let (done, waited) = oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(child.wait());
+            });
+            let _ = waited.await;
+        }
+        ToolCallStatus::Completed
+    } else {
+        ToolCallStatus::Failed
+    };
+    cx.send_notification(SessionNotification::new(
+        session.to_owned(),
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "bash",
+            ToolCallUpdateFields::new().status(status),
+        )),
+    ))?;
+    Ok(())
 }
 
 fn stop_reason(stop: Option<&str>) -> StopReason {
@@ -316,6 +479,8 @@ pub(crate) async fn serve(
     let recorder = Recorder::open(script.record.as_ref());
     let script = Arc::new(script);
     let counters = Arc::new(Counters::default());
+    // The `cwd` of the last session opened or loaded: where Bash runs.
+    let cwd: Arc<Mutex<Option<PathBuf>>> = Arc::default();
 
     Agent
         .v1()
@@ -324,7 +489,7 @@ pub(crate) async fn serve(
             {
                 let recorder = recorder.clone();
                 let script = script.clone();
-                async move |request: InitializeRequest, responder, _cx| {
+                async move |request: InitializeRequest, responder, cx| {
                     recorder.record("initialize", &request);
                     let mut response = InitializeResponse::new(request.protocol_version)
                         .agent_capabilities(AgentCapabilities::new().load_session(true));
@@ -332,7 +497,11 @@ pub(crate) async fn serve(
                         response = response
                             .agent_info(Implementation::new("claude-agent-acp", version.clone()));
                     }
-                    responder.respond(response)
+                    let gate = script.initialize_gate.clone();
+                    cx.spawn(async move {
+                        wait_for(gate.as_deref()).await;
+                        responder.respond(response)
+                    })
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -341,22 +510,21 @@ pub(crate) async fn serve(
             {
                 let recorder = recorder.clone();
                 let script = script.clone();
+                let cwd = cwd.clone();
                 async move |request: NewSessionRequest, responder, cx| {
                     recorder.record("session/new", &request);
+                    *cwd.lock().unwrap() = Some(request.cwd.clone());
                     if let Some(kind) = &script.auth_status {
-                        cx.send_notification(UntypedMessage::new(
-                            "_auth/status_update",
-                            json!({
-                                "kind": kind,
-                                "email": "someone@example.com",
-                                "organization": "Example",
-                            }),
-                        )?)?;
+                        send_auth_status(&cx, kind)?;
                     }
                     if let Some(error) = &script.new_error {
                         return responder.respond_with_error(script_error(error));
                     }
-                    responder.respond(NewSessionResponse::new(SESSION))
+                    let gate = script.new_gate.clone();
+                    cx.spawn(async move {
+                        wait_for(gate.as_deref()).await;
+                        responder.respond(NewSessionResponse::new(SESSION))
+                    })
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -365,19 +533,17 @@ pub(crate) async fn serve(
             {
                 let recorder = recorder.clone();
                 let script = script.clone();
+                let cwd = cwd.clone();
                 async move |request: LoadSessionRequest, responder, cx| {
                     recorder.record("session/load", &request);
+                    *cwd.lock().unwrap() = Some(request.cwd.clone());
                     if let Some(error) = &script.load_error {
                         return responder.respond_with_error(script_error(error));
                     }
                     let gate = script.load_gate.clone();
                     let task_cx = cx.clone();
                     cx.spawn(async move {
-                        if let Some(gate) = gate {
-                            while !gate.exists() {
-                                async_io::Timer::after(std::time::Duration::from_millis(10)).await;
-                            }
-                        }
+                        wait_for(gate.as_deref()).await;
                         // A one-line replay, before the response.
                         task_cx.send_notification(SessionNotification::new(
                             request.session_id.clone(),
@@ -432,6 +598,7 @@ pub(crate) async fn serve(
                     let turn = script.turns.get(index).cloned().unwrap_or_default();
                     let session = request.session_id.0.to_string();
                     let seen = counters.cancels.get();
+                    let cwd = cwd.lock().unwrap().clone();
                     let recorder = recorder.clone();
                     let counters = counters.clone();
                     let task_cx = cx.clone();
@@ -440,6 +607,9 @@ pub(crate) async fn serve(
                         if turn.after_previous {
                             counters.answered.at_least(index).await;
                         }
+                        if let Some(kind) = &turn.auth_status {
+                            send_auth_status(&cx, kind)?;
+                        }
                         for text in &turn.updates {
                             cx.send_notification(SessionNotification::new(
                                 session.clone(),
@@ -447,6 +617,21 @@ pub(crate) async fn serve(
                                     ContentBlock::from(text.as_str()),
                                 )),
                             ))?;
+                        }
+                        if let Some(host) = &turn.network {
+                            ask_network(&cx, &recorder, &session, host).await;
+                        }
+                        if let Some(path) = &turn.edit {
+                            let call = ToolCallUpdate::new(
+                                "edit",
+                                ToolCallUpdateFields::new().title("Edit").kind(ToolKind::Edit).raw_input(
+                                    json!({ "file_path": path, "old_string": "a", "new_string": "b" }),
+                                ),
+                            );
+                            ask_call(&cx, &recorder, &session, call, None).await;
+                        }
+                        if let Some(bash) = &turn.bash {
+                            run_bash(&cx, &recorder, &session, bash, cwd.as_deref()).await?;
                         }
                         if let Some(code) = turn.exit {
                             eprintln!("fake agent: exiting mid-turn with {code}");
@@ -551,6 +736,13 @@ fn stdio() -> Lines<
 #[allow(dead_code)] // Tests include this file as a module, without `main`.
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    run(&args);
+}
+
+/// Plays the script `args` name (inline JSON, or a file's path) on this
+/// process's stdin and stdout, as the binary does, until the client's side
+/// closes, then lingers if the script says so.
+pub(crate) fn run(args: &[String]) {
     let script = args
         .iter()
         .find(|arg| !arg.starts_with("--"))
@@ -564,7 +756,7 @@ fn main() {
         })
         .unwrap_or_default();
     let recorder = Recorder::open(script.record.as_ref());
-    record_start(&recorder, &args);
+    record_start(&recorder, args);
     {
         let mut stderr = std::io::stderr().lock();
         if let Some((byte, count)) = script.stderr_fill {
