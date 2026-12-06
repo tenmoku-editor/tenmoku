@@ -359,3 +359,12 @@ character boundaries. Anything else fails the request.
 
 **Extensions: Install from File or Folder…** installs a `.zip`, a `.tar.gz` or
 a folder, checked and unpacked into the user extensions directory.
+
+Replacing an installed plugin this way forgets what it was granted, so the new
+one asks as a new plugin, unless its component is byte-identical to the
+installed one's. A registry-verified plugin replaced by one that isn't has its
+stored secrets deleted, even if the component is identical. Its data stays.
+
+Grants go by the plugin's id alone. Removing a plugin's folder by hand and
+putting another with that id there keeps its grants, secrets and data: use
+**Extensions: Uninstall Plugin** to remove them.

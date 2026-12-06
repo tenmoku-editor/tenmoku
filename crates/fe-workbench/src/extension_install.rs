@@ -31,7 +31,12 @@
 //!   asks first when that id is installed, in whatever directory, naming
 //!   both versions; replacing moves the old directories aside first and
 //!   back on a failure, and one that can't be moved back is kept, the error
-//!   saying where. A `<id>` directory holding something else refuses it. The extensions
+//!   saying where. Unless the new plugin's component is byte-identical to
+//!   the installed one's ([`Staged::replacement`]), the plugin's grants are
+//!   forgotten before the new one is placed, so it asks as a new plugin. A
+//!   registry-verified one replaced by one that isn't loses its secrets,
+//!   identical component or not ([`replace_plugin`]). Its data stays. A
+//!   `<id>` directory holding something else refuses it. The extensions
 //!   service's hot reload picks it up, and a plugin then waits for its grant
 //!   as any new plugin does.
 //!
@@ -57,8 +62,13 @@ use kiln::core::{
 };
 use kiln_l10n::tr;
 use kiln_plugin::manifest::{ExtensionOrigin, PluginManifest};
+use sha2::{Digest as _, Sha256};
 
-use crate::{Workbench, plugin_host::plugin_kind, plugin_manage::PREVIEW_SETTING};
+use crate::{
+    Workbench,
+    plugin_host::plugin_kind,
+    plugin_manage::{PREVIEW_SETTING, replace_plugin},
+};
 
 /// The most entries an archive or folder may have, folders included.
 pub(crate) const MAX_ENTRIES: usize = 10_000;
@@ -605,6 +615,36 @@ impl Staged {
         self.replaced.first().map(PathBuf::as_path)
     }
 
+    /// What replacing the installed extension does to its plugin's grants
+    /// and secrets. Reads both components: for a background thread.
+    pub(crate) fn replacement(&self) -> Replacement {
+        let Some(installed) = self.replaced.first() else {
+            return Replacement::default();
+        };
+        let (old, new) = (
+            PluginComponent::of(installed),
+            PluginComponent::of(&self.root),
+        );
+        if matches!((&old, &new), (PluginComponent::None, PluginComponent::None)) {
+            return Replacement::default();
+        }
+        let forgets = match (old, &new) {
+            (PluginComponent::Sha256(old), PluginComponent::Sha256(new)) => old != *new,
+            // Only one has a component, or one can't be read.
+            _ => true,
+        };
+        // Whatever the component: the new package isn't the verified one.
+        let loses_verification = !is_registry_installed(&self.root)
+            && self.replaced.iter().any(|dir| is_registry_installed(dir));
+        Replacement {
+            forgets,
+            asks_again: forgets && !matches!(new, PluginComponent::None),
+            unverified: loses_verification.then(|| {
+                installed_field(installed, "name").unwrap_or_else(|| self.installed.name.clone())
+            }),
+        }
+    }
+
     /// Moves it into place: each directory installed with its id is moved
     /// aside first, and back if a move fails, then removed with the staging
     /// directory.
@@ -662,6 +702,51 @@ impl Staged {
             )
             .into(),
         )
+    }
+}
+
+/// What replacing an installed extension does to its plugin's grants and
+/// secrets ([`Staged::replacement`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Replacement {
+    /// Its grant record is forgotten: the component differs.
+    pub(crate) forgets: bool,
+    /// The new one is a plugin, which so asks for its grant again.
+    pub(crate) asks_again: bool,
+    /// The installed plugin's name, if it was registry-verified and the new
+    /// one isn't, so its secrets are deleted, whether or not its grants are
+    /// forgotten.
+    pub(crate) unverified: Option<String>,
+}
+
+/// The plugin component of the extension in a directory.
+enum PluginComponent {
+    /// It contributes no plugin.
+    None,
+    Sha256([u8; 32]),
+    /// Its manifest or component can't be read.
+    Unreadable,
+}
+
+impl PluginComponent {
+    fn of(dir: &Path) -> Self {
+        let (Some(manifest), _) = load_manifest(dir, &check_api(Vec::new())) else {
+            return Self::Unreadable;
+        };
+        let plugin = match PluginManifest::from_extension(&manifest, ExtensionOrigin::User) {
+            Ok(Some(plugin)) => plugin,
+            Ok(None) => return Self::None,
+            Err(_) => return Self::Unreadable,
+        };
+        let mut bytes = Vec::new();
+        let read = fs::File::open(&plugin.wasm)
+            .and_then(|file| file.take(MAX_UNPACKED + 1).read_to_end(&mut bytes));
+        match read {
+            Ok(_) if bytes.len() as u64 <= MAX_UNPACKED => {
+                Self::Sha256(Sha256::digest(&bytes).into())
+            }
+            _ => Self::Unreadable,
+        }
     }
 }
 
@@ -1291,10 +1376,14 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// The `version` the manifest in `dir` names, else "unknown".
 fn installed_version(dir: &Path) -> String {
-    let text = fs::read_to_string(dir.join(MANIFEST_FILE)).unwrap_or_default();
-    (text.parse::<toml::Table>().ok())
-        .and_then(|table| table.get("version")?.as_str().map(str::to_owned))
-        .unwrap_or_else(|| unknown_version().into())
+    installed_field(dir, "version").unwrap_or_else(|| unknown_version().into())
+}
+
+/// The string `key` of the manifest in `dir`, if it has it.
+fn installed_field(dir: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(dir.join(MANIFEST_FILE)).ok()?;
+    let table = text.parse::<toml::Table>().ok()?;
+    table.get(key)?.as_str().map(str::to_owned)
 }
 
 /// What an installed version unnamed by its manifest is shown as.
@@ -1386,7 +1475,7 @@ pub(crate) fn version_text((major, minor, patch): Version) -> String {
 }
 
 /// The replace prompt's question and detail.
-pub(crate) fn replace_prompt_text(staged: &Staged) -> (String, String) {
+pub(crate) fn replace_prompt_text(staged: &Staged, replacement: &Replacement) -> (String, String) {
     let installed = staged.installed();
     let unknown = unknown_version();
     let old = staged.replaces().unwrap_or(&unknown);
@@ -1403,17 +1492,33 @@ pub(crate) fn replace_prompt_text(staged: &Staged) -> (String, String) {
         old = old,
         dir = (staged.replaced_dir().unwrap_or(&installed.dir).display()).to_string()
     );
-    (question.into(), detail.into())
+    let mut lines = vec![detail.to_string()];
+    if let Some(name) = &replacement.unverified {
+        let line = tr!(
+            "workbench-extensions-install-replace-unverified",
+            name = name.as_str()
+        );
+        lines.push(line.into());
+    }
+    if replacement.asks_again {
+        lines.push(tr!("workbench-extensions-install-replace-asks-again").into());
+    }
+    (question.into(), lines.join("\n"))
 }
 
-/// The success toast's message and detail.
-pub(crate) fn installed_text(installed: &Installed, preview: bool) -> (String, Option<String>) {
+/// The success toast's message and detail. A plugin that `kept_grants`,
+/// replaced by an identical one, isn't said to ask.
+pub(crate) fn installed_text(
+    installed: &Installed,
+    preview: bool,
+    kept_grants: bool,
+) -> (String, Option<String>) {
     let message = tr!(
         "workbench-extensions-install-installed",
         name = installed.name.as_str(),
         version = version_text(installed.version)
     );
-    let detail = installed.plugin.then(|| {
+    let detail = (installed.plugin && !(preview && kept_grants)).then(|| {
         if preview {
             tr!("workbench-extensions-install-plugin-asks").into()
         } else {
@@ -1524,9 +1629,9 @@ impl Workbench {
                 cx.default_global::<Installs>().busy = false;
                 match outcome {
                     None => {}
-                    Some((_, Ok(installed))) => {
+                    Some((_, Ok((installed, kept_grants)))) => {
                         let preview = crate::plugin_host::preview_on(cx);
-                        let (message, detail) = installed_text(&installed, preview);
+                        let (message, detail) = installed_text(&installed, preview, kept_grants);
                         Workbench::notify(cx, log::Level::Info, message, detail);
                     }
                     Some((source, Err(error))) => {
@@ -1593,7 +1698,7 @@ impl Workbench {
                     None => {}
                     Some((_, Ok(installed))) => {
                         let preview = crate::plugin_host::preview_on(cx);
-                        let (message, detail) = installed_text(&installed, preview);
+                        let (message, detail) = installed_text(&installed, preview, false);
                         Workbench::notify(cx, log::Level::Info, message, detail);
                     }
                     Some((name, Err(error))) => {
@@ -1662,15 +1767,18 @@ async fn registry_install_asking(
 }
 
 /// Stages `source`, asks in `workbench`'s window whether to replace the
-/// extension installed with its id if there is one, and places it: how
-/// that went, or `None` if the user cancelled.
+/// extension installed with its id if there is one, and places it,
+/// forgetting a replaced plugin's grants unless it's identical, and its
+/// secrets if it loses the registry's verification: how that
+/// went, with whether an identical one kept them, or `None` if the user
+/// cancelled.
 async fn install_asking(
     source: &Path,
     extensions_dir: PathBuf,
     api: ExtensionApi,
     workbench: WeakEntity<Workbench>,
     cx: &mut AsyncWindowContext,
-) -> Option<Result<Installed, InstallError>> {
+) -> Option<Result<(Installed, bool), InstallError>> {
     let source = source.to_owned();
     let staged = cx.background_spawn(async move { stage(&source, &extensions_dir, &api) });
     let staged = match staged.await {
@@ -1678,7 +1786,8 @@ async fn install_asking(
         Err(error) => return Some(Err(error)),
     };
     if staged.replaces().is_some() {
-        let (question, detail) = replace_prompt_text(&staged);
+        let (staged, replacement) = assessed(staged, cx).await;
+        let (question, detail) = replace_prompt_text(&staged, &replacement);
         let answer = workbench.update_in(cx, |_, window, cx| {
             let buttons = replace_buttons();
             window.prompt(
@@ -1698,8 +1807,31 @@ async fn install_asking(
             cx.background_spawn(async move { drop(staged) }).await;
             return None;
         }
+        // Read again: what's installed may have changed under the prompt.
+        let (staged, replacement) = assessed(staged, cx).await;
+        let forgets = replacement.forgets;
+        let delete_secrets = replacement.unverified.is_some();
+        if forgets || delete_secrets {
+            let id = staged.installed().id.clone();
+            let replacing = AsyncApp::update(cx, |cx| {
+                replace_plugin(&id, forgets, delete_secrets, move || staged.place(), cx)
+            });
+            return Some(replacing.await.map(|installed| (installed, !forgets)));
+        }
+        let placed = cx.background_spawn(async move { staged.place() }).await;
+        return Some(placed.map(|installed| (installed, true)));
     }
-    Some(cx.background_spawn(async move { staged.place() }).await)
+    let placed = cx.background_spawn(async move { staged.place() }).await;
+    Some(placed.map(|installed| (installed, false)))
+}
+
+/// `staged` with what replacing does, read off the main thread.
+async fn assessed(staged: Staged, cx: &mut AsyncWindowContext) -> (Staged, Replacement) {
+    cx.background_spawn(async move {
+        let replacement = staged.replacement();
+        (staged, replacement)
+    })
+    .await
 }
 
 /// What an install says when there's no extensions directory: its message

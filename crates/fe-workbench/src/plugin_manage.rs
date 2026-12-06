@@ -25,11 +25,17 @@
 //!   grants and all, and is as it was before, running again if it ran; the
 //!   toast says why. Only one revoke or uninstall of a plugin runs at once.
 //!
+//! - **Replace.** Install from File or Folder replacing a plugin with a
+//!   different component, or a registry-verified one with one that isn't,
+//!   holds it likewise and removes its grant record, its secrets or both
+//!   before the new one is placed ([`replace_plugin`]).
+//!
 //! The grant records and the secrets' index are in the state directory, as
 //! the plugin host keeps them; the secrets in the platform's keychain,
 //! opened only when a plugin has secrets to delete.
 
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -39,8 +45,9 @@ use fe_command::capability::Grants;
 use fe_registry::plugins::PluginEntry;
 use futures::channel::oneshot;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Global, IntoElement as _, ParentElement as _,
-    PromptLevel, SharedString, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, EntityId, Global, IntoElement as _,
+    ParentElement as _, PromptLevel, SharedString, Styled as _, Subscription, Task, Window, div,
+    px,
 };
 use kiln::core::{
     extension::{MANIFEST_FILE, Manifest},
@@ -55,6 +62,8 @@ use kiln_plugin::{
     secrets::PluginSecrets,
     warnings::{describe, is_full_access},
 };
+
+use kiln_shell::ModalEvent;
 
 use crate::{
     GRANTS_FILE, InstallError, PluginInfo, PluginState, SECRETS_INDEX_FILE, Workbench,
@@ -364,6 +373,56 @@ pub(crate) fn revoke(id: &str, name: &str, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Replaces the installed plugin `id` through `place`, which puts a
+/// different package in its place: holds it and, once nothing of it runs or
+/// is being recorded, off the main thread deletes its secrets if
+/// `delete_secrets`, forgets its grant record if `forget_grants` and only
+/// then calls `place`. It's then decided again, so with its record
+/// forgotten what's there asks as a new plugin. If what's to be removed
+/// can't be, nothing is placed. With no state
+/// directory nothing was ever recorded.
+pub(crate) fn replace_plugin<T: Send + 'static>(
+    id: &str,
+    forget_grants: bool,
+    delete_secrets: bool,
+    place: impl FnOnce() -> Result<T, InstallError> + Send + 'static,
+    cx: &mut App,
+) -> Task<Result<T, InstallError>> {
+    let stores = stores(cx);
+    let (Some(grants), Some(secrets)) = (stores.grants(), stores.secrets(id)) else {
+        return cx.background_spawn(async move { place() });
+    };
+    let Some(token) = hold_plugin(id, cx) else {
+        return Task::ready(Err(InstallError::Refused(busy())));
+    };
+    let (settled, following) = settled(id, cx);
+    let id = id.to_owned();
+    cx.spawn(async move |cx| {
+        settled.await.ok();
+        drop(following);
+        let forgetting = id.clone();
+        let placed = cx
+            .background_spawn(async move {
+                if delete_secrets {
+                    secrets.delete_all().map_err(|error| {
+                        let error = error_text(&error);
+                        let reason = tr!("workbench-extensions-plugin-secrets-kept", error = error);
+                        InstallError::Io(reason.into())
+                    })?;
+                }
+                if forget_grants {
+                    (grants.forget(&forgetting))
+                        .map_err(|error| InstallError::Io(error.to_string()))?;
+                }
+                place()
+            })
+            .await;
+        // Decided again, placed or not: its record may be gone.
+        cx.update(|cx| release_plugin(&id, token, Release::Restored, cx));
+        placed
+    })
 }
 
 /// Deletes plugin `name`'s (`id`) stored data, off the main thread, under the lock of its data
@@ -709,50 +768,89 @@ impl PickerDelegate for RegistryPicker {
     fn dismissed(&mut self, _: &mut Window, _: &mut Context<Picker<Self>>) {}
 }
 
+/// Each workbench's listing of the registry's plugins under way, by its id.
+/// Removing one cancels it.
+#[derive(Default)]
+struct Listings(HashMap<EntityId, Listing>);
+
+impl Global for Listings {}
+
+struct Listing {
+    task: Task<()>,
+    /// Cancels it once a modal shows or goes.
+    _modals: Subscription,
+}
+
 impl Workbench {
     /// Lists the plugins of the verified cached index in a picker, and
     /// installs the one picked. Without a verified index, or with a failed
     /// read of it, says so in a toast and offers nothing; so for an index
-    /// that lists nothing this app can run.
+    /// that lists nothing this app can run. Asked again, or once a modal
+    /// shows or is dismissed meanwhile, the listing under way is dropped.
     pub(crate) fn pick_registry_plugin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(registry) = cx.try_global::<PluginRegistry>().cloned() else {
             let detail = InstallError::registry_no_index().to_string();
             let message = tr!("workbench-extensions-registry-list-failed").to_string();
             return Workbench::notify(cx, log::Level::Error, message, Some(detail));
         };
+        let id = cx.entity_id();
+        let modals = self.shell().read(cx).modals().clone();
+        let modals = cx.subscribe(&modals, move |_, _, _: &ModalEvent, cx| {
+            cx.default_global::<Listings>().0.remove(&id);
+        });
         let listing = (registry.plugins)(cx);
-        cx.spawn_in(window, async move |workbench, cx| {
+        let task = cx.spawn_in(window, async move |workbench, cx| {
             let listed = listing.await;
             workbench
-                .update_in(cx, |workbench, window, cx| match listed {
-                    Err(error) => {
-                        let message = tr!("workbench-extensions-registry-list-failed").to_string();
-                        Workbench::notify(cx, log::Level::Error, message, Some(error.to_string()));
+                .update_in(cx, |workbench, window, cx| {
+                    // Done: showing the picker mustn't cancel this.
+                    if let Some(listing) = cx.default_global::<Listings>().0.remove(&id) {
+                        listing.task.detach();
                     }
-                    Ok(entries) if entries.is_empty() => {
-                        let message = tr!("workbench-extensions-registry-none-listed").to_string();
-                        Workbench::notify(cx, log::Level::Info, message, None);
-                    }
-                    Ok(entries) => {
-                        let delegate = RegistryPicker::new(cx.weak_entity(), entries);
-                        workbench.dismiss_palette(window, cx);
-                        let picker = cx.new(|cx| {
-                            Picker::new(
-                                delegate,
-                                kiln_l10n::text!("workbench-extensions-registry-pick-placeholder"),
-                                fe_ui::ui_theme(cx),
-                                cx,
-                            )
-                        });
-                        picker.update(cx, |picker, cx| picker.show(window, cx));
-                        (workbench.shell().clone()).update(cx, |shell, cx| {
-                            shell.show_modal(REGISTRY_PICKER, picker, window, cx)
-                        });
-                    }
+                    workbench.show_listing(listed, window, cx);
                 })
                 .ok();
-        })
-        .detach();
+        });
+        let listing = Listing {
+            task,
+            _modals: modals,
+        };
+        cx.default_global::<Listings>().0.insert(id, listing);
+    }
+
+    /// Shows the picker of what the registry `listed`, or a toast of why not.
+    fn show_listing(
+        &mut self,
+        listed: Result<Vec<PluginEntry>, InstallError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match listed {
+            Err(error) => {
+                let message = tr!("workbench-extensions-registry-list-failed").to_string();
+                Workbench::notify(cx, log::Level::Error, message, Some(error.to_string()));
+            }
+            Ok(entries) if entries.is_empty() => {
+                let message = tr!("workbench-extensions-registry-none-listed").to_string();
+                Workbench::notify(cx, log::Level::Info, message, None);
+            }
+            Ok(entries) => {
+                let delegate = RegistryPicker::new(cx.weak_entity(), entries);
+                self.dismiss_palette(window, cx);
+                let picker = cx.new(|cx| {
+                    Picker::new(
+                        delegate,
+                        kiln_l10n::text!("workbench-extensions-registry-pick-placeholder"),
+                        fe_ui::ui_theme(cx),
+                        cx,
+                    )
+                });
+                picker.update(cx, |picker, cx| picker.show(window, cx));
+                (self.shell().clone()).update(cx, |shell, cx| {
+                    shell.show_modal(REGISTRY_PICKER, picker, window, cx)
+                });
+            }
+        }
     }
 }
 
