@@ -537,11 +537,16 @@ fn run_below_queues_cells_in_order_and_shows_states(cx: &mut TestAppContext) {
 
     // The failing cell run again while it runs: its first run's failure
     // still stops its batch.
+    // The cell holds its running state while hold.txt exists, so the test
+    // never races a transient state: it lets go once it has seen it.
+    let hold = root.join("hold.txt");
+    fs::write(&hold, "").unwrap();
     dispatch("notebook.run_below", Some(5), cx);
     until(cx, "the failing cell running", |cx| {
         state(&editor, 5, cx).as_deref() == Some("Running…")
     });
     dispatch("notebook.run_cell", Some(5), cx);
+    fs::remove_file(&hold).unwrap();
     let status = |cx: &mut VisualTestContext| kernel_status(&workbench, cx);
     until(cx, "both runs done", |cx| {
         status(cx).as_deref() == Some("Kernel: idle")
@@ -551,6 +556,7 @@ fn run_below_queues_cells_in_order_and_shows_states(cx: &mut TestAppContext) {
     assert_eq!(state(&editor, 10, cx), None);
 
     // Its marker deleted while it runs: the same.
+    fs::write(&hold, "").unwrap();
     dispatch("notebook.run_below", Some(5), cx);
     until(cx, "the failing cell running again", |cx| {
         state(&editor, 5, cx).as_deref() == Some("Running…")
@@ -563,6 +569,7 @@ fn run_below_queues_cells_in_order_and_shows_states(cx: &mut TestAppContext) {
         editor.edit_and_reveal(|_| vec![(marker, String::new())], cx);
     });
     settle(cx);
+    fs::remove_file(&hold).unwrap();
     until(cx, "the deleted cell's run done", |cx| {
         status(cx).as_deref() == Some("Kernel: idle")
     });
@@ -573,7 +580,7 @@ fn run_below_queues_cells_in_order_and_shows_states(cx: &mut TestAppContext) {
 }
 
 const BATCHES: &str = "# %%\nhits = globals().get('hits', 0) + 1\nprint(hits)\n\n\n\
-# %%\nimport time\ntime.sleep(0.3)\nraise ValueError('stop')\n\n\
+# %%\nimport os, time; end = time.time() + 60\nwhile os.path.exists('hold.txt') and time.time() < end: time.sleep(0.02)\nraise ValueError('stop')\n\n\
 # %%\nopen('ran.txt', 'w').write('ran')\n\n\
 # %%\nprint('other')\n";
 
@@ -1076,6 +1083,8 @@ fn revoking_trust_stops_the_kernel(cx: &mut TestAppContext) {
     decide(&root, false, cx);
     assert_eq!(cx.update(|_, cx| notebook::kernel_pid(&editor, cx)), None);
     assert!(!cx.update(|_, cx| notebook::any_kernel(cx)));
+    // Let a kernel left running finish, so a queued cell could still run.
+    fs::write(root.join("release"), "").unwrap();
     // Long enough for a cell wrongly let through to have written.
     thread::sleep(Duration::from_millis(800));
     draw(cx);
@@ -1146,6 +1155,9 @@ fn revoking_trust_stops_the_kernel(cx: &mut TestAppContext) {
     });
     decide(&real, false, cx);
     assert_eq!(cx.update(|_, cx| notebook::kernel_pid(&via, cx)), None);
+    // Release it wherever it runs, so the queued cell could still run.
+    fs::write(root.join("release"), "").unwrap();
+    fs::write(real.join("release"), "").unwrap();
     thread::sleep(Duration::from_millis(800));
     draw(cx);
     assert!(!root.join("after.txt").exists());
