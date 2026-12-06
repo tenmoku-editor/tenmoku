@@ -221,6 +221,18 @@ struct Debuggers(HashMap<EntityId, Entity<Debugger>>);
 
 impl Global for Debuggers {}
 
+/// The holds the next starts' adapter resolutions wait on before their
+/// session starts, one each, in turn: for tests of a start that's pending.
+/// Each is sent on once its start has reached it.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct AdapterHolds(
+    pub(crate) std::collections::VecDeque<(async_channel::Receiver<()>, async_channel::Sender<()>)>,
+);
+
+#[cfg(test)]
+impl gpui::Global for AdapterHolds {}
+
 /// The debugger of `workbench`'s window.
 pub fn debugger_of(workbench: &Entity<Workbench>, cx: &App) -> Option<Entity<Debugger>> {
     let debuggers = cx.try_global::<Debuggers>()?;
@@ -1378,26 +1390,36 @@ impl Workbench {
     /// Starts `config`, one of the root's, whose pre-launch task is one of
     /// `tasks`: only in a trusted folder, and only if it can start. Stops
     /// the session there is first. The arguments `debug.start_with_args`
-    /// asked for, if it did, go after the configuration's.
+    /// asked for, if it did, go after the configuration's. The debugger's
+    /// start number, if it began one.
     pub(crate) fn start_debug_configuration(
         &mut self,
         config: LaunchConfig,
         tasks: Vec<ProjectTask>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(debugger) = self.debugger(cx) else {
-            return;
-        };
+    ) -> Option<u64> {
+        let debugger = self.debugger(cx)?;
         let args = debugger.update(cx, |debugger, _| debugger.pending_args.take());
         if !self.root_trusted() {
-            return toast::show(cx, untrusted_toast());
+            toast::show(cx, untrusted_toast());
+            return None;
         }
         let args = args.unwrap_or_default();
         let id = debugger.update(cx, |debugger, cx| {
             debugger.begin_start(&config.name, args.clone(), cx)
         });
         self.start_config(id, config, args, tasks, window, cx);
+        Some(id)
+    }
+
+    /// Gives up the debugger's start `id`, if it's still the one under way:
+    /// a start that has begun but not launched (its adapter resolving)
+    /// launches nothing after.
+    pub(crate) fn give_up_debug_start(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(debugger) = self.debugger(cx) {
+            debugger.update(cx, |debugger, cx| debugger.give_up(id, cx));
+        }
     }
 
     /// Start `id` of `config`, as read, with the extra arguments `args`
@@ -1679,8 +1701,17 @@ impl Workbench {
             Request::Attach(Some(Pid::Id(pid))) => Some(pid),
             Request::Attach(_) | Request::Launch => None,
         };
+        #[cfg(test)]
+        let hold = (cx.has_global::<AdapterHolds>())
+            .then(|| cx.global_mut::<AdapterHolds>().0.pop_front())
+            .flatten();
         let work = cx.spawn(async move |workbench, cx| {
             let options = resolving.await;
+            #[cfg(test)]
+            if let Some((hold, reached)) = hold {
+                reached.try_send(()).ok();
+                hold.recv().await.ok();
+            }
             let resolved = Resolved {
                 id,
                 name: config.name,

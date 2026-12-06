@@ -27,8 +27,9 @@ use serde_json::{Value, json};
 
 use crate::{
     Launch, TerminalPanel, Workbench,
-    debug_session::{DebugHost, debugger_of, set_debug_host},
+    debug_session::{AdapterHolds, DebugHost, debugger_of, set_debug_host},
     debug_test::{build_argv, go_needs_delve},
+    lane_record::lane_record_tests::set_root,
     task_commands::TestFiles,
     task_defs::ProjectFiles,
     task_run::FakeTaskOutput,
@@ -794,4 +795,194 @@ fn a_session_started_during_a_test_build_is_not_replaced(cx: &mut TestAppContext
         debugger.configuration().map(str::to_owned)
     });
     assert_eq!(configuration.as_deref(), Some("main"));
+}
+
+const PACKAGE: &str = "[package]\nname = \"p\"\nversion = \"0.1.0\"\n";
+
+/// A resolution gate already open, for a debug test that isn't to wait.
+fn open_gate() -> async_channel::Receiver<()> {
+    let (open, gate) = async_channel::bounded::<()>(1);
+    open.try_send(()).unwrap();
+    gate
+}
+
+/// The first adapter resolution held: its release, and what says its start
+/// has reached the hold.
+fn hold_adapter(
+    project: &mut Project<'_>,
+) -> (async_channel::Sender<()>, async_channel::Receiver<()>) {
+    let (release, hold) = async_channel::bounded::<()>(1);
+    let (reached, reaching) = async_channel::bounded::<()>(1);
+    project
+        .cx
+        .update(|_, cx| cx.set_global(AdapterHolds([(hold, reached)].into_iter().collect())));
+    (release, reaching)
+}
+
+/// A trusted second root.
+fn other_root(project: &mut Project<'_>) -> tempfile::TempDir {
+    let other = tempfile::tempdir().unwrap();
+    let path = dunce::canonicalize(other.path()).unwrap();
+    let root = project.root.clone();
+    project.cx.update(|_, cx| {
+        kiln_shell::trust::decide(&path, true, cx);
+        kiln_shell::trust::decide(&root, true, cx);
+    });
+    other
+}
+
+/// T1856 F2: a pytest debug test whose adapter resolution is pending when
+/// a newer one is invoked launches nothing.
+#[gpui::test]
+fn an_older_pytest_start_pending_on_its_adapter_never_launches(cx: &mut TestAppContext) {
+    let tests = "def test_adds():\n    assert 1 + 2 == 3\n";
+    let mut project = project(
+        cx,
+        &[("tests/test_math.py", tests)],
+        Some("tests/test_math.py"),
+    );
+    let (release, reaching) = hold_adapter(&mut project);
+    let (second, second_gate) = async_channel::bounded::<()>(1);
+    project.cx.update(|_, cx| {
+        cx.set_global(ResolveGates(
+            [open_gate(), second_gate].into_iter().collect(),
+        ))
+    });
+    project.caret_at("assert 1");
+    project.run("debug.test_at_cursor");
+    project.until("the older's adapter hold", |_| !reaching.is_empty());
+    project.run("debug.test_at_cursor");
+    // The older's adapter resolves while the newer's test still resolves.
+    // Given up with its start, the hold may be gone already.
+    release.try_send(()).ok();
+    for _ in 0..10 {
+        project.draw();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(project.launcher.launched().len(), 0, "the older launched");
+    second.try_send(()).unwrap();
+    let (_, fake) = project.fake(0);
+    project.launch_arguments(&fake);
+    assert_eq!(project.launcher.launched().len(), 1);
+}
+
+/// T1856 F2: the same for Cargo, whose older debug test's build has ended.
+#[gpui::test]
+fn an_older_cargo_start_pending_on_its_adapter_never_launches(cx: &mut TestAppContext) {
+    let mut project = project(
+        cx,
+        &[("Cargo.toml", PACKAGE), ("src/lib.rs", LIB)],
+        Some("src/lib.rs"),
+    );
+    let (release, reaching) = hold_adapter(&mut project);
+    let (second, second_gate) = async_channel::bounded::<()>(1);
+    project.cx.update(|_, cx| {
+        cx.set_global(ResolveGates(
+            [open_gate(), second_gate].into_iter().collect(),
+        ))
+    });
+    project.caret_at("assert_eq!");
+    project.run("debug.test_at_cursor");
+    project.until("the build", |project| project.started().len() == 1);
+    let executable = project.root.join("target/debug/deps/p-0123abcd");
+    let output = cargo_output("p", &project.root.join("Cargo.toml"), &executable);
+    project.exit_active(output, 0);
+    // The older's start is pending on its adapter; a newer is invoked.
+    project.until("the older's adapter hold", |_| !reaching.is_empty());
+    project.run("debug.test_at_cursor");
+    // Given up with its start, the hold may be gone already.
+    release.try_send(()).ok();
+    for _ in 0..10 {
+        project.draw();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(project.launcher.launched().len(), 0, "the older launched");
+    second.try_send(()).unwrap();
+    project.until("the newer's build", |project| project.started().len() == 2);
+    let output = cargo_output("p", &project.root.join("Cargo.toml"), &executable);
+    project.exit_active(output, 0);
+    let (_, fake) = project.fake(0);
+    project.launch_arguments(&fake);
+    assert_eq!(project.launcher.launched().len(), 1);
+}
+
+/// T1856 F4: a root left and returned to while a debug test resolves is a
+/// new root: the test launches nothing.
+#[gpui::test]
+fn a_root_left_and_returned_to_during_resolution_launches_nothing(cx: &mut TestAppContext) {
+    let tests = "def test_adds():\n    assert 1 + 2 == 3\n";
+    let mut project = project(
+        cx,
+        &[("tests/test_math.py", tests)],
+        Some("tests/test_math.py"),
+    );
+    let other = other_root(&mut project);
+    let (release, gate) = async_channel::bounded::<()>(1);
+    project
+        .cx
+        .update(|_, cx| cx.set_global(ResolveGates([gate].into_iter().collect())));
+    project.caret_at("assert 1");
+    project.run("debug.test_at_cursor");
+    let (a, b) = (project.root.clone(), other.path().to_owned());
+    let workbench = project.workbench.clone();
+    set_root(&workbench, &b, project.cx);
+    set_root(&workbench, &a, project.cx);
+    project.draw();
+    // The folder is trusted again, as the user would have it: only the
+    // generation is left to stop the old request.
+    workbench.update(project.cx, |workbench, cx| {
+        workbench.set_root_trust(true, cx)
+    });
+    release.try_send(()).unwrap();
+    for _ in 0..10 {
+        project.draw();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(project.consumed(), [], "resolved for a gone root");
+    assert_eq!(project.launcher.launched().len(), 0);
+}
+
+/// T1856 F4: and while its Cargo build runs.
+#[gpui::test]
+fn a_root_left_and_returned_to_during_a_build_launches_nothing(cx: &mut TestAppContext) {
+    let mut project = project(
+        cx,
+        &[("Cargo.toml", PACKAGE), ("src/lib.rs", LIB)],
+        Some("src/lib.rs"),
+    );
+    let other = other_root(&mut project);
+    project.caret_at("assert_eq!");
+    project.run("debug.test_at_cursor");
+    project.until("the build", |project| project.started().len() == 1);
+    let terminal = project.terminal();
+    let build = terminal
+        .read_with(project.cx, |terminal, _| terminal.view().cloned())
+        .expect("the build's tab");
+    let (a, b) = (project.root.clone(), other.path().to_owned());
+    let workbench = project.workbench.clone();
+    set_root(&workbench, &b, project.cx);
+    set_root(&workbench, &a, project.cx);
+    project.draw();
+    // The folder is trusted again, as the user would have it: only the
+    // generation is left to stop the old request.
+    workbench.update(project.cx, |workbench, cx| {
+        workbench.set_root_trust(true, cx)
+    });
+    let executable = a.join("target/debug/deps/p-0123abcd");
+    let output = cargo_output("p", &a.join("Cargo.toml"), &executable);
+    project
+        .cx
+        .update(|_, cx| cx.set_global(FakeTaskOutput(output)));
+    build.update(project.cx, |_, cx| {
+        cx.emit(TerminalViewEvent::Exited(Some(0)))
+    });
+    for _ in 0..10 {
+        project.draw();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        project.launcher.launched().len(),
+        0,
+        "the old build launched"
+    );
 }

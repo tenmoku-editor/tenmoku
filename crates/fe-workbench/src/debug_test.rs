@@ -41,7 +41,7 @@ use kiln_l10n::{tr, verbatim};
 use serde_json::{Map, Value};
 
 use crate::{
-    Workbench,
+    RootChanged, RootClosed, Workbench,
     debug_session::{DebuggerEvent, launch::is_artifact_message},
     launch_defs::{AdapterRef, Cwd, LaunchConfig, Program, Request, Source as ConfigSource},
     task_commands::project_files,
@@ -76,6 +76,11 @@ struct DebugTests(HashMap<EntityId, Generation>);
 
 struct Generation {
     current: u64,
+    /// The debugger's start of the newest debug test that began one, which
+    /// a newer debug test gives up if its launch is still pending.
+    started: Option<u64>,
+    /// To the workbench's root, which a change or close moves `current` on.
+    _root: Vec<Subscription>,
     /// To the window's debugger, for its starts.
     _starts: Option<Subscription>,
 }
@@ -337,16 +342,54 @@ impl Workbench {
                 })
             }),
         };
+        let roots = match cx
+            .try_global::<DebugTests>()
+            .and_then(|tests| tests.0.get(&key))
+        {
+            Some(generation) if !generation._root.is_empty() => Vec::new(),
+            _ => {
+                let bump = |_: &mut Self, cx: &mut Context<Self>| {
+                    let key = cx.entity_id();
+                    if let Some(generation) = cx.default_global::<DebugTests>().0.get_mut(&key) {
+                        generation.current += 1;
+                    }
+                };
+                vec![
+                    cx.subscribe_self(move |workbench, _: &RootChanged, cx| bump(workbench, cx)),
+                    cx.subscribe_self(move |workbench, _: &RootClosed, cx| bump(workbench, cx)),
+                ]
+            }
+        };
         let tests = cx.default_global::<DebugTests>();
         let generation = tests.0.entry(key).or_insert(Generation {
             current: 0,
+            started: None,
+            _root: Vec::new(),
             _starts: None,
         });
         generation.current += 1;
+        generation._root.extend(roots);
         if starts.is_some() {
             generation._starts = starts;
         }
-        generation.current
+        let (generation, started) = (generation.current, generation.started.take());
+        // The older's launch, begun but not made, goes with it.
+        if let Some(started) = started {
+            self.give_up_debug_start(started, cx);
+        }
+        generation
+    }
+
+    /// Notes `started`, the debugger's start of the debug test of
+    /// `generation`, for a newer debug test to give up. A start that
+    /// isn't the newest's isn't kept.
+    fn note_start(&self, generation: u64, started: Option<u64>, cx: &mut Context<Self>) {
+        let key = cx.entity_id();
+        if let Some(current) = cx.default_global::<DebugTests>().0.get_mut(&key)
+            && current.current == generation
+        {
+            current.started = started;
+        }
     }
 
     /// Whether the debug test of `generation` is still the one to launch.
@@ -434,7 +477,8 @@ impl Workbench {
             TestFramework::GoTest { .. } => toast::show(cx, Toast::info(go_needs_delve())),
             TestFramework::Pytest { node_id } => {
                 let config = pytest_config(&test, &node_id);
-                self.start_debug_configuration(config, Vec::new(), window, cx);
+                let started = self.start_debug_configuration(config, Vec::new(), window, cx);
+                self.note_start(generation, started, cx);
             }
             TestFramework::Cargo {
                 target: None, name, ..
@@ -517,7 +561,14 @@ impl Workbench {
                     if let Some(Some(workbench)) = window.root::<Workbench>() {
                         workbench.update(cx, |workbench, cx| {
                             if workbench.built_current(&built, cx) {
-                                workbench.start_debug_configuration(config, Vec::new(), window, cx)
+                                let generation = built.generation;
+                                let started = workbench.start_debug_configuration(
+                                    config,
+                                    Vec::new(),
+                                    window,
+                                    cx,
+                                );
+                                workbench.note_start(generation, started, cx);
                             }
                         });
                     }
