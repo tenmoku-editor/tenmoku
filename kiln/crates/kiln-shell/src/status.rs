@@ -16,9 +16,16 @@
 //! A clicked item's command is dispatched as a key would dispatch it: to
 //! the focused element, stamped, if it names no context, with the focused
 //! element's ([`kiln_platform::keys::context_stack`]).
+//!
+//! A host that keeps a [`StatusWidths`] draws each item at least as wide
+//! as it has been while the active pane item stays ([`StatusWidths::bar`]):
+//! an item whose text narrows (a cursor's `Ln 10000` back to `Ln 1`)
+//! leaves its neighbours where its widest text put them.
+
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use gpui::{
-    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
+    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, RenderOnce,
     SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use kiln_command::Invocation;
@@ -29,7 +36,7 @@ use kiln_ui::{
     ui_theme,
 };
 
-use crate::ItemHandle;
+use crate::{ItemHandle, ItemId};
 
 /// Which end of the bar an item sits at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -192,13 +199,23 @@ impl StatusItems {
 /// The bar for `items`, sorted ([`StatusItems::merged`]): each side's
 /// items in order.
 pub fn status_bar(items: Vec<StatusItem>, cx: &App) -> StatusBarFrame {
+    frame(items, cx, |item| status_entry(item, cx))
+}
+
+/// The bar for `items`, sorted, each side's items drawn by `entry` in
+/// order.
+fn frame<E: IntoElement>(
+    items: Vec<StatusItem>,
+    cx: &App,
+    entry: impl Fn(StatusItem) -> E,
+) -> StatusBarFrame {
     let ui = ui_theme(cx);
     let (left, right): (Vec<_>, Vec<_>) = items
         .into_iter()
         .partition(|item| item.side == StatusSide::Left);
     StatusBarFrame::new(&ui)
-        .left(left.into_iter().map(|item| status_entry(item, cx)))
-        .right(right.into_iter().map(|item| status_entry(item, cx)))
+        .left(left.into_iter().map(&entry))
+        .right(right.into_iter().map(&entry))
 }
 
 /// `item`'s entry, which runs its command when clicked. In tests its
@@ -229,6 +246,82 @@ pub fn status_entry(item: StatusItem, cx: &App) -> impl IntoElement + use<> {
         dot: item.dot,
         name: item.name,
         button,
+    }
+}
+
+/// Each item's widest drawn width, by id, while one active pane item
+/// stays: [`StatusWidths::bar`] draws an item at least that wide, so one
+/// whose text narrows moves none of the others. Following another active
+/// item ([`StatusWidths::follow`]) forgets them, so widths settle afresh.
+/// An item gone from the bar keeps its width for when it comes back.
+///
+/// Clones share the widths: a host keeps one and draws with it each frame.
+#[derive(Clone, Default)]
+pub struct StatusWidths(Rc<RefCell<Widths>>);
+
+#[derive(Default)]
+struct Widths {
+    /// The active pane item they were drawn for.
+    active: Option<ItemId>,
+    widths: HashMap<SharedString, Pixels>,
+}
+
+impl StatusWidths {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Keeps the widths while `active` is the active pane item they were
+    /// drawn for, and forgets them when it's another, or none after one.
+    pub fn follow(&self, active: Option<ItemId>) {
+        let mut widths = self.0.borrow_mut();
+        if widths.active != active {
+            widths.active = active;
+            widths.widths.clear();
+        }
+    }
+
+    /// The widest item `id` has been drawn since the widths were last
+    /// forgotten, if it's been drawn.
+    pub fn width(&self, id: &str) -> Option<Pixels> {
+        self.0.borrow().widths.get(id).copied()
+    }
+
+    /// [`status_bar`], each entry drawn at least as wide as it has been
+    /// ([`StatusWidths::entry`]).
+    pub fn bar(&self, items: Vec<StatusItem>, cx: &App) -> StatusBarFrame {
+        frame(items, cx, |item| self.entry(item, cx))
+    }
+
+    /// [`status_entry`] in a slot at least as wide as the item has been
+    /// drawn, the entry at its start; the entry's width as drawn is
+    /// remembered if it's the widest yet. In tests the slot's bounds are
+    /// those of the debug selector `status-slot:{id}`.
+    pub fn entry(&self, item: StatusItem, cx: &App) -> impl IntoElement + use<> {
+        let id = item.id.clone();
+        let least = self.width(&id);
+        let widths = self.0.clone();
+        let selector = id.clone();
+        div()
+            .debug_selector(move || {
+                let prefix = verbatim!("status-slot:");
+                format!("{prefix}{selector}")
+            })
+            .flex()
+            .flex_none()
+            .h_full()
+            .when_some(least, |slot, least| slot.min_w(least))
+            .child(status_entry(item, cx))
+            .on_children_prepainted(move |bounds, _, _| {
+                let Some(drawn) = bounds.first().map(|bounds| bounds.size.width) else {
+                    return;
+                };
+                let mut widths = widths.borrow_mut();
+                let widest = widths.widths.entry(id.clone()).or_default();
+                if drawn > *widest {
+                    *widest = drawn;
+                }
+            })
     }
 }
 

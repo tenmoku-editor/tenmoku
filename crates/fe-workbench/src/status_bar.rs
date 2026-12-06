@@ -21,6 +21,13 @@
 //! an editor does on every caret move and edit. The workbench embeds the
 //! bar cached, so its other redraws reuse the bar's last frame.
 //!
+//! Each item is drawn at least as wide as it has been while the item
+//! followed stays ([`kiln_shell::status::StatusWidths`]): the cursor item
+//! narrowing from `Ln 10000, Col 120` back to `Ln 1, Col 1`, or the
+//! language server's changing, moves no other item. Following another
+//! item, as [`StatusBar::set_active_item`] does, lets the widths settle
+//! afresh, even while vim's command line shows in the bar's place.
+//!
 //! While that editor has vim's command line open, the line shows in the
 //! bar's place, even with the bar hidden: see [`vim_line`].
 //!
@@ -48,7 +55,7 @@ use gpui::{
 use kiln_l10n::{tr, verbatim};
 use kiln_shell::{
     ItemHandle, ItemId,
-    status::{self, StatusItems},
+    status::{StatusItems, StatusWidths},
 };
 
 use crate::{
@@ -214,6 +221,8 @@ pub struct StatusBar {
     editor: Option<WeakEntity<EditorView>>,
     /// The host's items.
     items: StatusItems,
+    /// Each item's widest width while the item followed stays.
+    widths: StatusWidths,
     /// How many notifications need the user, for the bell; no bell before
     /// the workbench says ([`StatusBar::set_bell`]).
     bell: Option<(usize, bool)>,
@@ -343,6 +352,9 @@ impl StatusBar {
         if item.map(|item| item.id()) == self.item_id() {
             return;
         }
+        // Here, not as the bar renders: vim's command line may show in its
+        // place, and A to B and back to A between renders is still another.
+        self.widths.follow(item.map(|item| item.id()));
         // Now, while the last frame still draws the item left.
         self.leave_line(item.map(|item| item.id().0), window, cx);
         self.editor = item
@@ -443,7 +455,7 @@ impl Render for StatusBar {
             .map(|running| running.item.clone());
 
         let Some(operation) = operation else {
-            return status::status_bar(items, cx).into_any_element();
+            return self.widths.bar(items, cx).into_any_element();
         };
         // The operation goes after the vim mode and its recording.
         let (left, right): (Vec<_>, Vec<_>) = items
@@ -457,13 +469,13 @@ impl Render for StatusBar {
             .count();
         let mut entries: Vec<gpui::AnyElement> = left
             .into_iter()
-            .map(|item| status::status_entry(item, cx).into_any_element())
+            .map(|item| self.widths.entry(item, cx).into_any_element())
             .collect();
         entries.insert(after, operation.into_any_element());
         let ui = fe_ui::ui_theme(cx);
         StatusBarFrame::new(&ui)
             .left(entries)
-            .right(right.into_iter().map(|item| status::status_entry(item, cx)))
+            .right(right.into_iter().map(|item| self.widths.entry(item, cx)))
             .into_any_element()
     }
 }
@@ -548,3 +560,66 @@ mod vim_tests;
 #[cfg(test)]
 #[path = "status_bar_visual_tests.rs"]
 mod visual_tests;
+
+#[cfg(test)]
+mod widths_tests {
+    use fe_gpui::{EditorSettings, EditorTheme};
+    use gpui::{Focusable as _, TestAppContext, VisualTestContext};
+
+    use crate::{Launch, StatusItem, Workbench};
+
+    /// Lets background work land, then draws a frame.
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    /// The widths settle afresh on each change of the item followed, not
+    /// as the bar renders: here A to B and back to A with no bar drawn
+    /// between, as when vim's command line shows in its place.
+    #[gpui::test]
+    fn following_another_item_and_back_unseen_lets_the_widths_settle(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        std::fs::write(&a, "one\n").unwrap();
+        std::fs::write(&b, "two\n").unwrap();
+        cx.update(|cx| {
+            fe_gpui::init(cx);
+            crate::init(cx);
+        });
+        let launch = Launch {
+            root: Some(dir.path().to_owned()),
+            file: None,
+        };
+        let (workbench, cx) = cx.add_window_view(move |window, cx| {
+            let theme = EditorTheme::default_dark(cx);
+            Workbench::new(launch, theme, EditorSettings::default(), window, cx)
+        });
+        cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
+        draw(cx);
+        let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
+        let mut items = Vec::new();
+        for path in [b, a] {
+            cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(path, window, cx)));
+            draw(cx);
+            let item = pane.read_with(cx, |pane, _| {
+                pane.active_item().map(|item| item.boxed_clone())
+            });
+            items.push(item.expect("the file's tab"));
+        }
+        let (b, a) = (&items[0], &items[1]);
+        let bar = workbench.read_with(cx, |workbench, _| workbench.status_bar().clone());
+        let drawn = bar.read_with(cx, |bar, _| bar.widths.width(StatusItem::CURSOR));
+        assert!(drawn.is_some(), "a's cursor item drawn");
+
+        // In one update: the window draws after each.
+        let widths = cx.update(|window, cx| {
+            bar.update(cx, |bar, cx| {
+                bar.set_active_item(Some(&**b), window, cx);
+                bar.set_active_item(Some(&**a), window, cx);
+                bar.widths.width(StatusItem::CURSOR)
+            })
+        });
+        assert_eq!(widths, None, "a's widths from before kept");
+    }
+}

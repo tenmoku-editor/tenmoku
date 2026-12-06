@@ -28,7 +28,12 @@
 //! ([`vcs_color`]): a changed file's name in its status's colour with its
 //! letter at the row's end, and a folder holding changes, expanded or
 //! collapsed, in the colour of the highest-precedence status beneath it
-//! with a 6 px dot centred where a letter goes.
+//! with a 6 px dot centred where a letter goes. While the root is in a git
+//! repository every row keeps that column, empty until a status lands
+//! ([`TreeRow::reserve_badge`]), so no name moves or ellipsizes anew when
+//! statuses arrive; outside one no row has it. That's asked again as a
+//! watcher batch touches the root's `.git`, and as statuses land, so a
+//! repository made or removed while the tree shows is followed.
 //!
 //! The file operations on the selected row (new file and folder, rename,
 //! move to the Trash, duplicate, copy path) are in [`ops`]; expanding and
@@ -51,7 +56,7 @@ use std::{
 use fe_command::{Actor, CommandTarget, ContextPredicate, Dispatched, Effect, Registry};
 use fe_git::ChangeKind;
 use fe_gpui::commands::RunCommand;
-use fe_host::HostSet;
+use fe_host::{FileKind, HostSet};
 use fe_project::{
     EntryKind, FileTree, FsChange, Listed, MarkerCache, MarkerProbe, Markers, NodeId, TreeOptions,
 };
@@ -347,6 +352,17 @@ pub struct ProjectPanel {
     /// itself not included), and the status it shows: the one of highest
     /// precedence beneath it.
     git_dirs: HashMap<PathBuf, ChangeKind>,
+    /// Whether the root is in a git repository, as last found
+    /// ([`in_git_repository`]): its rows keep the badge column for
+    /// statuses to come.
+    git_repo: bool,
+    /// Asking that again ([`ProjectPanel::recheck_repository`]).
+    _repo_check: Task<()>,
+    /// Counts the asks, and statuses landing ([`ProjectPanel::ask_repository`]).
+    repo_asked: u64,
+    /// The newest ask settled, by its answer or by statuses landing: an
+    /// answer to an older one is dropped ([`ProjectPanel::repository_found`]).
+    repo_settled: u64,
     /// The name field, while a new entry or a rename is being named.
     edit: Option<ops::NameEdit>,
     /// Counts the name fields opened, so an operation's outcome finds the
@@ -487,6 +503,10 @@ impl ProjectPanel {
             scroll: UniformListScrollHandle::new(),
             git_files: HashMap::new(),
             git_dirs: HashMap::new(),
+            git_repo: false,
+            _repo_check: Task::ready(()),
+            repo_asked: 0,
+            repo_settled: 0,
             edit: None,
             edits: 0,
             field_hint: Cell::new(0),
@@ -537,6 +557,8 @@ impl ProjectPanel {
         let in_tests = cfg!(test) || cx.is_test();
         let host = self.hosts.watch.clone();
         let fs = self.hosts.fs.clone();
+        // The answer comes with the tree.
+        let asked = self.ask_repository();
         let watch = self.root.clone().map(|root| {
             let (sender, batches) = async_channel::unbounded::<Vec<FsChange>>();
             let opened = cx.background_spawn(async move {
@@ -555,11 +577,16 @@ impl ProjectPanel {
                         .ok()
                         .and_then(|watch| forward(watch, sender))
                 };
-                (FileTree::open_on(&root, options, &*fs), watcher)
+                let repo = in_git_repository(&root, &*fs);
+                (FileTree::open_on(&root, options, &*fs), repo, watcher)
             });
             cx.spawn(async move |this, cx| {
-                let (tree, _watcher) = opened.await;
-                if this.update(cx, |panel, cx| panel.opened(tree, cx)).is_err() {
+                let (tree, repo, _watcher) = opened.await;
+                let opened = this.update(cx, |panel, cx| {
+                    panel.repository_found(asked, repo, cx);
+                    panel.opened(tree, cx)
+                });
+                if opened.is_err() {
                     return;
                 }
                 while let Ok(mut changes) = batches.recv().await {
@@ -727,9 +754,66 @@ impl ProjectPanel {
             let shown = files.entry(path).or_insert(kind);
             *shown = std::cmp::max_by_key(*shown, kind, |kind| precedence(*kind));
         }
+        // Statuses say git found a repository: the column comes with them,
+        // in the same frame, and no answer asked before them undoes it.
+        // None says it may be gone, or never was: asked again, the answer
+        // still to come with the tree standing until this one's in.
+        if !files.is_empty() {
+            self.repo_settled = self.ask_repository();
+            if !self.git_repo {
+                self.git_repo = true;
+                cx.notify();
+            }
+        } else if self.git_repo || matches!(self.state, State::Opening) {
+            self.recheck_repository(cx);
+        }
         if files != self.git_files || dirs != self.git_dirs {
             self.git_files = files;
             self.git_dirs = dirs;
+            cx.notify();
+        }
+    }
+
+    /// Asks again, in the background, whether the root is in a git
+    /// repository, one having been made or removed in it or above it: its
+    /// rows keep the badge column, or don't, once that's known. An answer
+    /// still to come is dropped.
+    fn recheck_repository(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let fs = self.hosts.fs.clone();
+        let asked = self.ask_repository();
+        let found = cx.background_spawn(async move { in_git_repository(&root, &*fs) });
+        self._repo_check = cx.spawn(async move |this, cx| {
+            let repo = found.await;
+            this.update(cx, |panel, cx| panel.repository_found(asked, repo, cx))
+                .ok();
+        });
+    }
+
+    /// Starts an ask of whether the root is in a repository, dropping any
+    /// recheck still out (not the tree's opening ask): its number.
+    fn ask_repository(&mut self) -> u64 {
+        self._repo_check = Task::ready(());
+        self.repo_asked += 1;
+        self.repo_asked
+    }
+
+    /// Takes `repo`, the answer to ask `asked`, unless a newer ask has been
+    /// answered or statuses have landed since it was asked; an answer
+    /// with a newer one still out is taken till that one comes, so the
+    /// tree opens with its own. While statuses show, the root is in a
+    /// repository whatever the answer: a badge never shows without the
+    /// column.
+    fn repository_found(&mut self, asked: u64, repo: bool, cx: &mut Context<Self>) {
+        if asked <= self.repo_settled {
+            return;
+        }
+        self.repo_settled = asked;
+        let repo = repo || !self.git_files.is_empty();
+        if self.git_repo != repo {
+            self.git_repo = repo;
             cx.notify();
         }
     }
@@ -738,6 +822,16 @@ impl ProjectPanel {
     /// lists again any shown directory it says may have missed something.
     pub fn apply_fs_changes(&mut self, changes: &[FsChange], cx: &mut Context<Self>) {
         cx.emit(PanelEvent::FsChanged(changes.to_vec()));
+        if let Some(root) = &self.root {
+            let marker = root.join(".git");
+            let touches = |change: &FsChange| match change {
+                FsChange::Path(path) => path.starts_with(&marker) || path == root,
+                FsChange::Rescan => true,
+            };
+            if changes.iter().any(touches) {
+                self.recheck_repository(cx);
+            }
+        }
         // A folder's build files may change with no change to the tree's
         // rows (in a folder not listed, or a `Cargo.toml`'s text): what's
         // forgotten is drawn again, and probed again as it's drawn.
@@ -1389,6 +1483,7 @@ impl ProjectPanel {
                             tree.path(id).is_some_and(|path| path.starts_with(dir))
                         }),
                     )
+                    .reserve_badge(self.git_repo)
                     .on_click(cx.listener(move |panel, event, _, cx| panel.clicked(id, event, cx)))
                     .on_secondary_click({
                         let panel = weak.clone();
@@ -2172,6 +2267,86 @@ impl ProjectPanel {
     }
 }
 
+/// Whether `root` is in a git working tree, as git's discovery finds one,
+/// through `fs`, the window's host's: from `root` up, the first `.git`
+/// that's a file decides, a valid `gitdir:` file naming a git directory
+/// being a repository and any other file none (git stops there with an
+/// error); a `.git` folder that's a git directory is a repository, and
+/// any other, empty or not git's, is passed over for the folder above.
+/// The folders above are those of `root` resolved, symlinks followed, as
+/// git walks up from the working directory's real path.
+fn in_git_repository(root: &Path, fs: &dyn fe_host::FsHost) -> bool {
+    let root = fs.canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    for dir in root.ancestors() {
+        let marker = dir.join(".git");
+        match fs.stat(&marker) {
+            Ok(Some(stat)) if stat.kind == FileKind::File => {
+                return (small_text(&marker, fs).as_deref())
+                    .and_then(|text| text.strip_prefix("gitdir:"))
+                    .map(str::trim)
+                    .is_some_and(|to| !to.is_empty() && is_git_dir(&dir.join(to), fs));
+            }
+            Ok(Some(stat)) if stat.kind == FileKind::Dir && is_git_dir(&marker, fs) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `dir` is a git directory, as git's own check has it: a valid
+/// `HEAD` ([`valid_head`]) or a symlink one ([`unborn_symlink_head`]),
+/// and `objects` and `refs` folders in it or, for a linked worktree's, in
+/// the common directory its `commondir` file names.
+fn is_git_dir(dir: &Path, fs: &dyn fe_host::FsHost) -> bool {
+    let is = |path: &Path, kind| matches!(fs.stat(path), Ok(Some(stat)) if stat.kind == kind);
+    let head = dir.join("HEAD");
+    if !(small_text(&head, fs).is_some_and(|head| valid_head(&head))
+        || unborn_symlink_head(dir, fs))
+    {
+        return false;
+    }
+    let common = (small_text(&dir.join("commondir"), fs))
+        .map(|text| dir.join(text.trim_end()))
+        .unwrap_or_else(|| dir.to_owned());
+    is(&common.join("objects"), FileKind::Dir) && is(&common.join("refs"), FileKind::Dir)
+}
+
+/// Whether `dir`'s `HEAD` is a symlink naming nothing, as git's
+/// symlink form (`core.preferSymlinkRefs`) is on an unborn branch, its
+/// `refs/heads/…` not made yet. A symlink naming a ref that exists reads
+/// as the ref's object id, which [`valid_head`] takes. The host can't read
+/// a link's target, so git's check that it's under `refs/` is left out.
+fn unborn_symlink_head(dir: &Path, fs: &dyn fe_host::FsHost) -> bool {
+    matches!(fs.stat(&dir.join("HEAD")), Ok(None))
+        && (fs.list_dir(dir).ok().into_iter().flatten())
+            .any(|entry| entry.name == "HEAD" && entry.kind == FileKind::Symlink)
+}
+
+/// Whether `head`, a `HEAD` file's text, is one git takes (its
+/// `validate_headref`): `ref:` then a name under `refs/`, or a detached
+/// head's object id, 40 or 64 hex digits.
+fn valid_head(head: &str) -> bool {
+    if let Some(name) = head.strip_prefix("ref:") {
+        return name.trim_start().starts_with("refs/");
+    }
+    let hex = head.bytes().take_while(u8::is_ascii_hexdigit).count();
+    matches!(hex, 40 | 64) && head[hex..].trim().is_empty()
+}
+
+/// The text of the file at `path` if it's a few lines of UTF-8, as git's
+/// pointer files are; `None` for anything else, or nothing there.
+fn small_text(path: &Path, fs: &dyn fe_host::FsHost) -> Option<String> {
+    const MAX: u64 = 4096;
+    let stat = fs.stat(path).ok()??;
+    if stat.kind != FileKind::File || stat.stamp.len > MAX {
+        return None;
+    }
+    let (bytes, _) = fs.read(path).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 /// What a row was built with: its label's colour, if it set one, and its
 /// badge and the badge's colour, if any.
 #[cfg(test)]
@@ -2267,3 +2442,170 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[path = "project_ignored_tests.rs"]
 mod ignored_tests;
+
+// Unix: one case is a symlink HEAD.
+#[cfg(all(test, unix))]
+mod repository_tests {
+    use std::{fs, path::Path, process::Command};
+
+    use fe_gpui::{EditorSettings, EditorTheme};
+    use gpui::TestAppContext;
+
+    use super::in_git_repository;
+    use crate::{Launch, Workbench};
+
+    /// Runs `git` in `dir`, with the developer's own config shut out:
+    /// whether it succeeded, and what it printed.
+    fn git(dir: &Path, args: &[&str]) -> (bool, String) {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git runs");
+        let out = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (output.status.success(), out)
+    }
+
+    /// A `.git` folder with `head` for its HEAD and `objects` and `refs`.
+    fn fake_git_dir(dir: &Path, head: &str) {
+        let marker = dir.join(".git");
+        fs::create_dir_all(marker.join("objects")).unwrap();
+        fs::create_dir_all(marker.join("refs")).unwrap();
+        fs::write(marker.join("HEAD"), head).unwrap();
+    }
+
+    /// Each folder is found in a repository just where git says it's in a
+    /// work tree: invalid `.git` files, `.git` folders that aren't git's
+    /// (empty, or with an invalid HEAD) inside and outside a repository, a
+    /// detached HEAD, a linked worktree, a `gitdir:` file and an unborn
+    /// branch's HEAD symlink.
+    #[test]
+    fn a_root_is_in_a_repository_just_where_git_finds_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let (parent, lone) = (base.join("parent"), base.join("lone"));
+        for folder in [
+            "parent/junk_file",
+            "parent/empty_dir/.git",
+            "parent/bad_head",
+            "lone/junk_file",
+            "lone/empty_dir/.git",
+            "lone/bad_head",
+            "lone/ref_outside_refs",
+            "lone/detached",
+            "lone/gitdir_file",
+            "lone/plain",
+            "lone/unborn_symlink",
+            "parent/sub",
+        ] {
+            fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        // Symlinked roots: one outside to a folder in the repository, one
+        // in the repository to a folder outside.
+        std::os::unix::fs::symlink(parent.join("sub"), base.join("link_in")).unwrap();
+        std::os::unix::fs::symlink(lone.join("plain"), parent.join("link_out")).unwrap();
+        assert!(git(&parent, &["init", "-q"]).0);
+        assert!(git(&parent, &["commit", "-q", "--allow-empty", "-m", "first"]).0);
+        assert!(git(&parent, &["worktree", "add", "-q", "../worktree"]).0);
+        for junk in [parent.join("junk_file"), lone.join("junk_file")] {
+            fs::write(junk.join(".git"), "not a repository\n").unwrap();
+        }
+        fake_git_dir(&parent.join("bad_head"), "junk\n");
+        fake_git_dir(&lone.join("bad_head"), "junk\n");
+        fake_git_dir(&lone.join("ref_outside_refs"), "ref: heads/main\n");
+        fake_git_dir(&lone.join("detached"), &format!("{}\n", "a1".repeat(20)));
+        let gitdir = format!("gitdir: {}\n", parent.join(".git").display());
+        fs::write(lone.join("gitdir_file/.git"), gitdir).unwrap();
+        // HEAD as a symlink to an unborn branch's ref, which isn't made.
+        let unborn = lone.join("unborn_symlink");
+        assert!(git(&unborn, &["init", "-q"]).0);
+        fs::remove_file(unborn.join(".git/HEAD")).unwrap();
+        std::os::unix::fs::symlink("refs/heads/main", unborn.join(".git/HEAD")).unwrap();
+
+        let host = fe_host::LocalFs;
+        let roots = [
+            "parent",
+            "parent/junk_file",
+            "parent/empty_dir",
+            "parent/bad_head",
+            "worktree",
+            "lone/junk_file",
+            "lone/empty_dir",
+            "lone/bad_head",
+            "lone/ref_outside_refs",
+            "lone/detached",
+            "lone/gitdir_file",
+            "lone/plain",
+            "lone/unborn_symlink",
+            "link_in",
+            "parent/link_out",
+        ];
+        let mut found = Vec::new();
+        let mut gits = Vec::new();
+        for root in roots {
+            let path = base.join(root);
+            found.push((root, in_git_repository(&path, &host)));
+            let (ok, out) = git(&path, &["rev-parse", "--is-inside-work-tree"]);
+            gits.push((root, ok && out == "true"));
+        }
+        assert_eq!(found, gits);
+        // The cases are what they say.
+        let expected = [
+            true, false, true, true, true, false, false, false, false, true, true, false, true,
+            true, false,
+        ];
+        assert_eq!(
+            found.iter().map(|(_, repo)| *repo).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    /// The answer that comes with the tree stands while a newer ask, such
+    /// as the recheck empty statuses start as the tree opens, is still
+    /// out, so the tree's first frame has it; the newer answer then
+    /// replaces it, and an older one landing after a newer is dropped.
+    #[gpui::test]
+    fn an_answer_stands_till_a_newer_one_lands(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            fe_gpui::init(cx);
+            crate::init(cx);
+        });
+        cx.update(crate::tests::no_servers);
+        let launch = Launch {
+            root: Some(dir.path().to_owned()),
+            file: None,
+        };
+        let (workbench, cx) = cx.add_window_view(move |window, cx| {
+            let theme = EditorTheme::default_dark(cx);
+            Workbench::new(launch, theme, EditorSettings::default(), window, cx)
+        });
+        cx.run_until_parked();
+        let panel = workbench.read_with(cx, |workbench, _| workbench.panel().clone());
+        panel.update(cx, |panel, cx| {
+            assert!(!panel.git_repo);
+            // The tree's ask, then a recheck held back.
+            let (opening, recheck) = (panel.ask_repository(), panel.ask_repository());
+            panel.repository_found(opening, true, cx);
+            assert!(panel.git_repo, "the tree's answer, the recheck still out");
+            panel.repository_found(recheck, false, cx);
+            assert!(!panel.git_repo, "the recheck's answer");
+
+            // The other way round: the older answer after the newer.
+            let (older, newer) = (panel.ask_repository(), panel.ask_repository());
+            panel.repository_found(newer, true, cx);
+            panel.repository_found(older, false, cx);
+            assert!(panel.git_repo, "an older answer after a newer one");
+        });
+    }
+}

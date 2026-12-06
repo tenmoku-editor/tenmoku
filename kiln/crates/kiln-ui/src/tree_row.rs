@@ -78,6 +78,8 @@ pub struct TreeRow {
     badge: Option<(SharedString, Hsla)>,
     /// Whether the badge is drawn as a dot rather than its text.
     dot: bool,
+    /// Whether the badge's column is kept with no badge.
+    reserve_badge: bool,
     selected: bool,
     /// Whether it's its list's active descendant, if not as `selected`
     /// says.
@@ -202,6 +204,7 @@ impl TreeRow {
             detail: None,
             badge: None,
             dot: false,
+            reserve_badge: false,
             selected: false,
             active: None,
             focused: false,
@@ -280,6 +283,17 @@ impl TreeRow {
     pub fn dot(mut self, color: Hsla) -> Self {
         self.badge = Some(("•".into(), color));
         self.dot = true;
+        self
+    }
+
+    /// Keeps the [`BADGE_COLUMN`] at the row's right end with no badge, or
+    /// not (the default): a list whose badges may arrive later (git's
+    /// statuses) turns it on, so a row's label keeps its width and
+    /// ellipsis as one does. A badge or dot is drawn there as ever. In
+    /// tests the empty column's bounds are those of the debug selector
+    /// `tree-badge-column:{label}`.
+    pub fn reserve_badge(mut self, reserve: bool) -> Self {
+        self.reserve_badge = reserve;
         self
     }
 
@@ -575,15 +589,21 @@ impl RenderOnce for TreeRow {
                 .child(text)
         });
         let dot = self.dot;
-        let badge = self.badge.zip(colors.badge).map(|((text, _), color)| {
-            let column = div()
+        let column = || {
+            div()
                 .flex_none()
                 .ml(BADGE_GAP)
                 .min_w(BADGE_COLUMN)
                 .flex()
                 .justify_center()
                 .items_center()
-                .whitespace_nowrap();
+                .whitespace_nowrap()
+        };
+        let reserved = (self.reserve_badge && self.badge.is_none()).then(|| {
+            column().debug_selector(|| [kiln_l10n::verbatim!("tree-badge-column:"), label].concat())
+        });
+        let badge = self.badge.zip(colors.badge).map(|((text, _), color)| {
+            let column = column();
             match dot {
                 true => column.child(
                     div()
@@ -633,6 +653,7 @@ impl RenderOnce for TreeRow {
             )
             .children(detail)
             .children(badge)
+            .children(reserved)
             .when_some(self.on_click, |row, on_click| row.on_click(on_click))
             .when_some(self.on_secondary_click, |row, on_secondary_click| {
                 row.on_mouse_down(MouseButton::Right, move |event, window, cx| {
