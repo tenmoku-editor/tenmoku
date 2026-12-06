@@ -109,14 +109,9 @@ struct App {
     _dir: tempfile::TempDir,
 }
 
-/// The settings every run of the app has: plugins on, and the plugin's calls
-/// given the longest deadline a user can give them. A call that asks the main
-/// thread for something, as opening a place does, waits under that deadline
-/// while a debug build draws the panel's thousand rows, and on a loaded
-/// machine that overruns the default 100 ms, which unloads the plugin. No test
-/// here is about the call deadline.
-const PREVIEW: &str = "[extensions]\nplugins_preview = true\n\n\
-    [extensions.plugin_limits.\"tenmoku.todos\"]\ncall_deadline_ms = 1000\n";
+/// The settings every run of the app has: plugins on, the plugin's calls
+/// under the host's real deadline.
+const PREVIEW: &str = "[extensions]\nplugins_preview = true\n";
 
 /// The app on a project `fixture` fills, the user's settings for the plugin
 /// being `settings`.
@@ -605,8 +600,10 @@ fn first_party_todos_refreshes_on_save(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn first_party_todos_panel_lists_and_opens(cx: &mut TestAppContext) {
-    // A big tree, beside a small one: the files alone are in it.
+fn first_party_todos_scans_a_big_tree_to_its_files(cx: &mut TestAppContext) {
+    // Only the scan is checked: nothing is clicked or opened while the panel
+    // holds this many rows, as a draw that long would stall a call that waits
+    // on the main thread past its real deadline.
     let app = app(cx, "", |root| {
         project(root);
         for file in 0..1_200 {
@@ -622,13 +619,26 @@ fn first_party_todos_panel_lists_and_opens(cx: &mut TestAppContext) {
         idle(view) && status(view) == "4804 TODOs in 1203 files."
     });
     assert_valid(&view);
+    // The files alone are in the tree, until one is expanded.
     assert_eq!(rows(&view).len(), 1_203);
+    assert_eq!(state_of(cx), Some(PluginState::Running));
+}
+
+#[gpui::test]
+fn first_party_todos_panel_lists_and_opens(cx: &mut TestAppContext) {
+    let app = app(cx, "", project);
+    let panel = app.open(cx);
+    let view = until_view(cx, &panel, "the scan", |view| {
+        idle(view) && status(view) == "4 TODOs in 3 files."
+    });
+    assert_valid(&view);
+    assert_eq!(rows(&view).len(), 3);
 
     // A file expanded shows its items, and a double click on one opens it
     // with its keyword selected.
     let main = row_id(&view, "src/main.rs");
     app.click(cx, &main, 2);
-    let view = until_view(cx, &panel, "the items", |view| rows(view).len() == 1_205);
+    let view = until_view(cx, &panel, "the items", |view| rows(view).len() == 5);
     assert_eq!(app.opened(cx), None, "expanding opens nothing");
     app.click(cx, &row_id(&view, "FIXME(ana): broken"), 2);
     let file = app.root.join("src/main.rs");
