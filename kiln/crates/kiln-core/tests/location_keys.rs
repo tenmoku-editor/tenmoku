@@ -135,9 +135,8 @@ fn a_remote_folder_never_inherits_a_local_decision() {
 }
 
 #[test]
-fn a_remote_folder_has_only_its_own_decision() {
+fn a_remote_folder_inherits_only_from_its_own_host() {
     let mut store = TrustStore::in_memory();
-    store.decide_location(&neon("/home/me/src"), true);
     store.decide_location(
         &LocationKey::Remote("ssh://box/home/me/src/app".into()),
         true,
@@ -146,6 +145,12 @@ fn a_remote_folder_has_only_its_own_decision() {
         store.trust_of_location(&neon("/home/me/src/app")),
         Trust::Undecided
     );
+    store.decide_location(&neon("/home/me/src"), true);
+    assert_eq!(
+        store.trust_of_location(&neon("/home/me/src/app")),
+        Trust::Trusted
+    );
+    assert_eq!(store.decided_location(&neon("/home/me/src/app")), None);
 }
 
 #[test]

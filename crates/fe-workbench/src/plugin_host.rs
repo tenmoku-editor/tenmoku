@@ -1338,27 +1338,35 @@ impl SecretStore for Keychain {
 /// is answered from, so an open but untrusted root gets no project keys instead of "not open".
 type OpenRoots = Arc<Mutex<Vec<(PathBuf, bool)>>>;
 
+/// Every root open in a window now, with whether plugins may reach it: only a trusted local
+/// one. A remote window's root is a host's path, which a plugin, running here, would read on
+/// this machine instead, so it's open but never trusted to plugins, whatever its trust
+/// (docs/decisions/j8wvgszah0-remote-development.md § 9).
 pub(crate) fn open_roots(cx: &App) -> Vec<(PathBuf, bool)> {
     let mut roots: Vec<(PathBuf, bool)> = cx
         .windows()
         .into_iter()
         .filter_map(|window| window.downcast::<Workbench>())
         .filter_map(|window| window.read(cx).ok())
-        .filter_map(|workbench| Some((workbench.root()?.to_owned(), workbench.root_trusted())))
+        .filter_map(|workbench| {
+            let trusted = workbench.root_trusted() && !workbench.is_remote(cx);
+            Some((workbench.root()?.to_owned(), trusted))
+        })
         .collect();
     roots.sort();
     roots.dedup();
     roots
 }
 
-/// The trusted roots of the windows open now.
+/// The trusted roots of the local windows open now: a remote window's root is never a plugin's
+/// ([`open_roots`]).
 fn trusted_roots(cx: &App) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = cx
         .windows()
         .into_iter()
         .filter_map(|window| window.downcast::<Workbench>())
         .filter_map(|window| window.read(cx).ok())
-        .filter(|workbench| workbench.root_trusted())
+        .filter(|workbench| workbench.root_trusted() && !workbench.is_remote(cx))
         .filter_map(|workbench| workbench.root().map(Path::to_owned))
         .collect();
     roots.sort();

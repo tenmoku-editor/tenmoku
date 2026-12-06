@@ -12,6 +12,14 @@
 //! host's [`TrustPrompt`]. Any other folder's trust is the decision
 //! [`decided`] gives it, which [`observe`] follows.
 //!
+//! A root, and a decision, is a folder's [`LocationKey`]: a local folder
+//! by its canonical path, and a remote one by its URI, which inherits only
+//! from its ancestors on its own host (see [`kiln_core::trust`]). A host
+//! resolves a remote root as it can ([`RootTrust::resolve_location`]),
+//! and its prompt may ask about one in words of its own
+//! ([`TrustPrompt::remote`]). The path-taking calls ([`decide`],
+//! [`decided`], [`decisions`]) are for local folders.
+//!
 //! ```ignore
 //! impl TrustHost for Notes {
 //!     fn root_trust(&mut self) -> &mut RootTrust {
@@ -35,7 +43,10 @@ use gpui::{
     App, AppContext as _, Context, EventEmitter, Global, PromptButton, PromptLevel, Subscription,
     Task, Window,
 };
-use kiln_core::trust::{Trust, TrustStore, canonical};
+use kiln_core::{
+    layout::LocationKey,
+    trust::{Trust, TrustStore, canonical},
+};
 use kiln_l10n::{Text, text};
 
 /// The host's root became trusted (`true`) or stopped being trusted
@@ -43,12 +54,20 @@ use kiln_l10n::{Text, text};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrustChanged(pub bool);
 
+/// The question and the detail a prompt asks about a remote folder with,
+/// by its URI.
+pub type RemoteText = dyn Fn(&str) -> (String, String);
+
 /// What the trust prompt says: the question, the detail under it for the
 /// folder asked about, and its two buttons. Each is resolved in the active
 /// locale when the prompt shows, so a host builds this once.
 pub struct TrustPrompt {
     pub question: Text,
     pub detail: Box<dyn Fn(&Path) -> String>,
+    /// The question and the detail for a remote folder, by its URI; with
+    /// none, a remote folder is asked about as a local one is, its URI as
+    /// the folder.
+    pub remote: Option<Box<RemoteText>>,
     pub trust: Text,
     pub dont_trust: Text,
 }
@@ -60,8 +79,28 @@ impl TrustPrompt {
         Self {
             question: question.into(),
             detail: Box::new(detail),
+            remote: None,
             trust: text!("kiln-shell-trust-folder"),
             dont_trust: text!("kiln-shell-trust-dont"),
+        }
+    }
+
+    /// Asks about a remote folder with the question and the detail
+    /// `remote` gives for its URI, resolved when the prompt shows.
+    pub fn remote(mut self, remote: impl Fn(&str) -> (String, String) + 'static) -> Self {
+        self.remote = Some(Box::new(remote));
+        self
+    }
+
+    /// The question and the detail for the folder at `folder`, in the
+    /// active locale: what the prompt asking about it says.
+    pub fn text(&self, folder: &LocationKey) -> (String, String) {
+        match (folder, &self.remote) {
+            (LocationKey::Remote(uri), Some(remote)) => remote(uri),
+            _ => (
+                self.question.resolve().to_string(),
+                (self.detail)(Path::new(folder.text())),
+            ),
         }
     }
 }
@@ -90,7 +129,7 @@ struct Writes {
     path: Option<PathBuf>,
     /// Each folder decided and not written yet: the decision, and its
     /// number, which tells a newer decision from the one being written.
-    pending: BTreeMap<PathBuf, (bool, u64)>,
+    pending: BTreeMap<LocationKey, (bool, u64)>,
     numbered: u64,
     /// A writer is running, and will write what's pending.
     running: bool,
@@ -100,14 +139,14 @@ struct Writes {
 /// is), applies `decisions` and writes it back, all under the store's
 /// lock so another process's write can't be lost. A failure is logged:
 /// the decisions hold for the session.
-fn write(path: &Path, decisions: &BTreeMap<PathBuf, (bool, u64)>) {
+fn write(path: &Path, decisions: &BTreeMap<LocationKey, (bool, u64)>) {
     let updated = TrustStore::update(path, |store| {
         for (folder, &(trusted, _)) in decisions {
-            store.decide(folder, trusted);
-            if folder.to_str().is_none() {
+            store.decide_location(folder, trusted);
+            if folder.text().to_str().is_none() {
                 log::error!(
                     "{} isn't UTF-8, so its trust can't be saved; it holds for this session",
-                    folder.display()
+                    folder.text().display()
                 );
             }
         }
@@ -167,11 +206,16 @@ pub fn init(cx: &mut App) {
 /// at once, and writes it off the main thread, if there's a trust file.
 /// A failed write is logged; the decision still holds for the session.
 pub fn decide(folder: &Path, trusted: bool, cx: &mut App) {
+    decide_location(&LocationKey::Local(folder.to_owned()), trusted, cx);
+}
+
+/// Records whether the folder at `folder` is trusted, as [`decide`] does.
+pub fn decide_location(folder: &LocationKey, trusted: bool, cx: &mut App) {
     if !cx.has_global::<TrustState>() {
         return;
     }
     let state = cx.global_mut::<TrustState>();
-    state.store.decide(folder, trusted);
+    state.store.decide_location(folder, trusted);
     if state.path.is_none() {
         return;
     }
@@ -230,6 +274,37 @@ pub fn decided_itself(path: &Path, cx: &App) -> Option<bool> {
     cx.try_global::<TrustState>()?.store.decided(path)
 }
 
+/// The decision recorded for the folder at `folder`, or for its nearest
+/// decided ancestor (a remote one's on its own host): `None` if neither it
+/// nor an ancestor has one. No I/O.
+pub fn decided_location(folder: &LocationKey, cx: &App) -> Option<bool> {
+    trust_of(
+        cx.try_global::<TrustState>()?
+            .store
+            .trust_of_location(folder),
+    )
+}
+
+/// The decision recorded for the folder at `folder` itself, as
+/// [`decided_itself`] has it. No I/O.
+pub fn decided_location_itself(folder: &LocationKey, cx: &App) -> Option<bool> {
+    cx.try_global::<TrustState>()?
+        .store
+        .decided_location(folder)
+}
+
+/// The decisions as they are now, as [`decided_location`] gives them, for
+/// a check off the main thread or without the app; they don't follow
+/// later ones ([`observe`] does).
+pub fn location_decisions(
+    cx: &App,
+) -> impl Fn(&LocationKey) -> Option<bool> + Send + Sync + 'static + use<> {
+    let store = cx
+        .try_global::<TrustState>()
+        .map(|state| state.store.clone());
+    move |folder| trust_of(store.as_ref()?.trust_of_location(folder))
+}
+
 /// The decisions as they are now, as [`decided`] gives them, for a check
 /// off the main thread or without the app; they don't follow later ones
 /// ([`observe`] does).
@@ -249,6 +324,14 @@ pub fn observe<H: 'static>(
     cx.observe_global::<TrustState>(move |host, cx| changed(host, cx))
 }
 
+/// A local root's canonical path; a remote one as it is.
+fn local_canonical(root: LocationKey) -> LocationKey {
+    match root {
+        LocationKey::Local(path) => LocationKey::Local(canonical(&path)),
+        remote => remote,
+    }
+}
+
 fn trust_of(trust: Trust) -> Option<bool> {
     match trust {
         Trust::Trusted => Some(true),
@@ -264,6 +347,24 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// A view holding a [`RootTrust`]: it emits [`TrustChanged`] for it.
 pub trait TrustHost: EventEmitter<TrustChanged> + Sized + 'static {
     fn root_trust(&mut self) -> &mut RootTrust;
+
+    /// The root's decision, its own or its nearest decided ancestor's,
+    /// settled: once the root is resolved, and again each time it changes
+    /// (`None` is undecided). A host may show what that means here, as a
+    /// restricted-mode notice. Nothing by default.
+    fn root_decided(&mut self, decided: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = (decided, window, cx);
+    }
+
+    /// The root's resolution failed, for the `failures`th time since it
+    /// became the root: it stays unresolved, so untrusted, until the host
+    /// calls [`RootTrust::retry`], as soon as what it's resolved through
+    /// can answer, which may be now. Every failure is told, so a retry
+    /// asked for while an attempt was still under way (which does
+    /// nothing) is never the last. Nothing by default.
+    fn root_unresolved(&mut self, failures: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = (failures, window, cx);
+    }
 }
 
 /// A host's root folder, as trust sees it.
@@ -274,16 +375,26 @@ pub struct RootTrust {
     generation: u64,
     /// There's a root.
     rooted: bool,
-    /// The root's canonical path, once resolved, and whether it was opened
-    /// as a folder (not as a file's parent), which is when it's prompted
-    /// for.
-    resolved: Option<(PathBuf, bool)>,
+    /// The root's location, once resolved (a local one's canonical path),
+    /// and whether it was opened as a folder (not as a file's parent),
+    /// which is when it's prompted for.
+    resolved: Option<(LocationKey, bool)>,
     /// A decision made before the root was resolved, for it.
     pending: Option<bool>,
     /// What [`RootTrust::trusted`] last said.
     trusted: bool,
     /// The folder the prompt that shows asks about.
-    asking: Option<PathBuf>,
+    asking: Option<LocationKey>,
+    /// The root, and whether it was opened as a folder, whose resolution
+    /// failed: [`RootTrust::retry`] tries it again.
+    unresolved: Option<(LocationKey, bool)>,
+    /// The resolved root's decision last given to
+    /// [`TrustHost::root_decided`].
+    reported: Option<Option<bool>>,
+    /// What has [`RootTrust::retry`] called, held as long as the root.
+    retrying: Option<Subscription>,
+    /// The root's resolutions that failed.
+    failures: u32,
     _observer: Option<Subscription>,
 }
 
@@ -298,11 +409,15 @@ impl RootTrust {
             pending: None,
             trusted: false,
             asking: None,
+            unresolved: None,
+            reported: None,
+            retrying: None,
+            failures: 0,
             _observer: None,
         }
     }
 
-    /// Whether the root is trusted: true only once its canonical path is
+    /// Whether the root is trusted: true only once its location is
     /// resolved and is `Trusted`, its own decision or its nearest decided
     /// ancestor's.
     pub fn trusted(&self) -> bool {
@@ -314,6 +429,7 @@ impl RootTrust {
     pub fn follow<H: TrustHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
         let observer = cx.observe_global_in::<TrustState>(window, |host, window, cx| {
             Self::changed(host, cx);
+            Self::settle(host, window, cx);
             Self::ask(host, window, cx);
         });
         host.root_trust()._observer = Some(observer);
@@ -329,17 +445,73 @@ impl RootTrust {
         window: &mut Window,
         cx: &mut Context<H>,
     ) {
+        let root = root.map(LocationKey::Local);
+        let canonical = |root| Some(local_canonical(root));
+        Self::resolve_location(host, root, as_folder, canonical, window, cx);
+    }
+
+    /// [`resolve`](Self::resolve)s the root at `root`, a location, which
+    /// `canonical` resolves off the main thread: a local folder to its
+    /// canonical path ([`canonical`]), and a remote one as its host has it.
+    /// If `canonical` can't (`None`: its host is out of reach, say), the
+    /// root stays unresolved, so untrusted, unasked about, and a decision
+    /// made for it pending, until [`retry`](Self::retry) resolves it.
+    pub fn resolve_location<H: TrustHost>(
+        host: &mut H,
+        root: Option<LocationKey>,
+        as_folder: bool,
+        canonical: impl FnOnce(LocationKey) -> Option<LocationKey> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<H>,
+    ) {
         let trust = host.root_trust();
         trust.generation += 1;
         trust.resolved = None;
         trust.pending = None;
+        trust.unresolved = None;
+        trust.reported = None;
+        trust.retrying = None;
+        trust.failures = 0;
         trust.rooted = root.is_some();
-        let generation = trust.generation;
         Self::changed(host, cx);
-        let Some(root) = root else {
-            return;
-        };
-        let resolved = cx.background_spawn(async move { canonical(&root) });
+        if let Some(root) = root {
+            Self::attempt(host, root, as_folder, canonical, window, cx);
+        }
+    }
+
+    /// Tries again to resolve a root whose resolution failed, with
+    /// `canonical` as [`resolve_location`](Self::resolve_location) takes it;
+    /// nothing if there's none, as while an attempt is under way, whose
+    /// failure is told ([`TrustHost::root_unresolved`]).
+    pub fn retry<H: TrustHost>(
+        host: &mut H,
+        canonical: impl FnOnce(LocationKey) -> Option<LocationKey> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<H>,
+    ) {
+        if let Some((root, as_folder)) = host.root_trust().unresolved.take() {
+            Self::attempt(host, root, as_folder, canonical, window, cx);
+        }
+    }
+
+    /// Holds `retrying`, what calls [`retry`](Self::retry), until the next
+    /// root.
+    pub fn retry_with(&mut self, retrying: Subscription) {
+        self.retrying = Some(retrying);
+    }
+
+    /// Resolves `root` off the main thread, for the root as it is now.
+    fn attempt<H: TrustHost>(
+        host: &mut H,
+        root: LocationKey,
+        as_folder: bool,
+        canonical: impl FnOnce(LocationKey) -> Option<LocationKey> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<H>,
+    ) {
+        let generation = host.root_trust().generation;
+        let given = root.clone();
+        let resolved = cx.background_spawn(async move { canonical(root) });
         cx.spawn_in(window, async move |host, cx| {
             let resolved = resolved.await;
             host.update_in(cx, |host, window, cx| {
@@ -347,11 +519,19 @@ impl RootTrust {
                 if trust.generation != generation {
                     return;
                 }
+                let Some(resolved) = resolved else {
+                    trust.unresolved = Some((given, as_folder));
+                    trust.failures += 1;
+                    let failures = trust.failures;
+                    host.root_unresolved(failures, window, cx);
+                    return;
+                };
                 trust.resolved = Some((resolved.clone(), as_folder));
                 if let Some(trusted) = trust.pending.take() {
-                    decide(&resolved, trusted, cx);
+                    decide_location(&resolved, trusted, cx);
                 }
                 Self::changed(host, cx);
+                Self::settle(host, window, cx);
                 Self::ask(host, window, cx);
             })
             .ok();
@@ -370,7 +550,7 @@ impl RootTrust {
         match &trust.resolved {
             Some((folder, _)) => {
                 let folder = folder.clone();
-                decide(&folder, trusted, cx);
+                decide_location(&folder, trusted, cx);
                 Self::changed(host, cx);
             }
             None => trust.pending = Some(trusted),
@@ -381,7 +561,22 @@ impl RootTrust {
         let (Some((root, _)), Some(state)) = (&self.resolved, cx.try_global::<TrustState>()) else {
             return false;
         };
-        state.store.trust_of(root) == Trust::Trusted
+        state.store.trust_of_location(root) == Trust::Trusted
+    }
+
+    /// Tells `host` the resolved root's decision, if it changed since it
+    /// was last told ([`TrustHost::root_decided`]).
+    fn settle<H: TrustHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
+        let trust = host.root_trust();
+        let Some((root, _)) = &trust.resolved else {
+            return;
+        };
+        let decided = decided_location(root, cx);
+        if trust.reported == Some(decided) {
+            return;
+        }
+        trust.reported = Some(decided);
+        host.root_decided(decided, window, cx);
     }
 
     /// Emits [`TrustChanged`] if the root's trust changed.
@@ -410,24 +605,18 @@ impl RootTrust {
         };
         if state.path.is_none()
             || trust.asking.is_some()
-            || state.store.trust_of(folder) != Trust::Undecided
+            || state.store.trust_of_location(folder) != Trust::Undecided
         {
             return;
         }
         let folder = folder.clone();
         let prompt = trust.prompt.clone();
-        let detail = (prompt.detail)(&folder);
+        let (question, detail) = prompt.text(&folder);
         let buttons = [
             PromptButton::ok(prompt.trust.resolve()),
             PromptButton::cancel(prompt.dont_trust.resolve()),
         ];
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &prompt.question.resolve(),
-            Some(&detail),
-            &buttons,
-            cx,
-        );
+        let answer = window.prompt(PromptLevel::Warning, &question, Some(&detail), &buttons, cx);
         trust.asking = Some(folder.clone());
         cx.spawn_in(window, async move |host, cx| {
             let answer = answer.await;
@@ -439,11 +628,11 @@ impl RootTrust {
                 // stands. One an ancestor got doesn't count.
                 let undecided = cx
                     .try_global::<TrustState>()
-                    .is_some_and(|state| state.store.decided(&folder).is_none());
+                    .is_some_and(|state| state.store.decided_location(&folder).is_none());
                 if let Ok(button) = answer
                     && undecided
                 {
-                    decide(&folder, button == 0, cx);
+                    decide_location(&folder, button == 0, cx);
                 }
                 Self::changed(host, cx);
                 Self::ask(host, window, cx);
@@ -458,9 +647,146 @@ impl RootTrust {
 mod tests {
     use std::path::Path;
 
-    use gpui::TestAppContext;
+    use gpui::{
+        Context, Entity, EventEmitter, IntoElement, Render, TestAppContext, VisualTestContext,
+        Window, div,
+    };
+    use kiln_core::layout::LocationKey;
 
-    use super::{decide, decided, decided_itself, decisions, init};
+    use super::{
+        RootTrust, TrustChanged, TrustHost, TrustPrompt, decide, decide_location, decided,
+        decided_itself, decisions, init,
+    };
+
+    /// A view whose root resolves as a test says, and the decisions
+    /// [`TrustHost::root_decided`] gave it.
+    struct Host {
+        trust: RootTrust,
+        decided: Vec<Option<bool>>,
+        /// The failures [`TrustHost::root_unresolved`] was told of.
+        failed: Vec<u32>,
+    }
+
+    impl EventEmitter<TrustChanged> for Host {}
+
+    impl TrustHost for Host {
+        fn root_trust(&mut self) -> &mut RootTrust {
+            &mut self.trust
+        }
+
+        fn root_decided(&mut self, decided: Option<bool>, _: &mut Window, _: &mut Context<Self>) {
+            self.decided.push(decided);
+        }
+
+        fn root_unresolved(&mut self, failures: u32, _: &mut Window, _: &mut Context<Self>) {
+            self.failed.push(failures);
+        }
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    const ROOT: &str = "ssh://neon/home/me/src/app";
+
+    fn remote(uri: &str) -> LocationKey {
+        LocationKey::Remote(uri.into())
+    }
+
+    /// A host on [`ROOT`], whose resolution `resolves` decides.
+    fn opened(
+        resolves: Option<&'static str>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Host>, VisualTestContext) {
+        cx.update(init);
+        let window = cx.add_window(move |window, cx| {
+            let prompt =
+                TrustPrompt::new(kiln_l10n::Text::verbatim("Trust it?"), |_| String::new());
+            let mut host = Host {
+                trust: RootTrust::new(prompt),
+                decided: Vec::new(),
+                failed: Vec::new(),
+            };
+            RootTrust::follow(&mut host, window, cx);
+            let canonical = move |_| resolves.map(remote);
+            RootTrust::resolve_location(&mut host, Some(remote(ROOT)), true, canonical, window, cx);
+            host
+        });
+        let host = window.root(cx).unwrap();
+        let cx = VisualTestContext::from_window(*window, cx);
+        (host, cx)
+    }
+
+    #[gpui::test]
+    fn a_root_that_cant_be_resolved_stays_untrusted_under_a_trusted_ancestor(
+        cx: &mut TestAppContext,
+    ) {
+        let (host, mut window) = opened(None, cx);
+        window.update(|_, cx| decide_location(&remote("ssh://neon/home/me"), true, cx));
+        window.run_until_parked();
+        host.read_with(&window, |host, _| {
+            assert!(!host.trust.trusted());
+            assert!(host.decided.is_empty(), "{:?}", host.decided);
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_resolution_is_tried_again_by_retry(cx: &mut TestAppContext) {
+        let (host, mut window) = opened(None, cx);
+        window.run_until_parked();
+        // Decided while unresolved: it waits for the root.
+        host.update(&mut window, |host, cx| {
+            RootTrust::set_trusted(host, true, cx)
+        });
+        window.update(|window, cx| {
+            host.update(cx, |host, cx| {
+                RootTrust::retry(host, |_| Some(remote(ROOT)), window, cx)
+            })
+        });
+        window.run_until_parked();
+        host.read_with(&window, |host, _| {
+            assert!(host.trust.trusted());
+            assert_eq!(host.decided, vec![Some(true)]);
+        });
+    }
+
+    #[gpui::test]
+    fn each_failed_resolution_is_told_after_a_retry_asked_too_soon(cx: &mut TestAppContext) {
+        let (host, mut window) = opened(None, cx);
+        // Asked for while the first attempt is under way: nothing to retry.
+        window.update(|window, cx| {
+            host.update(cx, |host, cx| {
+                RootTrust::retry(host, |_| Some(remote(ROOT)), window, cx)
+            })
+        });
+        window.run_until_parked();
+        host.read_with(&window, |host, _| {
+            assert!(!host.trust.trusted());
+            assert_eq!(host.failed, vec![1]);
+        });
+        // Told, the host retries, and fails again: told again.
+        window.update(|window, cx| {
+            host.update(cx, |host, cx| RootTrust::retry(host, |_| None, window, cx))
+        });
+        window.run_until_parked();
+        host.read_with(&window, |host, _| assert_eq!(host.failed, vec![1, 2]));
+    }
+
+    #[gpui::test]
+    fn the_hosts_told_the_roots_decision_as_it_settles(cx: &mut TestAppContext) {
+        let (host, mut window) = opened(Some(ROOT), cx);
+        window.run_until_parked();
+        window.update(|_, cx| decide_location(&remote(ROOT), false, cx));
+        window.run_until_parked();
+        // Again, unchanged: not told twice.
+        window.update(|_, cx| decide_location(&remote(ROOT), false, cx));
+        window.run_until_parked();
+        host.read_with(&window, |host, _| {
+            assert_eq!(host.decided, vec![None, Some(false)]);
+        });
+    }
 
     #[gpui::test]
     fn decided_is_the_nearest_decided_ancestors(cx: &mut TestAppContext) {

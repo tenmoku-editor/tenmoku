@@ -1,7 +1,7 @@
 //! A remote window takes nothing from this machine's trust file (T2302,
 //! security review 2 R1): its path text names a folder on the host, not
 //! one here, so a local decision about the same text or an ancestor of it
-//! must not trust it. Until per-host trust (T2073) it is never trusted.
+//! must not trust it. Only a decision on its host does (T2073).
 
 use fe_config::recent::ProjectLocation;
 use fe_gpui::{EditorSettings, EditorTheme};
@@ -44,10 +44,22 @@ fn opened(cx: &mut TestAppContext, remote: bool) -> (Entity<Workbench>, tempfile
 fn a_remote_window_is_not_trusted_by_a_local_folders_decision(cx: &mut TestAppContext) {
     let (workbench, _dir) = opened(cx, true);
     assert!(!workbench.read_with(cx, |w, _| w.root_trusted()));
-    // Trust This Folder does nothing there either.
+}
+
+#[gpui::test]
+fn trust_this_folder_in_a_remote_window_decides_on_its_host(cx: &mut TestAppContext) {
+    let (workbench, _dir) = opened(cx, true);
+    let root = workbench.read_with(cx, |w, _| w.root().unwrap().to_owned());
     workbench.update(cx, |w, cx| w.set_root_trust(true, cx));
     cx.run_until_parked();
-    assert!(!workbench.read_with(cx, |w, _| w.root_trusted()));
+    assert!(workbench.read_with(cx, |w, _| w.root_trusted()));
+    let uri = kiln::core::layout::LocationKey::Remote(format!("ssh://neon{}", root.display()));
+    cx.update(|cx| {
+        assert_eq!(
+            kiln_shell::trust::decided_location_itself(&uri, cx),
+            Some(true)
+        );
+    });
 }
 
 #[gpui::test]

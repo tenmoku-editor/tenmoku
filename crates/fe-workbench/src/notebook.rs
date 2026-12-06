@@ -88,6 +88,7 @@ use crate::{
     notebook_images::{self as images, Admitted, Calibration, Look, OutImage, Why},
     notebook_kernel::{self, CellId, Failure, Kernel, KernelEvent, KernelSpec, StreamName},
     pane::{Pane, Tab},
+    trust::TrustKeys,
     workbench::toast::{self, Toast},
     workbench_commands::markdown_preview,
 };
@@ -151,6 +152,7 @@ impl Workbench {
         let python = Python {
             environment,
             host: self.hosts.process.clone(),
+            trust: self.trust_keys(),
         };
         let hub = hub(cx);
         hub.update(cx, |hub, cx| {
@@ -174,23 +176,29 @@ impl Workbench {
         let Some(path) = editor.read(cx).model().path().map(Path::to_owned) else {
             return;
         };
-        let decisions = kiln_shell::trust::decisions(cx);
+        // The folder on the window's machine: a remote window's on its host.
+        let keys = self.trust_keys();
+        let decisions = keys.decisions(cx);
+        let fs = keys.is_remote().then(|| self.hosts.fs.clone());
         let blocking = cx.background_spawn(async move {
-            let folder = dunce::canonicalize(path.parent()?).ok()?;
+            let parent = path.parent()?;
+            let folder = match fs {
+                Some(fs) => fs.canonicalize(parent).ok()?,
+                None => dunce::canonicalize(parent).ok()?,
+            };
             (decisions(&folder) != Some(true)).then_some(folder)
         });
         cx.spawn_in(window, async move |_, cx| {
-            let Some(folder) = blocking.await else {
+            let Some(key) = blocking.await.and_then(|folder| keys.key(&folder)) else {
                 return;
             };
             let answer = cx.update(|window, cx| {
                 let prompt = crate::trust::prompt();
-                let detail = (prompt.detail)(&folder);
+                let (question, detail) = prompt.text(&key);
                 let buttons = [
                     gpui::PromptButton::ok(prompt.trust.resolve()),
                     gpui::PromptButton::cancel(prompt.dont_trust.resolve()),
                 ];
-                let question = prompt.question.resolve();
                 window.prompt(
                     gpui::PromptLevel::Warning,
                     &question,
@@ -202,7 +210,7 @@ impl Workbench {
             if let Ok(answer) = answer
                 && answer.await == Ok(0)
             {
-                cx.update(|_, cx| kiln_shell::trust::decide(&folder, true, cx))
+                cx.update(|_, cx| kiln_shell::trust::decide_location(&key, true, cx))
                     .ok();
             }
         })
@@ -218,11 +226,13 @@ struct Place {
 }
 
 /// What a kernel is started with: the Python environment the settings name,
-/// and the window's process host, which runs it.
+/// the window's process host, which runs it, and how the window keys its
+/// folders for trust: a remote window's are its host's.
 #[derive(Clone)]
 struct Python {
     environment: Option<String>,
     host: Arc<dyn ProcessHost>,
+    trust: TrustKeys,
 }
 
 /// Before `pane` draws: has its editors followed, gated by `on`, the
@@ -380,6 +390,8 @@ struct Engine {
     /// As named, and, once it has started, as resolved (a symlink's
     /// target is decided apart from the link's folder).
     folders: Vec<PathBuf>,
+    /// How the window that started it keys its folders for trust.
+    trust: TrustKeys,
 }
 
 /// Whose a run is: a document's cell.
@@ -823,6 +835,22 @@ impl Hub {
         images::release(cx);
     }
 
+    /// How the window showing `key`'s document keys its folders for trust:
+    /// that of the window with a pane gated on it, this machine's if none.
+    fn trust_of_doc(&self, key: DocKey, cx: &App) -> TrustKeys {
+        let panes: Vec<EntityId> = (self.editors.values())
+            .filter(|watched| watched.gated == Some(key))
+            .map(|watched| watched.pane)
+            .collect();
+        (cx.windows().into_iter())
+            .filter_map(|window| window.downcast::<Workbench>())
+            .filter_map(|window| window.read(cx).ok())
+            .find(|workbench| {
+                (workbench.panes(cx).iter()).any(|pane| panes.contains(&pane.entity_id()))
+            })
+            .map_or_else(TrustKeys::local, Workbench::trust_keys)
+    }
+
     /// The gated editors on `key`.
     fn editors_of(&self, key: DocKey) -> Vec<Entity<EditorView>> {
         (self.editors.values())
@@ -837,9 +865,10 @@ impl Hub {
         let Some(doc) = self.docs.get(&key) else {
             return;
         };
+        let keys = self.trust_of_doc(key, cx);
         let trusted = (doc.path.as_deref())
             .and_then(Path::parent)
-            .is_some_and(|folder| kiln_shell::trust::decided(folder, cx) == Some(true));
+            .is_some_and(|folder| keys.decided(folder, cx) == Some(true));
         let headers = doc.headers(trusted);
         *doc.headers.borrow_mut() = Headers(headers);
         for editor in self.editors_of(key) {
@@ -1020,6 +1049,19 @@ impl Hub {
         if !self.editors.contains_key(&id) {
             return;
         }
+        // A kernel would start from a script written on this machine, its
+        // folders resolved here, and engines are this machine's, by path,
+        // so a window on another host would reach a local one's: no kernel
+        // op works in a remote window until kernels start on the host (D §
+        // 9, docs/decisions/j8wvgszah0-remote-development.md).
+        let kernel = !matches!(
+            op,
+            NotebookOp::ClearOutputs | NotebookOp::ClearCellOutput | NotebookOp::ShowAllOutput
+        );
+        if kernel && python.trust.is_remote() {
+            let refused = Toast::warning(tr!("workbench-extensions-trust-remote-kernels"));
+            return toast::show(cx, refused);
+        }
         // The cells as the text is now, not as it was a moment ago.
         self.look(id, cx);
         let Some(key) = self.editors.get(&id).and_then(|watched| watched.gated) else {
@@ -1119,7 +1161,8 @@ impl Hub {
         // trusted root can be untrusted itself, and one under an untrusted
         // root trusted); the kernel runs in the root only if that's trusted
         // too.
-        let trusted = |folder: &Path| kiln_shell::trust::decided(folder, cx) == Some(true);
+        let keys = python.trust.clone();
+        let trusted = |folder: &Path| keys.decided(folder, cx) == Some(true);
         let folder = match root {
             Some(root) if path.starts_with(&root) && trusted(&root) => root,
             _ => parent.clone(),
@@ -1303,7 +1346,8 @@ impl Hub {
         engine.status = Some(Status::Idle);
         engine.folders = vec![folder.clone(), parent.clone()];
         let generation = engine.generation;
-        let decisions = kiln_shell::trust::decisions(cx);
+        engine.trust = python.trust.clone();
+        let decisions = python.trust.decisions(cx);
         let file = path.to_owned();
         let started = cx.background_spawn(async move {
             // The file's folder as well as where the kernel runs, both
@@ -1314,7 +1358,9 @@ impl Hub {
             let folder =
                 notebook_kernel::TrustedFolder::check(&folder, &decisions).map_err(refused)?;
             let resolved = vec![folder.path().to_owned(), parent.path().to_owned()];
-            let Python { environment, host } = python;
+            let Python {
+                environment, host, ..
+            } = python;
             let interpreter = notebook_kernel::interpreter(folder.path(), environment.as_deref());
             let dir = notebook_kernel::script_dir()
                 .ok_or_else(|| tr!("workbench-lens-notebook-no-state-dir").to_string())?;
@@ -1748,13 +1794,14 @@ impl Engine {
             told: false,
             next: None,
             folders: Vec::new(),
+            trust: TrustKeys::local(),
         }
     }
 
     /// Whether the kernel, if one was started, may still run: where it runs
-    /// and the file's folder both trusted.
+    /// and the file's folder both trusted, on its window's machine.
     fn still_trusted(&self, cx: &App) -> bool {
-        let trusted = |folder: &Path| kiln_shell::trust::decided(folder, cx) == Some(true);
+        let trusted = |folder: &Path| self.trust.decided(folder, cx) == Some(true);
         self.folders.iter().all(|folder| trusted(folder))
     }
 

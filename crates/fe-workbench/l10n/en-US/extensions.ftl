@@ -9,6 +9,19 @@ workbench-extensions-trust-detail =
 
     Trusting this folder lets Tenmoku start language servers in it and run its debug configurations, which can run the project's code: rust-analyzer runs build scripts and proc macros. Its subfolders are trusted too. Change this later with File > Trust This Folder or Untrust This Folder.
 
+# A remote folder's: $folder is the folder's name, $host the host it's on, as typed ("neon", "me@box:2222").
+workbench-extensions-trust-remote-question = Trust the folder { $folder } on { $host }?
+# $folder is the folder's path on $host; $plugins is workbench-extensions-trust-remote-plugins.
+workbench-extensions-trust-remote-detail =
+    { $folder } on { $host }
+
+    Trusting this folder lets Tenmoku start language servers, tasks, runs and notebook kernels in it on { $host }, which can run the project's code. Its subfolders on { $host } are trusted too, but not the same folders on another host or on this computer. Connecting to { $host } trusts none of its folders. { $plugins } Change this later with File > Trust This Folder or Untrust This Folder.
+workbench-extensions-trust-remote-plugins = Plugins from this project aren't loaded in remote windows.
+# The restricted-mode notice of a remote window whose folder isn't trusted: $folder is its path on $host; $plugins is workbench-extensions-trust-remote-plugins.
+workbench-extensions-trust-remote-restricted = Restricted mode: { $folder } on { $host } isn't trusted, so no language servers, tasks, runs or notebook kernels start in it. { $plugins }
+# A notebook kernel's run asked for in a remote window.
+workbench-extensions-trust-remote-kernels = Notebook kernels don't run in remote windows yet.
+
 ## Check for Updates (update_check.rs)
 
 workbench-extensions-update-checking = Checking for updates…

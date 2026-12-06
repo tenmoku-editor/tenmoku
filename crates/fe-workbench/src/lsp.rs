@@ -11,8 +11,10 @@
 //!   file under the root, at the root, only once it's trusted
 //!   ([`Workbench::root_trusted`]); for one outside it, or in a window with
 //!   no root, at its marker root, only if that's inside a folder the user
-//!   trusted, in any window ([`kiln_shell::trust::decided`]), followed as
-//!   decisions change. An untrusted one gets no prompt: its file is
+//!   trusted, in any window, on the window's machine
+//!   ([`Workbench::trust_keys`]), followed as decisions change; in a
+//!   remote window, none yet (no launcher runs one on its host). An
+//!   untrusted one gets no prompt: its file is
 //!   highlighted alone, and the status item says why. A new root gets a
 //!   new manager; the old one's servers shut down.
 //! - **Trusted settings.** While the root is trusted, its manager gets the
@@ -1568,15 +1570,24 @@ impl Workbench {
     /// applied, and for another marker root if it's inside a folder the
     /// user trusted, in any window ([`kiln_shell::trust::decided`]), but
     /// for none while a trusted root's settings are read, so none launches
-    /// with the filtered settings first. Again at each decision.
+    /// with the filtered settings first. Again at each decision. A folder's
+    /// trust is asked with the window's location ([`Workbench::trust_keys`]).
+    /// In a remote window none starts, trusted or not: its servers would
+    /// run on this machine, in the host's paths, and they're the host's to
+    /// run (D § 9, docs/decisions/j8wvgszah0-remote-development.md), which
+    /// no launcher does yet.
     fn set_lsp_trust(&mut self, cx: &mut Context<Self>) {
         let lsp = &self.lsp;
         let Some(manager) = lsp.manager.clone() else {
             return;
         };
+        if self.is_remote(cx) {
+            lock(&manager).set_trust(|_| false);
+            return;
+        }
         let (root, open) = (lsp.root.clone(), lsp.gate_open);
         let hold = !open && self.root_trusted();
-        let decided = kiln_shell::trust::decisions(cx);
+        let decided = self.trust_keys().decisions(cx);
         let asked = lsp.asked.clone();
         lock(&manager).set_trust(move |path| {
             lock(&asked).get_or_insert_with(|| path.to_owned());
@@ -2657,7 +2668,7 @@ impl Workbench {
         let buffer = buffer?;
         let document = lsp.documents.get(&buffer)?;
         let (name, root) = (document.server_name.clone()?, document.root.clone()?);
-        if lsp.root.as_ref() == Some(&root) || kiln_shell::trust::decided(&root, cx) == Some(true) {
+        if lsp.root.as_ref() == Some(&root) || self.trust_keys().decided(&root, cx) == Some(true) {
             return None;
         }
         Some((name, root))

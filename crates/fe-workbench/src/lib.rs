@@ -652,6 +652,10 @@ mod test_lens_tests;
 mod test_runnables_tests;
 #[cfg(test)]
 mod tests;
+// Beside `tests`, whose module list is another card's to change.
+#[cfg(test)]
+#[path = "tests/remote_trust.rs"]
+mod remote_trust_tests;
 #[cfg(test)]
 mod theme_tests;
 #[cfg(test)]

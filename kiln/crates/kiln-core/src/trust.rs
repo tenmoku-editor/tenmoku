@@ -18,9 +18,14 @@
 //! segment, a doubled or trailing slash) are two folders. The file keeps
 //! both in `[folders]`; a key written as a URI, `scheme://…`, is a remote
 //! folder's, which no canonical local path is (it's absolute). A remote
-//! folder has only its own decision for now: it never inherits from a
-//! local folder, nor from another URI, an ancestor on its own host
-//! included (which is the per-host ancestor rule's to add).
+//! folder inherits per host: its trust is that of the nearest of it and
+//! its ancestors on its own host with a decision, an ancestor being the
+//! URI cut back to a `/` of its path (`ssh://neon/home/me/src` for
+//! `ssh://neon/home/me/src/app`, down to `ssh://neon/`), with its scheme
+//! and host part as exact text. It never inherits from a local folder,
+//! nor from another host's (`ssh://me@neon/…` and `ssh://neon:2222/…` are
+//! other hosts than `ssh://neon/…`); nor does a local folder from a
+//! remote one.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -125,12 +130,16 @@ impl TrustStore {
     }
 
     /// The trust of the folder at `location`: a local one's as
-    /// [`trust_of`](Self::trust_of) has it, and a remote one's own
-    /// decision (see the module docs). No I/O.
+    /// [`trust_of`](Self::trust_of) has it, and a remote one's the
+    /// decision of the nearest of it and its ancestors on its own host that
+    /// has one (see the module docs). No I/O.
     pub fn trust_of_location(&self, location: &LocationKey) -> Trust {
         match location {
             LocationKey::Local(folder) => self.trust_of(folder),
-            LocationKey::Remote(_) => trust(self.decided_location(location)),
+            LocationKey::Remote(uri) => {
+                let decision = uri_ancestors(uri).find_map(|ancestor| self.remote.get(ancestor));
+                trust(decision.copied())
+            }
         }
     }
 
@@ -268,6 +277,24 @@ fn is_uri(text: &str) -> bool {
     scheme.len() >= 2
         && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
         && (scheme.bytes()).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// `uri` and its ancestors on its own host, nearest first: `uri` cut back
+/// to each `/` of its path in turn, the path's first `/` kept, so the last
+/// is the host's root (`ssh://neon/`). The scheme and host part, up to
+/// the path's first `/`, are never cut; a URI with no path has no
+/// ancestors.
+fn uri_ancestors(uri: &str) -> impl Iterator<Item = &str> {
+    let path = (uri.find("://")).and_then(|scheme| Some(scheme + 3 + uri[scheme + 3..].find('/')?));
+    let mut end = Some(uri.len());
+    std::iter::from_fn(move || {
+        let at = end?;
+        end = path.filter(|&path| at > path + 1).map(|path| {
+            let within = &uri[path + 1..at];
+            path + 1 + within.rfind('/').unwrap_or(0)
+        });
+        Some(&uri[..at])
+    })
 }
 
 /// A file's decisions: the local folders', and the remote ones'.
