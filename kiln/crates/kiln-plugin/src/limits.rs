@@ -34,6 +34,10 @@ pub const EVENT_QUEUE: usize = 256;
 /// The most bytes the host reads for a plugin at once, its component among them.
 pub const MAX_READ_BYTES: usize = 16 << 20;
 
+/// The most bytes of one `log.log` message the host passes on: a longer one is cut at a char
+/// boundary and ends with a marker naming the bytes dropped.
+pub const MAX_LOG_MESSAGE_BYTES: usize = 16 << 10;
+
 /// One plugin's interactive limits: what the user waits on (§3.1 of the stage 3 design). The
 /// default is the named constants; settings override them. The background tier's are
 /// [`BackgroundLimits`].

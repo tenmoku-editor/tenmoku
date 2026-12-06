@@ -29,6 +29,9 @@ use crate::Workbench;
 /// The most lines a plugin's log keeps: the oldest go first.
 pub(crate) const MAX_LINES: usize = 1000;
 
+/// The most bytes of messages a plugin's log keeps, beside [`MAX_LINES`]: the oldest go first.
+pub(crate) const MAX_BYTES: usize = 1 << 20;
+
 /// A line of a plugin's log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LogLine {
@@ -57,10 +60,45 @@ struct Logs {
 #[derive(Default)]
 struct Log {
     lines: VecDeque<LogLine>,
+    /// The bytes of `lines`' messages.
+    bytes: usize,
     /// How many lines it was ever written: the newest's number.
     written: u64,
     /// Woken with each line, while a tab follows it.
     followers: Vec<async_channel::Sender<()>>,
+}
+
+/// `message` as a line of at most [`MAX_BYTES`], cut at a char boundary into a fresh allocation, so
+/// the line holds no more memory than it shows.
+fn bounded(message: String) -> String {
+    if message.len() <= MAX_BYTES {
+        return message;
+    }
+    let mut end = MAX_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message[..end].to_owned()
+}
+
+/// What a tab showing `shown` rows of a log, up to its line number `seen`, does when the log is
+/// at `newest` with its oldest kept line numbered `retained_first`: add the new lines at the end,
+/// or, when lines the tab would still show were dropped for bytes, show the kept lines again.
+#[derive(Debug, PartialEq, Eq)]
+enum TabUpdate {
+    Append,
+    Rebuild,
+}
+
+fn tab_update(shown: u64, seen: u64, newest: u64, retained_first: u64) -> TabUpdate {
+    let first = seen
+        .saturating_sub(shown)
+        .max(newest.saturating_sub(MAX_LINES as u64));
+    if first < retained_first {
+        TabUpdate::Rebuild
+    } else {
+        TabUpdate::Append
+    }
 }
 
 impl PluginLogs {
@@ -70,14 +108,17 @@ impl PluginLogs {
         let line = LogLine {
             time: SystemTime::now(),
             level,
-            message: message.into(),
+            message: bounded(message.into()),
         };
         let mut logs = self.lock();
         let log = logs.plugins.entry(id.to_owned()).or_default();
-        if log.lines.len() == MAX_LINES {
-            log.lines.pop_front();
-        }
+        log.bytes += line.message.len();
         log.lines.push_back(line);
+        while log.lines.len() > MAX_LINES || log.bytes > MAX_BYTES {
+            if let Some(old) = log.lines.pop_front() {
+                log.bytes -= old.message.len();
+            }
+        }
         log.written += 1;
         // A full channel has a wake waiting already.
         log.followers
@@ -93,13 +134,29 @@ impl PluginLogs {
     /// Plugin `id`'s lines after its line number `seen` that it still
     /// keeps, and the newest's number.
     fn since(&self, id: &str, seen: u64) -> (u64, Vec<LogLine>) {
+        let (newest, lines, _) = self.since_kept(id, seen);
+        (newest, lines)
+    }
+
+    /// As [`since`](Self::since), and the number of the oldest line it still keeps.
+    fn since_kept(&self, id: &str, seen: u64) -> (u64, Vec<LogLine>, u64) {
         let logs = self.lock();
         let Some(log) = logs.plugins.get(id) else {
-            return (0, Vec::new());
+            return (0, Vec::new(), 0);
         };
         let new = usize::try_from(log.written - seen.min(log.written)).unwrap_or(usize::MAX);
         let skip = log.lines.len().saturating_sub(new);
-        (log.written, log.lines.iter().skip(skip).cloned().collect())
+        let kept = log.written - log.lines.len() as u64;
+        (
+            log.written,
+            log.lines.iter().skip(skip).cloned().collect(),
+            kept,
+        )
+    }
+
+    /// Plugin `id`'s kept lines, oldest first.
+    fn kept(&self, id: &str) -> Vec<LogLine> {
+        self.since(id, 0).1
     }
 
     /// Plugin `id`'s lines so far, the newest's number and what wakes with
@@ -196,6 +253,23 @@ fn append(editor: &mut EditorView, text: &str) {
     buffer.did_save();
 }
 
+/// How many log lines `editor`'s buffer shows.
+fn shown_rows(editor: &mut EditorView) -> u64 {
+    let model = editor.model_mut();
+    model.sync_display();
+    u64::from(model.buffer_mut().text().row_count().saturating_sub(1))
+}
+
+/// Replaces all of `editor`'s buffer with `text`, whole lines. The buffer stays clean.
+fn replace(editor: &mut EditorView, text: &str) {
+    let model = editor.model_mut();
+    model.sync_display();
+    let mut buffer = model.buffer_mut();
+    let end = buffer.len();
+    buffer.edit([(0..end, text)], Origin::User);
+    buffer.did_save();
+}
+
 /// The editors showing buffer `id`, in any window.
 fn showing(id: BufferId, cx: &App) -> Vec<Entity<EditorView>> {
     (cx.windows().into_iter())
@@ -250,10 +324,18 @@ fn follow(
             let shown = cx.update(|cx| {
                 let editors = showing(buffer, cx);
                 let editor = editors.first()?;
-                let (newest, lines) = logs(cx).since(&id, seen);
+                let logs = logs(cx);
+                let (newest, lines, retained_first) = logs.since_kept(&id, seen);
+                let shown = editor.update(cx, |editor, _| shown_rows(editor));
+                let update = tab_update(shown, seen, newest, retained_first);
                 seen = newest;
-                let text = text(&lines);
-                editor.update(cx, |editor, _| append(editor, &text));
+                if update == TabUpdate::Rebuild {
+                    let text = text(&logs.kept(&id));
+                    editor.update(cx, |editor, _| replace(editor, &text));
+                } else {
+                    let text = text(&lines);
+                    editor.update(cx, |editor, _| append(editor, &text));
+                }
                 // Each view of it catches up on its next frame.
                 editors
                     .iter()
@@ -266,6 +348,11 @@ fn follow(
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+pub(crate) fn tab_rebuilds(shown: u64, seen: u64, newest: u64, retained_first: u64) -> bool {
+    tab_update(shown, seen, newest, retained_first) == TabUpdate::Rebuild
 }
 
 #[cfg(test)]

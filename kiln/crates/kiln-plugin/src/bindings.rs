@@ -17,7 +17,12 @@ use std::time::Instant;
 
 use wasmtime::component::{HasSelf, Linker};
 
-use crate::{commands, data, events, fs, jobs, net, process, secrets, settings};
+use kiln_l10n::tr;
+
+use crate::{
+    commands, data, events, fs, jobs, limits::MAX_LOG_MESSAGE_BYTES, net, process, secrets,
+    settings,
+};
 
 wasmtime::component::bindgen!({
     world: "extension",
@@ -150,6 +155,24 @@ impl kiln::extension::types::Host for HostState {}
 
 impl kiln::extension::log::Host for HostState {
     fn log(&mut self, level: Level, message: String) {
-        (self.log)(level, message);
+        (self.log)(level, cap_log_message(message));
     }
+}
+
+/// `message`, cut to [`MAX_LOG_MESSAGE_BYTES`] at a char boundary with a marker naming the bytes
+/// dropped, if it is longer.
+fn cap_log_message(message: String) -> String {
+    let total = message.len();
+    if total <= MAX_LOG_MESSAGE_BYTES {
+        return message;
+    }
+    let mut end = MAX_LOG_MESSAGE_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    // A new allocation: truncating in place would keep the guest's whole message alive.
+    let mut capped = String::with_capacity(end + 64);
+    capped.push_str(&message[..end]);
+    capped.push_str(&tr!("kiln-plugin-log-cut", dropped = total - end));
+    capped
 }

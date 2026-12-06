@@ -208,6 +208,11 @@ A call into your plugin is held to these.
 - **Event queue:** 256 events wait for you; past that the host drops them and
   tells you with a `lagged` event.
 - **Read limit:** 16 MiB for one buffer read.
+- **Log:** a message past 16 KiB is cut, with a marker naming the bytes
+  dropped. Your plugin's log keeps at most 1000 lines and 1 MiB, dropping the
+  oldest first.
+- **Status items:** an item's text is cut at 256 characters and its tooltip at
+  4 KiB.
 
 ## API tour
 

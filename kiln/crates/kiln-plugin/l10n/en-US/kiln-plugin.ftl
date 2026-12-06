@@ -297,3 +297,6 @@ kiln-plugin-settings-schema-root = the schema's root "{ $keyword }" isn't in the
 ## itself; it is given the text and adds the file, line and column.
 kiln-plugin-settings-secret-in-file = "{ $key }" is a secret and can't be set in a settings file; ignored
 kiln-plugin-settings-not-project = "{ $key }" can't be set per project; ignored
+
+## A plugin's log message cut at the host boundary: what is appended.
+kiln-plugin-log-cut = … [{ $dropped } bytes dropped]

@@ -22,6 +22,33 @@ use crate::fastedit::editor::status::{Host, Item};
 /// How many items one plugin may show at once.
 pub const MAX_ITEMS_PER_PLUGIN: usize = 64;
 
+/// The most chars of an item's text; the host cuts a longer one.
+pub const MAX_TEXT_CHARS: usize = 256;
+
+/// The most bytes of an item's tooltip; the host cuts a longer one at a char boundary.
+pub const MAX_TOOLTIP_BYTES: usize = 4 << 10;
+
+/// `text` cut to `max` chars.
+fn cut_chars(text: String, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        // A new allocation: truncating in place would keep the plugin's whole string alive.
+        Some((end, _)) => text[..end].to_owned(),
+        None => text,
+    }
+}
+
+/// `text` cut to `max` bytes, at a char boundary.
+fn cut_bytes(text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
 /// A plugin's status-bar item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusItem {
@@ -250,8 +277,8 @@ impl Host for HostState {
         let item = StatusItem {
             plugin: plugin.clone(),
             id: item.id,
-            text: item.text,
-            tooltip: item.tooltip,
+            text: cut_chars(item.text, MAX_TEXT_CHARS),
+            tooltip: (item.tooltip).map(|tooltip| cut_bytes(tooltip, MAX_TOOLTIP_BYTES)),
             command,
             alignment: item.alignment,
         };
@@ -261,5 +288,27 @@ impl Host for HostState {
     fn remove_item(&mut self, id: String) -> Result<(), Error> {
         let attached = self.status.granted("fastedit:editor/status.remove-item")?;
         attached.items.remove(&attached.plugin, attached.load, &id)
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+
+    #[test]
+    fn text_is_cut_at_chars_and_a_tooltip_at_a_char_boundary() {
+        assert_eq!(
+            cut_chars("é".repeat(300), MAX_TEXT_CHARS).chars().count(),
+            256
+        );
+        assert_eq!(cut_chars("short".into(), MAX_TEXT_CHARS), "short");
+        let tooltip = cut_bytes("é".repeat(3000), MAX_TOOLTIP_BYTES);
+        assert_eq!(tooltip.len(), MAX_TOOLTIP_BYTES);
+        assert!(tooltip.capacity() <= MAX_TOOLTIP_BYTES);
+        assert!(cut_chars("é".repeat(300), MAX_TEXT_CHARS).capacity() <= 2 * MAX_TEXT_CHARS);
+        assert_eq!(
+            cut_bytes("🙂".repeat(2000), MAX_TOOLTIP_BYTES).len(),
+            MAX_TOOLTIP_BYTES
+        );
     }
 }
