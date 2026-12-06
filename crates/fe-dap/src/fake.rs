@@ -1112,14 +1112,18 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
         }
     }
 
-    /// Sends the failures already let go, ahead of anything else queued.
-    async fn send_ready_failures(&mut self) {
-        let ready = std::mem::take(&mut self.ready);
-        for action in ready {
-            if matches!(action, HeldAction::Fail(..)) {
+    /// Acts on what has been let go, in order, as far as the last failure.
+    /// What follows it stays queued.
+    async fn act_through_last_failure(&mut self) {
+        let through = self
+            .ready
+            .iter()
+            .rposition(|action| matches!(action, HeldAction::Fail(..)))
+            .map_or(0, |at| at + 1);
+        // Acting only adds to the back of the queue.
+        for _ in 0..through {
+            if let Some(action) = self.ready.pop_front() {
                 self.act(action).await;
-            } else {
-                self.ready.push_back(action);
             }
         }
     }
@@ -1400,12 +1404,15 @@ impl<W: AsyncWrite + Unpin> Adapter<W> {
                 self.respond::<request::Terminate>(&request, &Empty::default())
                     .await;
                 self.end_startup().await;
-                // A failure held for the terminate goes out before the end:
-                // the session closes the transport on `terminated`, which
-                // would otherwise race the failure's send.
+                // A failure held for the terminate goes out before the end,
+                // behind what was held before it: the session closes the
+                // transport on `terminated`, which would otherwise race the
+                // failure's send.
                 if self.started && self.run != Run::Ended {
+                    // A held resume let go here no longer runs the program.
+                    self.run = Run::Ended;
                     self.release_trigger(Trigger::Terminate, None);
-                    self.send_ready_failures().await;
+                    self.act_through_last_failure().await;
                     self.end().await;
                 } else {
                     self.event::<event::Terminated>(&TerminatedBody::default())

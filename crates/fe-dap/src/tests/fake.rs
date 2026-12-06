@@ -660,6 +660,59 @@ fn a_resume_failure_delayed_until_after_a_terminate() {
 }
 
 #[test]
+fn replies_and_failures_held_for_a_terminate_go_in_order() {
+    let reply = |command, occurrence| Fault {
+        occurrence,
+        ..Fault::new(command, FaultKind::ReplyAfter(Trigger::Terminate))
+    };
+    let failure = Fault::new(
+        "evaluate",
+        FaultKind::FailAfter {
+            trigger: Trigger::Terminate,
+            message: "cancelled".into(),
+        },
+    );
+    let script = Script {
+        // A reply and a resume ahead of the failure, and a reply behind it.
+        faults: vec![
+            reply("threads", 1),
+            reply("next", 1),
+            failure,
+            reply("threads", 2),
+        ],
+        ..Script::default()
+    };
+    let mut client = client(script);
+    client.start(&[point()]);
+    client.wait_sent("event:stopped(breakpoint)");
+    let before = client.sent().len();
+    client.send::<request::Threads>(&Empty::default());
+    client.next();
+    client.send::<request::Evaluate>(&EvaluateArguments {
+        expression: "x".into(),
+        ..Default::default()
+    });
+    client.send::<request::Threads>(&Empty::default());
+    let terminate = client.send::<request::Terminate>(&TerminateArguments::default());
+    client.response(terminate);
+    client.sync();
+    assert_eq!(
+        client.sent_after(before),
+        [
+            "response:terminate",
+            "response:threads",
+            "response:next!",
+            "response:evaluate!",
+            "event:thread(exited)",
+            "event:exited",
+            "event:terminated",
+            "response:threads",
+            "response:threads",
+        ]
+    );
+}
+
+#[test]
 fn a_variables_reply_delayed_past_a_step() {
     let script = Script {
         faults: vec![Fault::new(
