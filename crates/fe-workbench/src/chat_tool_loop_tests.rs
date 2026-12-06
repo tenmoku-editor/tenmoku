@@ -24,14 +24,9 @@ use fe_chat::{
 use fe_chat_anthropic::ApiKey;
 use fe_chat_view::{ChatOptions, ChatView, PermissionAnswer, ToolStatus};
 use fe_command::{ContextFrame, ContextStack, Invocation};
-use fe_config::SettingsStore;
 use fe_gpui::commands::RunCommand;
 use gpui::{AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
-use kiln::{
-    Config,
-    core::secrets::MemoryStore,
-    platform::config::{BatchSender, batch_channel},
-};
+use kiln::core::secrets::MemoryStore;
 use serde_json::{Value, json};
 
 use super::{CommandPath, Held};
@@ -190,20 +185,6 @@ fn answer(
     });
     assert!(answered, "a prompt waited about {id}");
     draw(cx);
-}
-
-/// kiln's settings service over a user settings file holding `text`.
-fn settings(dir: &Path, text: &str, cx: &mut TestAppContext) -> BatchSender {
-    let path = dir.join(fe_config::paths::SETTINGS_FILE);
-    fs::write(&path, text).unwrap();
-    let store = SettingsStore::load(Some(path), None);
-    let (sender, batches) = batch_channel();
-    let config = Config::new("dev.fastedit.test", "fastedit")
-        .settings_store(store.into_inner())
-        .watch_with(batches);
-    cx.update(|cx| assert_eq!(kiln::init(cx, config), []));
-    cx.run_until_parked();
-    sender
 }
 
 /// A reply that calls each of `calls`, `(id, tool, input)`.
@@ -637,7 +618,7 @@ fn dispatch_in_chat(id: &str, cx: &mut VisualTestContext) {
 #[gpui::test]
 fn edits_run_in_the_calls_order_whatever_is_answered_first(cx: &mut TestAppContext) {
     let config = tempfile::tempdir().unwrap();
-    let _sender = settings(
+    let (_, _sender) = crate::tests::settings_file(
         config.path(),
         "[agents.permissions]\npropose_edit = \"ask\"\n",
         cx,

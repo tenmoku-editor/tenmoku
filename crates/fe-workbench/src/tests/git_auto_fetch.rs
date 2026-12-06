@@ -14,13 +14,9 @@ use std::{
     time::Duration,
 };
 
-use fe_config::{Settings, SettingsEvent, SettingsStore};
+use fe_config::{Settings, SettingsEvent};
 use fe_gpui::{EditorSettings, EditorTheme};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
-use kiln::{
-    Config,
-    platform::config::{BatchSender, batch_channel},
-};
 
 use super::{CHECK_EVERY, MAX_WAIT, test_logs, test_sleep, test_state, test_watches, wait};
 use crate::{
@@ -121,21 +117,6 @@ impl Fixture {
     fn remote_head(&self) -> String {
         git(&self.other, &["rev-parse", "HEAD"])
     }
-}
-
-/// kiln's settings service over a user settings file holding `text`, and
-/// the sender that reloads it.
-fn settings(dir: &Path, text: &str, cx: &mut TestAppContext) -> (PathBuf, BatchSender) {
-    let path = dir.join(fe_config::paths::SETTINGS_FILE);
-    fs::write(&path, text).unwrap();
-    let store = SettingsStore::load(Some(path.clone()), None);
-    let (sender, batches) = batch_channel();
-    let config = Config::new("dev.fastedit.test", "fastedit")
-        .settings_store(store.into_inner())
-        .watch_with(batches);
-    cx.update(|cx| assert_eq!(kiln::init(cx, config), []));
-    cx.run_until_parked();
-    (path, sender)
 }
 
 fn init(cx: &mut TestAppContext) {
@@ -352,7 +333,8 @@ fn a_commit_pushed_elsewhere_shows_as_behind_after_one_interval(cx: &mut TestApp
 fn the_settings_turn_it_off_and_change_the_interval(cx: &mut TestAppContext) {
     let fixture = fixture();
     let config = tempfile::tempdir().unwrap();
-    let (path, sender) = settings(config.path(), "[git]\nauto_fetch = false\n", cx);
+    let (path, sender) =
+        crate::tests::settings_file(config.path(), "[git]\nauto_fetch = false\n", cx);
     init(cx);
     let (workbench, mut vcx) = window(cx, &fixture.work);
     let vcx = &mut vcx;

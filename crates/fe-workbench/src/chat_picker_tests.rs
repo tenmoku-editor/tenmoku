@@ -3,21 +3,16 @@
 //! provider is a [`ScriptedProvider`] from the panel's test factory: no
 //! network.
 
-use std::{fs, path::Path, rc::Rc, sync::Arc};
+use std::{path::Path, rc::Rc, sync::Arc};
 
 use fe_chat::{
     ApiMessage, BlockKind, ChatEvent, ChatProvider, Effort, ScriptedProvider, StopReason,
 };
 use fe_chat_view::SendMessage;
 use fe_command::{ContextFrame, ContextStack, Invocation};
-use fe_config::SettingsStore;
 use fe_gpui::commands::RunCommand;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
-use kiln::{
-    Config,
-    core::secrets::MemoryStore,
-    platform::config::{BatchSender, batch_channel},
-};
+use kiln::core::secrets::MemoryStore;
 use serde_json::json;
 
 use super::{ChatPanel, KeySource, picker_choices};
@@ -59,21 +54,6 @@ fn run_store(cx: &mut VisualTestContext) {
             break;
         }
     }
-}
-
-/// kiln's settings service over a user settings file holding `text`, and
-/// the sender that would reload it, kept for the test's length.
-fn settings(dir: &Path, text: &str, cx: &mut TestAppContext) -> BatchSender {
-    let path = dir.join(fe_config::paths::SETTINGS_FILE);
-    fs::write(&path, text).unwrap();
-    let store = SettingsStore::load(Some(path), None);
-    let (sender, batches) = batch_channel();
-    let config = Config::new("dev.fastedit.test", "fastedit")
-        .settings_store(store.into_inner())
-        .watch_with(batches);
-    cx.update(|cx| assert_eq!(kiln::init(cx, config), []));
-    cx.run_until_parked();
-    sender
 }
 
 /// A finished reply of `text`, with a thinking block.
@@ -167,7 +147,7 @@ fn ask(panel: &Entity<ChatPanel>, question: &str, cx: &mut VisualTestContext) {
 #[gpui::test]
 fn header_shows_model_and_effort(cx: &mut TestAppContext) {
     let config = tempfile::tempdir().unwrap();
-    let _sender = settings(
+    let (_, _sender) = crate::tests::settings_file(
         config.path(),
         "[chat]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n",
         cx,
@@ -270,7 +250,7 @@ fn pick_on_turned_chat_applies_on_next_send(cx: &mut TestAppContext) {
 #[gpui::test]
 fn typed_in_model_listed(cx: &mut TestAppContext) {
     let config = tempfile::tempdir().unwrap();
-    let _sender = settings(
+    let (_, _sender) = crate::tests::settings_file(
         config.path(),
         "[chat]\nmodel = \"claude-opus-6-preview\"\n",
         cx,

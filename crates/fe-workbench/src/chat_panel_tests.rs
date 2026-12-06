@@ -24,14 +24,11 @@ use fe_chat::{
 use fe_chat_anthropic::ApiKey;
 use fe_chat_view::{ChatOptions, RetryTurn, SendMessage};
 use fe_command::{ContextFrame, ContextStack, Invocation};
-use fe_config::SettingsStore;
 use fe_gpui::commands::RunCommand;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 use kiln::{
-    Config,
     command::Capability,
     core::secrets::{MemoryStore, SecretError, SecretStore as _},
-    platform::config::{BatchSender, batch_channel},
 };
 
 use super::{CHAT_CAPABILITIES, ChatPanel, ChatStateDir, KeyOrigin, KeySource, Keychain};
@@ -303,21 +300,6 @@ max_tokens = 2048
 fallbacks = true
 ";
 
-/// kiln's settings service over a user settings file holding `text`, and
-/// the sender that reloads it.
-fn settings(dir: &Path, text: &str, cx: &mut TestAppContext) -> (std::path::PathBuf, BatchSender) {
-    let path = dir.join(fe_config::paths::SETTINGS_FILE);
-    fs::write(&path, text).unwrap();
-    let store = SettingsStore::load(Some(path.clone()), None);
-    let (sender, batches) = batch_channel();
-    let config = Config::new("dev.fastedit.test", "fastedit")
-        .settings_store(store.into_inner())
-        .watch_with(batches);
-    cx.update(|cx| assert_eq!(kiln::init(cx, config), []));
-    cx.run_until_parked();
-    (path, sender)
-}
-
 /// The panel's chat's model, effort and thinking, and its options.
 fn chat_settings(
     panel: &Entity<ChatPanel>,
@@ -337,7 +319,7 @@ fn chat_settings(
 #[gpui::test]
 fn new_chats_take_settings_and_grants(cx: &mut TestAppContext) {
     let config = tempfile::tempdir().unwrap();
-    let (path, sender) = settings(config.path(), CHAT, cx);
+    let (path, sender) = crate::tests::settings_file(config.path(), CHAT, cx);
     let dir = tempfile::tempdir().unwrap();
     let (workbench, cx) = opened(cx, dir.path());
     let made = scripted(cx);
@@ -649,7 +631,7 @@ mod store;
 #[gpui::test]
 fn chat_picker_effort_rows_are_disabled_for_haiku(cx: &mut TestAppContext) {
     let config = tempfile::tempdir().unwrap();
-    let _sender = settings(
+    let (_, _sender) = crate::tests::settings_file(
         config.path(),
         "[chat]\nmodel = \"claude-haiku-4-5\"\neffort = \"high\"\n",
         cx,
