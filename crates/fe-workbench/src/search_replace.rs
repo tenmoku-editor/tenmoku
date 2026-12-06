@@ -715,13 +715,12 @@ fn write_beneath(
     read_stamp: DiskStamp,
 ) -> Result<DiskStamp, BeneathRefused> {
     use fe_project::beneath;
+    #[cfg(target_os = "macos")]
+    use std::os::unix::io::AsRawFd as _;
     use std::{
         ffi::OsString,
         io::Write as _,
-        os::unix::{
-            fs::{MetadataExt as _, PermissionsExt as _},
-            io::AsRawFd as _,
-        },
+        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
         sync::atomic::{AtomicU64, Ordering},
     };
 
