@@ -193,3 +193,24 @@ workbench-lane-refused-session = That agent session already has a lane
 workbench-lane-refused-exhausted = No lane numbers are left for this folder
 workbench-lane-refused-pending = This folder's agent lanes are still being opened: try again in a moment
 workbench-lane-refused-reopen = This folder's trust changed: open it again to have agent lanes here
+# Reviewing a lane's changes, and bringing your files into its worktree.
+command-agent-review_lane = Review Lane
+command-agent-update_lane = Update Lane
+# A lane command with no lane to act on.
+workbench-lane-none = No agent lane to act on
+# The toast once your files are in lane $lane's worktree.
+workbench-lane-updated = Lane { $lane } has your saved files
+# Update Lane refused. $revision is the lane's newest revision's number.
+workbench-lane-update-undecided = Decide every change in revision { $revision } before updating the lane
+workbench-lane-update-changed = The agent has written since the last review: review the lane first
+workbench-lane-update-no-worktree = This lane has no worktree to update
+workbench-lane-update-busy = The lane's worktree is busy: try again in a moment
+# $files lists the files both you and the agent changed, $count of them.
+workbench-lane-update-conflicts = { $count ->
+    [one] Can't update the lane: you and the agent both changed { $files }
+   *[other] Can't update the lane: you and the agent both changed these files: { $files }
+}
+# $error is what git or the system said.
+workbench-lane-update-failed = Couldn't update the lane: { $error }
+# Update Lane stopped after writing some files. $reason is why, a sentence.
+workbench-lane-update-partly = Only some of your files reached the lane. { $reason }

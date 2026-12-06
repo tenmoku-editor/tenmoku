@@ -9,8 +9,11 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | ID | Title | macOS | Linux and Windows |
 |---|---|---|---|
 | `agent.diff_lane_file` | Show Lane Changes to Active File | — | — |
+| `agent.new_terminal` | New Agent Terminal | — | — |
+| `agent.review_lane` | Review Lane | — | — |
 | `agent.show_audit_log` | Show Agent Audit Log | — | — |
 | `agent.show_panel` | Show Agents | — | — |
+| `agent.update_lane` | Update Lane | — | — |
 
 ## `ai`
 

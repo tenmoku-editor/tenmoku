@@ -612,60 +612,11 @@ fn split(rel: &Path) -> Result<(&Path, &OsStr), BeneathRefused> {
     Ok((rel.parent().unwrap_or(Path::new("")), name))
 }
 
-/// The folder at `rel` beneath `boundary`'s folder, if that's still the
+/// The folder at `rel` beneath `beneath`'s folder, if that's still the
 /// folder the search searched and every folder on the way is one, opened a
-/// component at a time following no symlink; else why the file in it is
-/// skipped.
-#[cfg(unix)]
-fn open_folder_beneath(beneath: &Beneath, rel: &Path) -> Result<File, BeneathRefused> {
-    use std::{
-        os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
-        path::Component,
-    };
-
-    fn moved() -> BeneathRefused {
-        BeneathRefused::Moved
-    }
-    let flags = SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // The folder itself, from the file system's root a component at a time
-    // too: its resolved path has no symlink, so one on the way now means it
-    // or a folder above it was swapped.
-    let mut root = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open("/")
-        .map_err(|_| moved())?;
-    for name in beneath.resolved.components() {
-        match name {
-            Component::RootDir => {}
-            Component::Normal(name) => {
-                root = open_at(&root, name, flags, 0).map_err(|_| moved())?;
-            }
-            _ => return Err(moved()),
-        }
-    }
-    let metadata = root.metadata().map_err(|_| moved())?;
-    if (metadata.dev(), metadata.ino()) != beneath.id {
-        return Err(moved());
-    }
-    let mut at = root;
-    for name in rel.components() {
-        let Component::Normal(name) = name else {
-            return Err(BeneathRefused::Outside);
-        };
-        at = open_at(&at, name, flags, 0).map_err(|error| match error.raw_os_error() {
-            Some(libc::ENOENT) => BeneathRefused::Gone,
-            Some(libc::ELOOP | libc::ENOTDIR) => BeneathRefused::LeftProject,
-            _ => BeneathRefused::Unreadable(error),
-        })?;
-    }
-    Ok(at)
-}
-
-/// [`open_folder_beneath`] on Windows: the folder from its volume's root a
-/// component at a time, then each folder on the way, following no symlink
-/// or junction (fe-project's `beneath`).
-#[cfg(windows)]
+/// component at a time following no symlink or junction (fe-project's
+/// `beneath`); else why the file in it is skipped.
+#[cfg(any(unix, windows))]
 fn open_folder_beneath(folder: &Beneath, rel: &Path) -> Result<File, BeneathRefused> {
     use fe_project::beneath;
     use std::path::Component;
@@ -673,6 +624,9 @@ fn open_folder_beneath(folder: &Beneath, rel: &Path) -> Result<File, BeneathRefu
     fn moved() -> BeneathRefused {
         BeneathRefused::Moved
     }
+    // The folder itself, from the file system's root a component at a time
+    // too: its resolved path has no symlink, so one on the way now means it
+    // or a folder above it was swapped.
     let root = beneath::open_folder(&folder.resolved).map_err(|_| moved())?;
     if beneath::identity(&root).ok() != Some(folder.id) {
         return Err(moved());
@@ -700,39 +654,9 @@ fn open_folder_beneath(_: &Beneath, _: &Path) -> Result<File, BeneathRefused> {
     Err(BeneathRefused::Unsupported)
 }
 
-/// How folders are opened on the way to a file: only to look up what's in
-/// them, which needs search permission alone (`O_SEARCH` on macOS, as
-/// fe-project's walk opens them, and `O_PATH` on Linux), so a project
-/// beneath a folder that can be searched but not read is reached as the
-/// search reached it.
-#[cfg(target_os = "macos")]
-const SEARCH: libc::c_int = libc::O_SEARCH;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const SEARCH: libc::c_int = libc::O_PATH;
-#[cfg(all(
-    unix,
-    not(any(target_os = "macos", target_os = "linux", target_os = "android"))
-))]
-const SEARCH: libc::c_int = libc::O_RDONLY;
-
-/// The regular file `name` in `folder`, opened following no symlink and
-/// waiting on no FIFO; else why it's skipped.
-#[cfg(unix)]
-fn open_in(folder: &File, name: &OsStr) -> Result<File, BeneathRefused> {
-    let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let file = open_at(folder, name, flags, 0).map_err(|error| match error.raw_os_error() {
-        Some(libc::ENOENT) => BeneathRefused::Gone,
-        Some(libc::ELOOP | libc::ENOTDIR) => BeneathRefused::NotRegular,
-        _ => BeneathRefused::Unreadable(error),
-    })?;
-    match file.metadata() {
-        Ok(metadata) if metadata.is_file() => Ok(file),
-        Ok(_) => Err(BeneathRefused::NotRegular),
-        Err(error) => Err(BeneathRefused::Unreadable(error)),
-    }
-}
-
-#[cfg(windows)]
+/// The regular file `name` in `folder`, opened following no symlink or
+/// junction and waiting on no FIFO; else why it's skipped.
+#[cfg(any(unix, windows))]
 fn open_in(folder: &File, name: &OsStr) -> Result<File, BeneathRefused> {
     use fe_project::beneath;
     let file = beneath::open_file_in(folder, name).map_err(|error| {
@@ -754,32 +678,6 @@ fn open_in(folder: &File, name: &OsStr) -> Result<File, BeneathRefused> {
 #[cfg(not(any(unix, windows)))]
 fn open_in(_: &File, _: &OsStr) -> Result<File, BeneathRefused> {
     Err(BeneathRefused::Unsupported)
-}
-
-/// `openat(2)` of `name` in `folder`.
-#[cfg(unix)]
-fn open_at(
-    folder: &File,
-    name: &OsStr,
-    flags: libc::c_int,
-    mode: libc::c_uint,
-) -> io::Result<File> {
-    use std::{
-        ffi::CString,
-        os::unix::{
-            ffi::OsStrExt as _,
-            io::{AsRawFd as _, FromRawFd as _},
-        },
-    };
-    let name =
-        CString::new(name.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    // SAFETY: `folder` is an open file and `name` a NUL-terminated string.
-    let fd = unsafe { libc::openat(folder.as_raw_fd(), name.as_ptr(), flags, mode) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` was just opened, and nothing else owns it.
-    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 /// Writes `snapshot` over the file at `rel` beneath `boundary`'s folder,
@@ -816,11 +714,11 @@ fn write_beneath(
     bytes: &[u8],
     read_stamp: DiskStamp,
 ) -> Result<DiskStamp, BeneathRefused> {
+    use fe_project::beneath;
     use std::{
         ffi::OsString,
         io::Write as _,
         os::unix::{
-            ffi::OsStrExt as _,
             fs::{MetadataExt as _, PermissionsExt as _},
             io::AsRawFd as _,
         },
@@ -848,13 +746,9 @@ fn write_beneath(
         std::process::id(),
         TEMPS.fetch_add(1, Ordering::Relaxed)
     ));
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let temp = open_at(&folder, &temp_name, flags, 0o600).map_err(BeneathRefused::NotSaved)?;
+    let temp = beneath::create_new_in(&folder, &temp_name).map_err(BeneathRefused::NotSaved)?;
     let remove_temp = |why: BeneathRefused| {
-        if let Ok(name) = std::ffi::CString::new(temp_name.as_bytes()) {
-            // SAFETY: `folder` is an open folder and `name` NUL-terminated.
-            unsafe { libc::unlinkat(folder.as_raw_fd(), name.as_ptr(), 0) };
-        }
+        beneath::remove_file_in(&folder, &temp_name).ok();
         why
     };
     #[cfg(target_os = "macos")]
@@ -906,23 +800,12 @@ fn write_beneath(
         return Err(remove_temp(BeneathRefused::LeftProject));
     }
     as_read(&folder).map_err(remove_temp)?;
-    let (from, to) = (
-        std::ffi::CString::new(temp_name.as_bytes()),
-        std::ffi::CString::new(name.as_bytes()),
-    );
-    let (Ok(from), Ok(to)) = (from, to) else {
-        return Err(remove_temp(BeneathRefused::Outside));
-    };
-    let fd = folder.as_raw_fd();
-    // SAFETY: `fd` is an open folder and both names NUL-terminated.
-    if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
-        let error = io::Error::last_os_error();
-        return Err(remove_temp(BeneathRefused::NotSaved(error)));
-    }
+    beneath::rename_replacing_in(&folder, &temp_name, name)
+        .map_err(|error| remove_temp(BeneathRefused::NotSaved(error)))?;
     // The rename on disk too, as far as the folder can be synced: its
     // handle is only for lookups, so it's opened to read for it.
     let read_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    if let Ok(folder) = open_at(&folder, OsStr::new("."), read_flags, 0) {
+    if let Ok(folder) = beneath::open_at(&folder, OsStr::new("."), read_flags, 0) {
         folder.sync_all().ok();
     }
     #[cfg(test)]

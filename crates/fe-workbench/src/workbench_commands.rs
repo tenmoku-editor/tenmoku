@@ -2326,6 +2326,33 @@ impl Workbench {
         self.new_terminal_with_profile(profile, cx.window, cx.cx);
     }
 
+    /// New Agent Terminal
+    #[command(id = "agent.new_terminal")]
+    fn new_agent_terminal_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.new_agent_terminal(cx.window, cx.cx);
+    }
+
+    /// Review Lane
+    ///
+    /// Of the lane its `lane` argument numbers, else the active terminal's,
+    /// else the first worktree lane waiting for review, else working.
+    #[command(id = "agent.review_lane")]
+    fn review_agent_lane_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.review_lane_command(cx.window, cx.cx);
+    }
+
+    /// Update Lane
+    ///
+    /// Brings your saved files into the lane's worktree; the lane is chosen
+    /// as Review Lane chooses it.
+    #[command(id = "agent.update_lane")]
+    fn update_agent_lane_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.update_lane_command(cx.cx);
+    }
+
     /// Kill Terminal
     #[command(id = "terminal.close")]
     fn close_terminal_command(&mut self, cx: &mut Cx<Self>) {

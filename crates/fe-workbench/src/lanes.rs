@@ -23,9 +23,11 @@
 //!   or recorded. A chat replaced is held until nothing of it is left to
 //!   decide; what left its work accepted is settled once.
 //!
-//! Review ([`Workbench::review_lane`]) shows the first of that work it can:
-//! work whose tab was closed is followed to its file opened again, and work
-//! that can't be shown is passed over for the next.
+//! Review ([`Workbench::review_lane`]) shows the first of a lane's work it
+//! can: work whose tab was closed is followed to its file opened again, and
+//! work that can't be shown is passed over for the next. A worktree lane's
+//! turn the panel shows still has its decisions read into the lane's ledger
+//! (`lane_worktree.rs`), and is recorded as that, not as a patch.
 //!
 //! The workbench counts a lane's hunks ([`Workbench::sync_lanes`]) whenever
 //! the AI Changes panel is listed again and as the open editors'
@@ -1738,8 +1740,8 @@ pub(crate) fn follow_turn_file(
 impl LaneStore {
     /// Shows `changeset`, a turn of lane `id`'s, in the AI Changes panel in
     /// place of the turn shown before, which stays in its lane's work while
-    /// it has hunks to decide. Only lane 1's turns show there; another
-    /// lane's is kept in its work.
+    /// it has hunks to decide. Only lane 1's turns show there at once;
+    /// another lane's is kept in its work until Review brings it.
     pub(crate) fn set_changeset(
         workbench: &mut Workbench,
         id: LaneId,
@@ -1941,8 +1943,8 @@ impl Workbench {
         self.sync_lanes(cx);
     }
 
-    /// Rejects every undecided hunk of lane `id`'s work, kept turns and
-    /// loose proposals, as clearing an Abandoned lane does once the user
+    /// Rejects every undecided hunk of lane `id`'s work, kept turns, the
+    /// shown one and loose proposals, as clearing an Abandoned lane does once the user
     /// says so; no text is touched. A hunk whose buffer an editor holds is
     /// rejected through it, so its counts follow; one whose buffer none
     /// holds any more is rejected as recorded
@@ -1957,24 +1959,7 @@ impl Workbench {
             };
             let mut remaining = 0;
             for turn in &mut work.turns {
-                let entries = with_editors(&editors, &mut turn.made, cx, |set| {
-                    // A file whose buffer is gone reports a conflict here,
-                    // and is rejected below.
-                    let _ = turn.changeset.reject_all(set);
-                    turn.changeset.files(set)
-                });
-                turn.changeset.forget_detached();
-                for entry in &entries {
-                    match turn.changeset.proposal(&entry.path) {
-                        Some((_, proposal)) => {
-                            let mut proposal = proposal.borrow_mut();
-                            proposal.reject_undecided();
-                            remaining += undecided(&proposal);
-                        }
-                        // A new file, rejected without a buffer.
-                        None => remaining += entry.counts.pending,
-                    }
-                }
+                remaining += reject_turn(turn, &editors, cx);
             }
             for loose in &mut work.loose {
                 let mut proposal = loose.proposal.borrow_mut();
@@ -1984,6 +1969,8 @@ impl Workbench {
             }
             remaining
         });
+        let shown = (self.ai_changes.as_mut()).filter(|state| state.lane == Some(id));
+        let remaining = remaining + shown.map_or(0, |turn| reject_turn(turn, &editors, cx));
         for editor in &editors {
             editor.update(cx, |_, cx| cx.notify());
         }
@@ -2009,19 +1996,23 @@ impl Workbench {
     /// Work that can't be shown (its file gone or changed, or a new file
     /// while a refactor preview has the panel, which stays) is passed over;
     /// with none that can, a toast says so. Whether it showed any, or is
-    /// opening a file to. Only lane 1's work is reviewed here; another
-    /// lane's is `agent.review_lane`'s (card 19).
+    /// opening a file to.
+    ///
+    /// A worktree lane's first turn with hunks undecided takes the panel
+    /// instead, which shows its new and deleted files too and puts its
+    /// hunks on the open editors; only a refactor preview there leaves the
+    /// work reviewed as above.
     pub(crate) fn review_lane(
         &mut self,
         id: LaneId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if id != chat_lane() {
-            return false;
-        }
         // A file an earlier Review is still opening lands without it.
         self.lanes.update(cx, |store, _| store.opening = None);
+        if self.review_worktree_turn(id, window, cx) {
+            return true;
+        }
         for target in self.review_targets(id, cx) {
             if matches!(&target, Target::File { turn, .. } if self.shows_turn(id, turn))
                 && matches!(
@@ -2058,12 +2049,7 @@ impl Workbench {
                     let Target::File { turn, path } = target else {
                         continue;
                     };
-                    let kept = self.lanes.update(cx, |store, _| {
-                        let turns = &mut store.work.get_mut(&id)?.turns;
-                        let at = (turns.iter()).position(|t| t.changeset.turn_id() == turn)?;
-                        Some(turns.remove(at))
-                    });
-                    if let Some(kept) = kept {
+                    if let Some(kept) = self.take_turn(id, &turn, cx) {
                         self.show_turn(kept, window, cx);
                     }
                     self.open_ai_file(path, window, cx);
@@ -2080,6 +2066,44 @@ impl Workbench {
         let message = tr!("workbench-dock-agents-review-unavailable").to_string();
         toast::show(cx, Toast::info(message));
         false
+    }
+
+    /// Puts worktree lane `id`'s first turn with hunks undecided on the AI
+    /// Changes panel and shows it, unless a refactor preview has the panel.
+    /// Whether it did.
+    fn review_worktree_turn(
+        &mut self,
+        id: LaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let previewing = (self.ai_changes.as_ref()).is_some_and(|state| state.lane.is_none());
+        if previewing || self.lanes.read(cx).worktree(id).is_none() {
+            return false;
+        }
+        let first = (self.review_targets(id, cx).into_iter()).find_map(|target| match target {
+            Target::File { turn, .. } => Some(turn),
+            Target::Loose(_) => None,
+        });
+        let Some(turn) = first else {
+            return false;
+        };
+        if let Some(kept) = self.take_turn(id, &turn, cx) {
+            self.show_turn(kept, window, cx);
+        } else {
+            self.sync_ai_changes(cx);
+            self.run_dock_op(DockOp::ShowAiChanges, window, cx);
+        }
+        true
+    }
+
+    /// Takes lane `id`'s kept turn `turn` out of its work, for the panel.
+    fn take_turn(&mut self, id: LaneId, turn: &str, cx: &mut Context<Self>) -> Option<AiChanges> {
+        self.lanes.update(cx, |store, _| {
+            let turns = &mut store.work.get_mut(&id)?.turns;
+            let at = (turns.iter()).position(|t| t.changeset.turn_id() == turn)?;
+            Some(turns.remove(at))
+        })
     }
 
     /// Whether the AI Changes panel shows lane `id`'s turn `turn`.
@@ -2460,6 +2484,7 @@ impl Workbench {
         });
         if let Some(state) = self.ai_changes.as_mut()
             && let Some(id) = state.lane
+            && !self.lanes.read(cx).worktrees.contains_key(&id)
         {
             let changeset = &mut state.changeset;
             let mut files = with_editors(&editors, &mut state.made, cx, |set| {
@@ -2622,8 +2647,15 @@ impl Workbench {
             });
         });
         if let Some(state) = (self.ai_changes.as_mut()).filter(|state| state.lane == Some(id)) {
-            let entries = with_editors(editors, &mut state.made, cx, |set| {
-                state.changeset.files(set)
+            let entries = self.lanes.update(cx, |store, cx| {
+                let worktree = store.worktrees.get_mut(&id);
+                with_editors(editors, &mut state.made, cx, |set| {
+                    if let Some(worktree) = worktree {
+                        state.changeset.observe(set);
+                        worktree.observe(&mut state.changeset, set);
+                    }
+                    state.changeset.files(set)
+                })
             });
             tally.add_entries(&entries);
         }
@@ -2680,6 +2712,31 @@ impl Workbench {
         });
         tally
     }
+}
+
+/// Rejects every undecided hunk of `turn`, through `editors` where they
+/// hold its buffers: how many are still undecided after.
+fn reject_turn(turn: &mut AiChanges, editors: &[Entity<EditorView>], cx: &mut gpui::App) -> usize {
+    let entries = with_editors(editors, &mut turn.made, cx, |set| {
+        // A file whose buffer is gone reports a conflict here, and is
+        // rejected below.
+        let _ = turn.changeset.reject_all(set);
+        turn.changeset.files(set)
+    });
+    turn.changeset.forget_detached();
+    let mut remaining = 0;
+    for entry in &entries {
+        match turn.changeset.proposal(&entry.path) {
+            Some((_, proposal)) => {
+                let mut proposal = proposal.borrow_mut();
+                proposal.reject_undecided();
+                remaining += undecided(&proposal);
+            }
+            // A new file, rejected without a buffer.
+            None => remaining += entry.counts.pending,
+        }
+    }
+    remaining
 }
 
 /// A new file pending, counted as its changeset counts it: one hunk.

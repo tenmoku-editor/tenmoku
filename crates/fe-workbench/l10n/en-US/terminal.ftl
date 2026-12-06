@@ -24,6 +24,14 @@ workbench-terminal-copied = Terminal copied { $count ->
 # An agent's terminal tab. $lane is the lane's number, $command what the
 # terminal runs.
 workbench-terminal-lane = lane { $lane } · { $command }
+# The command that opens a terminal lane: a worktree and a terminal in it
+# for a command line agent.
+command-agent-new_terminal = New Agent Terminal
+# A terminal lane's name, as the Agents panel lists it.
+workbench-terminal-lane-name = Agent terminal
+# The toast when a terminal lane's git worktree couldn't be made; its detail
+# says why.
+workbench-terminal-lane-not-made = Couldn't make a worktree for the agent
 
 ## Command blocks: the label at the right of a command's prompt row
 

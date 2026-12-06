@@ -352,7 +352,7 @@ pub(crate) fn walk(path: &Path) -> io::Result<(PathBuf, Walked)> {
 
     let changed = || io::Error::other(tr!("workbench-chat-why-changed").to_string());
     // The folders walked, `/` first, beside the path they make.
-    let mut folders = vec![open_root()?];
+    let mut folders = vec![fe_project::beneath::open_folder(Path::new("/"))?];
     let mut resolved = PathBuf::from("/");
     // The components still to walk, the next last; a link's target's take
     // its place.
@@ -423,7 +423,7 @@ pub(crate) fn walk(path: &Path) -> io::Result<(PathBuf, Walked)> {
             continue;
         }
         let flags = match kind {
-            libc::S_IFDIR => SEARCH | libc::O_DIRECTORY,
+            libc::S_IFDIR => fe_project::beneath::SEARCH | libc::O_DIRECTORY,
             libc::S_IFREG => libc::O_RDONLY | libc::O_NONBLOCK,
             _ => {
                 return Err(io::Error::other(
@@ -431,7 +431,12 @@ pub(crate) fn walk(path: &Path) -> io::Result<(PathBuf, Walked)> {
                 ));
             }
         };
-        let opened = match open_at(folder, &name, flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) {
+        let opened = match fe_project::beneath::open_at(
+            folder,
+            &name,
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0,
+        ) {
             Ok(opened) => opened,
             // As looked up in the folder held, which pins it.
             Err(error)
@@ -540,46 +545,11 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
     walk(path).map(|(real, _)| real)
 }
 
-/// How folders are opened on the way: only to look up what's in them,
-/// which needs search permission alone, as `search_replace.rs` opens them.
-#[cfg(target_os = "macos")]
-const SEARCH: libc::c_int = libc::O_SEARCH;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const SEARCH: libc::c_int = libc::O_PATH;
-#[cfg(all(
-    unix,
-    not(any(target_os = "macos", target_os = "linux", target_os = "android"))
-))]
-const SEARCH: libc::c_int = libc::O_RDONLY;
-
-#[cfg(unix)]
-fn open_root() -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open("/")
-}
-
 #[cfg(unix)]
 fn c_name(name: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt as _;
     std::ffi::CString::new(name.as_bytes())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
-}
-
-/// `openat(2)` of `name` in `folder`.
-#[cfg(unix)]
-fn open_at(folder: &File, name: &std::ffi::OsStr, flags: libc::c_int) -> io::Result<File> {
-    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
-    let name = c_name(name)?;
-    // SAFETY: `folder` is an open file and `name` a NUL-terminated string.
-    let fd = unsafe { libc::openat(folder.as_raw_fd(), name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` was just opened, and nothing else owns it.
-    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 /// `fstatat(2)` of `name` in `folder`, not following a link.
@@ -588,7 +558,8 @@ fn stat_at(folder: &File, name: &std::ffi::OsStr) -> io::Result<libc::stat> {
     use std::os::unix::io::AsRawFd as _;
     let name = c_name(name)?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: as `open_at`; `stat` is written in full on success.
+    // SAFETY: `folder` is open and `name` NUL-terminated; `stat` is written
+    // in full on success.
     let result = unsafe {
         libc::fstatat(
             folder.as_raw_fd(),
@@ -610,7 +581,8 @@ fn read_link_at(folder: &File, name: &std::ffi::OsStr) -> io::Result<PathBuf> {
     use std::os::unix::{ffi::OsStringExt as _, io::AsRawFd as _};
     let name = c_name(name)?;
     let mut buffer = vec![0u8; libc::PATH_MAX as usize];
-    // SAFETY: as `open_at`; `buffer` has room for `len` bytes.
+    // SAFETY: `folder` is open and `name` NUL-terminated; `buffer` has room
+    // for `len` bytes.
     let len = unsafe {
         libc::readlinkat(
             folder.as_raw_fd(),

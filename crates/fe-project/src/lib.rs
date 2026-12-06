@@ -32,7 +32,7 @@
 //!
 //! This crate must never depend on GPUI.
 
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 pub mod beneath;
 mod docker_ignore;
 mod finder;

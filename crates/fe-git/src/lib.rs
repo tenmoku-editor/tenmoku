@@ -53,7 +53,7 @@ pub use refs::Upstream;
 pub use refs::{Branch, Head, Tag};
 pub use remote::{PullMode, RemoteError};
 pub use stash::{StashEntry, StashError};
-pub use worktree::{RefNamespace, Revision, Worktree};
+pub use worktree::{EntryMode, RefNamespace, Revision, TreeEntry, Worktree};
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

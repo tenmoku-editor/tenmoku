@@ -20,6 +20,11 @@
 //! sessions, which hangs their shells up. `terminal.find` opens a find row
 //! above the active one ([`terminal_find`]).
 //!
+//! `agent.new_terminal` opens a terminal lane
+//! (docs/designs/agent-lanes.md § Worktree lanes): a lane, its git
+//! worktree and a writable terminal in it, for a CLI agent. Closing it, or
+//! its process exiting, freezes the worktree and ends the lane.
+//!
 //! Each command a session's shell marks (OSC 133) is a block: unless
 //! `terminal.command_blocks` is off, or the session is a lane's (an agent's
 //! terminal), it has an edge in celadon (exit 0) or shinsha (any other code)
@@ -52,7 +57,7 @@ use std::{
 
 use fe_command::{CommandId, Source, Value};
 use fe_config::{TerminalClipboardWrite, TerminalSettings};
-use fe_editor::lane::LaneId;
+use fe_editor::lane::{LaneId, LaneKind};
 use fe_gpui::EditorTheme;
 use fe_terminal_view::ClipboardWrite;
 use fe_terminal_view::{
@@ -71,7 +76,9 @@ use kiln_l10n::{tr, verbatim};
 use kiln_shell::{DockItem, PaneAction, PanelId};
 
 use crate::{
+    Workbench,
     find_bar::FindOp,
+    lane_worktree::MadeError,
     pane_toolbar,
     picker::{Picker, PickerDelegate},
     task_defs::{Task, TaskCommand},
@@ -142,6 +149,82 @@ impl TerminalCommands {
     /// Terminal: Send Command to Agent
     #[command(id = "terminal.send_block_to_agent")]
     fn send_block_to_agent(&mut self, _: &mut kiln::Cx<Self>) {}
+}
+
+/// The agent a terminal lane's edits are by.
+const TERMINAL_AGENT: &str = kiln_l10n::verbatim!("fastedit.terminal");
+
+impl Workbench {
+    /// `agent.new_terminal`: opens a terminal lane, makes its worktree, and
+    /// starts a shell there in a writable terminal of the lane's, shown and
+    /// focused. A refusal or a worktree that can't be made is a toast; a
+    /// remote window has no agents.
+    pub(crate) fn new_agent_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_remote(cx) {
+            let notice = Toast::info(tr!("workbench-dock-remote-no-ai"));
+            return toast::show(cx, notice);
+        }
+        let name = tr!("workbench-terminal-lane-name").to_string();
+        let opened = self.open_worktree_lane(
+            name.into(),
+            TERMINAL_AGENT.into(),
+            None,
+            LaneKind::Worktree,
+            cx,
+        );
+        let (id, made) = match opened {
+            Ok(opened) => opened,
+            Err(refused) => {
+                let message = refused.message(cx);
+                return toast::show(cx, Toast::error(message));
+            }
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let made = made.await;
+            this.update_in(cx, |workbench, window, cx| match made {
+                Ok(path) => workbench.start_lane_terminal(id, path, window, cx),
+                // The lane or the folder went meanwhile.
+                Err(MadeError::Superseded) => {}
+                Err(error) => {
+                    let toast = Toast::error(tr!("workbench-terminal-lane-not-made"));
+                    let detail = match error {
+                        MadeError::Git(error) => error.to_string(),
+                        _ => tr!("workbench-lane-refused-reopen").to_string(),
+                    };
+                    toast::show(cx, toast.detail(detail));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Starts lane `id`'s terminal in its worktree at `path`, which is
+    /// watched while it runs.
+    fn start_lane_terminal(
+        &mut self,
+        id: LaneId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let namespace =
+            (self.lanes.read(cx).worktree(id)).map(|worktree| worktree.refs.namespace.clone());
+        let Some(namespace) = namespace else {
+            return;
+        };
+        let mut watch = Some(self.watch_lane_worktree(id, path.clone(), cx));
+        let view = self.terminal().clone().update(cx, |terminal, cx| {
+            terminal.add_lane_shell(id, path, window, cx)
+        });
+        // The panel drops its view as it closes or its process exits.
+        cx.observe_release(&view, move |workbench, _, cx| {
+            watch.take();
+            workbench.end_lane_terminal(id, namespace.clone(), cx);
+        })
+        .detach();
+        self.show_terminal_dock(window, cx);
+    }
 }
 
 /// The command lines every terminal of the app ran, whichever workbench
@@ -1079,7 +1162,6 @@ impl TerminalPanel {
     /// makes it active. Its tab is silver-blue; read-only, it's an agent's
     /// terminal, named `lane 2 · <command>`, and takes no typing. Writable,
     /// it's a terminal lane's own session.
-    #[allow(dead_code)] // Card 19 (`agent.new_terminal`) opens them.
     pub(crate) fn add_lane_session(
         &mut self,
         lane: LaneId,
@@ -1088,14 +1170,14 @@ impl TerminalPanel {
         options: TerminalOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Entity<TerminalView> {
         let view = self.new_view(options, false, window, cx);
         view.update(cx, |view, cx| view.set_read_only(read_only, cx));
         let policy = self.clipboard_policy(read_only);
         view.update(cx, |view, _| view.set_clipboard_write(policy));
         let events = self.follow(&view, window, cx);
         self.sessions.push(Session {
-            view,
+            view: view.clone(),
             number: self.next_number,
             name: None,
             task: None,
@@ -1108,6 +1190,34 @@ impl TerminalPanel {
         });
         self.next_number += 1;
         self.session_added(self.sessions.len() - 1, cx);
+        view
+    }
+
+    /// Starts terminal lane `lane`'s own session, writable, in `dir`: the
+    /// default profile's shell, as a new terminal runs.
+    fn add_lane_shell(
+        &mut self,
+        lane: LaneId,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalView> {
+        let scrollback = self.settings.scrollback;
+        let options = match self.profile_named(self.settings.default_profile.trim()) {
+            Some(profile) => profile.options_in(dir, scrollback),
+            None => TerminalOptions {
+                shell: self.shell(),
+                scrollback,
+                ..TerminalOptions::new(dir)
+            },
+        };
+        // Writable, its tab names its shell, not a command.
+        self.add_lane_session(lane, false, SharedString::default(), options, window, cx)
+    }
+
+    /// The lane the active session is of, if it's one's terminal.
+    pub(crate) fn active_lane(&self) -> Option<LaneId> {
+        self.sessions.get(self.active)?.lane
     }
 
     /// Runs `task` in a tab named for it and makes that active: in place of

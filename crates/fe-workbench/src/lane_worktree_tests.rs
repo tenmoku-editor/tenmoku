@@ -453,7 +453,7 @@ fn end_turn(workbench: &Entity<Workbench>, id: LaneId, cx: &mut VisualTestContex
 // --- The review's findings ------------------------------------------------------
 
 /// A workbench on `root`, trusted, its lanes' record kept in `state`.
-fn workbench_on<'a>(
+pub(super) fn workbench_on<'a>(
     root: &Path,
     state: &Path,
     cx: &'a mut TestAppContext,
@@ -491,7 +491,7 @@ fn worktree_lane(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> (
     (id, worktree_path(workbench, id, cx).expect("made"))
 }
 
-fn worktree_path(
+pub(super) fn worktree_path(
     workbench: &Entity<Workbench>,
     id: LaneId,
     cx: &mut VisualTestContext,
@@ -502,7 +502,11 @@ fn worktree_path(
     })
 }
 
-fn lane_of(workbench: &Entity<Workbench>, id: LaneId, cx: &mut VisualTestContext) -> Option<Lane> {
+pub(super) fn lane_of(
+    workbench: &Entity<Workbench>,
+    id: LaneId,
+    cx: &mut VisualTestContext,
+) -> Option<Lane> {
     workbench.read_with(cx, |workbench, cx| {
         workbench.lanes.read(cx).lane(id).cloned()
     })

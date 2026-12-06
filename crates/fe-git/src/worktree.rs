@@ -6,6 +6,9 @@
 //!
 //! Freezing writes a temporary index (`GIT_INDEX_FILE` in a temp
 //! directory), never the worktree's own, and moves no branch and no HEAD.
+//! A revision can also be made apart from any working tree, from a commit
+//! and the entries changed in it ([`Repo::commit_entries`]).
+//!
 //! Refs are shared by every linked worktree of a repository, so each lane's
 //! revisions live under its own namespace, and clearing one deletes nothing
 //! outside it.
@@ -13,6 +16,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use gix::ObjectId;
 
 use crate::cli::{Access, run, run_raw};
 use crate::{ChangeKind, FileStatus, GitError, Repo};
@@ -94,7 +99,167 @@ pub struct Revision {
     pub tree: String,
 }
 
+/// What kind of entry a commit's tree holds at a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryMode {
+    File,
+    Executable,
+    Symlink,
+    /// Another repository's commit.
+    Submodule,
+    Folder,
+}
+
+impl EntryMode {
+    /// As git writes it in a tree.
+    fn octal(self) -> &'static str {
+        match self {
+            EntryMode::File => "100644",
+            EntryMode::Executable => "100755",
+            EntryMode::Symlink => "120000",
+            EntryMode::Submodule => "160000",
+            EntryMode::Folder => "040000",
+        }
+    }
+}
+
+/// One entry of a commit's tree: its kind and its object's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub mode: EntryMode,
+    pub id: String,
+}
+
 impl Repo {
+    /// The entry of `commit` (a full hex id) at `path`, `None` when its tree
+    /// has nothing there or `path` is outside the working tree.
+    pub fn entry_at(&self, commit: &str, path: &Path) -> Result<Option<TreeEntry>, GitError> {
+        let Some(rela) = self.rela_path(path) else {
+            return Ok(None);
+        };
+        let repo = self.repo.to_thread_local();
+        let id = ObjectId::from_hex(commit.as_bytes()).map_err(GitError::from_gix)?;
+        let tree = (repo.find_commit(id).map_err(GitError::from_gix)?)
+            .tree()
+            .map_err(GitError::from_gix)?;
+        let entry = tree
+            .lookup_entry_by_path(rela)
+            .map_err(GitError::from_gix)?;
+        Ok(entry.map(|entry| {
+            let mode = entry.mode();
+            let mode = if mode.is_tree() {
+                EntryMode::Folder
+            } else if mode.is_link() {
+                EntryMode::Symlink
+            } else if mode.is_commit() {
+                EntryMode::Submodule
+            } else if mode.is_executable() {
+                EntryMode::Executable
+            } else {
+                EntryMode::File
+            };
+            TreeEntry {
+                mode,
+                id: entry.object_id().to_string(),
+            }
+        }))
+    }
+
+    /// The bytes of blob `id` (a full hex id), as the repository stores
+    /// them.
+    pub fn blob(&self, id: &str) -> Result<Vec<u8>, GitError> {
+        let repo = self.repo.to_thread_local();
+        let id = ObjectId::from_hex(id.as_bytes()).map_err(GitError::from_gix)?;
+        let mut blob = repo.find_blob(id).map_err(GitError::from_gix)?;
+        Ok(blob.take_data())
+    }
+
+    /// Blob `id` as a checkout writes it at `path`, in the working tree:
+    /// line endings converted and smudge filters run. Blocks until git
+    /// exits.
+    pub fn checkout_bytes(&self, id: &str, path: &Path) -> Result<Vec<u8>, GitError> {
+        let args = [
+            "cat-file".into(),
+            "--filters".into(),
+            self.path_arg(path),
+            id.into(),
+        ];
+        run(&self.workdir, Access::Read, &args, None)
+    }
+
+    /// The id of the blob that `bytes`, a file at `path` in the working
+    /// tree, would be added as: line endings converted and clean filters
+    /// run. Nothing is stored. Blocks until git exits.
+    pub fn added_blob_id(&self, bytes: &[u8], path: &Path) -> Result<String, GitError> {
+        let args = ["hash-object".into(), "--stdin".into(), self.path_arg(path)];
+        let stdout = run(&self.workdir, Access::Read, &args, Some(bytes))?;
+        Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+    }
+
+    /// Stores `bytes` as a blob, exactly as given, and returns its id.
+    /// Blocks until git exits.
+    pub fn write_blob(&self, bytes: &[u8]) -> Result<String, GitError> {
+        let args = ["hash-object", "-w", "--stdin", "--no-filters"].map(OsString::from);
+        let stdout = run(&self.workdir, Access::Write, &args, Some(bytes))?;
+        Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+    }
+
+    /// `--path=<path>`, `path` relative to the working tree, for the
+    /// attributes that apply there.
+    fn path_arg(&self, path: &Path) -> OsString {
+        let mut arg = OsString::from("--path=");
+        arg.push(self.rela_path(path).unwrap_or(path));
+        arg
+    }
+
+    /// Makes `changes` to `base`'s tree one at a time, in order, each the
+    /// entry a path now holds (`None` removes it), committing each result on
+    /// the one before: commit `i` holds the first `i + 1` changes, and
+    /// revision `k` in `namespace` is the last, which keeps them all. So a
+    /// writer making the changes has the commit of however many it gets
+    /// through, with no git left to run. Like [`Repo::freeze`], but from
+    /// stored objects alone: no working tree is read. Blocks until git
+    /// exits.
+    pub fn commit_entries(
+        &self,
+        namespace: &RefNamespace,
+        k: u32,
+        base: &str,
+        changes: &[(PathBuf, Option<TreeEntry>)],
+        message: &str,
+    ) -> Result<Vec<Revision>, GitError> {
+        let base = self.resolve_commit(base)?;
+        let temp = TempDir::create()?;
+        let index = temp.0.join("index");
+        self.temp_index_git(&index, &["read-tree", base.as_str()], None)?;
+        let mut made: Vec<Revision> = Vec::new();
+        for (path, entry) in changes {
+            let Some(rela) = self.rela_path(path) else {
+                return Err(GitError::Gix(path.display().to_string()));
+            };
+            let (mode, id) = match entry {
+                Some(entry) => (entry.mode.octal(), entry.id.clone()),
+                // Mode 0 removes the path, whatever the id.
+                None => ("0", "0".repeat(base.len())),
+            };
+            let mut line = format!(kiln_l10n::verbatim!("{} {}\t"), mode, id).into_bytes();
+            line.extend_from_slice(&gix::path::to_unix_separators_on_windows(
+                gix::path::into_bstr(rela).map_err(GitError::from_gix)?,
+            ));
+            line.push(0);
+            self.temp_index_git(&index, &["update-index", "-z", "--index-info"], Some(&line))?;
+            let stdout = self.temp_index_git(&index, &["write-tree"], None)?;
+            let tree = String::from_utf8_lossy(&stdout).trim().to_owned();
+            let parent = made.last().map_or(base.as_str(), |last| &last.commit);
+            let commit = self.commit_tree(&tree, Some(parent), message)?;
+            made.push(Revision { commit, tree });
+        }
+        if let Some(last) = made.last() {
+            self.point_revision(namespace, k, &last.commit)?;
+        }
+        Ok(made)
+    }
+
     /// Adds a linked worktree at `path` (absolute; it must not exist or must
     /// be empty) with HEAD detached at `commit` (a commit id or anything
     /// else that names one), checked out. Git runs its `post-checkout` hook
@@ -235,11 +400,23 @@ impl Repo {
         message: &str,
     ) -> Result<Revision, GitError> {
         let tree = self.worktree_tree()?;
+        let commit = self.commit_tree(&tree, parent, message)?;
+        self.point_revision(namespace, k, &commit)?;
+        Ok(Revision { commit, tree })
+    }
+
+    /// Commits `tree`, on `parent` when given, and returns the commit's id.
+    fn commit_tree(
+        &self,
+        tree: &str,
+        parent: Option<&str>,
+        message: &str,
+    ) -> Result<String, GitError> {
         let mut args: Vec<OsString> = vec!["commit-tree".into(), "--no-gpg-sign".into()];
         if let Some(parent) = parent {
             args.extend(["-p".into(), self.resolve_commit(parent)?.into()]);
         }
-        args.extend(["-m".into(), message.into(), tree.clone().into()]);
+        args.extend(["-m".into(), message.into(), tree.into()]);
         let name = Path::new(FREEZE_NAME);
         let email = Path::new(FREEZE_EMAIL);
         let envs = [
@@ -252,17 +429,26 @@ impl Repo {
             &args,
             run_raw(&self.workdir, Access::Write, &args, None, &envs)?,
         )?;
-        let commit = String::from_utf8_lossy(&stdout).trim().to_owned();
+        Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+    }
+
+    /// Points revision `k`'s ref in `namespace` at `commit`.
+    fn point_revision(
+        &self,
+        namespace: &RefNamespace,
+        k: u32,
+        commit: &str,
+    ) -> Result<(), GitError> {
         // `--no-deref`: a symbolic ref there is replaced, its target untouched.
         let args = [
             "update-ref".into(),
             "--no-deref".into(),
             namespace.revision_ref(k),
-            commit.clone(),
+            commit.to_owned(),
         ]
         .map(OsString::from);
         run(&self.workdir, Access::Write, &args, None)?;
-        Ok(Revision { commit, tree })
+        Ok(())
     }
 
     /// The revisions under `namespace`, as `(k, commit id)` sorted by `k`.
