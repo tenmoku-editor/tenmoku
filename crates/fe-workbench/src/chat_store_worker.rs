@@ -23,7 +23,7 @@ use std::{
     thread::JoinHandle,
 };
 
-use fe_chat::{ChatId, ChatStore, ChatSummary, Conversation, StoreError};
+use fe_chat::{ChatId, ChatRecord, ChatStore, ChatSummary, StoreError};
 use gpui::{App, AppContext as _, Global};
 use kiln_l10n::tr;
 
@@ -68,6 +68,20 @@ pub(crate) enum WorkerError {
     /// A save found the chat's file written since the revision it was
     /// derived from, and wrote nothing.
     Diverged,
+}
+
+/// `chat` as chat `id`, titled `title`: a copy of it.
+fn renamed(chat: ChatRecord, id: ChatId, title: String) -> ChatRecord {
+    match chat {
+        ChatRecord::Api(mut conversation) => {
+            (conversation.id, conversation.title) = (id, title);
+            ChatRecord::Api(conversation)
+        }
+        ChatRecord::Acp(mut acp) => {
+            (acp.id, acp.title) = (id, title);
+            ChatRecord::Acp(acp)
+        }
+    }
 }
 
 /// `title` for the copy of its chat: stored, so without the isolates the
@@ -441,27 +455,27 @@ impl Worker {
         reply
     }
 
-    /// Saves `chat` if its file is at the revision `state` holds, the one
-    /// its last accepted save left (the worker runs requests in order, so a
-    /// save queued behind another sees its result). If the file was written
-    /// since, nothing of it is touched: the same operation writes `chat` as
-    /// a new chat, "(copy)", and the chat's later saves go on in that copy.
-    /// Nothing depends on the caller after the request is accepted.
+    /// Saves `chat`, an API chat or a Claude Agent chat, if its file is at
+    /// the revision `state` holds, the one its last accepted save left (the
+    /// worker runs requests in order, so a save queued behind another sees
+    /// its result). If the file was written since, nothing of it is
+    /// touched: the same operation writes `chat` as a new chat, "(copy)",
+    /// and the chat's later saves go on in that copy. Nothing depends on
+    /// the caller after the request is accepted.
     pub(crate) fn save(
         &self,
         token: Token,
-        chat: Conversation,
+        chat: ChatRecord,
         state: Arc<SaveState>,
     ) -> Reply<Saved> {
         self.submit(token, false, move |store| {
             // The chat as a new chat of its own, written here and now; the
             // chat's later saves go on in it.
-            let copy_of = |chat: Conversation| -> Result<Saved, StoreError> {
-                let mut copy = chat;
-                copy.id = ChatId::new();
-                copy.title = copy_title(&copy.title);
-                let revision = store.save_if(&copy, 0)?;
-                let (id, title) = (copy.id, copy.title.clone());
+            let copy_of = |chat: ChatRecord| -> Result<Saved, StoreError> {
+                let title = copy_title(chat.title());
+                let copy = renamed(chat, ChatId::new(), title);
+                let revision = store.save_record_if(&copy, Some(0))?;
+                let (id, title) = (copy.id(), copy.title().to_owned());
                 *state.lock_copy() = Some(CopyOf {
                     id,
                     title: title.clone(),
@@ -475,9 +489,8 @@ impl Worker {
             };
             let existing = state.lock_copy().clone();
             if let Some(copy) = existing {
-                let mut moved = chat.clone();
-                (moved.id, moved.title) = (copy.id, copy.title.clone());
-                return match store.save_if(&moved, copy.revision) {
+                let moved = renamed(chat.clone(), copy.id, copy.title.clone());
+                return match store.save_record_if(&moved, Some(copy.revision)) {
                     Ok(revision) => {
                         if let Some(copy) = state.lock_copy().as_mut() {
                             copy.revision = revision;
@@ -493,12 +506,12 @@ impl Worker {
                     Err(error) => Err(error),
                 };
             }
-            match store.save_if(&chat, state.revision.load(Ordering::SeqCst)) {
+            match store.save_record_if(&chat, Some(state.revision.load(Ordering::SeqCst))) {
                 Ok(revision) => {
                     state.revision.store(revision, Ordering::SeqCst);
                     Ok(Saved::Written {
-                        id: chat.id,
-                        title: chat.title,
+                        id: chat.id(),
+                        title: chat.title().to_owned(),
                         revision,
                     })
                 }
@@ -516,15 +529,16 @@ impl Worker {
         self.submit(token, true, |store| Ok(store.list()))
     }
 
-    pub(crate) fn load(&self, token: Token, id: ChatId) -> Reply<(Conversation, u64)> {
-        self.submit(token, true, move |store| store.load_revision(id))
+    /// The chat `id`, of either kind.
+    pub(crate) fn load(&self, token: Token, id: ChatId) -> Reply<(ChatRecord, u64)> {
+        self.submit(token, true, move |store| store.load_record(id))
     }
 
-    /// The folder's newest readable chat, if any.
-    pub(crate) fn newest(&self, token: Token) -> Reply<Option<(Conversation, u64)>> {
+    /// The folder's newest readable chat, of either kind, if any.
+    pub(crate) fn newest(&self, token: Token) -> Reply<Option<(ChatRecord, u64)>> {
         self.submit(token, true, |store| {
             Ok(store.list().into_iter().find_map(|summary| {
-                (store.load_revision(summary.id))
+                (store.load_record(summary.id))
                     .map_err(|error| log::warn!("chat: {error}"))
                     .ok()
             }))

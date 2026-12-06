@@ -513,13 +513,16 @@ pub(crate) enum HeaderAt {
 /// each block's place reported to `spans`, and each SEARCH/REPLACE block
 /// drawn as a diff in `tints` ([`diff_body`]). Apply is off while the
 /// reply streams, its blocks unfinished, and its last code block, which
-/// may still be coming, is drawn as code until it finishes.
+/// may still be coming, is drawn as code until it finishes. Without
+/// `can_apply` (a hosted chat's reply, whose agent made its changes
+/// itself) the headers have no Apply.
 #[allow(clippy::too_many_arguments)] // Each is one thing the reply needs.
 pub(crate) fn reply_element(
     turn: usize,
     document: &Arc<Document>,
     style: &MarkdownStyle,
     streaming: bool,
+    can_apply: bool,
     ui: UiTheme,
     tints: DiffTints,
     view: WeakEntity<ChatView>,
@@ -550,6 +553,7 @@ pub(crate) fn reply_element(
                 code,
                 state,
                 streaming,
+                can_apply,
                 &ui,
                 view.clone(),
                 at,
@@ -594,7 +598,7 @@ const LABEL_SHRINK: f32 = 1000.;
 /// that couldn't be applied says why in a row under it,
 /// `chat-block-error-<turn>-<index>`; pinned, they are `chat-code-pinned`,
 /// `chat-block-state-pinned`, `chat-copy-pinned` and `chat-apply-pinned`,
-/// and there's no row.
+/// and there's no row. Without `can_apply` there's no Apply.
 #[allow(clippy::too_many_arguments)] // Each is one thing the header shows.
 pub(crate) fn code_header(
     turn: usize,
@@ -602,6 +606,7 @@ pub(crate) fn code_header(
     block: CodeBlock,
     state: Option<&BlockState>,
     streaming: bool,
+    can_apply: bool,
     ui: &UiTheme,
     view: WeakEntity<ChatView>,
     at: HeaderAt,
@@ -659,13 +664,13 @@ pub(crate) fn code_header(
                 .debug_selector(move || copy_id.to_string())
                 .on_click(copy),
         )
-        .child(
+        .children(can_apply.then(|| {
             Button::new(apply_id.clone(), text!("chat-view-block-apply"))
                 .small()
                 .disabled(streaming)
                 .debug_selector(move || apply_id.to_string())
-                .on_click(apply),
-        );
+                .on_click(apply)
+        }));
     match at {
         // In a column of its own, which tells `spans` how tall it is, the
         // reason a block wasn't applied under it.

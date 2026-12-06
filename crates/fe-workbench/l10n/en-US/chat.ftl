@@ -214,3 +214,38 @@ workbench-lane-update-conflicts = { $count ->
 workbench-lane-update-failed = Couldn't update the lane: { $error }
 # Update Lane stopped after writing some files. $reason is why, a sentence.
 workbench-lane-update-partly = Only some of your files reached the lane. { $reason }
+
+## Claude Agent chats in the Chat panel (chat_panel.rs; the agents record,
+## §§ 4, 5 and 9). "Claude Agent" and "Claude Code" are product names.
+
+# The header's Agent choice.
+workbench-chat-agent-api = Claude (API key)
+workbench-chat-agent-claude = Claude Agent
+# Its name for a screen reader: $current is its label.
+workbench-chat-agent-name = Agent: { $current }
+workbench-chat-picker-mode = Mode
+workbench-chat-agent-picker-empty = Claude Agent's models and modes show once its session starts.
+# Shown in place of the composer's send. Commands and settings keys are
+# shown as they are.
+workbench-chat-agent-adapter-missing = Claude Agent needs the ACP adapter. Install it with `npm install -g @agentclientprotocol/claude-agent-acp`, or set `agents.claude_code.adapter`.
+workbench-chat-agent-claude-missing = Claude Agent runs your installed Claude Code, and `claude` wasn't found on your login shell's PATH. Install it, or set `agents.claude_code.claude`.
+workbench-chat-agent-not-logged-in = Claude Code isn't logged in. Run `claude /login` in a terminal, then Retry.
+workbench-chat-agent-too-old = Update the Claude Agent adapter to 0.106.0 or later.
+workbench-chat-agent-sandbox-unavailable = Claude Code's sandbox isn't available on this system (on Linux it needs bubblewrap), so Claude Agent can't run commands safely here.
+workbench-chat-agent-not-git = Claude Agent works in a git worktree, and this folder isn't a git repository.
+workbench-chat-agent-disconnected = Claude Agent stopped.
+workbench-chat-agent-failed = Claude Agent couldn't go on.
+workbench-chat-agent-untrusted = Claude Agent stopped: this folder isn't trusted any more.
+workbench-chat-agent-resuming = Resuming the Claude Agent session…
+workbench-chat-agent-stopping = Stopping the Claude Agent turn…
+workbench-chat-agent-cant-resume = This Claude Agent session can't be resumed.
+workbench-chat-agent-copy-command = Copy Command
+workbench-chat-agent-retry = Retry
+# The notice shown once, over the first Claude Agent chat.
+workbench-chat-agent-notice-sent = What you send, and what Claude Code reads in this folder's worktree, goes to Anthropic under the account your Claude Code is logged into: a subscription, or an API key, as you set it up in Claude Code.
+workbench-chat-agent-notice-settings = Claude Code's own settings, CLAUDE.md and hooks apply. Hooks run outside Tenmoku's control and can change files anywhere.
+workbench-chat-agent-notice-mcp = MCP servers are off unless you turn them on (`agents.claude_code.mcp_servers`); then they run outside Tenmoku's control too.
+workbench-chat-agent-notice-sandbox = Settings that loosen Claude Code's sandbox stop Claude Agent from starting.
+workbench-chat-agent-notice-worktree = Claude Agent's work happens in a separate git worktree, and reaches your files only through review.
+workbench-chat-agent-notice-commands = Commands run in Claude Code's sandbox, and each one is asked about as your agent settings say.
+workbench-chat-agent-notice-dismiss = Got It

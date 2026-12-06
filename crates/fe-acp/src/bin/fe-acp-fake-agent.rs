@@ -8,6 +8,9 @@
 //!   to send;
 //! - an error for `session/new` or `session/load` (`authRequired`, a
 //!   sandbox that can't run);
+//! - the configuration options and modes `session/new` and `session/load`
+//!   answer with, which `session/set_config_option` and `session/set_mode`
+//!   change, and the updates `session/load` replays;
 //! - one [`Turn`] per prompt: updates to send, a permission request and the
 //!   option it expects back, a `SandboxNetworkAccess` request, a Bash call
 //!   (run as Claude Code runs it, in the session's `cwd`), waiting for a
@@ -40,7 +43,9 @@ use fe_acp::schema::{
     ContentChunk, Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest,
     LoadSessionResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
     PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionRequest,
-    ResumeSessionRequest, ResumeSessionResponse, SessionNotification, SessionUpdate, StopReason,
+    ResumeSessionRequest, ResumeSessionResponse, SessionConfigKind, SessionConfigOption,
+    SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
     ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use futures::channel::{mpsc, oneshot};
@@ -48,8 +53,18 @@ use futures::{SinkExt as _, StreamExt as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// The session id the fake gives every new session.
+/// The session id the fake gives its first new session; later ones are
+/// `fake-session-2`, `fake-session-3` and so on.
 pub(crate) const SESSION: &str = "fake-session";
+
+/// The id of the `n`th session opened, from 1.
+pub(crate) fn session_id(n: usize) -> String {
+    if n <= 1 {
+        SESSION.to_owned()
+    } else {
+        format!("{SESSION}-{n}")
+    }
+}
 
 /// What the fake plays.
 #[derive(Debug, Clone, Deserialize)]
@@ -67,12 +82,35 @@ pub(crate) struct Script {
     pub(crate) new_error: Option<ScriptError>,
     /// `session/load` fails with this.
     pub(crate) load_error: Option<ScriptError>,
+    /// The first this many `session/load`s fail, as an internal error.
+    pub(crate) failed_loads: usize,
     /// `session/load` waits until this file exists before it answers.
     pub(crate) load_gate: Option<PathBuf>,
     /// `initialize` waits until this file exists before it answers.
     pub(crate) initialize_gate: Option<PathBuf>,
     /// `session/new` waits until this file exists before it answers.
     pub(crate) new_gate: Option<PathBuf>,
+    /// `session/set_config_option` answers once this file exists.
+    pub(crate) config_gate: Option<PathBuf>,
+    /// `session/set_mode` answers once this file exists.
+    pub(crate) mode_gate: Option<PathBuf>,
+    /// `session/close` answers once this file exists.
+    pub(crate) close_gate: Option<PathBuf>,
+    /// Values `session/set_config_option` and `session/set_mode` refuse,
+    /// at once, with an internal error.
+    pub(crate) refused_values: Vec<String>,
+    /// The configuration options (ACP `SessionConfigOption` JSON)
+    /// `session/new` and `session/load` answer with. A
+    /// `session/set_config_option` sets a select's current value, and is
+    /// answered with them all.
+    pub(crate) config_options: Vec<Value>,
+    /// The modes (ACP `SessionModeState` JSON) `session/new` and
+    /// `session/load` answer with. A `session/set_mode` sets the current
+    /// one.
+    pub(crate) modes: Option<Value>,
+    /// The updates (ACP `SessionUpdate` JSON) `session/load` replays before
+    /// it answers; by default a one-line user message, `earlier`.
+    pub(crate) replay: Option<Vec<Value>>,
     /// `(byte, count)`: written to stderr at start, first, with no newline.
     pub(crate) stderr_fill: Option<(u8, usize)>,
     /// Raw bytes written to stderr at start, after the fill.
@@ -96,9 +134,17 @@ impl Default for Script {
             auth_status: None,
             new_error: None,
             load_error: None,
+            failed_loads: 0,
             load_gate: None,
             initialize_gate: None,
             new_gate: None,
+            config_gate: None,
+            mode_gate: None,
+            close_gate: None,
+            refused_values: Vec::new(),
+            config_options: Vec::new(),
+            modes: None,
+            replay: None,
             stderr_fill: None,
             stderr_bytes: Vec::new(),
             stderr: Vec::new(),
@@ -128,6 +174,8 @@ pub(crate) struct Turn {
     pub(crate) auth_status: Option<String>,
     /// Agent message chunks to send.
     pub(crate) updates: Vec<String>,
+    /// Updates of any kind (ACP `SessionUpdate` JSON) to send after them.
+    pub(crate) session_updates: Vec<Value>,
     /// Asks permission for Claude Code's live sandbox network request to
     /// this host (tool `SandboxNetworkAccess`, kind `Other`), as tool call
     /// `network`, and records the answer.
@@ -161,6 +209,15 @@ pub(crate) struct Turn {
     /// After the cancel, waits for the next prompt to arrive, then asks
     /// permission for this tool call before the turn ends.
     pub(crate) late_permission: Option<String>,
+    /// The permission request offers no reject option: allow, and always
+    /// allow, only.
+    pub(crate) no_reject: bool,
+    /// With `wait_for_cancel`, the cancelled turn's response waits until
+    /// this file exists.
+    pub(crate) cancel_gate: Option<PathBuf>,
+    /// With `wait_for_cancel`, updates (ACP `SessionUpdate` JSON) sent once
+    /// the cancel came, before the response.
+    pub(crate) after_cancel: Vec<Value>,
     /// The stop reason: `end_turn` (the default), `max_tokens`,
     /// `refusal`, `cancelled`.
     pub(crate) stop: Option<String>,
@@ -268,31 +325,42 @@ struct Counters {
     cancels: Counter,
     prompts: Counter,
     answered: Counter,
+    loads: Counter,
 }
 
 fn script_error(error: &ScriptError) -> Error {
     Error::new(error.code, error.message.clone())
 }
 
-fn permission_options() -> Vec<PermissionOption> {
-    vec![
+/// Allow, always allow, and reject unless `reject` is false.
+fn permission_options(reject: bool) -> Vec<PermissionOption> {
+    let mut options = vec![
         PermissionOption::new("allow-once", "Allow", PermissionOptionKind::AllowOnce),
         PermissionOption::new(
             "allow-with-updates",
             "Always allow",
             PermissionOptionKind::AllowAlways,
         ),
-        PermissionOption::new("reject-once", "Reject", PermissionOptionKind::RejectOnce),
-    ]
+    ];
+    if reject {
+        options.push(PermissionOption::new(
+            "reject-once",
+            "Reject",
+            PermissionOptionKind::RejectOnce,
+        ));
+    }
+    options
 }
 
-/// Asks permission for `tool` and records the answer.
+/// Asks permission for `tool`, with a reject option if `reject`, and
+/// records the answer.
 async fn ask(
     cx: &ConnectionTo<Client>,
     recorder: &Recorder,
     session: &str,
     tool: &str,
     expect: Option<&str>,
+    reject: bool,
 ) {
     let call = ToolCallUpdate::new(
         tool.to_owned(),
@@ -301,20 +369,29 @@ async fn ask(
             .kind(ToolKind::Execute)
             .raw_input(json!({ "command": tool })),
     );
-    ask_call(cx, recorder, session, call, expect).await;
+    ask_call(
+        cx,
+        recorder,
+        session,
+        call,
+        expect,
+        permission_options(reject),
+    )
+    .await;
 }
 
-/// Asks permission for `call` and records the answer under its id. Returns
-/// the option selected, if one was.
+/// Asks permission for `call`, offering `options`, and records the answer
+/// under its id. Returns the option selected, if one was.
 async fn ask_call(
     cx: &ConnectionTo<Client>,
     recorder: &Recorder,
     session: &str,
     call: ToolCallUpdate,
     expect: Option<&str>,
+    options: Vec<PermissionOption>,
 ) -> Option<String> {
     let tool = call.tool_call_id.0.to_string();
-    let request = RequestPermissionRequest::new(session.to_owned(), call, permission_options());
+    let request = RequestPermissionRequest::new(session.to_owned(), call, options);
     match cx.send_request(request).block_task().await {
         Ok(response) => {
             let outcome = serde_json::to_value(&response.outcome).unwrap_or(Value::Null);
@@ -365,7 +442,7 @@ async fn ask_network(cx: &ConnectionTo<Client>, recorder: &Recorder, session: &s
             .kind(ToolKind::Other)
             .raw_input(json!({ "host": host })),
     );
-    ask_call(cx, recorder, session, call, None).await;
+    ask_call(cx, recorder, session, call, None, permission_options(true)).await;
 }
 
 /// Plays a Bash call, tool call `bash`: its row, the permission request,
@@ -397,7 +474,7 @@ async fn run_bash(
             .kind(ToolKind::Execute)
             .raw_input(input),
     );
-    let selected = ask_call(cx, recorder, session, call, None).await;
+    let selected = ask_call(cx, recorder, session, call, None, permission_options(true)).await;
     let status = if selected.as_deref() == Some("allow-once") {
         let disabled = std::env::var("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").as_deref() == Ok("1");
         let background = bash.run_in_background && !disabled;
@@ -479,8 +556,7 @@ pub(crate) async fn serve(
     let recorder = Recorder::open(script.record.as_ref());
     let script = Arc::new(script);
     let counters = Arc::new(Counters::default());
-    // The `cwd` of the last session opened or loaded: where Bash runs.
-    let cwd: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let sessions = Arc::new(Mutex::new(Sessions::new(&script)));
 
     Agent
         .v1()
@@ -510,20 +586,28 @@ pub(crate) async fn serve(
             {
                 let recorder = recorder.clone();
                 let script = script.clone();
-                let cwd = cwd.clone();
+                let sessions = sessions.clone();
                 async move |request: NewSessionRequest, responder, cx| {
                     recorder.record("session/new", &request);
-                    *cwd.lock().unwrap() = Some(request.cwd.clone());
                     if let Some(kind) = &script.auth_status {
                         send_auth_status(&cx, kind)?;
                     }
                     if let Some(error) = &script.new_error {
                         return responder.respond_with_error(script_error(error));
                     }
+                    let response = {
+                        let mut sessions = sessions.lock().unwrap();
+                        sessions.opened += 1;
+                        let id = session_id(sessions.opened);
+                        sessions.cwd.insert(id.clone(), request.cwd.clone());
+                        NewSessionResponse::new(id)
+                            .config_options(sessions.config_options())
+                            .modes(sessions.modes.clone())
+                    };
                     let gate = script.new_gate.clone();
                     cx.spawn(async move {
                         wait_for(gate.as_deref()).await;
-                        responder.respond(NewSessionResponse::new(SESSION))
+                        responder.respond(response)
                     })
                 }
             },
@@ -533,25 +617,42 @@ pub(crate) async fn serve(
             {
                 let recorder = recorder.clone();
                 let script = script.clone();
-                let cwd = cwd.clone();
+                let sessions = sessions.clone();
+                let counters = counters.clone();
                 async move |request: LoadSessionRequest, responder, cx| {
                     recorder.record("session/load", &request);
-                    *cwd.lock().unwrap() = Some(request.cwd.clone());
                     if let Some(error) = &script.load_error {
                         return responder.respond_with_error(script_error(error));
                     }
+                    if counters.loads.bump() < script.failed_loads {
+                        return responder.respond_with_error(Error::internal_error());
+                    }
+                    let response = {
+                        let mut sessions = sessions.lock().unwrap();
+                        let id = request.session_id.0.to_string();
+                        sessions.cwd.insert(id, request.cwd.clone());
+                        LoadSessionResponse::new()
+                            .config_options(sessions.config_options())
+                            .modes(sessions.modes.clone())
+                    };
+                    let replay = match &script.replay {
+                        Some(updates) => updates.iter().map(update_of).collect(),
+                        None => vec![SessionUpdate::UserMessageChunk(ContentChunk::new(
+                            ContentBlock::from("earlier"),
+                        ))],
+                    };
                     let gate = script.load_gate.clone();
                     let task_cx = cx.clone();
                     cx.spawn(async move {
                         wait_for(gate.as_deref()).await;
-                        // A one-line replay, before the response.
-                        task_cx.send_notification(SessionNotification::new(
-                            request.session_id.clone(),
-                            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from(
-                                "earlier",
-                            ))),
-                        ))?;
-                        responder.respond(LoadSessionResponse::new())
+                        // The replay, before the response.
+                        for update in replay {
+                            task_cx.send_notification(SessionNotification::new(
+                                request.session_id.clone(),
+                                update,
+                            ))?;
+                        }
+                        responder.respond(response)
                     })
                 }
             },
@@ -570,9 +671,71 @@ pub(crate) async fn serve(
         .on_receive_request(
             {
                 let recorder = recorder.clone();
-                async move |request: CloseSessionRequest, responder, _cx| {
+                let gate = script.close_gate.clone();
+                async move |request: CloseSessionRequest, responder, cx| {
                     recorder.record("session/close", &request);
-                    responder.respond(CloseSessionResponse::new())
+                    let gate = gate.clone();
+                    cx.spawn(async move {
+                        wait_for(gate.as_deref()).await;
+                        responder.respond(CloseSessionResponse::new())
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let recorder = recorder.clone();
+                let sessions = sessions.clone();
+                let gate = script.config_gate.clone();
+                let refused = script.refused_values.clone();
+                async move |request: SetSessionConfigOptionRequest, responder, cx| {
+                    recorder.record("session/set_config_option", &request);
+                    if (request.value.as_value_id())
+                        .is_some_and(|value| refused.iter().any(|refused| value.0.as_ref() == refused))
+                    {
+                        return responder.respond_with_error(Error::internal_error());
+                    }
+                    let mut sessions = sessions.lock().unwrap();
+                    let value = request.value.as_value_id().cloned();
+                    for option in &mut sessions.config {
+                        if option.id == request.config_id
+                            && let (SessionConfigKind::Select(select), Some(value)) =
+                                (&mut option.kind, value.clone())
+                        {
+                            select.current_value = value;
+                        }
+                    }
+                    let options = sessions.config.clone();
+                    drop(sessions);
+                    let gate = gate.clone();
+                    cx.spawn(async move {
+                        wait_for(gate.as_deref()).await;
+                        responder.respond(SetSessionConfigOptionResponse::new(options))
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let recorder = recorder.clone();
+                let sessions = sessions.clone();
+                let gate = script.mode_gate.clone();
+                let refused = script.refused_values.clone();
+                async move |request: SetSessionModeRequest, responder, cx| {
+                    recorder.record("session/set_mode", &request);
+                    if refused.iter().any(|refused| request.mode_id.0.as_ref() == refused) {
+                        return responder.respond_with_error(Error::internal_error());
+                    }
+                    if let Some(modes) = &mut sessions.lock().unwrap().modes {
+                        modes.current_mode_id = request.mode_id.clone();
+                    }
+                    let gate = gate.clone();
+                    cx.spawn(async move {
+                        wait_for(gate.as_deref()).await;
+                        responder.respond(SetSessionModeResponse::new())
+                    })
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -598,7 +761,7 @@ pub(crate) async fn serve(
                     let turn = script.turns.get(index).cloned().unwrap_or_default();
                     let session = request.session_id.0.to_string();
                     let seen = counters.cancels.get();
-                    let cwd = cwd.lock().unwrap().clone();
+                    let cwd = sessions.lock().unwrap().cwd.get(&session).cloned();
                     let recorder = recorder.clone();
                     let counters = counters.clone();
                     let task_cx = cx.clone();
@@ -618,6 +781,12 @@ pub(crate) async fn serve(
                                 )),
                             ))?;
                         }
+                        for update in &turn.session_updates {
+                            cx.send_notification(SessionNotification::new(
+                                session.clone(),
+                                update_of(update),
+                            ))?;
+                        }
                         if let Some(host) = &turn.network {
                             ask_network(&cx, &recorder, &session, host).await;
                         }
@@ -628,7 +797,7 @@ pub(crate) async fn serve(
                                     json!({ "file_path": path, "old_string": "a", "new_string": "b" }),
                                 ),
                             );
-                            ask_call(&cx, &recorder, &session, call, None).await;
+                            ask_call(&cx, &recorder, &session, call, None, permission_options(true)).await;
                         }
                         if let Some(bash) = &turn.bash {
                             run_bash(&cx, &recorder, &session, bash, cwd.as_deref()).await?;
@@ -652,24 +821,34 @@ pub(crate) async fn serve(
                             if turn.wait_for_cancel {
                                 let (ask_cx, ask_recorder) = (cx.clone(), recorder.clone());
                                 let (session, expect) = (session.clone(), turn.expect.clone());
+                                let reject = !turn.no_reject;
                                 cx.spawn(async move {
-                                    ask(&ask_cx, &ask_recorder, &session, &tool, expect.as_deref())
+                                    let expect = expect.as_deref();
+                                    ask(&ask_cx, &ask_recorder, &session, &tool, expect, reject)
                                         .await;
                                     Ok(())
                                 })?;
                             } else {
-                                ask(&cx, &recorder, &session, &tool, turn.expect.as_deref()).await;
+                                let expect = turn.expect.as_deref();
+                                ask(&cx, &recorder, &session, &tool, expect, !turn.no_reject).await;
                             }
                         }
                         let stop = if turn.wait_for_cancel {
                             counters.cancels.at_least(seen + 1).await;
+                            for update in &turn.after_cancel {
+                                cx.send_notification(SessionNotification::new(
+                                    session.clone(),
+                                    update_of(update),
+                                ))?;
+                            }
+                            wait_for(turn.cancel_gate.as_deref()).await;
                             StopReason::Cancelled
                         } else {
                             stop_reason(turn.stop.as_deref())
                         };
                         if let Some(tool) = &turn.late_permission {
                             counters.prompts.at_least(index + 2).await;
-                            ask(&cx, &recorder, &session, tool, None).await;
+                            ask(&cx, &recorder, &session, tool, None, true).await;
                         }
                         let responded = responder.respond(PromptResponse::new(stop));
                         counters.answered.bump();
@@ -681,6 +860,43 @@ pub(crate) async fn serve(
         )
         .connect_to(transport)
         .await
+}
+
+/// The sessions opened, and the configuration they share.
+struct Sessions {
+    /// How many `session/new`s were answered.
+    opened: usize,
+    /// Each session's `cwd`, as last opened or loaded: where its Bash runs.
+    cwd: std::collections::HashMap<String, PathBuf>,
+    config: Vec<SessionConfigOption>,
+    modes: Option<SessionModeState>,
+}
+
+impl Sessions {
+    fn new(script: &Script) -> Self {
+        fn parse<T: serde::de::DeserializeOwned>(what: &str, value: &Value) -> T {
+            serde_json::from_value(value.clone())
+                .unwrap_or_else(|err| panic!("the script's {what}: {err}"))
+        }
+        Self {
+            opened: 0,
+            cwd: std::collections::HashMap::new(),
+            config: (script.config_options.iter())
+                .map(|option| parse("config option", option))
+                .collect(),
+            modes: script.modes.as_ref().map(|modes| parse("modes", modes)),
+        }
+    }
+
+    fn config_options(&self) -> Option<Vec<SessionConfigOption>> {
+        (!self.config.is_empty()).then(|| self.config.clone())
+    }
+}
+
+/// A script's update, as the protocol's.
+fn update_of(update: &Value) -> SessionUpdate {
+    serde_json::from_value(update.clone())
+        .unwrap_or_else(|err| panic!("the script's update {update}: {err}"))
 }
 
 /// Records what the process tests read back: its environment, arguments,

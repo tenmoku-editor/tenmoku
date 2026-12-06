@@ -67,15 +67,26 @@ use std::{
     time::SystemTime,
 };
 
+use fe_acp::{
+    AgentState,
+    schema::{
+        ContentBlock, SessionConfigId, SessionConfigKind, SessionConfigOption,
+        SessionConfigOptionCategory, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
+        SessionModeId, SessionModeState, StopReason,
+    },
+};
 use fe_chat::{
-    ChatId, ChatProvider, ChatSettings, ContextItem, ContextKind, Conversation, Effort, Rows,
-    ScriptedProvider,
+    AcpChat, ChatId, ChatKind, ChatProvider, ChatRecord, ChatSettings, ContextItem, ContextKind,
+    Conversation, Effort, Rows, ScriptedProvider,
 };
 use fe_chat_anthropic::ApiKey;
-use fe_chat_view::{ChatOptions, ChatView, ChatViewEvent};
+use fe_chat_view::{ChatOptions, ChatView, ChatViewEvent, ToolEvent};
 use fe_command::Invocation;
 use fe_config::ChatEffort;
-use fe_editor::{EditorModel, lane::LaneEvent};
+use fe_editor::{
+    EditorModel,
+    lane::{LaneEvent, LaneId},
+};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, FocusHandle, Focusable,
     Global, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, PromptLevel,
@@ -93,6 +104,8 @@ use kiln_l10n::{Text, text, tr, verbatim};
 
 use crate::{
     DockPanel, RootChanged, TrustChanged, Workbench,
+    acp_host::{AcpHost, AcpHostEvent, CLAUDE_AGENT, Saved as AgentSaved, in_git_repository},
+    acp_transcript::{AcpTranscript, Shown},
     chat_tool_loop::ToolLoop,
     dock::DockOp,
     workbench::toast::{self, Toast},
@@ -531,8 +544,21 @@ pub(crate) struct ChatPanel {
     /// Whether lane 1's turn was started by a reply streaming, and not yet
     /// ended.
     in_turn: bool,
-    /// The view's events, its gaining focus, and its changes.
-    _view: [Subscription; 3],
+    /// The shown chat's Claude Agent side, when it is a Claude Agent chat.
+    agent: Option<AgentChat>,
+    /// The agent a new chat starts with: the one last used in the window.
+    choice: ChatKind,
+    /// Each Claude Agent chat as the store last held it, as `acked` holds
+    /// API chats.
+    acked_agent: HashMap<ChatId, AcpChat>,
+    /// Whether the Claude Agent notice shows over a Claude Agent chat.
+    agent_notice: bool,
+    /// How many Claude Agent chats were shown: an answer for an earlier
+    /// one doesn't land.
+    agents_made: u64,
+    /// The view's events, its gaining focus, its changes, and its answers
+    /// to permission prompts.
+    _view: [Subscription; 4],
     /// The workbench's changes, and its root's and its trust's.
     _workbench: Vec<Subscription>,
 }
@@ -622,7 +648,8 @@ impl ChatPanel {
         let notice = notice_file(cx).is_none_or(|file| !file.exists());
         let grants = chat_grants();
         let (view, tool_loop, options, view_subscriptions) =
-            Self::chat_view(notice, None, &grants, window, cx);
+            Self::chat_view(notice, None, false, &grants, window, cx);
+        let agent_notice = agent_notice_file(cx).is_none_or(|file| !file.exists());
         Self {
             workbench: None,
             view,
@@ -660,6 +687,11 @@ impl ChatPanel {
             listing: None,
             pending_send: None,
             in_turn: false,
+            agent: None,
+            choice: ChatKind::Api,
+            acked_agent: HashMap::new(),
+            agent_notice,
+            agents_made: 0,
             _view: view_subscriptions,
             _workbench: Vec::new(),
         }
@@ -667,10 +699,13 @@ impl ChatPanel {
 
     /// A view of a new chat, from the settings now, with no provider until
     /// the key is applied, its tool loop under `grants`, and the
-    /// subscriptions to its events, its gaining focus and its changes.
+    /// subscriptions to its events, its gaining focus, its changes and its
+    /// permission answers. A `hosted` view is a Claude Agent chat's: no
+    /// provider, the API notice not shown, and its tool loop idle.
     fn chat_view(
         notice: bool,
         conversation: Option<Conversation>,
+        hosted: bool,
         grants: &Grants,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -678,10 +713,10 @@ impl ChatPanel {
         Entity<ChatView>,
         Entity<ToolLoop>,
         ChatOptions,
-        [Subscription; 3],
+        [Subscription; 4],
     ) {
         let (settings, options) = new_chat_settings(cx);
-        let notice = notice && conversation.is_none();
+        let notice = notice && conversation.is_none() && !hosted;
         let budget = kiln::platform::config::settings::<fe_config::Settings>(cx)
             .chat
             .context_budget;
@@ -689,13 +724,12 @@ impl ChatPanel {
             // `ChatView::new` takes a provider; this one never runs, as
             // the key's provider, or none, replaces it at once.
             let placeholder = Arc::new(ScriptedProvider::new([]));
-            let mut view = ChatView::new(
-                placeholder,
-                conversation.unwrap_or_else(|| Conversation::new(&settings)),
-                options,
-                window,
-                cx,
-            );
+            let conversation = conversation.unwrap_or_else(|| Conversation::new(&settings));
+            let mut view = if hosted {
+                ChatView::hosted(conversation, options, window, cx)
+            } else {
+                ChatView::new(placeholder, conversation, options, window, cx)
+            };
             view.set_provider(None, cx);
             view.set_effort_message_models(settings.effort_message_models);
             view.set_notice(notice, cx);
@@ -714,8 +748,22 @@ impl ChatPanel {
             this.note_turns(cx);
             this.note_send(cx);
         });
+        // A Claude Agent chat's answers go to its agent.
+        let answers = cx.subscribe(&view, |panel, _, event: &ToolEvent, cx| {
+            if let (ToolEvent::PermissionAnswered { tool, answer, .. }, Some(agent)) =
+                (event, &panel.agent)
+            {
+                let (chat, host) = (agent.id, agent.host.clone());
+                host.update(cx, |host, cx| host.answer(chat, tool, answer.clone(), cx));
+            }
+        });
         let tool_loop = cx.new(|cx| ToolLoop::new(&view, grants.clone(), window, cx));
-        (view, tool_loop, options, [events, focused, changed])
+        (
+            view,
+            tool_loop,
+            options,
+            [events, focused, changed, answers],
+        )
     }
 
     /// The shown folder now: its root canonical, its chats' directory
@@ -788,7 +836,9 @@ impl ChatPanel {
         let read = Worker::of(cx).newest(token);
         let handle = self.window;
         self.restoring = Some(cx.spawn(async move |panel, cx| {
-            let Ok(Some((conversation, revision))) = read.await else {
+            // A Claude Agent chat waits for History: reopening it starts
+            // Claude Code.
+            let Ok(Some((ChatRecord::Api(conversation), revision))) = read.await else {
                 return;
             };
             cx.update_window(handle, |_, window, cx| {
@@ -814,6 +864,9 @@ impl ChatPanel {
     /// began in: written if that folder is trusted, else in the window's
     /// memory.
     fn remember_chat(&mut self, cx: &mut Context<Self>) {
+        if self.agent.is_some() {
+            return self.remember_agent(cx);
+        }
         let conversation = self.view.read(cx).conversation();
         if conversation.turns.is_empty() || self.departed {
             return;
@@ -860,7 +913,7 @@ impl ChatPanel {
         let base = (self.bases.entry(conversation.id))
             .or_insert_with(|| SaveState::new(0))
             .clone();
-        let saved = worker.save(token, conversation.clone(), base);
+        let saved = worker.save(token, ChatRecord::Api(conversation.clone()), base);
         cx.spawn(async move |panel, cx| {
             let result = saved.await;
             panel
@@ -909,7 +962,14 @@ impl ChatPanel {
                     Toast::warning(tr!("workbench-chat-changed-elsewhere").to_string()),
                 );
             }
-            Err(WorkerError::Store(error)) => {
+            Err(error) => self.save_failed(id, error, cx),
+        }
+    }
+
+    /// Chat `id`'s save failed: shown once per chat.
+    fn save_failed(&mut self, id: ChatId, error: WorkerError, cx: &mut Context<Self>) {
+        match error {
+            WorkerError::Store(error) => {
                 log::warn!("chat: couldn't save chat {id}: {error}");
                 // Once a chat, not on every turn.
                 if self.save_failed.insert(id) {
@@ -921,10 +981,10 @@ impl ChatPanel {
                     );
                 }
             }
-            Err(WorkerError::Diverged) => {
+            WorkerError::Diverged => {
                 log::warn!("chat: the copy of chat {id} was changed elsewhere");
             }
-            Err(_) => {}
+            _ => {}
         }
     }
 
@@ -965,6 +1025,17 @@ impl ChatPanel {
             return;
         }
         let worker = Worker::of(cx);
+        if self.agent.is_some() {
+            if let Some(lease) = self.lease.take() {
+                worker.release(lease);
+            }
+            self.departed = true;
+            let once = (self.home.target.as_ref()).and_then(|target| worker.token_once(target));
+            if let Some(token) = once {
+                self.save_agent(token, cx);
+            }
+            return;
+        }
         if let Some(lease) = self.lease.take() {
             worker.release(lease);
         }
@@ -1084,8 +1155,15 @@ impl ChatPanel {
                             return;
                         }
                         match result {
-                            Ok((disk, revision)) => {
+                            Ok((ChatRecord::Api(disk), revision)) => {
                                 panel.open_loaded(local, disk, revision, folder, window, cx)
+                            }
+                            Ok((ChatRecord::Acp(_), _)) if shown.id == id => {
+                                panel.history = None;
+                                cx.notify();
+                            }
+                            Ok((ChatRecord::Acp(chat), revision)) => {
+                                panel.show_agent_chat(Some((chat, revision)), window, cx)
                             }
                             Err(WorkerError::Store(error)) if local.is_none() => {
                                 toast::show(
@@ -1289,6 +1367,11 @@ impl ChatPanel {
                 })
                 .detach();
             }
+        }
+        // Deleted, not saved again on leaving.
+        self.acked_agent.remove(&id);
+        if self.agent.as_ref().is_some_and(|agent| agent.id == id) {
+            self.discard_agent(cx);
         }
         if self.view.read(cx).conversation().id == id {
             self.start_chat(window, cx);
@@ -1629,11 +1712,27 @@ impl ChatPanel {
         self.show_chat(None, window, cx);
     }
 
-    /// Replaces the chat with `conversation`, or a new one, and closes
-    /// History.
+    /// Replaces the chat with `conversation`, or a new one with the agent
+    /// last used where it's offered, and closes History.
     fn show_chat(
         &mut self,
         conversation: Option<Conversation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if conversation.is_none() && self.choice == ChatKind::Acp && self.agent_available(cx) {
+            return self.show_agent_chat(None, window, cx);
+        }
+        self.close_agent(cx);
+        self.show_view(conversation, false, window, cx);
+    }
+
+    /// Replaces the view with one of `conversation`, or a new one, hosted
+    /// or not, and closes History.
+    fn show_view(
+        &mut self,
+        conversation: Option<Conversation>,
+        hosted: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1652,7 +1751,7 @@ impl ChatPanel {
         // cancelled, and still hands its proposals in.
         (self.tool_loop).update(cx, |tool_loop, cx| tool_loop.shut_down(cx));
         let (view, tool_loop, options, subscriptions) =
-            Self::chat_view(self.notice, conversation, &self.grants, window, cx);
+            Self::chat_view(self.notice, conversation, hosted, &self.grants, window, cx);
         (self.view, self.tool_loop, self.options, self._view) =
             (view, tool_loop, options, subscriptions);
         if let Some(workbench) = self.workbench() {
@@ -1827,6 +1926,16 @@ impl ChatPanel {
         }
         if self.view.read(cx).conversation().turns.is_empty() {
             self.restored = false;
+            if self.agent.is_some() && !self.agent_available(cx) {
+                let handle = self.window;
+                cx.spawn(async move |panel, cx| {
+                    cx.update_window(handle, |_, window, cx| {
+                        (panel.update(cx, |panel, cx| panel.show_chat(None, window, cx))).ok();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
         }
         self.restore(cx);
     }
@@ -1941,10 +2050,12 @@ impl ChatPanel {
 
     /// A reply started streaming: a send, which starts lane 1's turn.
     fn note_send(&mut self, cx: &mut Context<Self>) {
-        if self.in_turn || !self.view.read(cx).is_streaming() {
+        // A Claude Agent chat's turns are its own lane's.
+        if self.in_turn || self.agent.is_some() || !self.view.read(cx).is_streaming() {
             return;
         }
         self.in_turn = true;
+        self.choice = ChatKind::Api;
         self.lane_turn(LaneEvent::TurnStarted, cx);
     }
 
@@ -1986,10 +2097,17 @@ impl ChatPanel {
                 window.defer(cx, |window, cx| run_command(SETTINGS_COMMAND, window, cx));
             }
             ChatViewEvent::NoticeDismissed => self.dismiss_notice(cx),
+            // Stopped in a Claude Agent chat: its agent's turn is cancelled,
+            // and it's saved once that ends.
+            ChatViewEvent::TurnFinished if self.agent.is_some() => self.stop_agent_turn(cx),
             ChatViewEvent::TurnFinished => {
                 self.end_lane_turn(cx);
                 self.remember_chat(cx);
             }
+            ChatViewEvent::PromptRequested { turn, content } => {
+                self.agent_prompt(*turn, content, cx);
+            }
+            ChatViewEvent::BlockedAction { action } => self.agent_action(*action, cx),
             // The tool loop runs them.
             ChatViewEvent::ToolCallsWaiting { .. } => {}
             ChatViewEvent::AttachFileRequested => {
@@ -2001,9 +2119,20 @@ impl ChatPanel {
             ChatViewEvent::OpenPath { path, row } => {
                 let (panel, path, row) = (cx.weak_entity(), path.clone(), *row);
                 window.defer(cx, move |window, cx| {
-                    (panel.update(cx, |panel, cx| panel.open_link(&path, row, window, cx))).ok();
+                    (panel.update(cx, |panel, cx| {
+                        if panel.agent.is_some() {
+                            panel.open_agent_link(&path, row, window, cx)
+                        } else {
+                            panel.open_link(&path, row, window, cx)
+                        }
+                    }))
+                    .ok();
                 });
             }
+            // A Claude Agent chat's changes are its lane's, reviewed there:
+            // a reply's code blocks aren't applied as the API chat's.
+            ChatViewEvent::ApplyBlock { .. } | ChatViewEvent::ReviewChanges { .. }
+                if self.agent.is_some() => {}
             ChatViewEvent::ApplyBlock { turn, block } => {
                 let (panel, turn, block) = (cx.weak_entity(), *turn, *block);
                 window.defer(cx, move |window, cx| {
@@ -2030,6 +2159,1241 @@ impl ChatPanel {
             if let Err(error) = write_notice_seen(&file) {
                 log::warn!("chat: couldn't write {}: {error}", file.display());
             }
+        })
+        .detach();
+    }
+}
+
+/// The shown chat's Claude Agent side, when it is a Claude Agent chat (the
+/// agents record, § 5): its session in the window's [`AcpHost`], its
+/// transcript as shown, and the header picker's options.
+struct AgentChat {
+    id: ChatId,
+    /// Which showing of a Claude Agent chat this is (`agents_made`): the
+    /// answers of its operations land only while it's still shown.
+    epoch: u64,
+    host: Entity<AcpHost>,
+    transcript: AcpTranscript,
+    /// Once its session opened or was resumed.
+    session: Option<SessionId>,
+    lane: Option<LaneId>,
+    worktree: Option<PathBuf>,
+    /// The title the adapter gave it (`session_info_update`).
+    title: Option<String>,
+    options: Vec<SessionConfigOption>,
+    modes: Option<SessionModeState>,
+    /// The state shown in place of the send, and what its actions do; while
+    /// none is, a stopped turn still ending shows Stopping.
+    state: Option<AgentBlock>,
+    /// While a saved chat's session loads: the record, and what the adapter
+    /// replays, which replaces the transcript once it's loaded.
+    resuming: Option<(AgentSaved, AcpTranscript)>,
+    /// The turn under way, from its send until its prompt's response or
+    /// refusal: updates and asks land in it, and no other send goes.
+    turn: Option<AgentTurn>,
+    /// The last configuration option pick's number, and the last mode
+    /// pick's.
+    option_picks: u64,
+    mode_picks: u64,
+    /// The numbers of the option pick and the mode pick whose answers last
+    /// landed: an earlier pick's answer coming after doesn't.
+    option_shown: u64,
+    mode_shown: u64,
+    /// Its opening, prompt, resume or Retry under way.
+    task: Option<Task<()>>,
+    /// The host's events.
+    _host: Subscription,
+}
+
+/// A Claude Agent chat's turn under way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AgentTurn {
+    /// The view's turn.
+    index: usize,
+    /// Stop was pressed: its prompt, if not sent yet, never is, and the
+    /// turn ends with its cancellation.
+    stopped: bool,
+}
+
+/// A § 4 state, or the resume's, shown in place of the composer's send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AgentBlock {
+    State(AgentState),
+    /// The folder's trust was withdrawn.
+    Untrusted,
+    /// The saved session is loading.
+    Resuming,
+    /// Stop was pressed and the turn's cancellation hasn't ended it yet.
+    Stopping,
+    /// The saved session can't be loaded: the transcript stays, read-only.
+    CantResume {
+        details: Option<String>,
+    },
+}
+
+/// An action of an [`AgentBlock`], in the order its buttons show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockAction {
+    /// Copies the command the state names.
+    Copy(&'static str),
+    Retry,
+}
+
+/// The command "Adapter not installed" names (record § 4).
+const INSTALL_ADAPTER: &str = verbatim!("npm install -g @agentclientprotocol/claude-agent-acp");
+
+/// The command "Not logged in" names.
+const LOG_IN: &str = verbatim!("claude /login");
+
+/// The file whose presence says the Claude Agent notice was dismissed, in
+/// the state directory (record § 9).
+const AGENT_NOTICE_SEEN: &str = "chats/agent-notice-seen";
+
+/// The modes the picker offers for Claude Agent (record § 3): never
+/// `bypassPermissions`.
+const AGENT_MODES: [&str; 3] = ["default", "acceptEdits", "plan"];
+
+/// The configuration option a picker row sets: `model` or `effort`.
+const MODEL_OPTION: &str = "model";
+const EFFORT_OPTION: &str = "effort";
+
+impl AgentBlock {
+    /// What it says, and what more there is to know.
+    fn text(&self) -> (String, Option<String>) {
+        let lines = |lines: &[String]| (!lines.is_empty()).then(|| lines.join("\n"));
+        let (text, details) = match self {
+            AgentBlock::State(state) => match state {
+                AgentState::AdapterNotInstalled => {
+                    (tr!("workbench-chat-agent-adapter-missing"), None)
+                }
+                AgentState::ClaudeNotInstalled => {
+                    (tr!("workbench-chat-agent-claude-missing"), None)
+                }
+                AgentState::NotLoggedIn => (tr!("workbench-chat-agent-not-logged-in"), None),
+                AgentState::AdapterTooOld { version } => {
+                    (tr!("workbench-chat-agent-too-old"), version.clone())
+                }
+                AgentState::SandboxUnavailable { details } => (
+                    tr!("workbench-chat-agent-sandbox-unavailable"),
+                    Some(details.clone()),
+                ),
+                AgentState::SandboxLoosened(loosened) => {
+                    return (loosened.to_string(), None);
+                }
+                AgentState::NotAGitRepository => (tr!("workbench-chat-agent-not-git"), None),
+                AgentState::Disconnected { stderr } => {
+                    (tr!("workbench-chat-agent-disconnected"), lines(stderr))
+                }
+                AgentState::Failed { details } => {
+                    (tr!("workbench-chat-agent-failed"), Some(details.clone()))
+                }
+            },
+            AgentBlock::Untrusted => (tr!("workbench-chat-agent-untrusted"), None),
+            AgentBlock::Resuming => (tr!("workbench-chat-agent-resuming"), None),
+            AgentBlock::Stopping => (tr!("workbench-chat-agent-stopping"), None),
+            AgentBlock::CantResume { details } => {
+                (tr!("workbench-chat-agent-cant-resume"), details.clone())
+            }
+        };
+        (text.to_string(), details)
+    }
+
+    /// Its buttons, as § 4 gives them.
+    fn actions(&self) -> Vec<BlockAction> {
+        match self {
+            AgentBlock::State(AgentState::AdapterNotInstalled) => {
+                vec![BlockAction::Copy(INSTALL_ADAPTER), BlockAction::Retry]
+            }
+            AgentBlock::State(AgentState::NotLoggedIn) => {
+                vec![BlockAction::Copy(LOG_IN), BlockAction::Retry]
+            }
+            AgentBlock::State(
+                AgentState::Disconnected { .. }
+                | AgentState::SandboxLoosened(_)
+                | AgentState::Failed { .. },
+            ) => vec![BlockAction::Retry],
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl BlockAction {
+    fn label(self) -> Text {
+        match self {
+            BlockAction::Copy(_) => text!("workbench-chat-agent-copy-command"),
+            BlockAction::Retry => text!("workbench-chat-agent-retry"),
+        }
+    }
+}
+
+/// A picker row for Claude Agent: a configuration option's value, or a
+/// mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AgentPick {
+    Option {
+        config: SessionConfigId,
+        value: SessionConfigValueId,
+    },
+    Mode(SessionModeId),
+}
+
+/// The option of `options` with id `id`, or else in `category`.
+fn option_of<'a>(
+    options: &'a [SessionConfigOption],
+    id: &str,
+    category: SessionConfigOptionCategory,
+) -> Option<&'a SessionConfigOption> {
+    (options.iter().find(|option| &*option.id.0 == id))
+        .or_else(|| (options.iter()).find(|option| option.category.as_ref() == Some(&category)))
+}
+
+/// A select option's values as `(value, name)`, groups flattened, and its
+/// current value.
+fn select_values(
+    option: &SessionConfigOption,
+) -> (
+    Vec<(SessionConfigValueId, String)>,
+    Option<SessionConfigValueId>,
+) {
+    let SessionConfigKind::Select(select) = &option.kind else {
+        return (Vec::new(), None);
+    };
+    let values = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(values) => values.clone(),
+        SessionConfigSelectOptions::Grouped(groups) => (groups.iter())
+            .flat_map(|group| group.options.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let values = (values.into_iter())
+        .map(|value| (value.value, value.name))
+        .collect();
+    (values, Some(select.current_value.clone()))
+}
+
+/// The name of `option`'s current value.
+fn current_name(option: &SessionConfigOption) -> Option<String> {
+    let (values, current) = select_values(option);
+    let current = current?;
+    (values.into_iter())
+        .find(|(value, _)| *value == current)
+        .map(|(_, name)| name)
+}
+
+/// What the picker offers a Claude Agent chat: the adapter's model and
+/// effort values, then the three modes it may run in, each with its label
+/// and whether it's the chat's now.
+fn agent_picker_rows(
+    options: &[SessionConfigOption],
+    modes: Option<&SessionModeState>,
+) -> Vec<(AgentPickKind, String, bool, AgentPick)> {
+    let mut rows = Vec::new();
+    let options_of = |id: &str, category, kind: AgentPickKind, rows: &mut Vec<_>| {
+        let Some(option) = option_of(options, id, category) else {
+            return;
+        };
+        let (values, current) = select_values(option);
+        for (value, name) in values {
+            let now = current.as_ref() == Some(&value);
+            let pick = AgentPick::Option {
+                config: option.id.clone(),
+                value,
+            };
+            rows.push((kind, name, now, pick));
+        }
+    };
+    options_of(
+        MODEL_OPTION,
+        SessionConfigOptionCategory::Model,
+        AgentPickKind::Model,
+        &mut rows,
+    );
+    options_of(
+        EFFORT_OPTION,
+        SessionConfigOptionCategory::ThoughtLevel,
+        AgentPickKind::Effort,
+        &mut rows,
+    );
+    if let Some(modes) = modes {
+        for id in AGENT_MODES {
+            let Some(mode) = (modes.available_modes.iter()).find(|mode| &*mode.id.0 == id) else {
+                continue;
+            };
+            let now = modes.current_mode_id == mode.id;
+            rows.push((
+                AgentPickKind::Mode,
+                mode.name.clone(),
+                now,
+                AgentPick::Mode(mode.id.clone()),
+            ));
+        }
+    }
+    rows
+}
+
+/// Which section of the picker a Claude Agent row is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentPickKind {
+    Model,
+    Effort,
+    Mode,
+}
+
+/// The picker button's label for a Claude Agent chat: its model and
+/// effort as the adapter names them, or the agent's name before its
+/// session gave any.
+fn agent_picker_label(options: &[SessionConfigOption]) -> Text {
+    let model =
+        option_of(options, MODEL_OPTION, SessionConfigOptionCategory::Model).and_then(current_name);
+    let effort = option_of(
+        options,
+        EFFORT_OPTION,
+        SessionConfigOptionCategory::ThoughtLevel,
+    )
+    .and_then(current_name);
+    match (model, effort) {
+        (Some(model), Some(effort)) => {
+            text!(
+                "workbench-chat-model-effort",
+                model = model,
+                effort = effort
+            )
+        }
+        (Some(model), None) => Text::verbatim(model),
+        _ => text!("workbench-chat-agent-claude"),
+    }
+}
+
+/// `<state_dir>/chats/agent-notice-seen`, as [`notice_file`] is made.
+fn agent_notice_file(cx: &App) -> Option<PathBuf> {
+    Some(state_dir(cx)?.join(AGENT_NOTICE_SEEN))
+}
+
+/// Claude Agent chats in the panel (the agents record, §§ 4, 5 and 9).
+impl ChatPanel {
+    /// Whether Claude Agent is offered: the root is trusted and in a git
+    /// repository.
+    fn agent_available(&self, cx: &App) -> bool {
+        self.workbench().is_some_and(|workbench| {
+            let workbench = workbench.read(cx);
+            workbench.root_trusted() && workbench.root().is_some_and(in_git_repository)
+        })
+    }
+
+    /// The shown chat's agent.
+    fn shown_kind(&self) -> ChatKind {
+        if self.agent.is_some() {
+            ChatKind::Acp
+        } else {
+            ChatKind::Api
+        }
+    }
+
+    /// The header's Agent choice: an empty chat switches to the other
+    /// agent, Claude Agent only where it is offered; a chat once sent keeps
+    /// its own.
+    fn toggle_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.view.read(cx).conversation().turns.is_empty() {
+            return;
+        }
+        self.choice = match self.shown_kind() {
+            ChatKind::Acp => ChatKind::Api,
+            ChatKind::Api if self.agent_available(cx) => ChatKind::Acp,
+            ChatKind::Api => return,
+        };
+        self.start_chat(window, cx);
+        let focus = self.focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
+    /// Shows a Claude Agent chat: a new one, or `saved` at `revision`,
+    /// whose transcript shows at once while its session loads.
+    fn show_agent_chat(
+        &mut self,
+        saved: Option<(AcpChat, u64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workbench) = self.workbench() else {
+            return self.show_view(None, false, window, cx);
+        };
+        self.close_agent(cx);
+        self.choice = ChatKind::Acp;
+        self.agents_made += 1;
+        let host = AcpHost::of(&workbench, cx);
+        let (id, transcript, title) = match &saved {
+            Some((record, _)) => (
+                record.id,
+                AcpTranscript::from_saved(&record.transcript),
+                Some(record.title.clone()),
+            ),
+            None => (ChatId::new(), AcpTranscript::default(), None),
+        };
+        let mut conversation = transcript.conversation();
+        conversation.id = id;
+        if let Some(title) = &title {
+            conversation.title = title.clone();
+        }
+        self.show_view(Some(conversation), true, window, cx);
+        let worktree = saved.as_ref().map(|(record, _)| record.worktree.clone());
+        if let Some(worktree) = &worktree {
+            self.set_rows(&transcript, worktree, cx);
+        }
+        let events = cx.subscribe(&host, |panel, _, event: &AcpHostEvent, cx| {
+            panel.host_event(event, cx)
+        });
+        let saved_lane = saved.as_ref().and_then(|(record, revision)| {
+            let lane = LaneId::from_number(record.lane)?;
+            self.bases.insert(id, SaveState::new(*revision));
+            self.acked_agent.insert(id, record.clone());
+            Some(AgentSaved {
+                session: SessionId::new(record.session.as_str()),
+                lane,
+                worktree: record.worktree.clone(),
+            })
+        });
+        self.agent = Some(AgentChat {
+            id,
+            epoch: self.agents_made,
+            host,
+            transcript,
+            session: None,
+            lane: None,
+            worktree,
+            title,
+            options: Vec::new(),
+            modes: None,
+            state: None,
+            resuming: None,
+            turn: None,
+            option_picks: 0,
+            mode_picks: 0,
+            option_shown: 0,
+            mode_shown: 0,
+            task: None,
+            _host: events,
+        });
+        match (saved, saved_lane) {
+            (Some(_), Some(saved)) => self.resume_agent(saved, cx),
+            (Some(_), None) => self.block_agent(Some(AgentBlock::CantResume { details: None }), cx),
+            (None, _) => {}
+        }
+    }
+
+    /// Sets each turn's rows and plan from `transcript`, as they showed.
+    fn set_rows(&mut self, transcript: &AcpTranscript, worktree: &Path, cx: &mut Context<Self>) {
+        let rows = transcript.rows(worktree);
+        self.view.update(cx, |view, cx| {
+            for (turn, (rows, plan)) in rows.into_iter().enumerate() {
+                for row in rows {
+                    view.set_tool_row(turn, row, cx);
+                }
+                view.set_plan(turn, plan, cx);
+            }
+        });
+    }
+
+    /// Loads the saved chat's session again, its transcript showing
+    /// meanwhile, read-only; what the adapter replays replaces it once
+    /// loaded.
+    fn resume_agent(&mut self, saved: AgentSaved, cx: &mut Context<Self>) {
+        let Some(agent) = &mut self.agent else {
+            return;
+        };
+        let (chat, host, epoch) = (agent.id, agent.host.clone(), agent.epoch);
+        agent.resuming = Some((saved.clone(), AcpTranscript::replay()));
+        let resumed = host.update(cx, |host, cx| host.resume_chat(chat, saved, cx));
+        let handle = self.window;
+        let task = cx.spawn(async move |panel, cx| {
+            let result = resumed.await;
+            cx.update_window(handle, |_, window, cx| {
+                (panel.update(cx, |panel, cx| {
+                    panel.agent_resumed(epoch, result, window, cx)
+                }))
+                .ok();
+            })
+            .ok();
+        });
+        if let Some(agent) = &mut self.agent {
+            agent.task = Some(task);
+        }
+        self.block_agent(Some(AgentBlock::Resuming), cx);
+    }
+
+    /// The saved chat's session loaded, or couldn't be: on a load, the
+    /// adapter's replay, all of it delivered (the host's barrier), replaces
+    /// the transcript, even when empty, before anything can be sent.
+    fn agent_resumed(
+        &mut self,
+        epoch: u64,
+        result: Result<SessionId, AgentState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent) = self.agent.as_mut().filter(|agent| agent.epoch == epoch) else {
+            return;
+        };
+        agent.task = None;
+        let Some((saved, mut replay)) = agent.resuming.take() else {
+            return;
+        };
+        match result {
+            Ok(session) => {
+                agent.session = Some(session);
+                agent.lane = Some(saved.lane);
+                agent.worktree = Some(saved.worktree.clone());
+                replay.end_replay();
+                agent.transcript = replay;
+                agent.state = None;
+                self.replace_transcript(window, cx);
+            }
+            // The transcript stays, read-only.
+            Err(AgentState::Failed { details }) => {
+                self.block_agent(
+                    Some(AgentBlock::CantResume {
+                        details: Some(details),
+                    }),
+                    cx,
+                );
+            }
+            Err(state) => {
+                agent.resuming = Some((saved, AcpTranscript::replay()));
+                self.block_agent(Some(AgentBlock::State(state)), cx);
+            }
+        }
+    }
+
+    /// Shows the Claude Agent chat's transcript in place of the one shown,
+    /// the composer's draft and the state in place of the send kept.
+    fn replace_transcript(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent) = &self.agent else {
+            return;
+        };
+        let (transcript, block) = (agent.transcript.clone(), agent.state.clone());
+        let worktree = agent.worktree.clone().unwrap_or_default();
+        let shown = self.view.read(cx).conversation();
+        let mut conversation = transcript.conversation();
+        conversation.id = shown.id;
+        conversation.title = (agent.title.clone()).unwrap_or_else(|| shown.title.clone());
+        let draft = self.view.read(cx).composer_text(cx);
+        self.show_view(Some(conversation), true, window, cx);
+        self.set_rows(&transcript, &worktree, cx);
+        self.view
+            .update(cx, |view, cx| view.set_composer_text(&draft, cx));
+        self.block_agent(block, cx);
+    }
+
+    /// Shows `block` in place of the send, or takes it away.
+    fn block_agent(&mut self, block: Option<AgentBlock>, cx: &mut Context<Self>) {
+        let Some(agent) = &mut self.agent else {
+            return;
+        };
+        agent.state = block;
+        self.show_block(cx);
+    }
+
+    /// Shows the chat's state in place of the send, or, with none, Stopping
+    /// while a stopped turn is still ending: no send goes until it ended.
+    fn show_block(&mut self, cx: &mut Context<Self>) {
+        let Some(agent) = &self.agent else {
+            return;
+        };
+        let stopping = (agent.turn).is_some_and(|turn| turn.stopped);
+        let block = (agent.state.clone()).or_else(|| stopping.then_some(AgentBlock::Stopping));
+        self.view.update(cx, |view, cx| match block {
+            Some(block) => {
+                let (text, details) = block.text();
+                let actions = block
+                    .actions()
+                    .into_iter()
+                    .map(BlockAction::label)
+                    .collect();
+                view.block_send(text, details, actions, cx);
+            }
+            None => view.unblock_send(cx),
+        });
+    }
+
+    /// The user pressed action `action` of the state shown. Retry tries
+    /// again what was refused: the resume; the session's opening; or, with
+    /// a session, the adapter and Claude Code's settings, checked again
+    /// ([`AcpHost::recheck`]). The state stays until that passes.
+    fn agent_action(&mut self, action: usize, cx: &mut Context<Self>) {
+        let Some(agent) = &mut self.agent else {
+            return;
+        };
+        let Some(block) = &agent.state else {
+            return;
+        };
+        match block.actions().get(action) {
+            Some(BlockAction::Copy(command)) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string((*command).to_owned()));
+            }
+            Some(BlockAction::Retry) => {
+                // Not over an opening, a turn or a check under way: its end
+                // is still to come, and sends stay blocked until it has.
+                if agent.turn.is_some() || agent.task.is_some() {
+                    log::debug!("Claude Agent: Retry waits for what's under way");
+                    return;
+                }
+                if let Some((saved, _)) = agent.resuming.take() {
+                    return self.resume_agent(saved, cx);
+                }
+                let (chat, host, epoch) = (agent.id, agent.host.clone(), agent.epoch);
+                let opened = agent.session.is_some();
+                let task = if opened {
+                    let checked = host.update(cx, |host, cx| host.recheck(chat, cx));
+                    cx.spawn(async move |panel, cx| {
+                        let checked = checked.await.map(|()| None);
+                        (panel.update(cx, |panel, cx| panel.agent_rechecked(epoch, checked, cx)))
+                            .ok();
+                    })
+                } else {
+                    let started = host.update(cx, |host, cx| host.start_chat(chat, cx));
+                    cx.spawn(async move |panel, cx| {
+                        let started = started.await.map(Some);
+                        (panel.update(cx, |panel, cx| panel.agent_rechecked(epoch, started, cx)))
+                            .ok();
+                    })
+                };
+                if let Some(agent) = &mut self.agent {
+                    agent.task = Some(task);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Retry's check passed, opening the session if it had none, or failed
+    /// with the state that still refuses it.
+    fn agent_rechecked(
+        &mut self,
+        epoch: u64,
+        checked: Result<Option<SessionId>, AgentState>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent) = self.agent.as_mut().filter(|agent| agent.epoch == epoch) else {
+            return;
+        };
+        agent.task = None;
+        match checked {
+            Ok(session) => {
+                if let Some(session) = session {
+                    agent.lane = agent.host.read(cx).lane(agent.id);
+                    agent.worktree = agent.host.read(cx).worktree(agent.id);
+                    agent.session = Some(session);
+                }
+                self.block_agent(None, cx);
+            }
+            Err(state) => self.block_agent(Some(AgentBlock::State(state)), cx),
+        }
+    }
+
+    /// The user sent `content` as the Claude Agent chat's turn `turn`: its
+    /// session opened first if it has none, then the prompt; the turn ends
+    /// with the prompt's response.
+    fn agent_prompt(&mut self, turn: usize, content: &[serde_json::Value], cx: &mut Context<Self>) {
+        let attachments = (self.view.read(cx).conversation().turns.get(turn))
+            .map(|turn| turn.attachments.clone())
+            .unwrap_or_default();
+        let Some(agent) = &mut self.agent else {
+            return;
+        };
+        // The view sends only while nothing's in its send's place, and a
+        // turn under way has Stopping there once stopped.
+        if agent.turn.is_some() {
+            log::warn!("Claude Agent: a send while turn {turn} is under way");
+            return;
+        }
+        self.choice = ChatKind::Acp;
+        let texts: Vec<String> = (content.iter())
+            .filter_map(|block| block["text"].as_str().map(str::to_owned))
+            .collect();
+        let prompt = texts.last().cloned().unwrap_or_default();
+        agent.transcript.begin_turn(prompt, attachments);
+        agent.turn = Some(AgentTurn {
+            index: turn,
+            stopped: false,
+        });
+        let blocks: Vec<ContentBlock> = texts.into_iter().map(ContentBlock::from).collect();
+        let (chat, host, epoch) = (agent.id, agent.host.clone(), agent.epoch);
+        let opened = (agent.session.is_none())
+            .then(|| host.update(cx, |host, cx| host.start_chat(chat, cx)));
+        let task = cx.spawn(async move |panel, cx| {
+            if let Some(opened) = opened {
+                let opened = opened.await;
+                let going = panel
+                    .update(cx, |panel, cx| panel.agent_opened(epoch, opened, cx))
+                    .unwrap_or(false);
+                if !going {
+                    return;
+                }
+            }
+            let ended = host
+                .update(cx, |host, cx| host.prompt(chat, blocks, cx))
+                .await;
+            panel
+                .update(cx, |panel, cx| panel.agent_turn_ended(epoch, ended, cx))
+                .ok();
+        });
+        if let Some(agent) = &mut self.agent {
+            agent.task = Some(task);
+        }
+    }
+
+    /// The chat's session opened, or was refused: whether its prompt goes.
+    /// A turn stopped while it opened ends here, its prompt never sent.
+    fn agent_opened(
+        &mut self,
+        epoch: u64,
+        opened: Result<SessionId, AgentState>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(agent) = self.agent.as_mut().filter(|agent| agent.epoch == epoch) else {
+            return false;
+        };
+        match opened {
+            Ok(session) => {
+                agent.lane = agent.host.read(cx).lane(agent.id);
+                agent.worktree = agent.host.read(cx).worktree(agent.id);
+                agent.session = Some(session);
+                if agent.turn.is_some_and(|turn| turn.stopped) {
+                    self.agent_turn_ended(epoch, Ok(StopReason::Cancelled), cx);
+                    return false;
+                }
+                true
+            }
+            Err(state) => {
+                self.agent_turn_ended(epoch, Err(state), cx);
+                false
+            }
+        }
+    }
+
+    /// The chat's turn ended with its prompt's response, or was refused
+    /// with a state: shown in place of the send, the prompt back in the
+    /// composer unless it was stopped. Stopping gives way, and the chat is
+    /// saved.
+    fn agent_turn_ended(
+        &mut self,
+        epoch: u64,
+        ended: Result<StopReason, AgentState>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent) = self.agent.as_mut().filter(|agent| agent.epoch == epoch) else {
+            return;
+        };
+        agent.task = None;
+        let stopped = agent.turn.take().is_some_and(|turn| turn.stopped);
+        match ended {
+            Ok(stop) => {
+                let event = agent.transcript.finish(stop);
+                self.view.update(cx, |view, cx| match event {
+                    Some(event) => view.apply_reply(event, cx),
+                    // Cancelled: the agent's side too, as a settings change
+                    // does.
+                    None => view.stop_turn(cx),
+                });
+                // Stopping, if it showed, gives way.
+                self.show_block(cx);
+            }
+            Err(state) => {
+                let block = AgentBlock::State(state);
+                let event = agent.transcript.fail(block.text().0);
+                let prompt = (!stopped)
+                    .then(|| self.view.read(cx).conversation().turns.last())
+                    .flatten()
+                    .map(|turn| {
+                        (turn.user_content.last())
+                            .and_then(|block| block["text"].as_str())
+                            .unwrap_or_default()
+                            .to_owned()
+                    });
+                self.view.update(cx, |view, cx| {
+                    if let Some(event) = event {
+                        view.apply_reply(event, cx);
+                    }
+                    // The refused prompt stays in the composer.
+                    if let Some(prompt) = prompt
+                        && view.composer_text(cx).is_empty()
+                    {
+                        view.set_composer_text(&prompt, cx);
+                    }
+                });
+                self.block_agent(Some(block), cx);
+            }
+        }
+        self.remember_agent(cx);
+    }
+
+    /// Stop in the Claude Agent chat: its turn under way is cancelled, or
+    /// if its session is still opening, its prompt is never sent; no other
+    /// send goes until the turn has ended.
+    fn stop_agent_turn(&mut self, cx: &mut Context<Self>) {
+        let Some(agent) = &mut self.agent else {
+            return;
+        };
+        let Some(turn) = agent.turn.as_mut().filter(|turn| !turn.stopped) else {
+            return;
+        };
+        turn.stopped = true;
+        agent.transcript.stop();
+        let (chat, host) = (agent.id, agent.host.clone());
+        host.update(cx, |host, cx| host.cancel(chat, cx));
+        self.show_block(cx);
+    }
+
+    /// What the host tells the shown Claude Agent chat.
+    fn host_event(&mut self, event: &AcpHostEvent, cx: &mut Context<Self>) {
+        let Some(agent) = &mut self.agent else {
+            return;
+        };
+        // The turn under way's, else the last's.
+        let last = (self.view.read(cx).conversation().turns.len()).saturating_sub(1);
+        let turn = agent.turn.map_or(last, |turn| turn.index);
+        match event {
+            AcpHostEvent::Update { chat, event } if *chat == agent.id => {
+                if let Some((saved, replay)) = &mut agent.resuming {
+                    // The history waits for the load's end; the title, the
+                    // options and the mode apply now.
+                    let shown = replay.apply((**event).clone(), &saved.worktree);
+                    for shown in shown {
+                        if matches!(shown, Shown::Title(_) | Shown::Options(_) | Shown::Mode(_)) {
+                            self.show_update(turn, shown, cx);
+                        }
+                    }
+                    return;
+                }
+                let worktree = agent.worktree.clone().unwrap_or_default();
+                let shown = agent.transcript.apply((**event).clone(), &worktree);
+                for shown in shown {
+                    self.show_update(turn, shown, cx);
+                }
+            }
+            AcpHostEvent::Ask { chat, tool, prompt } if *chat == agent.id => {
+                let (tool, prompt) = (tool.clone(), prompt.clone());
+                self.view
+                    .update(cx, |view, cx| view.ask_permission(turn, tool, prompt, cx));
+            }
+            AcpHostEvent::AskClosed { chat, tool } if *chat == agent.id => {
+                let tool = tool.clone();
+                self.view
+                    .update(cx, |view, cx| view.withdraw_permission(turn, &tool, cx));
+            }
+            AcpHostEvent::State { chat, state } if *chat == agent.id => {
+                let block = match state {
+                    Some(state) => AgentBlock::State(state.clone()),
+                    None => AgentBlock::Untrusted,
+                };
+                self.block_agent(Some(block), cx);
+            }
+            AcpHostEvent::Config {
+                chat,
+                options,
+                modes,
+            } if *chat == agent.id => {
+                agent.options = options.clone();
+                agent.modes = modes.clone();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Shows what an update changed, in turn `turn` or the header.
+    fn show_update(&mut self, turn: usize, shown: Shown, cx: &mut Context<Self>) {
+        match shown {
+            Shown::Reply(event) => self.view.update(cx, |view, cx| view.apply_reply(event, cx)),
+            Shown::Row(row) => self
+                .view
+                .update(cx, |view, cx| view.set_tool_row(turn, row, cx)),
+            Shown::Plan(plan) => self
+                .view
+                .update(cx, |view, cx| view.set_plan(turn, plan, cx)),
+            Shown::Title(title) => {
+                if let Some(agent) = &mut self.agent {
+                    agent.title = Some(title);
+                }
+            }
+            Shown::Options(options) => {
+                if let Some(agent) = &mut self.agent {
+                    agent.options = options;
+                }
+            }
+            Shown::Mode(mode) => {
+                if let Some(modes) = self.agent.as_mut().and_then(|agent| agent.modes.as_mut()) {
+                    modes.current_mode_id = mode;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// A Claude Agent picker row: sent to the adapter, applying from the
+    /// next prompt; the header follows its answer.
+    fn agent_pick(&mut self, pick: AgentPick, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = false;
+        let focus = self.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+        let Some(agent) = &mut self.agent else {
+            return;
+        };
+        // Options and the mode are set apart. An answer lands if the chat
+        // shown is still this one and no later pick of its kind landed: a
+        // later pick that fails leaves the earlier one's answer to land.
+        let (option, seq) = match pick {
+            AgentPick::Option { .. } => {
+                agent.option_picks += 1;
+                (true, agent.option_picks)
+            }
+            AgentPick::Mode(_) => {
+                agent.mode_picks += 1;
+                (false, agent.mode_picks)
+            }
+        };
+        let (chat, host, epoch) = (agent.id, agent.host.clone(), agent.epoch);
+        let latest = move |panel: &mut ChatPanel| {
+            let Some(agent) = panel.agent.as_mut().filter(|agent| agent.epoch == epoch) else {
+                return false;
+            };
+            let shown = if option {
+                &mut agent.option_shown
+            } else {
+                &mut agent.mode_shown
+            };
+            let newer = seq > *shown;
+            if newer {
+                *shown = seq;
+            }
+            newer
+        };
+        let task = match pick {
+            AgentPick::Option { config, value } => {
+                let set = host.update(cx, |host, cx| {
+                    host.set_config_option(chat, config, value, cx)
+                });
+                cx.spawn(async move |panel, cx| {
+                    let options = set.await;
+                    panel
+                        .update(cx, |panel, cx| match options {
+                            Ok(options) if latest(panel) => {
+                                panel.show_update(0, Shown::Options(options), cx)
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                log::warn!("Claude Agent: the pick wasn't taken: {error:?}")
+                            }
+                        })
+                        .ok();
+                })
+            }
+            AgentPick::Mode(mode) => {
+                let set = host.update(cx, |host, cx| host.set_mode(chat, mode.clone(), cx));
+                cx.spawn(async move |panel, cx| {
+                    let set = set.await;
+                    panel
+                        .update(cx, |panel, cx| match set {
+                            Ok(()) if latest(panel) => panel.show_update(0, Shown::Mode(mode), cx),
+                            Ok(()) => {}
+                            Err(error) => {
+                                log::warn!("Claude Agent: the mode wasn't set: {error:?}")
+                            }
+                        })
+                        .ok();
+                })
+            }
+        };
+        task.detach();
+    }
+
+    /// The shown Claude Agent chat as a record, once its session opened.
+    fn agent_record(&self, cx: &App) -> Option<AcpChat> {
+        let agent = self.agent.as_ref()?;
+        if agent.transcript.is_empty() {
+            return None;
+        }
+        let (session, lane, worktree) = (
+            agent.session.as_ref()?,
+            agent.lane?,
+            agent.worktree.clone()?,
+        );
+        let title = (agent.title.clone())
+            .unwrap_or_else(|| self.view.read(cx).conversation().title.clone());
+        Some(AcpChat {
+            id: agent.id,
+            agent: CLAUDE_AGENT.to_owned(),
+            session: session.0.to_string(),
+            lane: lane.get(),
+            worktree,
+            title,
+            transcript: agent.transcript.to_saved(),
+        })
+    }
+
+    /// Saves the shown Claude Agent chat under its folder, if it changed
+    /// since the store last held it. Its folder is trusted: Claude Agent
+    /// runs nowhere else, so there is nothing to keep in memory.
+    fn remember_agent(&mut self, cx: &mut Context<Self>) {
+        let Some(token) = self.home_token(cx) else {
+            return;
+        };
+        self.save_agent(token, cx);
+    }
+
+    /// Saves the shown Claude Agent chat under `token`, as [`save_chat`]
+    /// saves an API chat.
+    ///
+    /// [`save_chat`]: ChatPanel::save_chat
+    fn save_agent(&mut self, token: chat_store_worker::Token, cx: &mut Context<Self>) {
+        let worker = Worker::of(cx);
+        let Some(record) = self.agent_record(cx) else {
+            worker.release_token(token);
+            return;
+        };
+        if self.acked_agent.get(&record.id) == Some(&record) {
+            worker.release_token(token);
+            return;
+        }
+        let base = (self.bases.entry(record.id))
+            .or_insert_with(|| SaveState::new(0))
+            .clone();
+        let saved = worker.save(token, ChatRecord::Acp(record.clone()), base);
+        cx.spawn(async move |panel, cx| {
+            let result = saved.await;
+            panel
+                .update(cx, |panel, cx| match result {
+                    Ok(Saved::Written { .. }) => {
+                        panel.acked_agent.insert(record.id, record);
+                    }
+                    Ok(Saved::Copied { .. }) => {
+                        panel.acked_agent.insert(record.id, record);
+                        toast::show(
+                            cx,
+                            Toast::warning(tr!("workbench-chat-changed-elsewhere").to_string()),
+                        );
+                    }
+                    Err(error) => panel.save_failed(record.id, error, cx),
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Leaves the shown Claude Agent chat: saved as it is, its session
+    /// closed and its lane ended (a turn running is stopped first).
+    fn close_agent(&mut self, cx: &mut Context<Self>) {
+        if self.agent.is_none() {
+            return;
+        }
+        if let Some(agent) = self
+            .agent
+            .as_mut()
+            .filter(|agent| agent.transcript.running())
+        {
+            agent.transcript.stop();
+        }
+        self.remember_agent(cx);
+        self.discard_agent(cx);
+    }
+
+    /// Leaves the shown Claude Agent chat unsaved, as deleting it does: its
+    /// session closed and its lane ended. Its turn's end, if one runs,
+    /// lands nowhere.
+    fn discard_agent(&mut self, cx: &mut Context<Self>) {
+        if let Some(agent) = self.agent.take() {
+            let chat = agent.id;
+            agent.host.update(cx, |host, cx| host.close_chat(chat, cx));
+        }
+    }
+
+    /// Remembers the Claude Agent notice was dismissed.
+    fn dismiss_agent_notice(&mut self, cx: &mut Context<Self>) {
+        self.agent_notice = false;
+        cx.notify();
+        let Some(file) = agent_notice_file(cx) else {
+            return;
+        };
+        cx.background_spawn(async move {
+            if let Err(error) = write_notice_seen(&file) {
+                log::warn!("chat: couldn't write {}: {error}", file.display());
+            }
+        })
+        .detach();
+    }
+
+    /// The picker button's label: the API chat's model and effort, or the
+    /// Claude Agent chat's as its adapter names them.
+    fn header_label(&self, cx: &App) -> Text {
+        match &self.agent {
+            Some(agent) => agent_picker_label(&agent.options),
+            None => picker_label(self.view.read(cx).conversation()),
+        }
+    }
+
+    /// The header's Agent choice: the shown chat's agent, which a press
+    /// switches while the chat is empty.
+    fn render_agent_choice(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = match self.shown_kind() {
+            ChatKind::Api => text!("workbench-chat-agent-api"),
+            ChatKind::Acp => text!("workbench-chat-agent-claude"),
+        };
+        let name = tr!(
+            "workbench-chat-agent-name",
+            current = label.resolve().to_string()
+        );
+        let empty = self.view.read(cx).conversation().turns.is_empty();
+        let switchable = empty && (self.agent.is_some() || self.agent_available(cx));
+        let toggle = cx.listener(|this, _, window, cx| this.toggle_agent(window, cx));
+        Button::new(verbatim!("chat-agent-choice"), label)
+            .small()
+            .flex_shrink(1.)
+            .min_w_0()
+            .name(name.to_string())
+            .debug_selector(|| verbatim!("chat-agent-choice").into())
+            .disabled(!switchable)
+            .on_click(toggle)
+    }
+
+    /// The Claude Agent notice (record § 9), over a Claude Agent chat until
+    /// dismissed.
+    fn render_agent_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.agent_notice || self.agent.is_none() {
+            return None;
+        }
+        let ui = ui_theme(cx);
+        let dismiss = cx.listener(|this, _, _, cx| this.dismiss_agent_notice(cx));
+        let lines = [
+            tr!("workbench-chat-agent-notice-sent"),
+            tr!("workbench-chat-agent-notice-settings"),
+            tr!("workbench-chat-agent-notice-mcp"),
+            tr!("workbench-chat-agent-notice-sandbox"),
+            tr!("workbench-chat-agent-notice-worktree"),
+            tr!("workbench-chat-agent-notice-commands"),
+        ];
+        Some(
+            v_flex()
+                .debug_selector(|| verbatim!("chat-agent-notice").into())
+                .gap_2()
+                .p_3()
+                .border_b_1()
+                .border_color(ui.border)
+                .text_color(ui.text)
+                .children(lines.into_iter().map(|line| div().child(line.to_string())))
+                .child(
+                    h_flex().justify_end().child(
+                        Button::new(
+                            verbatim!("chat-agent-notice-dismiss"),
+                            text!("workbench-chat-agent-notice-dismiss"),
+                        )
+                        .small()
+                        .debug_selector(|| verbatim!("chat-agent-notice-dismiss").into())
+                        .on_click(dismiss),
+                    ),
+                ),
+        )
+    }
+
+    /// The picker's rows for the shown Claude Agent chat: the adapter's
+    /// models, efforts and modes, the chat's own marked; a note before its
+    /// session gave any.
+    fn render_agent_picker(&self, agent: &AgentChat, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui = ui_theme(cx);
+        let rows = agent_picker_rows(&agent.options, agent.modes.as_ref());
+        let list = v_flex()
+            .id(verbatim!("chat-picker-list"))
+            .debug_selector(|| verbatim!("chat-picker-list").into())
+            .size_full()
+            .gap_1()
+            .p_2()
+            .overflow_y_scroll();
+        if rows.is_empty() {
+            return list.child(
+                div()
+                    .text_color(ui.muted_text)
+                    .child(tr!("workbench-chat-agent-picker-empty").to_string()),
+            );
+        }
+        let mut section = None;
+        let mut children: Vec<gpui::AnyElement> = Vec::new();
+        for (i, (kind, label, current, pick)) in rows.into_iter().enumerate() {
+            if section != Some(kind) {
+                section = Some(kind);
+                let heading = match kind {
+                    AgentPickKind::Model => text!("workbench-chat-picker-model"),
+                    AgentPickKind::Effort => text!("workbench-chat-picker-effort"),
+                    AgentPickKind::Mode => text!("workbench-chat-picker-mode"),
+                };
+                children.push(
+                    div()
+                        .px_1()
+                        .pt_1()
+                        .text_color(ui.muted_text)
+                        .child(heading.resolve())
+                        .into_any_element(),
+                );
+            }
+            let choose = cx.listener(move |this, _, window, cx| {
+                this.agent_pick(pick.clone(), window, cx);
+            });
+            let button = Button::new(
+                (verbatim!("chat-agent-row"), i),
+                Text::verbatim(label.clone()),
+            )
+            .small()
+            .ghost()
+            .debug_selector(move || format!("{}-{i}", verbatim!("chat-agent-row")))
+            .on_click(choose);
+            let button = if current {
+                button
+                    .icon(fe_ui::Icon::Check)
+                    .name(tr!("workbench-chat-picker-current", name = label).to_string())
+            } else {
+                button
+            };
+            children.push(button.into_any_element());
+        }
+        list.children(children)
+    }
+
+    /// Opens a link from a Claude Agent chat: a path in its lane's
+    /// worktree, which mirrors the root, before its session opened in the
+    /// root.
+    fn open_agent_link(
+        &mut self,
+        path: &str,
+        row: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree = self.agent.as_ref().and_then(|agent| agent.worktree.clone());
+        let (Some(worktree), Some(workbench)) = (worktree, self.workbench()) else {
+            return self.open_link(path, row, window, cx);
+        };
+        let rel = path.to_owned();
+        let located = cx.background_spawn(async move { chat_apply::locate(&worktree, &rel, &[]) });
+        let reveal = row.map(|row| crate::pane::Reveal {
+            row: row.saturating_sub(1),
+            columns: 0..0,
+            within_row: false,
+        });
+        let (rel, chat) = (path.to_owned(), self.agent.as_ref().map(|agent| agent.id));
+        cx.spawn_in(window, async move |panel, cx| {
+            let located = match located.await {
+                Ok(located) => located,
+                Err(why) => return log::info!("chat: not opening a link to {rel}: {why}"),
+            };
+            (panel.update_in(cx, |panel, window, cx| {
+                // Not for another chat.
+                if panel.agent.as_ref().map(|agent| agent.id) != chat {
+                    return;
+                }
+                let pane = workbench.read(cx).pane().clone();
+                pane.update(cx, |pane, cx| {
+                    pane.open_at(located.path, reveal, window, cx)
+                });
+            }))
+            .ok();
         })
         .detach();
     }
@@ -2133,14 +3497,60 @@ impl ChatPanel {
 
     /// The model picker button's label now.
     pub(crate) fn picker_label(&self, cx: &App) -> String {
-        picker_label(self.view.read(cx).conversation())
-            .resolve()
-            .to_string()
+        self.header_label(cx).resolve().to_string()
     }
 
     /// Whether the model picker shows.
     pub(crate) fn picker_open(&self) -> bool {
         self.picker
+    }
+
+    /// Whether the shown chat is a Claude Agent chat.
+    pub(crate) fn agent_shown(&self) -> bool {
+        self.agent.is_some()
+    }
+
+    /// Whether the Claude Agent notice shows over a Claude Agent chat.
+    pub(crate) fn agent_notice_shown(&self) -> bool {
+        self.agent_notice && self.agent.is_some()
+    }
+
+    /// The shown Claude Agent chat's id.
+    pub(crate) fn agent_chat(&self) -> Option<ChatId> {
+        self.agent.as_ref().map(|agent| agent.id)
+    }
+
+    /// Whether the shown Claude Agent chat's opening, prompt, resume or
+    /// Retry is under way.
+    pub(crate) fn agent_busy(&self) -> bool {
+        (self.agent.as_ref()).is_some_and(|agent| agent.task.is_some())
+    }
+
+    /// Deletes the shown chat, as its confirmed Delete does.
+    pub(crate) fn delete_shown_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.view.read(cx).conversation().id;
+        let origin = self.home.clone();
+        self.delete_chat_now(id, origin, window, cx);
+    }
+
+    /// The Claude Agent picker's rows now: label, and whether current.
+    pub(crate) fn agent_picker(&self) -> Vec<(String, bool)> {
+        let Some(agent) = &self.agent else {
+            return Vec::new();
+        };
+        (agent_picker_rows(&agent.options, agent.modes.as_ref()).into_iter())
+            .map(|(_, label, current, _)| (label, current))
+            .collect()
+    }
+
+    /// Opens chat `id` as History's row does.
+    pub(crate) fn open_chat_from_history(
+        &mut self,
+        id: ChatId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_history_chat(id, window, cx);
     }
 }
 
@@ -2172,7 +3582,8 @@ impl Render for ChatPanel {
         });
         let history = cx.listener(|this, _, _, cx| this.toggle_history(cx));
         let picker = cx.listener(|this, _, _, cx| this.toggle_picker(cx));
-        let picker_label = picker_label(self.view.read(cx).conversation());
+        let picker_label = self.header_label(cx);
+        let agent_choice = self.render_agent_choice(cx);
         let picker_name = tr!(
             "workbench-chat-picker-name",
             current = picker_label.resolve().to_string()
@@ -2185,8 +3596,9 @@ impl Render for ChatPanel {
             .items_center()
             .child(
                 // It takes the room the others leave, and in a narrow
-                // panel its label ends in an ellipsis.
-                h_flex().flex_1().min_w_0().child(
+                // panel its label ends in an ellipsis, as the Agent
+                // choice's does: the two give up room in proportion.
+                h_flex().flex_grow(1.).flex_shrink(1.).min_w_0().child(
                     Button::new(verbatim!("chat-model-picker"), picker_label)
                         .small()
                         .flex_shrink(1.)
@@ -2196,6 +3608,7 @@ impl Render for ChatPanel {
                         .on_click(picker),
                 ),
             )
+            .child(h_flex().flex_shrink(1.).min_w_0().child(agent_choice))
             .child(
                 Button::new(verbatim!("chat-history"), text!("workbench-chat-history"))
                     .small()
@@ -2226,8 +3639,18 @@ impl Render for ChatPanel {
                         .flex_1()
                         .min_h_0()
                         .child(self.render_history(rows, cx)),
-                    None if self.picker => div().flex_1().min_h_0().child(self.render_picker(cx)),
-                    None => div().flex_1().min_h_0().child(self.view.clone()),
+                    None if self.picker => match &self.agent {
+                        Some(agent) => div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.render_agent_picker(agent, cx)),
+                        None => div().flex_1().min_h_0().child(self.render_picker(cx)),
+                    },
+                    None => v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .children(self.render_agent_notice(cx))
+                        .child(div().flex_1().min_h_0().child(self.view.clone())),
                 },
             })
             .children(self.render_continue(cx));

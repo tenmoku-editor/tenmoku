@@ -82,12 +82,14 @@
 //!   reopens its lane.
 
 use std::{
+    cell::{Cell, RefCell},
     collections::HashMap,
     future::{Future as _, poll_fn},
     path::{Component, Path, PathBuf},
     pin::pin,
+    rc::Rc,
     sync::Arc,
-    task::Poll,
+    task::{Poll, Waker},
     time::Duration,
 };
 
@@ -98,7 +100,8 @@ use fe_acp::{
     launch::{AgentProcess, LaunchSpec, Launched},
     preflight::{self, PreflightEnv, Report},
     schema::{
-        ContentBlock, PermissionOption, PermissionOptionKind, PromptResponse, SessionId,
+        ContentBlock, PermissionOption, PermissionOptionKind, PromptResponse, SessionConfigId,
+        SessionConfigOption, SessionConfigValueId, SessionId, SessionModeId, SessionModeState,
         StopReason, ToolCallUpdate, ToolKind,
     },
 };
@@ -108,7 +111,7 @@ use fe_chat::{
 };
 use fe_chat_view::{OfferedOption, PermissionAnswer, PermissionChoices, PermissionPrompt};
 use fe_config::agent_settings::{AgentSettings, ClaudeCodeSettings};
-use fe_editor::lane::{LaneEvent, LaneId, LaneKind};
+use fe_editor::lane::{LaneEvent, LaneId, LaneKind, LaneState};
 use futures::{
     FutureExt as _, StreamExt as _,
     channel::{mpsc, oneshot},
@@ -172,6 +175,22 @@ pub(crate) enum AcpHostEvent {
         chat: ChatId,
         state: Option<AgentState>,
     },
+    /// `chat`'s session opened or loaded with these configuration options
+    /// and modes, which seed the header's picker (record § 4 "New").
+    Config {
+        chat: ChatId,
+        options: Vec<SessionConfigOption>,
+        modes: Option<SessionModeState>,
+    },
+}
+
+/// Where a saved Claude Agent chat was: what [`AcpHost::resume_chat`]
+/// loads again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Saved {
+    pub(crate) session: SessionId,
+    pub(crate) lane: LaneId,
+    pub(crate) worktree: PathBuf,
 }
 
 /// A connection to an adapter: the client, what it sends, the future to
@@ -345,12 +364,24 @@ struct Chat {
     generation: u64,
     /// The agent settings its session was opened or last loaded with: under
     /// others, its next turn loads it again first, where Stop can stop it.
-    settings: AgentSettings,
+    /// `None` while a load of it is in flight, and after one failed: the
+    /// profile the adapter runs it under is unknown then, so the next turn
+    /// loads it again too (carried F5), never fe-acp inside the prompt.
+    settings: Option<AgentSettings>,
     asks: Vec<Ask>,
     turn: Option<Turn>,
     /// Closed while its turn ran: the turn's end ends its lane and closes
     /// its session.
     closed: bool,
+    /// Its session is being loaded again before a turn: the history the
+    /// adapter replays is already shown, so it isn't passed on.
+    reloading: bool,
+    /// Dropped with it, settling `retired`.
+    retiring: oneshot::Sender<()>,
+    /// Settles once it's gone: an opening of the chat while it's closed,
+    /// its turn still ending, waits for it, and then for its session's
+    /// close (`AcpHost::closing`, registered as it goes).
+    retired: Done,
 }
 
 /// A turn's chat as its task finds it.
@@ -367,6 +398,34 @@ struct TurnAt {
     session: SessionId,
 }
 
+/// A future that settles once something is over.
+type Done = Shared<BoxFuture<'static, ()>>;
+
+/// What settles a [`Done`] when it's dropped, and the [`Done`].
+fn done() -> (oneshot::Sender<()>, Done) {
+    let (over, done) = oneshot::channel::<()>();
+    (over, done.map(|_| ()).boxed().shared())
+}
+
+/// A saved session being loaded for a chat's opening `serial`.
+struct Loading {
+    chat: ChatId,
+    serial: u64,
+    /// Settles once that load ended, its session closed if it was undone:
+    /// a later load of the session waits for it.
+    done: Done,
+}
+
+/// What a spawn sent, shared by its pump and [`AcpHost::deliver`].
+type Inbox = Rc<RefCell<mpsc::UnboundedReceiver<Incoming>>>;
+
+/// Whether the pump is held ([`AcpHost::hold_pump`]), and its waker then.
+#[derive(Default)]
+struct PumpHold {
+    held: Cell<bool>,
+    waker: RefCell<Option<Waker>>,
+}
+
 /// One window's Claude Agent: its adapter, for its root, and its chats.
 pub(crate) struct AcpHost {
     workbench: WeakEntity<Workbench>,
@@ -378,6 +437,20 @@ pub(crate) struct AcpHost {
     opening: HashMap<ChatId, Opening>,
     /// The last chat opening's number.
     serial: u64,
+    /// The chats being resumed, by their saved session: what the adapter
+    /// replays as it loads one is passed on, as the chat's transcript.
+    resuming: HashMap<SessionId, Loading>,
+    /// The sessions being closed, until `session/close` is answered, with
+    /// the number of their close: a load of one waits for it.
+    closing: HashMap<SessionId, (u64, Done)>,
+    /// The last close's number.
+    closes: u64,
+    /// What the adapter of a spawn sent and nothing handled yet: the pump
+    /// takes from it, and [`AcpHost::deliver`] drains it before a load's or
+    /// a prompt's end is told, so every update before it is handled first.
+    inbox: Option<(u64, Inbox)>,
+    /// Holds the pump, for tests of that order.
+    pump_hold: Rc<PumpHold>,
     /// The running adapter's login state, as last told to the chats.
     auth: Option<AgentState>,
     /// Class levels as the settings are at each request, and the chats'
@@ -428,6 +501,11 @@ impl AcpHost {
             chats: HashMap::new(),
             opening: HashMap::new(),
             serial: 0,
+            resuming: HashMap::new(),
+            closing: HashMap::new(),
+            closes: 0,
+            inbox: None,
+            pump_hold: Rc::default(),
             auth: None,
             policy: Policy::new(),
             _subscriptions: subscriptions,
@@ -452,6 +530,11 @@ impl AcpHost {
     /// `chat`'s lane, once it has one.
     pub(crate) fn lane(&self, chat: ChatId) -> Option<LaneId> {
         self.chats.get(&chat).map(|chat| chat.lane)
+    }
+
+    /// `chat`'s lane's worktree, once it has one.
+    pub(crate) fn worktree(&self, chat: ChatId) -> Option<PathBuf> {
+        self.chats.get(&chat).map(|chat| chat.worktree.clone())
     }
 
     /// `chat`'s session, once it has one.
@@ -491,6 +574,10 @@ impl AcpHost {
         };
         if self.root.as_ref().is_some_and(|old| *old != root) {
             self.shut_down(None, cx);
+        }
+        // Only in a git repository, checked before anything is spawned.
+        if !in_git_repository(&root) {
+            return refused(AgentState::NotAGitRepository);
         }
         match &self.slot {
             Slot::Starting { starting, .. } => return starting.clone(),
@@ -634,13 +721,26 @@ impl AcpHost {
 
     /// Hands what spawn `generation` sends to its chats, in order.
     fn pump(
-        &self,
+        &mut self,
         generation: u64,
-        mut incoming: mpsc::UnboundedReceiver<Incoming>,
+        incoming: mpsc::UnboundedReceiver<Incoming>,
         cx: &mut Context<AcpHost>,
     ) -> Task<()> {
+        let inbox: Inbox = Rc::new(RefCell::new(incoming));
+        self.inbox = Some((generation, inbox.clone()));
+        let hold = self.pump_hold.clone();
         cx.spawn(async move |this, cx| {
-            while let Some(message) = incoming.next().await {
+            loop {
+                let next = poll_fn(|task| {
+                    if hold.held.get() {
+                        *hold.waker.borrow_mut() = Some(task.waker().clone());
+                        return Poll::Pending;
+                    }
+                    inbox.borrow_mut().poll_next_unpin(task)
+                });
+                let Some(message) = next.await else {
+                    return;
+                };
                 let handled = this.update(cx, |host, cx| {
                     if host.generation == generation {
                         host.incoming(message, cx);
@@ -651,6 +751,41 @@ impl AcpHost {
                 }
             }
         })
+    }
+
+    /// Handles at once everything the running spawn sent that the pump
+    /// hasn't: the barrier before a load's or a prompt's end is told (the
+    /// adapter sends a turn's or a replay's updates before its response, and
+    /// fe-acp queues them before the response's future ends).
+    fn deliver(&mut self, cx: &mut Context<AcpHost>) {
+        let Some((generation, inbox)) = self.inbox.clone() else {
+            return;
+        };
+        if generation != self.generation {
+            return;
+        }
+        loop {
+            let next = inbox.borrow_mut().try_recv();
+            match next {
+                Ok(message) => self.incoming(message, cx),
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// As if the running spawn's connection just ended.
+    #[cfg(test)]
+    pub(crate) fn end_connection(&mut self, cx: &mut Context<AcpHost>) {
+        self.ended(self.generation, cx);
+    }
+
+    /// Holds the pump, or lets it go on: [`AcpHost::deliver`] still drains.
+    #[cfg(test)]
+    pub(crate) fn hold_pump(&self, held: bool) {
+        self.pump_hold.held.set(held);
+        if !held && let Some(waker) = self.pump_hold.waker.borrow_mut().take() {
+            waker.wake();
+        }
     }
 
     /// Tells the chats of spawn `generation` of its auth status changes.
@@ -768,6 +903,39 @@ impl AcpHost {
             .is_some_and(|chat| chat.closed || chat.turn.as_ref().is_some_and(|turn| turn.stopped))
     }
 
+    /// Retry for open chat `chat`: the adapter, spawned again if it went,
+    /// and Claude Code's settings checked again for every session it has
+    /// open. `Err` with the state that still refuses `chat`; the other
+    /// sessions refused are told as a change would tell them. A session the
+    /// spawn doesn't have yet is checked as its next turn loads it.
+    pub(crate) fn recheck(
+        &mut self,
+        chat: ChatId,
+        cx: &mut Context<AcpHost>,
+    ) -> Task<Result<(), AgentState>> {
+        let Some(session) = (self.chats.get(&chat))
+            .filter(|open| !open.closed)
+            .map(|open| open.session.clone())
+        else {
+            return Task::ready(Err(not_a_chat(chat)));
+        };
+        let adapter = self.adapter(cx);
+        cx.spawn(async move |this, cx| {
+            let running = adapter.await?;
+            let refused = running.agent.settings_changed().await;
+            let still = (refused.iter())
+                .find(|(of, _)| *of == session)
+                .map(|(_, state)| state.clone());
+            this.update(cx, |host, cx| {
+                if host.running_generation() == Some(running.generation) {
+                    host.refused(refused, cx);
+                }
+            })
+            .map_err(|_| gone())?;
+            still.map_or(Ok(()), Err)
+        })
+    }
+
     /// The chat whose session is `session`.
     fn chat_of(&self, session: &SessionId) -> Option<ChatId> {
         (self.chats.iter())
@@ -778,12 +946,32 @@ impl AcpHost {
     fn incoming(&mut self, message: Incoming, cx: &mut Context<AcpHost>) {
         match message {
             Incoming::Update { session_id, event } => {
-                if let Some(chat) = self.chat_of(&session_id) {
-                    cx.emit(AcpHostEvent::Update {
-                        chat,
-                        event: Box::new(event),
-                    });
+                // A load's replay only while that load is its chat's opening:
+                // not one whose chat was closed, and opened again since.
+                let chat = (self.chat_of(&session_id)).or_else(|| {
+                    let loading = self.resuming.get(&session_id)?;
+                    (self.opening.get(&loading.chat))
+                        .is_some_and(|opening| opening.serial == loading.serial)
+                        .then_some(loading.chat)
+                });
+                let Some(chat) = chat else {
+                    return;
+                };
+                let history = !matches!(
+                    event,
+                    fe_acp::AcpEvent::TitleChanged(_)
+                        | fe_acp::AcpEvent::ConfigOptions(_)
+                        | fe_acp::AcpEvent::ModeChanged(_)
+                        | fe_acp::AcpEvent::Ignored(_)
+                );
+                if history && self.chats.get(&chat).is_some_and(|open| open.reloading) {
+                    log::debug!("Claude Agent: {chat}'s replay isn't shown again");
+                    return;
                 }
+                cx.emit(AcpHostEvent::Update {
+                    chat,
+                    event: Box::new(event),
+                });
             }
             Incoming::Permission(request) => self.permission(request, cx),
         }
@@ -792,17 +980,30 @@ impl AcpHost {
     /// Decides a permission request by the hard rules and the policy, or
     /// asks the user (see [`triage`]).
     fn permission(&mut self, request: PermissionRequest, cx: &mut Context<AcpHost>) {
-        // A session no chat holds is answered `Cancelled` as it drops.
-        let Some(id) = self.chat_of(request.session_id()) else {
-            return;
-        };
-        if !request.is_pending() {
-            return;
-        }
         set_policy(
             &mut self.policy,
             &agent_settings(cx).effective_permissions(),
         );
+        let destination = self
+            .root
+            .as_deref()
+            .and_then(|root| agent_audit::destination(root, cx));
+        // A session no chat holds is answered `Cancelled`, its class and
+        // target as the root would show them.
+        let Some(id) = self.chat_of(request.session_id()) else {
+            let root = self.root.clone().unwrap_or_default();
+            let triaged = triage(
+                request.tool_call(),
+                request.options(),
+                ChatId::new(),
+                &root,
+                &self.policy,
+            );
+            let cancelled = triaged.cancelled(Decider::Hard);
+            log::warn!("Claude Agent: a permission request for an unknown session; cancelled");
+            settle(request, cancelled, destination.as_ref(), cx);
+            return;
+        };
         let worktree = self.chats[&id].worktree.clone();
         let triaged = triage(
             request.tool_call(),
@@ -811,39 +1012,20 @@ impl AcpHost {
             &worktree,
             &self.policy,
         );
-        let destination = self
-            .root
-            .as_deref()
-            .and_then(|root| agent_audit::destination(root, cx));
-        let session = request.session_id().clone();
-        if self.stopping(id) {
-            let (class, target) = match &triaged {
-                Triage::Answer(answer) => (answer.class, answer.target.clone()),
-                Triage::Ask { asked, prompt } => (asked.class, prompt.target.clone()),
-            };
-            send(request, Choice::Cancel);
-            let cancelled = Answered {
-                choice: Choice::Cancel,
-                verdict: Verdict::Cancelled,
-                by: Decider::User,
-                class,
-                target,
-            };
-            if let Some(destination) = destination {
-                destination.record(&cancelled.entry(&session), cx);
-            }
+        // Cancelled already, as its turn's cancel reached it in the queue,
+        // or its chat stopped or closed: answered `Cancelled`.
+        if !request.is_pending() || self.stopping(id) {
+            settle(
+                request,
+                triaged.cancelled(Decider::User),
+                destination.as_ref(),
+                cx,
+            );
             return;
         }
         match triaged {
             Triage::Answer(answer) => {
-                let answer = if send(request, answer.choice.clone()) {
-                    answer
-                } else {
-                    answer.unsent()
-                };
-                if let Some(destination) = destination {
-                    destination.record(&answer.entry(&session), cx);
-                }
+                settle(request, answer, destination.as_ref(), cx);
             }
             Triage::Ask { asked, prompt } => {
                 let tool = request.tool_call().tool_call_id.0.to_string();
@@ -883,7 +1065,7 @@ impl AcpHost {
             return;
         };
         let ask = open.asks.remove(at);
-        let (session, worktree) = (open.session.clone(), open.worktree.clone());
+        let worktree = open.worktree.clone();
         let answer = if self.stopping(chat) {
             PermissionAnswer::Stopped
         } else {
@@ -891,7 +1073,12 @@ impl AcpHost {
         };
         if !ask.prompt.offers(&answer) && answer != PermissionAnswer::Stopped {
             log::warn!("Claude Agent: {answer:?} isn't offered for {tool}; cancelling it");
-            send(ask.request, Choice::Cancel);
+            let cancelled = answered(
+                &ask.asked,
+                &PermissionAnswer::Stopped,
+                ask.request.options(),
+            );
+            settle(ask.request, cancelled, ask.destination.as_ref(), cx);
             return;
         }
         let mut answered = answered(&ask.asked, &answer, ask.request.options());
@@ -914,16 +1101,9 @@ impl AcpHost {
             }
         }
         let remember = answered.verdict == Verdict::Allow && remembers(&ask.asked, &answer);
-        let answered = if send(ask.request, answered.choice.clone()) {
-            if remember {
-                self.policy.remember(&ask.asked);
-            }
-            answered
-        } else {
-            answered.unsent()
-        };
-        if let Some(destination) = ask.destination {
-            destination.record(&answered.entry(&session), cx);
+        let answered = settle(ask.request, answered, ask.destination.as_ref(), cx);
+        if remember && answered.verdict == Verdict::Allow {
+            self.policy.remember(&ask.asked);
         }
     }
 
@@ -964,11 +1144,43 @@ impl AcpHost {
         chat: ChatId,
         cx: &mut Context<AcpHost>,
     ) -> Task<Result<SessionId, AgentState>> {
+        self.open(chat, None, cx)
+    }
+
+    /// Resumes saved Claude Agent chat `chat` (record § 5 "Persistence and
+    /// resume"): its session loaded again with `session/load` in its lane's
+    /// worktree, with the whole current profile, what the adapter replays
+    /// meanwhile passed on as the chat's updates. Refused as `Failed` when
+    /// the lane is no longer the chat's (cleared, or its worktree gone) or
+    /// the adapter can't load the session. Shared as an opening is.
+    pub(crate) fn resume_chat(
+        &mut self,
+        chat: ChatId,
+        saved: Saved,
+        cx: &mut Context<AcpHost>,
+    ) -> Task<Result<SessionId, AgentState>> {
+        self.open(chat, Some(saved), cx)
+    }
+
+    /// Opens `chat`, new or `saved`, in the host's own task.
+    fn open(
+        &mut self,
+        chat: ChatId,
+        saved: Option<Saved>,
+        cx: &mut Context<AcpHost>,
+    ) -> Task<Result<SessionId, AgentState>> {
         if let Some(open) = self.chats.get(&chat) {
-            return Task::ready(if open.closed {
-                Err(turn_running(chat))
-            } else {
-                Ok(open.session.clone())
+            if !open.closed {
+                return Task::ready(Ok(open.session.clone()));
+            }
+            // Closed, its turn still ending: opened again once it's gone.
+            let retired = open.retired.clone();
+            return cx.spawn(async move |this, cx| {
+                retired.await;
+                let again = this
+                    .update(cx, |host, cx| host.open(chat, saved, cx))
+                    .map_err(|_| gone())?;
+                again.await
             });
         }
         if let Some(opening) = self.opening.get(&chat) {
@@ -979,7 +1191,10 @@ impl AcpHost {
         let adapter = self.adapter(cx);
         let (done, opened) = oneshot::channel();
         cx.spawn(async move |this, cx| {
-            let result = AcpHost::open_chat(&this, chat, serial, adapter, cx).await;
+            let result = match saved {
+                None => AcpHost::open_chat(&this, chat, serial, adapter, cx).await,
+                Some(saved) => AcpHost::reload_chat(&this, chat, serial, adapter, saved, cx).await,
+            };
             this.update(cx, |host, _| {
                 if (host.opening.get(&chat)).is_some_and(|opening| opening.serial == serial) {
                     host.opening.remove(&chat);
@@ -1078,8 +1293,12 @@ impl AcpHost {
                 worktree: worktree.clone(),
             })
             .await;
-        let session = match opened {
-            Ok(response) => response.session_id,
+        let (session, options, modes) = match opened {
+            Ok(response) => (
+                response.session_id,
+                response.config_options.unwrap_or_default(),
+                response.modes,
+            ),
             Err(state) => {
                 undo(None, cx);
                 return Err(state);
@@ -1100,6 +1319,7 @@ impl AcpHost {
             undo(Some(session), cx);
             return Err(gone());
         }
+        let (retiring, retired) = done();
         this.update(cx, |host, cx| {
             host.chats.insert(
                 chat,
@@ -1110,13 +1330,21 @@ impl AcpHost {
                     worktree,
                     session: session.clone(),
                     generation,
-                    settings,
+                    settings: Some(settings),
                     asks: Vec::new(),
                     turn: None,
                     closed: false,
+                    reloading: false,
+                    retiring,
+                    retired,
                 },
             );
             host.rewatch();
+            cx.emit(AcpHostEvent::Config {
+                chat,
+                options,
+                modes,
+            });
             // Told as the others are, or alone if they were told already.
             match (&host.auth, running.agent.auth_state()) {
                 (Some(told), Some(now)) if *told == now => cx.emit(AcpHostEvent::State {
@@ -1128,6 +1356,219 @@ impl AcpHost {
         })
         .map_err(|_| gone())?;
         Ok(session)
+    }
+
+    /// [`AcpHost::resume_chat`]'s task. After each wait it checks that the
+    /// opening is still wanted, on the same adapter and root; if not, the
+    /// session loaded is closed. The lane is left as it was: its next turn
+    /// reopens it.
+    async fn reload_chat(
+        this: &WeakEntity<AcpHost>,
+        chat: ChatId,
+        serial: u64,
+        adapter: Starting,
+        saved: Saved,
+        cx: &mut AsyncApp,
+    ) -> Result<SessionId, AgentState> {
+        let running = adapter.await?;
+        let generation = running.generation;
+        let wanted = move |host: &AcpHost| {
+            (host.opening.get(&chat)).is_some_and(|opening| opening.serial == serial)
+                && host.running_generation() == Some(generation)
+        };
+        let (root, workbench) = this
+            .read_with(cx, |host, _| {
+                (
+                    host.root.clone().filter(|_| wanted(host)),
+                    host.workbench.clone(),
+                )
+            })
+            .map_err(|_| gone())?;
+        let root = root.ok_or_else(gone)?;
+        let kept = workbench
+            .update(cx, |workbench, cx| {
+                lanes_of(workbench, &root) && lane_kept(workbench, &saved, cx)
+            })
+            .map_err(|_| gone())?;
+        if !kept {
+            return Err(unresumable(saved.lane));
+        }
+        let session = saved.session.clone();
+        // An earlier load of the session, for an opening of the chat closed
+        // since, ends first, and a close of it is answered first: its replay
+        // and its close never meet this load.
+        loop {
+            let earlier = this
+                .read_with(cx, |host, _| {
+                    (host.resuming.get(&session))
+                        .filter(|loading| loading.serial != serial)
+                        .map(|loading| loading.done.clone())
+                        .or_else(|| host.closing.get(&session).map(|(_, closed)| closed.clone()))
+                })
+                .map_err(|_| gone())?;
+            match earlier {
+                Some(earlier) => earlier.await,
+                None => break,
+            }
+        }
+        // Held until this load is over, its undo done.
+        let (_loading, loaded_done) = done();
+        let settings = this.update(cx, |host, cx| {
+            wanted(host).then(|| {
+                let settings = agent_settings(cx);
+                running.agent.set_settings(settings.clone());
+                let loading = Loading {
+                    chat,
+                    serial,
+                    done: loaded_done,
+                };
+                host.resuming.insert(session.clone(), loading);
+                settings
+            })
+        });
+        let Ok(Some(settings)) = settings else {
+            return Err(gone());
+        };
+        let dirs = AgentLane {
+            root: root.clone(),
+            worktree: saved.worktree.clone(),
+        };
+        let loaded = running.agent.load_session(session.clone(), &dirs).await;
+        // Undone, the session's close is registered before the load's entry
+        // goes: a load of it from then on waits for the close's answer.
+        let (still, closed) = this
+            .update(cx, |host, cx| {
+                // The replay, all of it, before the load's end.
+                host.deliver(cx);
+                let still = wanted(host);
+                let closed = (!still && loaded.is_ok())
+                    .then(|| host.close_session(generation, session.clone(), cx))
+                    .flatten();
+                if (host.resuming.get(&session)).is_some_and(|loading| loading.serial == serial) {
+                    host.resuming.remove(&session);
+                }
+                (still, closed)
+            })
+            .unwrap_or((false, None));
+        if let Some(closed) = closed {
+            closed.await;
+        }
+        let loaded = loaded?;
+        if !still {
+            return Err(gone());
+        }
+        // No wait from here on.
+        let claimed = workbench.update(cx, |workbench, cx| {
+            lanes_of(workbench, &root)
+                && workbench.lanes.update(cx, |store, cx| {
+                    let claimed = store.claim(saved.lane, session.0.clone());
+                    cx.notify();
+                    claimed
+                })
+        });
+        if !matches!(claimed, Ok(true)) {
+            let closed = this
+                .update(cx, |host, cx| {
+                    host.close_session(generation, session.clone(), cx)
+                })
+                .ok()
+                .flatten();
+            if let Some(closed) = closed {
+                closed.await;
+            }
+            return Err(unresumable(saved.lane));
+        }
+        let (retiring, retired) = done();
+        this.update(cx, |host, cx| {
+            host.chats.insert(
+                chat,
+                Chat {
+                    serial,
+                    root,
+                    lane: saved.lane,
+                    worktree: saved.worktree,
+                    session: session.clone(),
+                    generation,
+                    settings: Some(settings),
+                    asks: Vec::new(),
+                    turn: None,
+                    closed: false,
+                    reloading: false,
+                    retiring,
+                    retired,
+                },
+            );
+            host.rewatch();
+            cx.emit(AcpHostEvent::Config {
+                chat,
+                options: loaded.config_options.unwrap_or_default(),
+                modes: loaded.modes,
+            });
+            match (&host.auth, running.agent.auth_state()) {
+                (Some(told), Some(now)) if *told == now => cx.emit(AcpHostEvent::State {
+                    chat,
+                    state: Some(now),
+                }),
+                _ => host.check_auth(cx),
+            }
+        })
+        .map_err(|_| gone())?;
+        Ok(session)
+    }
+
+    /// Sets `chat`'s configuration option `config` to `value`
+    /// (`session/set_config_option`): it applies from the next prompt. The
+    /// task gives the options as they now are.
+    pub(crate) fn set_config_option(
+        &mut self,
+        chat: ChatId,
+        config: SessionConfigId,
+        value: SessionConfigValueId,
+        cx: &mut Context<AcpHost>,
+    ) -> Task<Result<Vec<SessionConfigOption>, AgentState>> {
+        let (agent, session) = match self.loaded(chat) {
+            Ok(loaded) => loaded,
+            Err(state) => return Task::ready(Err(state)),
+        };
+        cx.background_spawn(async move {
+            (agent
+                .client()
+                .set_config_option(session, config, value)
+                .await)
+                .map_err(|error| AgentState::from_error(&error))
+        })
+    }
+
+    /// Sets `chat`'s mode (`session/set_mode`): it applies from the next
+    /// prompt.
+    pub(crate) fn set_mode(
+        &mut self,
+        chat: ChatId,
+        mode: SessionModeId,
+        cx: &mut Context<AcpHost>,
+    ) -> Task<Result<(), AgentState>> {
+        let (agent, session) = match self.loaded(chat) {
+            Ok(loaded) => loaded,
+            Err(state) => return Task::ready(Err(state)),
+        };
+        cx.background_spawn(async move {
+            (agent.client().set_mode(session, mode).await)
+                .map_err(|error| AgentState::from_error(&error))
+        })
+    }
+
+    /// `chat`'s agent and session, when its session is open in the running
+    /// adapter.
+    fn loaded(&self, chat: ChatId) -> Result<(ClaudeAgent, SessionId), AgentState> {
+        let open = (self.chats.get(&chat))
+            .filter(|open| !open.closed)
+            .ok_or_else(|| not_a_chat(chat))?;
+        match &self.slot {
+            Slot::Running { running, .. } if running.generation == open.generation => {
+                Ok((running.agent.clone(), open.session.clone()))
+            }
+            _ => Err(disconnected()),
+        }
     }
 
     /// Sends `prompt` as `chat`'s next turn: the adapter respawned and the
@@ -1169,6 +1610,8 @@ impl AcpHost {
                 cx,
             )
             .await;
+            // The turn's updates, all of them, before its end.
+            this.update(cx, |host, cx| host.deliver(cx)).ok();
             AcpHost::end_turn(&this, chat, serial, started, cx).await;
             done.send(result).ok();
         })
@@ -1197,7 +1640,7 @@ impl AcpHost {
             return Err(disconnected());
         }
         Ok(Some(TurnAt {
-            loaded: open.generation == generation && open.settings == *settings,
+            loaded: open.generation == generation && open.settings.as_ref() == Some(settings),
             respawned: open.generation != generation,
             root: open.root.clone(),
             lane: open.lane,
@@ -1251,10 +1694,28 @@ impl AcpHost {
                         settings
                     })
                     .map_err(|_| gone())?;
-                running
-                    .agent
+                let reloading = |host: &mut AcpHost, on: bool| {
+                    if let Some(open) = (host.chats.get_mut(&chat)).filter(|o| o.serial == serial) {
+                        open.reloading = on;
+                        // Unknown until the load is answered.
+                        if on {
+                            open.settings = None;
+                        }
+                    }
+                };
+                this.update(cx, |host, _| reloading(host, true))
+                    .map_err(|_| gone())?;
+                let loaded = (running.agent)
                     .load_session(at.session.clone(), &dirs)
-                    .await?;
+                    .await;
+                this.update(cx, |host, cx| {
+                    // The replay, dropped, before the reload's end: none of
+                    // it lands in the turn.
+                    host.deliver(cx);
+                    reloading(host, false)
+                })
+                .map_err(|_| gone())?;
+                let loaded = loaded?;
                 this.update(cx, |host, cx| {
                     if host.running_generation() != Some(generation) {
                         return Err(disconnected());
@@ -1263,7 +1724,12 @@ impl AcpHost {
                         .filter(|open| open.serial == serial)
                         .ok_or_else(gone)?;
                     open.generation = generation;
-                    open.settings = settings;
+                    open.settings = Some(settings);
+                    cx.emit(AcpHostEvent::Config {
+                        chat,
+                        options: loaded.config_options.unwrap_or_default(),
+                        modes: loaded.modes,
+                    });
                     let going =
                         !open.closed && open.turn.as_ref().is_some_and(|turn| !turn.stopped);
                     let (root, lane) = (open.root.clone(), open.lane);
@@ -1304,6 +1770,17 @@ impl AcpHost {
             workbench.update(cx, |workbench, cx| {
                 if !lanes_of(workbench, &at.root) {
                     return Err(gone());
+                }
+                // An ended lane with hunks undecided (the adapter went, or
+                // the chat was resumed) is reopened as its turn proceeds:
+                // a turn can't start on an Abandoned lane.
+                let state = workbench
+                    .lanes
+                    .read(cx)
+                    .lane(at.lane)
+                    .map(|lane| lane.state);
+                if state == Some(LaneState::Abandoned) {
+                    workbench.lane_turn(at.lane, LaneEvent::Reopened, cx);
                 }
                 workbench.lane_turn(at.lane, LaneEvent::TurnStarted, cx);
                 Ok(())
@@ -1398,15 +1875,43 @@ impl AcpHost {
     }
 
     /// Closes `session`, opened under spawn `generation`, if that's still
-    /// the adapter.
-    fn close_session(&self, generation: u64, session: SessionId, cx: &mut App) {
-        if let Slot::Running { running, .. } = &self.slot
-            && running.generation == generation
-        {
-            close_session(&running.agent, session, cx);
-            // Its settings files unwatched, unless another session reads them.
-            self.rewatch();
+    /// the adapter: it leaves the adapter's open sessions at once, and stays
+    /// in `closing` until `session/close` is answered, which the [`Done`]
+    /// tells; a load of it waits for that.
+    fn close_session(
+        &mut self,
+        generation: u64,
+        session: SessionId,
+        cx: &mut Context<AcpHost>,
+    ) -> Option<Done> {
+        let Slot::Running { running, .. } = &self.slot else {
+            return None;
+        };
+        if running.generation != generation {
+            return None;
         }
+        let closing = running.agent.close_session(session.clone());
+        // Its settings files unwatched, unless another session reads them.
+        self.rewatch();
+        self.closes += 1;
+        let token = self.closes;
+        let (over, closed) = done();
+        self.closing
+            .insert(session.clone(), (token, closed.clone()));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = closing.await {
+                log::debug!("Claude Agent: session/close failed: {error:?}");
+            }
+            this.update(cx, |host, _| {
+                if (host.closing.get(&session)).is_some_and(|(at, _)| *at == token) {
+                    host.closing.remove(&session);
+                }
+            })
+            .ok();
+            drop(over);
+        })
+        .detach();
+        Some(closed)
     }
 
     /// The agent settings changed: the profile each session gets is
@@ -1484,6 +1989,9 @@ impl AcpHost {
         if generation != self.generation {
             return;
         }
+        // What it sent before it went, to the chats it was for, before
+        // they're told it went.
+        self.deliver(cx);
         self.generation += 1;
         self.auth = None;
         let epoch = self.generation;
@@ -1592,8 +2100,8 @@ fn end_or_reopen(
     }
 }
 
-/// Closes `session`: it leaves `agent`'s open sessions at once, and
-/// `session/close` is sent in the background.
+/// Closes `session`, a session no record names yet: it leaves `agent`'s
+/// open sessions at once, and `session/close` is sent in the background.
 fn close_session(agent: &ClaudeAgent, session: SessionId, cx: &App) {
     let closing = agent.close_session(session);
     cx.background_spawn(async move {
@@ -1624,7 +2132,12 @@ async fn prompt_or_stop(
         if !stopping && stops.poll_next_unpin(cx).is_ready() {
             stopping = true;
         }
-        if stopping && cancel.is_none() && agent.client().turn_running(&session) {
+        // Stopped before the prompt was admitted (a load of the session
+        // fe-acp sends first may be under way): it never is (carried F5).
+        if stopping && cancel.is_none() && !agent.client().turn_running(&session) {
+            return Poll::Ready(Ok(PromptResponse::new(StopReason::Cancelled)));
+        }
+        if stopping && cancel.is_none() {
             let (agent, session) = (agent.clone(), session.clone());
             cancel = Some(
                 async move {
@@ -1678,6 +2191,28 @@ fn untrusted() -> AgentState {
     }
 }
 
+/// The state of a saved chat whose lane is no longer its own.
+fn unresumable(lane: LaneId) -> AgentState {
+    AgentState::Failed {
+        details: format!("lane {} is no longer this chat's", lane.get()),
+    }
+}
+
+/// Whether `saved`'s lane is still a Claude Agent lane with its worktree.
+fn lane_kept(workbench: &Workbench, saved: &Saved, cx: &App) -> bool {
+    let store = workbench.lanes.read(cx);
+    let agent = (store.lane(saved.lane)).is_some_and(|lane| &*lane.agent == CLAUDE_AGENT);
+    let worktree =
+        (store.worktree(saved.lane)).is_some_and(|worktree| worktree.refs.path == saved.worktree);
+    agent && worktree && saved.worktree.is_dir()
+}
+
+/// Whether `root` is in a git repository: it or a folder above it has a
+/// `.git`. Claude Agent works only there (record § 4).
+pub(crate) fn in_git_repository(root: &Path) -> bool {
+    root.ancestors().any(|dir| dir.join(".git").exists())
+}
+
 fn not_a_chat(chat: ChatId) -> AgentState {
     AgentState::Failed {
         details: format!("{chat} isn't a Claude Agent chat"),
@@ -1703,11 +2238,40 @@ pub(crate) enum Choice {
     Cancel,
 }
 
-/// Sends `choice` for `request`. Returns whether it went as chosen: not
-/// when the request was answered `Cancelled` meanwhile (a cancel of its
-/// turn, the connection's end), nor when the option picked isn't one it
-/// offers, which cancels it.
-fn send(request: PermissionRequest, choice: Choice) -> bool {
+/// Sends `answered`'s choice for `request` and records the audit line, once:
+/// as answered, or `Cancelled` if that's what went instead ([`send`]). What
+/// went.
+fn settle(
+    request: PermissionRequest,
+    answered: Answered,
+    destination: Option<&Destination>,
+    cx: &mut App,
+) -> Answered {
+    let session = request.session_id().clone();
+    let answered = match send(request, answered.choice.clone()) {
+        Sent::Chosen => answered,
+        Sent::Cancelled => answered.unsent(),
+    };
+    if let Some(destination) = destination {
+        destination.record(&answered.entry(&session), cx);
+    }
+    answered
+}
+
+/// What [`send`] sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sent {
+    /// The option chosen, or the `Cancelled` chosen.
+    Chosen,
+    /// `Cancelled` in its place: the request was cancelled meanwhile (a
+    /// cancel of its turn, the connection's end), or the option chosen
+    /// isn't one it offers.
+    Cancelled,
+}
+
+/// Sends `choice` for `request`: what went. A `RejectOnce` with no reject
+/// option offered goes as `Cancelled`, and says so.
+fn send(request: PermissionRequest, choice: Choice) -> Sent {
     let option = |kind: PermissionOptionKind| {
         (request.options().iter())
             .find(|option| option.kind == kind)
@@ -1723,10 +2287,20 @@ fn send(request: PermissionRequest, choice: Choice) -> bool {
         Choice::Cancel => None,
     };
     match picked {
-        Some(option) => request.select(option),
+        Some(option) => {
+            if request.select(option) {
+                Sent::Chosen
+            } else {
+                Sent::Cancelled
+            }
+        }
         None => {
             request.cancel();
-            matches!(choice, Choice::Cancel | Choice::RejectOnce)
+            if choice == Choice::Cancel {
+                Sent::Chosen
+            } else {
+                Sent::Cancelled
+            }
         }
     }
 }
@@ -1760,6 +2334,24 @@ impl Answered {
             self.verdict,
             &self.by,
         )
+    }
+}
+
+impl Triage {
+    /// The request answered `Cancelled` by `by` instead, with its class and
+    /// target.
+    fn cancelled(self, by: Decider) -> Answered {
+        let (class, target) = match self {
+            Triage::Answer(answer) => (answer.class, answer.target),
+            Triage::Ask { asked, prompt } => (asked.class, prompt.target),
+        };
+        Answered {
+            choice: Choice::Cancel,
+            verdict: Verdict::Cancelled,
+            by,
+            class,
+            target,
+        }
     }
 }
 

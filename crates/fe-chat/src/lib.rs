@@ -69,7 +69,7 @@ pub use provider::{
     ToolSpec, Usage,
 };
 pub use request::{ChatSettings, SYSTEM_PROMPT, build_request, render_user_content, round_request};
-pub use store::{ChatStore, ChatSummary, StoreError};
+pub use store::{AcpChat, AcpTurn, ChatKind, ChatRecord, ChatStore, ChatSummary, StoreError};
 pub use tools::{
     InputError, LIST_FILES, ListFilesInput, MIN_TASK_BUDGET, NotRun, PROPOSE_EDIT,
     ProposeEditInput, ProposedEdit, READ_FILE, RUN_COMMAND, ReadFileInput, RunCommandInput, SEARCH,

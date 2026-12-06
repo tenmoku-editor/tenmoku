@@ -843,6 +843,11 @@ reason = "An AgentState::Failed's details, like fe-acp's: shown under the panel'
 
 [[literal]]
 file = "src/acp_host.rs"
+text = "lane {} is no longer this chat's"
+reason = "An AgentState::Failed's details, like fe-acp's: shown under the panel's state text"
+
+[[literal]]
+file = "src/acp_host.rs"
 text = "the window or its folder changed"
 reason = "An AgentState::Failed's details, like fe-acp's: shown under the panel's state text"
 

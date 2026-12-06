@@ -1,5 +1,11 @@
 //! [`ChatView`]: the transcript above, the attachments and the composer
 //! below, and the stream that fills the last turn.
+//!
+//! A hosted view ([`ChatView::hosted`], for Claude Agent chats) has no
+//! provider and builds no request: its turns are a transcript the host
+//! fills. A send begins a turn and asks the host to run it
+//! ([`ChatViewEvent::PromptRequested`]); the host streams what comes into
+//! it ([`ChatView::apply_reply`]) and sets its rows as an API turn's.
 
 use std::collections::{HashMap, HashSet};
 use std::mem::{Discriminant, discriminant};
@@ -22,7 +28,7 @@ use gpui::{
     prelude::FluentBuilder as _, px, relative,
 };
 use kiln::{Cx, ViewCommands};
-use kiln_l10n::{Text, text, tr};
+use kiln_l10n::{Text, text, tr, verbatim};
 use kiln_ui::{Button, ScrollArea, UiTheme, h_flex, ui_theme, v_flex};
 use serde_json::Value;
 
@@ -100,6 +106,25 @@ pub enum ChatViewEvent {
     /// The user pressed Review Changes on turn `turn`'s footer: its reply
     /// holds two or more code blocks for files.
     ReviewChanges { turn: usize },
+    /// A hosted view's user sent turn `turn`, `content` as
+    /// [`render_user_content`] renders it: the host runs it, streaming what
+    /// comes into it with [`ChatView::apply_reply`].
+    PromptRequested { turn: usize, content: Vec<Value> },
+    /// The user pressed action `action` of the state shown in place of the
+    /// composer's send ([`ChatView::block_send`]).
+    BlockedAction { action: usize },
+}
+
+/// Why a send can't go, shown in place of the composer's send with its
+/// actions: the host's text, and what its buttons say.
+#[derive(Clone, Debug, PartialEq)]
+struct SendBlock {
+    text: String,
+    /// More about it, shown under it: an error's details.
+    details: Option<String>,
+    /// Its buttons' labels, in order: a press emits
+    /// [`ChatViewEvent::BlockedAction`] with the button's index.
+    actions: Vec<Text>,
 }
 
 /// How a turn was made in a view: what [`ChatView::was_sent`] and
@@ -228,6 +253,10 @@ pub struct ChatView {
     documents: Documents,
     /// The host's tool rows, plans and permission prompts.
     pub(crate) tools: Tools,
+    /// A transcript the host fills, with no provider behind it.
+    hosted: bool,
+    /// Why sending can't go, as the host set it.
+    blocked: Option<SendBlock>,
     _composer_changed: Subscription,
 }
 
@@ -273,11 +302,7 @@ impl ChatView {
             }
             return;
         }
-        if text.trim().is_empty()
-            || self.is_streaming()
-            || self.provider.is_none()
-            || self.reading()
-        {
+        if text.trim().is_empty() || self.is_streaming() || !self.can_send() || self.reading() {
             return;
         }
         let hosts = self.chip_items().len() - self.attachments().len();
@@ -294,6 +319,10 @@ impl ChatView {
         self.attached.insert(self.conversation.turns.len(), mine);
         self.sent_under
             .insert(self.conversation.turns.len(), self.authorization);
+        if self.hosted {
+            self.start_hosted_turn(user_content, attachments, cx);
+            return;
+        }
         self.start_turn(TurnOrigin::Sent, user_content, attachments, cx);
     }
 
@@ -374,6 +403,31 @@ impl ChatView {
     /// it, its finished text kept and its waiting calls answered.
     pub fn new(
         provider: Arc<dyn ChatProvider>,
+        conversation: Conversation,
+        options: ChatOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ChatView {
+        ChatView::make(Some(provider), conversation, options, window, cx)
+    }
+
+    /// A hosted view of `conversation`: a transcript the host fills, with
+    /// no provider and no request ever built from it (see the module docs).
+    /// A turn still under way in `conversation` is stopped, as in
+    /// [`ChatView::new`].
+    pub fn hosted(
+        conversation: Conversation,
+        options: ChatOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ChatView {
+        let mut view = ChatView::make(None, conversation, options, window, cx);
+        view.hosted = true;
+        view
+    }
+
+    fn make(
+        provider: Option<Arc<dyn ChatProvider>>,
         mut conversation: Conversation,
         options: ChatOptions,
         _window: &mut Window,
@@ -399,7 +453,7 @@ impl ChatView {
         });
         let scroll = ScrollHandle::new();
         ChatView {
-            provider: Some(provider),
+            provider,
             conversation,
             options,
             effort_message_models: &[],
@@ -425,8 +479,96 @@ impl ChatView {
             thinking_open: HashSet::new(),
             documents: Documents::default(),
             tools: Tools::default(),
+            hosted: false,
+            blocked: None,
             _composer_changed: composer_changed,
         }
+    }
+
+    /// Whether this is a hosted view ([`ChatView::hosted`]).
+    pub fn is_hosted(&self) -> bool {
+        self.hosted
+    }
+
+    /// Whether a send can go, as far as the view goes: a provider, or a
+    /// host, and nothing in the send's place.
+    fn can_send(&self) -> bool {
+        (self.provider.is_some() || self.hosted) && self.blocked.is_none()
+    }
+
+    /// Shows why a send can't go in place of the composer's send: `text`,
+    /// `details` under it, and buttons labelled `actions`, whose presses
+    /// emit [`ChatViewEvent::BlockedAction`]. While it shows nothing is
+    /// sent, and the composer keeps its text.
+    pub fn block_send(
+        &mut self,
+        text: String,
+        details: Option<String>,
+        actions: Vec<Text>,
+        cx: &mut Context<Self>,
+    ) {
+        let block = Some(SendBlock {
+            text,
+            details,
+            actions,
+        });
+        if self.blocked != block {
+            self.blocked = block;
+            cx.notify();
+        }
+    }
+
+    /// Takes away what [`ChatView::block_send`] showed.
+    pub fn unblock_send(&mut self, cx: &mut Context<Self>) {
+        if self.blocked.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// What shows in place of the composer's send: its text and details.
+    pub fn send_blocked(&self) -> Option<(&str, Option<&str>)> {
+        (self.blocked.as_ref()).map(|block| (block.text.as_str(), block.details.as_deref()))
+    }
+
+    /// Presses action `action` of the state in place of the send, as its
+    /// button does.
+    pub fn press_blocked_action(&mut self, action: usize, cx: &mut Context<Self>) {
+        if (self.blocked.as_ref()).is_some_and(|block| action < block.actions.len()) {
+            cx.emit(ChatViewEvent::BlockedAction { action });
+        }
+    }
+
+    /// Begins a hosted turn of `user_content` and asks the host to run it.
+    fn start_hosted_turn(
+        &mut self,
+        user_content: Vec<Value>,
+        attachments: Vec<Attachment>,
+        cx: &mut Context<Self>,
+    ) {
+        let turn = self.conversation.turns.len();
+        self.origins.insert(turn, TurnOrigin::Sent);
+        (self.conversation).begin_turn(user_content.clone(), attachments);
+        self.tail = Tail::Jump;
+        cx.emit(ChatViewEvent::PromptRequested {
+            turn,
+            content: user_content,
+        });
+        cx.notify();
+    }
+
+    /// Streams `event` into a hosted view's turn under way, as a provider's
+    /// stream would ([`Conversation::apply`]); the turn ending ends it as a
+    /// streamed reply's end does ([`ChatViewEvent::TurnFinished`]). Ignored
+    /// in a view with a provider, and with no turn under way.
+    pub fn apply_reply(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
+        if !self.hosted || self.conversation.streaming_turn().is_none() {
+            return;
+        }
+        self.conversation.apply(event);
+        if self.conversation.streaming_turn().is_none() {
+            self.end_turn(cx);
+        }
+        cx.notify();
     }
 
     pub fn conversation(&self) -> &Conversation {
@@ -459,12 +601,16 @@ impl ChatView {
 
     /// Sets the provider, or with `None` shows the no-key state: the
     /// composer disabled and a Set API Key button. A reply already
-    /// streaming goes on from the provider it came from.
+    /// streaming goes on from the provider it came from. A hosted view has
+    /// none, and stays so.
     pub fn set_provider(
         &mut self,
         provider: Option<Arc<dyn ChatProvider>>,
         cx: &mut Context<Self>,
     ) {
+        if self.hosted {
+            return;
+        }
         let read_only = provider.is_none();
         self.provider = provider;
         self.composer
@@ -852,9 +998,17 @@ impl ChatView {
             }
             TurnState::Failed(error) => {
                 let (text, action) = Self::failure(error, self.conversation.asked_model(turn));
+                // A hosted turn's failure is the host's to act on.
                 let action = action.filter(|action| {
-                    last || matches!(action, BannerAction::SetKey | BannerAction::OpenSettings)
+                    !self.hosted
+                        && (last
+                            || matches!(action, BannerAction::SetKey | BannerAction::OpenSettings))
                 });
+                let text = if self.hosted {
+                    error.message.clone()
+                } else {
+                    text
+                };
                 Some(banner(text, action, true))
             }
         }
@@ -1002,10 +1156,11 @@ impl ChatView {
     }
 
     /// Declares the chat's tools and task budget, as
-    /// [`Conversation::set_tools`] does: only before its first send. Whether
-    /// they were set.
+    /// [`Conversation::set_tools`] does: only before its first send, and
+    /// never in a hosted view. Whether they were set.
     pub fn set_tools(&mut self, tools: Vec<ToolSpec>, task_budget: u32) -> bool {
-        self.conversation.set_tools(tools, task_budget)
+        // A hosted chat's agent has its own tools.
+        !self.hosted && self.conversation.set_tools(tools, task_budget)
     }
 
     /// Adds a call's result to the streaming turn's round, as
@@ -1242,7 +1397,16 @@ impl ChatView {
                 .map(|(&(_, block), state)| (block, state.clone()))
                 .collect();
             reply::reply_element(
-                index, &document, &style, streaming, *ui, tints, view, spans, states,
+                index,
+                &document,
+                &style,
+                streaming,
+                !self.hosted,
+                *ui,
+                tints,
+                view,
+                spans,
+                states,
             )
         };
         let answered_by = shown.answered_by.clone().map(|model| {
@@ -1255,7 +1419,9 @@ impl ChatView {
             .banner
             .clone()
             .map(|banner| self.render_banner(index, banner, ui, cx));
-        let review = if streaming || shown.reply.is_empty() {
+        // A hosted chat's changes are its agent's, reviewed where it made
+        // them: its replies' code blocks aren't the API chat's to review.
+        let review = if streaming || self.hosted || shown.reply.is_empty() {
             None
         } else {
             let document = self.documents.reply(index, &shown.reply, true);
@@ -1314,6 +1480,7 @@ impl ChatView {
             block,
             self.block_states.get(&(span.turn, span.block)),
             streaming,
+            !self.hosted,
             ui,
             view,
             HeaderAt::Pinned,
@@ -1372,14 +1539,29 @@ impl ChatView {
         let rows = editor.model().display().row_count().clamp(1, COMPOSER_ROWS);
         let height = line_height * rows as f32 + px(2.);
         let empty = editor.model().text().to_string().trim().is_empty();
-        let no_key = self.provider.is_none();
+        let no_key = self.provider.is_none() && !self.hosted;
         // A prompt waiting keeps the turn waiting, and Stop closes it.
-        let button = if self.is_streaming() || !self.waiting_permissions().is_empty() {
+        let button = if let Some(block) = &self.blocked
+            && !self.is_streaming()
+        {
+            let actions = block.actions.iter().enumerate().map(|(action, label)| {
+                let press =
+                    cx.listener(move |this, _, _, cx| this.press_blocked_action(action, cx));
+                let id = verbatim!("chat-blocked-action");
+                Button::new((id, action), label.clone())
+                    .small()
+                    .debug_selector(move || format!("{id}-{action}"))
+                    .on_click(press)
+                    .into_any_element()
+            });
+            h_flex().gap_1().children(actions).into_any_element()
+        } else if self.is_streaming() || !self.waiting_permissions().is_empty() {
             let stop = cx.listener(|this, _, _, cx| this.stop(cx));
             Button::new("chat-stop", text!("chat-view-stop"))
                 .small()
                 .debug_selector(|| "chat-stop".into())
                 .on_click(stop)
+                .into_any_element()
         } else {
             let send = cx.listener(|this, _, window, cx| {
                 kiln::with_cx(window, cx, |cx| this.send_message(cx));
@@ -1390,6 +1572,7 @@ impl ChatView {
                 .disabled(no_key || empty || self.reading())
                 .debug_selector(|| "chat-send".into())
                 .on_click(send)
+                .into_any_element()
         };
         let attach = cx.listener(|_, _, _, cx| cx.emit(ChatViewEvent::AttachFileRequested));
         let attach = Button::new("chat-attach", Text::verbatim("@"))
@@ -1574,7 +1757,20 @@ impl Render for ChatView {
                 .child(SharedString::from(meter))
         });
         let notice = self.notice.then(|| self.render_notice(&ui, cx));
-        let no_key = self.provider.is_none().then(|| self.render_no_key(&ui, cx));
+        let no_key = (self.provider.is_none() && !self.hosted).then(|| self.render_no_key(&ui, cx));
+        let blocked = self.blocked.as_ref().map(|block| {
+            v_flex()
+                .debug_selector(|| "chat-blocked".into())
+                .gap_1()
+                .text_color(ui.text)
+                .child(div().child(SharedString::from(block.text.clone())))
+                .children(block.details.as_ref().map(|details| {
+                    div()
+                        .debug_selector(|| "chat-blocked-details".into())
+                        .text_color(ui.muted_text)
+                        .child(SharedString::from(details.clone()))
+                }))
+        });
         let attachments = self.render_attachments(&ui, cx);
         let composer = self.render_composer(&ui, cx);
         let root = v_flex()
@@ -1590,6 +1786,7 @@ impl Render for ChatView {
                     .p_2()
                     .border_t_1()
                     .border_color(ui.border)
+                    .children(blocked)
                     .children(attachments)
                     .child(composer)
                     .children(meter),

@@ -18,6 +18,7 @@
     reason = "the chat panel (card AG12) routes Claude Agent chats to it"
 )]
 mod acp_host;
+mod acp_transcript;
 #[allow(
     dead_code,
     reason = "the API tool loop (card AG10) records its decisions"
