@@ -181,8 +181,9 @@ pub(crate) fn config(settings: SettingsStore) -> Config {
 /// arguments name loads them again, so the change is asked about. Their
 /// tree-sitter grammars, `[[contributes.grammars]]`
 /// ([`ExtensionGrammar`]), are registered with fe-syntax on a background
-/// thread, for files opened after; plain tabs open before one registers are
-/// detected again once it does. Their snippets,
+/// thread, for files opened after; plain tabs open before one registers, and
+/// tabs whose file a newly registered grammar now claims, are detected again
+/// once it does, unless their language was chosen by hand. Their snippets,
 /// `[[contributes.snippets]]` ([`ExtensionSnippet`]), are offered as
 /// completions in every workbench ([`fe_workbench::set_extension_snippets`]).
 /// Their debug adapters, `[contributes.debug_adapters.<name>]`
@@ -244,8 +245,8 @@ pub(crate) fn with_extensions(config: Config, dir: PathBuf) -> Config {
             let registering =
                 cx.background_spawn(async move { register_grammars(batch, grammars) });
             cx.spawn(async move |cx| {
-                if registering.await {
-                    cx.update(detect_plain_tabs_again);
+                if let Some(registered) = registering.await {
+                    cx.update(|cx| detect_tabs_again(&registered, cx));
                 }
             })
             .detach();
@@ -578,8 +579,9 @@ static GRAMMAR_BATCH: AtomicU64 = AtomicU64::new(0);
 /// Batches run one at a time, and one stops once a newer one starts, which
 /// then withdraws what the stopped one registered and shouldn't have: the
 /// extensions' latest grammars are the ones kept.
-/// Whether it ran to the end: not if a newer batch stopped it.
-fn register_grammars(batch: u64, grammars: Vec<Grammar>) -> bool {
+/// The names of the languages extensions have registered once it ran to the
+/// end, `None` if a newer batch stopped it.
+fn register_grammars(batch: u64, grammars: Vec<Grammar>) -> Option<BTreeSet<String>> {
     /// Each language extensions' grammars registered, by name, with the
     /// directory of the extension it's from.
     static REGISTERED: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
@@ -587,7 +589,7 @@ fn register_grammars(batch: u64, grammars: Vec<Grammar>) -> bool {
     let _registering = REGISTERING.lock().unwrap_or_else(PoisonError::into_inner);
     let stale = || GRAMMAR_BATCH.load(Ordering::SeqCst) != batch;
     if stale() {
-        return false;
+        return None;
     }
     let mut registered = REGISTERED.lock().unwrap_or_else(PoisonError::into_inner);
     let listed: BTreeSet<(&str, &Path)> = (grammars.iter())
@@ -603,7 +605,7 @@ fn register_grammars(batch: u64, grammars: Vec<Grammar>) -> bool {
     });
     for Grammar { id, dir, spec } in grammars {
         if stale() {
-            return false;
+            return None;
         }
         match fe_syntax::register_language(&spec) {
             Ok(_) => {
@@ -612,14 +614,16 @@ fn register_grammars(batch: u64, grammars: Vec<Grammar>) -> bool {
             Err(error) => log::warn!("extension {id}'s grammar {}: {error}", spec.language),
         }
     }
-    !stale()
+    (!stale()).then(|| registered.keys().cloned().collect())
 }
 
-/// Detects again the language of each plain-text tab editor in every
-/// window, and of each side of a diff that has a file: a grammar may have
-/// registered since it opened. Tabs with a language, loading one or with one
-/// chosen by hand are left, as is a diff side with no file.
-fn detect_plain_tabs_again(cx: &mut App) {
+/// Detects again the language of each tab editor in every window, and of
+/// each side of a diff that has a file: a grammar may have registered since
+/// it opened. One loading a language or with one chosen by hand is left, as
+/// is a diff side with no file. Otherwise it is detected again if it is
+/// plain text, or if its file now names a language in `registered` that
+/// isn't its current one.
+fn detect_tabs_again(registered: &BTreeSet<String>, cx: &mut App) {
     let workbenches = (cx.windows().into_iter())
         .filter_map(|window| window.downcast::<fe_workbench::Workbench>());
     for window in workbenches.collect::<Vec<_>>() {
@@ -641,10 +645,17 @@ fn detect_plain_tabs_again(cx: &mut App) {
             editors
         });
         for editor in found.unwrap_or_default() {
-            let plain = editor.read_with(cx, |view, _| {
-                view.syntax().is_none() && !view.is_loading_language() && !view.is_language_chosen()
+            let again = editor.read_with(cx, |view, _| {
+                if view.is_loading_language() || view.is_language_chosen() {
+                    return false;
+                }
+                let current = view.syntax().map(|syntax| syntax.language().name());
+                current.is_none()
+                    || (view.language_path())
+                        .and_then(fe_syntax::language_name_for_path)
+                        .is_some_and(|name| registered.contains(name) && current != Some(name))
             });
-            if plain {
+            if again {
                 editor.update(cx, |view, cx| view.detect_language(cx));
             }
         }
