@@ -194,3 +194,57 @@ fn the_caret_skips_the_hint(cx: &mut TestAppContext) {
     let len = editor.read_with(&s.cx, |view, _| view.model().text().len());
     assert_eq!(len, text.len());
 }
+
+/// Reload settings with the minimum at `min_rows`.
+fn set_min_rows(s: &mut Lsp, min_rows: u32) {
+    let mut settings = Settings::default();
+    settings.editor.closing_brace_hints_min_rows = min_rows;
+    let event = SettingsEvent {
+        settings: Arc::new(settings),
+        previous: Arc::new(Settings::default()),
+        diagnostics: Vec::new(),
+    };
+    let workbench = s.workbench.clone();
+    workbench.update(&mut s.cx, |w, cx| w.reload_settings(&event, cx));
+}
+
+/// A one-row function, then a two-row one.
+const SMALL: &str = "fn one() {}\nfn two() {\n}\n";
+
+#[gpui::test]
+fn a_minimum_of_zero_hints_a_one_row_item(cx: &mut TestAppContext) {
+    let mut s = Lsp::new(cx);
+    let editor = open(&mut s, "src/small.rs", SMALL);
+    set_min_rows(&mut s, 0);
+    wait_for(
+        &mut s,
+        &editor,
+        vec![
+            (row_end(SMALL, 0), "fn one".into()),
+            (row_end(SMALL, 2), "fn two".into()),
+        ],
+    );
+}
+
+#[gpui::test]
+fn a_minimum_of_one_hints_a_one_row_item(cx: &mut TestAppContext) {
+    let mut s = Lsp::new(cx);
+    let editor = open(&mut s, "src/small.rs", SMALL);
+    set_min_rows(&mut s, 1);
+    wait_for(
+        &mut s,
+        &editor,
+        vec![
+            (row_end(SMALL, 0), "fn one".into()),
+            (row_end(SMALL, 2), "fn two".into()),
+        ],
+    );
+}
+
+#[gpui::test]
+fn a_minimum_of_two_skips_a_one_row_item(cx: &mut TestAppContext) {
+    let mut s = Lsp::new(cx);
+    let editor = open(&mut s, "src/small.rs", SMALL);
+    set_min_rows(&mut s, 2);
+    wait_for(&mut s, &editor, vec![(row_end(SMALL, 2), "fn two".into())]);
+}

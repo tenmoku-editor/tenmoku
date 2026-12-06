@@ -56,7 +56,7 @@ pub(crate) fn hints(outline: &Outline, text: &Text, min_rows: u32) -> Vec<InlayH
             _ => end,
         };
         let (first_row, last_row) = (row_of(text, item.range.start), row_of(text, last));
-        if last_row - first_row + 1 < min_rows.max(2) {
+        if last_row - first_row + 1 < min_rows {
             continue;
         }
         let offset = text.row_start(last_row) + text.row_len(last_row) as usize;
