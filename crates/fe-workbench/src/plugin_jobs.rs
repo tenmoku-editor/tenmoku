@@ -517,12 +517,31 @@ impl JobsLoad {
     /// The job that ended first and hasn't been delivered, taken out to hand to `job-finished`,
     /// its run told how it ended.
     pub(crate) fn take_ended(&self) -> Option<(JobId, Ended)> {
+        self.take_ended_after(|| {})
+    }
+
+    /// [`Self::take_ended`], running `paused` once the queue's result is taken and before it
+    /// reaches the board: where a detach and a poll may come between.
+    fn take_ended_after(&self, paused: impl FnOnce()) -> Option<(JobId, Ended)> {
         let (job, ended) = self.jobs().take_ended()?;
+        paused();
+        self.delivered(job, &ended);
+        Some((job, ended))
+    }
+
+    /// Notes `job`'s run ended as `ended`, which the queue handed over.
+    fn delivered(&self, job: JobId, ended: &Ended) {
         let mut board = lock(&self.hub.0.board);
+        // A detach sets its flag before it looks at the board, which this holds. Detached, a
+        // missing entry was shown and removed already, or isn't noted yet and will be created
+        // as ended by its note: either way creating it here would retain it for ever.
+        let detached = self.handle.detached.load(Ordering::Acquire);
+        if detached && !board.contains_key(&job) {
+            return;
+        }
         let plugin = &self.handle.plugin;
         let entry = (board.entry(job)).or_insert_with(|| Entry::new(plugin, self.load));
-        entry.end.get_or_insert_with(|| JobEnd::of(&ended));
-        Some((job, ended))
+        entry.end.get_or_insert_with(|| JobEnd::of(ended));
     }
 
     /// Ends this load's jobs, as unloading, reloading or disabling the plugin does: its running

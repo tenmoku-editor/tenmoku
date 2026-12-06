@@ -32,7 +32,7 @@ use kiln_plugin::{
     paths::{Rules, to_guest},
 };
 
-use super::{JobEnd, JobId, JobsHub, JobsLoad, Load, POLL, Shown, State};
+use super::{JobEnd, JobId, JobKind, JobSpec, JobsHub, JobsLoad, Load, POLL, Shown, State};
 use crate::{
     Launch, Workbench,
     plugin_host::{
@@ -1121,6 +1121,53 @@ fn a_poll_before_start_notes_its_job_keeps_its_launch() {
             .collect::<Vec<_>>()
     );
     assert!(!hub.busy());
+}
+
+#[test]
+fn a_late_completion_delivery_after_detach_does_not_recreate_its_entry() {
+    let hub = JobsHub::default();
+    // The launcher drops each launch, so a started job ends at once, failed, to be delivered.
+    let load = bare_load(&hub);
+    let job = load
+        .start(JobSpec {
+            name: "n".to_owned(),
+            args: String::new(),
+            title: "t".to_owned(),
+            kind: JobKind::Other,
+            cancellable: true,
+            root: None,
+        })
+        .unwrap();
+    // Delivery pauses after the queue's result is taken: the load detaches and a poll shows
+    // and removes the run.
+    let taken = load.take_ended_after(|| {
+        load.detach();
+        assert!(matches!(&states(&hub)[..], [State::Ended(_)]));
+        assert!(lock(&hub.0.board).is_empty());
+    });
+    // Delivery resumed: the result is still handed over, but nothing came back on the board.
+    assert_eq!(taken.map(|(delivered, _)| delivered), Some(job));
+    assert!(lock(&hub.0.board).is_empty());
+    assert!(states(&hub).is_empty());
+    assert!(!hub.busy());
+}
+
+#[test]
+fn a_completion_delivered_before_its_start_is_noted_is_kept() {
+    let hub = JobsHub::default();
+    let load = bare_load(&hub);
+    load.delivered(6, &kiln_plugin::jobs::Ended::Cancelled);
+    assert!(
+        states(&hub).is_empty(),
+        "nothing to show before it is noted"
+    );
+    assert!(!lock(&hub.0.board).is_empty(), "kept until it is shown");
+    load.noted(6, shown());
+    assert!(matches!(
+        &states(&hub)[..],
+        [State::Ended(JobEnd::Cancelled)]
+    ));
+    assert!(lock(&hub.0.board).is_empty());
 }
 
 /// kiln-plugin's stream fixture: jobs that start programs and write to and read from them.
