@@ -13,7 +13,7 @@ utility:
 1. Search for an existing one. `rg` the kiln crates (kiln-ui widgets,
    kiln-shell chrome, kiln-core app plumbing, kiln-plugin) and the fe-* crates
    for the concept, not only the name you'd give it: a spinner is also
-   `LoaderCircle`, `rotate` or an animation ticker.
+   `LoaderCircle`, `rotate` or an animation ticker. `docs/components.md` lists what exists.
 2. If one fits, use it. If it nearly fits, extend it with a parameter, a
    variant or a builder method rather than writing a parallel version.
 3. If you are about to make a second copy of something that exists, factor the
