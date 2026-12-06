@@ -66,6 +66,7 @@ pub use detect::{
     detect_language, detect_language_associated, detect_language_name, language_name_for_shebang,
     m_file_missing_language, shebang_program,
 };
+pub use detect::{is_sniffed_path, sniff_refuses, sniffed_missing_language};
 pub use driver::{Spawner, SyntaxDriver};
 pub use fence::fence_language;
 pub use fold::fold_candidate_closing;

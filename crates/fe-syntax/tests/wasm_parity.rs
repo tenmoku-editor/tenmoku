@@ -1098,10 +1098,13 @@ fn built_in_claiming(extension: &str) -> Option<&'static str> {
 
 /// Extensions more than one directory may claim, each with exactly the
 /// languages that may share it: fe-syntax picks between them by a file's
-/// content (`language_name_for_m_file` in `src/sniff.rs`, wired in by
-/// `detect_language`), and the install offer settles their tie
-/// (`TIE_WINNERS` in `crates/fastedit/src/grammar_registry.rs`).
-const SNIFFED_EXTENSIONS: &[(&str, [&str; 2])] = &[("m", ["objc", "matlab"])];
+/// content (`language_name_for_m_file` and `language_name_for_pp_file` in
+/// `src/sniff.rs`, wired in by `detect_language`), and the install offer
+/// settles their tie (`TIE_WINNERS` in
+/// `crates/fastedit/src/grammar_registry.rs`, where Pascal, the lower name,
+/// wins `.pp` with no entry).
+const SNIFFED_EXTENSIONS: &[(&str, [&str; 2])] =
+    &[("m", ["objc", "matlab"]), ("pp", ["pascal", "puppet"])];
 
 /// Whether `claimants`, the directories each for `*.extension`, are just the
 /// languages [`SNIFFED_EXTENSIONS`] lets share it.

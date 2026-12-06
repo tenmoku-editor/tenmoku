@@ -185,6 +185,7 @@ mod git_log_graph_width;
 mod git_sync_ui;
 mod gradle_custom_task;
 mod grammar_file_icons;
+mod grammar_prompt_pp_file;
 mod hex_viewer;
 mod host_set;
 mod hover_callers;

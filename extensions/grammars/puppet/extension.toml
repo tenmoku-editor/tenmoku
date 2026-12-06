@@ -1,0 +1,17 @@
+id = "tenmoku.grammar_puppet"
+name = "Puppet syntax"
+version = "1.3.0"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "puppet"
+wasm = "tree-sitter-puppet.wasm"
+extensions = ["pp"]
+line_comment = "#"
+block_comment = ["/*", "*/"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+earlier_patterns_win = false

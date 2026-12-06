@@ -10,7 +10,9 @@
 //!    rule for which of several patterns wins: a project's before the
 //!    user's, then the most specific);
 //! 4. the built-in mapping of extensions and file names
-//!    ([`language_name_for_path`]);
+//!    ([`language_name_for_path`]), but for a `.m` or `.pp` file, which two
+//!    languages share, the one of the two its start looks like
+//!    ([`is_sniffed_path`]);
 //! 5. a shebang ([`language_name_for_shebang`]);
 //! 6. another first-line marker (`<?xml`, `<?php`, `<!DOCTYPE html`, ...);
 //! 7. a sniff of the content, for XML and JSON.
@@ -20,7 +22,7 @@ use std::path::Path;
 
 use crate::language::{built_in_name, language_name_for_path, language_names};
 use crate::modeline::language_name_for_modeline;
-use crate::sniff::{language_name_by_content, language_name_for_m_file};
+use crate::sniff::{language_name_by_content, language_name_for_m_file, language_name_for_pp_file};
 
 /// Interpreter names and the language each one runs.
 const INTERPRETERS: &[(&str, &str)] = &[
@@ -215,13 +217,17 @@ pub fn detect_language_name(path: Option<&Path>, text_start: &str) -> Option<&'s
 /// The language for a buffer: the one a [modeline](language_name_for_modeline)
 /// in `text_start` or `text_end` names, else the path's if it names one (but
 /// for a `.m` file the path gives `objc` or `matlab`, whichever of the two
-/// `text_start` looks like, `objc` when unsure, if that one is loaded), else
-/// the shebang or other first-line marker in `text_start`, else XML or JSON by
-/// how the text starts. A path with an extension no language claims, or none,
-/// leaves it to the content, as no path does. A `.m` file whose start surely
-/// says a language that isn't loaded ([`m_file_missing_language`]) has none:
-/// it's plain until that one is installed. Pass the first few hundred bytes
-/// and the last kilobyte or so, from a line start, not the whole buffer.
+/// `text_start` looks like, `objc` when unsure, if that one is loaded; and
+/// for a `.pp` file the path gives `pascal` or `puppet`, whichever of the two
+/// it looks like, `pascal` when unsure, if that one is loaded, else none from
+/// the path, so Puppet takes one only on a Puppet signal), else the shebang
+/// or other first-line marker in `text_start`, else XML or JSON by how the
+/// text starts. A path with an extension no language claims, or none, leaves
+/// it to the content, as no path does. A `.m` or `.pp` file whose start
+/// surely says a language that isn't loaded ([`sniffed_missing_language`])
+/// has none: it's plain until that one is installed. Pass the first few
+/// hundred bytes and the last kilobyte or so, from a line start, not the
+/// whole buffer.
 pub fn detect_language(
     path: Option<&Path>,
     text_start: &str,
@@ -243,35 +249,81 @@ pub fn detect_language_associated(
     if let Some(language) = language_name_for_modeline(text_start, text_end).or(associated) {
         return Some(language);
     }
-    if path.is_some_and(|path| m_file_missing_language(path, text_start).is_some()) {
+    if path.is_some_and(|path| sniffed_missing_language(path, text_start).is_some()) {
         return None;
     }
     path.and_then(|path| {
-        language_name_for_path(path).map(|by_path| m_file_language(path, by_path, text_start))
+        language_name_for_path(path).and_then(|by_path| sniffed_language(path, by_path, text_start))
     })
     .or_else(|| language_name_for_shebang(text_start))
     .or_else(|| language_name_for_first_line(text_start))
     .or_else(|| language_name_by_content(text_start))
 }
 
-/// The languages that both claim `.m`, which a file's content tells apart;
-/// the first is taken when it can't.
-const M_FILE_LANGUAGES: [&str; 2] = ["objc", "matlab"];
+/// What a file's start says when its path's language is one of the two that
+/// share its extension.
+enum Unsure {
+    /// The first language, if loaded, else the path's.
+    FirstElsePath,
+    /// The first language, if loaded, else none from the path: detection
+    /// carries on to the shebang, first line and content. The second
+    /// language takes a file only on its own signal.
+    FirstElseNone,
+}
+
+/// An extension two languages claim, which a file's content tells apart.
+struct Sniffed {
+    /// Matched in any ASCII case.
+    extension: &'static str,
+    /// The two; the first is taken when the sniff is unsure, if loaded.
+    languages: [&'static str; 2],
+    /// One of `languages` from the text's start, or `None` when unsure.
+    sniff: fn(&str) -> Option<&'static str>,
+    unsure: Unsure,
+}
+
+/// The extensions a file's content decides between two languages for:
+/// `.m` between Objective-C and MATLAB, Objective-C when unsure (it wins the
+/// tie, user decision 11-26), and `.pp` between Pascal and Puppet, Pascal
+/// when unsure (user decision 12-01).
+const SNIFFED: [Sniffed; 2] = [
+    Sniffed {
+        extension: "m",
+        languages: ["objc", "matlab"],
+        sniff: language_name_for_m_file,
+        unsure: Unsure::FirstElsePath,
+    },
+    Sniffed {
+        extension: "pp",
+        languages: ["pascal", "puppet"],
+        sniff: language_name_for_pp_file,
+        unsure: Unsure::FirstElseNone,
+    },
+];
+
+/// Whether `language` is compiled in or registered.
+fn is_loaded(language: &str) -> bool {
+    language_names().any(|loaded| loaded == language)
+}
 
 /// The language for the file at `path`, which its path gives `by_path`: for a
-/// `.m` file (in any ASCII case) the path gives to Objective-C or MATLAB, the
-/// one of them [its start](language_name_for_m_file) says it is, or
-/// Objective-C when unsure (it wins the tie, user decision 11-26), if that
-/// one is compiled in or registered. Else `by_path`, as for a file a compound
-/// extension ending in `.m` (`special.m`) is claimed for: its owner keeps it.
-fn m_file_language(path: &Path, by_path: &'static str, text_start: &str) -> &'static str {
-    if !M_FILE_LANGUAGES.contains(&by_path) || !is_bare_m_file(path) {
-        return by_path;
+/// [sniffed](SNIFFED) file the path gives to one of its two languages, the
+/// one of them its start says it is, or the first when unsure, if that one is
+/// loaded; else `by_path`, or, for `.pp`, nothing. Else `by_path`, as for a
+/// file a compound extension ending in a sniffed one (`special.m`) is
+/// claimed for: its owner keeps it.
+fn sniffed_language(path: &Path, by_path: &'static str, text_start: &str) -> Option<&'static str> {
+    let Some(sniffed) = sniffed(path).filter(|sniffed| sniffed.languages.contains(&by_path)) else {
+        return Some(by_path);
+    };
+    let wanted = (sniffed.sniff)(text_start).unwrap_or(sniffed.languages[0]);
+    if is_loaded(wanted) {
+        return Some(wanted);
     }
-    let wanted = language_name_for_m_file(text_start).unwrap_or(M_FILE_LANGUAGES[0]);
-    language_names()
-        .find(|&loaded| loaded == wanted)
-        .unwrap_or(by_path)
+    match sniffed.unsure {
+        Unsure::FirstElsePath => Some(by_path),
+        Unsure::FirstElseNone => None,
+    }
 }
 
 /// The language a `.m` file's start surely says it is, `objc` or `matlab`
@@ -282,26 +334,63 @@ fn m_file_language(path: &Path, by_path: &'static str, text_start: &str) -> &'st
 /// None for a file whose extension isn't `m` (in any ASCII case), one a
 /// compound extension ending in `.m` is claimed for (`special.m`), one whose
 /// path a language other than those two claims, content that could be
-/// either, or a language that's loaded.
+/// either, or a language that's loaded. [`sniffed_missing_language`] is the
+/// same for `.pp` files too.
 pub fn m_file_missing_language(path: &Path, text_start: &str) -> Option<&'static str> {
-    if !is_bare_m_file(path) {
-        return None;
-    }
-    if language_name_for_path(path).is_some_and(|by_path| !M_FILE_LANGUAGES.contains(&by_path)) {
-        return None;
-    }
-    let wanted = language_name_for_m_file(text_start)?;
-    (!language_names().any(|loaded| loaded == wanted)).then_some(wanted)
+    let sniffed = sniffed(path).filter(|sniffed| sniffed.extension == "m")?;
+    missing_language(sniffed, path, text_start)
 }
 
-/// Whether `path` has the extension `m`, in any ASCII case, and no compound
-/// extension ending in it is claimed for it.
-fn is_bare_m_file(path: &Path) -> bool {
-    let is_m = path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("m"));
-    let file_name = path.file_name().and_then(|name| name.to_str());
-    is_m && file_name.is_some_and(|name| crate::runtime::compound_owners(name).is_empty())
+/// The language a [sniffed](is_sniffed_path) file's start surely says it is
+/// when that one isn't loaded: for `.m`, as [`m_file_missing_language`]; for
+/// `.pp`, `puppet` or `pascal` by [its sniff](language_name_for_pp_file). It's
+/// the grammar to offer for the file, and why [`detect_language`] leaves it
+/// plain.
+///
+/// None for a file that isn't sniffed, one whose path a language other than
+/// the two claims, content that could be either, or a language that's
+/// loaded.
+pub fn sniffed_missing_language(path: &Path, text_start: &str) -> Option<&'static str> {
+    missing_language(sniffed(path)?, path, text_start)
+}
+
+fn missing_language(sniffed: &Sniffed, path: &Path, text_start: &str) -> Option<&'static str> {
+    if language_name_for_path(path).is_some_and(|by_path| !sniffed.languages.contains(&by_path)) {
+        return None;
+    }
+    let wanted = (sniffed.sniff)(text_start)?;
+    (!is_loaded(wanted)).then_some(wanted)
+}
+
+/// Whether a file at `path` has its language picked by its content: its
+/// extension, in any ASCII case, is `m` or `pp`, and no compound extension
+/// ending in it is claimed for it.
+pub fn is_sniffed_path(path: &Path) -> bool {
+    sniffed(path).is_some()
+}
+
+/// Whether a [sniffed](is_sniffed_path) file's content rules out `language`,
+/// though its extension is claimed for it: true for a `.pp` file when
+/// `language` is `puppet` and its start doesn't [say](language_name_for_pp_file)
+/// Puppet, as Puppet takes a `.pp` file only on a Puppet signal.
+pub fn sniff_refuses(path: &Path, language: &str, text_start: &str) -> bool {
+    sniffed(path).is_some_and(|sniffed| {
+        matches!(sniffed.unsure, Unsure::FirstElseNone)
+            && language == sniffed.languages[1]
+            && (sniffed.sniff)(text_start) != Some(sniffed.languages[1])
+    })
+}
+
+/// The [`SNIFFED`] entry for `path`'s extension, in any ASCII case, unless a
+/// compound extension ending in it is claimed for the file.
+fn sniffed(path: &Path) -> Option<&'static Sniffed> {
+    let extension = path.extension()?;
+    let sniffed =
+        (SNIFFED.iter()).find(|sniffed| extension.eq_ignore_ascii_case(sniffed.extension))?;
+    let file_name = path.file_name()?.to_str()?;
+    crate::runtime::compound_owners(file_name)
+        .is_empty()
+        .then_some(sniffed)
 }
 
 /// What an `env` option takes after it.

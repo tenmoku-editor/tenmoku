@@ -1,0 +1,220 @@
+; From tree-sitter-puppet at 15f192929b7d317f5914de2b4accd37b349182a6,
+; https://github.com/tree-sitter-grammars/tree-sitter-puppet, path
+; queries/highlights.scm, license MIT. Later patterns win, as upstream's
+; order assumes. Changes: captures renamed to this app's highlight names
+; (@include, @conditional, @parameter, @method, @float, @namespace,
+; @string.regex), namespaced functions and defined types coloured as
+; functions rather than methods, `#lua-match?` rewritten as `#match?`;
+; "require" and its class coloured as "include" and its class are; a call's
+; namespaced callee matched as its first child only, so a class name passed
+; to `contain(...)` isn't coloured as a call; an iterator's method and
+; its block's parameters coloured as a call's and a lambda's are, and a
+; selector's `default` case as the `default` keyword is elsewhere; dropped:
+; `@spell` and `(ERROR) @error`, which have no colour here.
+
+; Variables
+
+(identifier) @variable
+
+; Includes
+
+[
+  "include"
+  "require"
+] @keyword.import
+
+(include_statement (identifier) @type)
+
+(include_statement (class_identifier (identifier) @type . ))
+
+(require_statement (identifier) @type)
+
+(require_statement (class_identifier (identifier) @type . ))
+
+; Keywords
+
+[
+  "class"
+  "inherits"
+  "node"
+  "type"
+  "tag"
+] @keyword
+
+[
+  "define"
+  "function"
+] @keyword.function
+
+[
+  "if"
+  "elsif"
+  "else"
+  "unless"
+  "case"
+] @keyword.conditional
+
+(default_case "default" @keyword.conditional)
+
+; Properties
+
+(attribute name: (identifier) @property)
+(attribute name: (variable (identifier) @property))
+
+; Parameters
+
+(lambda (variable (identifier) @variable.parameter))
+
+(parameter (variable (identifier) @variable.parameter))
+
+(function_call (identifier) @variable.parameter)
+
+(iterator_statement (variable (identifier) @variable.parameter))
+
+; Functions
+
+(function_declaration
+  "function" . (identifier) @function)
+
+(function_call
+  (identifier) @function.call "(")
+
+(function_call
+  (field_expression "." (identifier) @function.method.call) "(")
+
+(iterator_statement
+  iterator: (field_expression "." (identifier) @function.method.call))
+
+(defined_resource_type
+  "define" . (identifier) @function)
+
+; Namespaced functions and defined types
+
+(function_declaration
+  "function" . (class_identifier (identifier) @function . ))
+
+(function_call
+  . (class_identifier (identifier) @function.call . ))
+
+(defined_resource_type
+  "define" . (class_identifier (identifier) @function . ))
+
+; Types
+
+(type) @type
+
+(builtin_type) @type.builtin
+
+(class_definition
+  (identifier) @type)
+(class_definition
+  (class_identifier (identifier) @type . ))
+
+(class_inherits (identifier) @type)
+(class_inherits (class_identifier (identifier) @type . ))
+
+(resource_declaration
+  (identifier) @type)
+(resource_declaration
+  (class_identifier (identifier) @type . ))
+
+(node_definition (node_name (identifier) @type))
+
+((identifier) @type
+  (#match? @type "^[A-Z]"))
+
+((identifier) @type.builtin
+  (#any-of? @type.builtin "Boolean" "Integer" "Float" "String" "Array" "Hash" "Regexp" "Variant" "Data" "Undef" "Default" "File"))
+
+; Namespaces
+
+(class_identifier . (identifier) @module)
+
+; Operators
+
+[
+  "or"
+  "and"
+  "in"
+] @keyword.operator
+
+[
+  "="
+  "+="
+  "->"
+  "~>"
+  "<<|"
+  "<|"
+  "|>"
+  "|>>"
+  "?"
+  ">"
+  ">="
+  "<="
+  "<"
+  "=="
+  "!="
+  "<<"
+  ">>"
+  "+"
+  "-"
+  "*"
+  "/"
+  "%"
+  "=~"
+  "!~"
+] @operator
+
+; Punctuation
+
+[
+  "|"
+  "."
+  ","
+  ";"
+  ":"
+  "::"
+  "=>"
+] @punctuation.delimiter
+
+[ "{" "}" ] @punctuation.bracket
+
+[ "[" "]" ] @punctuation.bracket
+
+[ "(" ")" ] @punctuation.bracket
+
+(interpolation [ "${" "}" ] @punctuation.special)
+
+[
+  "$"
+  "@"
+  "@@"
+] @punctuation.special
+
+; Literals
+
+(number) @number
+
+(float) @number.float
+
+(string) @string
+
+(escape_sequence) @string.escape
+
+(regex) @string.regexp
+
+(boolean) @constant.builtin
+
+[
+  (undef)
+  (default)
+] @variable.builtin
+
+(selector
+  (attribute
+    name: (identifier) @variable.builtin
+    (#eq? @variable.builtin "default")))
+
+; Comments
+
+(comment) @comment

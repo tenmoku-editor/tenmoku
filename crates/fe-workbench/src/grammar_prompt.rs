@@ -430,10 +430,13 @@ fn overridden(view: &EditorView, path: &Path, start: &str, cx: &App) -> bool {
 /// `first_line`. What the app knows of the language decides; what's been
 /// answered is [`ask`]'s to check.
 ///
-/// A `.m` file whose start `text_start` says Objective-C or MATLAB while
-/// that one isn't loaded ([`fe_syntax::m_file_missing_language`]) is offered
-/// that one if it's released and not installed, whichever language has `.m`
-/// already. Otherwise:
+/// A `.m` or `.pp` file whose start `text_start` says one of the two
+/// languages that share its extension while that one isn't loaded
+/// ([`fe_syntax::sniffed_missing_language`]) is offered that one if it's
+/// released and not installed, whichever language has the extension
+/// already. An entry the file's content rules out
+/// ([`fe_syntax::sniff_refuses`]: Puppet for a `.pp` file that doesn't look
+/// like Puppet) is never offered. Otherwise:
 ///
 /// With [`GrammarOffers::detect`], it says which language. Without it, the
 /// catalog's own claims do, as fe-syntax would once the language is there: a
@@ -454,8 +457,12 @@ fn offer_for<'a>(
     text_start: &str,
     offers: &'a GrammarOffers,
 ) -> Option<&'a GrammarOffer> {
-    let released = || (offers.catalog.iter()).filter(|offer| !offer.sha256.is_empty());
-    let said = fe_syntax::m_file_missing_language(path, text_start)
+    let released = || {
+        (offers.catalog.iter())
+            .filter(|offer| !offer.sha256.is_empty())
+            .filter(|offer| !fe_syntax::sniff_refuses(path, &offer.language, text_start))
+    };
+    let said = fe_syntax::sniffed_missing_language(path, text_start)
         .and_then(|language| released().find(|offer| offer.language == language))
         .filter(|offer| !(offers.installed)(&offer.language));
     if said.is_some() {
@@ -992,25 +999,23 @@ fn rehighlight(language: &str, cx: &mut App) {
 }
 
 /// Detects `editor`'s language if it has a path saying it's `language`, or a
-/// path saying nothing and a first line whose `#!` says so, or a `.m` path
-/// and a start that says so, whichever language the path alone would give.
+/// path saying nothing and a first line whose `#!` says so, or a `.m` or
+/// `.pp` path ([`fe_syntax::is_sniffed_path`]) and a start that says so,
+/// whichever language the path alone would give.
 fn rehighlight_editor(editor: &Entity<EditorView>, language: &str, cx: &mut App) {
     let view = editor.read(cx);
     let already = view.syntax().map(|syntax| syntax.language().name()) == Some(language);
     let is_language = |path: &Path| {
         // Loaded now, the sniff picks it.
-        let says_m_file =
+        let says_sniffed =
             || fe_syntax::detect_language_name(Some(path), &text_start(view)) == Some(language);
-        let is_m = path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("m"));
         let by_path = match fe_syntax::language_name_for_path(path) {
             Some(name) => name == language,
             None => (first_line(view).as_deref())
                 .and_then(fe_syntax::language_name_for_shebang)
                 .is_some_and(|name| name == language),
         };
-        by_path || (is_m && says_m_file())
+        by_path || (fe_syntax::is_sniffed_path(path) && says_sniffed())
     };
     if already || view.is_language_chosen() || !view.language_path().is_some_and(is_language) {
         return;

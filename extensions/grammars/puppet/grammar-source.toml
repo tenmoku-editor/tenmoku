@@ -1,0 +1,11 @@
+# Where this extension's WebAssembly grammar comes from: a commit of the
+# grammar's repository, whose tree has the generated parser.c, which
+# scripts/build-grammar-wasm.sh fetches and compiles.
+git = "https://github.com/tree-sitter-grammars/tree-sitter-puppet"
+# The full 40-hex commit: master's head, 2024-12-22 (version 1.3.0).
+rev = "15f192929b7d317f5914de2b4accd37b349182a6"
+# The directory holding parser.c (the grammar has no scanner).
+src = "src"
+# The export tree_sitter_<grammar>, which fixes the file name
+# tree-sitter-<grammar>.wasm (with - for _).
+grammar = "puppet"
