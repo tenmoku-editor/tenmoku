@@ -25,7 +25,7 @@ use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::MutexGuard,
     time::{Duration, Instant},
 };
 
@@ -40,22 +40,16 @@ use fe_registry::grammars::{Index, SCHEMA};
 use fe_registry::plugins::{PluginEntry, verified_install};
 use fe_registry::signing::{generate_key, sig_path, sign_index};
 use fe_workbench::{
-    GRANTS_FILE, Launch, ListedArchive, PluginPanel, PluginState, Workbench,
-    install_listed_archive, plugin_kind, plugin_states, set_plugin_dirs, set_plugin_extensions,
+    Launch, ListedArchive, PluginPanel, PluginState, Workbench, install_listed_archive,
+    plugin_states,
 };
 use gpui::{
     Action as _, AnyWindowHandle, AppContext as _, Entity, Focusable as _, KeyDownEvent,
     KeyUpEvent, Keystroke, TestAppContext,
 };
-use kiln::core::{
-    ApiVersion,
-    extension::{ExtensionApi, ExtensionSet, load_manifest},
-};
-use kiln_platform::config::{self as platform_config, ConfigService};
-use kiln_plugin::{
-    grants::GrantStore,
-    manifest::{ExtensionOrigin, PluginManifest},
-};
+use kiln::core::extension::load_manifest;
+use kiln_platform::config as platform_config;
+use kiln_plugin::manifest::{ExtensionOrigin, PluginManifest};
 use kiln_shell::DockView as _;
 
 /// The plugin's extension id.
@@ -74,36 +68,18 @@ const GRAVITY: Duration = Duration::from_millis(500);
 const COLS: usize = 10;
 const ROWS: usize = 20;
 
-static SERIAL: Mutex<()> = Mutex::new(());
+mod support;
 
-/// Runs the rest of a test with no other of this binary's running, and the
-/// state directory `state`.
-fn serially(state: &Path) -> MutexGuard<'static, ()> {
-    let guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-    // SAFETY: every test takes the lock before it starts gpui.
-    unsafe { std::env::set_var("TENMOKU_STATE_DIR", state) };
-    for var in ["TENMOKU_CONFIG_DIR", "XDG_CONFIG_HOME"] {
-        // SAFETY: as above.
-        unsafe { std::env::remove_var(var) };
-    }
-    guard
-}
+/// The plugin's folder under `extensions/plugins`.
+const FOLDER: &str = "blocks";
 
-/// The plugin's directory in the checkout, read when the test runs.
-fn plugin_dir() -> PathBuf {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("run by cargo");
-    Path::new(&manifest).join("../../extensions/plugins/blocks")
-}
-
-/// The extension API this app checks manifests against.
-fn api() -> ExtensionApi {
-    ExtensionApi {
-        app: fe_config::paths::app_id().short,
-        version: ApiVersion { major: 1, minor: 1 },
-        reserved: Vec::new(),
-        kinds: vec![plugin_kind()],
-        allowed_licenses: None,
-        only_kinds: None,
+/// The plugin under test; an install from the registry unpacks its files.
+fn plugin() -> support::Plugin<'static> {
+    support::Plugin {
+        id: ID,
+        folder: FOLDER,
+        files: &[],
+        grants: asked(),
     }
 }
 
@@ -122,7 +98,7 @@ fn asked() -> Grants {
 /// component and its LICENSE and README, sorted, with no times or owners.
 /// The bytes and how many entries it holds.
 fn archive() -> (Vec<u8>, usize) {
-    let dir = plugin_dir();
+    let dir = support::plugin_dir(FOLDER);
     let names = ["LICENSE", "README.md", "blocks.wasm", "extension.toml"];
     let mut tar = tar::Builder::new(Vec::new());
     for name in names {
@@ -234,50 +210,18 @@ struct App {
 
 /// The app in a window of its own, active, with nothing installed.
 fn app(cx: &mut TestAppContext) -> App {
-    // Plugins run on threads of their own.
-    cx.executor().allow_parking();
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    let cache = dir.path().join("cache");
-    let extensions = dir.path().join("extensions");
-    fs::create_dir_all(&extensions).unwrap();
-    let serial = serially(&state);
-    let user = dir.path().join("settings.toml");
-    fs::write(&user, "[extensions]\nplugins_preview = true\n").unwrap();
-    let (sender, batches) = platform_config::batch_channel();
-    let store = fe_config::SettingsStore::load(Some(user), None);
-    let service = cx.update(|cx| {
-        fe_gpui::init(cx);
-        fe_workbench::init(cx);
-        let service = ConfigService::new()
-            .settings(store.into_inner())
-            .start_with(batches, cx);
-        set_plugin_dirs(cx, state.clone(), cache);
-        service
-    });
-    cx.run_until_parked();
-    let launch = Launch {
-        root: None,
-        file: None,
-    };
-    let (workbench, vcx) = cx.add_window_view(move |window, cx| {
-        let theme = EditorTheme::default_dark(cx);
-        Workbench::new(launch, theme, EditorSettings::default(), window, cx)
-    });
-    vcx.update(|window, cx| {
-        window.activate_window();
-        window.focus(&workbench.focus_handle(cx), cx);
-    });
+    let env = support::env(cx, &support::Layout::default(), |_| {}, |_| {});
+    let (workbench, _) = support::window(cx, None);
     let window = cx.windows()[0];
     let app = App {
         window,
         workbench,
-        state,
-        extensions,
-        _service: service,
-        _sender: sender,
-        _serial: serial,
-        dir,
+        state: env.state,
+        extensions: env.extensions,
+        _service: env.service,
+        _sender: env.sender,
+        _serial: env.serial,
+        dir: env.dir,
     };
     draw(cx, &app);
     app
@@ -289,20 +233,15 @@ impl App {
     /// host; waits for it to run.
     fn install(&self, cx: &mut TestAppContext) {
         install_from_registry(self.dir.path(), &self.extensions);
-        GrantStore::new(self.state.join(GRANTS_FILE))
-            .grant(ID, (0, 1, 0), &asked(), &[], false)
-            .unwrap();
+        let plugin = plugin();
+        plugin.grant(&self.state);
         self.discover(cx);
-        until(cx, "the plugin to run", |cx| {
-            state(cx) == Some(PluginState::Running)
-        });
+        plugin.until_running(cx, Duration::from_secs(30));
     }
 
     /// Hands the host the extensions installed now.
     fn discover(&self, cx: &mut TestAppContext) {
-        let set = ExtensionSet::discover(&self.extensions, &api());
-        cx.update(|cx| set_plugin_extensions(cx, &set));
-        cx.run_until_parked();
+        plugin().load(cx, &self.extensions);
     }
 
     /// Clicks the panel's rail button: it shows, or hides if shown.
@@ -427,28 +366,12 @@ fn draw(cx: &mut TestAppContext, app: &App) {
 
 /// Where the plugin stands, if the host has found it.
 fn state(cx: &mut TestAppContext) -> Option<PluginState> {
-    cx.update(|cx| {
-        (plugin_states(cx).into_iter())
-            .find(|info| info.id == ID)
-            .map(|info| info.state)
-    })
+    support::plugin_state(cx, ID)
 }
 
 /// Runs until `done`: plugins load and take events on their own threads.
-fn until(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        cx.run_until_parked();
-        if done(cx) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {what}: {:#?}",
-            cx.update(|cx| plugin_states(cx))
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+fn until(cx: &mut TestAppContext, what: &str, done: impl FnMut(&mut TestAppContext) -> bool) {
+    support::until(cx, Duration::from_secs(30), what, done);
 }
 
 /// The panel's view now: the plugin's latest the host has taken, once it
@@ -576,8 +499,8 @@ fn assert_valid(view: &View) {
 
 #[test]
 fn the_manifest_asks_for_panels_realtime_and_commands_only() {
-    let dir = plugin_dir();
-    let (manifest, diagnostics) = load_manifest(&dir, &api());
+    let dir = support::plugin_dir(FOLDER);
+    let (manifest, diagnostics) = load_manifest(&dir, &support::api());
     assert_eq!(diagnostics, [], "the manifest has problems");
     let manifest = manifest.unwrap();
     assert_eq!(manifest.id, ID);

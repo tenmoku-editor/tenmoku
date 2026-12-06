@@ -16,31 +16,23 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::MutexGuard,
     time::{Duration, Instant},
 };
 
 use fe_buffer::Origin;
 use fe_command::capability::{Capability, Grants};
-use fe_gpui::{EditorSettings, EditorTheme};
 use fe_plugin::HostState;
 use fe_plugin::fastedit::editor::panels::{Host as _, Node, NodeKind, Tone, View};
 use fe_plugin::panels::{MIN_UPDATE_INTERVAL, PanelViews, State};
-use fe_workbench::{
-    GRANTS_FILE, Launch, PluginPanel, PluginState, Workbench, plugin_kind, plugin_states,
-    set_plugin_dirs, set_plugin_extensions,
-};
+use fe_workbench::{PluginPanel, PluginState, Workbench, plugin_states};
 use gpui::{
     AnyWindowHandle, AppContext as _, Entity, Focusable as _, KeyDownEvent, KeyUpEvent, Keystroke,
     Modifiers, MouseButton, TestAppContext, VisualTestContext,
 };
-use kiln::core::{
-    ApiVersion,
-    extension::{ExtensionApi, ExtensionSet, load_manifest},
-};
-use kiln_platform::config::{self as platform_config, ConfigService};
+use kiln::core::extension::load_manifest;
+use kiln_platform::config as platform_config;
 use kiln_plugin::{
-    grants::GrantStore,
     jobs::CANCEL_GRACE,
     manifest::{ExtensionOrigin, PluginManifest},
 };
@@ -55,35 +47,18 @@ const DOCK_ID: &str = "tenmoku.todos.todos";
 /// The plugin's files, as installed.
 const FILES: [&str; 3] = ["extension.toml", "todos.wasm", "settings.schema.json"];
 
-static SERIAL: Mutex<()> = Mutex::new(());
+mod support;
 
-/// Runs the rest of a test with no other of this binary's running, and the
-/// state and config directories `state` and `config`.
-fn serially(state: &Path, config: &Path) -> MutexGuard<'static, ()> {
-    let guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-    // SAFETY: every test takes the lock before it starts gpui.
-    unsafe {
-        std::env::set_var("TENMOKU_STATE_DIR", state);
-        std::env::set_var("TENMOKU_CONFIG_DIR", config);
-    }
-    guard
-}
+/// The plugin's folder under `extensions/plugins`.
+const FOLDER: &str = "todos";
 
-/// The plugin's directory in the checkout, read when the test runs.
-fn plugin_dir() -> PathBuf {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("run by cargo");
-    Path::new(&manifest).join("../../extensions/plugins/todos")
-}
-
-/// The extension API this app checks manifests against.
-fn api() -> ExtensionApi {
-    ExtensionApi {
-        app: fe_config::paths::app_id().short,
-        version: ApiVersion { major: 1, minor: 1 },
-        reserved: Vec::new(),
-        kinds: vec![plugin_kind()],
-        allowed_licenses: None,
-        only_kinds: None,
+/// The plugin under test.
+fn plugin() -> support::Plugin<'static> {
+    support::Plugin {
+        id: ID,
+        folder: FOLDER,
+        files: &FILES,
+        grants: asked(),
     }
 }
 
@@ -109,78 +84,37 @@ struct App {
     _dir: tempfile::TempDir,
 }
 
-/// The settings every run of the app has: plugins on, the plugin's calls
-/// under the host's real deadline.
-const PREVIEW: &str = "[extensions]\nplugins_preview = true\n";
+use support::PREVIEW;
 
 /// The app on a project `fixture` fills, the user's settings for the plugin
 /// being `settings`.
 fn app(cx: &mut TestAppContext, settings: &str, fixture: impl FnOnce(&Path)) -> App {
-    // Plugins run on threads of their own.
-    cx.executor().allow_parking();
-    let dir = tempfile::tempdir().unwrap();
-    let base = dunce::canonicalize(dir.path()).unwrap();
-    let [state, cache, config, extensions, root] =
-        ["state", "cache", "config", "extensions", "project"].map(|name| base.join(name));
-    for dir in [&config, &extensions, &root] {
-        fs::create_dir_all(dir).unwrap();
-    }
-    fixture(&root);
-    let serial = serially(&state, &config);
-    let user = config.join("settings.toml");
-    fs::write(&user, format!("{PREVIEW}{settings}")).unwrap();
-    let (sender, batches) = platform_config::batch_channel();
-    let store = fe_config::SettingsStore::load(Some(user.clone()), None);
-    let service = cx.update(|cx| {
-        fe_gpui::init(cx);
-        fe_workbench::init(cx);
-        let service = ConfigService::new()
-            .settings(store.into_inner())
-            .start_with(batches, cx);
-        set_plugin_dirs(cx, state.clone(), cache);
-        service
-    });
-    cx.run_until_parked();
-    let launch = Launch {
-        root: Some(root.clone()),
-        file: None,
+    let layout = support::Layout {
+        settings,
+        root: Some("project"),
+        config: true,
+        canonical: true,
+        ..Default::default()
     };
-    let (workbench, vcx) = cx.add_window_view(move |window, cx| {
-        let theme = EditorTheme::default_dark(cx);
-        Workbench::new(launch, theme, EditorSettings::default(), window, cx)
-    });
-    vcx.update(|window, cx| {
-        window.activate_window();
-        window.focus(&workbench.focus_handle(cx), cx);
-        workbench.update(cx, |workbench, cx| workbench.set_root_trust(true, cx));
-    });
+    let env = support::env(cx, &layout, fixture, |_| {});
+    let root = env.root.clone().expect("a project");
+    let (workbench, vcx) = support::window(cx, Some(root.clone()));
+    vcx.update(|_, cx| workbench.update(cx, |workbench, cx| workbench.set_root_trust(true, cx)));
     let window = cx.windows()[0];
     let app = App {
         window,
         workbench,
         root,
-        settings: user,
-        extensions,
-        _service: service,
-        sender,
-        _serial: serial,
-        _dir: dir,
+        settings: env.settings,
+        extensions: env.extensions,
+        _service: env.service,
+        sender: env.sender,
+        _serial: env.serial,
+        _dir: env.dir,
     };
     draw(cx, &app);
     // Installed, and granted what it asks for, as on Allow.
-    let installed = app.extensions.join(ID);
-    fs::create_dir_all(&installed).unwrap();
-    for name in FILES {
-        fs::copy(plugin_dir().join(name), installed.join(name)).unwrap();
-    }
-    GrantStore::new(state.join(GRANTS_FILE))
-        .grant(ID, (0, 1, 0), &asked(), &[], false)
-        .unwrap();
-    let set = ExtensionSet::discover(&app.extensions, &api());
-    cx.update(|cx| set_plugin_extensions(cx, &set));
-    until(cx, "the plugin to run", |cx| {
-        state_of(cx) == Some(PluginState::Running)
-    });
+    plugin().install(cx, &env.state, &app.extensions, Duration::from_secs(60));
     app
 }
 
@@ -297,29 +231,13 @@ fn draw(cx: &mut TestAppContext, app: &App) {
 
 /// Where the plugin stands, if the host has found it.
 fn state_of(cx: &mut TestAppContext) -> Option<PluginState> {
-    cx.update(|cx| {
-        (plugin_states(cx).into_iter())
-            .find(|info| info.id == ID)
-            .map(|info| info.state)
-    })
+    support::plugin_state(cx, ID)
 }
 
 /// Runs until `done`: plugins load, take events and run jobs on their own
 /// threads.
-fn until(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        cx.run_until_parked();
-        if done(cx) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {what}: {:#?}",
-            cx.update(|cx| plugin_states(cx))
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+fn until(cx: &mut TestAppContext, what: &str, done: impl FnMut(&mut TestAppContext) -> bool) {
+    support::until(cx, Duration::from_secs(60), what, done);
 }
 
 /// Waits until the panel's view is one `wanted` takes, the panel's timer
@@ -461,8 +379,8 @@ fn project(root: &Path) {
 
 #[test]
 fn first_party_todos_asks_for_panels_jobs_and_reading_the_workspace_only() {
-    let dir = plugin_dir();
-    let (manifest, diagnostics) = load_manifest(&dir, &api());
+    let dir = support::plugin_dir(FOLDER);
+    let (manifest, diagnostics) = load_manifest(&dir, &support::api());
     assert_eq!(diagnostics, [], "the manifest has problems");
     let manifest = manifest.unwrap();
     assert_eq!(

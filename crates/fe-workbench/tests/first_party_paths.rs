@@ -19,21 +19,14 @@ use std::{
 
 use fe_command::capability::{Capability, FsScope, Grants};
 use fe_config::settings::LspSettings;
-use fe_gpui::{EditorSettings, EditorTheme, EditorView};
+use fe_gpui::EditorView;
 use fe_lsp::{LocalLauncher, LspManager, LspNavigation};
 use fe_nav::{NavRequest, NavigationProvider as _};
-use fe_workbench::{
-    GRANTS_FILE, Launch, PluginState, Workbench, plugin_kind, plugin_states, set_plugin_dirs,
-    set_plugin_extensions,
-};
-use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
-use kiln::core::{
-    ApiVersion,
-    extension::{ExtensionApi, ExtensionSet, load_manifest},
-};
-use kiln_platform::config::{self as platform_config, ConfigService};
+use fe_workbench::{Workbench, plugin_states};
+use gpui::{AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
+use kiln::core::extension::load_manifest;
+use kiln_platform::config as platform_config;
 use kiln_plugin::{
-    grants::GrantStore,
     manifest::{ExtensionOrigin, PluginManifest},
     paths::{Rules, to_guest, to_host_within},
 };
@@ -48,36 +41,18 @@ const FILES: [&str; 5] = [
     "settings.schema.json",
 ];
 
-static SERIAL: Mutex<()> = Mutex::new(());
+mod support;
 
-/// Runs the rest of a test with no other of this binary's running, and the state directory
-/// `state`.
-fn serially(state: &Path) -> MutexGuard<'static, ()> {
-    let guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-    // SAFETY: every test of the app takes the lock before it starts gpui.
-    unsafe { std::env::set_var("TENMOKU_STATE_DIR", state) };
-    for var in ["TENMOKU_CONFIG_DIR", "XDG_CONFIG_HOME"] {
-        // SAFETY: as above.
-        unsafe { std::env::remove_var(var) };
-    }
-    guard
-}
+/// The plugin's folder under `extensions/plugins`.
+const FOLDER: &str = "paths";
 
-/// The plugin's directory in the checkout, read when the test runs.
-fn plugin_dir() -> PathBuf {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("run by cargo");
-    Path::new(&manifest).join("../../extensions/plugins/paths")
-}
-
-/// The extension API this app checks manifests against.
-fn api() -> ExtensionApi {
-    ExtensionApi {
-        app: fe_config::paths::app_id().short,
-        version: ApiVersion { major: 1, minor: 1 },
-        reserved: Vec::new(),
-        kinds: vec![plugin_kind()],
-        allowed_licenses: None,
-        only_kinds: None,
+/// The plugin under test.
+fn plugin() -> support::Plugin<'static> {
+    support::Plugin {
+        id: ID,
+        folder: FOLDER,
+        files: &FILES,
+        grants: asked(),
     }
 }
 
@@ -115,78 +90,49 @@ struct App<'a> {
 }
 
 fn app<'a>(cx: &'a mut TestAppContext, files: &[(&str, &str)], open: &str) -> App<'a> {
-    // Plugins run on threads of their own.
-    cx.executor().allow_parking();
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
-    let [state, cache, extensions, root, outside] =
-        ["state", "cache", "extensions", "work", "outside"].map(|name| base.join(name));
-    for dir in [&extensions, &root, &outside] {
-        fs::create_dir_all(dir).unwrap();
-    }
-    for (path, contents) in files {
-        let path = root.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
-    }
-    let serial = serially(&state);
-    let user = base.join("settings.toml");
-    fs::write(&user, "[extensions]\nplugins_preview = true\n").unwrap();
-    let (sender, batches) = platform_config::batch_channel();
-    let store = fe_config::SettingsStore::load(Some(user), None);
-    let service = cx.update(|cx| {
-        fe_gpui::init(cx);
-        fe_workbench::init(cx);
-        let service = ConfigService::new()
-            .settings(store.into_inner())
-            .start_with(batches, cx);
-        set_plugin_dirs(cx, state.clone(), cache);
-        // No language server runs: the plugin's answers are the only ones.
-        fe_workbench::set_lsp_settings(cx, no_servers());
-        service
-    });
-    cx.run_until_parked();
-    let launch = Launch {
-        root: Some(root.clone()),
-        file: None,
+    let layout = support::Layout {
+        root: Some("work"),
+        outside: Some("outside"),
+        canonical: true,
+        ..Default::default()
     };
-    let (workbench, cx) = cx.add_window_view(move |window, cx| {
-        let theme = EditorTheme::default_dark(cx);
-        Workbench::new(launch, theme, EditorSettings::default(), window, cx)
+    let fixture = |root: &Path| {
+        for (path, contents) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+    };
+    // No language server runs: the plugin's answers are the only ones.
+    let env = support::env(cx, &layout, fixture, |cx| {
+        fe_workbench::set_lsp_settings(cx, no_servers())
     });
-    cx.update(|window, cx| {
-        window.activate_window();
-        window.focus(&workbench.focus_handle(cx), cx);
-    });
+    let root = env.root.clone().expect("a workspace");
+    let (workbench, cx) = support::window(cx, Some(root.clone()));
     let mut app = App {
         cx,
         workbench,
         root,
-        outside,
-        _service: service,
-        _sender: sender,
-        _serial: serial,
-        _dir: dir,
+        outside: env.outside.expect("a folder beside it"),
+        _service: env.service,
+        _sender: env.sender,
+        _serial: env.serial,
+        _dir: env.dir,
     };
     // A plugin with `fs.read:workspace` reaches trusted folders only.
     app.cx.update(|_, cx| {
         (app.workbench).update(cx, |workbench, cx| workbench.set_root_trust(true, cx));
     });
-    let installed = extensions.join(ID);
-    fs::create_dir_all(&installed).unwrap();
-    for name in FILES {
-        fs::copy(plugin_dir().join(name), installed.join(name)).unwrap();
-    }
-    GrantStore::new(state.join(GRANTS_FILE))
-        .grant(ID, (0, 1, 0), &asked(), &[], false)
-        .unwrap();
-    let set = ExtensionSet::discover(&extensions, &api());
-    app.cx.update(|_, cx| set_plugin_extensions(cx, &set));
-    app.until("the plugin to run", |app| {
-        app.cx.update(|_, cx| {
-            (plugin_states(cx).into_iter())
-                .any(|info| info.id == ID && info.state == PluginState::Running)
-        })
+    let plugin = plugin();
+    plugin.copy_files(&env.extensions);
+    plugin.grant(&env.state);
+    plugin.load(app.cx, &env.extensions);
+    // The plugin starts as the window draws and the clock moves on.
+    let window = app.cx.windows()[0];
+    plugin.until_running_each(app.cx, Duration::from_secs(30), |cx| {
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(50));
     });
     let pane = app
         .workbench
@@ -395,8 +341,8 @@ impl App<'_> {
 
 #[test]
 fn the_manifest_asks_to_read_and_offer_only() {
-    let dir = plugin_dir();
-    let (manifest, diagnostics) = load_manifest(&dir, &api());
+    let dir = support::plugin_dir(FOLDER);
+    let (manifest, diagnostics) = load_manifest(&dir, &support::api());
     assert_eq!(diagnostics, [], "the manifest has problems");
     let manifest = manifest.unwrap();
     assert_eq!(manifest.id, ID);
