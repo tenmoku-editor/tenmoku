@@ -81,3 +81,13 @@ def flag = true && !false
 def nothing = null
 List<String> words = ['x', 'y']
 Map<String, Integer> counts = [:]
+
+// Arithmetic, however spaced, and calls without parentheses
+def cube(int x) {
+    x *x
+    x * x
+    x **3
+    x - 1
+    println -x
+    println "cubed"
+}

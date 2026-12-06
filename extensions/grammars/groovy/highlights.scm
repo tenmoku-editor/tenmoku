@@ -277,19 +277,20 @@
     (map_item
       key: (identifier) @variable.parameter)))
 
-;; `x * x`, `x - 1` and `x + y` parse as a juxtaposed call with a unary
-;; argument; an operator followed by a space is the binary operator, so the
-;; callee is a variable then, not a function.
+;; `x * x`, `x *x`, `x - 1` and `x + y` parse as a juxtaposed call with a
+;; unary argument. `*` and `**` are binary however they're spaced; `-` and `+`
+;; are when a space follows, as `println -1` is a call. The callee is a
+;; variable then, not a function.
 (juxt_function_call
   function: (identifier) @function
   args: (argument_list) @_args
-  (#not-match? @_args "^[*+-]\\s"))
+  (#not-match? @_args "^([*]|[+-]\\s)"))
 
 (juxt_function_call
   function: (dotted_identifier
     (identifier) @function .)
   args: (argument_list) @_args
-  (#not-match? @_args "^[*+-]\\s"))
+  (#not-match? @_args "^([*]|[+-]\\s)"))
 
 (juxt_function_call
   (argument_list
