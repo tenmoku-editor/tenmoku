@@ -1077,7 +1077,9 @@ mod tests {
         // Each charge moved the store's deadline once, as it moved the runner's.
         let spent = state.program_runs.spent();
         assert_eq!(state.deadline, deadline.checked_add(spent));
-        assert!(state.deadline.unwrap() > returned);
+        // The invoke answered past the unmoved deadline, and still succeeded. Compared with
+        // the unmoved one: the moved deadline has only the call's 50 ms over `returned`.
+        assert!(returned > deadline);
         assert_eq!(state.program_runs.take_elsewhere(), Duration::ZERO);
     }
 
