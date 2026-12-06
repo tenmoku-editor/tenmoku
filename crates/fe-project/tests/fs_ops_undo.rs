@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use fe_host::FsHost as _;
 use fe_project::fs_ops::{self, testing};
 
 /// A temporary project, by its canonical path.
@@ -129,19 +130,76 @@ fn another_entry_in_its_place_in_the_trash_is_not_taken() {
     let at = trashed.location().unwrap().to_owned();
     fs::remove_file(&at).unwrap();
     fs::write(&at, "another\n").unwrap();
+    // Whatever inode it got: with a reused one, see below.
     #[cfg(unix)]
-    assert_ne!(
-        identity(&at),
-        trashed.id(),
-        "the replacement is another entry, whatever inode it got"
-    );
+    assert_ne!(identity(&at), trashed.id(), "another entry");
 
-    let result = fs_ops::restore(&root, &mut trashed);
+    assert_not_restored(&root, &mut trashed, "another\n");
+}
+
+/// Restoring `trashed` finds another entry in its place, holding
+/// `contents`, and leaves it there.
+fn assert_not_restored(root: &Path, trashed: &mut fs_ops::Trashed, contents: &str) {
+    let at = trashed.location().unwrap().to_owned();
+    let result = fs_ops::restore(root, trashed);
     assert!(result.is_err(), "restored over another entry: {result:?}");
-    let err = result.unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    assert!(!file.exists());
-    assert_eq!(fs::read_to_string(&at).unwrap(), "another\n");
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert!(!trashed.path().exists());
+    assert_eq!(trashed.location(), Some(at.as_path()), "not moved");
+    assert_eq!(fs::read_to_string(&at).unwrap(), contents);
+}
+
+/// Removes the file at `at` and makes files there until one has the inode
+/// `was` had, born at another time: `false` if the file system won't give
+/// that (it numbers inodes afresh, as tmpfs does, or keeps no birth time,
+/// or the inode went to another file first).
+#[cfg(target_os = "linux")]
+fn re_create_with_the_same_inode(at: &Path, was: fs_ops::EntryId) -> bool {
+    if was.born.is_none() {
+        return false;
+    }
+    fs::remove_file(at).unwrap();
+    // Birth times come from a coarse clock: let it tick.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    for n in 0..64 {
+        fs::write(at, "another\n").unwrap();
+        let now = identity(at);
+        if (now.dev, now.ino) == (was.dev, was.ino) {
+            return true;
+        }
+        // Kept, so the next one gets another inode.
+        fs::rename(at, at.with_file_name(format!("other-{n}"))).unwrap();
+    }
+    false
+}
+
+/// The case itself, where the file system makes it. The checks are covered
+/// without it by the tests that give a birth time of their own, here and in
+/// `fs_ops`.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_file_re_created_with_a_reused_inode_is_not_restored() {
+    let (_dir, root) = project();
+    // Another test may take the inode first: a few files get a try.
+    let reused = (0..10).find_map(|n| {
+        let file = root.join(format!("{n}.txt"));
+        fs::write(&file, "trashed\n").unwrap();
+        let trashed = trash_one(&root, &file);
+        let at = trashed.location().unwrap();
+        re_create_with_the_same_inode(at, trashed.id()).then_some(trashed)
+    });
+    let Some(mut trashed) = reused else {
+        eprintln!("skipped: no reused inode with a birth time under {root:?}");
+        return;
+    };
+    let at = trashed.location().unwrap().to_owned();
+    let (was, now) = (trashed.id(), identity(&at));
+    assert_eq!((now.dev, now.ino), (was.dev, was.ino), "a reused inode");
+    assert!(now.born.is_some());
+    assert_ne!(now.born, was.born, "born at another time");
+
+    assert!(!trashed.in_trash().unwrap());
+    assert_not_restored(&root, &mut trashed, "another\n");
 }
 
 /// `trashed` as if its entry had been born at another time than it was, with
@@ -163,15 +221,8 @@ fn an_entry_with_the_same_inode_born_at_another_time_is_not_restored() {
     let file = root.join("a.txt");
     fs::write(&file, "trashed\n").unwrap();
     let trashed = trash_one(&root, &file);
-    let at = trashed.location().unwrap().to_owned();
     let mut other = born_at_another_time(&trashed);
-
-    let result = fs_ops::restore(&root, &mut other);
-    assert!(result.is_err(), "restored the wrong entry: {result:?}");
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
-    assert!(!file.exists());
-    assert_eq!(fs::read_to_string(&at).unwrap(), "trashed\n");
-    assert_eq!(other.location(), Some(at.as_path()), "not moved");
+    assert_not_restored(&root, &mut other, "trashed\n");
 }
 
 #[test]
@@ -186,6 +237,28 @@ fn an_entry_with_the_same_inode_born_at_another_time_is_not_in_the_trash() {
         !other.in_trash().unwrap(),
         "the entry there isn't the one recorded"
     );
+}
+
+/// What the project tree's Undo asks of its host, and the answers that
+/// have it report the entry missing and drop it from its step.
+#[test]
+fn a_host_says_an_entry_born_at_another_time_is_not_in_the_trash() {
+    let (_dir, root) = project();
+    let file = root.join("a.txt");
+    fs::write(&file, "trashed\n").unwrap();
+    let trashed = trash_one(&root, &file);
+    let at = trashed.location().unwrap().to_owned();
+    let mut record = fe_host::TrashRecord::from(born_at_another_time(&trashed));
+    let recorded = record.clone();
+    let host = fe_project::LocalTreeFs::new();
+
+    assert!(!host.in_trash(&record).unwrap(), "before the restore");
+    let err = host.restore(&root, &mut record).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert_eq!(record, recorded);
+    assert!(!host.in_trash(&record).unwrap(), "after it failed");
+    assert!(!file.exists());
+    assert_eq!(fs::read_to_string(&at).unwrap(), "trashed\n");
 }
 
 #[test]

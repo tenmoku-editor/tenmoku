@@ -611,7 +611,7 @@ pub fn restore(root: &Path, trashed: &mut Trashed) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     let (dir, name) = open_parent(&at)?;
     let gone = || io::Error::from(io::ErrorKind::NotFound);
-    if listing::entry_at(&dir, name)? != trashed.entry {
+    if restore_sees(&dir, name)? != trashed.entry {
         return Err(gone());
     }
     let root = Root::open(root)?;
@@ -635,7 +635,7 @@ pub fn restore(root: &Path, trashed: &mut Trashed) -> io::Result<PathBuf> {
             drop_private();
         }
     };
-    let checked = listing::entry_at(&private, name);
+    let checked = restore_sees(&private, name);
     if checked.as_ref().ok() != Some(&trashed.entry) {
         // Something else staged: it goes back where it was found. Unsure,
         // the entry stays staged, where the record says.
@@ -655,7 +655,7 @@ pub fn restore(root: &Path, trashed: &mut Trashed) -> io::Result<PathBuf> {
     // the one checked, or isn't known to be. Whatever is there is left
     // where it is, never moved back into the Trash, and the record follows
     // nothing any more: where the entry checked went isn't known.
-    let published = listing::entry_at(&target.parent, target.name);
+    let published = restore_sees(&target.parent, target.name);
     if published.as_ref().ok() != Some(&trashed.entry) {
         trashed.at = None;
         drop_private();
@@ -666,6 +666,14 @@ pub fn restore(root: &Path, trashed: &mut Trashed) -> io::Result<PathBuf> {
     }
     drop_private();
     Ok(target.path)
+}
+
+/// The entry `restore` finds at `name` in `dir`, at each of its checks.
+fn restore_sees(dir: &File, name: &OsStr) -> io::Result<EntryId> {
+    let entry = listing::entry_at(dir, name);
+    #[cfg(all(test, unix))]
+    let entry = entry.map(undo_race_tests::as_seen);
+    entry
 }
 
 /// Whether `err` says there's no entry there.
@@ -2573,9 +2581,36 @@ fn rename_exclusive(_: &File, _: &CStr, _: &File, _: &CStr) -> io::Result<()> {
 /// a folder the create's name names once it's looked for.
 #[cfg(all(test, unix))]
 mod undo_race_tests {
-    use std::{fs, io, path::PathBuf};
+    use std::{cell::Cell, fs, io, path::PathBuf};
 
-    use super::{Point, create_recorded, entry_identity, race_tests, restore, trash_recorded};
+    use super::{
+        EntryId, Point, create_recorded, entry_identity, race_tests, restore, trash_recorded,
+    };
+
+    thread_local! {
+        /// Whether the next check a restore of this thread makes finds an
+        /// entry born at another time than it was.
+        static BORN_ELSEWHEN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// `entry` as the restore check now being made is to find it: once
+    /// after [`born_elsewhen`], with the same device and inode but another
+    /// birth time, as a file re-created with a reused inode, on any file
+    /// system.
+    pub(super) fn as_seen(mut entry: EntryId) -> EntryId {
+        if BORN_ELSEWHEN.take() {
+            entry.born = Some(match entry.born {
+                Some((secs, nanos)) => (secs + 1, nanos),
+                None => (1, 0),
+            });
+        }
+        entry
+    }
+
+    /// Sets [`as_seen`] for this thread's next restore check.
+    fn born_elsewhen() {
+        BORN_ELSEWHEN.set(true);
+    }
 
     /// A temporary directory and its canonical path.
     fn temp() -> (tempfile::TempDir, PathBuf) {
@@ -2651,6 +2686,67 @@ mod undo_race_tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "another\n");
         assert!(!trashed.in_trash().unwrap());
         assert_eq!(fs::read_to_string(&aside).unwrap(), "trashed\n");
+    }
+
+    #[test]
+    fn an_entry_born_at_another_time_when_first_checked_is_not_staged() {
+        let (_dir, root) = temp();
+        let file = root.join("a.txt");
+        fs::write(&file, "trashed\n").unwrap();
+        let mut trashed = trash_recorded(&root, &[&file]).unwrap().pop().unwrap();
+        let at = trashed.location().unwrap().to_owned();
+        // Never reached: the first check comes before it.
+        race_tests::at(Point::Restoring, || panic!("went on to stage it"));
+        born_elsewhen();
+
+        let err = restore(&root, &mut trashed).unwrap_err();
+
+        assert!(!BORN_ELSEWHEN.get(), "checked");
+        assert!(!race_tests::reached());
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!file.exists());
+        assert_eq!(trashed.location(), Some(at.as_path()));
+        assert_eq!(fs::read_to_string(&at).unwrap(), "trashed\n");
+    }
+
+    #[test]
+    fn a_staged_entry_born_at_another_time_goes_back_to_the_trash() {
+        let (_dir, root) = temp();
+        let file = root.join("a.txt");
+        fs::write(&file, "trashed\n").unwrap();
+        let mut trashed = trash_recorded(&root, &[&file]).unwrap().pop().unwrap();
+        let at = trashed.location().unwrap().to_owned();
+        // After the first check: the next one is of the entry staged.
+        race_tests::at(Point::Restoring, born_elsewhen);
+
+        let err = restore(&root, &mut trashed).unwrap_err();
+
+        assert!(race_tests::reached());
+        assert!(!BORN_ELSEWHEN.get(), "checked");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!file.exists(), "nothing was put back");
+        assert_eq!(trashed.location(), Some(at.as_path()));
+        assert_eq!(fs::read_to_string(&at).unwrap(), "trashed\n");
+    }
+
+    #[test]
+    fn an_entry_published_born_at_another_time_is_not_reported_put_back() {
+        let (_dir, root) = temp();
+        let file = root.join("a.txt");
+        fs::write(&file, "trashed\n").unwrap();
+        let mut trashed = trash_recorded(&root, &[&file]).unwrap().pop().unwrap();
+        // After the staged check: the next one is of what landed.
+        race_tests::at(Point::Staged, born_elsewhen);
+
+        let err = restore(&root, &mut trashed).unwrap_err();
+
+        assert!(race_tests::reached());
+        assert!(!BORN_ELSEWHEN.get(), "checked");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        // Left where it landed, and the record follows nothing.
+        assert_eq!(fs::read_to_string(&file).unwrap(), "trashed\n");
+        assert_eq!(trashed.location(), None);
+        assert!(!trashed.in_trash().unwrap());
     }
 
     #[test]

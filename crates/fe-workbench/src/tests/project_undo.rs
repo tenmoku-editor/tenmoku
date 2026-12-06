@@ -6,21 +6,30 @@
 //! trash (`fe_project::fs_ops::testing`), never the user's.
 
 use std::{
-    fs,
+    ffi::OsStr,
+    fs, io,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_gpui::{EditorView, commands::RunCommand};
+use fe_host::{
+    DirEntry, DiskStamp, FsHost, HostSet, ListReply, ListRequest, Placed, Stat, TrashRecord,
+    WriteError, WriteExpect,
+};
 use fe_lsp::fake::{InitializeReply, Record, Reply, Script, Scripted};
 use fe_project::fs_ops::testing;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 
-use super::{lsp::Lsp, open_root, panel, rows};
-use crate::{ProjectPanel, Workbench};
+use super::{lsp::Lsp, open_with_hosts, panel, rows};
+use crate::{Launch, ProjectPanel, Workbench};
 
 /// Files at `paths` (relative, `/`-separated) holding their own path, a
 /// path ending in `/` a folder, under a temporary folder; and its
@@ -52,7 +61,24 @@ fn open<'a>(
     Entity<ProjectPanel>,
     &'a mut VisualTestContext,
 ) {
-    let (workbench, cx) = open_root(cx, root);
+    open_on(cx, root, crate::local_hosts())
+}
+
+/// [`open`], the workbench given `hosts`.
+fn open_on<'a>(
+    cx: &'a mut TestAppContext,
+    root: &Path,
+    hosts: HostSet,
+) -> (
+    Entity<Workbench>,
+    Entity<ProjectPanel>,
+    &'a mut VisualTestContext,
+) {
+    let launch = Launch {
+        root: Some(root.to_owned()),
+        file: None,
+    };
+    let (workbench, cx, _) = open_with_hosts(cx, launch, hosts);
     cx.update(|window, _| window.activate_window());
     let panel = panel(&workbench, cx);
     focus(&workbench, cx);
@@ -890,4 +916,153 @@ fn what_can_t_be_reached_or_has_no_folder_stays_to_undo(cx: &mut TestAppContext)
     fs::create_dir(&app).unwrap();
     press("cmd-z", cx);
     assert_eq!(fs::read_to_string(app.join("a.txt")).unwrap(), "app/a.txt");
+}
+
+/// When [`Reborn`] puts another birth time in the record of `a.txt`.
+#[derive(Clone, Copy, PartialEq)]
+enum Substituted {
+    /// As it's trashed: the panel's record is of an entry that isn't there.
+    Trashed,
+    /// As it's restored: another took its place once the panel had found
+    /// it in the Trash.
+    Restoring,
+}
+
+/// This machine's files, but the record of `a.txt` is given the same device
+/// and inode with another birth time, as when a file re-created with a
+/// reused inode is in its place in the Trash: on any file system.
+struct Reborn {
+    inner: Arc<dyn FsHost>,
+    when: Substituted,
+    /// How many restores of `a.txt` were asked for.
+    restores: Arc<AtomicUsize>,
+}
+
+/// Gives `record` another birth time, if it's `a.txt`'s.
+fn reborn(record: &mut TrashRecord) -> bool {
+    let it = record.path.file_name() == Some(OsStr::new("a.txt"));
+    if it {
+        let born = &mut record.id.born;
+        *born = Some(born.map_or((1, 0), |(secs, nanos)| (secs + 1, nanos)));
+    }
+    it
+}
+
+impl FsHost for Reborn {
+    fn read(&self, path: &Path) -> io::Result<(Vec<u8>, DiskStamp)> {
+        self.inner.read(path)
+    }
+
+    fn write_atomic(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        expect: WriteExpect,
+    ) -> Result<DiskStamp, WriteError> {
+        self.inner.write_atomic(path, bytes, expect)
+    }
+
+    fn stat(&self, path: &Path) -> io::Result<Option<Stat>> {
+        self.inner.stat(path)
+    }
+
+    fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        self.inner.list_dir(path)
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        self.inner.canonicalize(path)
+    }
+
+    fn list_tree(&self, request: &ListRequest) -> ListReply {
+        self.inner.list_tree(request)
+    }
+
+    fn exists(&self, root: &Path, path: &Path) -> io::Result<bool> {
+        self.inner.exists(root, path)
+    }
+
+    fn duplicate_recorded(&self, root: &Path, path: &Path) -> io::Result<Placed> {
+        self.inner.duplicate_recorded(root, path)
+    }
+
+    fn trash_recorded(&self, root: &Path, paths: &[PathBuf]) -> io::Result<Vec<TrashRecord>> {
+        let mut records = self.inner.trash_recorded(root, paths)?;
+        if self.when == Substituted::Trashed {
+            records.iter_mut().for_each(|record| {
+                reborn(record);
+            });
+        }
+        Ok(records)
+    }
+
+    fn restores_from_trash(&self) -> bool {
+        self.inner.restores_from_trash()
+    }
+
+    fn restore(&self, root: &Path, trashed: &mut TrashRecord) -> io::Result<PathBuf> {
+        if trashed.path.file_name() == Some(OsStr::new("a.txt")) {
+            self.restores.fetch_add(1, Ordering::SeqCst);
+            if self.when == Substituted::Restoring {
+                reborn(trashed);
+            }
+        }
+        self.inner.restore(root, trashed)
+    }
+
+    fn in_trash(&self, trashed: &TrashRecord) -> io::Result<bool> {
+        self.inner.in_trash(trashed)
+    }
+}
+
+/// Duplicates `kept.txt`, trashes `a.txt` with its record substituted
+/// `when`, and undoes: the trash can't be undone, so it's reported and
+/// dropped, the duplicate still there to undo next. `restores` of `a.txt`
+/// are asked for.
+fn undo_a_reborn_trash(when: Substituted, restores: usize, cx: &mut TestAppContext) {
+    let (_dir, root) = project(&["a.txt", "kept.txt"]);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut hosts = crate::local_hosts();
+    hosts.fs = Arc::new(Reborn {
+        inner: hosts.fs.clone(),
+        when,
+        restores: asked.clone(),
+    });
+    let (workbench, panel, cx) = open_on(cx, &root, hosts);
+    // An older step, which stays.
+    select(&panel, &root, "kept.txt", cx);
+    run("project_panel.duplicate", cx);
+    select(&panel, &root, "a.txt", cx);
+    run("project_panel.delete", cx);
+    cx.simulate_prompt_answer("Move to Trash");
+    cx.run_until_parked();
+    assert_eq!(depth(&panel, cx), (2, 0));
+
+    run("project_panel.undo", cx);
+
+    assert_eq!(asked.load(Ordering::SeqCst), restores);
+    assert_eq!(
+        toasts(&workbench, cx),
+        ["“a.txt” is no longer in the Trash."]
+    );
+    assert_eq!(depth(&panel, cx), (1, 0), "dropped, with nothing to redo");
+    assert!(!root.join("a.txt").exists());
+    assert!(root.join("kept copy.txt").is_file(), "the older step waits");
+
+    // The next undo is the older step's.
+    run("project_panel.undo", cx);
+    assert_eq!(asked.load(Ordering::SeqCst), restores, "not tried again");
+    assert!(!root.join("kept copy.txt").exists());
+    assert_eq!(depth(&panel, cx), (0, 1));
+}
+
+#[gpui::test]
+fn undoing_a_trash_recorded_born_at_another_time_drops_it(cx: &mut TestAppContext) {
+    // Not in the Trash as recorded: no restore is tried.
+    undo_a_reborn_trash(Substituted::Trashed, 0, cx);
+}
+
+#[gpui::test]
+fn a_restore_that_finds_an_entry_born_at_another_time_drops_the_undo(cx: &mut TestAppContext) {
+    undo_a_reborn_trash(Substituted::Restoring, 1, cx);
 }
