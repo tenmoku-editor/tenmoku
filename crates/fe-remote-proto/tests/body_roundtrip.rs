@@ -2,7 +2,7 @@
 //! the frame (D § 2.1, § 2.3).
 
 use fe_remote_proto::{
-    ControlOp, Created, Credit, DirEntry, DiskStamp, Entry, EntryId, EntryKind, FileKind,
+    Chunk, ControlOp, Created, Credit, DirEntry, DiskStamp, Entry, EntryId, EntryKind, FileKind,
     FileMatches, FsChange, FsData, FsOp, HEADER, Hello, IoError, IoKind, Kind, LineMatch, ListTree,
     ListingLost, Location, OpenTarget, Opened, PathBytes, PathFilter, Placed, Refused, Resume,
     SearchData, SearchFailure, SearchOp, SearchOptions, SearchQuery, SearchSummary, SessionToken,
@@ -113,7 +113,13 @@ fn hello() -> impl Strategy<Value = Hello> {
 fn welcome() -> impl Strategy<Value = Welcome> {
     let stream = prop_oneof![
         offset().prop_map(StreamResume::From),
-        (any::<u16>(), any::<u64>()).prop_map(|(chan, lost)| StreamResume::Gap { chan, lost }),
+        (any::<u16>(), any::<u64>(), any::<u64>()).prop_map(|(chan, recv_next, lost)| {
+            StreamResume::Gap {
+                chan,
+                recv_next,
+                lost,
+            }
+        }),
     ];
     (
         any::<u32>(),
@@ -435,8 +441,21 @@ proptest! {
     }
 
     #[test]
-    fn credit_round_trips(bytes in any::<u32>(), on in any::<u16>()) {
-        round_trip(Kind::Credit, on, &Credit { bytes });
+    fn credit_round_trips(
+        bytes in any::<u32>(),
+        recv_next in option::of(any::<u64>()),
+        on in any::<u16>(),
+    ) {
+        round_trip(Kind::Credit, on, &Credit { bytes, recv_next });
+    }
+
+    #[test]
+    fn a_stream_chunk_round_trips(
+        offset in any::<u64>(),
+        bytes in vec(any::<u8>(), 0..64),
+        on in chan::FIRST_DYNAMIC..,
+    ) {
+        round_trip(Kind::Data, on, &Chunk { offset, bytes });
     }
 
     #[test]

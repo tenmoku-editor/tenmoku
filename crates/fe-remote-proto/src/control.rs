@@ -1,5 +1,5 @@
 //! Channel 0's bodies, and the ones every channel shares: `End`'s status and
-//! `Credit` (§ 2.2, § 2.4, § 2.5).
+//! `Credit` (§ 2.2, § 2.4, § 2.5); and a resumable stream's `Chunk` (§ 7).
 
 use crate::PathBytes;
 use serde::{Deserialize, Serialize};
@@ -73,9 +73,42 @@ pub enum StreamResume {
     /// other's `recv_next`.
     From(StreamOffset),
     /// The server's buffer passed its cap while the link was down, so it
-    /// can't resend: `lost` bytes are gone, and the channel's overflow rule
-    /// applies.
-    Gap { chan: u16, lost: u64 },
+    /// can't resend from the client's `recv_next`: the `lost` bytes there
+    /// are gone, its resend starts `lost` bytes later, and the channel's
+    /// overflow rule applies. `recv_next` is the server's, as in `From`:
+    /// the client still resends to it.
+    Gap {
+        chan: u16,
+        recv_next: u64,
+        lost: u64,
+    },
+}
+
+impl StreamResume {
+    pub fn chan(&self) -> u16 {
+        match *self {
+            StreamResume::From(o) => o.chan,
+            StreamResume::Gap { chan, .. } => chan,
+        }
+    }
+
+    /// The byte the server expects next.
+    pub fn recv_next(&self) -> u64 {
+        match *self {
+            StreamResume::From(o) => o.recv_next,
+            StreamResume::Gap { recv_next, .. } => recv_next,
+        }
+    }
+}
+
+/// The `Data` body on a resumable stream channel (§ 7): `bytes` are the
+/// stream's from `offset` on. A receiver takes a chunk only whole, and only
+/// at the offset it expects next.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chunk {
+    pub offset: u64,
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
 }
 
 /// A `Request` body on channel 0: `Open` from the client, `OpenFiles` from
@@ -112,6 +145,10 @@ pub struct Opened {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credit {
     pub bytes: u32,
+    /// On a resumable stream channel, the receiver's `recv_next`: the
+    /// acknowledgement that lets the sender drop what it kept to resend
+    /// (§ 7). `None` on every other channel.
+    pub recv_next: Option<u64>,
 }
 
 /// The `End` body: how a request ended.

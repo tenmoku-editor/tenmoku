@@ -21,6 +21,7 @@ mod open;
 mod path;
 mod pty;
 pub mod relay;
+mod resume;
 mod search;
 #[cfg(feature = "test-support")]
 pub mod testing;
@@ -28,8 +29,8 @@ mod watch;
 pub mod window;
 
 pub use control::{
-    ControlOp, Credit, Hello, IoError, IoKind, Location, OpenTarget, Opened, Refused, Resume,
-    SessionToken, Status, StreamOffset, StreamResume, Welcome,
+    Chunk, ControlOp, Credit, Hello, IoError, IoKind, Location, OpenTarget, Opened, Refused,
+    Resume, SessionToken, Status, StreamOffset, StreamResume, Welcome,
 };
 pub use frame::{
     CHUNK, FrameError, HEADER, Header, Kind, MAX_BODY, SERVER_ORIGINATED, body, decode_all,
@@ -41,12 +42,14 @@ pub use fs::{
 };
 pub use link::Link;
 pub use mux::{
-    Accept, Config, Event, HandshakeError, Incoming, Lost, Mux, MuxError, StopSignal, Stream,
+    Accept, Config, Event, HandshakeError, Incoming, Lost, Mux, MuxError, ResumableStream,
+    ResumeHandle, StopSignal, Stream,
 };
 pub use open::{OPEN_BYTES, OPEN_FILES, OPEN_REQUESTS, OpenFile, OpenFiles, WINDOW_ENV};
 pub use path::PathBytes;
 pub use pty::{PTY_BYTES, PtyIn, PtyOpen, PtyOut, PtySize};
 pub use relay::{Relay, relay};
+pub use resume::StreamEvent;
 pub use search::{
     FILES_BATCH, FileMatches, LineMatch, PathFilter, SearchData, SearchFailure, SearchOp,
     SearchOptions, SearchQuery, SearchSummary,

@@ -1,10 +1,10 @@
 //! Fixtures for this crate's and other crates' tests (feature
-//! `test-support`): the injected-latency link, a peer that speaks raw
-//! frames, and a small service to run a mux against.
+//! `test-support`): the injected-latency link, which can also cut itself, a
+//! peer that speaks raw frames, and a small service to run a mux against.
 
 mod delayed;
 
-pub use delayed::{Latency, delayed};
+pub use delayed::{Cut, Direction, Latency, cut, delayed};
 
 use crate::{CHUNK, Event, Incoming};
 use crate::{

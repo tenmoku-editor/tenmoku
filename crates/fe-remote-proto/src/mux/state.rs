@@ -3,12 +3,16 @@
 //! fate. The reader, writer and timer threads and every handle go through
 //! [`Shared::lock`].
 
+use super::stream::{ChunkRef, Seat, SeatState};
 use super::{Event, Incoming, Lost, Mux, MuxError, Stream};
 use crate::clock::{Alarm, Clock};
 use crate::frame::{self, check_body};
 use crate::heartbeat::{Beat, Heartbeat};
+use crate::resume::{Arrival, StreamEvent, arrival};
 use crate::window::{RecvWindow, bulk_window};
-use crate::{Credit, Header, Kind, SERVER_ORIGINATED, Status, chan};
+use crate::{
+    Chunk, Credit, HEADER, Header, IoError, IoKind, Kind, SERVER_ORIGINATED, Status, chan,
+};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::process::Child;
@@ -215,6 +219,10 @@ pub(super) struct State {
     /// a fresh channel for the life of the link, so a late frame can't be
     /// taken for the next stream's.
     pub(super) spent: HashSet<u16>,
+    /// The resumable streams this link has carried (D § 7). A seat stays
+    /// here for the life of the link, though it may have moved on to
+    /// another: [`SeatState::on`] says whether it's still this link's.
+    pub(super) resumable: HashMap<u16, Arc<Seat>>,
     /// The routes whose holder is [`Holder::Unclaimed`], and what their
     /// inboxes hold ([`held`]).
     pub(super) unclaimed: usize,
@@ -371,6 +379,7 @@ impl Shared {
                 accept_bytes: 0,
                 accept_waker: None,
                 spent: HashSet::new(),
+                resumable: HashMap::new(),
                 unclaimed: 0,
                 unclaimed_bytes: 0,
                 next_id: 1,
@@ -481,19 +490,192 @@ impl Shared {
     }
 
     /// The consumer of `chan` took `n` bytes: returns credit when a grant
-    /// is due, or everything owed with `flush`.
-    pub(super) fn consumed(&self, st: &mut State, chan: u16, n: usize, flush: bool) {
-        if let Some(grant) = self.recv_window(st, chan).consume(n, flush) {
+    /// is due, or everything owed with `flush`. True if it sent a grant.
+    pub(super) fn consumed(&self, st: &mut State, chan: u16, n: usize, flush: bool) -> bool {
+        let grant = self.recv_window(st, chan).consume(n, flush);
+        if let Some(grant) = grant {
             self.credit_frame(st, chan, grant);
+        }
+        grant.is_some()
+    }
+
+    /// Grants `bytes` on `chan`. On a resumable stream the grant carries
+    /// its `recv_next`, the acknowledgement (§ 7), so the caller must not
+    /// hold the seat's lock.
+    pub(super) fn credit_frame(&self, st: &mut State, chan: u16, bytes: u32) {
+        let recv_next = st.resumable.get(&chan).map(|seat| {
+            let mut s = seat.lock();
+            s.acked = s.stream.recv_next;
+            s.stream.recv_next
+        });
+        // Urgent: a grant held behind this side's own bulk would stall the
+        // peer's stream for as long.
+        let frame = frame::encode(Kind::Credit, chan, 0, &Credit { bytes, recv_next })
+            .expect("a credit encodes");
+        self.urgent(st, frame);
+    }
+
+    /// Queues what resumable stream `chan` has ready on this link, as its
+    /// credit allows: the chunks it keeps that this link hasn't carried,
+    /// then its `End`, once it has ended and they've all gone. A stream
+    /// the peer cancelled sends only its `End`.
+    pub(super) fn pump(&self, st: &mut State, chan: u16, s: &mut SeatState) {
+        let stopped = s.stream.stopped;
+        let sending = &mut s.stream.sending;
+        while !stopped && let Some((offset, bytes)) = sending.unqueued() {
+            let end = offset + bytes.len() as u64;
+            let frame = frame::encode(Kind::Data, chan, 0, &ChunkRef { offset, bytes })
+                .expect("a kept chunk encodes");
+            let n = (frame.len() - HEADER) as u64;
+            let sc = self.send_chan(st, chan);
+            if sc.credit < n {
+                return;
+            }
+            sc.credit -= n;
+            sending.queued_through(end);
+            let out = Out {
+                kind: Kind::Data,
+                id: 0,
+                credit: n,
+                bytes: frame,
+            };
+            self.push(st, chan, out);
+        }
+        if (sending.caught_up() || stopped)
+            && !sending.end_queued
+            && let Some(status) = &sending.ended
+        {
+            let bytes = encode_end((chan, 0), status).expect("a stream's status encodes");
+            sending.end_queued = true;
+            self.end_frame(st, (chan, 0), bytes);
         }
     }
 
-    fn credit_frame(&self, st: &mut State, chan: u16, bytes: u32) {
-        // Urgent: a grant held behind this side's own bulk would stall the
-        // peer's stream for as long.
-        let frame =
-            frame::encode(Kind::Credit, chan, 0, &Credit { bytes }).expect("a credit encodes");
-        self.urgent(st, frame);
+    /// Routes a `Data`, `End` or `Cancel` on resumable stream `seat`'s
+    /// channel, come on this link: now (`arrived`), or before the stream
+    /// was claimed, when its credit was counted. An error fails the stream
+    /// and loses the link.
+    pub(super) fn on_resumable(
+        &self,
+        st: &mut State,
+        seat: &Seat,
+        h: &Header,
+        body: &[u8],
+        arrived: bool,
+    ) -> Result<(), Lost> {
+        let chan = h.chan;
+        if h.kind == Kind::Data && arrived && !self.recv_window(st, chan).arrive(h.body_len) {
+            return Err(protocol(format!(
+                "{} data bytes on channel {chan} past the credit granted",
+                h.body_len
+            )));
+        }
+        let mut s = seat.lock();
+        if !s.on(self) {
+            // It has moved on to another link: this one's credit goes back.
+            drop(s);
+            if h.kind == Kind::Data {
+                self.consumed(st, chan, h.body_len, false);
+            }
+            return Ok(());
+        }
+        // (credit to return, flush), once the seat's lock is released.
+        let mut credit = None;
+        match h.kind {
+            Kind::Data => {
+                let chunk: Chunk = match frame::body(h, body) {
+                    Ok(c) => c,
+                    Err(e) => return Err(self.fail(st, seat, s, e.to_string())),
+                };
+                let at = match arrival(s.stream.arrive_next, &chunk) {
+                    Ok(at) => at,
+                    Err(why) => return Err(self.fail(st, seat, s, why)),
+                };
+                match at {
+                    Arrival::Duplicate => credit = Some((h.body_len, false)),
+                    Arrival::Next if s.stream.closed_in => {
+                        return Err(self.fail(st, seat, s, "data after its End".into()));
+                    }
+                    Arrival::Next => {
+                        s.stream.arrive_next += chunk.bytes.len() as u64;
+                        if s.dropped {
+                            s.stream.recv_next = s.stream.arrive_next;
+                            credit = Some((h.body_len, false));
+                        } else {
+                            s.stream.deliver(StreamEvent::Data(chunk.bytes), h.body_len);
+                            s.wake(&seat.cv, &mut st.wakes);
+                        }
+                    }
+                }
+            }
+            Kind::End => {
+                let status: Status = match frame::body(h, body) {
+                    Ok(status) => status,
+                    Err(e) => return Err(self.fail(st, seat, s, e.to_string())),
+                };
+                // A second End is the first sent again on a new link, the
+                // first read already: it flushes this link's credit, so
+                // what came again before it is acknowledged.
+                if s.stream.closed_in {
+                    credit = Some((0, true));
+                } else {
+                    s.stream.closed_in = true;
+                    if s.dropped {
+                        credit = Some((0, true));
+                    } else {
+                        s.stream.deliver(StreamEvent::End(status), 0);
+                        s.wake(&seat.cv, &mut st.wakes);
+                    }
+                }
+            }
+            Kind::Cancel => {
+                s.stream.stopped = true;
+                drop(s);
+                self.purge(st, (chan, 0));
+                // An End already given waits no more for the resend it
+                // followed: it goes now.
+                let mut s = seat.lock();
+                if s.on(self) {
+                    self.pump(st, chan, &mut s);
+                }
+                return Ok(());
+            }
+            _ => unreachable!("only Data, End and Cancel come here"),
+        }
+        drop(s);
+        if let Some((n, flush)) = credit {
+            self.consumed(st, chan, n, flush);
+        }
+        Ok(())
+    }
+
+    /// Resumable stream `seat` broke the protocol: it ends with the error
+    /// and never resumes. The link is lost with it.
+    pub(super) fn fail(
+        &self,
+        st: &mut State,
+        seat: &Seat,
+        mut s: MutexGuard<'_, SeatState>,
+        why: String,
+    ) -> Lost {
+        let why = format!("stream channel {}: {why}", seat.chan);
+        if s.stream.failed.is_none() {
+            s.stream.failed = Some(why.clone());
+        }
+        // What came before stays to be read; the error is the End, unless
+        // the peer's own came first.
+        if !s.stream.closed_in {
+            s.stream.closed_in = true;
+            s.stream.deliver(
+                StreamEvent::End(Status::Error(IoError {
+                    kind: IoKind::InvalidData,
+                    message: why.clone(),
+                })),
+                0,
+            );
+            s.wake(&seat.cv, &mut st.wakes);
+        }
+        protocol(why)
     }
 
     pub(super) fn open_route(&self, st: &mut State, key: Key, kind: RouteKind, holder: Holder) {
@@ -568,6 +750,9 @@ impl Shared {
                 // let an unread stream grow without bound.
                 return Ok(());
             }
+            if let Some(seat) = st.resumable.get(&h.chan).cloned() {
+                return self.on_resumable(st, &seat, &h, &body, true);
+            }
             if !st.routes.contains_key(&key) {
                 if st.spent.contains(&h.chan) {
                     if h.kind == Kind::Cancel {
@@ -605,6 +790,17 @@ impl Shared {
             Kind::Credit => {
                 let c: Credit = frame::body(&h, &body).map_err(|e| protocol(e.to_string()))?;
                 self.add_credit(st, h.chan, u64::from(c.bytes));
+                if let Some(seat) = st.resumable.get(&h.chan).cloned() {
+                    let mut s = seat.lock();
+                    if s.on(self) {
+                        if let Some(ack) = c.recv_next
+                            && let Err(why) = s.stream.sending.ack(ack)
+                        {
+                            return Err(self.fail(st, &seat, s, why));
+                        }
+                        self.pump(st, h.chan, &mut s);
+                    }
+                }
             }
             Kind::Request => {
                 let theirs = match self.role {
@@ -673,7 +869,9 @@ impl Shared {
                     }
                     // Late (an upload to a reply that has ended), or nobody
                     // is listening: the credit goes back.
-                    _ => self.consumed(st, h.chan, n, false),
+                    _ => {
+                        self.consumed(st, h.chan, n, false);
+                    }
                 }
             }
             Kind::End => {
@@ -776,6 +974,13 @@ impl Shared {
             r.closed_in = true;
             r.stopped = true;
             r.wake(&mut st.wakes);
+        }
+        // Resumable streams wait for the next link, keeping what they hold.
+        for seat in std::mem::take(&mut st.resumable).into_values() {
+            let mut s = seat.lock();
+            if s.on(self) {
+                s.detach();
+            }
         }
         self.wake_all_senders(st);
         let unaccepted = std::mem::take(&mut st.accept);

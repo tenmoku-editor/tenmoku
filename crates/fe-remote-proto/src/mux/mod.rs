@@ -11,12 +11,13 @@
 mod state;
 mod stream;
 
-pub use stream::{StopSignal, Stream};
+pub use stream::{ResumableStream, ResumeHandle, StopSignal, Stream};
 
 use crate::clock::Clock;
 use crate::frame::{self, check_body};
 use crate::heartbeat::{HEARTBEAT, Heartbeat, MISSED_PONGS, Rtt};
 use crate::link::Link;
+use crate::resume::Overflow;
 use crate::window::{DeliveryRate, INITIAL_WINDOW, MIN_WINDOW};
 use crate::{
     BUILD, FrameError, HEADER, Header, Hello, Kind, Location, PROTOCOL, Refused, Resume,
@@ -132,6 +133,13 @@ pub enum MuxError {
     Taken(u16),
     #[error("channel {0} has carried a stream; each stream takes a fresh channel")]
     Spent(u16),
+    /// A resumable stream's buffer, while the link is down, can't take the
+    /// bytes without passing its cap (the client's side, § 7).
+    #[error("channel {chan} keeps {cap} bytes at most while the link is down")]
+    Overflow { chan: u16, cap: u64 },
+    /// A resumable stream can't be taken up on this link.
+    #[error("channel {chan} can't resume: {why}")]
+    Resume { chan: u16, why: String },
     #[error(transparent)]
     Frame(#[from] FrameError),
 }
@@ -288,6 +296,20 @@ fn server_handshake(
         &frame::encode(Kind::Welcome, chan::CONTROL, 0, &welcome)?,
     )?;
     Ok(hello)
+}
+
+/// Whether a stream may be made on `chan`: nothing holds it, or only what
+/// the peer sent before this side claimed it.
+fn claimable(st: &state::State, chan: u16) -> Result<(), MuxError> {
+    if st.resumable.contains_key(&chan) {
+        return Err(MuxError::Taken(chan));
+    }
+    match st.routes.get(&(chan, 0)) {
+        Some(r) if r.holder == Holder::Unclaimed => Ok(()),
+        Some(_) => Err(MuxError::Taken(chan)),
+        None if st.spent.contains(&chan) => Err(MuxError::Spent(chan)),
+        None => Ok(()),
+    }
 }
 
 /// Kills and reaps a child whose handshake failed.
@@ -493,6 +515,9 @@ impl Mux {
         let st = &mut *guard;
         self.shared.gone(st)?;
         let key = (chan, 0);
+        if st.resumable.contains_key(&chan) {
+            return Err(MuxError::Taken(chan));
+        }
         match st.routes.get_mut(&key) {
             Some(r) if r.holder == Holder::Unclaimed => {
                 r.holder = Holder::Live;
@@ -507,6 +532,52 @@ impl Mux {
                 .open_route(st, key, RouteKind::Stream, Holder::Live),
         }
         Ok(Stream::new(self.shared.clone(), key, &st.routes[&key]))
+    }
+
+    /// Makes a resumable stream on dynamic channel `chan` (D § 7): its
+    /// bytes are numbered and acknowledged, and it outlives this link, to
+    /// be taken up on the next with [`Mux::resume`]. While the link is
+    /// down it keeps up to `cap` bytes to send: a server drops the oldest
+    /// past that (except while its resume answer stands, when it refuses
+    /// more, as a client always does). What the peer sent on the
+    /// channel before this is waiting in it, as with [`Mux::stream`].
+    pub fn resumable(&self, chan: u16, cap: usize) -> Result<ResumableStream, MuxError> {
+        if chan < chan::FIRST_DYNAMIC {
+            return Err(MuxError::NotStream(chan));
+        }
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        self.shared.gone(st)?;
+        claimable(st, chan)?;
+        let overflow = match self.shared.role {
+            Role::Server => Overflow::DropOldest,
+            Role::Client => Overflow::Refuse,
+        };
+        stream::resumable(&self.shared, st, chan, cap as u64, overflow)
+    }
+
+    /// Takes a resumable stream up on this link, after the handshake. The
+    /// peer's side of it is `peer`: on the client, the server's entry in
+    /// `Welcome.streams`; on the server, `StreamResume::From` the client's
+    /// `Hello.resume` entry, which [`ResumeHandle::answer`] answered.
+    /// Each side then resends from the other's `recv_next`, with credit
+    /// starting again at the window. A `Gap` from the server delivers
+    /// [`crate::StreamEvent::Gap`] before what follows it.
+    pub fn resume(&self, handle: &ResumeHandle, peer: StreamResume) -> Result<(), MuxError> {
+        let before = {
+            let mut guard = self.shared.lock();
+            let st = &mut *guard;
+            self.shared.gone(st)?;
+            claimable(st, handle.chan())?;
+            stream::resume(&self.shared, st, handle, peer)?
+        };
+        // A sender waiting for credit on the link the stream left looks
+        // again.
+        if let Some(old) = before {
+            let mut guard = old.lock();
+            old.wake_senders(&mut guard, handle.chan());
+        }
+        Ok(())
     }
 
     /// The next request from the peer, waiting for one. `None` once the
@@ -555,9 +626,7 @@ impl Mux {
         rw.bulk = bulk.then(DeliveryRate::default);
         rw.arrived = 0;
         if !bulk && let Some(grant) = rw.resize(window) {
-            let f = frame::encode(Kind::Credit, chan, 0, &crate::Credit { bytes: grant })
-                .expect("a credit encodes");
-            self.shared.urgent(st, f);
+            self.shared.credit_frame(st, chan, grant);
         }
     }
 
