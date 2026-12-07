@@ -21,7 +21,7 @@
 //! [`dialogs`] act on it. [`crash_report`] writes a report of a panic or
 //! a stalled main thread for the user to send. With the `test-support`
 //! feature, `screenshots` is the golden-screenshot harness for an app's
-//! examples.
+//! examples; [`SettleMotion`] is its word to animations.
 
 pub mod action_dispatch;
 mod capabilities;
@@ -49,3 +49,11 @@ pub use kiln_core::Os;
 pub use window_options::{WindowSpec, window_options};
 
 pub use gpui;
+
+/// Set while a screenshot is captured: animations draw at their end state,
+/// so no capture depends on timing. Here, not in `screenshots`, so widgets
+/// can read it without the `test-support` feature.
+#[derive(Default)]
+pub struct SettleMotion(pub bool);
+
+impl gpui::Global for SettleMotion {}

@@ -12,6 +12,7 @@ use gpui::{
 use image::RgbaImage;
 
 use super::Result;
+use crate::SettleMotion;
 
 /// How many frames a scene may take to settle.
 pub const MAX_FRAMES: usize = 10;
@@ -154,12 +155,28 @@ impl Settle {
     /// notifications the observed views had sent when it was taken, and
     /// fails if the window is still changing after the last frame. (A
     /// test-mode app also redraws a window whenever it's notified, so the
-    /// work can land over fewer frames than it has rounds.)
+    /// work can land over fewer frames than it has rounds.) Sets
+    /// [`SettleMotion`] while it draws.
     pub fn capture(
         &self,
         cx: &mut impl Offscreen,
         window: AnyWindowHandle,
     ) -> Result<(RgbaImage, usize)> {
+        // Animations draw at their end for as long as this takes.
+        let before =
+            cx.update_app(|cx| std::mem::replace(&mut cx.default_global::<SettleMotion>().0, true));
+        let image = self.draw_and_capture(cx, window);
+        cx.update_app(|cx| cx.default_global::<SettleMotion>().0 = before);
+        image
+    }
+
+    fn draw_and_capture(
+        &self,
+        cx: &mut impl Offscreen,
+        window: AnyWindowHandle,
+    ) -> Result<(RgbaImage, usize)> {
+        // Cached views would keep what they drew mid-animation.
+        cx.update_window(window, |_, window, _| window.refresh())?;
         let mut settled = false;
         for _ in 0..MAX_FRAMES {
             let before = self.notifications();

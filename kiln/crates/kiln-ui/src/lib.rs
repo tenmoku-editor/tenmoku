@@ -10,7 +10,7 @@
 //! them with [`nav_key`] (by [`NavKey`], [`page_rows`] to a screen) or, in a
 //! menu that wraps around, [`step_wrapping`]. A popup menu's highlight,
 //! keys, hover and dismissal are a [`PopupMenu`]'s, drawn as a
-//! [`MenuPanel`].
+//! [`MenuPanel`]. Anything that moves does it with a [`Tween`].
 //!
 //! Depends on GPUI and kiln-core (theme data, and [`TextField`]'s editing
 //! model). Written for kiln, except [`TextField`], which is based on GPUI's
@@ -33,6 +33,7 @@ pub mod l10n;
 mod layout;
 mod list;
 mod menu_bar;
+mod motion;
 mod nav;
 mod palette;
 mod popup_menu;
@@ -77,6 +78,9 @@ pub use icon_button::IconButton;
 pub use layout::{h_flex, v_flex};
 pub use list::{List, ListDelegate, ListEvent, ListRow, RowState};
 pub use menu_bar::{MENU_BAR_HEIGHT, MenuEntry, MenuPanel, MenuStrip};
+pub use motion::{
+    MOTION_BASE, MOTION_FAST, MOTION_MAX, Tween, TweenSample, ease_out_cubic, set_motion,
+};
 pub use nav::{NavKey, nav_key, page_rows, step_wrapping};
 pub use palette::{PALETTE_WIDTH, PaletteFrame};
 pub use popup_menu::{

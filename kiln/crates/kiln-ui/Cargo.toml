@@ -31,6 +31,8 @@ image.workspace = true
 # them (tests/text_input_a11y.rs): the version gpui-pre 0.3.9's AccessKit
 # adapters use, already in the lock.
 accesskit_consumer = "=0.38.0"
+# The screenshot harness, which settles tweens (tests/motion.rs).
+kiln-platform = { workspace = true, features = ["test-support"] }
 
 # The a11y recorder (a11y::nodes), for a dependent's tests: `cfg(test)` is
 # this crate's own.

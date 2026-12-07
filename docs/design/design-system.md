@@ -146,6 +146,24 @@ Only floating things cast a shadow (overlay: 0 12px 32px at 55% black in dark,
 14% in light, plus a 1 px hairline). Panels are separated by hairlines, never
 shadows.
 
+## Motion
+
+Motion shows where something went. It never makes anyone wait.
+
+| Token | Value | Used for |
+| --- | --- | --- |
+| `motion.fast` | 80 ms | Small changes: fades, highlights |
+| `motion.base` | 150 ms | Things that travel: scrolls, panels |
+
+- One curve: ease-out cubic.
+- Nothing runs longer than 200 ms.
+- Never animate direct input: wheel, trackpad, drags and typing move at once.
+- Layout is final on the first frame; only what's drawn moves.
+- Reduce Motion means no motion: everything is at its end state at once.
+
+In code these are kiln-ui's `MOTION_FAST`, `MOTION_BASE`, `ease_out_cubic` and
+`Tween`.
+
 ## Workbench anatomy
 
 The window is a title bar, a rail, a sidebar, the editor and one bottom panel,
