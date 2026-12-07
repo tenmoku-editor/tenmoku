@@ -12,9 +12,15 @@
 //!    alt-z again, each followed by the frames that wrap the pending rows
 //!    a slice at a time, timing every frame until none are pending.
 //! 4. Idle: CPU used over a few seconds with nothing happening.
+//!
+//! With `--json <out>` it writes the numbers [`perf_budgets::PERF_KEYS`]
+//! names to `out`, and with `--budgets <toml>` it prints each beside its
+//! budget and exits 1 if any is over.
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -22,9 +28,11 @@ use std::{
 use fe_gpui::{EditorView, FrameTiming};
 use fe_workbench::{Workbench, memory_report::MemoryReport};
 
+use crate::perf_budgets::{self, Budgets};
+
 use gpui::{
     App, Entity, Keystroke, Modifiers, PlatformInput, ScrollDelta, ScrollWheelEvent, TouchPhase,
-    Window, point, px, size,
+    Window, WindowId, point, px, size,
 };
 
 /// Frames to let a background parse land before scrolling.
@@ -43,6 +51,10 @@ const MISSED_VSYNC: Duration = Duration::from_micros(12_500);
 const STALL: Duration = Duration::from_millis(50);
 /// Frames to wait for a resize to reach the editor.
 const RESIZE_FRAMES: u32 = 120;
+/// A launch slower than this to reach `main` is cold: macOS checks a newly
+/// written executable first, 140-280 ms, where a warm launch takes 6-9 ms
+/// (PERF.md § Warm and cold launches).
+const COLD_TO_MAIN: Duration = Duration::from_millis(50);
 
 /// `println!` that ignores a closed stdout (`tenmoku --perf | head`): a
 /// panic inside a platform callback aborts the app.
@@ -166,8 +178,21 @@ pub(crate) fn file_loaded(read: Instant) {
     LOADED.set(Some((read, Instant::now())));
 }
 
+/// What `--perf` does with its numbers besides printing them.
+#[derive(Debug, Default)]
+pub(crate) struct Outputs {
+    /// Budgets to check the numbers against (`--budgets`).
+    pub(crate) budgets: Option<Budgets>,
+    /// Where to write the numbers as JSON (`--json`).
+    pub(crate) json: Option<PathBuf>,
+}
+
 struct Run {
     workbench: Entity<Workbench>,
+    outputs: Outputs,
+    /// By [`perf_budgets::PERF_KEYS`] key, as measured so far.
+    measured: BTreeMap<String, f64>,
+    animations: Animations,
     /// Set once the file is read and the editor replaces the placeholder.
     editor: Option<Entity<EditorView>>,
     startup: Startup,
@@ -189,9 +214,17 @@ struct FrameRequest {
     returned: Option<Instant>,
 }
 
-pub(crate) fn start(workbench: Entity<Workbench>, startup: Startup, window: &mut Window) {
+pub(crate) fn start(
+    workbench: Entity<Workbench>,
+    startup: Startup,
+    outputs: Outputs,
+    window: &mut Window,
+) {
     let run = Rc::new(RefCell::new(Run {
         workbench,
+        outputs,
+        measured: BTreeMap::new(),
+        animations: Animations::default(),
         editor: None,
         startup,
         file_bytes: 0,
@@ -227,6 +260,7 @@ fn tick(run: Rc<RefCell<Run>>, window: &mut Window, cx: &mut App) {
         state.frames.extend(painted);
         editor.update(cx, |view, _| view.frame_timings_mut().clear());
     }
+    state.animations.feed(&kiln::ui::take_tween_frames());
 
     if state.frame == 0 {
         // Wait until the first frame that shows the file is presented, and
@@ -264,6 +298,13 @@ fn tick(run: Rc<RefCell<Run>>, window: &mut Window, cx: &mut App) {
             window.is_window_active()
         );
         say!("open: file shown {:.0?} after launch", shown - launched);
+        let to_main = state.startup.main.saturating_duration_since(launched);
+        let startup = if to_main > COLD_TO_MAIN {
+            perf_budgets::STARTUP_COLD
+        } else {
+            perf_budgets::STARTUP_WARM
+        };
+        state.measure(startup, ms(shown - launched));
         // What locale selection adds to the main thread before the first
         // frame (i18n design § 6): too little for the phases above to show.
         let micros = |time: Option<Duration>| {
@@ -276,7 +317,8 @@ fn tick(run: Rc<RefCell<Run>>, window: &mut Window, cx: &mut App) {
             micros(state.startup.l10n_warm),
             micros(crate::config::locale_first_applied()),
         );
-        print_memory("at file shown", state.file_bytes);
+        let memory = print_memory("at file shown", state.file_bytes);
+        state.measure_some(perf_budgets::MEMORY_FILE_SHOWN, memory);
     }
 
     let scroll_end = SETTLE_FRAMES + SCROLL_FRAMES;
@@ -288,15 +330,26 @@ fn tick(run: Rc<RefCell<Run>>, window: &mut Window, cx: &mut App) {
     };
     if state.frame == SETTLE_FRAMES {
         // Once a background parse has had time to land.
-        print_memory("after settling", state.file_bytes);
+        let memory = print_memory("after settling", state.file_bytes);
+        state.measure_some(perf_budgets::MEMORY_SETTLED, memory);
         state.frames.clear();
     }
     if state.frame == scroll_end {
-        report("smooth scroll", &state.frames);
+        let stats = report("smooth scroll", &state.frames);
+        state.measure_scroll(
+            stats,
+            perf_budgets::SMOOTH_INTERVAL_P99,
+            perf_budgets::SMOOTH_MISSED_VSYNCS,
+        );
         state.frames.clear();
     }
     if state.frame == scroll_end + SCROLL_FRAMES {
-        report("jump scroll", &state.frames);
+        let stats = report("jump scroll", &state.frames);
+        state.measure_scroll(
+            stats,
+            perf_budgets::JUMP_INTERVAL_P99,
+            perf_budgets::JUMP_MISSED_VSYNCS,
+        );
         print_memory("after scrolling", state.file_bytes);
         state.frames.clear();
         // Then soft wrap, once the table, with rust-analyzer's breakdown if
@@ -334,6 +387,30 @@ fn tick(run: Rc<RefCell<Run>>, window: &mut Window, cx: &mut App) {
         );
     }
     window.on_next_frame(move |window, cx| tick(run, window, cx));
+}
+
+impl Run {
+    fn measure(&mut self, key: &str, value: f64) {
+        debug_assert!(perf_budgets::PERF_KEYS.contains(&key), "{key}");
+        self.measured.insert(key.to_owned(), value);
+    }
+
+    fn measure_some(&mut self, key: &str, value: Option<f64>) {
+        if let Some(value) = value {
+            self.measure(key, value);
+        }
+    }
+
+    fn measure_scroll(&mut self, stats: FrameStats, interval_p99: &str, missed: &str) {
+        if let Some(p99) = stats.interval_p99 {
+            self.measure(interval_p99, ms(p99));
+        }
+        self.measure(missed, stats.missed as f64);
+    }
+}
+
+fn ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.
 }
 
 /// Records a frame request starting now, and when it returns: GPUI has no
@@ -525,6 +602,7 @@ fn wrap_tick(
         .frames
         .extend(editor.read(cx).frame_timings().frames().copied());
     editor.update(cx, |view, _| view.frame_timings_mut().clear());
+    state.animations.feed(&kiln::ui::take_tween_frames());
     let display = editor.read(cx).model().display();
     let width = display.wrap_width();
     let changed = width != width_before;
@@ -573,18 +651,129 @@ fn idle(run: Rc<RefCell<Run>>, cx: &mut App) {
         cx.background_executor().timer(IDLE).await;
         let used = cpu_time() - cpu;
         let painted = cx.update(|cx| editor.read(cx).frame_timings().frames().len());
+        let now = cx.background_executor().now();
         say!(
             "idle: {:.2?} CPU in {:.1?} ({:.2}% of a core), {painted} frames painted",
             used,
             started.elapsed(),
             100. * used.as_secs_f64() / started.elapsed().as_secs_f64()
         );
+        let ok = {
+            let mut state = run.borrow_mut();
+            state.animations.feed(&kiln::ui::take_tween_frames());
+            state.animations.end(now);
+            let Animations {
+                longest,
+                frame_max,
+                dropped,
+                unfinished,
+                ..
+            } = state.animations;
+            state.measure(perf_budgets::ANIMATION_LONGEST, ms(longest));
+            state.measure(perf_budgets::ANIMATION_FRAME_MAX, ms(frame_max));
+            // With frames dropped, or an animation that hasn't ended, the
+            // animations can't be checked.
+            let budgeted = state.outputs.budgets.is_some();
+            if dropped > 0 && budgeted {
+                say!("budget: animations unmeasured, {dropped} tween frames dropped");
+            }
+            if unfinished > 0 && budgeted {
+                say!("budget: {unfinished} animations still running at the end, measured to it");
+            }
+            finish(&state) && !(budgeted && (dropped > 0 || unfinished > 0))
+        };
+        if !ok {
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            std::process::exit(1);
+        }
         cx.update(|cx| cx.quit());
     })
     .detach();
 }
 
-fn report(phase: &str, frames: &[FrameTiming]) {
+/// The app's animations, from the tween frames kiln-ui notes
+/// ([`kiln::ui::take_tween_frames`]): each runs, in its window, from the
+/// first frame drawn with a tween running to the first frame in which
+/// they're done, with no cut-off, so a stall of any length inside it is one
+/// of its frame intervals. A repaint with no tween running is no animation.
+#[derive(Clone, Debug, Default)]
+struct Animations {
+    /// Each window's animation going on: its first frame and its last so
+    /// far.
+    current: HashMap<WindowId, (Instant, Instant)>,
+    /// The longest animation's length.
+    longest: Duration,
+    /// The longest interval between two frames of one animation.
+    frame_max: Duration,
+    /// Tween frames kiln-ui dropped before they were read.
+    dropped: usize,
+    /// Animations still running when [`Self::end`] was called.
+    unfinished: usize,
+}
+
+impl Animations {
+    fn feed(&mut self, frames: &kiln::ui::TweenFrames) {
+        self.dropped += frames.dropped;
+        for frame in &frames.frames {
+            let (start, last) =
+                (self.current.get(&frame.window).copied()).unwrap_or((frame.at, frame.at));
+            self.frame_max = self.frame_max.max(frame.at.saturating_duration_since(last));
+            self.longest = self.longest.max(frame.at.saturating_duration_since(start));
+            if frame.running {
+                self.current.insert(frame.window, (start, frame.at));
+            } else {
+                self.current.remove(&frame.window);
+            }
+        }
+    }
+
+    /// Ends the run at `now`: an animation still running has lasted to now,
+    /// and its frame going on has taken until now at least.
+    fn end(&mut self, now: Instant) {
+        for (start, last) in self.current.drain().map(|(_, frame)| frame) {
+            self.frame_max = self.frame_max.max(now.saturating_duration_since(last));
+            self.longest = self.longest.max(now.saturating_duration_since(start));
+            self.unfinished += 1;
+        }
+    }
+}
+
+/// Writes `--json`'s file and checks `--budgets`', saying how each went;
+/// false if either failed or a value is over its budget.
+fn finish(run: &Run) -> bool {
+    let mut ok = true;
+    if let Some(path) = &run.outputs.json {
+        let json = serde_json::to_string_pretty(&run.measured).expect("numbers serialize");
+        match std::fs::write(path, json + "\n") {
+            Ok(()) => say!("json: wrote {}", path.display()),
+            Err(error) => {
+                say!("json: couldn't write {}: {error}", path.display());
+                ok = false;
+            }
+        }
+    }
+    if let Some(budgets) = &run.outputs.budgets {
+        let check = perf_budgets::check(budgets, &run.measured);
+        for line in &check.lines {
+            say!("{line}");
+        }
+        say!("{}", check.summary());
+        ok &= !check.failed();
+    }
+    ok
+}
+
+/// What [`report`] measured of a phase's frames.
+#[derive(Clone, Copy, Debug)]
+struct FrameStats {
+    /// Intervals over [`MISSED_VSYNC`].
+    missed: usize,
+    /// `None` with fewer than two frames.
+    interval_p99: Option<Duration>,
+}
+
+fn report(phase: &str, frames: &[FrameTiming]) -> FrameStats {
     let mut prepaint: Vec<_> = frames.iter().map(|frame| frame.prepaint).collect();
     let mut paint: Vec<_> = frames.iter().map(|frame| frame.paint).collect();
     let mut intervals: Vec<_> = frames
@@ -610,6 +799,11 @@ fn report(phase: &str, frames: &[FrameTiming]) {
         }
     }
     say!("  interval  {}", percentiles(&mut intervals));
+    FrameStats {
+        missed,
+        // Sorted by `percentiles`.
+        interval_p99: (!intervals.is_empty()).then(|| quantile(&intervals, 0.99)),
+    }
 }
 
 fn percentiles(samples: &mut [Duration]) -> String {
@@ -617,13 +811,17 @@ fn percentiles(samples: &mut [Duration]) -> String {
         return "no samples".into();
     }
     samples.sort_unstable();
-    let at = |q: f64| samples[((samples.len() - 1) as f64 * q).round() as usize];
     format!(
         "p50 {:>8.2?}  p99 {:>8.2?}  max {:>8.2?}",
-        at(0.5),
-        at(0.99),
-        at(1.)
+        quantile(samples, 0.5),
+        quantile(samples, 0.99),
+        quantile(samples, 1.)
     )
+}
+
+/// The `q` quantile of `sorted`, which isn't empty.
+fn quantile(sorted: &[Duration], q: f64) -> Duration {
+    sorted[((sorted.len() - 1) as f64 * q).round() as usize]
 }
 
 /// Drops the frames painted so far: those the run holds and those still
@@ -636,6 +834,10 @@ fn discard_frames(run: &Rc<RefCell<Run>>, cx: &mut App) {
     }
 }
 
+// Each `print_memory` prints the process's memory and returns its headline
+// figure in MB: the footprint on macOS, the resident set on Linux, the
+// working set on Windows, the resident peak elsewhere.
+
 /// Show Memory Usage's table, each line as `memory by module: …`.
 fn print_memory_by_module(report: &MemoryReport) {
     for line in report.to_text().lines() {
@@ -644,7 +846,7 @@ fn print_memory_by_module(report: &MemoryReport) {
 }
 
 #[cfg(target_os = "macos")]
-fn print_memory(when: &str, file_bytes: usize) {
+fn print_memory(when: &str, file_bytes: usize) -> Option<f64> {
     // SAFETY: `info` is a `rusage_info_v4`, the flavour asked for.
     let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     let result = unsafe {
@@ -656,7 +858,7 @@ fn print_memory(when: &str, file_bytes: usize) {
     };
     if result != 0 {
         say!("memory {when}: unavailable");
-        return;
+        return None;
     }
     // SAFETY: `getrusage` fills in the struct it's given.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -671,12 +873,13 @@ fn print_memory(when: &str, file_bytes: usize) {
         mb(usage.ru_maxrss as u64),
         mb(file_bytes as u64),
     );
+    Some(mb(info.ri_phys_footprint))
 }
 
 /// On Linux, the resident set and its peak from `/proc/self/status`; there
 /// is no physical footprint as macOS counts it.
 #[cfg(target_os = "linux")]
-fn print_memory(when: &str, file_bytes: usize) {
+fn print_memory(when: &str, file_bytes: usize) -> Option<f64> {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     // `VmRSS:     123456 kB`
     let kilobytes = |field: &str| {
@@ -688,7 +891,7 @@ fn print_memory(when: &str, file_bytes: usize) {
     };
     let (Some(resident), Some(peak)) = (kilobytes("VmRSS:"), kilobytes("VmHWM:")) else {
         say!("memory {when}: unavailable");
-        return;
+        return None;
     };
     let mb = |bytes: u64| bytes as f64 / (1024. * 1024.);
     say!(
@@ -697,11 +900,12 @@ fn print_memory(when: &str, file_bytes: usize) {
         mb(peak * 1024),
         mb(file_bytes as u64),
     );
+    Some(mb(resident * 1024))
 }
 
 /// On Windows, the working set and its peak.
 #[cfg(windows)]
-fn print_memory(when: &str, file_bytes: usize) {
+fn print_memory(when: &str, file_bytes: usize) -> Option<f64> {
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -715,7 +919,7 @@ fn print_memory(when: &str, file_bytes: usize) {
     let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     if ok == 0 {
         say!("memory {when}: unavailable");
-        return;
+        return None;
     }
     let mb = |bytes: u64| bytes as f64 / (1024. * 1024.);
     say!(
@@ -724,11 +928,12 @@ fn print_memory(when: &str, file_bytes: usize) {
         mb(counters.PeakWorkingSetSize as u64),
         mb(file_bytes as u64),
     );
+    Some(mb(counters.WorkingSetSize as u64))
 }
 
 /// Elsewhere only the resident peak from `getrusage` is reported.
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn print_memory(when: &str, file_bytes: usize) {
+fn print_memory(when: &str, file_bytes: usize) -> Option<f64> {
     // SAFETY: `getrusage` fills in the struct it's given.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
@@ -739,6 +944,7 @@ fn print_memory(when: &str, file_bytes: usize) {
         mb(usage.ru_maxrss as u64 * 1024),
         mb(file_bytes as u64),
     );
+    Some(mb(usage.ru_maxrss as u64 * 1024))
 }
 
 /// User plus kernel CPU time used by this process so far.
@@ -797,6 +1003,194 @@ mod tests {
         assert_eq!(presented_after(at(t, 20), &requests), Some(at(t, 22)));
         // Drawn during a request that hasn't returned yet.
         assert_eq!(presented_after(at(t, 27), &requests), None);
+    }
+
+    /// `animations` after tween frames drawn in window 1 at these ms,
+    /// running or done.
+    fn animations(t: Instant, frames: &[(u64, bool)]) -> Animations {
+        let frames: Vec<_> = frames
+            .iter()
+            .map(|&(ms, running)| (1, ms, running))
+            .collect();
+        animations_in(t, &frames)
+    }
+
+    /// `animations` after tween frames drawn in these windows at these ms,
+    /// running or done.
+    fn animations_in(t: Instant, frames: &[(u64, u64, bool)]) -> Animations {
+        let frames = kiln::ui::TweenFrames {
+            frames: (frames.iter())
+                .map(|&(window, ms, running)| kiln::ui::TweenFrame {
+                    window: WindowId::from(window),
+                    at: at(t, ms),
+                    running,
+                })
+                .collect(),
+            dropped: 0,
+        };
+        let mut animations = Animations::default();
+        animations.feed(&frames);
+        animations
+    }
+
+    #[test]
+    fn an_animation_running_at_the_end_lasts_to_it() {
+        let t = Instant::now();
+        // Two frames, then a stall the run ends in.
+        let mut stalled = animations(t, &[(0, true), (8, true)]);
+        stalled.end(at(t, 1008));
+        assert_eq!(stalled.frame_max, Duration::from_millis(1000));
+        assert_eq!(stalled.longest, Duration::from_millis(1008));
+        assert_eq!(stalled.unfinished, 1);
+        // One that ended is left as it was.
+        let mut ended = animations(t, &[(0, true), (8, false)]);
+        ended.end(at(t, 1008));
+        assert_eq!(ended.longest, Duration::from_millis(8));
+        assert_eq!(ended.unfinished, 0);
+    }
+
+    #[test]
+    fn each_window_has_its_own_animations() {
+        let t = Instant::now();
+        // Window 1 ends at 16 while window 2 runs on, stalling 588 ms: its
+        // stall still counts.
+        let stall = animations_in(
+            t,
+            &[
+                (1, 0, true),
+                (2, 4, true),
+                (1, 8, true),
+                (2, 12, true),
+                (1, 16, false),
+                (2, 600, true),
+                (2, 608, false),
+            ],
+        );
+        assert_eq!(stall.frame_max, Duration::from_millis(588));
+        assert_eq!(stall.longest, Duration::from_millis(604));
+        assert!(stall.current.is_empty());
+        // Two overlapping 16 ms animations are two, not one of 20 ms.
+        let overlapping = animations_in(
+            t,
+            &[
+                (1, 0, true),
+                (2, 4, true),
+                (1, 8, true),
+                (2, 12, true),
+                (1, 16, false),
+                (2, 20, false),
+            ],
+        );
+        assert_eq!(overlapping.longest, Duration::from_millis(16));
+        assert_eq!(overlapping.frame_max, Duration::from_millis(8));
+    }
+
+    #[test]
+    fn a_stall_of_any_length_inside_an_animation_is_one_of_its_frames() {
+        let t = Instant::now();
+        let animations = animations(t, &[(0, true), (8, true), (1008, true), (1016, false)]);
+        assert_eq!(animations.frame_max, Duration::from_millis(1000));
+        assert_eq!(animations.longest, Duration::from_millis(1016));
+    }
+
+    #[test]
+    fn animations_apart_are_measured_apart() {
+        let t = Instant::now();
+        // The second, a second later, is the longer; the second between
+        // them is in neither.
+        let animations = animations(
+            t,
+            &[
+                (0, true),
+                (8, true),
+                (16, false),
+                (1016, true),
+                (1040, false),
+            ],
+        );
+        assert_eq!(animations.longest, Duration::from_millis(24));
+        assert_eq!(animations.frame_max, Duration::from_millis(24));
+    }
+
+    /// A view that draws its tween, if it has one, as an app's would.
+    #[derive(Default)]
+    struct Animated {
+        tween: Option<kiln::ui::Tween>,
+    }
+
+    impl gpui::Render for Animated {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            if let Some(tween) = self.tween {
+                tween.sample(window, cx);
+            }
+            gpui::div()
+        }
+    }
+
+    /// Moves the test clock on by `ms` and delivers the window's next frame.
+    fn next_frame(ms: u64, cx: &mut gpui::VisualTestContext) {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_tween_stalled_300_ms_is_an_animation_with_a_300_ms_frame(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| kiln::ui::set_motion(true, cx));
+        let (view, cx) = cx.add_window_view(|_, _| Animated::default());
+        cx.run_until_parked();
+        kiln::ui::take_tween_frames();
+        view.update(cx, |view, cx| {
+            view.tween = Some(kiln::ui::Tween::new(0., 1., kiln::ui::MOTION_BASE, cx));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // Two frames at 120 Hz, then one 300 ms late, by which time the
+        // tween is done, then one more frame.
+        for ms in [8, 8, 300, 8] {
+            next_frame(ms, cx);
+        }
+        let frames = kiln::ui::take_tween_frames();
+        let mut animations = Animations::default();
+        animations.feed(&frames);
+        assert!(
+            animations.frame_max >= Duration::from_millis(300),
+            "{animations:?} from {frames:?}"
+        );
+        assert!(
+            animations.longest >= Duration::from_millis(316),
+            "{animations:?} from {frames:?}"
+        );
+        assert!(animations.current.is_empty(), "it ended: {frames:?}");
+    }
+
+    #[gpui::test]
+    fn repaints_with_no_tween_running_are_no_animation(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| kiln::ui::set_motion(true, cx));
+        let (view, cx) = cx.add_window_view(|_, _| Animated::default());
+        cx.run_until_parked();
+        // A caret blink's worth of redraws, and two unrelated ones a while
+        // apart; then a tween long done, drawn again.
+        for ms in [500, 500, 40, 3000] {
+            view.update(cx, |_, cx| cx.notify());
+            next_frame(ms, cx);
+        }
+        view.update(cx, |view, cx| {
+            view.tween = Some(kiln::ui::Tween::new(0., 1., kiln::ui::MOTION_FAST, cx));
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        view.update(cx, |_, cx| cx.notify());
+        next_frame(8, cx);
+        let frames = kiln::ui::take_tween_frames();
+        assert_eq!(frames, kiln::ui::TweenFrames::default());
+        let mut animations = Animations::default();
+        animations.feed(&frames);
+        assert_eq!(animations.longest, Duration::ZERO);
+        assert_eq!(animations.frame_max, Duration::ZERO);
     }
 
     #[test]

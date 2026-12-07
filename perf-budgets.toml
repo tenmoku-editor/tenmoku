@@ -1,0 +1,153 @@
+# Performance budgets: the most each measured number may be, on the M3 Max
+# MacBook Pro (120 Hz built-in display) PERF.md measures on. Each is the
+# PERF.md number its `row` names plus about 20%, rounded; on other hardware
+# they mean little. Raising a budget needs a note in a decision file
+# (docs/decisions/) saying why. See PERF.md § Budgets.
+#
+# [perf] is what `tenmoku --perf <file>` measures, under the keys
+# `--perf --json <out>` writes; `--perf <file> --budgets perf-budgets.toml`
+# checks it. Its file is the 1M-line (33 MB) plain text file PERF.md's rows
+# use: other files have other numbers.
+#
+# [bench] is criterion cases, by full id; scripts/bench-budgets.sh checks
+# them against target/criterion. `fastest_ms` bounds the case's fastest
+# sample (time over iterations); `p50_ms` and `p99_ms`, the keystroke bench's
+# percentiles over single keystrokes. bench-budgets.sh reads this section
+# line by line: keep each entry's fields one to a line (it stops at any other
+# layout, naming the line).
+#
+# crates/fastedit/src/perf_budgets.rs reads the file; an unknown key or field
+# is an error.
+
+# Startup, launch (the kernel's process start) to the file shown.
+
+[perf."startup.warm.file_shown_ms"]
+max = 240
+row = "PERF.md § Warm and cold launches: first frame presented, file shown, 33 MB, warm (200.3 ms)"
+
+[perf."startup.cold.file_shown_ms"]
+max = 385
+row = "PERF.md § Warm and cold launches: first frame presented, file shown, 33 MB, cold (321 ms)"
+
+# Scrolling, 600 frames each. PERF.md has no interval percentiles; its row is
+# 120 fps, an 8.33 ms interval.
+
+[perf."scroll.smooth.interval_p99_ms"]
+max = 10
+row = "PERF.md § M2 large-file targets: Scrolling holds 120 fps (8.33 ms intervals)"
+
+[perf."scroll.smooth.missed_vsyncs"]
+max = 0
+row = "PERF.md § Scrolling, per frame: 1M lines (33 MB), plain, missed vsyncs smooth (0)"
+
+[perf."scroll.jump.interval_p99_ms"]
+max = 10
+row = "PERF.md § M2 large-file targets: Scrolling holds 120 fps (8.33 ms intervals)"
+
+[perf."scroll.jump.missed_vsyncs"]
+max = 5
+row = "PERF.md § Scrolling, per frame: 1M lines (33 MB), plain, missed vsyncs jump (4)"
+
+# Memory, the physical footprint.
+
+[perf."memory.file_shown_mb"]
+max = 370
+row = "PERF.md § Background loading: 1M lines, 33 MB, footprint at file shown (307-308 MB)"
+
+# PERF.md has no row for after settling (60 frames after the file is shown);
+# after scrolling, which comes later, is the nearest.
+[perf."memory.settled_mb"]
+max = 400
+row = "PERF.md § Memory (physical footprint): 1M lines, 33 MB, after scrolling (333 MB)"
+
+# Animations: kiln-ui tweens, from the first frame drawn with one running
+# to the first in which it's done, however long a frame inside took. These
+# are limits, not a number plus 20%.
+
+[perf."animation.longest_ms"]
+max = 200
+row = "PERF.md § M2 large-file targets: Idle CPU near zero, no frames painted; an animation lasts at most 200 ms"
+
+[perf."animation.frame_max_ms"]
+max = 12.5
+row = "PERF.md § Measuring: any interval over 12.5 ms missed a vsync; no animation frame may"
+
+# Keystroke to presented frame (cargo bench -p fe-gpui --bench keystroke).
+
+[bench."keystroke/type/small"]
+bench = "fe-gpui/keystroke"
+p50_ms = 0.4
+p99_ms = 0.56
+row = "PERF.md § Typing latency: type/small, total, Mac 10-17 (p50 0.336 ms, p99 0.463 ms)"
+
+[bench."keystroke/type/10k-rust"]
+bench = "fe-gpui/keystroke"
+p50_ms = 1.5
+p99_ms = 1.8
+row = "PERF.md § Typing latency: type/10k-rust, total, Mac 10-17 (p50 1.235 ms, p99 1.466 ms)"
+
+# Project tree open (cargo bench -p fe-project --bench tree).
+
+[bench."tree/open 100k-file root"]
+bench = "fe-project/tree"
+fastest_ms = 0.23
+row = "PERF.md § Project tree: open of the root (0.19 ms)"
+
+# Cmd-P over 100k paths (cargo bench -p fe-project --bench finder).
+
+[bench."finder/walk 100k files"]
+bench = "fe-project/finder"
+fastest_ms = 88
+row = "PERF.md § Finder: walk of 100,000 files, into the index (73 ms)"
+
+[bench."finder/query 1 chars"]
+bench = "fe-project/finder"
+fastest_ms = 2.4
+row = "PERF.md § Finder: query, 1 char (2.0 ms)"
+
+[bench."finder/query 3 chars"]
+bench = "fe-project/finder"
+fastest_ms = 1.6
+row = "PERF.md § Finder: query, 3 chars (1.3 ms)"
+
+[bench."finder/query 8 chars"]
+bench = "fe-project/finder"
+fastest_ms = 1.7
+row = "PERF.md § Finder: query, 8 chars (1.4 ms)"
+
+[bench."finder/query 20 chars"]
+bench = "fe-project/finder"
+fastest_ms = 2.8
+row = "PERF.md § Finder: query, 20 chars (2.3 ms)"
+
+# Project search over 40 MB (cargo bench -p fe-project --bench search).
+
+[bench."search 10k files/rare literal"]
+bench = "fe-project/search"
+fastest_ms = 190
+row = "PERF.md § Project search: rare literal (158 ms)"
+
+[bench."search 10k files/common literal, capped"]
+bench = "fe-project/search"
+fastest_ms = 13
+row = "PERF.md § Project search: common literal (10.8 ms)"
+
+[bench."search 10k files/regex"]
+bench = "fe-project/search"
+fastest_ms = 16.5
+row = "PERF.md § Project search: regex (13.7 ms)"
+
+[bench."search 10k files/whole word, case-insensitive"]
+bench = "fe-project/search"
+fastest_ms = 24
+row = "PERF.md § Project search: whole word Buffer, case-insensitive (19.8 ms)"
+
+[bench."search 10k files/rare regex, text anchor"]
+bench = "fe-project/search"
+fastest_ms = 380
+row = "PERF.md § Project search: rare regex with a text anchor (317 ms)"
+
+[bench."search 10k files/first batch"]
+bench = "fe-project/search"
+fastest_ms = 3.7
+row = "PERF.md § Project search: time to first batch (3.1 ms)"

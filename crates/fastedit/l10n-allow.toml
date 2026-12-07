@@ -8,6 +8,10 @@ path = "src/perf.rs"
 reason = "`--perf`'s report: developer tooling that prints measurements, not user-facing text"
 
 [[file]]
+path = "src/perf_budgets.rs"
+reason = "`--perf --budgets`' report and perf-budgets.toml's errors: developer tooling, as `--perf`'s report"
+
+[[file]]
 path = "src/velopack_update.rs"
 reason = "The updater's log lines, its refusals (only ever logged) and the TENMOKU_VELOPACK_UPDATE_NOW test hook's output; no UI"
 

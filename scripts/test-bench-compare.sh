@@ -7,23 +7,21 @@ here=$(cd "$(dirname "$0")" && pwd)
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 
-# case <side/round> <full_id> <per-iteration ns>...: a criterion case dir
+# shellcheck source=criterion-fixture.sh
+. "$here/criterion-fixture.sh"
+# case_ <side/round> <full_id> <per-iteration ns>...: a criterion case dir
 # whose samples ran 10 iterations each at those times.
 case_() {
-  dir="$t/$1/$(echo "$2" | tr ' ' _)/new"
-  id=$2
-  shift 2
-  mkdir -p "$dir"
-  printf '{"full_id":"%s","directory_name":"x"}\n' "$id" >"$dir/benchmark.json"
-  printf '%s\n' "$@" | jq -s -c '{sampling_mode: "Linear", iters: map(10), times: map(. * 10)}' \
-    >"$dir/sample.json"
+  root="$t/$1"
+  shift
+  criterion_case "$root" "$@"
 }
 for side in base head; do
   for round in r1 r2; do
     case_ "$side/$round" "edit/equal" 100 120
     # A criterion "base" dir from a previous run: not a result, ignored.
-    mkdir -p "$t/$side/$round/edit/equal/base"
-    echo '{"iters":[1],"times":[1]}' >"$t/$side/$round/edit/equal/base/sample.json"
+    mkdir -p "$t/$side/$round/edit_equal/base"
+    echo '{"iters":[1],"times":[1]}' >"$t/$side/$round/edit_equal/base/sample.json"
   done
 done
 case_ base/r1 "edit/slower" 100 110
@@ -50,9 +48,20 @@ grep -q '^ok .*parse/10k lines$' "$t/out" || fail "the faster case is not ok"
 
 compare "$t/base" "$t/head" 30 || fail "a 25% regression failed a 30% threshold"
 
-rm -rf "$t"/head/*/edit/slower
+rm -rf "$t"/head/*/edit_slower
 compare "$t/base" "$t/head" || fail "equal and faster cases failed"
 grep -q '^gone .*edit/slower$' "$t/out" || fail "a case missing from head is not listed"
+
+# A result that can't be read stops the compare (exit 2) rather than reading
+# as missing.
+echo '{"iters": [], "times": []}' >"$t/head/r1/edit_within/new/sample.json"
+set +e
+compare "$t/base" "$t/head"
+status=$?
+set -e
+[ "$status" -eq 2 ] || fail "a broken result exited $status, not 2"
+grep -q 'bad result' "$t/out" || fail "a broken result isn't named"
+case_ head/r1 "edit/within" 110
 
 if compare "$t/base" "$t/head" 1x; then fail "a bad threshold was accepted"; fi
 if compare "$t/base" "$t/empty"; then fail "a missing dir was accepted"; fi

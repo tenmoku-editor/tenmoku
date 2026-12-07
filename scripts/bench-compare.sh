@@ -10,8 +10,9 @@
 # noisy machine the means swing, the minimum holds still (PERF.md).
 #
 # Prints a table and exits 1 if any case in both is slower than base by more
-# than the threshold (default 15%), 2 on bad arguments or no results. Cases
-# in only one side are listed but don't fail. Needs jq.
+# than the threshold (default 15%), 2 on bad arguments, no results or a
+# result it can't read. Cases in only one side are listed but don't fail.
+# Needs jq.
 set -eu
 
 usage() { echo "usage: $0 <base-dir> <head-dir> [threshold-percent]" >&2; exit 2; }
@@ -27,20 +28,22 @@ for dir in "$base" "$head"; do
 done
 
 # One {"id", "ns"} per sample.json: the id from benchmark.json, the time its
-# fastest sample's per-iteration nanoseconds.
+# fastest sample's per-iteration nanoseconds (criterion-fastest.jq).
+here=$(cd "$(dirname "$0")" && pwd)
+export here
 fastest() {
   find "$1" -path '*/new/sample.json' -exec sh -c '
     for sample; do
-      jq -n -c --slurpfile b "${sample%/sample.json}/benchmark.json" \
-        --slurpfile s "$sample" \
-        "{id: \$b[0].full_id, ns: ([\$s[0].times, \$s[0].iters] | transpose | map(.[0] / .[1]) | min)}"
+      jq -n -c -L "$here" --slurpfile b "${sample%/sample.json}/benchmark.json" \
+        --slurpfile s "$sample" '"'"'include "criterion-fastest"; fastest($b[0]; $s[0])'"'"' ||
+        { echo "bench-compare.sh: bad result: $sample" >&2; exit 1; }
     done' sh {} +
 }
 
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
-fastest "$base" >"$t/base"
-fastest "$head" >"$t/head"
+fastest "$base" >"$t/base" || exit 2
+fastest "$head" >"$t/head" || exit 2
 [ -s "$t/base" ] && [ -s "$t/head" ] || {
   echo "$0: no criterion results (*/new/sample.json) in $base or $head" >&2
   exit 2

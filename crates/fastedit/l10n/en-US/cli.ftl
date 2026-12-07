@@ -1,4 +1,4 @@
-### The command line (src/cli.rs): `--help` and the unknown-flag error.
+### The command line (src/cli.rs): `--help` and its errors.
 ### Flag names and the `tenmoku:` prefix stay as they are; only the system
 ### locale chooses the language, and output carries no isolation marks.
 
@@ -23,3 +23,9 @@ fastedit-cli-usage =
 
 # An unknown flag. $flag is the flag as typed.
 fastedit-cli-unknown-flag = unknown flag { $flag }
+
+# A flag that takes a path, given without one. $flag is the flag as typed.
+fastedit-cli-missing-value = { $flag } needs a path
+
+# One of --perf's own flags without --perf. $flag is the flag as typed.
+fastedit-cli-perf-only = { $flag } only works with --perf

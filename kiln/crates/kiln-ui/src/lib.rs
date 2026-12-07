@@ -79,7 +79,8 @@ pub use layout::{h_flex, v_flex};
 pub use list::{List, ListDelegate, ListEvent, ListRow, RowState};
 pub use menu_bar::{MENU_BAR_HEIGHT, MenuEntry, MenuPanel, MenuStrip};
 pub use motion::{
-    MOTION_BASE, MOTION_FAST, MOTION_MAX, Tween, TweenSample, ease_out_cubic, set_motion,
+    KEPT_TWEEN_FRAMES, MOTION_BASE, MOTION_FAST, MOTION_MAX, Tween, TweenFrame, TweenFrames,
+    TweenSample, ease_out_cubic, set_motion, take_tween_frames,
 };
 pub use nav::{NavKey, nav_key, page_rows, step_wrapping};
 pub use palette::{PALETTE_WIDTH, PaletteFrame};

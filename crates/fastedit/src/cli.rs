@@ -75,12 +75,27 @@ pub(crate) struct Cli {
     pub(crate) targets: Vec<Target>,
 }
 
+/// `--perf`'s own options, each a path made absolute: the budgets to check
+/// its numbers against, and where to write them as JSON.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PerfOptions {
+    pub(crate) budgets: Option<PathBuf>,
+    pub(crate) json: Option<PathBuf>,
+}
+
+/// The flags [`PerfOptions`] holds, each taking a path.
+const PERF_OPTIONS: [&str; 2] = ["--budgets", "--json"];
+
 /// A command line that ends the process instead of launching.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CliError {
     Help,
     Version,
     UnknownFlag(String),
+    /// This flag, which takes a path, without one.
+    MissingValue(String),
+    /// This flag, one of `--perf`'s own, without `--perf`.
+    PerfOnly(String),
     /// `--wait` with this remote target, whose tab's close can't be waited
     /// on yet (T2260).
     WaitOnRemote(String),
@@ -107,7 +122,10 @@ impl CliError {
     pub(crate) fn exit_code(&self) -> i32 {
         match self {
             CliError::Help | CliError::Version => 0,
-            CliError::UnknownFlag(_) | CliError::WaitOnRemote(_) => 2,
+            CliError::UnknownFlag(_)
+            | CliError::MissingValue(_)
+            | CliError::PerfOnly(_)
+            | CliError::WaitOnRemote(_) => 2,
         }
     }
 
@@ -130,6 +148,16 @@ impl CliError {
                     usage(),
                 )
             }
+            CliError::MissingValue(flag) => {
+                system_locale();
+                let message = tr!("fastedit-cli-missing-value", flag = flag.as_str());
+                format!("{}: {}\n", verbatim!("tenmoku"), plain(message))
+            }
+            CliError::PerfOnly(flag) => {
+                system_locale();
+                let message = tr!("fastedit-cli-perf-only", flag = flag.as_str());
+                format!("{}: {}\n", verbatim!("tenmoku"), plain(message))
+            }
             CliError::WaitOnRemote(target) => {
                 system_locale();
                 let refusal = fe_workbench::remote_wait_refusal(target);
@@ -141,7 +169,10 @@ impl CliError {
     pub(crate) fn print(&self) {
         match self {
             CliError::Help | CliError::Version => print!("{}", self.text()),
-            CliError::UnknownFlag(_) | CliError::WaitOnRemote(_) => eprint!("{}", self.text()),
+            CliError::UnknownFlag(_)
+            | CliError::MissingValue(_)
+            | CliError::PerfOnly(_)
+            | CliError::WaitOnRemote(_) => eprint!("{}", self.text()),
         }
     }
 }
@@ -193,11 +224,93 @@ impl Cli {
 }
 
 /// Parses `args`, without the program's name, against the working directory.
+/// The app takes `--perf`'s own options too, with [`parse_with_perf`]; this
+/// is the integration tests' (`tests/location_handoff.rs`).
+#[allow(dead_code)]
 pub(crate) fn parse(args: Vec<OsString>) -> Result<Cli, CliError> {
-    parse_in(args, &std::env::current_dir().unwrap_or_default())
+    parse_with_perf(args).map(|(cli, _)| cli)
 }
 
-/// [`parse`], with `cwd` the working directory.
+/// [`parse`], and `--perf`'s own options.
+pub(crate) fn parse_with_perf(args: Vec<OsString>) -> Result<(Cli, PerfOptions), CliError> {
+    parse_with_perf_in(args, &std::env::current_dir().unwrap_or_default())
+}
+
+/// [`parse_with_perf`], with `cwd` the working directory.
+pub(crate) fn parse_with_perf_in(
+    args: Vec<OsString>,
+    cwd: &Path,
+) -> Result<(Cli, PerfOptions), CliError> {
+    let (args, options) = take_perf_options(args, cwd)?;
+    let cli = parse_in(args, cwd)?;
+    if !cli.perf {
+        let given = [("--budgets", &options.budgets), ("--json", &options.json)];
+        if let Some((flag, _)) = given.iter().find(|(_, path)| path.is_some()) {
+            return Err(CliError::PerfOnly((*flag).to_owned()));
+        }
+    }
+    Ok((cli, options))
+}
+
+/// Takes [`PERF_OPTIONS`] out of `args`, before any `--`, each as
+/// `--flag path` or `--flag=path`; a repeat replaces the one before.
+fn take_perf_options(
+    args: Vec<OsString>,
+    cwd: &Path,
+) -> Result<(Vec<OsString>, PerfOptions), CliError> {
+    let mut options = PerfOptions::default();
+    let mut rest = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            rest.push(arg);
+            rest.extend(args);
+            break;
+        }
+        let Some((flag, inline)) = perf_option(&arg) else {
+            rest.push(arg);
+            continue;
+        };
+        let missing = || CliError::MissingValue(flag.to_owned());
+        let path = match inline {
+            Some(path) => path,
+            None => args
+                .next()
+                .filter(|path| path != "--")
+                .ok_or_else(missing)?,
+        };
+        if path.is_empty() {
+            return Err(missing());
+        }
+        let path = Some(absolute(&path, cwd));
+        match flag {
+            "--budgets" => options.budgets = path,
+            _ => options.json = path,
+        }
+    }
+    Ok((rest, options))
+}
+
+/// Which of [`PERF_OPTIONS`] `arg` is, and its `=path`, if it has one.
+fn perf_option(arg: &OsStr) -> Option<(&'static str, Option<OsString>)> {
+    let bytes = arg.as_encoded_bytes();
+    PERF_OPTIONS.into_iter().find_map(|flag| {
+        match bytes.strip_prefix(flag.as_bytes())? {
+            [] => Some((flag, None)),
+            // SAFETY: split just after an ASCII `=`, from an `OsStr`'s own
+            // bytes, which is a boundary `from_encoded_bytes_unchecked`
+            // allows.
+            [b'=', path @ ..] => Some((
+                flag,
+                Some(unsafe { OsStr::from_encoded_bytes_unchecked(path) }.to_owned()),
+            )),
+            _ => None,
+        }
+    })
+}
+
+/// The command line without `--perf`'s own options, with `cwd` the working
+/// directory.
 fn parse_in(mut args: Vec<OsString>, cwd: &Path) -> Result<Cli, CliError> {
     // pico-args has no notion of `--`: what follows it is never looked at.
     let literal = match args.iter().position(|arg| arg == "--") {

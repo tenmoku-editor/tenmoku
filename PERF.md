@@ -19,6 +19,8 @@ cargo bench -p fe-gpui --bench keystroke          # keystroke to presented frame
 cargo bench -p fe-gpui --bench minimap            # scroll and typing frames, minimap off and on (~5 min)
 cargo build --release -p fastedit
 target/release/tenmoku --perf path/to/file       # open, scroll, memory, idle; then quits
+target/release/tenmoku --perf path/to/file --budgets perf-budgets.toml --json perf.json
+scripts/bench-budgets.sh                          # target/criterion against the bench budgets
 ```
 
 For where the malloc part of the memory goes, by crate, see [Heap by crate](#heap-by-crate).
@@ -37,6 +39,62 @@ case's fastest sample is more than 15% slower than base. The comparison is
 also works locally on criterion output dirs (`CRITERION_HOME`, one per round);
 its fixture test is `scripts/test-bench-compare.sh`. Means swing too much on
 a shared runner; the fastest sample doesn't.
+
+### Budgets
+
+The budgets live in [`perf-budgets.toml`](perf-budgets.toml), beside this
+file. They are for the **M3 Max** MacBook Pro (120 Hz built-in display) these
+numbers come from: each is the number in the PERF.md row its `row` names
+plus about 20%, rounded, and on other hardware they mean little. The two
+animation budgets are limits instead: an animation lasts at most 200 ms and
+no frame of it comes more than 12.5 ms after the one before. **Raising a
+budget needs a note in a decision file** (`docs/decisions/`) saying why;
+lowering one after a speed-up doesn't.
+
+- `[perf]` holds what `tenmoku --perf` measures, on the 1M-line (33 MB)
+  plain text file: launch to file shown (warm, or cold when reaching `main`
+  took over 50 ms, a newly written executable), the smooth and jump scrolls'
+  p99 frame interval and missed vsyncs out of 600 frames, memory at file
+  shown and after settling (the footprint on macOS, the resident set on
+  Linux), and animations: kiln-ui's motion notes every frame drawn with a
+  tween running and the first frame after them, in which it's done
+  (`kiln_ui::take_tween_frames`), and an animation runs from the first of
+  those frames to that one, with no cut-off, so a stall of any length inside
+  it counts. The longest animation, and the longest interval between two of
+  its frames, are measured, each window's apart; a repaint with no tween
+  running is no animation, and a run with none measures 0. One still
+  running when the run ends is measured to the end, and fails `--budgets`,
+  as do tween frames dropped before they were read. `--json <out>` writes
+  the values, unrounded, under the same keys; `--budgets perf-budgets.toml`
+  prints each beside its budget and exits 1 naming every value over, and
+  every budgeted value not measured (a failed memory query, a scroll with
+  too few frames), but for a launch's other startup budget (warm or cold),
+  listed as not measured. Without either flag the output is as it was.
+- `[bench]` holds criterion cases by full id: the keystroke bench's
+  `type/small` and `type/10k-rust`, the project tree's open, Cmd-P over
+  100k paths and project search over 40 MB. `scripts/bench-budgets.sh
+  [criterion-dir [budgets-file]]` compares each case's fastest sample under
+  `target/criterion` (several rounds' trees count, as for bench-compare.sh)
+  with its `fastest_ms`; a result file it can't read stops it (exit 2). The
+  keystroke cases' `p50_ms` and `p99_ms` are
+  over single keystrokes, which criterion's samples (batches) can't give, so
+  the keystroke bench writes them to `percentiles.json` beside each case's
+  `new/sample.json`. As a case starts it removes both, so one run's files
+  are never paired with another's; after criterion returns it writes
+  `percentiles.json` only beside a `sample.json` this run wrote, failing
+  naming the case otherwise (criterion's `--discard-baseline` writes none),
+  and copies that file's `times` into it as `sample_times`. bench-budgets.sh
+  fails on a `percentiles.json` with no `sample.json` beside it, and a case
+  run, in any round, without the `percentiles.json` of that run (matching
+  `sample_times`) fails as unread, whatever the other rounds hold. The
+  fastest sample is `scripts/criterion-fastest.jq`'s, shared with
+  bench-compare.sh. A case that wasn't run is listed as
+  missing and doesn't fail. Its fixture test is `scripts/test-bench-budgets.sh`.
+
+`crates/fastedit/src/perf_budgets.rs` reads the file: an unknown key or
+field is an error. `[perf]` keys are the ones `--perf` measures, and
+`[bench]` keys the cases `BENCH_CASES` there lists for the entry's bench;
+its tests check each of those against the bench's source.
 
 `--perf` opens a real window and prints:
 

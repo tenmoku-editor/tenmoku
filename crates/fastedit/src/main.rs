@@ -23,6 +23,7 @@ mod log_file;
 #[cfg(target_os = "macos")]
 mod mac_speller;
 mod perf;
+mod perf_budgets;
 mod plugin_registry_install;
 #[cfg(test)]
 mod plugin_registry_install_tests;
@@ -1122,11 +1123,16 @@ fn main() {
     // Before the command line is parsed: Velopack's `--veloapp-*` hook
     // launches would be unknown flags to it.
     velopack_update::startup();
-    let mut cli = cli::parse(std::env::args_os().skip(1).collect()).unwrap_or_else(|error| {
-        error.print();
-        std::process::exit(error.exit_code())
-    });
+    let (mut cli, perf_options) = cli::parse_with_perf(std::env::args_os().skip(1).collect())
+        .unwrap_or_else(|error| {
+            error.print();
+            std::process::exit(error.exit_code())
+        });
     let perf = cli.perf;
+    let perf_outputs = perf::Outputs {
+        budgets: (perf_options.budgets.as_deref()).map(perf_budgets::read_or_exit),
+        json: perf_options.json,
+    };
     let cli_wait = cli.wait;
     how.no_ipc |= perf;
     // The headless Velopack update, if asked for: never in a `--perf` or
@@ -1431,7 +1437,7 @@ fn main() {
         if perf {
             window
                 .update(cx, |_, window, cx| {
-                    perf::start(cx.entity(), startup, window)
+                    perf::start(cx.entity(), startup, perf_outputs, window)
                 })
                 .ok();
         }
