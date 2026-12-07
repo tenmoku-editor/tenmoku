@@ -1180,15 +1180,18 @@ mod process {
         until(cx, |cx| asking(&host, chat, cx) == ["later"]);
 
         std::fs::write(&target, "not json").unwrap();
-        until(cx, |_| turn.borrow().is_some());
+        // The turn may end before the host tells the chat why.
+        until(cx, |_| {
+            turn.borrow().is_some() && !states(&events, chat).is_empty()
+        });
         assert_eq!(turn.take().unwrap(), Ok(StopReason::Cancelled));
+        // Told once for each check that refuses, and one write can be seen
+        // twice: truncated, then with its text.
+        let told = states(&events, chat);
         assert!(
-            matches!(
-                states(&events, chat).as_slice(),
-                [Some(AgentState::SandboxLoosened(_))]
-            ),
-            "{:?}",
-            states(&events, chat)
+            told.iter()
+                .all(|state| matches!(state, Some(AgentState::SandboxLoosened(_)))),
+            "{told:?}"
         );
     }
 
