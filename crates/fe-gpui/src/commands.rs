@@ -472,6 +472,26 @@ impl EditorHost for ViewHost<'_> {
     }
 }
 
+/// Whether `invocation` is a jump or a page, whose scroll glides: the page
+/// keys, and vim's `gg`, `G`, `n` and `N`, its `z` keys and its page and
+/// half-page scrolls. A scroll of a row (`<C-e>`, `<C-y>`) and every other
+/// command's scroll land at once.
+fn glides(invocation: &Invocation) -> bool {
+    let arg = |name| invocation.args.get(name).and_then(|value| value.as_str());
+    match invocation.command.as_str() {
+        "editor.page_up"
+        | "editor.page_down"
+        | "editor.select_page_up"
+        | "editor.select_page_down" => true,
+        "vim.move" => matches!(
+            arg("motion"),
+            Some("document_start" | "document_end" | "search_next" | "search_previous")
+        ),
+        "vim.scroll" => !matches!(arg("action"), Some("line_down" | "line_up")),
+        _ => false,
+    }
+}
+
 /// Whether `invocation` places the view as nvim does: one of vim's scrolls
 /// (`zt`, `<C-e>`…), even one that leaves the top row where it is, or `H`,
 /// `M` or `L`, which move within the window nvim shows.
@@ -890,6 +910,16 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> Result<(), DispatchError> {
         let ok = result.is_ok();
+        // A jump's or a page's scroll glides there, from where the view is
+        // presented before any vim scroll below moves it. Any other command
+        // ends a glide where it is, and its own scroll (the caret revealed)
+        // lands at once; so does a search line's preview.
+        if ok && glides(invocation) && self.search_preview.is_none() {
+            self.glide_scroll();
+            self.glide_keyed |= invocation.source == Source::Keyboard;
+        } else {
+            self.stop_glide();
+        }
         match result {
             Ok(dispatched) => {
                 match dispatched.effect {

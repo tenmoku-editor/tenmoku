@@ -386,6 +386,8 @@ impl EditorView {
             return false;
         };
         self.select_match(found, cx);
+        // It follows the query as it's typed, at once.
+        self.glide_from = None;
         true
     }
 

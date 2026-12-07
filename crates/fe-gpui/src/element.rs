@@ -10,7 +10,7 @@ use std::{
 
 use fe_buffer::Text;
 use fe_display::{
-    CharWidth, LongRows, MAX_CLUSTER_BYTES,
+    BlockMap, CharWidth, DisplayMap, LongRows, MAX_CLUSTER_BYTES,
     layout::{
         self, Frame, FrameInput, FrameStyles, MeasuredLine, Rect, StyleRun, StyledSpan,
         TextMeasure, Vec2,
@@ -84,6 +84,39 @@ fn block_map(
     let ghost = ghost.and_then(|ghost| ghost_text::block(ghost, view));
     let host = host_blocks::blocks(view).chain(host_blocks::lens_blocks(lenses, view));
     fe_display::BlockMap::new((host.chain(proposal::blocks(hunks, view))).chain(ghost))
+}
+
+/// A scroll position held on the char first in view through a wrap slice,
+/// as [`fe_editor::EditorModel::wrap_pending_at`] holds the view's top: the
+/// char, how far down its display row, and how far into a block above it.
+#[derive(Clone, Copy)]
+struct WrapAnchor {
+    offset: usize,
+    within: f32,
+    in_block: f32,
+}
+
+impl WrapAnchor {
+    /// The anchor of `y`, in pixels, with the rows and blocks before the
+    /// slice.
+    fn at(y: f32, line_height: f32, display: &DisplayMap, blocks: &BlockMap) -> Self {
+        let screen_top = y / line_height;
+        let display_top = blocks.to_display_top(screen_top);
+        let in_block = screen_top - blocks.to_screen_top(display_top);
+        let top = display_top.max(0.);
+        let row = (top as u32).min(display.row_count().saturating_sub(1));
+        Self {
+            offset: display.row(row).range.start,
+            within: top - row as f32,
+            in_block,
+        }
+    }
+
+    /// Where it is in pixels with the rows and blocks after the slice.
+    fn place(self, line_height: f32, display: &DisplayMap, blocks: &BlockMap) -> f32 {
+        let row = display.row_for_offset(self.offset) as f32 + self.within;
+        (blocks.to_screen_top(row) + self.in_block).max(0.) * line_height
+    }
 }
 
 /// What one frame laid out: kept by the view for hit testing and IME.
@@ -1703,21 +1736,65 @@ impl Element for EditorElement {
             let widths = GlyphWidths::new(cx.text_system().clone(), &font, font_size);
             (LongRows::default(), widths)
         });
+        // A glide (`EditorView::glide_scroll`): one a command asked for
+        // starts from where the view was presented; one under way lays this
+        // frame out where it has got to, unless something scrolled the view
+        // since the last frame or asks to: a jump, the caret to reveal, the
+        // wheel, the host. An edit since the last frame, or the host placing
+        // the view, scrolls at once.
+        let (mut glide_from, mut gliding) = self.view.update(cx, |view, cx| {
+            view.glide_keyed = false;
+            let version = view.model.snapshot().version();
+            let edited = (view.layout.as_ref()).is_none_or(|layout| layout.version != version);
+            let asked = view.glide_from.is_some()
+                || view.autoscroll
+                || view.sticky_reveal.is_some()
+                || view.reveal_hunk.is_some();
+            let host_placed = view.host_top_holds();
+            let glide_from = (view.glide_from.take()).filter(|_| !edited && !host_placed);
+            let glide = view.glide.take();
+            let mut glide = glide.filter(|glide| !asked && glide.presented == view.scroll);
+            if let Some(glide_now) = glide {
+                let at = glide_now.sample(window, cx);
+                view.scroll.y = px(at.value);
+                if at.done {
+                    // Rows a wrap moved since may have taken the caret out
+                    // of view from the end: this frame brings it back.
+                    view.autoscroll |= glide_now.reveals && glide_now.moved;
+                    glide = None;
+                }
+            }
+            (glide_from.map(f32::from), glide)
+        });
+        // Whether a wrap slice moved where the glide asked for starts.
+        let mut from_moved = false;
         let pending = self.view.update(cx, |view, _| {
             if !view.model.display().wrap_is_pending() {
                 return false;
             }
             // The scroll goes by screen rows, which the blocks before and
             // after the wrap place. A top inside a block keeps its place
-            // above the display row below it.
+            // above the display row below it. So do a glide's ends and where
+            // one was asked to start from.
             let screen_top = f32::from(view.scroll.y) / line_height_f32;
             let blocks = block_map(view, &lenses, &hunks, ghost.as_ref());
             let display_top = blocks.to_display_top(screen_top);
             let in_block = screen_top - blocks.to_screen_top(display_top);
+            let anchor = |y: f32| WrapAnchor::at(y, line_height_f32, view.model.display(), &blocks);
+            let glide_anchors = gliding.map(|glide| (anchor(glide.from), anchor(glide.to)));
+            let from_anchor = glide_from.map(anchor);
             let (pending, top) = view.model.wrap_pending_at(display_top);
+            let blocks = block_map(view, &lenses, &hunks, ghost.as_ref());
+            let place =
+                |anchor: WrapAnchor| anchor.place(line_height_f32, view.model.display(), &blocks);
+            if let (Some(glide), Some((from, to))) = (&mut gliding, glide_anchors) {
+                (glide.from, glide.to) = (place(from), place(to));
+                glide.moved = true;
+            }
+            glide_from = from_anchor.map(place);
+            from_moved = glide_from.is_some();
             if !view.autoscroll {
-                let top =
-                    block_map(view, &lenses, &hunks, ghost.as_ref()).to_screen_top(top) + in_block;
+                let top = blocks.to_screen_top(top) + in_block;
                 view.scroll.y = px(top.max(0.) * line_height_f32);
             }
             pending
@@ -1981,6 +2058,30 @@ impl Element for EditorElement {
                 });
             }
         }
+        // Where a command scrolled the frame: it starts a glide there from
+        // where the view was, and this frame is laid out at the glide's
+        // start. Settled (reduced motion, a screenshot, tests that leave
+        // motion off), it's there already.
+        let glide_started = glide_from
+            .filter(|from| *from != frame.scroll.y)
+            .map(|from| crate::view::Glide::new(from, frame.scroll.y, input.autoscroll, cx))
+            .and_then(|mut glide| {
+                glide.moved = from_moved;
+                let at = glide.sample(window, cx);
+                if at.done {
+                    return None;
+                }
+                frame = settle(&FrameInput {
+                    scroll: Vec2 {
+                        x: frame.scroll.x,
+                        y: at.value,
+                    },
+                    autoscroll: false,
+                    styles: input.styles.clone(),
+                    ..input
+                });
+                Some(glide)
+            });
         // Autoscroll keeps the buffer caret in view, which is before the
         // inlay. While composing, the composition's caret inside it stays in
         // view too, as far inside the edge as autoscroll keeps a caret: the
@@ -2157,11 +2258,18 @@ impl Element for EditorElement {
                 view.hide_popover(cx);
             }
             view.scroll = scroll;
+            view.glide = (glide_started.or(gliding)).map(|mut glide| {
+                glide.presented = scroll;
+                glide
+            });
             view.autoscroll = false;
             view.clear_band = clear_later;
             view.band_spares_caret = spares;
             if revealed.is_some() {
                 view.sticky_reveal = None;
+            } else if view.sticky_reveal.is_some() {
+                // The header's reveal waits for a parse, and glides then.
+                view.glide_from = glide_from.map(px);
             }
             view.reveal_hunk = None;
             // A preview's match stays the caret the band clears until it's

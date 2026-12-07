@@ -121,6 +121,14 @@ pub struct EditorView {
     pub(crate) scroll: Point<Pixels>,
     /// Scroll the primary cursor into view on the next frame.
     pub(crate) autoscroll: bool,
+    /// Where the view was presented, down, when a command asked the next
+    /// frame to glide to where it scrolls ([`EditorView::glide_scroll`]).
+    pub(crate) glide_from: Option<Pixels>,
+    /// The glide under way, which frames lay out at until it ends.
+    pub(crate) glide: Option<Glide>,
+    /// A key's command asked for `glide_from`, which that key's own
+    /// listeners, after it, leave be. Until the next frame.
+    pub(crate) glide_keyed: bool,
     /// A vim scroll (`zt`, `<C-e>`, `H`…) placed the view, which keeps
     /// nvim's top rows, or the view is too short to show the caret's row
     /// below sticky scroll's band: the band leaves the caret's row out
@@ -440,6 +448,53 @@ struct Hover {
     scroll: Point<Pixels>,
 }
 
+/// A glide of the view down to where a command scrolled it
+/// ([`EditorView::glide_scroll`]): from `from` to `to`, in pixels, which a
+/// wrap still being found moves with the text, along kiln-ui's tween.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Glide {
+    /// How far along, from 0 to 1: the tween's curve and its frames.
+    progress: fe_ui::Tween,
+    pub(crate) from: f32,
+    pub(crate) to: f32,
+    /// The scroll the last frame laid out at: a view scrolled from it since,
+    /// by the wheel or the host, ends the glide.
+    pub(crate) presented: Point<Pixels>,
+    /// It's to where autoscroll put the caret, which its last frame then
+    /// keeps in view if a wrap moved its ends ([`Glide::moved`]).
+    pub(crate) reveals: bool,
+    /// A wrap slice moved its ends with the text since it started.
+    pub(crate) moved: bool,
+}
+
+impl Glide {
+    /// A glide starting now, over `motion.base`.
+    pub(crate) fn new(from: f32, to: f32, reveals: bool, cx: &App) -> Self {
+        Self {
+            progress: fe_ui::Tween::new(0., 1., fe_ui::MOTION_BASE, cx),
+            from,
+            to,
+            presented: Point::default(),
+            reveals,
+            moved: false,
+        }
+    }
+
+    /// Where it is now, asking for the next frame until it has ended, at
+    /// `to` exactly. Only while drawing.
+    pub(crate) fn sample(&self, window: &Window, cx: &App) -> fe_ui::TweenSample {
+        let at = self.progress.sample(window, cx);
+        let value = match at.done {
+            true => self.to,
+            false => self.from + (self.to - self.from) * at.value,
+        };
+        fe_ui::TweenSample {
+            value,
+            done: at.done,
+        }
+    }
+}
+
 /// What a mouse drag extends: characters, or whole words or rows starting
 /// from the range first clicked, or an alt-shift-drag's box from the
 /// (buffer row, display column) it started at; or the minimap's slider
@@ -489,6 +544,9 @@ impl EditorView {
             links: Default::default(),
             scroll: Point::default(),
             autoscroll: true,
+            glide_from: None,
+            glide: None,
+            glide_keyed: false,
             band_spares_caret: false,
             clear_band: false,
             reveal_hunk: None,
@@ -1002,6 +1060,7 @@ impl EditorView {
             reversed: false,
         }]);
         self.changed(cx);
+        self.glide_scroll();
     }
 
     /// Edits the text as the user would, with a host's replacements: `plan`
@@ -1116,6 +1175,40 @@ impl EditorView {
         self.autoscroll = false;
         self.band_spares_caret = scrolled;
         self.clear_band &= !scrolled;
+    }
+
+    /// Asks the next frame to glide from where the view is presented to
+    /// wherever it scrolls, over `motion.base`: for a jump or a page
+    /// ([`crate::commands`]' `glides`). Not after an edit since the last
+    /// frame, which scrolls at once ([`crate::element`]'s prepaint). Asked
+    /// again before that frame, it still glides from where the first ask
+    /// found the view.
+    pub(crate) fn glide_scroll(&mut self) {
+        self.glide_from.get_or_insert(self.scroll.y);
+    }
+
+    /// Ends a glide where it's presented, and drops one asked for that
+    /// hasn't started: as a key, a click, the wheel or any command but a
+    /// jump does. What they do next starts from there, at once.
+    pub(crate) fn stop_glide(&mut self) {
+        self.glide = None;
+        self.glide_from = None;
+    }
+
+    /// A key pressed: ends a glide, as [`EditorView::stop_glide`] does,
+    /// except one its own command asked for. GPUI runs a bound key's
+    /// command before the key's listeners, and a vim key's after.
+    fn key_stops_glide(&mut self) {
+        match std::mem::take(&mut self.glide_keyed) {
+            true => self.glide = None,
+            false => self.stop_glide(),
+        }
+    }
+
+    /// How far the view is scrolled across and down, in pixels, as the last
+    /// frame presented it: partway through a glide, where it had got to.
+    pub fn scroll_position(&self) -> Point<Pixels> {
+        self.scroll
     }
 
     /// The rows a page scrolls. Called as each dispatch starts, it also
@@ -1382,6 +1475,7 @@ impl EditorView {
         self.sticky_reveal = Some(header);
         self.autoscroll = false;
         self.clear_band = false;
+        self.glide_scroll();
         let from = self.model.snapshot().resolve(&from);
         cx.emit(EditorViewEvent::Jumped { from });
     }
@@ -1866,6 +1960,8 @@ impl EditorView {
     }
 
     fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The wheel moves the view from where it's presented, at once.
+        self.stop_glide();
         self.close_editor_menu_in(window, cx);
         let line_height = self
             .layout
@@ -2111,6 +2207,10 @@ impl Render for EditorView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
+            // Any press ends a glide where it's presented, before what it
+            // does: a sticky header's click glides from there.
+            .capture_any_mouse_down(cx.listener(|view, _, _, _| view.stop_glide()))
+            .capture_key_down(cx.listener(|view, _, _, _| view.key_stops_glide()))
             .on_modifiers_changed(crate::element::modifiers_changed)
             .on_action(cx.listener(|view, run: &RunCommand, window, cx| {
                 // A key ends vim's message (a palette's command doesn't).
