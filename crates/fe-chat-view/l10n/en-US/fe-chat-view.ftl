@@ -142,3 +142,14 @@ chat-view-permission-in-project = This runs in your project folder and can chang
 chat-view-permission-allow-once = Allow Once
 chat-view-permission-allow-chat = Allow for This Chat
 chat-view-permission-deny = Deny
+
+## The chooser shown while the chat can't send: the host's rows, and these.
+
+# A row's state while the host finds it out.
+chat-view-setup-checking = Checking…
+# A ready row's button: chat this way.
+chat-view-setup-choose = Use
+# A row that needs setup: look again, after installing what was missing.
+chat-view-setup-retry = Check Again
+# The link under the rows to the agent settings.
+chat-view-setup-settings = Open agent settings

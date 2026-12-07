@@ -35,6 +35,7 @@ use serde_json::Value;
 use crate::{
     COMPOSER_CONTEXT,
     reply::{self, BlockState, CodeBlock, CodeSpan, CodeSpans, Documents, HeaderAt},
+    setup::{ChatSetup, SETUP_SELECTOR},
     tool_rows::{PermissionAnswer, Tools},
 };
 
@@ -257,6 +258,9 @@ pub struct ChatView {
     hosted: bool,
     /// Why sending can't go, as the host set it.
     blocked: Option<SendBlock>,
+    /// The host's chooser, shown while the chat can't send and has no
+    /// turns ([`ChatView::set_setup`]).
+    pub(crate) setup: Option<ChatSetup>,
     _composer_changed: Subscription,
 }
 
@@ -426,7 +430,7 @@ impl ChatView {
         view
     }
 
-    fn make(
+    pub(crate) fn make(
         provider: Option<Arc<dyn ChatProvider>>,
         mut conversation: Conversation,
         options: ChatOptions,
@@ -473,6 +477,7 @@ impl ChatView {
             tools: Tools::default(),
             hosted: false,
             blocked: None,
+            setup: None,
             _composer_changed: composer_changed,
         }
     }
@@ -499,7 +504,49 @@ impl ChatView {
     /// Whether a send can go, as far as the view goes: a provider, or a
     /// host, and nothing in the send's place.
     fn can_send(&self) -> bool {
-        (self.provider.is_some() || self.hosted) && self.blocked.is_none()
+        (self.provider.is_some() || self.hosted) && self.blocked.is_none() && !self.setup_shown()
+    }
+
+    /// Sets the chooser shown in place of the empty transcript while the
+    /// chat can't send (see [`crate::setup`]): a view with no provider
+    /// shows it, or with `None` the no-key state's heading and Set API Key
+    /// button; a hosted view shows it only while it is set, and sends
+    /// nothing meanwhile. A chat with turns never shows it.
+    pub fn set_setup(&mut self, setup: Option<ChatSetup>, cx: &mut Context<Self>) {
+        if self.setup != setup {
+            self.setup = setup;
+            self.lock_composer(cx);
+            cx.notify();
+        }
+    }
+
+    /// The chooser set by the host.
+    pub fn setup(&self) -> Option<&ChatSetup> {
+        self.setup.as_ref()
+    }
+
+    /// Whether the chooser would show with one set: the chat has no turns
+    /// and is hosted or has no provider. A host reads it to know whether
+    /// to find out its rows' state.
+    pub fn setup_wanted(&self) -> bool {
+        self.conversation.turns.is_empty() && (self.hosted || self.provider.is_none())
+    }
+
+    /// Whether the chooser shows in place of the transcript now.
+    pub fn setup_shown(&self) -> bool {
+        self.setup_wanted() && (!self.hosted || self.setup.is_some())
+    }
+
+    /// Whether the composer is read-only: nothing can send for want of a
+    /// provider, or for the chooser in a hosted view.
+    fn locked(&self) -> bool {
+        (self.provider.is_none() && !self.hosted) || (self.hosted && self.setup_shown())
+    }
+
+    fn lock_composer(&mut self, cx: &mut Context<Self>) {
+        let read_only = self.locked();
+        self.composer
+            .update(cx, |composer, cx| composer.set_read_only(read_only, cx));
     }
 
     /// Shows why a send can't go in place of the composer's send: `text`,
@@ -643,10 +690,8 @@ impl ChatView {
         if self.hosted {
             return;
         }
-        let read_only = provider.is_none();
         self.provider = provider;
-        self.composer
-            .update(cx, |composer, cx| composer.set_read_only(read_only, cx));
+        self.lock_composer(cx);
         cx.notify();
     }
 
@@ -1571,7 +1616,7 @@ impl ChatView {
         let rows = editor.model().display().row_count().clamp(1, COMPOSER_ROWS);
         let height = line_height * rows as f32 + px(2.);
         let empty = editor.model().text().to_string().trim().is_empty();
-        let no_key = self.provider.is_none() && !self.hosted;
+        let no_key = self.locked();
         // A prompt waiting keeps the turn waiting, and Stop closes it.
         let button = if let Some(block) = &self.blocked
             && !self.is_streaming()
@@ -1737,24 +1782,30 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// Over a chat with turns whose key went: what the chooser says with
+    /// no rows, as a bar.
     fn render_no_key(&self, ui: &UiTheme, cx: &mut Context<Self>) -> AnyElement {
-        let set_key = cx.listener(|_, _, _, cx| cx.emit(ChatViewEvent::SetKeyRequested));
         v_flex()
-            .debug_selector(|| "chat-no-key".into())
+            .debug_selector(|| SETUP_SELECTOR.into())
             .gap_2()
             .p_3()
             .items_center()
             .text_color(ui.text)
             .child(tr!("chat-view-no-key"))
-            .child(
-                Button::new("chat-set-key", text!("chat-view-action-set-key"))
-                    .small()
-                    .primary()
-                    .debug_selector(|| "chat-set-key".into())
-                    .on_click(set_key),
-            )
+            .child(set_key_button(cx))
             .into_any_element()
     }
+}
+
+/// The Set API Key button, which asks the host for the key: the no-key
+/// state's, and the chooser's API key row's.
+pub(crate) fn set_key_button(cx: &mut Context<ChatView>) -> impl IntoElement + use<> {
+    let set_key = cx.listener(|_, _, _, cx| cx.emit(ChatViewEvent::SetKeyRequested));
+    Button::new("chat-set-key", text!("chat-view-action-set-key"))
+        .small()
+        .primary()
+        .debug_selector(|| "chat-set-key".into())
+        .on_click(set_key)
 }
 
 impl Render for ChatView {
@@ -1789,7 +1840,16 @@ impl Render for ChatView {
                 .child(SharedString::from(meter))
         });
         let notice = self.notice.then(|| self.render_notice(&ui, cx));
-        let no_key = (self.provider.is_none() && !self.hosted).then(|| self.render_no_key(&ui, cx));
+        // The chooser takes the empty transcript's place; a chat with turns
+        // and no key says so over them.
+        let setup = self.setup_shown();
+        let no_key = (!setup && self.provider.is_none() && !self.hosted)
+            .then(|| self.render_no_key(&ui, cx));
+        let transcript = if setup {
+            self.render_setup(&ui, cx)
+        } else {
+            transcript.into_any_element()
+        };
         let blocked = self.blocked.as_ref().map(|block| {
             v_flex()
                 .debug_selector(|| "chat-blocked".into())

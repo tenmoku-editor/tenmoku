@@ -238,6 +238,24 @@ workbench-chat-agent-failed = Claude Agent couldn't go on.
 workbench-chat-agent-untrusted = Claude Agent stopped: this folder isn't trusted any more.
 workbench-chat-agent-resuming = Resuming the Claude Agent session…
 workbench-chat-agent-stopping = Stopping the Claude Agent turn…
+
+## The chooser a chat shows while it can't send (chat_onboarding.rs, T839).
+## "Claude Agent" is the label; "Claude Code" names the installed program.
+
+workbench-chat-setup-heading = Choose how to chat
+workbench-chat-setup-hint = Pick an agent for this chat. You can switch in the header while a chat is empty.
+workbench-chat-setup-agent-detail = Uses your installed Claude Code and its own login
+workbench-chat-setup-api-detail = Pay per use with your Anthropic API key
+workbench-chat-setup-api-no-key = No API key yet
+workbench-chat-setup-agent-untrusted = Claude Agent works only in a trusted folder.
+# Ready, with what was found. $claude and $adapter are versions, or
+# workbench-chat-setup-version-unknown.
+workbench-chat-setup-agent-ready = Claude Code { $claude }, adapter { $adapter }
+workbench-chat-setup-version-unknown = version unknown
+workbench-chat-setup-claude-configured = The program set in `agents.claude_code.claude` can't be run.
+workbench-chat-setup-adapter-configured = The adapter set in `agents.claude_code.adapter` can't be run.
+# $version is the adapter's, $floor the oldest Claude Agent works with.
+workbench-chat-setup-adapter-too-old = The Claude Agent adapter is { $version }: update it to { $floor } or later.
 workbench-chat-agent-cant-resume = This Claude Agent session can't be resumed.
 workbench-chat-agent-copy-command = Copy Command
 workbench-chat-agent-retry = Retry

@@ -34,6 +34,7 @@ mod ai_changes_panel;
 mod auto_save;
 mod build_runner;
 mod build_timeline_view;
+mod chat_onboarding;
 mod chat_panel;
 mod chat_tool_loop;
 mod closed_editors;
@@ -340,6 +341,8 @@ pub fn init(cx: &mut App) {
     // The AI chat's view's commands, and `chat.open` from anywhere.
     fe_chat_view::init(cx);
     chat_panel::init(cx);
+    // The chooser in chats that can't send yet.
+    chat_onboarding::init(cx);
     // Each window's claim on its root's lanes, and their record.
     lane_record::init(cx);
     // One buffer per file for every lane, and the editors taking it.

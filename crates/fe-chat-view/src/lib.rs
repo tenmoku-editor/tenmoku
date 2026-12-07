@@ -18,17 +18,24 @@
 //!   [`ChatView::ask_permission`]), and the user's answers come back as
 //!   [`ToolEvent::PermissionAnswered`].
 //!
+//! - While it can't send and has no turns, it shows the host's chooser of
+//!   ways to chat in place of the transcript ([`ChatView::set_setup`],
+//!   [`setup`]).
+//!
 //! It knows nothing of fastedit's workbench: the host gives it a provider
-//! and context items and listens for [`ChatViewEvent`]s.
+//! and context items and listens for [`ChatViewEvent`]s and
+//! [`SetupEvent`]s.
 
 use gpui::App;
 
 pub mod l10n;
 mod reply;
+pub mod setup;
 mod tool_rows;
 mod view;
 
 pub use reply::{BlockState, CodeBlock};
+pub use setup::{ChatSetup, SetupAction, SetupEvent, SetupRow, SetupState};
 pub use tool_rows::{
     CommandOutcome, DiffPreview, OfferedOption, PREVIEW_ROWS, PermissionAnswer, PermissionChoices,
     PermissionPrompt, PlanEntry, PlanStatus, ToolEvent, ToolKind, ToolLocation, ToolRow,

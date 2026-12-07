@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use fe_chat::{ContextItem, ContextKind, Rows};
+use fe_chat::{ChatKind, ContextItem, ContextKind, Rows};
 use gpui::{Context, Focusable as _, Window};
 use kiln_l10n::tr;
 
@@ -187,6 +187,29 @@ impl Workbench {
                 panel.finish_ask(&ask.prompt, trusted, window, cx);
             }
         });
+    }
+}
+
+/// The chat chooser's reach into the panel (`chat_onboarding`, T839): the
+/// header's Agent choice, read and made as its button makes it.
+impl ChatPanel {
+    /// The shown chat's agent.
+    pub(crate) fn agent_kind(&self) -> ChatKind {
+        self.shown_kind()
+    }
+
+    /// Makes the shown chat one of `kind`, as the header's Agent choice
+    /// does: only while it's empty, and Claude Agent only where it's
+    /// offered. New chats then start with it.
+    pub(crate) fn choose_agent(
+        &mut self,
+        kind: ChatKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shown_kind() != kind {
+            self.toggle_agent(window, cx);
+        }
     }
 }
 
