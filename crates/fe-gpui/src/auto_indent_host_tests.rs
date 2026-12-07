@@ -1,9 +1,9 @@
 use std::time::{Duration, Instant};
 
 use crate::tests::{editor, state};
-use fe_buffer::{Buffer, Origin, ResolvedSelection};
+use fe_buffer::{Buffer, BufferSnapshot, Origin, ResolvedSelection};
 use fe_command::{Invocation, Source};
-use fe_syntax::{Syntax, language_by_name};
+use fe_syntax::{Language, Syntax, language_by_name};
 use gpui::{Entity, TestAppContext, VisualTestContext};
 
 use super::{SEEDS, reparsed};
@@ -103,13 +103,26 @@ fn before_the_tree_catches_up(cx: &mut TestAppContext) {
     assert_eq!(state(&view, cx), "fn main() {\n    x;\n}|");
 }
 
+/// A `syntax` of `snapshot`, parsed however long that takes. Not
+/// `ParseJob::run`, which gives up after 5 s: a parse of these big files
+/// takes longer on a loaded machine, leaving no tree to test with.
+fn parsed(language: &'static Language, snapshot: &BufferSnapshot) -> Syntax {
+    let mut syntax = Syntax::new(language, snapshot);
+    let parsed = syntax
+        .parse_job()
+        .parse(|| false)
+        .expect("never out of time");
+    syntax.finish(parsed);
+    assert!(syntax.tree().is_some() && !syntax.needs_parse());
+    syntax
+}
+
 #[test]
 fn a_stale_tree_is_parsed_within_the_time() {
     let item = "fn f(x: u32) -> u32 {\n    let y = x + 1;\n    if y > 2 { y } else { x }\n}\n";
     let mut buffer = Buffer::new(&item.repeat(8000));
     let rust = language_by_name("rust").expect("rust is built in");
-    let mut syntax = Syntax::new(rust, &buffer.snapshot());
-    syntax.finish(syntax.parse_job().run());
+    let mut syntax = parsed(rust, &buffer.snapshot());
 
     // A tree parsed at its version seeds the copy.
     buffer.edit([(0..0, "\n")], Origin::User);
@@ -151,8 +164,7 @@ fn a_slow_seed_stops_at_the_deadline() {
     let item = "fn f(x: u32 -> u32 {\n    let y = x + ;\n    if y > 2 { y  else { x }\n}}\n";
     let mut buffer = Buffer::new(&item.repeat(8000));
     let rust = language_by_name("rust").expect("rust is built in");
-    let mut syntax = Syntax::new(rust, &buffer.snapshot());
-    syntax.finish(syntax.parse_job().run());
+    let syntax = parsed(rust, &buffer.snapshot());
     buffer.edit([(0..0, "\n")], Origin::User);
     assert!(!syntax.needs_parse());
 
@@ -178,16 +190,15 @@ fn a_slow_seed_still_catches_up_by_a_long_deadline() {
     let item = "fn f(x: u32 -> u32 {\n    let y = x + ;\n    if y > 2 { y  else { x }\n}}\n";
     let mut buffer = Buffer::new(&item.repeat(8000));
     let rust = language_by_name("rust").expect("rust is built in");
-    let mut syntax = Syntax::new(rust, &buffer.snapshot());
-    syntax.finish(syntax.parse_job().run());
+    let syntax = parsed(rust, &buffer.snapshot());
     buffer.edit([(0..0, "\n")], Origin::User);
 
     // What the call did, not how long it took: how slow a seed is depends on
     // the machine, and a fast one made a lower bound on time fail.
     let snapshot = buffer.snapshot();
-    // The seed's preconditions: a tree parsed at its own version, behind
-    // the snapshot.
-    assert!(syntax.tree().is_some() && !syntax.needs_parse());
+    // The seed's preconditions: a tree parsed at its own version (`parsed`),
+    // behind the snapshot.
+    assert!(!syntax.needs_parse());
     assert_ne!(syntax.version(), snapshot.version());
     let seeds = SEEDS.with(|n| n.get());
     let caught_up = reparsed(&syntax, &snapshot, Instant::now() + Duration::from_secs(60))
