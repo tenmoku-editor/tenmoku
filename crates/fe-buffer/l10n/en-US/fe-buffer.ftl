@@ -6,6 +6,7 @@ buffer-edit-foreign-snapshot = the snapshot belongs to a different buffer, a new
 buffer-edit-conflict = edit { $index } conflicts with changes made since the snapshot
 buffer-edit-no-such-transaction = the transaction was undone, or is no longer in the history
 buffer-undo-conflict = transaction { $transaction } was changed by later edits
+buffer-redo-branch-not-a-child = change { $seq } isn't an undone change made from the current state
 
 ## Saving
 

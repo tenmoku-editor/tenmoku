@@ -36,14 +36,14 @@ struct IdealChar {
 }
 
 #[derive(Default)]
-struct Ideal {
+pub(super) struct Ideal {
     /// Every character ever present, in document order.
     chars: Vec<IdealChar>,
-    undone: HashSet<TransactionId>,
+    pub(super) undone: HashSet<TransactionId>,
 }
 
 impl Ideal {
-    fn new(text: &str) -> Self {
+    pub(super) fn new(text: &str) -> Self {
         Self {
             chars: text
                 .chars()
@@ -66,7 +66,7 @@ impl Ideal {
             && ch.deleted_by.iter().all(|&t| !self.active(t))
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         self.chars
             .iter()
             .filter(|ch| self.visible(ch))
@@ -79,7 +79,7 @@ impl Ideal {
     /// character identity, which characters go and which character new text
     /// follows, because in mixed sessions the reference's order may
     /// legitimately differ from the buffer's.
-    fn edit(
+    pub(super) fn edit(
         &mut self,
         transaction: TransactionId,
         buffer_text: &str,
@@ -142,7 +142,7 @@ impl Ideal {
 }
 
 /// Hands out characters that never repeat, of 3 and 4 bytes.
-struct UniqueChars(u32);
+pub(super) struct UniqueChars(pub(super) u32);
 
 impl UniqueChars {
     fn next(&mut self, rng: &mut impl Rng) -> char {
@@ -155,7 +155,7 @@ impl UniqueChars {
         char::from_u32(base + self.0).expect("in a CJK block")
     }
 
-    fn string(&mut self, rng: &mut impl Rng, len: usize) -> String {
+    pub(super) fn string(&mut self, rng: &mut impl Rng, len: usize) -> String {
         (0..len).map(|_| self.next(rng)).collect()
     }
 }
@@ -201,7 +201,7 @@ fn pick_offset(rng: &mut impl Rng, text: &str, hot: &[usize]) -> usize {
 
 /// Sorted, non-overlapping edits (touching allowed, at most one insertion
 /// per offset), with fresh unique text.
-fn random_batch(
+pub(super) fn random_batch(
     rng: &mut impl Rng,
     text: &str,
     hot: &[usize],
@@ -370,7 +370,7 @@ fn execute(initial: &str, ops: &[Op], single_origin: bool) -> Result<Stats, Stri
 
 /// Whether the characters of `now` that also appear in `earlier` are still
 /// in `earlier`'s order. Characters are unique, so this is well defined.
-fn keeps_order(earlier: &str, now: &str) -> bool {
+pub(super) fn keeps_order(earlier: &str, now: &str) -> bool {
     let rank: std::collections::HashMap<char, usize> = earlier
         .chars()
         .enumerate()

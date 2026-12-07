@@ -11,6 +11,7 @@ mod ideal;
 mod invariants;
 mod log_compaction;
 mod memory;
+mod undo_tree;
 
 fn ai() -> Origin {
     Origin::Ai {

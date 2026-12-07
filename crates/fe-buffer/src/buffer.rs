@@ -1,5 +1,6 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fs::File,
     io,
     ops::Range,
@@ -22,6 +23,7 @@ use crate::{
         MAX_BYTES, MAX_ENTRIES, UndoBatch, UndoEdit, UndoEntry, UndoImportError, UndoRecord,
         text_hash,
     },
+    undo_tree::{BranchError, UndoNode, UndoPath, UndoTree, UndoWalk},
 };
 
 /// Who made an edit. Undo can be scoped by origin, so the AI's edits can be
@@ -143,6 +145,9 @@ pub struct SaveSnapshot {
     replaced_on_read: Option<FileEncoding>,
     /// The history as of the snapshot, for [`Buffer::history_writes`].
     write_mark: Arc<[OriginMark]>,
+    /// [`Buffer::history_revision`] as of the snapshot: a node that gained
+    /// a batch since no longer holds the text saved.
+    write_revision: u64,
 }
 
 impl SaveSnapshot {
@@ -239,7 +244,8 @@ pub struct Buffer {
     /// See [`Buffer::history_revision`].
     history_revision: u64,
     /// How many undone (redoable) transactions each origin has, so edits only
-    /// scan the history to discard redos when there are some.
+    /// scan the history to discard redos when there are some. Never fewer
+    /// than its current branch's undone entries.
     redoable: HashMap<Origin, usize>,
     /// Text bytes each origin's history entries hold; see [`entry_bytes`].
     history_bytes: HashMap<Origin, usize>,
@@ -285,10 +291,14 @@ pub struct Buffer {
     writes: VecDeque<WriteMark>,
     /// How many saves there have been, numbering them.
     writes_made: u64,
-    /// How many of each origin's transactions the history limit or
-    /// [`Buffer::compact_log`] dropped, so a save made before can tell that
-    /// undo no longer reaches it.
+    /// How many of each origin's transactions on its current branch the
+    /// history limit or [`Buffer::compact_log`] dropped, so a save made
+    /// before can tell that undo no longer reaches it. Abandoned branches'
+    /// drops are counted in [`OriginTree::dropped`] only: before branches
+    /// were kept, those entries were discarded, uncounted.
     dropped: HashMap<Origin, u64>,
+    /// Each origin's undo tree bookkeeping; see [`Buffer::undo_tree`].
+    trees: HashMap<Origin, OriginTree>,
     pub(crate) subscribers: Vec<Weak<Mutex<Vec<BufferEvent>>>>,
 }
 
@@ -328,6 +338,87 @@ struct HistoryEntry {
     /// The line endings before and after, for the entry
     /// [`Buffer::change_line_ending`] records.
     line_ending: Option<(LineEnding, LineEnding)>,
+    /// Its change number in its origin's undo tree ([`UndoNode::seq`]), or
+    /// 0 while it isn't a node yet: an open transaction that hasn't
+    /// changed anything.
+    seq: u64,
+    /// The state it was made from: its parent node's `seq`, 0 for the root.
+    parent: u64,
+    /// While undone, whether redo from its parent's state reapplies it:
+    /// the entry undone last from there, or the one
+    /// [`Buffer::set_redo_branch`] chose. A new change from that state
+    /// clears it, abandoning the branch.
+    chosen: bool,
+    /// The saves made at the state it leaves, oldest first, at most
+    /// [`MAX_WRITES`]: each one's number and the
+    /// [`Buffer::history_revision`] as of its snapshot. A save holds the
+    /// state's text only while no node on its path has gained a batch
+    /// since (`grown_at`).
+    saves: Vec<(u64, u64)>,
+    /// The [`Buffer::history_revision`] at which it last gained a batch
+    /// after becoming a node (an open transaction, or
+    /// [`Buffer::edit_in`]); 0 if it never has.
+    grown_at: u64,
+    /// Nodes of its origin applied, off the path to its parent, when it was
+    /// made ([`UndoNode::with`]): its state is its parent's, these and
+    /// itself. Empty but for a change made while undo had taken back a
+    /// node from under a later one (see [`Buffer::grow_entry`]).
+    with: Vec<u64>,
+}
+
+impl HistoryEntry {
+    fn new(
+        id: TransactionId,
+        at_unix_ms: u64,
+        origin: Origin,
+        batches: Vec<AppliedBatch>,
+        line_ending: Option<(LineEnding, LineEnding)>,
+    ) -> Self {
+        Self {
+            id,
+            at_unix_ms,
+            origin,
+            batches,
+            undone: None,
+            line_ending,
+            seq: 0,
+            parent: 0,
+            chosen: false,
+            saves: Vec::new(),
+            grown_at: 0,
+            with: Vec::new(),
+        }
+    }
+
+    fn applied(&self) -> bool {
+        self.undone.is_none()
+    }
+}
+
+/// One origin's undo tree, beyond what its entries hold.
+#[derive(Default)]
+struct OriginTree {
+    /// The last change number given out; never reused.
+    last: u64,
+    /// The numbers of the saves made at the root state, oldest first, at
+    /// most [`MAX_WRITES`].
+    root_saves: Vec<u64>,
+    /// How many of its nodes were dropped, from any branch.
+    dropped: u64,
+    /// Whether it may have nodes off its current branch. While it's
+    /// false, the history limit drops entries without walking the tree.
+    maybe_abandoned: bool,
+    /// Whether a node may come before its parent in the history, or have
+    /// `with` states ([`Buffer::grow_entry`]). While it's false, its
+    /// applied nodes are the path to its newest applied one, in history
+    /// order, and the quick ways of finding the current state and trimming
+    /// hold.
+    late: bool,
+    /// The entry [`Buffer::set_redo_branch`] chose for this origin's next
+    /// redo. The origin's own undo, redo or new change cancels it; another
+    /// origin's doesn't. It holds only while that entry is still an undone
+    /// child of the current state, chosen.
+    redo_next: Option<TransactionId>,
 }
 
 struct Undone {
@@ -380,7 +471,7 @@ struct WriteMark {
 }
 
 /// One origin's history as of a save.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct OriginMark {
     origin: Origin,
     /// Its newest applied transaction, if it had one.
@@ -391,6 +482,11 @@ struct OriginMark {
     batches: usize,
     /// How many of its transactions had been dropped from the history.
     dropped: u64,
+    /// When its applied nodes were no state of its tree (undo had taken a
+    /// node back from under a late one, [`UndoNode::with`]): the
+    /// transactions applied, whose batches `batches` counts. Such a save
+    /// is on no node.
+    between: Option<Arc<[TransactionId]>>,
 }
 
 /// A save in [`Buffer::history_writes`].
@@ -579,14 +675,9 @@ impl Buffer {
         let id = self.next_transaction_id();
         *self.history_bytes.entry(origin.clone()).or_default() += ENTRY_OVERHEAD;
         let at_unix_ms = self.now();
-        self.history.push_back(HistoryEntry {
-            at_unix_ms,
-            id,
-            origin,
-            batches: Vec::new(),
-            undone: None,
-            line_ending: None,
-        });
+        self.history
+            .push_back(HistoryEntry::new(id, at_unix_ms, origin, Vec::new(), None));
+        self.make_node(self.history.len() - 1);
         id
     }
 
@@ -666,6 +757,7 @@ impl Buffer {
             writes: VecDeque::new(),
             writes_made: 0,
             dropped: HashMap::new(),
+            trees: HashMap::new(),
             snapshot: BufferSnapshot {
                 id: BufferId(NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed)),
                 text,
@@ -820,14 +912,14 @@ impl Buffer {
         let id = self.next_transaction_id();
         *self.history_bytes.entry(origin.clone()).or_default() += ENTRY_OVERHEAD;
         let at_unix_ms = self.now();
-        self.history.push_back(HistoryEntry {
-            at_unix_ms,
+        self.history.push_back(HistoryEntry::new(
             id,
-            origin: origin.clone(),
-            batches: Vec::new(),
-            undone: None,
-            line_ending: Some((self.line_ending, line_ending)),
-        });
+            at_unix_ms,
+            origin.clone(),
+            Vec::new(),
+            Some((self.line_ending, line_ending)),
+        ));
+        self.make_node(self.history.len() - 1);
         self.line_ending = line_ending;
         self.pending_line_ending = None;
         self.trim_history(&origin, None);
@@ -942,6 +1034,7 @@ impl Buffer {
             encoding: encoding.unwrap_or(self.encoding),
             replaced_on_read: self.replaced_on_read.then_some(self.encoding),
             write_mark: self.write_mark(),
+            write_revision: self.history_revision,
         }
     }
 
@@ -970,7 +1063,7 @@ impl Buffer {
     /// is one of [`Buffer::history_writes`].
     pub fn did_save(&mut self) {
         let mark = self.write_mark();
-        self.note_write(mark);
+        self.note_write(mark, self.history_revision);
         self.mark_saved();
         self.rebase_pending();
     }
@@ -995,7 +1088,7 @@ impl Buffer {
     /// until they're undone, or retyped back to the snapshot's text.
     pub fn did_save_snapshot(&mut self, snapshot: &SaveSnapshot, stamp: Option<DiskStamp>) {
         debug_assert_eq!(snapshot.buffer, self.id(), "another buffer's snapshot");
-        self.note_write(snapshot.write_mark.clone());
+        self.note_write(snapshot.write_mark.clone(), snapshot.write_revision);
         // A pending format the snapshot wrote is the file's now.
         if self.pending_line_ending.map(|(_, to)| to) == Some(snapshot.line_ending) {
             self.pending_line_ending = None;
@@ -1146,19 +1239,20 @@ impl Buffer {
     /// first, then the undone ones in the order redo reapplies them. An
     /// open transaction that hasn't changed anything yet isn't one.
     ///
-    /// For one origin, whose history is linear (a new change discards its
-    /// redos), the applied ones are the steps undo takes back, newest
-    /// first, and the undone ones those redo takes forward.
+    /// Only each origin's current branch counts (see
+    /// [`Buffer::undo_tree`]): for one origin, the applied ones are the
+    /// steps undo takes back, newest first, and the undone ones those redo
+    /// takes forward. Abandoned branches are left out.
     pub fn history_times(&self, filter: impl Fn(&Origin) -> bool) -> Vec<HistoryTime> {
         let time = |entry: &HistoryEntry| HistoryTime {
             transaction: entry.id,
             at_unix_ms: entry.at_unix_ms,
             undone: entry.undone.is_some(),
         };
-        let reachable: Vec<&HistoryEntry> = self
-            .history
-            .iter()
-            .filter(|entry| filter(&entry.origin) && self.reachable(entry))
+        let on = self.branch_flags();
+        let reachable: Vec<&HistoryEntry> = (self.history.iter().zip(&on))
+            .filter(|(entry, on)| **on && filter(&entry.origin) && self.reachable(entry))
+            .map(|(entry, _)| entry)
             .collect();
         let mut undone: Vec<&HistoryEntry> = reachable
             .iter()
@@ -1183,15 +1277,23 @@ impl Buffer {
     /// changes of the origins `filter` matches go, oldest first, of the
     /// newest 256. For one origin, undoing or redoing until the save's
     /// [`HistoryWrite::transaction`] is its newest applied one (none at
-    /// all for `None`) gives the text as it was saved.
+    /// all for `None`) gives the text as it was saved; in a tree where undo
+    /// took a node back from under a later one ([`UndoNode::with`]), the
+    /// transaction is that of the saved state's node, which
+    /// [`Buffer::undo_to`] reaches, and for a save made while the text was
+    /// no state of the tree, the newest applied, as ever, with the
+    /// transactions then applied making its state.
     ///
     /// A save is left out once that can't be: a transaction it had applied
-    /// was discarded as a redo by a newer change, or one up to its newest
-    /// gained a batch after it (an open transaction, or
+    /// is off the current branch (a newer change abandoned it as a redo;
+    /// [`Buffer::undo_tree`] still marks the save on its node), or one in
+    /// the state saved (its newest's path, not by transaction order) gained
+    /// a batch after it (an open transaction, or
     /// [`Buffer::edit_in`]), or the history limit or
-    /// [`Buffer::compact_log`] dropped one of the origin's transactions
-    /// since.
+    /// [`Buffer::compact_log`] dropped one of the origin's current-branch
+    /// transactions since.
     pub fn history_writes(&self, filter: impl Fn(&Origin) -> bool) -> Vec<HistoryWrite> {
+        let on = self.branch_flags();
         self.writes
             .iter()
             .filter_map(|write| {
@@ -1204,7 +1306,7 @@ impl Buffer {
                         && filter(origin)
                         && !matching.iter().any(|mark| mark.origin == *origin)
                 });
-                let reached = matching.iter().all(|mark| self.still_reaches(mark));
+                let reached = matching.iter().all(|mark| self.still_reaches(mark, &on));
                 (reached && !unmarked_dropped).then(|| HistoryWrite {
                     number: write.number,
                     transaction: matching.iter().filter_map(|mark| mark.newest).max(),
@@ -1213,25 +1315,67 @@ impl Buffer {
             .collect()
     }
 
-    /// Whether undo and redo still reach the history `mark` saw.
-    fn still_reaches(&self, mark: &OriginMark) -> bool {
+    /// Whether undo and redo still reach the history `mark` saw: its newest
+    /// transaction is on the current branch (`on`, from
+    /// [`Buffer::branch_flags`]), as are the same batches up to it; for a
+    /// save between states, every transaction then applied is.
+    fn still_reaches(&self, mark: &OriginMark, on: &[bool]) -> bool {
         let dropped = self.dropped.get(&mark.origin).copied().unwrap_or(0);
+        let on_branch = |id: &TransactionId| {
+            (self.history.iter().zip(on)).any(|(entry, on)| *on && entry.id == *id)
+        };
         dropped == mark.dropped
             && mark.newest.is_none_or(|newest| {
-                self.history.iter().any(|entry| entry.id == newest)
-                    && self.batches_through(&mark.origin, Some(newest)) == mark.batches
+                on_branch(&newest)
+                    && match &mark.between {
+                        Some(ids) => {
+                            ids.iter().all(on_branch) && self.batches_of(ids) == mark.batches
+                        }
+                        None => {
+                            self.batches_through(&mark.origin, Some(newest), on) == mark.batches
+                        }
+                    }
             })
     }
 
-    /// How many batches `origin`'s transactions up to `newest` hold,
-    /// applied or undone.
-    fn batches_through(&self, origin: &Origin, newest: Option<TransactionId>) -> usize {
+    /// How many batches the transactions `ids` hold, applied or undone.
+    fn batches_of(&self, ids: &[TransactionId]) -> usize {
+        (self.history.iter())
+            .filter(|entry| ids.contains(&entry.id))
+            .map(|entry| {
+                (entry.undone.as_ref()).map_or(entry.batches.len(), |undone| undone.batches.len())
+            })
+            .sum()
+    }
+
+    /// How many batches the state `newest` leaves holds, applied or
+    /// undone: the transactions of `origin` in the tree's state of its node
+    /// ([`Buffer::state_of`]), or for an entry that isn't a node, those on
+    /// the current branch (`on`) up to it in the history.
+    fn batches_through(
+        &self,
+        origin: &Origin,
+        newest: Option<TransactionId>,
+        on: &[bool],
+    ) -> usize {
         let Some(newest) = newest else {
             return 0;
         };
-        self.history
-            .iter()
-            .filter(|entry| entry.origin == *origin && entry.id <= newest)
+        let Some(at) = (self.history.iter()).rposition(|entry| entry.id == newest) else {
+            return 0;
+        };
+        let state = (self.history[at].seq > 0)
+            .then(|| self.state_of(origin, self.history[at].seq))
+            .flatten();
+        (self.history.iter().enumerate().zip(on))
+            .filter(|((ix, entry), on)| {
+                entry.origin == *origin
+                    && match &state {
+                        Some(state) => entry.seq > 0 && state.contains(&entry.seq),
+                        None => **on && *ix <= at,
+                    }
+            })
+            .map(|((_, entry), _)| entry)
             .map(|entry| {
                 entry
                     .undone
@@ -1241,8 +1385,9 @@ impl Buffer {
             .sum()
     }
 
-    /// The user's undo history, to keep on disk ([`undo_store`]): the
-    /// newest run of [`Origin::User`] entries, back to the newest entry of
+    /// The user's undo history, to keep on disk ([`undo_store`]): of the
+    /// current branches (see [`Buffer::undo_tree`]), the newest run of
+    /// [`Origin::User`] entries, back to the newest entry of
     /// another origin or the first that no longer undoes cleanly, then the
     /// undone ones redo would reapply, as far as they redo cleanly. Entries
     /// that change no text (a line-ending change, an empty restore) are left
@@ -1254,8 +1399,10 @@ impl Buffer {
     /// Each entry's edits are as undo and redo would apply them now, in the
     /// text before each batch: an entry's carets aren't kept.
     pub fn export_undo(&self) -> Option<UndoRecord> {
-        let entries: Vec<&HistoryEntry> = (self.history.iter())
-            .filter(|entry| self.reachable(entry) && !entry.batches.is_empty())
+        let on = self.branch_flags();
+        let entries: Vec<&HistoryEntry> = (self.history.iter().zip(&on))
+            .filter(|(entry, on)| **on && self.reachable(entry) && !entry.batches.is_empty())
+            .map(|(entry, _)| entry)
             .collect();
         let is_user = |entry: &HistoryEntry| entry.origin == Origin::User;
         let mut tail = entries.len();
@@ -1388,6 +1535,18 @@ impl Buffer {
         {
             return Err(UndoImportError::Invalid);
         }
+        // The saves made at the text as it is: the record's current state
+        // is that text, so they're at its node (or root) once it's rebuilt.
+        // A save at any other text is at no state the record is known to
+        // have.
+        let here = self.write_mark();
+        let saved_here: Vec<u64> = (self.writes.iter())
+            .filter(|write| {
+                write.origins.len() == here.len()
+                    && (write.origins.iter()).all(|mark| here.contains(mark))
+            })
+            .map(|write| write.number)
+            .collect();
         let mut base = self.snapshot.text.clone();
         for batch in done
             .iter()
@@ -1418,6 +1577,14 @@ impl Buffer {
             buffer.history.clear();
             buffer.history_bytes.clear();
             buffer.redoable.clear();
+            // The trees start again from the record, but change numbers
+            // given out are never reused.
+            for tree in buffer.trees.values_mut() {
+                *tree = OriginTree {
+                    last: tree.last,
+                    ..OriginTree::default()
+                };
+            }
             buffer.history_revision += 1;
             for entry in &record.entries {
                 buffer.start_transaction(Origin::User);
@@ -1437,6 +1604,22 @@ impl Buffer {
                 debug_assert!(matches!(undid, Ok(Some(_))), "an imported entry undoes");
                 if !matches!(undid, Ok(Some(_))) {
                     break;
+                }
+            }
+            // The saves at this text are at each origin's current state:
+            // the user's newest applied entry, every other origin's root.
+            let revision = buffer.history_revision;
+            let current = (buffer.history.iter_mut())
+                .rfind(|entry| entry.origin == Origin::User && entry.seq > 0 && entry.applied());
+            let user_node = current.is_some();
+            if let Some(entry) = current {
+                entry.saves = (saved_here.iter())
+                    .map(|&number| (number, revision))
+                    .collect();
+            }
+            for (origin, tree) in &mut buffer.trees {
+                if !(user_node && *origin == Origin::User) {
+                    tree.root_saves = saved_here.clone();
                 }
             }
         });
@@ -1466,11 +1649,16 @@ impl Buffer {
             newest: None,
             batches: 0,
             dropped,
+            between: None,
         };
         let mut marks: Vec<OriginMark> = (self.dropped.iter())
             .map(|(origin, &dropped)| mark(origin, dropped))
             .collect();
-        for entry in self.history.iter().filter(|entry| self.reachable(entry)) {
+        let on = self.branch_flags();
+        let entries = (self.history.iter().zip(&on))
+            .filter(|(entry, on)| **on && self.reachable(entry))
+            .map(|(entry, _)| entry);
+        for entry in entries {
             let ix = match marks.iter().position(|mark| mark.origin == entry.origin) {
                 Some(ix) => ix,
                 None => {
@@ -1483,13 +1671,76 @@ impl Buffer {
             }
         }
         for mark in &mut marks {
-            mark.batches = self.batches_through(&mark.origin, mark.newest);
+            // In a late tree the newest applied in the history needn't be
+            // the state's newest change: name the current state's node. If
+            // what's applied is no state at all, keep the newest applied, as
+            // undo and redo reach it, and the transactions applied.
+            if self.trees.get(&mark.origin).is_some_and(|tree| tree.late) {
+                let current = self.current_seq(&mark.origin);
+                let state = self.state_of(&mark.origin, current).unwrap_or_default();
+                let applied: Vec<&HistoryEntry> = (self.history.iter())
+                    .filter(|entry| entry.origin == mark.origin && entry.seq > 0 && entry.applied())
+                    .collect();
+                if applied.len() == state.len()
+                    && applied.iter().all(|entry| state.contains(&entry.seq))
+                {
+                    mark.newest = (applied.iter())
+                        .find(|entry| entry.seq == current)
+                        .map(|entry| entry.id);
+                } else {
+                    let ids: Arc<[TransactionId]> = applied.iter().map(|entry| entry.id).collect();
+                    mark.batches = self.batches_of(&ids);
+                    mark.between = Some(ids);
+                    continue;
+                }
+            }
+            mark.batches = self.batches_through(&mark.origin, mark.newest, &on);
         }
         marks.into()
     }
 
-    fn note_write(&mut self, origins: Arc<[OriginMark]>) {
+    fn note_write(&mut self, origins: Arc<[OriginMark]>, revision: u64) {
         self.writes_made += 1;
+        let number = self.writes_made;
+        let note = |saves: &mut Vec<(u64, u64)>| {
+            if saves.len() == MAX_WRITES {
+                saves.remove(0);
+            }
+            saves.push((number, revision));
+        };
+        // The save is at each origin's newest applied transaction then, or
+        // at its root, or for an origin whose text was no state of its tree
+        // then, on none.
+        let mut at: HashSet<TransactionId> = HashSet::new();
+        let mut at_root: Vec<Origin> = Vec::new();
+        for origin in self.trees.keys() {
+            match origins.iter().find(|mark| mark.origin == *origin) {
+                Some(OriginMark {
+                    between: Some(_), ..
+                }) => {}
+                Some(OriginMark {
+                    newest: Some(id), ..
+                }) => {
+                    at.insert(*id);
+                }
+                _ => at_root.push(origin.clone()),
+            }
+        }
+        for origin in at_root {
+            if let Some(tree) = self.trees.get_mut(&origin) {
+                if tree.root_saves.len() == MAX_WRITES {
+                    tree.root_saves.remove(0);
+                }
+                tree.root_saves.push(number);
+            }
+        }
+        if !at.is_empty() {
+            for entry in &mut self.history {
+                if entry.seq > 0 && at.contains(&entry.id) {
+                    note(&mut entry.saves);
+                }
+            }
+        }
         if self.writes.len() == MAX_WRITES {
             self.writes.pop_front();
         }
@@ -1506,8 +1757,12 @@ impl Buffer {
     /// [refreshing](BufferSnapshot::refresh) anchors. Version numbers don't
     /// change, and snapshots taken earlier keep their own log.
     ///
-    /// Transactions with a batch below the floor, applied or undone, are
-    /// dropped from the history. An open transaction is kept, but undoing it
+    /// Transactions with a batch below the floor, applied or undone, on the
+    /// current branch or an abandoned one, are dropped from the history,
+    /// with what [`Buffer::undo_tree`] can't keep without them: an
+    /// abandoned branch forking at or before a dropped current-branch
+    /// transaction, and an abandoned node's descendants. An open
+    /// transaction is kept, but undoing it
     /// fails with [`UndoError::Conflict`]. So does undoing or redoing a kept
     /// transaction whose batches derive, through earlier undos and redos,
     /// from an edit below the floor.
@@ -1517,33 +1772,14 @@ impl Buffer {
         self.snapshot.log.compact(floor);
         let floor = self.snapshot.log.floor();
         let open = self.open.as_ref().map(|open| open.id);
-        let mut freed: HashMap<Origin, (usize, usize, u64)> = HashMap::new();
-        self.history.retain(|entry| {
-            let undone = entry.undone.iter().flat_map(|undone| &undone.batches);
-            let keep = Some(entry.id) == open
-                || entry
-                    .batches
-                    .iter()
-                    .chain(undone)
-                    .all(|batch| batch.version > floor);
-            if !keep {
-                let (bytes, undone, entries) = freed.entry(entry.origin.clone()).or_default();
-                *bytes += entry_bytes(entry);
-                *undone += usize::from(entry.undone.is_some());
-                *entries += 1;
-            }
-            keep
-        });
-        for (origin, (bytes, undone, entries)) in freed {
-            self.history_revision += 1;
-            *self.dropped.entry(origin.clone()).or_default() += entries;
-            if let Some(held) = self.history_bytes.get_mut(&origin) {
-                *held -= bytes;
-            }
-            if let Some(count) = self.redoable.get_mut(&origin) {
-                *count -= undone;
-            }
-        }
+        let drop = (self.history.iter())
+            .map(|entry| {
+                let undone = entry.undone.iter().flat_map(|undone| &undone.batches);
+                Some(entry.id) != open
+                    && !(entry.batches.iter().chain(undone)).all(|batch| batch.version > floor)
+            })
+            .collect();
+        self.drop_entries(drop);
     }
 
     pub fn subscribe(&mut self) -> Subscription {
@@ -1611,12 +1847,10 @@ impl Buffer {
         };
         self.attribute(&mut batch, &origin);
         self.charge_batch(&origin, &batch);
-        self.history
-            .iter_mut()
-            .rfind(|entry| entry.id == transaction)
-            .expect("entry checked above; charging only drops undone entries")
-            .batches
-            .push(batch.clone());
+        let ix = (self.history.iter())
+            .rposition(|entry| entry.id == transaction)
+            .expect("entry checked above; charging drops nothing");
+        self.grow_entry(ix, batch.clone());
         self.trim_history(&origin, Some(transaction));
         let text = self.snapshot.text.clone();
         self.note_batch(&batch.edits);
@@ -1681,14 +1915,13 @@ impl Buffer {
         let id = self.next_transaction_id();
         *self.history_bytes.entry(origin.clone()).or_default() += ENTRY_OVERHEAD;
         let at_unix_ms = self.now();
-        self.history.push_back(HistoryEntry {
-            at_unix_ms,
+        self.history.push_back(HistoryEntry::new(
             id,
-            origin: origin.clone(),
-            batches: Vec::new(),
-            undone: None,
-            line_ending: None,
-        });
+            at_unix_ms,
+            origin.clone(),
+            Vec::new(),
+            None,
+        ));
         self.open = Some(OpenTransaction {
             id,
             origin,
@@ -1736,6 +1969,15 @@ impl Buffer {
     }
 
     fn finish_transaction(&mut self, id: TransactionId) -> Option<TransactionId> {
+        let origin = self.finish_untrimmed(id)?;
+        self.trim_history(&origin, None);
+        Some(id)
+    }
+
+    /// Closes transaction `id`, dropping it if it changed nothing, but
+    /// leaves the history limit to the caller. Returns its origin if it's
+    /// kept.
+    fn finish_untrimmed(&mut self, id: TransactionId) -> Option<Origin> {
         let ix = self.history.iter().rposition(|entry| entry.id == id)?;
         if self.history[ix].batches.is_empty() {
             let entry = self.history.remove(ix).expect("index is in range");
@@ -1744,9 +1986,7 @@ impl Buffer {
             }
             None
         } else {
-            let origin = self.history[ix].origin.clone();
-            self.trim_history(&origin, None);
-            Some(id)
+            Some(self.history[ix].origin.clone())
         }
     }
 
@@ -1764,6 +2004,38 @@ impl Buffer {
         else {
             return Ok(None);
         };
+        self.undo_at(ix).map(Some)
+    }
+
+    /// Undoes `origin`'s node `seq`, as [`Buffer::undo`] would undo it,
+    /// for a walk ([`UndoPath`]) that takes its own steps. `Ok(None)` if
+    /// `seq` isn't an applied node of the tree.
+    pub fn undo_node(
+        &mut self,
+        origin: &Origin,
+        seq: u64,
+    ) -> Result<Option<TransactionId>, UndoError> {
+        self.close_open_transaction();
+        let Some(ix) = self
+            .node_index(origin, seq)
+            .filter(|&ix| self.history[ix].applied())
+        else {
+            return Ok(None);
+        };
+        self.undo_at(ix).map(Some)
+    }
+
+    /// The index of `origin`'s node `seq`.
+    fn node_index(&self, origin: &Origin, seq: u64) -> Option<usize> {
+        (seq > 0)
+            .then(|| {
+                (self.history.iter()).rposition(|entry| entry.origin == *origin && entry.seq == seq)
+            })
+            .flatten()
+    }
+
+    /// Undoes the applied entry at `ix`.
+    fn undo_at(&mut self, ix: usize) -> Result<TransactionId, UndoError> {
         let mut state = self.snapshot.clone();
         let mut runs = self.provenance.settled();
         let entry = &self.history[ix];
@@ -1779,6 +2051,7 @@ impl Buffer {
         self.snapshot = state;
         self.provenance.set_settled(runs);
         self.undo_clock += 1;
+        self.forget_redo_choice(ix);
         self.history_revision += 1;
         let entry = &mut self.history[ix];
         let added = batches_bytes(&batches);
@@ -1786,6 +2059,9 @@ impl Buffer {
             batches: batches.clone(),
             at: self.undo_clock,
         });
+        // Its parent's state is current now, and redo from there comes
+        // back here.
+        entry.chosen = true;
         let (id, origin) = (entry.id, entry.origin.clone());
         self.note_restore(id, false);
         self.note_line_ending(ix, false);
@@ -1798,27 +2074,65 @@ impl Buffer {
         for (batch, text) in batches.iter().zip(texts) {
             self.emit_batch(id, &origin, EditKind::Undo, batch, text);
         }
-        Ok(Some(id))
+        Ok(id)
     }
 
     /// Redoes the most recently undone transaction whose origin matches
-    /// `filter`. A new edit from an origin discards that origin's redos.
+    /// `filter`, of those on each origin's current branch: the one redo
+    /// from that origin's current state reapplies (see
+    /// [`Buffer::undo_tree`]), or the one [`Buffer::set_redo_branch`] just
+    /// chose. A new change from an origin leaves it none,
+    /// as its redos become an abandoned branch; [`Buffer::set_redo_branch`]
+    /// and [`Buffer::undo_to`] pick one again.
     pub fn redo(
         &mut self,
         filter: impl Fn(&Origin) -> bool,
     ) -> Result<Option<TransactionId>, UndoError> {
         self.close_open_transaction();
+        let Some(ix) = self.redo_pick(filter) else {
+            return Ok(None);
+        };
+        self.redo_at(ix).map(Some)
+    }
+
+    /// Redoes `origin`'s node `seq`, as [`Buffer::redo`] would redo it,
+    /// for a walk ([`UndoPath`]) that takes its own steps, making it the
+    /// branch redo takes from its parent's state, as
+    /// [`Buffer::set_redo_branch`] does. `Ok(None)` if `seq` isn't an
+    /// undone node of the tree.
+    pub fn redo_node(
+        &mut self,
+        origin: &Origin,
+        seq: u64,
+    ) -> Result<Option<TransactionId>, UndoError> {
+        self.close_open_transaction();
         let Some(ix) = self
-            .history
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| filter(&entry.origin))
-            .filter_map(|(ix, entry)| entry.undone.as_ref().map(|undone| (undone.at, ix)))
-            .max()
-            .map(|(_, ix)| ix)
+            .node_index(origin, seq)
+            .filter(|&ix| !self.history[ix].applied())
         else {
             return Ok(None);
         };
+        let id = self.redo_at(ix)?;
+        let parent = self.history[ix].parent;
+        for entry in &mut self.history {
+            if entry.origin == *origin
+                && entry.parent == parent
+                && entry.seq > 0
+                && !entry.applied()
+            {
+                entry.chosen = false;
+            }
+        }
+        self.history[ix].chosen = true;
+        if let Some(tree) = self.trees.get_mut(origin) {
+            tree.maybe_abandoned = true;
+        }
+        self.recount_redoable(origin);
+        Ok(Some(id))
+    }
+
+    /// Redoes the undone entry at `ix`.
+    fn redo_at(&mut self, ix: usize) -> Result<TransactionId, UndoError> {
         let mut state = self.snapshot.clone();
         let mut runs = self.provenance.settled();
         let entry = &self.history[ix];
@@ -1834,6 +2148,7 @@ impl Buffer {
         }
         self.snapshot = state;
         self.provenance.set_settled(runs);
+        self.forget_redo_choice(ix);
         let entry = &mut self.history[ix];
         let removed = entry_bytes(entry);
         entry.undone = None;
@@ -1845,8 +2160,11 @@ impl Buffer {
         self.note_line_ending(ix, true);
         let held = self.history_bytes.entry(origin.clone()).or_default();
         *held = *held - removed + added;
-        if let Some(count) = self.redoable.get_mut(&origin) {
-            *count -= 1;
+        if self.trees.get(&origin).is_some_and(|tree| tree.late) {
+            // What it reapplied may have been off the branch.
+            self.recount_redoable(&origin);
+        } else if let Some(count) = self.redoable.get_mut(&origin) {
+            *count = count.saturating_sub(1);
         }
         for batch in &batches {
             self.note_batch(&batch.edits);
@@ -1855,7 +2173,282 @@ impl Buffer {
         for (batch, text) in batches.iter().zip(texts) {
             self.emit_batch(id, &origin, EditKind::Redo, batch, text);
         }
-        Ok(Some(id))
+        Ok(id)
+    }
+
+    /// `origin`'s undo history as a tree: its transactions numbered in the
+    /// order made, each the child of the state it was made from, with the
+    /// current state and the branch redo takes. See [`crate::undo_tree`].
+    pub fn undo_tree(&self, origin: &Origin) -> UndoTree {
+        let mut tree = UndoTree::default();
+        let ours =
+            || (self.history.iter()).filter(|entry| entry.origin == *origin && entry.seq > 0);
+        // When each state's text last changed: the newest batch gained by
+        // a node on its path. A save from before then isn't at that state.
+        let grown: HashMap<u64, (u64, u64, &[u64])> = ours()
+            .map(|entry| {
+                (
+                    entry.seq,
+                    (entry.parent, entry.grown_at, entry.with.as_slice()),
+                )
+            })
+            .collect();
+        let path_grown = |mut at: u64| {
+            let mut newest = 0;
+            let mut steps = 0;
+            while let Some(&(parent, grown_at, with)) = grown.get(&at) {
+                newest = newest.max(grown_at);
+                for seq in with {
+                    newest = newest.max(grown.get(seq).map_or(0, |&(_, grown_at, _)| grown_at));
+                }
+                at = parent;
+                steps += 1;
+                if steps > grown.len() {
+                    break;
+                }
+            }
+            newest
+        };
+        tree.current = self.current_seq(origin);
+        for entry in ours() {
+            let (inserted, removed) = (entry.batches.iter())
+                .flat_map(|batch| batch.new_texts.iter().zip(&batch.old_texts))
+                .fold((0, 0), |(inserted, removed), (new, old)| {
+                    (inserted + new.len(), removed + old.len())
+                });
+            tree.nodes.push(UndoNode {
+                seq: entry.seq,
+                parent: entry.parent,
+                transaction: entry.id,
+                at_unix_ms: entry.at_unix_ms,
+                inserted,
+                removed,
+                saves: {
+                    let changed = path_grown(entry.seq);
+                    (entry.saves.iter())
+                        .filter(|&&(_, revision)| revision >= changed)
+                        .map(|&(number, _)| number)
+                        .collect()
+                },
+                with: entry.with.clone(),
+            });
+        }
+        tree.redo = (self.redo_pick(|other| other == origin))
+            .map(|ix| self.history[ix].seq)
+            .filter(|&seq| seq > 0);
+        tree.nodes.sort_by_key(|node| node.seq);
+        if let Some(state) = self.trees.get(origin) {
+            tree.last = state.last;
+            tree.root_saves = state.root_saves.clone();
+            tree.dropped = state.dropped;
+        }
+        tree
+    }
+
+    /// The text of `origin`'s state `seq` ([`UndoTree`]), as
+    /// [`Buffer::undo_to`] would leave it, worked out on a copy: the buffer,
+    /// its version, history and events don't change. `Ok(None)` if `seq`
+    /// isn't a state of the tree; fails as `undo_to` would on a conflict.
+    pub fn text_at(&self, origin: &Origin, seq: u64) -> Result<Option<Text>, UndoError> {
+        Ok(self.plan_walk(origin, seq)?.map(|(_, text)| text))
+    }
+
+    /// The steps [`Buffer::undo_to`] takes to `origin`'s state `seq`,
+    /// checked: `Ok(None)` if `seq` isn't a state of the tree, and the
+    /// conflict `undo_to` would meet if a step can't be taken. For a caller
+    /// that takes them itself, with [`Buffer::undo_node`] and
+    /// [`Buffer::redo_node`].
+    pub fn undo_path(&self, origin: &Origin, seq: u64) -> Result<Option<UndoPath>, UndoError> {
+        Ok(self.plan_walk(origin, seq)?.map(|(path, _)| path))
+    }
+
+    /// Makes the branch through `child`, an undone child of `origin`'s
+    /// current state, the one [`Buffer::redo`] reapplies from there,
+    /// abandoning the one it reapplied before; the next redo of `origin`
+    /// reapplies `child`, whatever other origins do in between (until
+    /// `origin`'s own undo, redo or change). Changes no text. Refused with
+    /// [`BranchError::NotAChild`] unless `child`'s parent is the current
+    /// state.
+    pub fn set_redo_branch(&mut self, origin: &Origin, child: u64) -> Result<(), BranchError> {
+        let current = self.current_seq(origin);
+        let is_child = |entry: &HistoryEntry| {
+            entry.origin == *origin && entry.seq > 0 && entry.parent == current && !entry.applied()
+        };
+        let Some(ix) =
+            (self.history.iter()).rposition(|entry| is_child(entry) && entry.seq == child)
+        else {
+            return Err(BranchError::NotAChild(child));
+        };
+        for entry in &mut self.history {
+            if is_child(entry) {
+                entry.chosen = entry.seq == child;
+            }
+        }
+        self.history_revision += 1;
+        let id = self.history[ix].id;
+        if let Some(tree) = self.trees.get_mut(origin) {
+            tree.maybe_abandoned = true;
+            tree.redo_next = Some(id);
+        }
+        self.recount_redoable(origin);
+        Ok(())
+    }
+
+    /// Takes `origin`'s history to its state `seq` ([`UndoTree`]): undoes
+    /// its transactions up to the common ancestor of that state and the
+    /// current one, then redoes those down to `seq`, choosing each redo's
+    /// branch (see [`UndoPath`] for a tree with a late node), so [`Buffer::undo`] and [`Buffer::redo`] walk that branch
+    /// after (as nvim's `:undo N`). Returns each step's transaction and
+    /// kind, in order; `Ok(None)` if `seq` isn't a state of the tree.
+    ///
+    /// Atomic: every step is checked on a copy first, so if any would meet
+    /// a conflict ([`UndoError::Conflict`], as [`Buffer::undo`] and
+    /// [`Buffer::redo`] would) nothing changes, not even an open
+    /// transaction, which a walk closes as undo does only once it's sure
+    /// to go through. The history limit applies after the walk.
+    #[allow(clippy::type_complexity)]
+    pub fn undo_to(
+        &mut self,
+        origin: &Origin,
+        seq: u64,
+    ) -> Result<Option<Vec<(TransactionId, EditKind)>>, UndoError> {
+        let Some(walk) = self.begin_undo_to(origin, seq)? else {
+            return Ok(None);
+        };
+        let path = walk.path.clone();
+        let mut steps = Vec::with_capacity(path.undo.len() + path.redo.len());
+        for seq in path.undo {
+            let Some(id) = self.undo_node(origin, seq)? else {
+                debug_assert!(false, "a planned undo of {seq} has nothing to undo");
+                break;
+            };
+            steps.push((id, EditKind::Undo));
+        }
+        for seq in path.redo {
+            let Some(id) = self.redo_node(origin, seq)? else {
+                debug_assert!(false, "a planned redo of {seq} has nothing to redo");
+                break;
+            };
+            steps.push((id, EditKind::Redo));
+        }
+        self.end_undo_to(walk);
+        Ok(Some(steps))
+    }
+
+    /// Begins a walk to `origin`'s state `seq` that the caller takes a step
+    /// at a time, with [`Buffer::undo_node`] and [`Buffer::redo_node`], as
+    /// `EditorModel::undo_to` does: checks it as
+    /// [`Buffer::undo_path`] does and, only if every step can be taken,
+    /// closes an open transaction as the first undo would. The history
+    /// limit waits for [`Buffer::end_undo_to`], so no node on the path is
+    /// dropped meanwhile. On `Ok(None)` or an error nothing changes.
+    pub fn begin_undo_to(
+        &mut self,
+        origin: &Origin,
+        seq: u64,
+    ) -> Result<Option<UndoWalk>, UndoError> {
+        let Some(path) = self.undo_path(origin, seq)? else {
+            return Ok(None);
+        };
+        let mut closed = None;
+        if !(path.undo.is_empty() && path.redo.is_empty())
+            && let Some(open) = self.open.take()
+        {
+            closed = self.finish_untrimmed(open.id);
+        }
+        Ok(Some(UndoWalk { path, closed }))
+    }
+
+    /// Ends a walk [`Buffer::begin_undo_to`] began, once its steps are
+    /// taken (or abandoned): applies the history limit it held off.
+    pub fn end_undo_to(&mut self, walk: UndoWalk) {
+        if let Some(origin) = walk.closed {
+            self.trim_history(&origin, None);
+        }
+    }
+
+    /// Plans the walk to `origin`'s state `seq` and takes it on a copy of
+    /// the text: the path, and the text it ends with.
+    ///
+    /// It undoes the nodes applied that the target state
+    /// ([`Buffer::state_of`]) doesn't hold, the last made first, then
+    /// redoes those it holds that aren't applied, the first made first:
+    /// up to the common ancestor and down again, the reverse of the order
+    /// they were made in and that order. (Without a late node, that's the
+    /// order [`Buffer::undo`] and [`Buffer::redo`] would take them in.)
+    fn plan_walk(&self, origin: &Origin, seq: u64) -> Result<Option<(UndoPath, Text)>, UndoError> {
+        let Some(target) = self.state_of(origin, seq) else {
+            return Ok(None);
+        };
+        let mut nodes: Vec<(u64, usize)> = (self.history.iter().enumerate())
+            .filter(|(_, entry)| entry.origin == *origin && entry.seq > 0)
+            .map(|(ix, entry)| (entry.seq, ix))
+            .collect();
+        nodes.sort_unstable();
+        let undo: Vec<(u64, usize)> = (nodes.iter().rev())
+            .filter(|&&(seq, ix)| self.history[ix].applied() && !target.contains(&seq))
+            .copied()
+            .collect();
+        let redo: Vec<(u64, usize)> = (nodes.iter())
+            .filter(|&&(seq, ix)| !self.history[ix].applied() && target.contains(&seq))
+            .copied()
+            .collect();
+        let mut state = self.snapshot.clone();
+        let mut runs = self.provenance.settled();
+        let mut line_ending = self.line_ending;
+        let mut step = |ix: usize, redoing: bool| -> Result<(), UndoError> {
+            let entry = &self.history[ix];
+            let batches = entry
+                .undone
+                .as_ref()
+                .map_or(&entry.batches, |undone| &undone.batches);
+            revert(&mut state, &mut runs, batches).map_err(|()| UndoError::Conflict(entry.id))?;
+            if let Some((before, after)) = entry.line_ending {
+                let (from, to) = if redoing {
+                    (before, after)
+                } else {
+                    (after, before)
+                };
+                if line_ending != from {
+                    return Err(UndoError::Conflict(entry.id));
+                }
+                line_ending = to;
+            }
+            if let Some(restore) = &self.restore
+                && restore.transaction == entry.id
+            {
+                let format = if redoing {
+                    restore.backup
+                } else {
+                    restore.disk
+                };
+                line_ending = format.line_ending;
+            }
+            Ok(())
+        };
+
+        for &(_, ix) in &undo {
+            step(ix, false)?;
+        }
+        for &(_, ix) in &redo {
+            step(ix, true)?;
+        }
+        let seqs = |steps: Vec<(u64, usize)>| steps.into_iter().map(|(seq, _)| seq).collect();
+        let path = UndoPath {
+            undo: seqs(undo),
+            redo: seqs(redo),
+        };
+        Ok(Some((path, state.text)))
+    }
+
+    /// What `origin`'s kept entries are charged, summed afresh, to check
+    /// [`Buffer::history_bytes`]' running count against.
+    #[cfg(test)]
+    pub(crate) fn kept_entry_bytes(&self, origin: &Origin) -> usize {
+        (self.history.iter())
+            .filter(|entry| entry.origin == *origin)
+            .map(entry_bytes)
+            .sum()
     }
 
     fn next_transaction_id(&mut self) -> TransactionId {
@@ -1871,21 +2464,192 @@ impl Buffer {
         *self.history_bytes.entry(origin.clone()).or_default() += batch_bytes(batch);
     }
 
-    /// A fresh change discards `origin`'s redo history.
+    /// A fresh change leaves `origin` nothing to redo: its redo chain
+    /// becomes an abandoned branch, kept in the tree off the current state.
     fn discard_redos(&mut self, origin: &Origin) {
+        if let Some(tree) = self.trees.get_mut(origin) {
+            tree.redo_next = None;
+        }
         if self.redoable.remove(origin).is_some_and(|count| count > 0) {
-            let mut freed = 0;
-            self.history.retain(|entry| {
-                let keep = entry.undone.is_none() || entry.origin != *origin;
-                if !keep {
-                    freed += entry_bytes(entry);
+            // Main discarded every redo: unchoose the undone entries on the
+            // branch that hang from a state applied (the current one, or in
+            // a late tree any). Deeper ones keep their choice, for when a
+            // walk comes back to their state.
+            let on = self.branch_flags();
+            let undone: HashSet<u64> = (self.history.iter().zip(&on))
+                .filter(|(entry, on)| **on && entry.origin == *origin && !entry.applied())
+                .map(|(entry, _)| entry.seq)
+                .collect();
+            for (entry, on) in self.history.iter_mut().zip(on) {
+                if on
+                    && entry.origin == *origin
+                    && !entry.applied()
+                    && (entry.seq == 0 || entry.parent == 0 || !undone.contains(&entry.parent))
+                {
+                    entry.chosen = false;
                 }
-                keep
-            });
-            if let Some(held) = self.history_bytes.get_mut(origin) {
-                *held -= freed;
+            }
+            if let Some(tree) = self.trees.get_mut(origin) {
+                tree.maybe_abandoned = true;
             }
         }
+    }
+
+    /// Makes the entry at `ix`, which has just changed something, a node of
+    /// its origin's tree: numbered, its parent the origin's current state,
+    /// with any of its nodes applied off that state's path ([`UndoNode::with`]).
+    fn make_node(&mut self, ix: usize) {
+        let origin = self.history[ix].origin.clone();
+        let parent = self.current_seq(&origin);
+        let late = self.trees.get(&origin).is_some_and(|tree| tree.late);
+        let with = if late {
+            let state = self.state_of(&origin, parent).unwrap_or_default();
+            let mut with: Vec<u64> = (self.history.iter())
+                .filter(|entry| entry.origin == origin && entry.seq > 0 && entry.applied())
+                .map(|entry| entry.seq)
+                .filter(|seq| !state.contains(seq))
+                .collect();
+            with.sort_unstable();
+            with
+        } else {
+            Vec::new()
+        };
+        if !self.trees.contains_key(&origin) {
+            // Every save so far was made before the origin's first change.
+            let root_saves = self.writes.iter().map(|write| write.number).collect();
+            let tree = OriginTree {
+                root_saves,
+                ..OriginTree::default()
+            };
+            self.trees.insert(origin.clone(), tree);
+        }
+        let tree = self.trees.get_mut(&origin).expect("inserted above");
+        tree.last += 1;
+        let entry = &mut self.history[ix];
+        entry.seq = tree.last;
+        entry.parent = parent;
+        entry.with = with;
+    }
+
+    /// Adds `batch`, just applied and charged, to the entry at `ix`, which
+    /// becomes a node if it wasn't one.
+    ///
+    /// An open transaction set aside while still empty
+    /// ([`Buffer::with_transaction_aside`]) can get its first batch after
+    /// newer transactions of its origin were made. It becomes a node then,
+    /// a child of the current state like any new change, but stays where it
+    /// was started in the history, as undo has always taken transactions
+    /// back in history order: undo takes the newer ones back first, which
+    /// leaves it applied while its parent isn't, a text no state was made
+    /// with. Every state keeps the text it was made with, and the origin's
+    /// tree is marked `late`, so the current state and trimming are worked
+    /// out from the tree rather than from history order.
+    fn grow_entry(&mut self, ix: usize, batch: AppliedBatch) {
+        self.history[ix].batches.push(batch);
+        if self.history[ix].seq > 0 {
+            self.history[ix].grown_at = self.history_revision;
+            return;
+        }
+        let origin = &self.history[ix].origin;
+        let overtaken =
+            (self.history.range(ix + 1..)).any(|entry| entry.origin == *origin && entry.seq > 0);
+        self.make_node(ix);
+        if overtaken && let Some(tree) = self.trees.get_mut(&self.history[ix].origin) {
+            tree.late = true;
+        }
+    }
+
+    /// `origin`'s current state: the deepest node whose state
+    /// ([`Buffer::state_of`]) is all applied, or 0 for the root. Without a
+    /// late node, that's its newest applied node.
+    fn current_seq(&self, origin: &Origin) -> u64 {
+        if !self.trees.get(origin).is_some_and(|tree| tree.late) {
+            return (self.history.iter().rev())
+                .find(|entry| entry.origin == *origin && entry.applied() && entry.seq > 0)
+                .map_or(0, |entry| entry.seq);
+        }
+        let applied: HashSet<u64> = (self.history.iter())
+            .filter(|entry| entry.origin == *origin && entry.seq > 0 && entry.applied())
+            .map(|entry| entry.seq)
+            .collect();
+        let mut depth: HashMap<u64, usize> = HashMap::new();
+        let mut best = (0, 0);
+        for ix in self.parent_first() {
+            let entry = &self.history[ix];
+            if entry.origin != *origin || !entry.applied() {
+                continue;
+            }
+            let Some(above) = (if entry.parent == 0 {
+                Some(0)
+            } else {
+                depth.get(&entry.parent).copied()
+            }) else {
+                continue;
+            };
+            if entry.with.iter().all(|seq| applied.contains(seq)) {
+                depth.insert(entry.seq, above + 1);
+                best = best.max((above + 1, entry.seq));
+            }
+        }
+        best.1
+    }
+
+    /// The nodes applied in `origin`'s state `seq`: its path from the root
+    /// and their `with` states. `None` if `seq` isn't a state of the tree.
+    fn state_of(&self, origin: &Origin, seq: u64) -> Option<HashSet<u64>> {
+        let nodes: HashMap<u64, &HistoryEntry> = (self.history.iter())
+            .filter(|entry| entry.origin == *origin && entry.seq > 0)
+            .map(|entry| (entry.seq, entry))
+            .collect();
+        if seq != 0 && !nodes.contains_key(&seq) {
+            return None;
+        }
+        let mut state = HashSet::new();
+        let mut at = seq;
+        while let Some(entry) = nodes.get(&at) {
+            if !state.insert(at) {
+                break;
+            }
+            state.extend(entry.with.iter().copied());
+            at = entry.parent;
+        }
+        Some(state)
+    }
+
+    /// Every node's index, each origin's parents before their children,
+    /// in history order otherwise. Without a late tree that's history
+    /// order.
+    fn parent_first(&self) -> Vec<usize> {
+        let nodes = (self.history.iter().enumerate()).filter(|(_, entry)| entry.seq > 0);
+        if !self.trees.values().any(|tree| tree.late) {
+            return nodes.map(|(ix, _)| ix).collect();
+        }
+        let mut order = Vec::with_capacity(self.history.len());
+        let mut placed: HashSet<(&Origin, u64)> = HashSet::new();
+        let mut waiting: HashMap<(&Origin, u64), Vec<usize>> = HashMap::new();
+        for (ix, entry) in nodes {
+            if entry.parent != 0 && !placed.contains(&(&entry.origin, entry.parent)) {
+                waiting
+                    .entry((&entry.origin, entry.parent))
+                    .or_default()
+                    .push(ix);
+                continue;
+            }
+            let mut stack = vec![ix];
+            while let Some(ix) = stack.pop() {
+                let entry = &self.history[ix];
+                order.push(ix);
+                placed.insert((&entry.origin, entry.seq));
+                if let Some(children) = waiting.remove(&(&entry.origin, entry.seq)) {
+                    stack.extend(children.into_iter().rev());
+                }
+            }
+        }
+        // Every kept node's parent is kept, so nothing is left waiting.
+        let mut left: Vec<usize> = waiting.into_values().flatten().collect();
+        left.sort_unstable();
+        order.extend(left);
+        order
     }
 
     fn record(&mut self, origin: Origin, batch: AppliedBatch) -> TransactionId {
@@ -1895,31 +2659,34 @@ impl Buffer {
             && open.origin == origin
         {
             let id = open.id;
-            let entry = self
+            let ix = self
                 .history
-                .iter_mut()
-                .rfind(|entry| entry.id == id)
+                .iter()
+                .rposition(|entry| entry.id == id)
                 .expect("open transaction is in the history");
-            entry.batches.push(batch);
+            self.grow_entry(ix, batch);
             return id;
         }
         let id = self.next_transaction_id();
         *self.history_bytes.entry(origin.clone()).or_default() += ENTRY_OVERHEAD;
         let at_unix_ms = self.now();
-        self.history.push_back(HistoryEntry {
-            at_unix_ms,
+        self.history.push_back(HistoryEntry::new(
             id,
-            origin: origin.clone(),
-            batches: vec![batch],
-            undone: None,
-            line_ending: None,
-        });
+            at_unix_ms,
+            origin.clone(),
+            vec![batch],
+            None,
+        ));
+        self.make_node(self.history.len() - 1);
         self.trim_history(&origin, None);
         id
     }
 
-    /// Drops `origin`'s oldest closed transactions until its history is
-    /// under the limit, always keeping its newest, and `keep` if given.
+    /// Drops `origin`'s entries until its history is under the limit:
+    /// first the leaves of its abandoned branches, least recently made
+    /// first (a node whose children all went is a leaf then), then its
+    /// oldest closed transactions on the current branch, always keeping
+    /// the newest of those, and `keep` if given.
     fn trim_history(&mut self, origin: &Origin, keep: Option<TransactionId>) {
         let Some(&held) = self.history_bytes.get(origin) else {
             return;
@@ -1927,6 +2694,20 @@ impl Buffer {
         if held <= self.history_limit {
             return;
         }
+        if self
+            .trees
+            .get(origin)
+            .is_some_and(|tree| tree.maybe_abandoned)
+        {
+            self.drop_abandoned_leaves(origin);
+            if self.history_bytes(origin) <= self.history_limit {
+                return;
+            }
+        }
+        // No abandoned branch is left, so the origin's entries are its
+        // current branch, root side first: the applied path, then the redo
+        // chain.
+        let held = self.history_bytes(origin);
         let open = self.open.as_ref().map(|open| open.id);
         let aside = self.aside;
         let droppable = |entry: &HistoryEntry| {
@@ -1956,6 +2737,41 @@ impl Buffer {
         let Some(last) = last else {
             return;
         };
+        if self.trees.get(origin).is_some_and(|tree| tree.late) {
+            // A node can come before its parent: close the tree up the
+            // general way.
+            let drop = (self.history.iter().enumerate())
+                .map(|(ix, entry)| ix <= last && droppable(entry))
+                .collect();
+            self.drop_entries(drop);
+            return;
+        }
+        // A kept node whose parent goes hangs from that parent's parent:
+        // the branch closes up over what was dropped. Along one branch the
+        // next node of the origin is the child, so this stops at the first
+        // node past the dropped prefix.
+        let mut spliced: Option<(u64, u64, u64)> = None;
+        let mut root_dropped = false;
+        for ix in 0..self.history.len() {
+            let dropping = ix <= last && droppable(&self.history[ix]);
+            let entry = &mut self.history[ix];
+            if entry.origin != *origin || entry.seq == 0 {
+                continue;
+            }
+            if let Some((seq, parent, grown_at)) = spliced
+                && entry.parent == seq
+            {
+                // Its state's text changed when the dropped one's did.
+                entry.parent = parent;
+                entry.grown_at = entry.grown_at.max(grown_at);
+            }
+            if dropping {
+                root_dropped |= entry.parent == 0;
+                spliced = Some((entry.seq, entry.parent, entry.grown_at));
+            } else if ix > last {
+                break;
+            }
+        }
         // Only the prefix up to the last dropped entry is touched; every
         // droppable entry of the origin in it is dropped.
         let before = self.history.len();
@@ -1977,11 +2793,393 @@ impl Buffer {
         let dropped = (before - self.history.len()) as u64;
         self.history_revision += 1;
         *self.dropped.entry(origin.clone()).or_default() += dropped;
+        if let Some(tree) = self.trees.get_mut(origin) {
+            tree.dropped += dropped;
+            if root_dropped {
+                tree.root_saves.clear();
+            }
+        }
         self.history_bytes.insert(origin.clone(), held);
         if undone > 0
             && let Some(count) = self.redoable.get_mut(origin)
         {
             *count -= undone;
+        }
+    }
+
+    /// Drops the leaves of `origin`'s abandoned branches, least recently
+    /// made first, until its history is under the limit or none is left.
+    fn drop_abandoned_leaves(&mut self, origin: &Origin) {
+        let on = self.branch_flags();
+        let mut held = self.history_bytes(origin);
+        let mut drop = vec![false; self.history.len()];
+        let mut left = 0;
+        {
+            let mut nodes: HashMap<u64, (usize, usize)> = HashMap::new();
+            for (ix, entry) in self.history.iter().enumerate() {
+                if entry.origin == *origin && entry.seq > 0 {
+                    nodes.insert(entry.seq, (ix, 0));
+                    left += usize::from(!on[ix]);
+                }
+            }
+            // A node made with another (`with`) needs it as it needs its
+            // parent.
+            let needs =
+                |entry: &HistoryEntry| std::iter::once(entry.parent).chain(entry.with.clone());
+            for entry in &self.history {
+                if entry.origin == *origin && entry.seq > 0 {
+                    for seq in needs(entry) {
+                        if let Some((_, children)) = nodes.get_mut(&seq) {
+                            *children += 1;
+                        }
+                    }
+                }
+            }
+            let mut leaves: BinaryHeap<Reverse<(u64, usize)>> = (nodes.iter())
+                .filter(|&(_, &(ix, children))| !on[ix] && children == 0)
+                .map(|(&seq, &(ix, _))| Reverse((seq, ix)))
+                .collect();
+            while held > self.history_limit
+                && let Some(Reverse((_, ix))) = leaves.pop()
+            {
+                drop[ix] = true;
+                left -= 1;
+                let entry = &self.history[ix];
+                held -= entry_bytes(entry);
+                for seq in needs(entry) {
+                    if let Some((parent_ix, children)) = nodes.get_mut(&seq) {
+                        *children -= 1;
+                        if *children == 0 && !on[*parent_ix] {
+                            leaves.push(Reverse((seq, *parent_ix)));
+                        }
+                    }
+                }
+            }
+        }
+        if left == 0
+            && let Some(tree) = self.trees.get_mut(origin)
+        {
+            tree.maybe_abandoned = false;
+        }
+        self.drop_entries(drop);
+    }
+
+    /// For each entry, whether it's on its origin's current branch: every
+    /// applied entry (the path from the root to the current state), and
+    /// each undone entry redo can reach: the chosen child of a state on it
+    /// (the root, or a node on it), most recently undone should two be.
+    /// Entries that aren't nodes yet (an open transaction that changed
+    /// nothing) are applied, so on it. In a late tree a node also reaches
+    /// the chosen `with` states it was made with.
+    fn branch_flags(&self) -> Vec<bool> {
+        let mut on = vec![false; self.history.len()];
+        let mut chosen: HashMap<(&Origin, u64), (u64, usize)> = HashMap::new();
+        for (ix, entry) in self.history.iter().enumerate() {
+            match &entry.undone {
+                None => on[ix] = true,
+                Some(undone) if entry.chosen => {
+                    let key = (&entry.origin, entry.parent);
+                    // Redo takes the most recently undone, should two be.
+                    if chosen.get(&key).is_none_or(|&(at, _)| at < undone.at) {
+                        chosen.insert(key, (undone.at, ix));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        if chosen.is_empty() {
+            return on;
+        }
+        let late = self.trees.values().any(|tree| tree.late);
+        let order = self.parent_first();
+        let mut states: HashSet<(&Origin, u64)> = (order.iter())
+            .filter(|&&ix| on[ix])
+            .map(|&ix| (&self.history[ix].origin, self.history[ix].seq))
+            .collect();
+        // An entry that isn't a node yet was undone empty: it hangs from
+        // the root.
+        for (ix, entry) in self.history.iter().enumerate() {
+            if entry.seq == 0
+                && chosen
+                    .get(&(&entry.origin, 0))
+                    .is_some_and(|&(_, pick)| pick == ix)
+            {
+                on[ix] = true;
+            }
+        }
+        loop {
+            for &ix in &order {
+                let entry = &self.history[ix];
+                if on[ix] {
+                    continue;
+                }
+                let reached = (entry.parent == 0
+                    || states.contains(&(&entry.origin, entry.parent)))
+                    && chosen
+                        .get(&(&entry.origin, entry.parent))
+                        .is_some_and(|&(_, pick)| pick == ix);
+                if reached {
+                    on[ix] = true;
+                    states.insert((&entry.origin, entry.seq));
+                }
+            }
+            if !late {
+                return on;
+            }
+            let mut grew = false;
+            for &ix in &order {
+                let entry = &self.history[ix];
+                if !on[ix] || entry.with.is_empty() {
+                    continue;
+                }
+                for &seq in &entry.with {
+                    let found = (order.iter()).find(|&&other| {
+                        let other = &self.history[other];
+                        other.origin == entry.origin && other.seq == seq
+                    });
+                    if let Some(&other) = found
+                        && !on[other]
+                        && self.history[other].chosen
+                    {
+                        on[other] = true;
+                        states.insert((&self.history[other].origin, seq));
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                return on;
+            }
+        }
+    }
+
+    /// The entry [`Buffer::redo`] takes next of the origins `filter`
+    /// matches: of the undone entries on their current branches, the most
+    /// recently undone, or for an origin [`Buffer::set_redo_branch`] chose
+    /// a branch of since its last undo, redo or change, the one it chose.
+    fn redo_pick(&self, filter: impl Fn(&Origin) -> bool) -> Option<usize> {
+        let chosen: HashMap<&Origin, usize> = (self.trees.iter())
+            .filter(|(origin, _)| filter(origin))
+            .filter_map(|(origin, tree)| {
+                let id = tree.redo_next?;
+                let current = self.current_seq(origin);
+                let ix = (self.history.iter()).rposition(|entry| entry.id == id)?;
+                let entry = &self.history[ix];
+                (entry.undone.is_some() && entry.chosen && entry.parent == current)
+                    .then_some((origin, ix))
+            })
+            .collect();
+        let on = self.branch_flags();
+        (self.history.iter().enumerate())
+            .filter(|&(ix, entry)| {
+                filter(&entry.origin)
+                    && chosen
+                        .get(&entry.origin)
+                        .map_or(on[ix], |&chosen| ix == chosen)
+            })
+            .filter_map(|(ix, entry)| entry.undone.as_ref().map(|undone| (undone.at, ix)))
+            .max()
+            .map(|(_, ix)| ix)
+    }
+
+    /// The origin of the entry at `ix` undoes or redoes it: its
+    /// [`Buffer::set_redo_branch`] choice is spent.
+    fn forget_redo_choice(&mut self, ix: usize) {
+        let origin = &self.history[ix].origin;
+        if let Some(tree) = self.trees.get_mut(origin) {
+            tree.redo_next = None;
+        }
+    }
+
+    /// Recounts `origin`'s redo chain, after its tree changed shape.
+    fn recount_redoable(&mut self, origin: &Origin) {
+        let on = self.branch_flags();
+        let count = (self.history.iter().zip(&on))
+            .filter(|(entry, on)| **on && entry.origin == *origin && !entry.applied())
+            .count();
+        if count > 0 {
+            self.redoable.insert(origin.clone(), count);
+        } else {
+            self.redoable.remove(origin);
+        }
+    }
+
+    /// Drops the entries `drop` marks, with what has to go with them so
+    /// every origin's tree stays whole: an abandoned node whose parent goes,
+    /// and every abandoned branch forking at or before a current-branch
+    /// node that goes (what it branched from is no longer reachable as it
+    /// was). A kept current-branch node whose parent goes hangs from the
+    /// nearest kept ancestor instead, or the root.
+    fn drop_entries(&mut self, mut drop: Vec<bool>) {
+        if !drop.contains(&true) {
+            return;
+        }
+        let on = self.branch_flags();
+        let order = self.parent_first();
+        let mut splices: Vec<(usize, u64, u64)> = Vec::new();
+        // Origins whose late nodes' effects the drop keeps for good, under
+        // states made without them: those states' texts change.
+        let mut baked: HashSet<Origin> = HashSet::new();
+        {
+            // Per node: its index, and its position along the current
+            // branch (the root is 0), or for an abandoned one, the position
+            // of the state its branch forks from. Taken parents first.
+            let mut place: HashMap<(&Origin, u64), (usize, usize)> = HashMap::new();
+            let mut deepest_drop: HashMap<&Origin, usize> = HashMap::new();
+            for &ix in &order {
+                let entry = &self.history[ix];
+                let parent = (entry.parent != 0)
+                    .then(|| place.get(&(&entry.origin, entry.parent)).copied())
+                    .flatten();
+                let parent_place = parent.map_or(0, |(_, place)| place);
+                // An abandoned node's parent is on the branch, its fork, or
+                // abandoned too, with the same fork.
+                let place_here = if on[ix] {
+                    let position = parent_place + 1;
+                    if drop[ix] {
+                        let deepest = deepest_drop.entry(&entry.origin).or_default();
+                        *deepest = (*deepest).max(position);
+                    }
+                    position
+                } else {
+                    parent_place
+                };
+                place.insert((&entry.origin, entry.seq), (ix, place_here));
+            }
+            // Abandoned nodes go with their parent, or their fork, or an
+            // undone node they were made with.
+            let gone = |drop: &[bool], origin: &Origin, seq: u64| {
+                seq != 0 && place.get(&(origin, seq)).is_none_or(|&(ix, _)| drop[ix])
+            };
+            for &ix in &order {
+                let entry = &self.history[ix];
+                if on[ix] || drop[ix] {
+                    continue;
+                }
+                let (_, fork) = place[&(&entry.origin, entry.seq)];
+                let parent_gone = gone(&drop, &entry.origin, entry.parent);
+                let with_gone = (entry.with.iter()).any(|&seq| {
+                    gone(&drop, &entry.origin, seq)
+                        && place
+                            .get(&(&entry.origin, seq))
+                            .is_none_or(|&(ix, _)| !self.history[ix].applied())
+                });
+                let fork_gone = deepest_drop
+                    .get(&entry.origin)
+                    .is_some_and(|&deepest| fork <= deepest);
+                drop[ix] = parent_gone || with_gone || fork_gone;
+            }
+            // An applied node dropped while its parent is kept is kept in
+            // every state for good, those made without it too.
+            for &ix in &order {
+                let entry = &self.history[ix];
+                if drop[ix]
+                    && entry.applied()
+                    && entry.parent != 0
+                    && !gone(&drop, &entry.origin, entry.parent)
+                {
+                    baked.insert(entry.origin.clone());
+                }
+            }
+            // Kept nodes close up over dropped parents: those on the
+            // current branch, which in a late tree can hang from an
+            // abandoned node. A dropped node's growth still dates its
+            // descendants' texts; a dropped undone one's edit is gone from
+            // them, so their texts change now (the drop bumps the
+            // revision past this).
+            let mut resolved: HashMap<(&Origin, u64), (u64, u64)> = HashMap::new();
+            let gone_undone = self.history_revision + 1;
+            for &ix in &order {
+                let entry = &self.history[ix];
+                let (parent, grown_at) = resolved
+                    .get(&(&entry.origin, entry.parent))
+                    .copied()
+                    .unwrap_or((entry.parent, 0));
+                let mut grown_at = grown_at.max(entry.grown_at);
+                if drop[ix] && !entry.applied() {
+                    grown_at = gone_undone;
+                }
+                if drop[ix] {
+                    resolved.insert((&entry.origin, entry.seq), (parent, grown_at));
+                } else if parent != entry.parent {
+                    splices.push((ix, parent, grown_at));
+                }
+            }
+        }
+        for (ix, parent, grown_at) in splices {
+            self.history[ix].parent = parent;
+            self.history[ix].grown_at = grown_at;
+        }
+        // (bytes, nodes, current-branch nodes, root moved, undone)
+        let mut freed: HashMap<Origin, (usize, u64, u64, bool, bool)> = HashMap::new();
+        let mut ix = 0;
+        let on_root = |entry: &HistoryEntry| entry.parent == 0;
+        self.history.retain(|entry| {
+            let (dropping, on) = (drop[ix], on[ix]);
+            ix += 1;
+            if dropping {
+                let freed = freed.entry(entry.origin.clone()).or_default();
+                freed.0 += entry_bytes(entry);
+                freed.1 += 1;
+                freed.2 += u64::from(on);
+                freed.3 |= on && on_root(entry);
+                freed.4 |= !entry.applied();
+            }
+            !dropping
+        });
+        for (origin, (bytes, nodes, branch, root_moved, undone)) in freed {
+            self.history_revision += 1;
+            if branch > 0 {
+                *self.dropped.entry(origin.clone()).or_default() += branch;
+            }
+            if let Some(held) = self.history_bytes.get_mut(&origin) {
+                *held -= bytes;
+            }
+            if let Some(tree) = self.trees.get_mut(&origin) {
+                tree.dropped += nodes;
+                if root_moved {
+                    tree.root_saves.clear();
+                }
+            }
+            if undone {
+                self.recount_redoable(&origin);
+            }
+            if self.trees.get(&origin).is_some_and(|tree| tree.late) {
+                self.settle_late(&origin, baked.contains(&origin));
+            }
+        }
+    }
+
+    /// After a drop from `origin`'s late tree: forgets dropped `with`
+    /// states, and once no node comes before its parent or has `with`
+    /// states, goes back to the quick ways. If `baked`, a dropped node's
+    /// effect is now in states made without it, so the saves on every
+    /// state are forgotten.
+    fn settle_late(&mut self, origin: &Origin, baked: bool) {
+        let kept: HashSet<u64> = (self.history.iter())
+            .filter(|entry| entry.origin == *origin && entry.seq > 0)
+            .map(|entry| entry.seq)
+            .collect();
+        let revision = self.history_revision;
+        let mut placed: HashSet<u64> = HashSet::new();
+        let mut late = false;
+        for entry in &mut self.history {
+            if entry.origin != *origin || entry.seq == 0 {
+                continue;
+            }
+            entry.with.retain(|seq| kept.contains(seq));
+            late |=
+                !entry.with.is_empty() || (entry.parent != 0 && !placed.contains(&entry.parent));
+            placed.insert(entry.seq);
+            if baked {
+                entry.grown_at = revision;
+            }
+        }
+        if let Some(tree) = self.trees.get_mut(origin) {
+            tree.late = late;
+            if baked {
+                tree.root_saves.clear();
+            }
         }
     }
 

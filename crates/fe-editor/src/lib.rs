@@ -1542,27 +1542,96 @@ impl EditorModel {
     }
 
     pub fn undo(&mut self) -> Result<Option<TransactionId>, UndoError> {
-        self.sync_display();
-        self.end_typing();
-        let ours = &self.origin;
-        let result = self.buffer.borrow_mut().undo(|origin| origin == ours);
-        let pick = (self.caret_pick(&result).and_then(|pick| pick.undo))
-            .or_else(|| self.change_start(&result));
-        let starts = self.typing_starts(&result);
-        self.place_carets_after_history_change(EditKind::Undo, pick, starts, None);
-        self.produced(result)
+        let ours = self.origin.clone();
+        self.history_step(EditKind::Undo, |buffer| {
+            buffer.undo(|origin| *origin == ours)
+        })
     }
 
     pub fn redo(&mut self) -> Result<Option<TransactionId>, UndoError> {
+        let ours = self.origin.clone();
+        self.history_step(EditKind::Redo, |buffer| {
+            buffer.redo(|origin| *origin == ours)
+        })
+    }
+
+    /// Undoes or redoes (`kind`) what `step` does to the buffer, landing
+    /// the carets as [`EditorModel::undo`] and [`EditorModel::redo`] do.
+    fn history_step(
+        &mut self,
+        kind: EditKind,
+        step: impl FnOnce(&mut Buffer) -> Result<Option<TransactionId>, UndoError>,
+    ) -> Result<Option<TransactionId>, UndoError> {
         self.sync_display();
         self.end_typing();
-        let ours = &self.origin;
-        let result = self.buffer.borrow_mut().redo(|origin| origin == ours);
-        let pick = (self.caret_pick(&result).and_then(|pick| pick.redo))
-            .or_else(|| self.change_start(&result));
-        let selections = self.redo_selections(&result);
-        self.place_carets_after_history_change(EditKind::Redo, pick, None, selections);
+        let result = step(&mut self.buffer.borrow_mut());
+        if kind == EditKind::Undo {
+            let pick = (self.caret_pick(&result).and_then(|pick| pick.undo))
+                .or_else(|| self.change_start(&result));
+            let starts = self.typing_starts(&result);
+            self.place_carets_after_history_change(EditKind::Undo, pick, starts, None);
+        } else {
+            let pick = (self.caret_pick(&result).and_then(|pick| pick.redo))
+                .or_else(|| self.change_start(&result));
+            let selections = self.redo_selections(&result);
+            self.place_carets_after_history_change(EditKind::Redo, pick, None, selections);
+        }
         self.produced(result)
+    }
+
+    /// Takes this model's origin's history to its state `seq` in the
+    /// buffer's [`UndoTree`](fe_buffer::UndoTree), as
+    /// [`Buffer::undo_to`] does, but a step at a time
+    /// ([`Buffer::undo_node`], [`Buffer::redo_node`]) with
+    /// [`EditorModel::undo`] and [`EditorModel::redo`]'s caret handling, so
+    /// the carets land where the last step's would, caret picks and redo selections
+    /// included. Every step is checked first
+    /// ([`Buffer::begin_undo_to`]), so a conflict anywhere on the way
+    /// changes nothing, the run of typing included. Returns each step's
+    /// transaction and kind, in order; `Ok(None)` if `seq` isn't a state
+    /// of the tree.
+    #[allow(clippy::type_complexity)]
+    pub fn undo_to(
+        &mut self,
+        seq: u64,
+    ) -> Result<Option<Vec<(TransactionId, EditKind)>>, UndoError> {
+        let origin = self.origin.clone();
+        let Some(walk) = self.buffer.borrow_mut().begin_undo_to(&origin, seq)? else {
+            return Ok(None);
+        };
+        self.sync_display();
+        self.end_typing();
+        let steps = self.walk_steps(&origin, &walk.path);
+        // The history limit the walk held off applies now, whatever the
+        // steps did.
+        self.buffer.borrow_mut().end_undo_to(walk);
+        steps.map(Some)
+    }
+
+    /// Takes the steps of a walk [`EditorModel::undo_to`] began.
+    fn walk_steps(
+        &mut self,
+        origin: &Origin,
+        path: &fe_buffer::UndoPath,
+    ) -> Result<Vec<(TransactionId, EditKind)>, UndoError> {
+        let mut steps = Vec::with_capacity(path.undo.len() + path.redo.len());
+        for &seq in &path.undo {
+            let step = |buffer: &mut Buffer| buffer.undo_node(origin, seq);
+            let Some(id) = self.history_step(EditKind::Undo, step)? else {
+                debug_assert!(false, "a planned undo of {seq} has nothing to undo");
+                break;
+            };
+            steps.push((id, EditKind::Undo));
+        }
+        for &seq in &path.redo {
+            let step = |buffer: &mut Buffer| buffer.redo_node(origin, seq);
+            let Some(id) = self.history_step(EditKind::Redo, step)? else {
+                debug_assert!(false, "a planned redo of {seq} has nothing to redo");
+                break;
+            };
+            steps.push((id, EditKind::Redo));
+        }
+        Ok(steps)
     }
 
     /// Where the transaction `result` undid or redid puts its caret, if it

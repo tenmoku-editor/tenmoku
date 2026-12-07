@@ -32,6 +32,9 @@
 //!   restores one, dirty over the file's current text.
 //! - [`LocalHistory`] keeps past texts of each file on disk, by path, newest
 //!   first, bounded by count, age and total size; see [`local_history`].
+//! - Each origin's undo history is a tree ([`Buffer::undo_tree`]): a change
+//!   made after undoing keeps the redos as a branch, numbered and timed, and
+//!   [`Buffer::undo_to`] walks to any state; see [`undo_tree`].
 //! - [`UndoStore`] keeps each file's undo history on disk between opens, as
 //!   [`Buffer::export_undo`] takes it and [`Buffer::import_undo`] gives it
 //!   back to a buffer holding the same text; see [`undo_store`].
@@ -51,6 +54,7 @@ mod selection;
 mod snapshot;
 mod stream;
 pub mod undo_store;
+pub mod undo_tree;
 
 pub use backup::{Backup, BackupId, BackupMeta, BackupStore, ParseBackupIdError};
 pub use buffer::{
@@ -73,6 +77,7 @@ pub use selection::{ResolvedSelection, Selection, SelectionSet};
 pub use snapshot::{Anchor, BufferId, BufferSnapshot, Version};
 pub use stream::{EditStream, StreamError};
 pub use undo_store::{UndoImportError, UndoRecord, UndoStore};
+pub use undo_tree::{BranchError, UndoNode, UndoPath, UndoTree, UndoWalk};
 
 #[cfg(test)]
 mod tests;
