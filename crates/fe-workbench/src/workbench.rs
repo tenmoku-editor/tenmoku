@@ -551,6 +551,7 @@ impl Workbench {
         let linked_editing = settings.linked_editing;
         let (format_on_type, format_on_paste) = (settings.format_on_type, settings.format_on_paste);
         let inline_blame = settings.inline_blame;
+        let underline_reassigned = settings.underline_reassigned;
         let spelling = crate::spell_squiggles::Spelling::new(&settings);
         let todos = crate::todo_comments::Todos::new(&settings);
         let embedded_shading = crate::embedded_shading::EmbeddedShading::new(&settings);
@@ -1014,6 +1015,7 @@ impl Workbench {
         workbench.lsp.format_on_paste_on.set(format_on_paste);
         workbench.start_lsp(window, cx);
         workbench.sync_config_problems(window, cx);
+        crate::reassigned_underline::set_enabled(underline_reassigned, cx);
         if inline_blame {
             git_blame::set_line_blame(&mut workbench, true, cx);
         }

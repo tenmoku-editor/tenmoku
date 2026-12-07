@@ -19,7 +19,7 @@ fn draw(cx: &mut VisualTestContext) {
 
 /// Long enough for the language to load, the parse to land and the marks
 /// to be found.
-fn settle(cx: &mut VisualTestContext) {
+pub(super) fn settle(cx: &mut VisualTestContext) {
     draw(cx);
     for _ in 0..6 {
         cx.executor().advance_clock(REST);
@@ -28,7 +28,7 @@ fn settle(cx: &mut VisualTestContext) {
     }
 }
 
-fn workbench(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext) {
+pub(super) fn workbench(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext) {
     let launch = Launch {
         root: None,
         file: None,
@@ -38,13 +38,13 @@ fn workbench(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestCont
     (workbench, cx)
 }
 
-fn write(dir: &TempDir, name: &str, text: &str) -> PathBuf {
+pub(super) fn write(dir: &TempDir, name: &str, text: &str) -> PathBuf {
     let path = dir.path().join(name);
     fs::write(&path, text).unwrap();
     path
 }
 
-fn open(
+pub(super) fn open(
     workbench: &Entity<Workbench>,
     path: &Path,
     cx: &mut VisualTestContext,
@@ -79,7 +79,7 @@ fn underlined(
 }
 
 /// The text under each underline, in order.
-fn names(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<String> {
+pub(super) fn names(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<String> {
     (underlined(editor, cx).into_iter())
         .map(|(text, _, _)| text)
         .collect()

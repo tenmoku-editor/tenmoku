@@ -121,6 +121,10 @@
 # colours.
 # bracket_pair_colors = true
 
+# Underline variables and parameters that are assigned again, in JavaScript,
+# TypeScript and Python.
+# underline_reassigned = true
+
 # Shade code in another language than the text around it with a faint ground.
 # shade_embedded = false
 

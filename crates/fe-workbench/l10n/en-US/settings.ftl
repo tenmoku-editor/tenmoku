@@ -95,6 +95,7 @@ workbench-settings-label-editor-auto_close_pairs = Auto Close Pairs
 workbench-settings-label-editor-auto_save = Auto Save
 workbench-settings-label-editor-auto_save_delay = Auto Save Delay
 workbench-settings-label-editor-bracket_pair_colors = Bracket Pair Colors
+workbench-settings-label-editor-underline_reassigned = Underline Reassigned
 workbench-settings-label-editor-shade_embedded = Shade Embedded Languages
 workbench-settings-label-editor-closing_brace_hints = Closing Brace Hints
 workbench-settings-label-editor-closing_brace_hints_min_rows = Closing Brace Hints Minimum Rows

@@ -615,6 +615,13 @@ Highlight `TODO:`, `FIXME:`, `HACK:`, `NOTE:`, `PERF:` and `WARN:` keywords (and
 - Type: boolean
 - Default: `true`
 
+### `editor.underline_reassigned`
+
+Underline variables and parameters that are assigned again, in JavaScript, TypeScript and Python. Rust's underlines come from rust-analyzer and are not affected.
+
+- Type: boolean
+- Default: `true`
+
 ### `editor.wrap_column`
 
 The column soft wrap wraps at, 20 to 500, for `wrap_mode` `column` and `bounded`; 0 leaves wrapping at the window's edge. Only meaningful when `soft_wrap` is on.

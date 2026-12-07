@@ -14,12 +14,13 @@
 //!   the marks follow edits meanwhile. A parse lands inside the editor's
 //!   frame, without a notification, so a parse found behind is looked at
 //!   again, [`RETRIES`] times at most until the next change.
-//! - **Switch.** [`enabled`] is the one place that turns it all off, for
-//!   the `editor.underline_reassigned` setting to come.
+//! - **Switch.** `editor.underline_reassigned`, given each window by
+//!   [`set_enabled`] as it opens and reloads. Off, the window's marks and
+//!   their providers are taken away; rust-analyzer's stay.
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     rc::Rc,
     sync::{
@@ -34,7 +35,9 @@ use fe_editor::decorations::{
     Decoration, DecorationKind, DecorationProvider, DecorationSet, ProviderId, Tint,
 };
 use fe_gpui::EditorView;
-use gpui::{App, AppContext as _, Context, Entity, EntityId, Subscription, Task, WeakEntity};
+use gpui::{
+    App, AppContext as _, Context, Entity, EntityId, Global, Subscription, Task, WeakEntity,
+};
 
 use crate::Workbench;
 
@@ -50,9 +53,23 @@ const VARIABLE: &str = "variable";
 /// ... and a parameter's.
 const PARAMETER: &str = "variable.parameter";
 
-/// Whether reassigned names are underlined: always, until the setting.
-fn enabled(_workbench: &Workbench, _cx: &App) -> bool {
-    true
+/// The workbenches whose `editor.underline_reassigned` is off.
+#[derive(Default)]
+struct Off(HashSet<EntityId>);
+
+impl Global for Off {}
+
+/// Gives a window its `editor.underline_reassigned`; its marks follow.
+pub(crate) fn set_enabled(on: bool, cx: &mut Context<Workbench>) {
+    let id = cx.entity_id();
+    let off = &mut cx.default_global::<Off>().0;
+    let changed = match on {
+        true => off.remove(&id),
+        false => off.insert(id),
+    };
+    if changed {
+        cx.notify();
+    }
 }
 
 /// The stock [`DecorationSet`], but for a name that's been deleted: the set
@@ -120,6 +137,11 @@ pub(crate) fn init(cx: &mut App) {
             return;
         }
         let state = Shared::default();
+        let id = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            cx.default_global::<Off>().0.remove(&id);
+        })
+        .detach();
         cx.observe_self({
             let state = state.clone();
             move |workbench, cx| adopt(workbench, &state, cx)
@@ -135,7 +157,8 @@ pub(crate) fn init(cx: &mut App) {
 /// them all away.
 fn adopt(workbench: &mut Workbench, state: &Shared, cx: &mut Context<Workbench>) {
     let open_editors = workbench.open_editors(cx);
-    let on = enabled(workbench, cx);
+    let id = cx.entity_id();
+    let on = !(cx.try_global::<Off>()).is_some_and(|off| off.0.contains(&id));
     let editors = if on { open_editors.clone() } else { Vec::new() };
     let (new, gone, ids, copies) = {
         let Ok(mut shared) = state.try_borrow_mut() else {

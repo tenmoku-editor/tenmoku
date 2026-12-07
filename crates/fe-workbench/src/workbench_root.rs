@@ -609,6 +609,7 @@ impl Workbench {
         self.reload_spell_squiggles(&event.settings.editor, cx);
         self.reload_todo_comments(&event.settings.editor, cx);
         self.reload_embedded_shading(event.settings.editor.shade_embedded, cx);
+        crate::reassigned_underline::set_enabled(event.settings.editor.underline_reassigned, cx);
         self.settings_given(&event.settings, cx);
         let inline_blame = event.settings.editor.inline_blame;
         if inline_blame != event.previous.editor.inline_blame {

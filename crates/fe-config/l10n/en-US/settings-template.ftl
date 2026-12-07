@@ -119,6 +119,10 @@ settings-template-editor-bracket_pair_colors =
     Colour bracket pairs by how deeply they nest, in the theme's three bracket
     colours.
 
+settings-template-editor-underline_reassigned =
+    Underline variables and parameters that are assigned again, in JavaScript,
+    TypeScript and Python.
+
 settings-template-editor-shade_embedded = Shade code in another language than the text around it with a faint ground.
 
 settings-template-editor-render_whitespace =

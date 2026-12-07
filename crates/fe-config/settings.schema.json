@@ -847,6 +847,11 @@
           "description": "Highlight `TODO:`, `FIXME:`, `HACK:`, `NOTE:`, `PERF:` and `WARN:`\nkeywords (and their aliases) in comments.",
           "type": "boolean"
         },
+        "underline_reassigned": {
+          "default": true,
+          "description": "Underline variables and parameters that are assigned again, in\nJavaScript, TypeScript and Python. Rust's underlines come from\nrust-analyzer and are not affected.",
+          "type": "boolean"
+        },
         "wrap_column": {
           "anyOf": [
             {
@@ -2540,6 +2545,7 @@
         },
         "tab_size": 4,
         "todo_comments": true,
+        "underline_reassigned": true,
         "wrap_column": 0,
         "wrap_mode": "viewport"
       },

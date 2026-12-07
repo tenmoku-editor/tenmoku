@@ -1346,6 +1346,10 @@ pub struct EditorSettings {
     /// `bracket_1`, `bracket_2` and `bracket_3`, then round again. Brackets
     /// in strings and comments, and ones without a pair, keep their colour.
     pub bracket_pair_colors: bool,
+    /// Underline variables and parameters that are assigned again, in
+    /// JavaScript, TypeScript and Python. Rust's underlines come from
+    /// rust-analyzer and are not affected.
+    pub underline_reassigned: bool,
     /// Shade code in another language than the text around it (a Markdown
     /// fence, an HTML `<style>` or `<script>`, a template's islands) with a
     /// faint ground. Off by default.
@@ -1760,6 +1764,7 @@ impl Default for EditorSettings {
             indent_guides: true,
             inline_blame: false,
             bracket_pair_colors: true,
+            underline_reassigned: true,
             shade_embedded: false,
             minimap: MinimapSettings::default(),
             sticky_scroll: StickyScrollSettings::default(),
