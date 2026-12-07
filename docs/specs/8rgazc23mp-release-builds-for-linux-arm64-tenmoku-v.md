@@ -176,3 +176,26 @@ real-desktop check is a non-required manual criterion for the user at the first 
 Scope overlap: T2247 (ready, waits on blocked T2245) also changes `velopack_update.rs`,
 `velopack_update_tests.rs`, `velopack-pack.sh`, `test-release-workflow.sh` and `release.yml`;
 whichever lands second rebases. No dependency is needed in either direction.
+
+## Implementation notes
+
+- release.yml: `linux` matrix (x86_64 on ubuntu-24.04, arm64 on ubuntu-24.04-arm), modelled on
+  the existing `windows` matrix (name, `fail-fast: false`, per-arch rust-cache key, a `machine`
+  per leg for the ELF check as windows has for the PE check). The glibc floor moved from a job
+  output to a one-day `linux-glibc-<arch>` artifact per leg; publish downloads them into
+  `linux-glibc/` (outside `dist/`, so never attached) and refuses a missing or empty one. The
+  signer upload is `if: matrix.arch == 'x86_64'`, same artifact name. The tar.gz smoke step now
+  also runs `sha256sum -c`.
+- Reused: `scripts/package-linux.sh --arch` as is (no change), and in `velopack-pack.sh` the
+  existing `channels_for`/`vpk_pack`/`sign_feed` with `--arch` mapped to vpk's runtime.
+- velopack_update.rs: only `release_channel()` was arch-specific; nothing else in the updater is.
+- Proof: dispatch run 47726750400 at caa69eee3 (pushed and dispatched by the user). The version
+  was 0.4.0-preview.3, so only the preview feeds exist in it, by design; the stable arm64 feed is
+  shown by scripts/test-velopack-pack.sh. See docs/decisions/8rgazc23mp-linux-arm64-release.md.
+- The arm runner had working FUSE: the AppImage smoke runs it directly, no extract-and-run.
+- For tenmoku.dev (separate repo): download links for `Tenmoku-<v>-linux-arm64.AppImage` and
+  `Tenmoku-<v>-linux-arm64.tar.gz` (and, if the page picks a Linux download from the browser, an
+  arch check via `navigator.userAgentData.getHighEntropyValues(['architecture'])` with x86_64 as
+  the fallback and an explicit ARM64 link); the install docs need the arm64 file names
+  (`Tenmoku-X.Y.Z-linux-arm64.AppImage`, `.tar.gz`, folder `Tenmoku-X.Y.Z-linux-arm64/`).
+- Follow-up worth filing: a ci.yml aarch64 Linux job (no build fixes were needed this time).
