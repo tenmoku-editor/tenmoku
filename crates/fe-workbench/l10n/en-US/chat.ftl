@@ -256,6 +256,23 @@ workbench-chat-setup-claude-configured = The program set in `agents.claude_code.
 workbench-chat-setup-adapter-configured = The adapter set in `agents.claude_code.adapter` can't be run.
 # $version is the adapter's, $floor the oldest Claude Agent works with.
 workbench-chat-setup-adapter-too-old = The Claude Agent adapter is { $version }: update it to { $floor } or later.
+
+## The guided setup an empty Claude Agent chat shows while something is
+## missing (chat_setup.rs, T840). Commands are shown as they are.
+
+workbench-chat-setup-steps-heading = Set up Claude Agent
+workbench-chat-setup-steps-hint = Claude Agent runs your installed Claude Code through the ACP adapter. Tenmoku never runs these commands: Open Terminal types one in for you to check and run. Then Retry.
+workbench-chat-setup-step-claude = Install Claude Code
+workbench-chat-setup-step-claude-detail = The Claude Code program, `claude`
+workbench-chat-setup-step-claude-missing = `claude` wasn't found on your login shell's PATH. Install it from the install page, or set `agents.claude_code.claude`.
+workbench-chat-setup-step-adapter = Install the ACP adapter
+workbench-chat-setup-step-adapter-detail = The adapter Tenmoku talks to Claude Code through
+workbench-chat-setup-step-adapter-missing = The adapter wasn't found on your login shell's PATH. Install it with npm, or set `agents.claude_code.adapter`.
+workbench-chat-setup-step-login = Log in to Claude Code
+workbench-chat-setup-step-login-detail = If you haven't yet: log in in a terminal, with your own Claude account. Tenmoku never sees it.
+# A step done: where the program was found and its version ($version is
+# dotted, or workbench-chat-setup-version-unknown).
+workbench-chat-setup-step-found = { $path } ({ $version })
 workbench-chat-agent-cant-resume = This Claude Agent session can't be resumed.
 workbench-chat-agent-copy-command = Copy Command
 workbench-chat-agent-retry = Retry

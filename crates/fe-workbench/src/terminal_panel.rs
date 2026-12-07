@@ -862,6 +862,50 @@ impl TerminalPanel {
         self.start_profile_in(dir, None, window, cx);
     }
 
+    /// Starts a session in `dir` now, after the last, makes it active, and
+    /// returns its view: the default profile's program as found so far, or
+    /// with none (or one detection hasn't found yet) `terminal.shell` or the
+    /// login shell. `dir` wins over a profile's own folder, and nothing
+    /// waits on detection or a folder check, so the view returned is the
+    /// session that starts there. `None`, with nothing started, in a remote
+    /// window or when `dir` isn't a directory.
+    pub(crate) fn add_shell_in(
+        &mut self,
+        dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TerminalView>> {
+        if self.remote || !dir.is_dir() {
+            return None;
+        }
+        let scrollback = self.settings.scrollback;
+        let asked = self.settings.default_profile.trim();
+        let profile = (!asked.is_empty())
+            .then(|| self.profile_named(asked))
+            .flatten();
+        let (options, label) = match profile {
+            // Its own folder dropped: a WSL profile's would go to `--cd`.
+            Some(profile) => (
+                Profile {
+                    cwd: None,
+                    ..profile.clone()
+                }
+                .options_in(dir.to_owned(), scrollback),
+                Some(profile_label(&profile)),
+            ),
+            None => (
+                TerminalOptions {
+                    shell: self.shell(),
+                    scrollback,
+                    ..TerminalOptions::new(dir.to_owned())
+                },
+                None,
+            ),
+        };
+        self.add_session(options, label, window, cx);
+        self.sessions.last().map(|session| session.view.clone())
+    }
+
     /// Like [`Self::add`], but running the profile `name` picks (by its name
     /// or id, ignoring case): whether it's starting, or will once
     /// detection has finished. If no profile has that name, a toast says so

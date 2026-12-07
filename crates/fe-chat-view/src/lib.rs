@@ -20,22 +20,26 @@
 //!
 //! - While it can't send and has no turns, it shows the host's chooser of
 //!   ways to chat in place of the transcript ([`ChatView::set_setup`],
-//!   [`setup`]).
+//!   [`setup`]), or the host's guided setup, its steps done or to do with
+//!   buttons to copy a command, open a page or open a terminal with it
+//!   typed in, and Retry ([`ChatView::set_setup_steps`], [`setup_steps`]).
 //!
 //! It knows nothing of fastedit's workbench: the host gives it a provider
-//! and context items and listens for [`ChatViewEvent`]s and
-//! [`SetupEvent`]s.
+//! and context items and listens for [`ChatViewEvent`]s, [`SetupEvent`]s
+//! and [`StepEvent`]s.
 
 use gpui::App;
 
 pub mod l10n;
 mod reply;
 pub mod setup;
+pub mod setup_steps;
 mod tool_rows;
 mod view;
 
 pub use reply::{BlockState, CodeBlock};
 pub use setup::{ChatSetup, SetupAction, SetupEvent, SetupRow, SetupState};
+pub use setup_steps::{SetupStep, SetupSteps, StepAction, StepEvent, StepStatus};
 pub use tool_rows::{
     CommandOutcome, DiffPreview, OfferedOption, PREVIEW_ROWS, PermissionAnswer, PermissionChoices,
     PermissionPrompt, PlanEntry, PlanStatus, ToolEvent, ToolKind, ToolLocation, ToolRow,

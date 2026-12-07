@@ -123,6 +123,9 @@ pub struct TerminalView {
     /// written in order once it lands (D § 11: keystrokes are sent async,
     /// none lost), dropped if it doesn't. `None` otherwise.
     pub(crate) opening: Option<Vec<u8>>,
+    /// What the owner queued before the session started
+    /// ([`TerminalView::queue_input`]), written as it starts, first.
+    queued: Vec<u8>,
     pub(crate) terminal: Option<Terminal>,
     pub(crate) style: TerminalStyle,
     pub(crate) focus: FocusHandle,
@@ -233,6 +236,7 @@ impl TerminalView {
             pty,
             remote,
             opening: None,
+            queued: Vec::new(),
             terminal: None,
             style,
             focus,
@@ -425,6 +429,21 @@ impl TerminalView {
     }
 
     /// The session, once the view has been laid out.
+    /// Writes `bytes` to the session as typed input, unchanged: now, if it
+    /// has started; otherwise held and written as it starts, before
+    /// anything typed, pasted or dropped meanwhile (a session starts at its
+    /// first layout; a local one takes no input before that, and a remote
+    /// one holds what's typed while it opens, written after these). For the
+    /// owner's own input, so a read-only view takes it too. Dropped if the
+    /// session never starts.
+    pub fn queue_input(&mut self, bytes: Vec<u8>) {
+        match &self.terminal {
+            Some(terminal) if !bytes.is_empty() => terminal.input(bytes),
+            Some(_) => {}
+            None => self.queued.extend(bytes),
+        }
+    }
+
     pub fn terminal(&self) -> Option<&Terminal> {
         self.terminal.as_ref()
     }
@@ -492,6 +511,11 @@ impl TerminalView {
                 if let Some(now) = self.size.filter(|now| *now != size) {
                     terminal.resize(now);
                 }
+                // What the owner queued, before what was typed meanwhile.
+                let queued = std::mem::take(&mut self.queued);
+                if !queued.is_empty() {
+                    terminal.input(queued);
+                }
                 if let Some(held) = held.filter(|held| !held.is_empty()) {
                     terminal.input(held);
                 }
@@ -499,6 +523,7 @@ impl TerminalView {
                 Some(events)
             }
             Err(err) => {
+                self.queued.clear();
                 log::error!("couldn't start the terminal: {err}");
                 cx.emit(TerminalViewEvent::Exited(None));
                 None

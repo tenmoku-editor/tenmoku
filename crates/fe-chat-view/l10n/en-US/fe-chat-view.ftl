@@ -153,3 +153,19 @@ chat-view-setup-choose = Use
 chat-view-setup-retry = Check Again
 # The link under the rows to the agent settings.
 chat-view-setup-settings = Open agent settings
+
+## A host's guided setup: its steps, and these.
+
+# A step that's done; what was found (a path and a version) follows it.
+chat-view-setup-step-done = Done
+# A step still to take.
+chat-view-setup-step-to-do = To do
+# Copies the step's command; then reads Copied.
+chat-view-setup-copy = Copy
+chat-view-setup-copied = Copied
+# Opens the step's web page.
+chat-view-setup-open-link = Open Link
+# Opens a terminal with the step's command typed in, not run.
+chat-view-setup-open-terminal = Open Terminal
+# Checks again, after a step is taken.
+chat-view-setup-steps-retry = Retry

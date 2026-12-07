@@ -281,3 +281,42 @@ fn toggle_is_in_the_palette(cx: &mut TestAppContext) {
         .is_some();
     assert!(listed);
 }
+
+/// `add_shell_in` starts its session in the folder it's given, now, and
+/// returns it; nothing, and `None`, for a folder that isn't there or in a
+/// remote window.
+#[gpui::test]
+fn add_shell_in_starts_in_the_folder_given_or_nothing(cx: &mut TestAppContext) {
+    let (workbench, cx, _dir) = opened(cx);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let panel = terminal(&workbench, cx);
+    panel.update(cx, |panel, _| panel.fake_sessions = true);
+    let add = |dir: &Path, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| panel.update(cx, |panel, cx| panel.add_shell_in(dir, window, cx)))
+    };
+
+    let view = add(elsewhere.path(), cx).unwrap();
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.views().last(), Some(&view));
+        assert_eq!(panel.started_options.last().unwrap().cwd, elsewhere.path());
+        assert_eq!(
+            panel
+                .started_options
+                .last()
+                .unwrap()
+                .shell
+                .as_ref()
+                .unwrap()
+                .0,
+            "/bin/sh"
+        );
+    });
+
+    let started = panel.read_with(cx, |panel, _| panel.started_options.len());
+    assert!(add(&elsewhere.path().join("gone"), cx).is_none());
+    panel.update(cx, |panel, _| panel.remote = true);
+    assert!(add(elsewhere.path(), cx).is_none());
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.started_options.len(), started)
+    });
+}

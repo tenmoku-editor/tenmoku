@@ -12,9 +12,11 @@
 //!   API Key, which the panel already answers (`chat.set_api_key`).
 //!
 //! Choosing a ready row sets the header's Agent choice
-//! (`ChatPanel::choose_agent`); a Claude Agent row that needs setup offers
-//! Check Again; the link opens the Settings tab (there is no opening it at
-//! a key yet; the decision record says so).
+//! (`ChatPanel::choose_agent`); so does choosing the Claude Agent row that
+//! needs setup, whose chat then shows the guided setup in the chooser's
+//! place ([`crate::chat_setup`], T840): the steps the preflight found to
+//! take, and Retry, which runs it again. The link opens the Settings tab
+//! (there is no opening it at a key yet; the decision record says so).
 //!
 //! One [`ChatOnboarding`] per workbench reaches each [`ChatView`] made in
 //! its window (`observe_new`), so the panel is untouched. The preflight runs
@@ -32,7 +34,7 @@ use std::{collections::HashMap, ffi::OsString, path::PathBuf, rc::Rc};
 
 use fe_acp::preflight::{self, Preflight, PreflightEnv, Report, Version};
 use fe_chat::ChatKind;
-use fe_chat_view::{ChatSetup, ChatView, SetupAction, SetupEvent, SetupRow, SetupState};
+use fe_chat_view::{ChatSetup, ChatView, SetupAction, SetupEvent, SetupRow, SetupState, StepEvent};
 use fe_config::agent_settings::ClaudeCodeSettings;
 use gpui::{
     App, AppContext as _, Context, Entity, EntityId, Global, SharedString, Subscription, Task,
@@ -42,7 +44,7 @@ use kiln_l10n::{tr, verbatim};
 
 use crate::{
     RootChanged, TrustChanged, Workbench, acp_host::in_git_repository, agent_command,
-    chat_panel::has_key, chat_tool_loop::agent_settings,
+    chat_panel::has_key, chat_setup, chat_tool_loop::agent_settings,
 };
 
 /// The Claude Agent row's id.
@@ -136,6 +138,8 @@ struct Followed {
     view: WeakEntity<ChatView>,
     /// Its chooser's events.
     _events: Subscription,
+    /// Its guided setup's events, and its state in place of the send.
+    _steps: [Subscription; 2],
     /// Whether it wanted the chooser when last looked at: its chooser
     /// opens when this turns true.
     wanted: bool,
@@ -228,9 +232,16 @@ impl ChatOnboarding {
         let events = cx.subscribe_in(&view, window, |this, _, event: &SetupEvent, window, cx| {
             this.setup_event(event, window, cx)
         });
+        let steps = [
+            cx.subscribe_in(&view, window, |this, _, event: &StepEvent, window, cx| {
+                this.step_event(event, window, cx)
+            }),
+            cx.observe(&view, |_, view, cx| chat_setup::show_block_step(&view, cx)),
+        ];
         self.views.push(Followed {
             view: view.downgrade(),
             _events: events,
+            _steps: steps,
             wanted: false,
         });
         self.refresh(cx);
@@ -305,9 +316,19 @@ impl ChatOnboarding {
         // send: while the check for its opening, or for changed settings,
         // is under way too, whatever an earlier one found.
         let agent_cant = !matches!(agent.state, SetupState::Ready(_));
+        // In its place, while the last check found something to set up, the
+        // steps to take: still shown while Retry checks again.
+        let steps = (self.found.as_ref())
+            .filter(|_| place == Place::Offered)
+            .and_then(|found| chat_setup::steps(found, self.task.is_some()));
         for view in views {
-            let setup = (!view.read(cx).is_hosted() || agent_cant).then(|| setup.clone());
-            view.update(cx, |view, cx| view.set_setup(setup, cx));
+            let hosted = view.read(cx).is_hosted();
+            let setup = (!hosted || agent_cant).then(|| setup.clone());
+            let steps = steps.clone().filter(|_| hosted);
+            view.update(cx, |view, cx| {
+                view.set_setup(setup, cx);
+                view.set_setup_steps(steps, cx);
+            });
         }
     }
 
@@ -323,12 +344,9 @@ impl ChatOnboarding {
             (Place::Offered, Some(found)) => preflight_state(found),
         };
         let action = match state {
-            SetupState::Ready(_) => SetupAction::Choose,
-            // The guided setup, when it lands (card 3), is what choosing
-            // one that needs setup opens: until then its reason and the
-            // settings link say what to do, and Check Again looks again
-            // once it's done.
-            SetupState::NeedsSetup(_) => SetupAction::Retry,
+            // Choosing one that needs setup opens a Claude Agent chat, which
+            // shows the guided setup (T840).
+            SetupState::Ready(_) | SetupState::NeedsSetup(_) => SetupAction::Choose,
             SetupState::Checking | SetupState::Unavailable(_) => SetupAction::None,
         };
         SetupRow {
@@ -362,12 +380,15 @@ impl ChatOnboarding {
         }));
     }
 
-    /// `agents.claude_code` changed since the preflight ran: run it again.
+    /// `agents.claude_code` changed since the preflight ran: run it again,
+    /// if the folder offers Claude Agent (T839 review F4). Elsewhere the
+    /// check waits for the folder to offer it while a chooser wants one
+    /// ([`ChatOnboarding::refresh`]), or for the next chooser's opening.
     fn settings_changed(&mut self, cx: &mut Context<Self>) {
         let Some(checked) = &self.checked else {
             return;
         };
-        if *checked != agent_settings(cx).claude_code {
+        if *checked != agent_settings(cx).claude_code && self.place(cx) == Place::Offered {
             self.run_check(cx);
             self.refresh(cx);
         }
@@ -390,9 +411,8 @@ impl ChatOnboarding {
                 });
             }
             SetupEvent::Retry(id) => {
-                if id.as_ref() == AGENT_ROW && self.place(cx) == Place::Offered {
-                    self.run_check(cx);
-                    self.refresh(cx);
+                if id.as_ref() == AGENT_ROW {
+                    self.recheck(cx);
                 }
             }
             SetupEvent::OpenSettings => {
@@ -404,6 +424,32 @@ impl ChatOnboarding {
                 });
             }
         }
+    }
+
+    /// Checks Claude Agent's programs again, if the folder offers it: Check
+    /// Again, and the guided setup's Retry.
+    pub(crate) fn recheck(&mut self, cx: &mut Context<Self>) {
+        if self.place(cx) == Place::Offered {
+            self.run_check(cx);
+            self.refresh(cx);
+        }
+    }
+
+    /// A guided setup's button: Retry checks again; the rest are its
+    /// actions ([`chat_setup::act`]), each Open Terminal typing into its
+    /// own session.
+    fn step_event(&mut self, event: &StepEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if *event == StepEvent::Retry {
+            return self.recheck(cx);
+        }
+        let Some(workbench) = self.workbench.upgrade() else {
+            return;
+        };
+        let event = event.clone();
+        // The view is mid-event and the workbench may be mid-update: after.
+        window.defer(cx, move |window, cx| {
+            chat_setup::act(&event, &workbench, window, cx)
+        });
     }
 
     /// What the last preflight to finish found.
@@ -468,12 +514,12 @@ fn preflight_state(found: &Preflight) -> SetupState {
     }
 }
 
-fn dotted((major, minor, patch): Version) -> String {
+pub(crate) fn dotted((major, minor, patch): Version) -> String {
     format!("{major}.{minor}.{patch}")
 }
 
 /// A version as the ready row shows it: dotted, or that it's unknown.
-fn shown_version(version: Option<Version>) -> SharedString {
+pub(crate) fn shown_version(version: Option<Version>) -> SharedString {
     match version {
         Some(version) => dotted(version).into(),
         None => tr!("workbench-chat-setup-version-unknown"),
@@ -482,4 +528,4 @@ fn shown_version(version: Option<Version>) -> SharedString {
 
 #[cfg(test)]
 #[path = "chat_onboarding_tests.rs"]
-mod tests;
+pub(crate) mod tests;

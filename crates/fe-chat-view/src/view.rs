@@ -36,6 +36,7 @@ use crate::{
     COMPOSER_CONTEXT,
     reply::{self, BlockState, CodeBlock, CodeSpan, CodeSpans, Documents, HeaderAt},
     setup::{ChatSetup, SETUP_SELECTOR},
+    setup_steps::{SetupStep, SetupSteps, StepAt},
     tool_rows::{PermissionAnswer, Tools},
 };
 
@@ -261,6 +262,14 @@ pub struct ChatView {
     /// The host's chooser, shown while the chat can't send and has no
     /// turns ([`ChatView::set_setup`]).
     pub(crate) setup: Option<ChatSetup>,
+    /// The host's guided setup, shown in the chooser's place
+    /// ([`ChatView::set_setup_steps`]).
+    pub(crate) steps: Option<SetupSteps>,
+    /// The host's step under the state in place of the send
+    /// ([`ChatView::set_block_step`]).
+    pub(crate) block_step: Option<SetupStep>,
+    /// The last Copy pressed in a step, which reads Copied.
+    pub(crate) copied: Option<(StepAt, usize)>,
     _composer_changed: Subscription,
 }
 
@@ -478,6 +487,9 @@ impl ChatView {
             hosted: false,
             blocked: None,
             setup: None,
+            steps: None,
+            block_step: None,
+            copied: None,
             _composer_changed: composer_changed,
         }
     }
@@ -532,15 +544,61 @@ impl ChatView {
         self.conversation.turns.is_empty() && (self.hosted || self.provider.is_none())
     }
 
-    /// Whether the chooser shows in place of the transcript now.
+    /// Whether the chooser, or the guided setup, shows in place of the
+    /// transcript now: nothing sends meanwhile.
     pub fn setup_shown(&self) -> bool {
-        self.setup_wanted() && (!self.hosted || self.setup.is_some())
+        self.setup_wanted() && (!self.hosted || self.setup.is_some() || self.steps.is_some())
+    }
+
+    /// Sets the guided setup (see [`crate::setup_steps`]), shown in the
+    /// chooser's place while the chat has no turns: nothing sends while it
+    /// shows, but the composer stays open and keeps what's typed, which
+    /// sends once the host takes it away.
+    pub fn set_setup_steps(&mut self, steps: Option<SetupSteps>, cx: &mut Context<Self>) {
+        if self.steps != steps {
+            // Copied was for the steps as they were.
+            if self.steps.as_ref().map(|old| &old.steps) != steps.as_ref().map(|new| &new.steps) {
+                self.copied = self.copied.filter(|(at, _)| *at == StepAt::Block);
+            }
+            self.steps = steps;
+            self.lock_composer(cx);
+            cx.notify();
+        }
+    }
+
+    /// The guided setup set by the host.
+    pub fn setup_steps(&self) -> Option<&SetupSteps> {
+        self.steps.as_ref()
+    }
+
+    /// Whether the guided setup shows now.
+    pub fn setup_steps_shown(&self) -> bool {
+        self.setup_wanted() && self.steps.is_some()
+    }
+
+    /// Sets the step shown under the state in place of the send, while one
+    /// shows ([`ChatView::block_send`]): a link to a step of the guided
+    /// setup, with its buttons.
+    pub fn set_block_step(&mut self, step: Option<SetupStep>, cx: &mut Context<Self>) {
+        if self.block_step != step {
+            self.block_step = step;
+            self.copied = self.copied.filter(|(at, _)| *at != StepAt::Block);
+            cx.notify();
+        }
+    }
+
+    /// The step under the state in place of the send, as set; it shows only
+    /// while a state does.
+    pub fn block_step(&self) -> Option<&SetupStep> {
+        self.block_step.as_ref()
     }
 
     /// Whether the composer is read-only: nothing can send for want of a
-    /// provider, or for the chooser in a hosted view.
+    /// provider, or for the chooser in a hosted view. The guided setup
+    /// leaves it open.
     fn locked(&self) -> bool {
-        (self.provider.is_none() && !self.hosted) || (self.hosted && self.setup_shown())
+        !self.setup_steps_shown()
+            && ((self.provider.is_none() && !self.hosted) || (self.hosted && self.setup_shown()))
     }
 
     fn lock_composer(&mut self, cx: &mut Context<Self>) {
@@ -1646,7 +1704,7 @@ impl ChatView {
             Button::new("chat-send", text!("chat-view-send"))
                 .small()
                 .primary()
-                .disabled(no_key || empty || self.reading())
+                .disabled(no_key || empty || self.reading() || self.setup_shown())
                 .debug_selector(|| "chat-send".into())
                 .on_click(send)
                 .into_any_element()
@@ -1845,11 +1903,16 @@ impl Render for ChatView {
         let setup = self.setup_shown();
         let no_key = (!setup && self.provider.is_none() && !self.hosted)
             .then(|| self.render_no_key(&ui, cx));
-        let transcript = if setup {
+        let transcript = if let Some(steps) = self.steps.clone().filter(|_| setup) {
+            self.render_steps(&steps, &ui, cx)
+        } else if setup {
             self.render_setup(&ui, cx)
         } else {
             transcript.into_any_element()
         };
+        let block_step = (self.block_step.clone())
+            .filter(|_| self.blocked.is_some())
+            .map(|step| self.render_step_link(StepAt::Block, &step, &ui, cx));
         let blocked = self.blocked.as_ref().map(|block| {
             v_flex()
                 .debug_selector(|| "chat-blocked".into())
@@ -1862,6 +1925,7 @@ impl Render for ChatView {
                         .text_color(ui.muted_text)
                         .child(SharedString::from(details.clone()))
                 }))
+                .children(block_step)
         });
         let attachments = self.render_attachments(&ui, cx);
         let composer = self.render_composer(&ui, cx);

@@ -1,7 +1,9 @@
 //! The chat's chooser in a headless window: the rows' state from a fake
 //! preflight ([`PreflightRunner`] on a [`FakeHost`], no real `claude`), the
 //! folder's trust and git, and the key; choosing a row sets the header's
-//! Agent choice.
+//! Agent choice. A Claude Agent chat whose check found something missing
+//! shows the guided setup instead ([`crate::chat_setup`], whose tests share
+//! these helpers).
 //! The folders are temporary, with `.txt` files only, so no language
 //! server starts.
 
@@ -30,23 +32,26 @@ use crate::{
 };
 
 /// The machine the fake preflight looks at.
-struct FakeHost {
+pub(crate) struct FakeHost {
     /// How many times the preflight ran.
     runs: Cell<usize>,
     /// Whether `claude` is installed.
-    claude: Cell<bool>,
+    pub(crate) claude: Cell<bool>,
+    /// Whether the adapter is installed (unless the settings name an old
+    /// one).
+    pub(crate) adapter: Cell<bool>,
     /// While set, each check waits for [`FakeHost::release`].
-    hold: Cell<bool>,
+    pub(crate) hold: Cell<bool>,
     held: RefCell<Vec<oneshot::Sender<()>>>,
 }
 
 impl FakeHost {
-    fn runs(&self) -> usize {
+    pub(crate) fn runs(&self) -> usize {
         self.runs.get()
     }
 
     /// Lets the checks held so far answer.
-    fn release(&self, cx: &mut VisualTestContext) {
+    pub(crate) fn release(&self, cx: &mut VisualTestContext) {
         for held in self.held.borrow_mut().drain(..) {
             held.send(()).ok();
         }
@@ -54,12 +59,14 @@ impl FakeHost {
     }
 }
 
-/// A fake preflight on a [`FakeHost`] with `claude` installed: the adapter
-/// too old at `/old/adapter`, else both found with versions.
-fn fake_preflight(cx: &mut TestAppContext) -> Rc<FakeHost> {
+/// A fake preflight on a [`FakeHost`] with `claude` and the adapter
+/// installed: the adapter too old at `/old/adapter`, else both found with
+/// versions.
+pub(crate) fn fake_preflight(cx: &mut TestAppContext) -> Rc<FakeHost> {
     let host = Rc::new(FakeHost {
         runs: Cell::new(0),
         claude: Cell::new(true),
+        adapter: Cell::new(true),
         hold: Cell::new(false),
         held: RefCell::new(Vec::new()),
     });
@@ -73,8 +80,10 @@ fn fake_preflight(cx: &mut TestAppContext) -> Rc<FakeHost> {
                     version: (0, 90, 0),
                     floor: (0, 106, 0),
                 }
-            } else {
+            } else if machine.adapter.get() {
                 found(Some((0, 106, 1)))
+            } else {
+                Report::Missing { configured: false }
             };
             let claude = if machine.claude.get() {
                 found(Some((2, 1, 3)))
@@ -99,7 +108,7 @@ fn fake_preflight(cx: &mut TestAppContext) -> Rc<FakeHost> {
 /// A workbench on `root`, trusted or not, its chat with no key (a
 /// `MemoryStore` keychain) and scripted providers, and the Chat panel
 /// open.
-fn open_chat<'a>(
+pub(crate) fn open_chat<'a>(
     root: &Path,
     trusted: bool,
     cx: &'a mut TestAppContext,
@@ -133,25 +142,25 @@ fn open_chat<'a>(
     (workbench, panel, cx)
 }
 
-fn draw(cx: &mut VisualTestContext) {
+pub(crate) fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.run_until_parked();
 }
 
-fn click(selector: &'static str, cx: &mut VisualTestContext) {
+pub(crate) fn click(selector: &'static str, cx: &mut VisualTestContext) {
     let bounds = (cx.debug_bounds(selector)).unwrap_or_else(|| panic!("{selector} drawn"));
     cx.simulate_click(bounds.center(), Default::default());
     draw(cx);
 }
 
-fn view(panel: &Entity<ChatPanel>, cx: &mut VisualTestContext) -> Entity<ChatView> {
+pub(crate) fn view(panel: &Entity<ChatPanel>, cx: &mut VisualTestContext) -> Entity<ChatView> {
     panel.read_with(cx, |panel, _| panel.view().clone())
 }
 
 /// The shown chat's chooser row `id`: its state and action, if the
 /// chooser shows.
-fn row(
+pub(crate) fn row(
     panel: &Entity<ChatPanel>,
     id: &str,
     cx: &mut VisualTestContext,
@@ -166,7 +175,7 @@ fn row(
     })
 }
 
-fn state_text(state: &SetupState) -> String {
+pub(crate) fn state_text(state: &SetupState) -> String {
     match state {
         SetupState::Ready(text) => text.as_ref().map(ToString::to_string).unwrap_or_default(),
         SetupState::NeedsSetup(text) | SetupState::Unavailable(text) => text.to_string(),
@@ -355,7 +364,8 @@ fn agent_settings_change_reruns_preflight(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("chat-no-key").is_none());
 
     // The adapter set to an old one: checked again, and the Claude Agent
-    // chat, which can't send now, shows the chooser, read-only.
+    // chat, which can't send now, shows the guided setup in the chooser's
+    // place (T840).
     rewrite(
         &path,
         &sender,
@@ -365,9 +375,10 @@ fn agent_settings_change_reruns_preflight(cx: &mut TestAppContext) {
     assert_eq!(host.runs(), 3);
     let (state, action) = row(&panel, AGENT_ROW, cx).expect("the chooser over the agent's chat");
     assert!(state_text(&state).contains("0.90.0"), "{state:?}");
-    assert_eq!(action, SetupAction::Retry);
-    assert!(cx.debug_bounds("chat-no-key").is_some());
-    assert!(view(&panel, cx).read_with(cx, |view, cx| view.composer().read(cx).is_read_only()));
+    assert_eq!(action, SetupAction::Choose);
+    assert!(steps_shown(cx));
+    try_send(&view(&panel, cx), "hello", cx);
+    assert!(refused(&view(&panel, cx), "hello", cx));
 
     // Other settings don't check again.
     rewrite(
@@ -382,7 +393,48 @@ fn agent_settings_change_reruns_preflight(cx: &mut TestAppContext) {
     rewrite(&path, &sender, "", cx);
     assert_eq!(host.runs(), 4);
     assert!(cx.debug_bounds("chat-no-key").is_none());
-    assert!(!view(&panel, cx).read_with(cx, |view, cx| view.composer().read(cx).is_read_only()));
+    assert!(!steps_shown(cx));
+    assert!(!read_only(&view(&panel, cx), cx));
+}
+
+/// T839 review F4: a settings change checks nothing where Claude Agent
+/// isn't offered; the folder offering it again checks the settings as
+/// they are then.
+#[gpui::test]
+fn agent_settings_change_checks_nothing_where_claude_agent_is_not_offered(cx: &mut TestAppContext) {
+    let root = committed_repo(&[("a.txt", "one\n")]);
+    let config = tempfile::tempdir().unwrap();
+    let host = fake_preflight(cx);
+    let (path, sender) = settings_file(config.path(), "", cx);
+    let (workbench, panel, cx) = open_chat(root.path(), true, cx);
+    assert_eq!(host.runs(), 1);
+
+    // Untrusted, then the adapter setting changed: no check.
+    workbench.update(cx, |workbench, cx| workbench.set_root_trust(false, cx));
+    draw(cx);
+    let old = "[agents.claude_code]\nadapter = \"/old/adapter\"\n";
+    rewrite(&path, &sender, old, cx);
+    assert_eq!(host.runs(), 1);
+    // Nor Check Again, pressed as its button would be.
+    let onboarding = cx.update(|_, cx| ChatOnboarding::of(&workbench, cx));
+    onboarding.update(cx, |onboarding, cx| onboarding.recheck(cx));
+    draw(cx);
+    assert_eq!(host.runs(), 1);
+
+    // Trusted again, with the chooser up: checked, with the new settings.
+    workbench.update(cx, |workbench, cx| workbench.set_root_trust(true, cx));
+    draw(cx);
+    assert_eq!(host.runs(), 2);
+    let (state, _) = row(&panel, AGENT_ROW, cx).expect("the Claude Agent row");
+    assert!(state_text(&state).contains("0.90.0"), "{state:?}");
+
+    // Not a git repository: a change checks nothing either.
+    std::fs::remove_dir_all(root.path().join(".git")).unwrap();
+    workbench.update(cx, |workbench, cx| workbench.set_root_trust(true, cx));
+    draw(cx);
+    let runs = host.runs();
+    rewrite(&path, &sender, "", cx);
+    assert_eq!(host.runs(), runs);
 }
 
 #[gpui::test]
@@ -392,14 +444,14 @@ fn installing_or_removing_a_program_shows_in_the_next_chooser(cx: &mut TestAppCo
     host.claude.set(false);
     let (_, panel, cx) = open_chat(root.path(), true, cx);
 
-    // No `claude`: why, and Check Again.
+    // No `claude`: why, and the button that opens its guided setup.
     let (state, action) = row(&panel, AGENT_ROW, cx).expect("the Claude Agent row");
     assert!(
         state_text(&state).contains("`claude` wasn't found"),
         "{state:?}"
     );
-    assert_eq!(action, SetupAction::Retry);
-    assert!(cx.debug_bounds("chat-setup-retry-claude-agent").is_some());
+    assert_eq!(action, SetupAction::Choose);
+    assert!(cx.debug_bounds("chat-setup-choose-claude-agent").is_some());
     assert_eq!(host.runs(), 1);
 
     // Installed: the next chooser, a new chat's, checks again and finds it.
@@ -411,7 +463,7 @@ fn installing_or_removing_a_program_shows_in_the_next_chooser(cx: &mut TestAppCo
     assert_eq!(action, SetupAction::Choose);
 
     // Removed after that: choosing it checks again, and the Claude Agent
-    // chat shows the chooser, read-only.
+    // chat shows its guided setup.
     host.claude.set(false);
     click("chat-setup-choose-claude-agent", cx);
     assert_eq!(host.runs(), 3);
@@ -421,14 +473,15 @@ fn installing_or_removing_a_program_shows_in_the_next_chooser(cx: &mut TestAppCo
         state_text(&state).contains("`claude` wasn't found"),
         "{state:?}"
     );
-    assert!(view(&panel, cx).read_with(cx, |view, cx| view.composer().read(cx).is_read_only()));
+    assert!(steps_shown(cx));
 
-    // Installed again: Check Again finds it, and the chat can send.
+    // Installed again: its Retry finds it, and the chat can send.
     host.claude.set(true);
-    click("chat-setup-retry-claude-agent", cx);
+    click("chat-setup-steps-retry", cx);
     assert_eq!(host.runs(), 4);
     assert!(cx.debug_bounds("chat-no-key").is_none());
-    assert!(!view(&panel, cx).read_with(cx, |view, cx| view.composer().read(cx).is_read_only()));
+    assert!(!steps_shown(cx));
+    assert!(!read_only(&view(&panel, cx), cx));
 }
 
 #[gpui::test]
@@ -441,30 +494,31 @@ fn no_send_while_rechecking_after_a_failure(cx: &mut TestAppContext) {
     click("chat-setup-choose-claude-agent", cx);
     let old = "[agents.claude_code]\nadapter = \"/old/adapter\"\n";
     rewrite(&path, &sender, old, cx);
-    assert!(cx.debug_bounds("chat-no-key").is_some());
+    assert!(steps_shown(cx));
 
-    // The settings fixed, the check held: the chooser stays, checking,
-    // and the composer closed; a send sends nothing.
+    // The settings fixed, the check held: the guided setup stays, its
+    // Retry checking; a send sends nothing, and what was typed stays.
     host.hold.set(true);
     rewrite(&path, &sender, "", cx);
     assert_eq!(host.runs(), 4);
     let (state, action) = row(&panel, AGENT_ROW, cx).expect("the chooser while checking");
     assert_eq!((state, action), (SetupState::Checking, SetupAction::None));
-    assert!(cx.debug_bounds("chat-no-key").is_some());
+    assert!(steps_shown(cx));
     let view = view(&panel, cx);
-    assert!(view.read_with(cx, |view, cx| view.composer().read(cx).is_read_only()));
+    assert!(view.read_with(cx, |view, _| view.setup_steps().unwrap().checking));
     try_send(&view, "hello", cx);
     assert!(refused(&view, "hello", cx));
 
-    // Its answer: ready, and the chat opens.
+    // Its answer: ready, and the chat opens, the text still there.
     host.release(cx);
     assert!(cx.debug_bounds("chat-no-key").is_none());
-    assert!(!view.read_with(cx, |view, cx| view.composer().read(cx).is_read_only()));
-    assert!(view.read_with(cx, |view, _| view.conversation().turns.is_empty()));
+    assert!(!steps_shown(cx));
+    assert!(!read_only(&view, cx));
+    assert!(refused(&view, "hello", cx));
 }
 
 /// Tries to send `text` from `view`'s composer, focused.
-fn try_send(view: &Entity<ChatView>, text: &str, cx: &mut VisualTestContext) {
+pub(crate) fn try_send(view: &Entity<ChatView>, text: &str, cx: &mut VisualTestContext) {
     view.update(cx, |view, cx| view.set_composer_text(text, cx));
     cx.update(|window, cx| {
         let composer = view.read(cx).composer().focus_handle(cx);
@@ -474,14 +528,21 @@ fn try_send(view: &Entity<ChatView>, text: &str, cx: &mut VisualTestContext) {
     draw(cx);
 }
 
-/// Whether `view` holds no turn and still `text`, the composer read-only:
-/// nothing was sent.
-fn refused(view: &Entity<ChatView>, text: &str, cx: &mut VisualTestContext) -> bool {
+/// Whether `view` holds no turn and still `text`: nothing was sent.
+pub(crate) fn refused(view: &Entity<ChatView>, text: &str, cx: &mut VisualTestContext) -> bool {
     view.read_with(cx, |view, cx| {
-        view.conversation().turns.is_empty()
-            && view.composer_text(cx) == text
-            && view.composer().read(cx).is_read_only()
+        view.conversation().turns.is_empty() && view.composer_text(cx) == text
     })
+}
+
+/// Whether `view`'s composer is read-only.
+pub(crate) fn read_only(view: &Entity<ChatView>, cx: &mut VisualTestContext) -> bool {
+    view.read_with(cx, |view, cx| view.composer().read(cx).is_read_only())
+}
+
+/// Whether the guided setup shows.
+pub(crate) fn steps_shown(cx: &mut VisualTestContext) -> bool {
+    cx.debug_bounds("chat-setup-steps").is_some()
 }
 
 #[gpui::test]
@@ -508,33 +569,40 @@ fn no_send_while_rechecking_after_a_success(cx: &mut TestAppContext) {
     assert!(chat.read_with(cx, |view, _| view.is_hosted()));
     let (state, action) = row(&panel, AGENT_ROW, cx).expect("the chooser while checking");
     assert_eq!((state, action), (SetupState::Checking, SetupAction::None));
+    assert!(!steps_shown(cx));
+    assert!(read_only(&chat, cx));
     try_send(&chat, "hello", cx);
     assert!(refused(&chat, "hello", cx));
-    // Its answer: the failure, still locked.
+    // Its answer: the failure, still nothing sent, in the guided setup.
     host.release(cx);
     let (state, _) = row(&panel, AGENT_ROW, cx).expect("the chooser over the agent's chat");
     assert!(
         state_text(&state).contains("`claude` wasn't found"),
         "{state:?}"
     );
+    assert!(steps_shown(cx));
+    try_send(&chat, "hello", cx);
     assert!(refused(&chat, "hello", cx));
 
-    // Back, and found by Check Again: open. Then a settings change, held:
+    // Back, and found by Retry: open. Then a settings change, held:
     // locked again until its answer, the adapter too old.
     host.claude.set(true);
     host.hold.set(false);
-    click("chat-setup-retry-claude-agent", cx);
+    click("chat-setup-steps-retry", cx);
     assert!(cx.debug_bounds("chat-no-key").is_none());
+    assert!(!steps_shown(cx));
     host.hold.set(true);
     let old = "[agents.claude_code]\nadapter = \"/old/adapter\"\n";
     rewrite(&path, &sender, old, cx);
     assert_eq!(host.runs(), 5);
     let (state, _) = row(&panel, AGENT_ROW, cx).expect("the chooser while checking");
     assert_eq!(state, SetupState::Checking);
+    assert!(read_only(&chat, cx));
     try_send(&chat, "again", cx);
     assert!(refused(&chat, "again", cx));
     host.release(cx);
     let (state, _) = row(&panel, AGENT_ROW, cx).expect("the chooser over the agent's chat");
     assert!(state_text(&state).contains("0.90.0"), "{state:?}");
+    assert!(steps_shown(cx));
     assert!(refused(&chat, "again", cx));
 }

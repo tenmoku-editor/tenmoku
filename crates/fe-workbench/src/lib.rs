@@ -36,6 +36,7 @@ mod build_runner;
 mod build_timeline_view;
 mod chat_onboarding;
 mod chat_panel;
+mod chat_setup;
 mod chat_tool_loop;
 mod closed_editors;
 mod closing_brace_hints;
