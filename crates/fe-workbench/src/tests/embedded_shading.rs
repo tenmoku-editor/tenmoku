@@ -15,14 +15,17 @@ use crate::{Launch, Workbench};
 
 /// Draws until nothing changes: an injected language compiles in the
 /// background, and the marks a draw sets ask for another.
-fn settle(cx: &mut VisualTestContext) {
+pub(super) fn settle(cx: &mut VisualTestContext) {
     for _ in 0..6 {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.run_until_parked();
     }
 }
 
-fn workbench(cx: &mut TestAppContext, on: bool) -> (Entity<Workbench>, &mut VisualTestContext) {
+pub(super) fn workbench(
+    cx: &mut TestAppContext,
+    on: bool,
+) -> (Entity<Workbench>, &mut VisualTestContext) {
     let launch = Launch {
         root: None,
         file: None,
@@ -33,13 +36,13 @@ fn workbench(cx: &mut TestAppContext, on: bool) -> (Entity<Workbench>, &mut Visu
     (workbench, cx)
 }
 
-fn write(dir: &TempDir, name: &str, text: &str) -> PathBuf {
+pub(super) fn write(dir: &TempDir, name: &str, text: &str) -> PathBuf {
     let path = dir.path().join(name);
     fs::write(&path, text).unwrap();
     path
 }
 
-fn open(
+pub(super) fn open(
     workbench: &Entity<Workbench>,
     path: &Path,
     cx: &mut VisualTestContext,
@@ -62,7 +65,7 @@ fn drawn(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<Decorat
 }
 
 /// The embedded marks, each its kind and its text.
-fn marks(
+pub(super) fn marks(
     workbench: &Entity<Workbench>,
     editor: &Entity<EditorView>,
     cx: &mut VisualTestContext,

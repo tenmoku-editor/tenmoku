@@ -392,6 +392,11 @@ settings-editor-semantic_highlighting =
     Colour code with language servers' semantic tokens over the syntax
     colours.
 
+settings-editor-shade_embedded =
+    Shade code in another language than the text around it (a Markdown
+    fence, an HTML `<style>` or `<script>`, a template's islands) with a
+    faint ground. Off by default.
+
 settings-editor-soft_wrap =
     Whether long lines wrap at the window's edge. `alt-z` toggles it per
     editor.

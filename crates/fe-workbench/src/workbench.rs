@@ -553,6 +553,7 @@ impl Workbench {
         let inline_blame = settings.inline_blame;
         let spelling = crate::spell_squiggles::Spelling::new(&settings);
         let todos = crate::todo_comments::Todos::new(&settings);
+        let embedded_shading = crate::embedded_shading::EmbeddedShading::new(&settings);
         let auto_save = AutoSave::new(&settings, window, cx);
         let root = launch.root.clone();
         let launch_root = launch.root.clone();
@@ -980,7 +981,7 @@ impl Workbench {
             link_epoch: 0,
             spelling,
             todos,
-            embedded_shading: Default::default(),
+            embedded_shading,
             ignore_diagnostics: Default::default(),
             zen: zen_mode::ZenMode::new(cx),
             setup: None,

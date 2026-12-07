@@ -121,6 +121,9 @@
 # colours.
 # bracket_pair_colors = true
 
+# Shade code in another language than the text around it with a faint ground.
+# shade_embedded = false
+
 # Which spaces and tabs show a mark, in the theme's whitespace colour: "none",
 # "boundary" (all but a single space between words), "selection" (only those
 # selected), "trailing" (only those after a row's last other character) or

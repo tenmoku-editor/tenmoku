@@ -69,6 +69,15 @@ pub(crate) struct EmbeddedShading {
 }
 
 impl EmbeddedShading {
+    /// Shading as `settings` have it, for a workbench that starts with
+    /// `editor.shade_embedded` already on.
+    pub(crate) fn new(settings: &fe_gpui::EditorSettings) -> Self {
+        Self {
+            on: settings.shade_embedded,
+            ..Self::default()
+        }
+    }
+
     /// Whether a draw is to be followed by [`Workbench::sync_embedded_shading`]:
     /// while shading is on, and, after it goes off, until the providers it
     /// gave out have gone. Never for a workbench that has had it off all
@@ -90,6 +99,15 @@ pub(crate) fn embedded_shading_enabled(workbench: &Workbench) -> bool {
 }
 
 impl Workbench {
+    /// `editor.shade_embedded` after a settings load: on or off live, with
+    /// a draw to shade or unshade what's open.
+    pub(crate) fn reload_embedded_shading(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.embedded_shading.on != on {
+            self.embedded_shading.on = on;
+            cx.notify();
+        }
+    }
+
     /// The embedded code's marks in `editor`, in its model's text, in order.
     pub fn embedded_decorations(&self, editor: &Entity<EditorView>, cx: &App) -> Vec<Decoration> {
         let Some(slot) = self.embedded_shading.slots.get(&editor.entity_id()) else {

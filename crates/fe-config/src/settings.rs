@@ -1346,6 +1346,10 @@ pub struct EditorSettings {
     /// `bracket_1`, `bracket_2` and `bracket_3`, then round again. Brackets
     /// in strings and comments, and ones without a pair, keep their colour.
     pub bracket_pair_colors: bool,
+    /// Shade code in another language than the text around it (a Markdown
+    /// fence, an HTML `<style>` or `<script>`, a template's islands) with a
+    /// faint ground. Off by default.
+    pub shade_embedded: bool,
     /// The minimap: the whole file drawn small beside the text, VS Code's
     /// `editor.minimap.*`.
     pub minimap: MinimapSettings,
@@ -1756,6 +1760,7 @@ impl Default for EditorSettings {
             indent_guides: true,
             inline_blame: false,
             bracket_pair_colors: true,
+            shade_embedded: false,
             minimap: MinimapSettings::default(),
             sticky_scroll: StickyScrollSettings::default(),
             completion: CompletionSettings::default(),

@@ -566,6 +566,13 @@ Colour code with language servers' semantic tokens over the syntax colours.
 - Type: boolean
 - Default: `true`
 
+### `editor.shade_embedded`
+
+Shade code in another language than the text around it (a Markdown fence, an HTML `<style>` or `<script>`, a template's islands) with a faint ground. Off by default.
+
+- Type: boolean
+- Default: `false`
+
 ### `editor.soft_wrap`
 
 Whether long lines wrap at the window's edge. `alt-z` toggles it per editor.
