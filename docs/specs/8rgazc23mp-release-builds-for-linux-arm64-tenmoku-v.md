@@ -1,7 +1,7 @@
 ---
 task_uid: "01m8tbmjhqsmhxe48rgazc23mp"
 task: "T2284"
-rev: 1
+rev: 2
 type: "feature"
 complexity: "m"
 criteria:
@@ -10,7 +10,7 @@ criteria:
     required: true
     manual: false
   - id: "C2"
-    text: "Dry run: a workflow_dispatch run of the lane's release.yml is green on every job, and its Tenmoku-\u003cv\u003e-linux-arm64 artifact holds Tenmoku-\u003cv\u003e-linux-arm64.tar.gz and Tenmoku-\u003cv\u003e-linux-arm64.AppImage, each with a .sha256 that sha256sum -c accepts, plus releases.linux-arm64-stable.json and releases.linux-arm64-preview.json that each list a Tenmoku-\u003cv\u003e-linux-arm64-\u003cchannel\u003e-full.nupkg present beside them; the decision file links the run and lists each Linux artifact's size and SHA-256 and both glibc floors"
+    text: "Dry run: a workflow_dispatch run of the lane's release.yml (unchanged since the run) is green on every job, and its Tenmoku-\u003cv\u003e-linux-arm64 artifact holds Tenmoku-\u003cv\u003e-linux-arm64.tar.gz and Tenmoku-\u003cv\u003e-linux-arm64.AppImage, each with a .sha256 that sha256sum -c accepts, plus the feed for \u003cv\u003e's channel set (a preview version: releases.linux-arm64-preview.json listing a Tenmoku-\u003cv\u003e-linux-arm64-preview-full.nupkg present beside it; run 47726750400 on caa69eee3 qualifies). A preview version never reaches stable (velopack-pack.sh), so the stable and both channel sets for arm64 are proven by scripts/test-velopack-pack.sh dry runs, not by a dispatch. The decision file links the run and lists each Linux artifact's size and SHA-256 and both glibc floors"
     required: true
     manual: false
   - id: "C3"
