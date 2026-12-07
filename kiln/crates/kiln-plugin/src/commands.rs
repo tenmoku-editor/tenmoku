@@ -1039,7 +1039,9 @@ mod tests {
         let charged = state.program_runs.spent();
         assert!(charged >= late, "{charged:?}");
         assert_eq!(state.deadline, deadline.checked_add(charged));
-        assert!(state.deadline.unwrap() > returned);
+        // The invoke answered past the unmoved deadline, and still succeeded. Compared with
+        // the unmoved one: the moved deadline has only the call's 50 ms over `returned`.
+        assert!(returned > deadline);
     }
 
     #[test]
