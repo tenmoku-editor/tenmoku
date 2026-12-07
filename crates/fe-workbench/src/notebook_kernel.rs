@@ -112,6 +112,12 @@
 //! dropping the [`Kernel`], stops the tree, and fails the cells left with
 //! [`Failure::ShutDown`]; shutdown waits for the tree to be stopped, a drop
 //! doesn't.
+//!
+//! The kernel also ends itself when its stdin closes: the script reads the
+//! protocol on a thread of its own, so it sees the end even while a cell
+//! runs, and then kills its own process group (on Windows it exits, and the
+//! job ends the rest). It so dies with its owner even when `Drop` never
+//! runs: a killed editor, or a process that exits at once.
 
 use std::{
     collections::VecDeque,

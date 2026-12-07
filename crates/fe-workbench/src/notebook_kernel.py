@@ -19,6 +19,7 @@ import json
 import linecache
 import os
 import platform
+import queue
 import select
 import signal
 import sys
@@ -60,8 +61,14 @@ class State:
         # interrupt must not cut short.
         self.in_proto = False
         self.pending_interrupt = False
+        # Whether the main thread has taken a message to run (or is running
+        # it), set under EOF_LOCK, which the protocol reader also takes to
+        # see the end of stdin: so either a run sees the end before it
+        # starts, or the reader sees the run and ends the kernel.
+        self.active = False
 
 
+EOF_LOCK = threading.Lock()
 STATE = State()
 
 
@@ -632,6 +639,38 @@ class Kernel:
         self.proto.send({"id": cell, "kind": "done", "ok": ok})
 
 
+def die_with_owner():
+    """The editor is gone while a cell runs: end this process, and on Unix
+    its whole group when it leads one (the cell's subprocesses with it). On
+    Windows the job the editor put us in ends the rest."""
+    if hasattr(os, "killpg") and os.getpgrp() == os.getpid():
+        try:
+            os.killpg(os.getpgrp(), signal.SIGKILL)
+        except OSError:
+            pass
+    os._exit(1)
+
+
+def read_protocol(reader, messages, closed):
+    """Reads protocol lines on a thread of its own, so the end of stdin is
+    seen even while a cell runs, and queues them for the main thread. The end
+    is an empty line; seen mid-cell it ends the kernel and its group."""
+    try:
+        while True:
+            line = reader.readline()
+            if not line:
+                break
+            messages.put(line)
+    except (OSError, ValueError):
+        pass
+    with EOF_LOCK:
+        closed.set()
+        busy = STATE.active
+    if busy:
+        die_with_owner()
+    messages.put(b"")
+
+
 def main():
     proto_in = os.dup(0)
     proto_out = os.dup(1)
@@ -653,14 +692,29 @@ def main():
     try:
         kernel = Kernel(proto, batcher, captures, CONFIG["file"])
         proto.send({"kind": "ready", "python": platform.python_version()})
-        reader = os.fdopen(proto_in, "rb")
+        messages = queue.Queue()
+        closed = threading.Event()
+        threading.Thread(
+            target=read_protocol,
+            args=(os.fdopen(proto_in, "rb"), messages, closed),
+            name="protocol",
+            daemon=True,
+        ).start()
         while True:
-            line = reader.readline()
+            line = messages.get()
             if not line:
                 break
             message = json.loads(line.decode("utf-8"))
             if message.get("op") == "exec":
-                kernel.run(message)
+                with EOF_LOCK:
+                    if closed.is_set():
+                        break
+                    STATE.active = True
+                try:
+                    kernel.run(message)
+                finally:
+                    with EOF_LOCK:
+                        STATE.active = False
     except BaseException:
         os.write(last_words, traceback.format_exc().encode("utf-8", "replace"))
         os._exit(1)

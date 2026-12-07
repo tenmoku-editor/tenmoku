@@ -637,3 +637,6 @@ fn untrusted_folder_starts_nothing() {
     let trusted = TrustedFolder::check(&setup.root, |folder| Some(folder == setup.root)).unwrap();
     assert_eq!(trusted.path(), setup.root);
 }
+
+#[path = "notebook_kernel_tests/owner_tests.rs"]
+mod owner_tests;
