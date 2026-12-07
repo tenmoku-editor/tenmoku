@@ -90,6 +90,19 @@ or (package(kiln-platform) and test(=the_watcher_reloads_settings_saved_on_disk)
 '''
 retries = 2
 
+# Interim: under load on GitHub's runners these time out now and then, and one
+# failure turns main red though the change is fine. fe-workbench's
+# first_party_paths and first_party_todos binaries (real-time plugin calls
+# starve under load; they pass alone in under 10 s) and fe-terminal's
+# shell_integration marks_survive_* tests. Remove each from this list when its
+# flake is fixed. A pass after a retry is reported FLAKY in the JUnit report.
+[[profile.ci.overrides]]
+filter = '''
+(package(fe-workbench) and (binary(=first_party_paths) or binary(=first_party_todos)))
+or (package(fe-terminal) and binary(=shell_integration) and test(/^marks_survive_/))
+'''
+retries = 2
+
 # Writing 100k files floods FSEvents, and while it does FSEvents drops a burst
 # of events with no drop or rescan flag (T331's probe lost 27 sentinels in a
 # row), so a test waiting on delivery can't pass, and the FSEvents tests'
