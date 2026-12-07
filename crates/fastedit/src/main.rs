@@ -609,11 +609,26 @@ fn install_a11y_dump(path: PathBuf, source: A11ySource, cx: &mut App) {
         closing.gates.borrow_mut().remove(&id);
     })
     .detach();
+    add_after_frame(
+        move |window, cx| {
+            // Cheap, and first: activation forces a redraw, which comes back here.
+            if (dump.source.active)(window) {
+                dump.step(window, cx, DumpGate::frame_drawn);
+            }
+        },
+        cx,
+    );
+}
+
+/// Has `hook` run after each frame a window draws
+/// ([`fe_workbench::AfterFrame`]), after the hooks added before it.
+fn add_after_frame(hook: impl Fn(&mut Window, &mut App) + 'static, cx: &mut App) {
+    let earlier = cx.try_global::<fe_workbench::AfterFrame>().cloned();
     cx.set_global(fe_workbench::AfterFrame(Rc::new(move |window, cx| {
-        // Cheap, and first: activation forces a redraw, which comes back here.
-        if (dump.source.active)(window) {
-            dump.step(window, cx, DumpGate::frame_drawn);
+        if let Some(earlier) = &earlier {
+            (earlier.0)(window, cx);
         }
+        hook(window, cx);
     })));
 }
 
@@ -954,6 +969,8 @@ fn build_workbench(
         if let Some(layout) = layout {
             workbench.set_layout(layout, window, cx);
         }
+        // Activated, the main thread is watched for hangs at once.
+        kiln_platform::crash_report::watch_window_activation(window, cx);
         workbench
     });
     // Focus before the window's first draw: focusing after it would make
@@ -1058,6 +1075,15 @@ fn open_files(window: WindowHandle<Workbench>, files: Vec<Target>, cx: &mut App)
     })
 }
 
+/// Crash and hang reports, in `<state>/crashes`, from this version.
+fn crash_reports(state: Option<PathBuf>) -> Option<kiln_platform::crash_report::CrashReports> {
+    let dir = state?.join("crashes");
+    Some(kiln_platform::crash_report::CrashReports::new(
+        dir,
+        env!("CARGO_PKG_VERSION"),
+    ))
+}
+
 /// The first argument that runs the executable as git's askpass helper.
 const ASKPASS_FLAG: &str = "--askpass";
 
@@ -1080,6 +1106,13 @@ fn main() {
         log_file::display_count(),
     );
     init_logging();
+    // A panic, on any thread, or a stalled main thread leaves a report in
+    // the state folder's `crashes/`, from here on. The panic still reaches
+    // the log: the hook before this one, the standard library's, runs first.
+    let crash_reports = crash_reports(fe_config::paths::state_dir());
+    if let Some(reports) = &crash_reports {
+        kiln_platform::crash_report::install_panic_hook(reports.clone());
+    }
     // The string catalogue, built for the system's languages on a thread of
     // its own, so that neither the first frame nor applying the settings'
     // `workbench.locale` parses it here.
@@ -1143,6 +1176,13 @@ fn main() {
     startup.platform = Some(Instant::now());
     application.run(move |cx: &mut App| {
         startup.app = Some(Instant::now());
+        // The main thread's heartbeat, watched from a thread of its own, and
+        // the commands run, for the crash and hang reports.
+        if let Some(reports) = crash_reports {
+            kiln_platform::crash_report::watch_main_thread(reports, cx);
+            // A frame drawn is the main thread running.
+            add_after_frame(|_, cx| kiln_platform::crash_report::beat(cx), cx);
+        }
         // Never mid-`--wait` or `--perf`. The first-launch decision reads the
         // config and state directories before the launch writes anything
         // there, its windows' layouts included.
@@ -2338,5 +2378,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"second\":2}");
         assert!(!dir.join("tree.json.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Crash and hang reports go to the state folder's `crashes/`, from this
+    /// version; with no state folder, nowhere.
+    #[test]
+    fn crash_reports_are_in_the_state_folder() {
+        let state = std::path::PathBuf::from("/state/tenmoku");
+        let reports = super::crash_reports(Some(state.clone())).unwrap();
+        assert_eq!(reports.dir(), state.join("crashes"));
+        assert!(super::crash_reports(None).is_none());
+    }
+
+    /// Hooks run after each frame in the order added, the crash reports'
+    /// heartbeat and the a11y dump alike.
+    #[gpui::test]
+    fn after_frame_hooks_run_in_turn(cx: &mut TestAppContext) {
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        for name in ["heartbeat", "a11y dump"] {
+            let ran = ran.clone();
+            cx.update(|cx| super::add_after_frame(move |_, _| ran.borrow_mut().push(name), cx));
+        }
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            let hook = cx.global::<fe_workbench::AfterFrame>().clone();
+            (hook.0)(window, cx);
+        });
+        assert_eq!(*ran.borrow(), ["heartbeat", "a11y dump"]);
     }
 }

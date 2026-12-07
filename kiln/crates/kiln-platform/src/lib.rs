@@ -18,14 +18,17 @@
 //! preferred languages, and the [`locale::ActiveLocale`] the string
 //! catalogue follows. [`Capabilities`] says what a
 //! platform does natively, and [`window_options`], [`fonts`] and
-//! [`dialogs`] act on it. With the `test-support` feature, `screenshots`
-//! is the golden-screenshot harness for an app's examples.
+//! [`dialogs`] act on it. [`crash_report`] writes a report of a panic or
+//! a stalled main thread for the user to send. With the `test-support`
+//! feature, `screenshots` is the golden-screenshot harness for an app's
+//! examples.
 
 pub mod action_dispatch;
 mod capabilities;
 pub mod command_actions;
 pub mod commands;
 pub mod config;
+pub mod crash_report;
 pub mod dialogs;
 pub mod focus;
 pub mod fonts;
