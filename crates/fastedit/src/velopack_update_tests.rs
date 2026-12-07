@@ -1135,7 +1135,7 @@ fn unsigned_feed_is_refused_on_every_platform() {
                 "aarch64",
                 &linux_arm64,
                 Some(&arm_appimage),
-                None,
+                Some(dir.path()),
             ),
         ),
         (
