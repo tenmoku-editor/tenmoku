@@ -1,6 +1,6 @@
-//! The variables and parameters a JavaScript, TypeScript, TSX or Python file
-//! assigns again after they're bound, for the underline JetBrains draws
-//! under them (rust-analyzer's `mutable` does it for Rust).
+//! The variables and parameters a JavaScript, TypeScript, TSX, Python, Go,
+//! C, C++ or Java file assigns again after they're bound, for the underline
+//! JetBrains draws under them (rust-analyzer's `mutable` does it for Rust).
 //!
 //! Binding sites and assignment targets come from our own query in
 //! `queries/reassigned/`; no grammar ships a locals query. Two walks of the
@@ -25,6 +25,14 @@
 //!   Python class attributes.
 //! - A closure that assigns an outer binding, and a Python assignment under
 //!   `global` or `nonlocal`, reassign the outer binding.
+//! - Go, C, C++ and Java mark locals and parameters only: a file's, a
+//!   package's or a class's variables are never bound, so their uses
+//!   resolve to nothing. A local is visible throughout its block, as a
+//!   script's `let` is; a function's body shares its parameters' scope.
+//!   A Go `:=` that redeclares a name already bound in its scope, beside a
+//!   new one, isn't a write of it; `=`, `++` and `+=` are. A C or C++
+//!   `const` local, a C++ reference (assigning through it writes what it
+//!   refers to) and a Java `final` local or parameter are never marked.
 //! - Dynamic scope marks nothing: a file with `eval` or `with` (JavaScript),
 //!   or with a star import, `exec`, `eval` or `globals` (Python), gets no
 //!   marks at all, as any name in it might be bound or assigned unseen.
@@ -82,6 +90,8 @@ enum Role {
     Global,
     Nonlocal,
     Dynamic,
+    Short,
+    Final,
 }
 
 impl Role {
@@ -103,6 +113,8 @@ impl Role {
             "global" => Role::Global,
             "nonlocal" => Role::Nonlocal,
             "dynamic" => Role::Dynamic,
+            "short" => Role::Short,
+            "final" => Role::Final,
             _ => return None,
         })
     }
@@ -113,6 +125,17 @@ impl Role {
 enum Rules {
     Script,
     Python,
+    Go,
+    /// C and C++.
+    C,
+    Java,
+}
+
+impl Rules {
+    /// Whether only locals and parameters are bound, in block scopes.
+    fn locals(self) -> bool {
+        matches!(self, Rules::Go | Rules::C | Rules::Java)
+    }
 }
 
 /// One language's reassigned query, in parts concatenated in order.
@@ -133,12 +156,20 @@ const JAVASCRIPT: &str = include_str!("../queries/reassigned/javascript.scm");
 const JAVASCRIPT_USING: &str = include_str!("../queries/reassigned/javascript-using.scm");
 const TYPESCRIPT: &str = include_str!("../queries/reassigned/typescript.scm");
 const PYTHON: &str = include_str!("../queries/reassigned/python.scm");
+const GO: &str = include_str!("../queries/reassigned/go.scm");
+const C: &str = include_str!("../queries/reassigned/c.scm");
+const CPP: &str = include_str!("../queries/reassigned/cpp.scm");
+const JAVA: &str = include_str!("../queries/reassigned/java.scm");
 
-static QUERIES: [ReassignedQuery; 4] = [
+static QUERIES: [ReassignedQuery; 8] = [
     ReassignedQuery::new("javascript", Rules::Script, &[JAVASCRIPT, JAVASCRIPT_USING]),
     ReassignedQuery::new("typescript", Rules::Script, &[JAVASCRIPT, TYPESCRIPT]),
     ReassignedQuery::new("tsx", Rules::Script, &[JAVASCRIPT, TYPESCRIPT]),
     ReassignedQuery::new("python", Rules::Python, &[PYTHON]),
+    ReassignedQuery::new("go", Rules::Go, &[GO]),
+    ReassignedQuery::new("c", Rules::C, &[C]),
+    ReassignedQuery::new("cpp", Rules::C, &[C, CPP]),
+    ReassignedQuery::new("java", Rules::Java, &[JAVA]),
 ];
 
 impl ReassignedQuery {
@@ -300,11 +331,13 @@ fn captures(
 /// What kind of scope a node opens, if any.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScopeKind {
-    /// A script's program, or a Python module.
+    /// A script's program, a Python module, a Go, C, C++ or Java file.
     Top,
-    /// A function's own scope: its parameters, and a script's `var`s.
+    /// A function's own scope: its parameters, a script's `var`s, and a Go,
+    /// C, C++ or Java body's locals.
     Function,
-    /// A script's block, for `let`, `const`, classes and functions.
+    /// A script's block, for `let`, `const`, classes and functions, or a
+    /// Go, C, C++ or Java block, for locals.
     Block,
     /// A Python class body.
     Class,
@@ -312,9 +345,22 @@ enum ScopeKind {
     Comprehension,
 }
 
-fn scope_kind(rules: Rules, kind: &str) -> Option<ScopeKind> {
+/// The scope a node of `kind` opens, under one of `parent_kind`. A Go, C,
+/// C++ or Java function's body opens none: it's in the function's scope,
+/// with the parameters.
+fn scope_kind(rules: Rules, kind: &str, parent_kind: &str) -> Option<ScopeKind> {
+    if rules.locals()
+        && matches!(kind, "block" | "compound_statement" | "constructor_body")
+        && scope_kind(rules, parent_kind, "") == Some(ScopeKind::Function)
+    {
+        return None;
+    }
     Some(match (rules, kind) {
-        (Rules::Script, "program") | (Rules::Python, "module") => ScopeKind::Top,
+        (Rules::Script, "program")
+        | (Rules::Python, "module")
+        | (Rules::Go, "source_file")
+        | (Rules::C, "translation_unit")
+        | (Rules::Java, "program") => ScopeKind::Top,
         (
             Rules::Script,
             "function_declaration"
@@ -336,7 +382,16 @@ fn scope_kind(rules: Rules, kind: &str) -> Option<ScopeKind> {
             | "call_signature"
             | "construct_signature",
         )
-        | (Rules::Python, "function_definition" | "lambda") => ScopeKind::Function,
+        | (Rules::Python, "function_definition" | "lambda")
+        | (Rules::Go, "function_declaration" | "method_declaration" | "func_literal")
+        | (Rules::C, "function_definition" | "lambda_expression")
+        | (
+            Rules::Java,
+            "method_declaration"
+            | "constructor_declaration"
+            | "compact_constructor_declaration"
+            | "lambda_expression",
+        ) => ScopeKind::Function,
         (
             Rules::Script,
             "statement_block"
@@ -345,6 +400,40 @@ fn scope_kind(rules: Rules, kind: &str) -> Option<ScopeKind> {
             | "switch_body"
             | "catch_clause"
             | "class_static_block",
+        )
+        | (
+            Rules::Go,
+            "block"
+            | "if_statement"
+            | "for_statement"
+            | "expression_switch_statement"
+            | "type_switch_statement"
+            | "select_statement"
+            | "expression_case"
+            | "type_case"
+            | "default_case"
+            | "communication_case",
+        )
+        | (
+            Rules::C,
+            "compound_statement"
+            | "for_statement"
+            | "for_range_loop"
+            | "if_statement"
+            | "while_statement"
+            | "switch_statement"
+            | "catch_clause",
+        )
+        | (
+            Rules::Java,
+            "block"
+            | "constructor_body"
+            | "for_statement"
+            | "enhanced_for_statement"
+            | "catch_clause"
+            | "try_with_resources_statement"
+            | "switch_block"
+            | "switch_rule",
         ) => ScopeKind::Block,
         (Rules::Python, "class_definition") => ScopeKind::Class,
         (
@@ -455,11 +544,13 @@ impl<'a> Scopes<'a> {
                 return false;
             }
             if let Some(found) = roles.get(&node.id()) {
+                let fixed = found.contains(&Role::Final);
                 for role in found {
-                    self.site(node, parent, *role, &open);
+                    self.site(node, parent, *role, fixed, &open);
                 }
             }
-            if let Some(kind) = scope_kind(self.rules, node.kind()) {
+            let parent_kind = parent.map_or("", |parent| parent.kind());
+            if let Some(kind) = scope_kind(self.rules, node.kind(), parent_kind) {
                 open.push(Open {
                     id: node.id(),
                     kind,
@@ -481,10 +572,11 @@ impl<'a> Scopes<'a> {
     }
 
     /// Records `root`, captured as `role` under `parent`, within the scopes
-    /// `open`.
-    fn site(&mut self, root: Node, parent: Option<Node>, role: Role, open: &[Open]) {
+    /// `open`; `fixed` when it's also captured `@final`.
+    fn site(&mut self, root: Node, parent: Option<Node>, role: Role, fixed: bool, open: &[Open]) {
         use ScopeKind::*;
         let python = self.rules == Rules::Python;
+        let locals = self.rules.locals();
         // The scope a binding of this role goes in: the nearest open one of
         // these kinds. A script's assignment is a use, resolved later.
         let kinds: &[ScopeKind] = match role {
@@ -492,6 +584,10 @@ impl<'a> Scopes<'a> {
                 self.target_names(root, role == Role::Update);
                 return;
             }
+            // Never at the top: a file's or package's variables aren't
+            // bound. A parameter goes only in the function it's of.
+            Role::Let | Role::Const | Role::Catch | Role::Short if locals => &[Block, Function],
+            Role::Param if locals => &[Function],
             Role::Let | Role::Const | Role::Catch | Role::Declare | Role::Import if !python => {
                 &[Top, Block]
             }
@@ -506,13 +602,24 @@ impl<'a> Scopes<'a> {
             | Role::Nonlocal => &[Top, Function, Class],
             // In its own scope, which is open.
             Role::Named => &[Function],
-            Role::Let | Role::Const | Role::Catch | Role::Assign | Role::Dynamic => return,
+            Role::Let
+            | Role::Const
+            | Role::Catch
+            | Role::Assign
+            | Role::Dynamic
+            | Role::Short
+            | Role::Final => return,
         };
         // A def's or class's name binds outside its own scope, a function
         // expression's inside.
         let own = parent.map(|parent| parent.id());
         let scope = match role {
             Role::Named => open.last().filter(|scope| Some(scope.id) == own),
+            // A prototype's or a function type's parameters bind nothing.
+            Role::Param if locals => open.last().filter(|scope| {
+                scope.kind == Function
+                    && parameter_owner(root).is_some_and(|owner| owner.id() == scope.id)
+            }),
             Role::Declare => (open.iter().rev())
                 .filter(|scope| Some(scope.id) != own)
                 .find(|scope| kinds.contains(&scope.kind)),
@@ -538,7 +645,7 @@ impl<'a> Scopes<'a> {
             return;
         }
         let writes = match role {
-            Role::Let | Role::Var | Role::Const => declared_with_value(parent),
+            Role::Let | Role::Var | Role::Const => declared_with_value(root, parent),
             Role::Write => !annotation_only(parent),
             Role::Update => false,
             _ => true,
@@ -554,12 +661,18 @@ impl<'a> Scopes<'a> {
             }
             let binding = self.binding(scope.id, &name, scope.kind);
             let it = &mut self.bindings[binding];
-            it.writes += u32::from(writes);
+            if role == Role::Short {
+                // A Go `:=` redeclaring a name its scope binds already.
+                it.writes = it.writes.max(1);
+            } else {
+                it.writes += u32::from(writes);
+            }
             it.compound |= role == Role::Update;
-            it.markable &= !matches!(
-                role,
-                Role::Const | Role::Declare | Role::Named | Role::Import
-            );
+            it.markable &= !fixed
+                && !matches!(
+                    role,
+                    Role::Const | Role::Declare | Role::Named | Role::Import
+                );
             it.parameter |= role == Role::Param;
             self.sites.insert(node.id(), binding);
         }
@@ -680,7 +793,7 @@ impl<'a> Scopes<'a> {
                     }
                 }
             }
-            if scope_kind(self.rules, node.kind()).is_some() {
+            if scope_kind(self.rules, node.kind(), parent).is_some() {
                 let id = node.id();
                 let before = self.outside_parts(node);
                 outside.extend(before.iter().map(Node::id));
@@ -723,9 +836,44 @@ impl<'a> Scopes<'a> {
 
     /// Whether `node` and what's in it are no use of a binding: an import
     /// (its names are binding sites, never marked), a re-export, a keyword
-    /// argument's or attribute's name, an HTML tag.
+    /// argument's or attribute's name, an HTML tag, a Go struct literal's
+    /// field, a C++ qualified name, a C macro's, a Java member's, label's or
+    /// annotation's name.
     fn skipped(&self, node: Node, parent: &str, field: Option<&str>) -> bool {
         match (self.rules, node.kind()) {
+            (Rules::Go, "literal_element") => {
+                (parent, field) == ("keyed_element", Some("key"))
+                    && node
+                        .named_child(0)
+                        .is_some_and(|key| key.kind() == "identifier")
+            }
+            (Rules::C, "qualified_identifier") => true,
+            (Rules::C, "identifier") => parent.starts_with("preproc_"),
+            (Rules::Java, "import_declaration" | "package_declaration" | "scoped_identifier") => {
+                true
+            }
+            (Rules::Java, "identifier") => match (parent, field) {
+                ("method_invocation" | "annotation" | "marker_annotation", Some("name"))
+                | ("field_access", Some("field"))
+                | ("element_value_pair", Some("key"))
+                | ("labeled_statement" | "break_statement" | "continue_statement", _) => true,
+                (
+                    "method_declaration"
+                    | "constructor_declaration"
+                    | "compact_constructor_declaration"
+                    | "class_declaration"
+                    | "interface_declaration"
+                    | "enum_declaration"
+                    | "record_declaration"
+                    | "annotation_type_declaration"
+                    | "annotation_type_element_declaration"
+                    | "enum_constant",
+                    Some("name"),
+                ) => true,
+                // `Type::method`, `value::method`: only the first is a name.
+                ("method_reference", _) => node.prev_named_sibling().is_some(),
+                _ => false,
+            },
             (_, "import_statement")
             | (Rules::Python, "import_from_statement" | "future_import_statement") => true,
             (Rules::Script, "export_statement") => node.child_by_field_name("source").is_some(),
@@ -785,15 +933,37 @@ impl<'a> Scopes<'a> {
     }
 }
 
-/// Whether a declarator's name, under `parent`, is given a value: in its
-/// declarator, or as a `for … of` target.
-fn declared_with_value(parent: Option<Node>) -> bool {
-    match parent {
-        Some(parent) if parent.kind() == "variable_declarator" => {
-            parent.child_by_field_name("value").is_some()
+/// Whether a declarator's name `node`, under `parent`, is given a value: in
+/// its declarator or spec, as a C declarator with an initialiser, or as a
+/// `for … of` target. A Go function's named result is given none.
+fn declared_with_value(node: Node, parent: Option<Node>) -> bool {
+    let Some(parent) = parent else {
+        return true;
+    };
+    match parent.kind() {
+        "variable_declarator" | "var_spec" => parent.child_by_field_name("value").is_some(),
+        // A C++ condition's declaration has its value beside the declarator.
+        "declaration" => {
+            node.kind() == "init_declarator" || parent.child_by_field_name("value").is_some()
         }
+        "parameter_declaration" => false,
         _ => true,
     }
+}
+
+/// The function a parameter is of: its nearest ancestor that's no
+/// parameter, parameter list or declarator. A C prototype's is a
+/// declaration.
+fn parameter_owner(parameter: Node) -> Option<Node> {
+    let mut at = parameter.parent();
+    while let Some(node) = at {
+        let kind = node.kind();
+        if !(kind.contains("parameter") || kind.ends_with("declarator")) {
+            return Some(node);
+        }
+        at = node.parent();
+    }
+    None
 }
 
 /// Whether a Python assignment target, under `parent`, is only annotated:
@@ -818,6 +988,16 @@ fn targets<'t>(root: Node<'t>, out: &mut Vec<Node<'t>>) {
                 stack.extend(node.child_by_field_name("left"));
             }
             "pair_pattern" => stack.extend(node.child_by_field_name("value")),
+            // C and C++ declarators: the name in them, not an array's size
+            // or an initialiser.
+            "init_declarator" | "pointer_declarator" | "array_declarator" => {
+                stack.extend(node.child_by_field_name("declarator"));
+            }
+            // A function pointer's name, `(*f)`; not a function's.
+            "function_declarator" => stack.extend(
+                (node.child_by_field_name("declarator"))
+                    .filter(|it| it.kind() == "parenthesized_declarator"),
+            ),
             "default_parameter" | "typed_default_parameter" => {
                 stack.extend(node.child_by_field_name("name"));
             }
@@ -836,7 +1016,12 @@ fn targets<'t>(root: Node<'t>, out: &mut Vec<Node<'t>>) {
             | "typed_parameter"
             | "as_pattern_target"
             | "parenthesized_expression"
-            | "non_null_expression" => {
+            | "non_null_expression"
+            | "parenthesized_declarator"
+            | "attributed_declarator"
+            | "reference_declarator"
+            | "variadic_declarator"
+            | "structured_binding_declarator" => {
                 stack.extend(node.named_children(&mut cursor));
             }
             _ => {}
