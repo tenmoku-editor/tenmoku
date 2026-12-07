@@ -46,7 +46,7 @@ use gpui::{
 
 use crate::{
     EditorView,
-    hover::{Block, markdown_blocks},
+    hover::{Block, Fade, faded, markdown_blocks},
 };
 
 mod auto;
@@ -124,6 +124,11 @@ pub(crate) struct Menu {
     place: Option<Place>,
     /// Its bounds, as the frame being drawn has laid it out.
     laid_out: Option<gpui::Bounds<Pixels>>,
+    /// Its fade in, from the first frame that draws it: refiltering,
+    /// moving the selection and a new answer keep it.
+    fade: Fade,
+    /// The opacity the frame being drawn draws it at.
+    opacity: f32,
     /// Vim's keyword completion this shows in place of an answer, if it
     /// does: its candidates are the rows, and the menu takes no keys.
     keyword: Option<KeywordCompletion>,
@@ -199,6 +204,8 @@ impl Menu {
             request: None,
             place: None,
             laid_out: None,
+            fade: Fade::default(),
+            opacity: 1.,
             keyword,
             list: 0,
             filtered: None,
@@ -421,10 +428,15 @@ impl EditorView {
             // Cut back, or moved within the word: ask again there, as it
             // was asked.
             let again = accepts_text && menu.session.may_ask_again(&self.model);
-            let auto = menu.auto;
+            let (auto, fade) = (menu.auto, menu.fade);
             self.close_completion(cx);
             if again {
                 self.ask_completion(CompletionTrigger::Invoked, auto, cx);
+                // The same menu, asked again as it's typed: it doesn't
+                // fade in again.
+                if let Some(menu) = &mut self.completion {
+                    menu.fade = fade;
+                }
             }
             return;
         }
@@ -454,9 +466,9 @@ impl EditorView {
         // Vim's keyword completion under way shows its candidates, over a
         // language server's menu, which it closes.
         if let Some(keyword) = self.keyword_completion() {
-            let (top, place) = match &self.completion {
-                Some(menu) if menu.keyword.is_some() => (menu.top, menu.place),
-                _ => (0, None),
+            let (top, place, fade) = match &self.completion {
+                Some(menu) if menu.keyword.is_some() => (menu.top, menu.place, menu.fade),
+                _ => (0, None, Fade::default()),
             };
             let snapshot = self.model.snapshot().clone();
             let at = self.model.primary_selection().head();
@@ -465,7 +477,7 @@ impl EditorView {
                 (snapshot.version(), at),
                 Some(keyword),
             );
-            (menu.top, menu.place) = (top, place);
+            (menu.top, menu.place, menu.fade) = (top, place, fade);
             self.completion = Some(menu);
             self.scroll_to_selected();
             return;
@@ -795,6 +807,14 @@ impl EditorView {
         self.completion.as_ref()?.laid_out
     }
 
+    /// The menu as the last frame drew it, if it did: its bounds, its
+    /// documentation's included, in window coordinates, and its opacity as
+    /// it fades in.
+    pub fn completion_drawn(&self) -> Option<(gpui::Bounds<Pixels>, f32)> {
+        let menu = self.completion.as_ref()?;
+        Some((menu.laid_out?, menu.opacity))
+    }
+
     /// The menu, below the start of the word, if it shows and the frame
     /// being drawn has placed it.
     pub(crate) fn render_completion(
@@ -929,7 +949,13 @@ impl EditorView {
                 .border_color(theme.popover_border)
                 .children(blocks)
         });
-        let menu = div()
+        // It draws: its fade starts with this frame, if it hasn't.
+        let opacity = (self.completion.as_mut()).map_or(1., |menu| {
+            menu.opacity = menu.fade.opacity(window, cx);
+            menu.opacity
+        });
+        let theme = &self.theme;
+        let menu = faded(div(), opacity)
             .flex()
             .items_start()
             .bg(theme.popover_background)

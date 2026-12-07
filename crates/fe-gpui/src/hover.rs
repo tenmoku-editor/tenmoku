@@ -57,7 +57,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, BoxShadow, ClipboardItem, Context, Div, Font,
     FontWeight, Global, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Point, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
+    Point, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, StyledText,
     Subscription, Task, TextRun, Window, anchored, canvas, deferred, div, font, hsla, point, px,
 };
 use kiln_l10n::tr;
@@ -156,6 +156,8 @@ pub(crate) struct HoverPopover {
     /// Where the last frame drew it, in window coordinates; `None` if it
     /// didn't.
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The opacity the last frame drew it at, as it fades in.
+    opacity: f32,
     /// Hides it on `escape` ([`hide_on_escape`]).
     _escape: Option<Subscription>,
 }
@@ -215,6 +217,9 @@ struct Current {
     /// Pinned by a second `editor.show_hover`: kept until `escape`, another
     /// `editor.show_hover`, or the caret leaves the line it was pinned on.
     pin: Option<Pinned>,
+    /// Its fade in, from the first frame that draws it, or the card's it
+    /// replaced where that stays shown.
+    fade: Fade,
 }
 
 /// A pinned card ([`Current::pin`]).
@@ -914,6 +919,11 @@ impl EditorView {
         let hovered_offset = hovered.under.offset();
         let version = hovered.version;
         let provider = self.hover_provider.clone();
+        // Replacing a card that stays shown, it's that card updated: no
+        // fade again.
+        let fade = (self.popover.current.as_ref())
+            .filter(|current| shown && current.shown)
+            .map_or_else(Fade::default, |current| current.fade);
         let task = cx.spawn(async move |view, cx| {
             if let Some(delay) = delay {
                 cx.background_executor().timer(delay).await;
@@ -1024,6 +1034,7 @@ impl EditorView {
             hiding: None,
             scroll: ScrollHandle::new(),
             pin: None,
+            fade,
         });
         if delay.is_none() {
             cx.notify();
@@ -1179,6 +1190,12 @@ impl EditorView {
         }
     }
 
+    /// The hover popover as the last frame drew it, if it did: its bounds,
+    /// in window coordinates, and its opacity as it fades in.
+    pub fn hover_popover_drawn(&self) -> Option<(Bounds<Pixels>, f32)> {
+        Some((self.popover.bounds.get()?, self.popover.opacity))
+    }
+
     /// Whether `position` is over the popover as the last frame drew it.
     pub(crate) fn pointer_on_popover(&self, position: Point<Pixels>) -> bool {
         (self.popover.current.as_ref()).is_some_and(|current| current.shown)
@@ -1209,6 +1226,7 @@ impl EditorView {
         let blocks = self.popover_blocks()?;
         let footer = self.card_footer();
         let current = self.popover.current.as_mut()?;
+        let opacity = current.fade.opacity(window, cx);
         let card = match (&current.content, &current.card) {
             (None, _) => None,
             (Some(content), Some(card)) if card.source == content.text => Some(card.clone()),
@@ -1218,6 +1236,7 @@ impl EditorView {
                 Some(card)
             }
         };
+        self.popover.opacity = opacity;
         let current = self.popover.current.as_ref()?;
         // Once it's asked for the callers it stays where it was drawn: the
         // count arriving, or not, doesn't change where the window fits it.
@@ -1404,7 +1423,7 @@ impl EditorView {
         // It takes the pointer: the text under it sees no moves, clicks or
         // wheel. A floating surface: raised, a hairline round it, the
         // design's menu radius and float shadow.
-        let popover = div()
+        let popover = faded(div(), opacity)
             .id("hover-popover")
             .debug_selector(|| "hover-popover".into())
             .occlude()
@@ -1513,6 +1532,35 @@ const FOOTER_GAP: Pixels = px(4.);
 
 /// Vim's keys to go to a definition, as the footer names them.
 const VIM_DEFINITION_KEYS: &str = "gd";
+
+/// A popover's fade in (T2119 motion 3): its opacity rises from 0 to 1
+/// along kiln-ui's tween over `motion.fast`, from the first frame that
+/// draws it. Only the opacity changes, so it's laid out where it settles
+/// from that first frame. Each popover holds its own, kept while what it
+/// shows changes, so an update doesn't fade it again and one closed goes
+/// with it. With reduced motion, or tweens settled, it's opaque at once
+/// and asks for no frame. Keys and the pointer reach it as ever.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Fade(Option<fe_ui::Tween>);
+
+impl Fade {
+    /// Its opacity in the frame being drawn, which starts it if no frame
+    /// has drawn it yet: while it runs, it asks for the next frame. Call
+    /// it only for a frame that draws the popover.
+    pub(crate) fn opacity(&mut self, window: &Window, cx: &App) -> f32 {
+        let tween =
+            *(self.0).get_or_insert_with(|| fe_ui::Tween::new(0., 1., fe_ui::MOTION_FAST, cx));
+        tween.sample(window, cx).value
+    }
+}
+
+/// `element` drawn at `opacity`: untouched once it's opaque.
+pub(crate) fn faded<E: Styled>(element: E, opacity: f32) -> E {
+    match opacity < 1. {
+        true => element.opacity(opacity),
+        false => element,
+    }
+}
 
 /// The float shadow under a card on `theme`'s popover surface.
 pub(crate) fn float_shadow(theme: &EditorTheme) -> BoxShadow {

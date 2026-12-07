@@ -39,7 +39,7 @@ use gpui::{
 
 use crate::{
     EditorView,
-    hover::{Block, markdown_blocks},
+    hover::{Block, Fade, faded, markdown_blocks},
 };
 
 /// Asks for signature help at the caret.
@@ -148,6 +148,12 @@ pub(crate) struct SignaturePopover {
     anchor: Option<(Bounds<Pixels>, Bounds<Pixels>)>,
     /// Hide it on `escape` and on losing focus.
     subscriptions: Vec<Subscription>,
+    /// Its fade in, from the first frame that draws it: a new answer, the
+    /// active parameter moving on, keeps it; hiding it drops it.
+    fade: Fade,
+    /// Its bounds, in window coordinates, and opacity as the last frame
+    /// drew it, if it did.
+    drawn: Option<(Bounds<Pixels>, f32)>,
     /// What the last frame showed.
     #[cfg(test)]
     pub(crate) painted: Option<Painted>,
@@ -191,6 +197,12 @@ impl EditorView {
     /// The help shown, if any.
     pub fn signature_help_shown(&self) -> Option<&SignatureHelp> {
         self.signature_help.shown.as_ref()
+    }
+
+    /// The help's popover as the last frame drew it, if it did: its bounds,
+    /// in window coordinates, and its opacity as it fades in.
+    pub fn signature_help_drawn(&self) -> Option<(Bounds<Pixels>, f32)> {
+        self.signature_help.drawn
     }
 
     /// Whether help may be asked for, or shown: with no selection, and with
@@ -319,6 +331,7 @@ impl EditorView {
         popover.asked = None;
         popover.request = None;
         popover.anchor = None;
+        popover.fade = Fade::default();
         popover.shown.take().is_some()
     }
 
@@ -389,6 +402,7 @@ impl EditorView {
         {
             self.signature_help.painted = None;
         }
+        self.signature_help.drawn = None;
         let (caret, editor) = self.signature_help.anchor?;
         let help = self.signature_help.shown.clone()?;
         let menu = self.completion_bounds();
@@ -408,7 +422,8 @@ impl EditorView {
             AvailableSpace::MaxContent,
         );
         let ui_font = crate::ui_font_family(cx);
-        let mut popover = self.signature_help_element(&help, None, &ui_font)?;
+        let mut max_height = None;
+        let mut popover = self.signature_help_element(&help, max_height, 1., &ui_font)?;
         let mut laid = popover.layout_as_root(space, window, cx);
         let above =
             laid.height <= room_above || (laid.height > room_below && room_above >= room_below);
@@ -418,13 +433,22 @@ impl EditorView {
             if room < line_height {
                 return None;
             }
-            popover = self.signature_help_element(&help, Some(room), &ui_font)?;
+            max_height = Some(room);
+            popover = self.signature_help_element(&help, max_height, 1., &ui_font)?;
+            laid = popover.layout_as_root(space, window, cx);
+        }
+        // It draws: its fade starts with this frame, if it hasn't. Fading,
+        // it's built again at its opacity, laid out the same.
+        let opacity = self.signature_help.fade.opacity(window, cx);
+        if opacity < 1. {
+            popover = self.signature_help_element(&help, max_height, opacity, &ui_font)?;
             laid = popover.layout_as_root(space, window, cx);
         }
         let y = if above { over - laid.height } else { under };
         let x = caret.left().min(viewport.width - laid.width).max(px(0.));
         let origin = point(x, y);
         popover.prepaint_at(origin, window, cx);
+        self.signature_help.drawn = Some((Bounds::new(origin, laid), opacity));
         #[cfg(test)]
         {
             let (signature, parameter) = help.active()?;
@@ -444,11 +468,13 @@ impl EditorView {
         Some(popover)
     }
 
-    /// `help`'s popover, `max_height` tall at most, its prose in `ui_font`.
+    /// `help`'s popover, `max_height` tall at most, at `opacity`, its prose
+    /// in `ui_font`.
     fn signature_help_element(
         &self,
         help: &SignatureHelp,
         max_height: Option<Pixels>,
+        opacity: f32,
         ui_font: &SharedString,
     ) -> Option<AnyElement> {
         let (signature, parameter) = help.active()?;
@@ -485,7 +511,7 @@ impl EditorView {
                     .font_family(font)
                     .child(SharedString::from(block.text().to_owned()))
             });
-        let mut popover = div()
+        let mut popover = faded(div(), opacity)
             .max_w(px(560.))
             .px_2()
             .py_1()
