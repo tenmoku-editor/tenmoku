@@ -911,8 +911,7 @@ impl Terminal {
     /// The command lines of the blocks that finished since block `after`
     /// ([`CommandBlock::id`]; `None` for all), oldest first, with their ids.
     pub fn finished_commands(&self, after: Option<u64>) -> Vec<(u64, String)> {
-        let term = self.term.lock();
-        lock(&self.shell).finished_commands(&term, after)
+        lock(&self.shell).finished_commands(after)
     }
 
     /// What is typed at the live prompt, if the cursor is at the end of it

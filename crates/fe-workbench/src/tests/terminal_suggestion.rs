@@ -177,9 +177,14 @@ fn the_remainder_shows_faint_after_the_cursor(cx: &mut TestAppContext) {
 #[gpui::test]
 #[cfg_attr(windows, ignore = "runs a /bin/sh script in the terminal")]
 fn right_and_end_at_the_end_of_the_line_send_the_remainder(cx: &mut TestAppContext) {
-    for key in ["right", "end"] {
+    for (key, line) in [
+        ("right", "git s"),
+        ("end", "git s"),
+        ("right", "git "),
+        ("end", "git "),
+    ] {
         let (workbench, cx, _dir) = opened_again(cx);
-        let view = typed(&workbench, "git s", cx);
+        let view = typed(&workbench, line, cx);
         assert!(suggestion(&view, cx).is_some());
         cx.update(|window, cx| window.focus(&view.read(cx).focus_handle(cx), cx));
         assert!(!screen(&view, cx).contains("tatus"), "{key}");
@@ -253,5 +258,98 @@ fn the_setting_off_hides_it(cx: &mut TestAppContext) {
             workbench.set_terminal_settings(&settings, cx)
         });
         settle(&view, on, cx);
+    }
+}
+
+#[gpui::test]
+#[cfg_attr(windows, ignore = "runs a /bin/sh script in the terminal")]
+fn a_typed_trailing_space_is_part_of_the_prefix(cx: &mut TestAppContext) {
+    let (workbench, cx, _dir) = opened(cx);
+    let view = typed(&workbench, "git ", cx);
+    let (text, _) = suggestion(&view, cx).expect("a suggestion");
+    // No second space: what follows `git ` is `status`.
+    assert_eq!(text, "status");
+}
+
+#[gpui::test]
+#[cfg_attr(windows, ignore = "runs a /bin/sh script in the terminal")]
+fn a_multiline_command_shows_nothing_and_right_and_end_insert_nothing(cx: &mut TestAppContext) {
+    // Spaces before the newline; and a whitespace-only continuation row with
+    // the cursor back above it.
+    for tail in ["git s \\\r\n> ", "git s \\\r\n   \x1b[1A\x1b[12G"] {
+        for key in ["right", "end"] {
+            let (workbench, cx, _dir) = opened(cx);
+            let bytes = format!("{}{PROMPT}{tail}", command("git status"));
+            let view = session(
+                &workbench,
+                &bytes,
+                |t| t.snapshot().text().contains("git s"),
+                cx,
+            );
+            settle(&view, false, cx);
+            let before = view.read_with(cx, |view, _| view.terminal().unwrap().snapshot());
+            cx.update(|window, cx| window.focus(&view.read(cx).focus_handle(cx), cx));
+            cx.simulate_keystrokes(key);
+            for _ in 0..20 {
+                draw(cx);
+                thread::sleep(Duration::from_millis(10));
+            }
+            let after = view.read_with(cx, |view, _| view.terminal().unwrap().snapshot());
+            // The key goes to the shell as itself, which the tty echoes at the
+            // cursor. Cell by cell, nothing but that echo differs: the
+            // command's cells, blanks included, are as they were.
+            let (row, col) = (before.cursor.row, before.cursor.col);
+            assert_eq!(before.rows.len(), after.rows.len());
+            for (r, (was, now)) in before.rows.iter().zip(&after.rows).enumerate() {
+                for (c, (was, now)) in was.iter().zip(now).enumerate() {
+                    if r == row && c >= col {
+                        assert_eq!(was.ch, ' ', "{tail:?} {key}: blank at the cursor");
+                    } else {
+                        assert_eq!(was.ch, now.ch, "{tail:?} {key}: ({r}, {c})");
+                    }
+                }
+            }
+            // The echo is the key's own sequence and nothing more, and the
+            // cursor sits just past it.
+            let echoed: String = after.rows[row][col..].iter().map(|cell| cell.ch).collect();
+            let sequence = echoed.trim_end_matches(' ');
+            let keys: &[&str] = if key == "right" {
+                &["^[[C"]
+            } else {
+                &["^[[F", "^[OF", "^[[4~"]
+            };
+            assert!(keys.contains(&sequence), "{tail:?} {key}: {echoed:?}");
+            assert_eq!(after.cursor.row, row, "{tail:?} {key}");
+            assert_eq!(
+                after.cursor.col,
+                col + sequence.chars().count(),
+                "{tail:?} {key}"
+            );
+            assert_eq!(suggestion(&view, cx), None);
+        }
+    }
+}
+
+#[gpui::test]
+#[cfg_attr(windows, ignore = "runs a /bin/sh script in the terminal")]
+fn accepting_after_a_trailing_space_inside_quotes_adds_no_space(cx: &mut TestAppContext) {
+    for key in ["right", "end"] {
+        let (workbench, cx, _dir) = opened(cx);
+        let bytes = format!("{}{PROMPT}echo \"a ", command("echo \"a b\""));
+        let view = session(
+            &workbench,
+            &bytes,
+            |t| t.typed_command().as_deref() == Some("echo \"a "),
+            cx,
+        );
+        assert_eq!(suggestion(&view, cx).map(|s| s.0).as_deref(), Some("b\""));
+        cx.update(|window, cx| window.focus(&view.read(cx).focus_handle(cx), cx));
+        cx.simulate_keystrokes(key);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while screen(&view, cx).trim_end() != "$ echo \"a b\"" {
+            assert!(Instant::now() < deadline, "{key}: {}", screen(&view, cx));
+            thread::sleep(Duration::from_millis(10));
+            draw(cx);
+        }
     }
 }

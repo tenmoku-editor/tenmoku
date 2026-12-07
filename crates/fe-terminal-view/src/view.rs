@@ -359,13 +359,16 @@ impl TerminalView {
     }
 
     /// Adds the lines of the commands that have finished since the last
-    /// call to the history, if suggestions are on.
+    /// call to the history if suggestions are on, and forgets them either way.
     fn record_history(&mut self) {
-        let (Some(suggest), Some(terminal)) = (&self.suggest, &self.terminal) else {
+        let Some(terminal) = &self.terminal else {
             return;
         };
+        // Taken even with suggestions off, so the terminal doesn't keep them.
         for (id, line) in terminal.finished_commands(self.recorded) {
-            suggest.history.record(&line);
+            if let Some(suggest) = &self.suggest {
+                suggest.history.record(&line);
+            }
             self.recorded = Some(id);
         }
     }

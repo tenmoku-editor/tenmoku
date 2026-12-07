@@ -524,7 +524,16 @@ impl Feeder {
             if let Some(grid_tap) = &mut grid_tap {
                 grid_tap.before(terminal);
             }
-            self.parser.advance(terminal, bytes);
+            if shell.typing() {
+                // A line break may move the cursor down and back before the
+                // chunk ends: look after each, for how far it got.
+                for piece in bytes.split_inclusive(|&byte| byte == b'\n') {
+                    self.parser.advance(terminal, piece);
+                    shell.advanced(terminal);
+                }
+            } else {
+                self.parser.advance(terminal, bytes);
+            }
             if let Some(grid_tap) = &mut grid_tap {
                 grid_tap.after(terminal);
             }

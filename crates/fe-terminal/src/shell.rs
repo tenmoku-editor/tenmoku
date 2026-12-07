@@ -481,14 +481,30 @@ struct Block {
     prompt: Spot,
     /// The cursor at `B`.
     input: Option<Spot>,
+    /// The furthest the cursor has been since `B`, while the command line
+    /// waits: where a command whose cursor moved back up still reaches.
+    furthest: Option<Spot>,
     /// The cursor at `C`.
     output: Option<Spot>,
+    /// The command line, from `B` to `C`, copied when `C` arrived so that
+    /// scrolling or clearing the history can't lose it; trailing blanks
+    /// trimmed. `None` until then, or if rows of it were already gone.
+    command: Option<String>,
     /// The cursor at `D`, or at the next `A` without one: just past the
     /// block's last cell.
     end: Option<Spot>,
     exit_code: Option<i32>,
     started: Instant,
     finished: Option<Instant>,
+}
+
+/// Queues `block`'s command line for the history, if its command ran and the
+/// line was whole when it started.
+fn publish(published: &mut VecDeque<(u64, String)>, block: &Block) {
+    let (true, Some(command)) = (block.output.is_some(), &block.command) else {
+        return;
+    };
+    published.push_back((block.id, command.clone()));
 }
 
 impl Block {
@@ -533,6 +549,10 @@ pub(crate) struct ShellState {
     remembered: Option<u64>,
     /// The command blocks, oldest first, at most [`MAX_BLOCKS`].
     blocks: VecDeque<Block>,
+    /// The command lines of the blocks that finished, oldest first: kept
+    /// apart from the blocks, which the session prunes, until the history
+    /// takes them: no count drops an unread one.
+    published: VecDeque<(u64, String)>,
     /// The next block's id.
     next_block: u64,
     /// Rows trimmed off the top of history, or lost to clearing it.
@@ -579,6 +599,7 @@ impl ShellState {
             marks: VecDeque::new(),
             remembered: None,
             blocks: VecDeque::new(),
+            published: VecDeque::new(),
             next_block: 0,
             dropped: 0,
             history: 0,
@@ -666,7 +687,10 @@ impl ShellState {
             if last.end.is_none_or(after) {
                 last.end = Some(at);
             }
-            last.finished.get_or_insert(now);
+            if last.finished.is_none() {
+                last.finished = Some(now);
+                publish(&mut self.published, last);
+            }
             for spot in [&mut last.input, &mut last.output] {
                 if spot.is_some_and(after) {
                     *spot = Some(at);
@@ -677,7 +701,9 @@ impl ShellState {
             id: self.next_block,
             prompt: at,
             input: None,
+            furthest: None,
             output: None,
+            command: None,
             end: None,
             exit_code: None,
             started: now,
@@ -702,6 +728,7 @@ impl ShellState {
         };
         if let Some(block) = self.waiting_block() {
             block.input = Some(at);
+            block.furthest = Some(at);
         }
     }
 
@@ -710,8 +737,23 @@ impl ShellState {
         let Some(at) = self.cursor(term) else {
             return;
         };
+        let command = (self.blocks.back())
+            .filter(|block| block.output.is_none() && block.end.is_none())
+            .and_then(|block| block.input)
+            .and_then(|input| self.exact_text(term, input, at, true))
+            // Padding can't be told from typed spaces before a line break:
+            // a command of several lines isn't recorded, whatever follows
+            // the break.
+            .map(|text| match text.strip_suffix('\n') {
+                // The Enter that ran it.
+                Some(line) => line.to_owned(),
+                None => text,
+            })
+            .filter(|text| !text.contains('\n'))
+            .map(|text| text.trim_end().to_owned());
         if let Some(block) = self.waiting_block() {
             block.output = Some(at);
+            block.command = command;
             block.started = Instant::now();
         }
     }
@@ -732,6 +774,7 @@ impl ShellState {
             return;
         }
         block.finished = Some(Instant::now());
+        publish(&mut self.published, block);
         block.exit_code = code.filter(|_| block.output.is_some());
         let columns = term.columns();
         let above = at.next_cell(columns) < block.prompt.next_cell(columns);
@@ -799,26 +842,25 @@ impl ShellState {
 
     /// The command lines of the finished blocks newer than block `after`
     /// (all of them for `None`), oldest first, with their ids: the lines
-    /// whose command ran and ended and that sit on the primary screen's
-    /// kept rows.
-    pub(crate) fn finished_commands<T>(
-        &self,
-        term: &Term<T>,
-        after: Option<u64>,
-    ) -> Vec<(u64, String)> {
-        let mut found: Vec<_> = (self.blocks.iter().rev())
-            .take_while(|block| after.is_none_or(|after| block.id > after))
-            .filter(|block| block.finished.is_some() && block.output.is_some())
-            .filter_map(|block| Some((block.id, self.command_text(term, block.id)?)))
-            .collect();
-        found.reverse();
-        found
+    /// whose command ran and ended, as copied when the command started, so
+    /// output that scrolled them out of the history doesn't lose them, nor
+    /// does the pruning of blocks. Those up to `after` are forgotten. A line that was partly gone by then is
+    /// left out.
+    pub(crate) fn finished_commands(&mut self, after: Option<u64>) -> Vec<(u64, String)> {
+        // What the caller has seen it needs no more.
+        if let Some(after) = after {
+            while self.published.front().is_some_and(|(id, _)| *id <= after) {
+                self.published.pop_front();
+            }
+        }
+        self.published.iter().cloned().collect()
     }
 
     /// What is typed at the live prompt, from `B` to the cursor: `None`
     /// unless the newest block waits at its command line (marked `B`, no `C`
     /// yet), the cursor is on or after `B` with nothing but blanks after it
-    /// on its row, and the primary screen shows.
+    /// on its row and no wrapped row continuing it, and the primary screen
+    /// shows. The text is exact: typed spaces are kept.
     pub(crate) fn typed_command<T>(&self, term: &Term<T>) -> Option<String> {
         let block = self.blocks.back()?;
         if block.output.is_some() || block.end.is_some() {
@@ -834,12 +876,38 @@ impl ShellState {
         // The cell the cursor shows on, which holds the last char while a
         // wrap is pending: nothing can be drawn after the line there.
         let point = grid.cursor.point;
-        let after_is_blank = (point.column.0..columns)
+        let first = if cursor.col >= columns {
+            columns
+        } else {
+            point.column.0
+        };
+        let after_is_blank = (first..columns)
             .all(|col| matches!(grid[Point::new(point.line, Column(col))].c, ' ' | '\0'));
-        if !after_is_blank {
+        // A row that wraps goes on below: the cursor is inside the command.
+        let wraps_on = grid[Point::new(point.line, grid.last_column())]
+            .flags
+            .contains(Flags::WRAPLINE);
+        // Rows below with text belong to the command or to what follows
+        // it: the cursor is on an earlier line of a command of several.
+        let nothing_below = (point.line.0 + 1..=grid.bottommost_line().0).all(|line| {
+            (0..columns)
+                .all(|col| matches!(grid[Point::new(Line(line), Column(col))].c, ' ' | '\0'))
+        });
+        if !after_is_blank || wraps_on || !nothing_below {
             return None;
         }
-        self.text_between(term, input, cursor)
+        // A command of several lines isn't reconstructed: a blank cell
+        // can't be told from a typed space there, and the cursor may have
+        // been further down than it is. Wrapped rows are one line.
+        let reach = block
+            .furthest
+            .filter(|furthest| furthest.next_cell(columns) > cursor.next_cell(columns))
+            .unwrap_or(cursor);
+        if self.exact_text(term, input, reach, false)?.contains('\n') {
+            return None;
+        }
+        // The text is up to the cursor only: cells past it may be erased.
+        self.exact_text(term, input, cursor, false)
     }
 
     /// Block `id`'s output so far, from `C` to its end (or the cursor while
@@ -859,6 +927,81 @@ impl ShellState {
     /// The text from `from` up to, not including, `to`, of the rows still
     /// kept; `None` on the alternate screen.
     fn text_between<T>(&self, term: &Term<T>, from: Spot, to: Spot) -> Option<String> {
+        match self.cell_range(term, from, to)? {
+            None => Some(String::new()),
+            Some((start, end, _)) => Some(term.bounds_to_string(start, end)),
+        }
+    }
+
+    /// Like [`Self::text_between`], but each cell between is text: blanks
+    /// stay, wide chars once, combining chars after their base. A row that
+    /// doesn't wrap ends in a line break, its padding dropped. With `whole`, `None` if rows of the
+    /// text were already trimmed off the history.
+    fn exact_text<T>(&self, term: &Term<T>, from: Spot, to: Spot, whole: bool) -> Option<String> {
+        let Some((start, end, cut)) = self.cell_range(term, from, to)? else {
+            return Some(String::new());
+        };
+        if whole && cut {
+            return None;
+        }
+        let grid = term.grid();
+        let mut text = String::new();
+        let mut row_start = 0;
+        for line in start.line.0..=end.line.0 {
+            let first = if line == start.line.0 {
+                start.column.0
+            } else {
+                0
+            };
+            let last = if line == end.line.0 {
+                end.column.0
+            } else {
+                grid.columns() - 1
+            };
+            row_start = text.len();
+            for col in first..=last {
+                let cell = &grid[Point::new(Line(line), Column(col))];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                text.push(if cell.c == '\0' { ' ' } else { cell.c });
+                text.extend(cell.zerowidth().into_iter().flatten());
+            }
+            let row_end = &grid[Point::new(Line(line), grid.last_column())];
+            if line < end.line.0 && !row_end.flags.contains(Flags::WRAPLINE) {
+                // The blanks after a line's last char are the row's padding,
+                // not typed.
+                let kept = text[row_start..].trim_end_matches(' ').len();
+                text.truncate(row_start + kept);
+                text.push('\n');
+            }
+        }
+        // `to` at the start of a row after one that doesn't wrap: the line
+        // break before it is part of the text.
+        let last_row = &grid[Point::new(end.line, grid.last_column())];
+        let starts_after = to.row > from.next_cell(grid.columns()).row;
+        let breaks = to.col == 0 && end.column == grid.last_column() && starts_after;
+        if breaks && !last_row.flags.contains(Flags::WRAPLINE) {
+            let kept = text[row_start..].trim_end_matches(' ').len();
+            text.truncate(row_start + kept);
+            text.push('\n');
+        }
+        Some(text)
+    }
+
+    /// The first and last cells of the text from `from` up to `to`, and
+    /// whether rows of it were trimmed off the history: the outer `None` on
+    /// the alternate screen, the inner when no cell is between.
+    #[allow(clippy::type_complexity)]
+    fn cell_range<T>(
+        &self,
+        term: &Term<T>,
+        from: Spot,
+        to: Spot,
+    ) -> Option<Option<(Point, Point, bool)>> {
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return None;
         }
@@ -867,7 +1010,8 @@ impl ShellState {
         let (top, bottom) = (grid.topmost_line().0, grid.bottommost_line().0);
         let line = |spot: Spot| (spot.row as i64 - base) as i32;
         let from = from.next_cell(grid.columns());
-        let start = if line(from) < top {
+        let cut = line(from) < top;
+        let start = if cut {
             Point::new(Line(top), Column(0))
         } else {
             Point::new(Line(line(from)), Column(from.col))
@@ -884,7 +1028,7 @@ impl ShellState {
             end
         };
         if end < start {
-            return Some(String::new());
+            return Some(None);
         }
         // A wide char that didn't fit leaves a spacer at the end of its row.
         // It's no text, and ending on it, `bounds_to_string` adds a char
@@ -893,10 +1037,10 @@ impl ShellState {
         if grid[end].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
             end.column -= 1;
             if end < start {
-                return Some(String::new());
+                return Some(None);
             }
         }
-        Some(term.bounds_to_string(start, end))
+        Some(Some((start, end, cut)))
     }
 
     /// Marks a prompt at the cursor's row, unless on the alternate screen.
@@ -943,6 +1087,27 @@ impl ShellState {
             self.remembered = None;
         }
         self.trim(term);
+        self.reach(term);
+    }
+
+    /// Notes how far the cursor has got in the command line that waits.
+    fn reach<T>(&mut self, term: &Term<T>) {
+        let Some(cursor) = self.cursor(term) else {
+            return;
+        };
+        let columns = term.columns();
+        let behind = |furthest: Spot| furthest.next_cell(columns) < cursor.next_cell(columns);
+        if let Some(block) = (self.blocks.back_mut())
+            .filter(|b| b.output.is_none() && b.furthest.is_some_and(behind))
+        {
+            block.furthest = Some(cursor);
+        }
+    }
+
+    /// Whether a command line waits, whose typing is watched line by line.
+    pub(crate) fn typing(&self) -> bool {
+        (self.blocks.back())
+            .is_some_and(|b| b.furthest.is_some() && b.output.is_none() && b.end.is_none())
     }
 
     /// Notes the marks' logical lines as the alternate screen is about to
