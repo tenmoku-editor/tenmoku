@@ -109,7 +109,9 @@ retries = 2
 # control can't tell that loss from a watcher failure. One test at a time in
 # this group keeps every flood apart from every delivery wait in a run: the
 # real-FSEvents tests of fe-project, fe-config, kiln-core and kiln-platform,
-# and each test that writes 10k or more files.
+# the hosted watch test (fe-project's watch_search_host) and the remote watch
+# tests (fe-remote-client's remote_watch_search), and each test that writes 10k
+# or more files.
 [test-groups.fsevents]
 max-threads = 1
 
@@ -118,6 +120,11 @@ filter = '''
 (package(fe-project) and (test(/^tests::watcher::/)
   or test(=tests::large::a_100k_file_tree_loads_lazily)
   or test(=tests::finder::a_100k_file_index_bounds_query_work)))
+or (package(fe-project) and binary(=watch_search_host)
+  and test(=a_hosted_watch_delivers_the_watchers_changes))
+or (package(fe-remote-client) and binary(=remote_watch_search)
+  and (test(=a_watch_delivers_host_side_changes_as_fs_change_batches)
+  or test(=a_watch_watches_again_on_the_next_connection_with_a_rescan)))
 or (package(fe-config) and test(/^tests::watch::/))
 or (package(kiln-core) and (test(/^tests::watch::/) or test(/^tests::watch_late::/)))
 or (package(kiln-platform) and test(=the_watcher_reloads_settings_saved_on_disk))
