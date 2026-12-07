@@ -900,11 +900,19 @@ pub(crate) struct ChatProposals {
     /// The turns whose changesets it handed in: the reviews that are its,
     /// shown or given back.
     handed: HashSet<String>,
+    /// The chat these are the proposals of, set as each of its turns starts:
+    /// whose conversation its changesets are reviewed for.
+    owner: Option<fe_chat::ChatId>,
 }
 
 impl ChatProposals {
     pub(crate) fn new() -> ChatProposals {
         ChatProposals::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner(&self) -> Option<fe_chat::ChatId> {
+        self.owner
     }
 
     /// What takes a changeset this chat handed in back from the AI Changes
@@ -1030,6 +1038,13 @@ impl ChatProposals {
     /// Starts turn `id`, whose proposals are by `origin`. A turn not ended
     /// is dropped, its proposals live still.
     pub(crate) fn begin_turn(&mut self, id: impl Into<String>, origin: Origin) {
+        // An API chat's turn names its conversation as its session: these
+        // proposals are that chat's, as set by the loop that owns them.
+        if let Origin::Ai { session, .. } = &origin
+            && let Ok(chat) = session.parse::<fe_chat::ChatId>()
+        {
+            self.owner = Some(chat);
+        }
         self.turn = Some(Turn {
             id: id.into(),
             origin,
@@ -2308,7 +2323,8 @@ pub(crate) fn end_turn(
                 let set = changeset.is_some();
                 if let Some(changeset) = changeset {
                     let returned = proposals.borrow().returner();
-                    workbench.set_changeset_returning(changeset, Some(returned), window, cx);
+                    let owner = proposals.borrow().owner;
+                    workbench.set_changeset_returning(changeset, Some(returned), owner, window, cx);
                 }
                 set
             });

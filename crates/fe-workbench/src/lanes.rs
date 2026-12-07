@@ -1750,8 +1750,27 @@ impl LaneStore {
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) {
+        Self::set_changeset_for(workbench, id, changeset, returned, None, window, cx)
+    }
+
+    /// [`LaneStore::set_changeset`] for the turn of API chat `owner`, which
+    /// is the chat its feedback is sent to: carried from the turn's start,
+    /// never read from the chat showing now.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_changeset_for(
+        workbench: &mut Workbench,
+        id: LaneId,
+        changeset: Changeset,
+        returned: Option<Returned>,
+        owner: Option<fe_chat::ChatId>,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
         let mut turn = workbench.lanes.read(cx).lane_turn(id, changeset);
         turn.returned = returned;
+        // Another lane's turn belongs to the chat that owns the lane
+        // (checked when its feedback is sent).
+        turn.chat = owner;
         if id != chat_lane() {
             workbench
                 .lanes

@@ -256,6 +256,7 @@ impl ChatPanel {
                     return;
                 };
                 let load = Load {
+                    chat: panel.conversation_id(cx),
                     workbench,
                     pane: pane.clone(),
                     files,
@@ -347,6 +348,8 @@ impl ChatPanel {
 
 /// The blocks to propose once their files are read.
 struct Load {
+    /// The chat the Review was asked in: its changeset is that chat's.
+    chat: fe_chat::ChatId,
     workbench: Entity<Workbench>,
     pane: Entity<Pane>,
     files: Vec<(PathBuf, Option<FileBlock>)>,
@@ -387,6 +390,7 @@ impl Load {
 /// changeset of those that could be, unless none could.
 fn load_changeset(load: Load, window: &mut Window, cx: &mut App) {
     let Load {
+        chat,
         workbench,
         pane,
         files,
@@ -441,7 +445,7 @@ fn load_changeset(load: Load, window: &mut Window, cx: &mut App) {
     }
     reviewed.borrow_mut().insert(turn_id, installed);
     workbench.update(cx, |workbench, cx| {
-        workbench.set_changeset(changeset, window, cx);
+        workbench.set_changeset_for(changeset, chat, window, cx);
     });
 }
 

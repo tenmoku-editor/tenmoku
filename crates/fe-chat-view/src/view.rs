@@ -434,15 +434,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> ChatView {
         conversation.stop();
-        let theme = EditorTheme::from_palette(&editor_palette(cx), &EditorSettings::default(), cx);
-        let composer = cx.new(|cx| {
-            let mut model = EditorModel::new(Buffer::new(""), None);
-            model.set_soft_wrap(true);
-            let mut view = EditorView::new(model, theme, cx);
-            view.set_gutter(false, cx);
-            view.set_vim_off(true, cx);
-            view
-        });
+        let composer = ChatView::composer_editor(cx);
         let composer_edits = composer.update(cx, |composer, _| {
             composer.model_mut().buffer_mut().subscribe()
         });
@@ -483,6 +475,20 @@ impl ChatView {
             blocked: None,
             _composer_changed: composer_changed,
         }
+    }
+
+    /// An editor like the chat composer's: several lines, wrapped, with no
+    /// gutter and no vim keys. The AI Changes request box is one too.
+    pub fn composer_editor(cx: &mut App) -> Entity<EditorView> {
+        let theme = EditorTheme::from_palette(&editor_palette(cx), &EditorSettings::default(), cx);
+        cx.new(|cx| {
+            let mut model = EditorModel::new(Buffer::new(""), None);
+            model.set_soft_wrap(true);
+            let mut view = EditorView::new(model, theme, cx);
+            view.set_gutter(false, cx);
+            view.set_vim_off(true, cx);
+            view
+        })
     }
 
     /// Whether this is a hosted view ([`ChatView::hosted`]).
@@ -536,6 +542,32 @@ impl ChatView {
         if (self.blocked.as_ref()).is_some_and(|block| action < block.actions.len()) {
             cx.emit(ChatViewEvent::BlockedAction { action });
         }
+    }
+
+    /// Sends `text` as the chat's next message, as [`ChatView::send_message`]
+    /// would send the composer's, but with no context items, and leaving the
+    /// composer, the attachments and the context choices as they are.
+    /// Whether it went: not with no text, no provider, while a reply
+    /// streams or while a permission prompt waits.
+    pub fn send_instruction(&mut self, text: &str, cx: &mut Cx<Self>) -> bool {
+        if text.trim().is_empty()
+            || !self.waiting_permissions().is_empty()
+            || self.is_streaming()
+            || !self.can_send()
+        {
+            return false;
+        }
+        let user_content = render_user_content(text, &[]);
+        self.attached
+            .insert(self.conversation.turns.len(), Vec::new());
+        self.sent_under
+            .insert(self.conversation.turns.len(), self.authorization);
+        if self.hosted {
+            self.start_hosted_turn(user_content, Vec::new(), cx);
+        } else {
+            self.start_turn(TurnOrigin::Sent, user_content, Vec::new(), cx);
+        }
+        true
     }
 
     /// Begins a hosted turn of `user_content` and asks the host to run it.

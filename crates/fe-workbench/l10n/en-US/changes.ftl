@@ -146,3 +146,12 @@ workbench-changes-check-needs-consent = Not run: run this task yourself to allow
 workbench-changes-check-refused = Not run: you didn't allow this task
 # The link that shows the check's run in the Runs panel.
 workbench-changes-check-show-run = Show Run
+
+## The AI Changes panel's Request changes box (ai_changes_panel.rs)
+
+# A hunk's button, which adds its path:rows to the box.
+workbench-changes-request-comment = Comment
+# The box's button: it sends the text as the chat's next message.
+workbench-changes-request-send = Send
+# Over the hunks the user rejected, and stale ones, which the message quotes under the request.
+workbench-changes-request-rejected = Rejected hunks:

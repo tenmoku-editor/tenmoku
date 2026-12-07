@@ -633,6 +633,16 @@ text = "ai-changes-row-{shown}"
 reason = "A row's element id"
 
 [[literal]]
+file = "src/ai_changes_panel.rs"
+text = "ai-changes-send"
+reason = "The Send button's element id"
+
+[[literal]]
+file = "src/ai_changes_panel.rs"
+text = "\n```diff\n"
+reason = "Markdown for the model in the request message, not shown"
+
+[[literal]]
 file = "src/chat_panel.rs"
 text = "chat-history-row-{i}"
 reason = "A debug selector"

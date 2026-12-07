@@ -18,6 +18,11 @@
 //! selected row's buttons, and `ai_changes.apply_preview` and
 //! `ai_changes.cancel_preview` a refactor preview's Apply and Cancel.
 //!
+//! Under the rows is Request changes: a hunk of the selected file each with
+//! a Comment button that adds its `path:rows` to a text box, and Send, which
+//! hands the box's text, with the rejected hunks quoted, to the chat as its
+//! next message or Claude Agent prompt ([`crate::ChatPanel::send_instruction`]).
+//!
 //! The panel is a view of lane 1's newest turn (`crate::lanes`): the
 //! workbench holds that turn's changeset ([`Workbench::set_changeset`], one
 //! at a time; an older one still undecided stays in the lane's work) and
@@ -66,6 +71,9 @@ pub(crate) use refactor_preview_view::OnApplied;
 /// The key context the panel's element sets.
 pub(crate) const KEY_CONTEXT: &str = "ai_changes";
 
+/// The Send button's id.
+const SEND_ID: &str = "ai-changes-send";
+
 /// The command that shows the panel.
 pub(crate) const SHOW: &str = "ai.show_changes";
 
@@ -103,6 +111,17 @@ pub(crate) struct ListedFile {
     pub(crate) removed: usize,
     /// What a preview's file operation does to it, if the row is one.
     pub(crate) operation: Option<String>,
+}
+
+/// A hunk of a listed file, for the request box: where it is, as 1-based
+/// rows, and what it proposed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListedHunk {
+    pub(crate) path: PathBuf,
+    pub(crate) rows: (u32, u32),
+    pub(crate) status: HunkStatus,
+    pub(crate) old_text: String,
+    pub(crate) new_text: String,
 }
 
 /// What the workbench lists into the panel.
@@ -149,6 +168,12 @@ pub(crate) struct AiChanges {
     /// Who takes the changeset back once another review replaces it, or
     /// the panel is cleared: its chat ([`Workbench::set_changeset_returning`]).
     pub(crate) returned: Option<Returned>,
+    /// The chat that was showing when the turn's changeset was set: where
+    /// Request changes goes, and nowhere else.
+    pub(crate) chat: Option<fe_chat::ChatId>,
+    /// What the user had under a hunk once it went stale, kept for after
+    /// the hunk is rejected.
+    stale: HashMap<(PathBuf, HunkId), String>,
 }
 
 /// Takes a changeset back when the panel lets it go, decisions, hunk memo
@@ -179,6 +204,8 @@ impl AiChanges {
             told: 0,
             opening: None,
             previews: Vec::new(),
+            chat: None,
+            stale: HashMap::new(),
             refactor: None,
             returned: None,
         }
@@ -202,6 +229,13 @@ pub(crate) struct AiChangesPanel {
     listing: Listing,
     selected: Option<usize>,
     scroll: UniformListScrollHandle,
+    /// The hunks of the listed files, for Comment and Send.
+    hunks: Vec<ListedHunk>,
+    /// The review the hunks and the request box belong to: its draft goes
+    /// when another review replaces it.
+    review: Option<u64>,
+    /// The Request changes box: what the next message to the agent says.
+    request: Entity<EditorView>,
 }
 
 impl AiChangesPanel {
@@ -212,6 +246,7 @@ impl AiChangesPanel {
     }
 
     pub(crate) fn new(workbench: WeakEntity<Workbench>, cx: &mut App) -> Self {
+        let request = fe_chat_view::ChatView::composer_editor(cx);
         Self {
             workbench,
             focus: cx.focus_handle(),
@@ -219,7 +254,129 @@ impl AiChangesPanel {
             listing: Listing::default(),
             selected: None,
             scroll: UniformListScrollHandle::new(),
+            hunks: Vec::new(),
+            review: None,
+            request,
         }
+    }
+
+    /// Lists the hunks of the files, in step with [`Self::set_listing`].
+    pub(crate) fn set_hunks(
+        &mut self,
+        hunks: Vec<ListedHunk>,
+        review: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.review != review {
+            self.review = review;
+            set_request_text(&self.request, "", cx);
+        }
+        if self.hunks != hunks {
+            self.hunks = hunks;
+            cx.notify();
+        }
+    }
+
+    /// The selected file's hunks.
+    fn selected_hunks(&self) -> Vec<(usize, &ListedHunk)> {
+        let Some(path) = self.selected_path() else {
+            return Vec::new();
+        };
+        (self.hunks.iter())
+            .enumerate()
+            .filter(|(_, hunk)| hunk.path == path)
+            .collect()
+    }
+
+    /// `path:rows`, as a comment and a quote name a hunk.
+    fn hunk_name(&self, hunk: &ListedHunk) -> String {
+        let (from, to) = hunk.rows;
+        match from == to {
+            true => format!("{}:{from}", self.display_path(&hunk.path)),
+            false => format!("{}:{from}-{to}", self.display_path(&hunk.path)),
+        }
+    }
+
+    /// Hunk `ix`'s Comment: its `path:rows` on a line of its own in the
+    /// request box, ready for the comment, which takes focus.
+    pub(crate) fn comment_on(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hunk) = self.hunks.get(ix) else {
+            return;
+        };
+        let line = format!("{}: ", self.hunk_name(hunk));
+        let text = self.request_text(cx);
+        let separator = if text.is_empty() || text.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        set_request_text(&self.request, &format!("{text}{separator}{line}"), cx);
+        window.focus(&self.request.focus_handle(cx), cx);
+    }
+
+    /// What the box holds.
+    pub(crate) fn request_text(&self, cx: &App) -> String {
+        self.request.read(cx).model().text().to_string()
+    }
+
+    /// What Send sends: the request, then the hunks the user rejected,
+    /// quoted. Empty with nothing typed.
+    pub(crate) fn request_message(&self, cx: &App) -> String {
+        let request = self.request_text(cx).trim().to_owned();
+        if request.is_empty() {
+            return request;
+        }
+        let rejected: Vec<String> = (self.hunks.iter())
+            .filter(|hunk| matches!(hunk.status, HunkStatus::Rejected | HunkStatus::Stale))
+            .map(|hunk| {
+                let name = self.hunk_name(hunk);
+                let quote = |sign: &str, text: &str| {
+                    text.lines()
+                        .map(|line| [sign, line, "\n"].concat())
+                        .collect::<String>()
+                };
+                [
+                    name.as_str(),
+                    "\n```diff\n",
+                    &quote("-", &hunk.old_text),
+                    &quote("+", &hunk.new_text),
+                    "```",
+                ]
+                .concat()
+            })
+            .collect();
+        if rejected.is_empty() {
+            return request;
+        }
+        let heading = tr!("workbench-changes-request-rejected");
+        [
+            request.as_str(),
+            "\n\n",
+            heading.to_string().as_str(),
+            "\n\n",
+            rejected.join("\n\n").as_str(),
+        ]
+        .concat()
+    }
+
+    /// Send: the request goes to the chat as its next message or prompt,
+    /// and the box empties once it has.
+    pub(crate) fn send_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let message = self.request_message(cx);
+        if message.is_empty() {
+            return;
+        }
+        let (request, review) = (self.request.clone(), self.review);
+        self.with_workbench(window, cx, move |workbench, window, cx| {
+            // Still the review it was written for.
+            let now = workbench.ai_changes.as_ref().map(|state| state.generation);
+            if now != review {
+                return;
+            }
+            if workbench.send_chat_instruction(&message, window, cx) {
+                set_request_text(&request, "", cx);
+            }
+        });
     }
 
     /// Lists `listing`, with paths relative to `root`, keeping the selected
@@ -520,6 +677,94 @@ impl AiChangesPanel {
 }
 
 impl AiChangesPanel {
+    /// The selected file's hunks, each with a Comment, and under them the
+    /// Request changes box and its Send.
+    fn render_request(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let ui = fe_ui::ui_theme(cx);
+        let hunks: Vec<AnyElement> = (self.selected_hunks().into_iter())
+            .map(|(ix, hunk)| {
+                let id = ["ai-changes-comment-", self.hunk_name(hunk).as_str()].concat();
+                let detail = format!(
+                    "{}  +{} -{}",
+                    self.hunk_name(hunk),
+                    lines(&hunk.new_text),
+                    lines(&hunk.old_text)
+                );
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_color(ui.muted_text)
+                            .child(detail),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector({
+                                let id = id.clone();
+                                move || id
+                            })
+                            .child(
+                                Button::new(
+                                    SharedString::from(id),
+                                    text!("workbench-changes-request-comment"),
+                                )
+                                .small()
+                                .on_click(cx.listener(
+                                    move |panel, _, window, cx| panel.comment_on(ix, window, cx),
+                                )),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_t_1()
+            .border_color(ui.border)
+            // Bounded, so the box and Send stay in reach.
+            .child(
+                div()
+                    .id("ai-changes-hunks")
+                    .max_h(px(96.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(hunks),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "ai-changes-request".into())
+                    .h(px(72.))
+                    .border_1()
+                    .border_color(ui.border)
+                    .rounded_md()
+                    .overflow_hidden()
+                    .child(self.request.clone()),
+            )
+            .child(
+                div().flex_none().debug_selector(|| SEND_ID.into()).child(
+                    Button::new(SEND_ID, text!("workbench-changes-request-send"))
+                        .small()
+                        .on_click(
+                            cx.listener(|panel, _, window, cx| panel.send_request(window, cx)),
+                        ),
+                ),
+            )
+    }
+
     /// Has the workbench run `f` once this command's update of the panel
     /// is over: what it does lists into the panel again.
     fn with_workbench(
@@ -645,6 +890,7 @@ impl Render for AiChangesPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = fe_ui::ui_theme(cx);
         let message = self.message();
+        let request_shown = self.listing.preview.is_none() && !self.listing.files.is_empty();
         let count = if message.is_some() {
             0
         } else {
@@ -663,6 +909,7 @@ impl Render for AiChangesPanel {
                 cx.listener(|panel, event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "enter"
                         && event.keystroke.modifiers.number_of_modifiers() == 0
+                        && !panel.request.focus_handle(cx).contains_focused(window, cx)
                         && let Some(ix) = panel.selected
                     {
                         panel.open(ix, window, cx);
@@ -703,7 +950,22 @@ impl Render for AiChangesPanel {
                 )
             })
             .child(list)
+            .when(request_shown, |panel| panel.child(self.render_request(cx)))
     }
+}
+
+/// Replaces the request box's text with `text`, the caret after it.
+fn set_request_text(request: &Entity<EditorView>, text: &str, cx: &mut App) {
+    request.update(cx, |editor, cx| {
+        let len = editor.model().text().len();
+        let mut buffer = editor.model_mut().buffer_mut();
+        buffer.with_transaction_aside(|buffer| {
+            buffer.edit([(0..len, text)], fe_buffer::Origin::User)
+        });
+        drop(buffer);
+        editor.model_mut().set_cursor(text.len());
+        cx.notify();
+    });
 }
 
 /// How many lines `text` has.
@@ -722,7 +984,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_changeset_returning(changeset, None, window, cx);
+        self.set_changeset_returning(changeset, None, None, window, cx);
+    }
+
+    /// [`Workbench::set_changeset`] for `chat`'s turn: its feedback goes to
+    /// that chat only.
+    pub(crate) fn set_changeset_for(
+        &mut self,
+        changeset: Changeset,
+        chat: fe_chat::ChatId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_changeset_returning(changeset, None, Some(chat), window, cx);
     }
 
     /// [`Workbench::set_changeset`], and once another review replaces it or
@@ -733,17 +1007,46 @@ impl Workbench {
         &mut self,
         changeset: Changeset,
         returned: Option<Returned>,
+        owner: Option<fe_chat::ChatId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        LaneStore::set_changeset(
+        LaneStore::set_changeset_for(
             self,
             crate::lanes::chat_lane(),
             changeset,
             returned,
+            owner,
             window,
             cx,
         );
+    }
+
+    /// Sends `message` as the chat's next message, or the Claude Agent
+    /// chat's next prompt; whether the chat took it. The chat's own draft
+    /// stays in its composer.
+    pub(crate) fn send_chat_instruction(
+        &mut self,
+        message: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(chat) = self.dock().read(cx).chat().cloned() else {
+            return false;
+        };
+        // Only the chat the turn came from: another chat, or the other
+        // agent's, is not where this review's feedback belongs.
+        let Some(state) = self.ai_changes.as_ref() else {
+            return false;
+        };
+        let owned = match state.lane {
+            Some(lane) if lane != crate::lanes::chat_lane() => chat.read(cx).owns_lane(lane, cx),
+            _ => state.chat == Some(chat.read(cx).conversation_id(cx)),
+        };
+        if !owned {
+            return false;
+        }
+        chat.update(cx, |chat, cx| chat.send_instruction(message, window, cx))
     }
 
     /// The panel, made and registered in the dock the first time.
@@ -805,10 +1108,12 @@ impl Workbench {
         let editors = self.ai_editors(cx);
         let Some(state) = self.ai_changes.as_mut() else {
             panel.update(cx, |panel, cx| {
+                panel.set_hunks(Vec::new(), None, cx);
                 panel.set_listing(root, Listing::default(), cx)
             });
             return;
         };
+        let generation = state.generation;
         let live: HashSet<EntityId> = editors.iter().map(Entity::entity_id).collect();
         state.editors.retain(|id, _| live.contains(id));
         for editor in &editors {
@@ -859,6 +1164,7 @@ impl Workbench {
                 state.changeset.arm(set, &entry.path);
             }
             let summary = state.changeset.summary(set);
+            let mut listed_hunks = Vec::new();
             let files = entries
                 .into_iter()
                 .map(|entry| {
@@ -866,6 +1172,37 @@ impl Workbench {
                         |(buffer, proposal): (BufferId, Rc<RefCell<ProposedChange>>)| {
                             let buffer = fe_editor::BufferSet::buffer_mut(set, buffer)?;
                             let hunks = proposal.borrow().hunks(buffer.current());
+                            let text = buffer.current().text();
+                            listed_hunks.extend(hunks.iter().map(|hunk| {
+                                let row = |offset: usize| text.offset_to_point(offset).row + 1;
+                                let last = hunk.range.end.saturating_sub(1).max(hunk.range.start);
+                                ListedHunk {
+                                    path: entry.path.clone(),
+                                    rows: (row(hunk.range.start), row(last)),
+                                    status: hunk.status,
+                                    // A stale hunk's old text is gone: what the
+                                    // user has there now is what is sent, kept
+                                    // after the hunk is rejected.
+                                    old_text: {
+                                        let key = (entry.path.clone(), hunk.id);
+                                        // Once stale, always read from the buffer:
+                                        // editing the region again, after the
+                                        // hunk is rejected too, changes it.
+                                        if hunk.status == HunkStatus::Stale
+                                            || state.stale.contains_key(&key)
+                                        {
+                                            let now = text.to_string();
+                                            let now = now.get(hunk.range.clone());
+                                            let now = now.unwrap_or_default().to_owned();
+                                            state.stale.insert(key, now.clone());
+                                            now
+                                        } else {
+                                            hunk.old_text.to_string()
+                                        }
+                                    },
+                                    new_text: hunk.new_text.to_string(),
+                                }
+                            }));
                             Some((
                                 hunks
                                     .iter()
@@ -878,8 +1215,33 @@ impl Workbench {
                             ))
                         },
                     );
+                    let whole = |text: &str, new: bool| {
+                        let status = match (entry.counts.rejected, entry.counts.accepted) {
+                            (1.., _) => HunkStatus::Rejected,
+                            (_, 1..) => HunkStatus::Accepted,
+                            _ => HunkStatus::Pending,
+                        };
+                        let (old_text, new_text) = match new {
+                            true => (String::new(), text.to_owned()),
+                            false => (text.to_owned(), String::new()),
+                        };
+                        ListedHunk {
+                            path: entry.path.clone(),
+                            rows: (1, lines(text).max(1) as u32),
+                            status,
+                            old_text,
+                            new_text,
+                        }
+                    };
                     let read = read.or_else(|| {
-                        (state.changeset.new_file_text(&entry.path)).map(|text| (lines(text), 0))
+                        let text = state.changeset.new_file_text(&entry.path)?;
+                        listed_hunks.push(whole(text, true));
+                        Some((lines(text), 0))
+                    });
+                    let read = read.or_else(|| {
+                        let text = state.changeset.deleted_file_text(&entry.path)?;
+                        listed_hunks.push(whole(text, false));
+                        Some((0, lines(text)))
                     });
                     if let Some(read) = read {
                         state.lines.insert(entry.path.clone(), read);
@@ -900,9 +1262,9 @@ impl Workbench {
                 summary,
                 preview: None,
             };
-            (listing, conflicts)
+            (listing, conflicts, listed_hunks)
         });
-        let (listing, conflicts) = listing;
+        let (listing, conflicts, listed_hunks) = listing;
         let attach: Vec<(Entity<EditorView>, Rc<RefCell<ProposedChange>>)> = (editors.iter())
             .zip(&shown)
             .filter_map(|(editor, shown)| {
@@ -913,7 +1275,10 @@ impl Workbench {
                 (held == *id && missing).then(|| (editor.clone(), proposal))
             })
             .collect();
-        panel.update(cx, |panel, cx| panel.set_listing(root, listing, cx));
+        panel.update(cx, |panel, cx| {
+            panel.set_hunks(listed_hunks, Some(generation), cx);
+            panel.set_listing(root, listing, cx)
+        });
         // A reopened file whose text is not the one the turn proposed to is
         // not followed: it keeps no proposal, and says so once per sync.
         if !conflicts.is_empty() && state.told != conflicts.len() {
@@ -1392,6 +1757,10 @@ impl Workbench {
         window.focus(&editor.focus_handle(cx), cx);
     }
 }
+
+#[cfg(test)]
+#[path = "ai_changes_request_tests.rs"]
+mod request_tests;
 
 #[cfg(test)]
 impl AiChangesPanel {

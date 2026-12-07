@@ -2048,6 +2048,31 @@ impl ChatPanel {
         }
     }
 
+    /// The shown conversation's id.
+    pub(crate) fn conversation_id(&self, cx: &App) -> fe_chat::ChatId {
+        self.view.read(cx).conversation().id
+    }
+
+    /// Sends `text` as the chat's next message, or as the next prompt of a
+    /// Claude Agent chat; whether it went. The composer, with its draft,
+    /// attachments and context choices, is left as it is.
+    pub(crate) fn send_instruction(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let view = self.view.clone();
+        view.update(cx, |view, cx| {
+            kiln::with_cx(window, cx, |cx| view.send_instruction(text, cx))
+        })
+    }
+
+    /// Whether the shown chat is the Claude Agent chat whose lane is `lane`.
+    pub(crate) fn owns_lane(&self, lane: fe_editor::lane::LaneId, cx: &App) -> bool {
+        (self.agent.as_ref()).is_some_and(|agent| agent.host.read(cx).lane(agent.id) == Some(lane))
+    }
+
     /// A reply started streaming: a send, which starts lane 1's turn.
     fn note_send(&mut self, cx: &mut Context<Self>) {
         // A Claude Agent chat's turns are its own lane's.
