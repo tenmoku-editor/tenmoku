@@ -204,26 +204,35 @@ fn set_editorconfig(
     active(workbench, cx)
 }
 
-fn painted(cx: &mut VisualTestContext) -> Vec<f32> {
+/// The x of each ruler the last frame painted, in paint order: the quads of
+/// the theme's `ruler` colour, a device pixel or so wide.
+fn painted(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<f32> {
     draw(cx);
-    fe_gpui::painted_ruler_xs()
+    let ruler = gpui::Background::from(active(workbench, cx).read_with(cx, |e, _| e.theme().ruler));
+    cx.update(|window, _| {
+        let scale = window.scale_factor();
+        (window.painted_quads().into_iter())
+            .filter(|quad| quad.background == ruler && quad.bounds.size.width.0 <= 2. * scale)
+            .map(|quad| quad.bounds.origin.x.0)
+            .collect()
+    })
 }
 
 #[gpui::test]
 fn max_line_length_draws_a_ruler_beside_editor_rulers(app: &mut TestAppContext) {
     let _guard = serially();
     // No `editor.rulers`: the limit alone is drawn; without one, nothing.
-    let (_dir, _workbench, mut cx) = open(
+    let (dir, workbench, mut cx) = open(
         Some("[*]\nmax_line_length = 60\n"),
         WrapMode::Viewport,
         0,
         app,
     );
-    assert_eq!(painted(&mut cx).len(), 1);
-    drop((_dir, _workbench));
-    let (_dir, _workbench, mut cx) = open(None, WrapMode::Viewport, 0, app);
-    assert!(painted(&mut cx).is_empty());
-    drop((_dir, _workbench));
+    assert_eq!(painted(&workbench, &mut cx).len(), 1);
+    drop((dir, workbench));
+    let (dir, workbench, mut cx) = open(None, WrapMode::Viewport, 0, app);
+    assert!(painted(&workbench, &mut cx).is_empty());
+    drop((dir, workbench));
 
     // Beside `editor.rulers`, in order, and the same column once.
     let (dir, workbench, mut cx) = open(
@@ -241,17 +250,17 @@ fn max_line_length_draws_a_ruler_beside_editor_rulers(app: &mut TestAppContext) 
         ..EditorSettings::default()
     };
     editor.update(&mut cx, |e, cx| e.apply_settings(&settings, cx));
-    let both = painted(&mut cx);
+    let both = painted(&workbench, &mut cx);
     assert_eq!(both.len(), 2, "{both:?}");
     assert!(both[0] < both[1], "60 is left of 100: {both:?}");
 
     // A settings change leaves the limit be, and drawn once.
     editor.update(&mut cx, |e, cx| e.apply_settings(&settings, cx));
-    assert_eq!(painted(&mut cx), both);
+    assert_eq!(painted(&workbench, &mut cx), both);
     set_editorconfig(&dir, &workbench, "[*]\nmax_line_length = 100\n", &mut cx);
-    assert_eq!(painted(&mut cx), [both[1]]);
+    assert_eq!(painted(&workbench, &mut cx), [both[1]]);
 
     // Gone with the limit.
     set_editorconfig(&dir, &workbench, "[*]\n", &mut cx);
-    assert_eq!(painted(&mut cx), [both[1]]);
+    assert_eq!(painted(&workbench, &mut cx), [both[1]]);
 }
