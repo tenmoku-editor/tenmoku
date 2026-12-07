@@ -212,6 +212,14 @@ pub struct Pane {
     viewer_events: HashMap<TabId, Subscription>,
     /// The item whose activation the vim buffer registry was last told of.
     logged_active: Option<TabId>,
+    /// The active item as last noted ([`Pane::note_switch`]), and how many
+    /// times it has become another: counted as it happens, so a switch
+    /// away and back between two frames is seen.
+    switched_to: Option<TabId>,
+    switches: u64,
+    /// `switches`, and the workspace's count of active panes, as the
+    /// workbench last followed this pane ([`Pane::follow_switches`]).
+    followed: Option<(u64, u64)>,
     /// The tabs' order of use: see [`crate::tab_switcher`].
     mru: Mru,
     /// The workbench this pane was made for, which owns the transitions it
@@ -368,6 +376,9 @@ impl Pane {
             save_keys: Rc::default(),
             viewer_events: HashMap::new(),
             logged_active: None,
+            switched_to: None,
+            switches: 0,
+            followed: None,
             mru: Mru::default(),
             owner: None,
             python_environment: None,
@@ -683,6 +694,7 @@ impl Pane {
     /// Notes for the vim buffer registry that the tab at `ix` was shown by
     /// a way that doesn't run [`PaneView::activated`].
     fn note_activation(&mut self, ix: usize, cx: &mut App) {
+        self.note_switch();
         if let Some(item) = self.state.items().get(ix) {
             self.logged_active = Some(item.id());
             self.mru.activated(item.id());
@@ -694,6 +706,25 @@ impl Pane {
                 cx,
             );
         }
+    }
+
+    /// Counts the active item becoming another, or none: called after
+    /// anything that may change it.
+    fn note_switch(&mut self) {
+        let active = self.state.active_item().map(|item| item.id());
+        if active != self.switched_to {
+            self.switched_to = active;
+            self.switches += 1;
+        }
+    }
+
+    /// Whether, since this was last asked, the active item became another
+    /// or the window's active pane did, `pane_changes` being the
+    /// workspace's count of those: true even if both are back as they
+    /// were. False the first time.
+    pub(crate) fn follow_switches(&mut self, pane_changes: u64) -> bool {
+        let now = (self.switches, pane_changes);
+        self.followed.replace(now).is_some_and(|then| then != now)
     }
 
     /// A tab per item, reusing the tab of an item still open. Each editor,
@@ -1123,6 +1154,7 @@ impl Pane {
             None if self.navigations != navigations => {
                 // The user moved on: the file opens behind what they chose.
                 let shown = self.state.active();
+                let switches = (self.switched_to, self.switches);
                 self.add_item(Box::new(editor), cx);
                 if let Some(shown) = shown {
                     // Never seen, so not a tab the user has used.
@@ -1130,6 +1162,8 @@ impl Pane {
                         self.mru.forget(landed.id());
                     }
                     self.state.set_active(shown);
+                    // Nor was it a switch: no frame or event had it.
+                    (self.switched_to, self.switches) = switches;
                     // The editor shown is the one the user chose.
                     self.note_shown(cx);
                 }
@@ -2875,6 +2909,8 @@ impl PaneView for Pane {
         {
             self.note_activation(ix, cx);
         }
+        // With no items left, none is active.
+        self.note_switch();
         if self.tabs.len() < before {
             self.navigations += 1;
         }

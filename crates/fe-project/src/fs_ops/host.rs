@@ -76,6 +76,10 @@ impl FsHost for LocalTreeFs {
         LocalFs.canonicalize(path)
     }
 
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        LocalFs.read_link(path)
+    }
+
     fn list_tree(&self, request: &ListRequest) -> ListReply {
         if let Err(err) = request.check() {
             return ListReply {

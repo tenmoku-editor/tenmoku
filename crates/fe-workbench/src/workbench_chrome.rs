@@ -1460,9 +1460,10 @@ impl Workbench {
     /// Tells the outline and the status bar which editor is active, if that
     /// changed, and has the project panel reveal its file. Every tab change
     /// redraws, though not every one notifies (focusing an open tab only
-    /// focuses it), so the workbench calls it as it renders. With splits,
-    /// it's the active pane's active editor. Whether the status bar's editor
-    /// changed.
+    /// focuses it), so the workbench calls it as it renders; switches
+    /// between two calls are counted where they happen
+    /// ([`Pane::follow_switches`]). With splits, it's the active pane's
+    /// active editor. Whether the status bar followed an item anew.
     pub(super) fn follow_active_editor(
         &mut self,
         window: &mut Window,
@@ -1481,10 +1482,20 @@ impl Workbench {
             Some(editor) => Some(Box::new(editor) as Box<dyn ItemHandle>),
             None => (self.active.read(cx).active_item()).map(ItemHandle::boxed_clone),
         };
+        // Switches away and back since the last frame, as the pane and the
+        // workspace counted them: the item followed may be the same one,
+        // but it was left.
+        let panes = self.workspace.read(cx).changes();
+        let switched = (self.active).update(cx, |pane, _| pane.follow_switches(panes));
         let followed = self.status_bar.update(cx, |bar, cx| {
-            let followed = bar.item_id() != item.as_ref().map(|item| item.id());
+            let same = bar.item_id() == item.as_ref().map(|item| item.id());
+            if switched && same {
+                // Left and followed again, so the bar's widest widths
+                // settle afresh, as for a switch a frame saw.
+                bar.set_active_item(None, window, cx);
+            }
             bar.set_active_item(item.as_deref(), window, cx);
-            followed
+            switched || !same
         });
         let reveal = id != self.revealed;
         self.revealed = id;

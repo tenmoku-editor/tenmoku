@@ -255,6 +255,10 @@ impl FsHost for LocalProjectFs {
         self.inner.canonicalize(path)
     }
 
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        self.inner.read_link(path)
+    }
+
     fn open_read(&self, path: &Path, how: &OpenRead) -> io::Result<Box<dyn ReadAt>> {
         let file = match how {
             OpenRead::Follow => File::open(path)?,

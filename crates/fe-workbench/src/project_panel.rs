@@ -32,8 +32,10 @@
 //! repository every row keeps that column, empty until a status lands
 //! ([`TreeRow::reserve_badge`]), so no name moves or ellipsizes anew when
 //! statuses arrive; outside one no row has it. That's asked again as a
-//! watcher batch touches the root's `.git`, and as statuses land, so a
-//! repository made or removed while the tree shows is followed.
+//! watcher batch touches the root's `.git`, as statuses land, and every
+//! [`REPOSITORY_POLL`] while none show, the watcher not covering the
+//! folders above the root: so a repository made or removed while the tree
+//! shows is followed, one above it before its statuses come.
 //!
 //! The file operations on the selected row (new file and folder, rename,
 //! move to the Trash, duplicate, copy path) are in [`ops`]; expanding and
@@ -51,6 +53,7 @@ use std::{
     ops::Range,
     path::{Component, Path, PathBuf},
     rc::Rc,
+    time::Duration,
 };
 
 use fe_command::{Actor, CommandTarget, ContextPredicate, Dispatched, Effect, Registry};
@@ -356,8 +359,21 @@ pub struct ProjectPanel {
     /// ([`in_git_repository`]): its rows keep the badge column for
     /// statuses to come.
     git_repo: bool,
+    /// The first statuses to land with no column reserved yet, held for the
+    /// frame that draws it ([`ProjectPanel::set_git_statuses`]), and whether
+    /// that frame's follow-up is queued.
+    git_held: Option<(HashMap<PathBuf, ChangeKind>, HashMap<PathBuf, ChangeKind>)>,
+    /// The reservation a release of them is queued for, and the count of
+    /// reservations begun or ended ([`ProjectPanel::reserve_column`]).
+    git_held_queued: Option<u64>,
+    reservation: u64,
+    /// Whether a frame has drawn the column as now reserved: set as the
+    /// panel renders with `git_repo`, cleared as a reservation begins.
+    column_drawn: bool,
     /// Asking that again ([`ProjectPanel::recheck_repository`]).
     _repo_check: Task<()>,
+    /// Asking it every so often ([`ProjectPanel::poll_repository`]).
+    _repo_poll: Task<()>,
     /// Counts the asks, and statuses landing ([`ProjectPanel::ask_repository`]).
     repo_asked: u64,
     /// The newest ask settled, by its answer or by statuses landing: an
@@ -504,7 +520,12 @@ impl ProjectPanel {
             git_files: HashMap::new(),
             git_dirs: HashMap::new(),
             git_repo: false,
+            git_held: None,
+            git_held_queued: None,
+            reservation: 0,
+            column_drawn: false,
             _repo_check: Task::ready(()),
+            _repo_poll: Task::ready(()),
             repo_asked: 0,
             repo_settled: 0,
             edit: None,
@@ -606,6 +627,46 @@ impl ProjectPanel {
             State::NoFolder
         };
         self._watch = watch;
+        self._repo_poll = self.poll_repository(cx);
+    }
+
+    /// Asks every [`REPOSITORY_POLL`], while no statuses show, whether the
+    /// root is in a git repository: one made or removed above it changes
+    /// nothing the watcher sees, and its column should be there (or gone)
+    /// before any status lands. A host that can't be asked about the root
+    /// just now changes nothing.
+    fn poll_repository(&self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(root) = self.root.clone() else {
+            return Task::ready(());
+        };
+        let fs = self.hosts.fs.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(REPOSITORY_POLL).await;
+                let asked = this.update(cx, |panel, _| {
+                    let quiet = matches!(panel.state, State::Open(_)) && panel.git_files.is_empty();
+                    quiet.then(|| panel.ask_repository())
+                });
+                let Ok(asked) = asked else {
+                    return;
+                };
+                let Some(asked) = asked else {
+                    continue;
+                };
+                let (root, fs) = (root.clone(), fs.clone());
+                let found = cx.background_spawn(async move {
+                    let there = matches!(fs.stat(&root), Ok(Some(_)));
+                    there.then(|| in_git_repository(&root, &*fs))
+                });
+                let Some(repo) = found.await else {
+                    continue;
+                };
+                let taken = this.update(cx, |panel, cx| panel.repository_found(asked, repo, cx));
+                if taken.is_err() {
+                    return;
+                }
+            }
+        })
     }
 
     /// Draws its text, resolved as it's drawn, in the language just chosen,
@@ -756,18 +817,51 @@ impl ProjectPanel {
         }
         // Statuses say git found a repository: the column comes with them,
         // in the same frame, and no answer asked before them undoes it.
-        // None says it may be gone, or never was: asked again, the answer
-        // still to come with the tree standing until this one's in.
+        // None says it may be gone, or be one just made above the root:
+        // asked again, the answer still to come with the tree standing
+        // until this one's in.
+        self.git_held = None;
         if !files.is_empty() {
             self.repo_settled = self.ask_repository();
-            if !self.git_repo {
-                self.git_repo = true;
+            self.reserve_column(true);
+            if !self.column_drawn {
+                // The column first, drawn on its own: the statuses are held
+                // for the frame after, so a name moves with the column and
+                // never as the statuses land.
+                self.git_held = Some((files, dirs));
                 cx.notify();
+                return;
             }
-        } else if self.git_repo || matches!(self.state, State::Opening) {
+        } else {
             self.recheck_repository(cx);
         }
         if files != self.git_files || dirs != self.git_dirs {
+            self.git_files = files;
+            self.git_dirs = dirs;
+            cx.notify();
+        }
+    }
+
+    /// Sets whether the root's rows keep the badge column. A reservation
+    /// that begins has not been drawn.
+    fn reserve_column(&mut self, repo: bool) {
+        if repo && !self.git_repo {
+            self.column_drawn = false;
+        }
+        if repo != self.git_repo {
+            self.reservation += 1;
+        }
+        self.git_repo = repo;
+    }
+
+    /// Shows the statuses held for the column's frame.
+    /// A release queued for an older reservation publishes nothing.
+    fn show_held_statuses(&mut self, reservation: u64, cx: &mut Context<Self>) {
+        if reservation != self.reservation || !self.column_drawn {
+            return;
+        }
+        self.git_held_queued = None;
+        if let Some((files, dirs)) = self.git_held.take() {
             self.git_files = files;
             self.git_dirs = dirs;
             cx.notify();
@@ -811,9 +905,11 @@ impl ProjectPanel {
             return;
         }
         self.repo_settled = asked;
-        let repo = repo || !self.git_files.is_empty();
+        // Statuses showing or held say there's a repository whatever the
+        // answer: a badge never shows without the column.
+        let repo = repo || !self.git_files.is_empty() || self.git_held.is_some();
         if self.git_repo != repo {
-            self.git_repo = repo;
+            self.reserve_column(repo);
             cx.notify();
         }
     }
@@ -821,17 +917,22 @@ impl ProjectPanel {
     /// Brings the tree up to date with a batch from the file watcher, then
     /// lists again any shown directory it says may have missed something.
     pub fn apply_fs_changes(&mut self, changes: &[FsChange], cx: &mut Context<Self>) {
-        cx.emit(PanelEvent::FsChanged(changes.to_vec()));
+        // Asked before the change goes out: the status refresh it starts
+        // takes a process, the answer a few stats, so the column is there
+        // before statuses are, though a repository made above the root
+        // changes nothing the watcher sees. While no statuses show, any
+        // change asks; with them, the repository's own marker does.
         if let Some(root) = &self.root {
             let marker = root.join(".git");
             let touches = |change: &FsChange| match change {
                 FsChange::Path(path) => path.starts_with(&marker) || path == root,
                 FsChange::Rescan => true,
             };
-            if changes.iter().any(touches) {
+            if self.git_files.is_empty() || changes.iter().any(touches) {
                 self.recheck_repository(cx);
             }
         }
+        cx.emit(PanelEvent::FsChanged(changes.to_vec()));
         // A folder's build files may change with no change to the tree's
         // rows (in a folder not listed, or a `Cargo.toml`'s text): what's
         // forgotten is drawn again, and probed again as it's drawn.
@@ -1880,6 +1981,18 @@ impl ProjectPanel {
 
 impl Render for ProjectPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.column_drawn = self.git_repo;
+        if self.git_held.is_some() && self.git_held_queued != Some(self.reservation) {
+            let reservation = self.reservation;
+            self.git_held_queued = Some(reservation);
+            // Run once this frame's drawn: the foreground runs it after
+            // the render that reserved the column, never within it.
+            cx.spawn(async move |this, cx| {
+                this.update(cx, |panel, cx| panel.show_held_statuses(reservation, cx))
+                    .ok();
+            })
+            .detach();
+        }
         self.draw_pending_new_menu(window, cx);
         #[cfg(test)]
         {
@@ -2267,6 +2380,11 @@ impl ProjectPanel {
     }
 }
 
+/// How often the project tree asks again whether its root is in a git
+/// repository while no statuses show ([`ProjectPanel::poll_repository`]):
+/// a few `stat`s up the root's ancestors.
+const REPOSITORY_POLL: Duration = Duration::from_secs(2);
+
 /// Whether `root` is in a git working tree, as git's discovery finds one,
 /// through `fs`, the window's host's: from `root` up, the first `.git`
 /// that's a file decides, a valid `gitdir:` file naming a git directory
@@ -2296,15 +2414,11 @@ fn in_git_repository(root: &Path, fs: &dyn fe_host::FsHost) -> bool {
 }
 
 /// Whether `dir` is a git directory, as git's own check has it: a valid
-/// `HEAD` ([`valid_head`]) or a symlink one ([`unborn_symlink_head`]),
-/// and `objects` and `refs` folders in it or, for a linked worktree's, in
+/// `HEAD` ([`good_head`]), and `objects` and `refs` folders in it or, for a linked worktree's, in
 /// the common directory its `commondir` file names.
 fn is_git_dir(dir: &Path, fs: &dyn fe_host::FsHost) -> bool {
     let is = |path: &Path, kind| matches!(fs.stat(path), Ok(Some(stat)) if stat.kind == kind);
-    let head = dir.join("HEAD");
-    if !(small_text(&head, fs).is_some_and(|head| valid_head(&head))
-        || unborn_symlink_head(dir, fs))
-    {
+    if !good_head(dir, fs) {
         return false;
     }
     let common = (small_text(&dir.join("commondir"), fs))
@@ -2313,11 +2427,26 @@ fn is_git_dir(dir: &Path, fs: &dyn fe_host::FsHost) -> bool {
     is(&common.join("objects"), FileKind::Dir) && is(&common.join("refs"), FileKind::Dir)
 }
 
+/// Whether `dir`'s `HEAD` is one git takes. A symlink is by its target
+/// alone, which must start `refs/`, whether or not that ref exists. Any
+/// other file is by its text ([`valid_head`]). A host that can't read a
+/// link's target takes a symlink by the text it leads to, or as an
+/// unborn branch's if it leads nowhere ([`unborn_symlink_head`]).
+fn good_head(dir: &Path, fs: &dyn fe_host::FsHost) -> bool {
+    let head = dir.join("HEAD");
+    if let Ok(target) = fs.read_link(&head) {
+        let target = target.as_os_str().as_encoded_bytes();
+        return target.starts_with(b"refs/") || cfg!(windows) && target.starts_with(b"refs\\");
+    }
+    small_text(&head, fs).is_some_and(|head| valid_head(&head)) || unborn_symlink_head(dir, fs)
+}
+
 /// Whether `dir`'s `HEAD` is a symlink naming nothing, as git's
 /// symlink form (`core.preferSymlinkRefs`) is on an unborn branch, its
 /// `refs/heads/…` not made yet. A symlink naming a ref that exists reads
-/// as the ref's object id, which [`valid_head`] takes. The host can't read
-/// a link's target, so git's check that it's under `refs/` is left out.
+/// as the ref's object id, which [`valid_head`] takes. For a host that
+/// can't read a link's target: git's check that it's under `refs/` is
+/// left out.
 fn unborn_symlink_head(dir: &Path, fs: &dyn fe_host::FsHost) -> bool {
     matches!(fs.stat(&dir.join("HEAD")), Ok(None))
         && (fs.list_dir(dir).ok().into_iter().flatten())
@@ -2446,9 +2575,14 @@ mod ignored_tests;
 // Unix: one case is a symlink HEAD.
 #[cfg(all(test, unix))]
 mod repository_tests {
-    use std::{fs, path::Path, process::Command};
+    use std::{
+        fs, io,
+        path::{Path, PathBuf},
+        process::Command,
+    };
 
     use fe_gpui::{EditorSettings, EditorTheme};
+    use fe_host::{DirEntry, DiskStamp, FsHost, LocalFs, Stat, WriteError, WriteExpect};
     use gpui::TestAppContext;
 
     use super::in_git_repository;
@@ -2529,10 +2663,18 @@ mod repository_tests {
         // HEAD as a symlink to an unborn branch's ref, which isn't made.
         let unborn = lone.join("unborn_symlink");
         assert!(git(&unborn, &["init", "-q"]).0);
-        fs::remove_file(unborn.join(".git/HEAD")).unwrap();
-        std::os::unix::fs::symlink("refs/heads/main", unborn.join(".git/HEAD")).unwrap();
+        link_head(&unborn, "refs/heads/main");
+        for (folder, target, _) in HEAD_LINKS {
+            let folder = lone.join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            assert!(git(&folder, &["init", "-q"]).0);
+            assert!(git(&folder, &["commit", "-q", "--allow-empty", "-m", "first"]).0);
+            // What the links outside `refs/` lead to, a valid HEAD.
+            fs::write(folder.join(".git/real_head"), "ref: refs/heads/main\n").unwrap();
+            link_head(&folder, target);
+        }
 
-        let host = fe_host::LocalFs;
+        let host = LocalFs;
         let roots = [
             "parent",
             "parent/junk_file",
@@ -2555,8 +2697,7 @@ mod repository_tests {
         for root in roots {
             let path = base.join(root);
             found.push((root, in_git_repository(&path, &host)));
-            let (ok, out) = git(&path, &["rev-parse", "--is-inside-work-tree"]);
-            gits.push((root, ok && out == "true"));
+            gits.push((root, git_finds_one(&path)));
         }
         assert_eq!(found, gits);
         // The cases are what they say.
@@ -2568,6 +2709,82 @@ mod repository_tests {
             found.iter().map(|(_, repo)| *repo).collect::<Vec<_>>(),
             expected
         );
+        for (folder, target, taken) in HEAD_LINKS {
+            let path = lone.join(folder);
+            assert_eq!(git_finds_one(&path), taken, "git: HEAD -> {target}");
+            assert_eq!(in_git_repository(&path, &host), taken, "HEAD -> {target}");
+        }
+    }
+
+    /// Repositories whose `HEAD` is a symlink: the folder, the link's
+    /// target, and whether git takes it.
+    const HEAD_LINKS: [(&str, &str, bool); 6] = [
+        ("link_to_ref", "refs/heads/main", true),
+        ("link_to_missing_ref", "refs/heads/none", true),
+        ("link_to_file", "real_head", false),
+        ("link_around", "../.git/refs/heads/main", false),
+        ("link_dangling", "heads/main", false),
+        ("link_to_refs", "refs", false),
+    ];
+
+    /// Makes the `HEAD` of `dir`'s repository a symlink to `target`.
+    fn link_head(dir: &Path, target: &str) {
+        fs::remove_file(dir.join(".git/HEAD")).unwrap();
+        std::os::unix::fs::symlink(target, dir.join(".git/HEAD")).unwrap();
+    }
+
+    fn git_finds_one(dir: &Path) -> bool {
+        let (ok, out) = git(dir, &["rev-parse", "--is-inside-work-tree"]);
+        ok && out == "true"
+    }
+
+    /// [`fe_host::LocalFs`] as a host that can't read a link's target.
+    struct NoReadLink;
+
+    impl FsHost for NoReadLink {
+        fn read(&self, path: &Path) -> io::Result<(Vec<u8>, DiskStamp)> {
+            LocalFs.read(path)
+        }
+
+        fn write_atomic(
+            &self,
+            path: &Path,
+            bytes: &[u8],
+            expect: WriteExpect,
+        ) -> Result<DiskStamp, WriteError> {
+            LocalFs.write_atomic(path, bytes, expect)
+        }
+
+        fn stat(&self, path: &Path) -> io::Result<Option<Stat>> {
+            LocalFs.stat(path)
+        }
+
+        fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+            LocalFs.list_dir(path)
+        }
+
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            LocalFs.canonicalize(path)
+        }
+    }
+
+    /// Without `read_link`, which fails as `Unsupported`, a symlink `HEAD`
+    /// leading nowhere is taken whatever its target, and one leading to a
+    /// valid `HEAD` by that text.
+    #[test]
+    fn a_host_without_read_link_takes_a_head_symlink_by_where_it_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        for (folder, target) in [("dangling", "heads/main"), ("to_file", "real_head")] {
+            let folder = base.join(folder);
+            fake_git_dir(&folder, "junk\n");
+            fs::write(folder.join(".git/real_head"), "ref: refs/heads/main\n").unwrap();
+            link_head(&folder, target);
+            let error = NoReadLink.read_link(&folder.join(".git/HEAD")).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(in_git_repository(&folder, &NoReadLink), "{target}");
+            assert!(!in_git_repository(&folder, &LocalFs), "{target}");
+        }
     }
 
     /// The answer that comes with the tree stands while a newer ask, such
@@ -2606,6 +2823,138 @@ mod repository_tests {
             panel.repository_found(newer, true, cx);
             panel.repository_found(older, false, cx);
             assert!(panel.git_repo, "an older answer after a newer one");
+        });
+    }
+
+    /// The first statuses to land, before the column was reserved, reserve
+    /// it and wait a frame, so a name moves with the column and never as
+    /// they land.
+    #[gpui::test]
+    fn the_first_statuses_wait_for_the_column_to_be_drawn(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            fe_gpui::init(cx);
+            crate::init(cx);
+        });
+        cx.update(crate::tests::no_servers);
+        let launch = Launch {
+            root: Some(dir.path().to_owned()),
+            file: None,
+        };
+        let (workbench, cx) = cx.add_window_view(move |window, cx| {
+            let theme = EditorTheme::default_dark(cx);
+            Workbench::new(launch, theme, EditorSettings::default(), window, cx)
+        });
+        cx.run_until_parked();
+        let panel = workbench.read_with(cx, |workbench, _| workbench.panel().clone());
+        panel.update(cx, |panel, cx| {
+            assert!(!panel.git_repo);
+            panel.set_git_statuses([(PathBuf::from("a.txt"), fe_git::ChangeKind::Modified)], cx);
+            assert!(panel.git_repo, "the column is reserved at once");
+            assert!(panel.git_files.is_empty(), "the statuses wait a frame");
+            // Newer statuses replace the held ones.
+            panel.set_git_statuses([(PathBuf::from("b.txt"), fe_git::ChangeKind::Modified)], cx);
+            assert!(panel.git_files.is_empty());
+        });
+        fe_test_support::draw(cx);
+        fe_test_support::draw(cx);
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.git_files.contains_key(Path::new("b.txt")));
+            assert_eq!(panel.git_files.len(), 1);
+        });
+    }
+
+    /// Discovery and statuses both arriving before any render: the column
+    /// is reserved, the statuses wait for the frame that draws it. A
+    /// negative discovery while they are held leaves the column.
+    #[gpui::test]
+    fn discovery_and_statuses_before_a_render_and_a_negative_answer_while_held(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            fe_gpui::init(cx);
+            crate::init(cx);
+        });
+        cx.update(crate::tests::no_servers);
+        let launch = Launch {
+            root: Some(dir.path().to_owned()),
+            file: None,
+        };
+        let (workbench, cx) = cx.add_window_view(move |window, cx| {
+            let theme = EditorTheme::default_dark(cx);
+            Workbench::new(launch, theme, EditorSettings::default(), window, cx)
+        });
+        cx.run_until_parked();
+        let panel = workbench.read_with(cx, |workbench, _| workbench.panel().clone());
+        panel.update(cx, |panel, cx| {
+            assert!(!panel.git_repo);
+            // Discovery says yes, and statuses follow, no render between.
+            let asked = panel.ask_repository();
+            panel.repository_found(asked, true, cx);
+            assert!(panel.git_repo && !panel.column_drawn);
+            panel.set_git_statuses([(PathBuf::from("a.txt"), fe_git::ChangeKind::Modified)], cx);
+            assert!(panel.git_files.is_empty(), "held: no frame drew the column");
+            // A negative answer while they are held.
+            let asked = panel.ask_repository();
+            panel.repository_found(asked, false, cx);
+            assert!(panel.git_repo, "held statuses are evidence of a repository");
+        });
+        fe_test_support::draw(cx);
+        fe_test_support::draw(cx);
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.git_repo && panel.git_files.contains_key(Path::new("a.txt")));
+        });
+    }
+
+    /// A release queued for a reservation that has since ended publishes
+    /// nothing of the statuses held for the next: they wait for their own
+    /// reservation's frame.
+    #[gpui::test]
+    fn a_release_queued_for_an_old_reservation_publishes_nothing_new(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            fe_gpui::init(cx);
+            crate::init(cx);
+        });
+        cx.update(crate::tests::no_servers);
+        let launch = Launch {
+            root: Some(dir.path().to_owned()),
+            file: None,
+        };
+        let (workbench, cx) = cx.add_window_view(move |window, cx| {
+            let theme = EditorTheme::default_dark(cx);
+            Workbench::new(launch, theme, EditorSettings::default(), window, cx)
+        });
+        cx.run_until_parked();
+        let panel = workbench.read_with(cx, |workbench, _| workbench.panel().clone());
+        let modified = |name: &str| (PathBuf::from(name), fe_git::ChangeKind::Modified);
+        panel.update(cx, |panel, cx| {
+            panel.set_git_statuses([modified("a.txt")], cx)
+        });
+        // A frame draws the reservation and queues its release.
+        fe_test_support::draw_frame(cx);
+        panel.update(cx, |panel, cx| {
+            assert_eq!(panel.git_held_queued, Some(panel.reservation));
+            let old = panel.reservation;
+            // The statuses are cleared and discovery removes the column.
+            panel.set_git_statuses([], cx);
+            let asked = panel.ask_repository();
+            panel.repository_found(asked, false, cx);
+            assert!(!panel.git_repo);
+            // New statuses make a new reservation, undrawn.
+            panel.set_git_statuses([modified("b.txt")], cx);
+            assert!(panel.git_repo && !panel.column_drawn);
+            // The old release runs before any frame: nothing is published.
+            panel.show_held_statuses(old, cx);
+            assert!(panel.git_files.is_empty(), "{:?}", panel.git_files);
+            assert!(panel.git_held.is_some());
+        });
+        // Its own frame, then its own release.
+        fe_test_support::draw(cx);
+        fe_test_support::draw(cx);
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.git_files.contains_key(Path::new("b.txt")));
         });
     }
 }

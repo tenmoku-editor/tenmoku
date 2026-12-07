@@ -342,6 +342,14 @@ pub trait FsHost: Send + Sync {
     /// `path` absolute, with its symlinks, `.` and `..` resolved.
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
 
+    /// The target of the symlink at `path`, as the link has it, resolved no
+    /// further; an error if `path` isn't a symlink. A host that has no such
+    /// call fails with `Unsupported`.
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        let _ = path;
+        Err(tree::unsupported())
+    }
+
     // The project tree's operations, and its undo's, as fe-project's
     // `listing` and `fs_ops` make them (their docs have the rules). Every
     // path is absolute under `root` or relative to it, is reached from the
