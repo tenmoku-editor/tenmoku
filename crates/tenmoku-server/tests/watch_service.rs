@@ -17,7 +17,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 use tenmoku_server::{Config, Hosts, serve};
+
+/// How long a real watcher may take to report a file. The stream's `recv`
+/// has no timeout of its own, so a lost event would hang the test.
+const WATCH_WAIT: Duration = Duration::from_secs(30);
 
 /// A client of a server run in this process whose watches are `watch`'s.
 fn connect(watch: Arc<dyn WatchHost>, client: MuxConfig) -> Mux {
@@ -219,12 +224,20 @@ fn a_watch_of_this_host_reports_a_file_made_once_it_is_on() {
 
     let made = root.join("made.txt");
     std::fs::write(&made, "x").unwrap();
-    loop {
-        let got = batch(&mut stream);
-        if got.contains(&wire(&made)) || got.contains(&FsChange::Rescan) {
-            break;
+    let (found_tx, found) = mpsc::channel();
+    let wanted = wire(&made);
+    thread::spawn(move || {
+        loop {
+            let got = batch(&mut stream);
+            if got.contains(&wanted) || got.contains(&FsChange::Rescan) {
+                break;
+            }
         }
-    }
+        let _ = found_tx.send(stream);
+    });
+    let mut stream = found
+        .recv_timeout(WATCH_WAIT)
+        .unwrap_or_else(|e| panic!("no batch named {made:?} in {WATCH_WAIT:?}: {e}"));
     stream.cancel();
     assert_eq!(end(&mut stream), Status::Cancelled);
 }

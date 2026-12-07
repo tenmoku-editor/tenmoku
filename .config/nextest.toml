@@ -109,9 +109,11 @@ retries = 2
 # control can't tell that loss from a watcher failure. One test at a time in
 # this group keeps every flood apart from every delivery wait in a run: the
 # real-FSEvents tests of fe-project, fe-config, kiln-core and kiln-platform,
-# the hosted watch test (fe-project's watch_search_host) and the remote watch
-# tests (fe-remote-client's remote_watch_search), and each test that writes 10k
-# or more files.
+# the hosted watch test (fe-project's watch_search_host), the remote watch
+# tests (fe-remote-client's remote_watch_search), fe-workbench's
+# a_running_terminal_lane_is_reviewed_decided_and_written_again and
+# tenmoku-server's a_watch_of_this_host_reports_a_file_made_once_it_is_on, and
+# each test that writes 10k or more files.
 [test-groups.fsevents]
 max-threads = 1
 
@@ -125,6 +127,10 @@ or (package(fe-project) and binary(=watch_search_host)
 or (package(fe-remote-client) and binary(=remote_watch_search)
   and (test(=a_watch_delivers_host_side_changes_as_fs_change_batches)
   or test(=a_watch_watches_again_on_the_next_connection_with_a_rescan)))
+or (package(fe-workbench)
+  and test(=lane_worktree::lane_terminal_tests::a_running_terminal_lane_is_reviewed_decided_and_written_again))
+or (package(tenmoku-server) and binary(=watch_service)
+  and test(=a_watch_of_this_host_reports_a_file_made_once_it_is_on))
 or (package(fe-config) and test(/^tests::watch::/))
 or (package(kiln-core) and (test(/^tests::watch::/) or test(/^tests::watch_late::/)))
 or (package(kiln-platform) and test(=the_watcher_reloads_settings_saved_on_disk))
