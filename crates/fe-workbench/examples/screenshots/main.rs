@@ -35,8 +35,8 @@
 //! scenes before them have no settings and stay on the line icons.
 //!
 //! Last, the project tree's file and folder icons, dark and light
-//! (`icons_scene`), then a file per language glyph and family the grammars
-//! added (`language_icons_scene`).
+//! (`icons_scene`), then a file per language glyph the grammars added, and in
+//! a scene of its own a file per family (`language_icons_scene`).
 //!
 //! Then the workbench in Kohiki, the warm-paper light theme, chosen by
 //! `[theme] light` (`kohiki_scene`): the tree, and a Rust file with its

@@ -4,19 +4,20 @@
 //! Fortnite, the Ada, D, Lean, Typst and Wolfram monograms, Objective-C's
 //! apple, Fortran, GDScript, Nim, COBOL, Fluent, Rego, HTTP and Pascal) and
 //! one for each family (Template, Lisp, Shader/GPU, Hardware, Low-level,
-//! BASIC and Diagram).
+//! BASIC and Diagram). The marks and the families are a scene each, so each
+//! tree fits the 1x CI runner's screen.
 
 use gpui::{Pixels, Size, VisualTestAppContext, px, size};
 use kiln_platform::screenshots::Result;
 
 use crate::scenes::check_tree;
 
-/// Tall enough for all of the tree's rows; the rest of the window is empty.
-const SIZE: Size<Pixels> = size(px(480.), px(900.));
+/// Tall enough for all of either tree's rows. No taller: macOS shrinks a window
+/// that doesn't fit the screen, and the CI runner's is short.
+const SIZE: Size<Pixels> = size(px(480.), px(640.));
 
-/// The tree's files, one row each.
-const FILES: &[&str] = &[
-    // The new marks.
+/// The new marks' files, one row each.
+const MARKS: &[&str] = &[
     "app.component.html",
     "schema.graphql",
     "schema.prisma",
@@ -36,7 +37,10 @@ const FILES: &[&str] = &[
     "policy.rego",
     "api.http",
     "unit.pas",
-    // The families.
+];
+
+/// The families' files, one row each.
+const FAMILIES: &[&str] = &[
     "page.jinja",
     "core.clj",
     "shade.wgsl",
@@ -49,5 +53,7 @@ const FILES: &[&str] = &[
 /// Renders each scene and compares it with its golden, or rewrites the golden.
 /// Returns whether they all matched.
 pub(crate) fn check(cx: &mut VisualTestAppContext) -> Result<bool> {
-    check_tree(cx, "language_icons", SIZE, FILES, "schema.graphql")
+    let marks = check_tree(cx, "language_icons", SIZE, MARKS, "schema.graphql")?;
+    let families = check_tree(cx, "language_icons_families", SIZE, FAMILIES, "page.jinja")?;
+    Ok(marks && families)
 }
