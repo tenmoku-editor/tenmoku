@@ -180,8 +180,9 @@ whichever lands second rebases. No dependency is needed in either direction.
 ## Implementation notes
 
 - release.yml: `linux` matrix (x86_64 on ubuntu-24.04, arm64 on ubuntu-24.04-arm), modelled on
-  the existing `windows` matrix (name, `fail-fast: false`, per-arch rust-cache key, a `machine`
-  per leg for the ELF check as windows has for the PE check). The glibc floor moved from a job
+  the existing `windows` matrix (name, `fail-fast: false`, a `machine` per leg for the ELF
+  check as windows has for the PE check). Rebased onto T2312's hardening: both legs enter the
+  `release` environment when the run signs, restore no build cache, and use the pinned actions. The glibc floor moved from a job
   output to a one-day `linux-glibc-<arch>` artifact per leg; publish downloads them into
   `linux-glibc/` (outside `dist/`, so never attached) and refuses a missing or empty one. The
   signer upload is `if: matrix.arch == 'x86_64'`, same artifact name. The tar.gz smoke step now

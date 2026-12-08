@@ -34,6 +34,10 @@ oldest glibc as a one-day `linux-glibc-<arch>` artifact (not `Tenmoku-*`, so nev
 publish reads both into the release body's Downloads paragraph, refusing to publish without
 either.
 
+**T2312's hardening applies to both legs:** each enters the `release` environment only when
+the run signs (a tag push or a default-branch dispatch), restores no build cache, and uses the
+actions pinned to commits, as every other build job does.
+
 **The feed signer** for tenmoku-server-sums (on `ubuntu-24.04`) is uploaded by the x86_64 leg
 only, under its old name `sign_update_feed-linux-x86_64`.
 
