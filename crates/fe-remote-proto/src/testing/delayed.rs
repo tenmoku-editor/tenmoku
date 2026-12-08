@@ -4,7 +4,7 @@
 //! connection (D § 7). Ported from `tools/remote-spike/src/transport.rs`.
 
 use crate::Link;
-use std::io::{self, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::net::Shutdown;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
@@ -53,7 +53,13 @@ pub fn delayed(link: Link, latency: Latency) -> Link {
     if latency.one_way.is_zero() && latency.bytes_per_sec.is_none() {
         return link;
     }
-    wrap(link, latency, None, None)
+    let (reader, mut writer, to_wire) = wrap(link.reader, latency, None, None);
+    writer.pump = Some(pump(link.writer, to_wire, writer.ends.clone()));
+    Link {
+        reader: Box::new(reader),
+        writer: Box::new(writer),
+        child: link.child,
+    }
 }
 
 /// A connected pair of links, `(ours, theirs)`, whose first end is
@@ -63,22 +69,23 @@ pub fn delayed(link: Link, latency: Latency) -> Link {
 /// The link drops at one moment, `T`: when the last of those bytes
 /// arrives (at the capped rate, if any, and the latency). Until `T` both
 /// directions carry traffic as usual, and bytes either way that arrive by
-/// `T` are delivered. Anything that would arrive later is lost on the wire,
-/// as are the bytes past `cut.at` that way. At `T` the connection
-/// underneath closes both ways: each end reads the end of the link, the one
-/// that was mid-frame with that frame cut short, and each end's writes
-/// fail. Underneath is a socket pair, so the cut reaches the OS: a peer
-/// blocked writing or reading wakes, and so does this end's relay, even if
-/// it is blocked writing to a peer that has stopped reading.
+/// `T` are delivered, including, under a bandwidth cap, the front of a
+/// buffer still arriving then. Anything that would arrive later is lost on
+/// the wire, as are the bytes past `cut.at` that way. At `T` the link closes both
+/// ways: each end reads the end of it, the one that was mid-frame with that
+/// frame cut short, and each end's writes fail.
+///
+/// What this end writes goes to the peer's reader through memory, stamped
+/// with its arrival, so what the peer reads depends only on `T`: not on
+/// when it reads, nor on any thread or socket buffer in between. What the
+/// peer writes crosses a socket pair, so the cut reaches the OS: closed at
+/// `T`, it wakes a peer blocked writing, and this end's relay.
 pub fn cut(latency: Latency, cut: Cut) -> io::Result<(Link, Link)> {
     let (ours, theirs) = socket::pair()?;
-    // The pump writes in short attempts, so a full socket can't keep it
-    // from the cut.
-    ours.set_write_timeout(Some(PATIENCE))?;
-    let closer = ours.try_clone()?;
-    let ours = Link::new(ours.try_clone()?, ours);
-    let theirs = Link::new(theirs.try_clone()?, theirs);
-    Ok((wrap(ours, latency, Some(cut), Some(closer)), theirs))
+    let closer = Arc::new(ours.try_clone()?);
+    let (reader, writer, to_peer) = wrap(Box::new(ours), latency, Some(cut), Some(closer));
+    let peers = DelayedReader::of(to_peer, writer.ends.clone());
+    Ok((Link::new(reader, writer), Link::new(peers, theirs)))
 }
 
 /// The connection under a [`cut`] link. A Unix-domain pair where there is
@@ -117,11 +124,14 @@ mod socket {
     }
 }
 
-/// How long one write to a [`cut`] link's socket waits before the pump
-/// looks again whether the cut has come.
-const PATIENCE: Duration = Duration::from_millis(5);
-
-fn wrap(link: Link, latency: Latency, cut: Option<Cut>, closer: Option<socket::Socket>) -> Link {
+/// Both halves of a wrapped end reading `inner`, and what the writer sends,
+/// for whoever carries it on.
+fn wrap(
+    inner: Box<dyn Read + Send>,
+    latency: Latency,
+    cut: Option<Cut>,
+    closer: Option<Arc<socket::Socket>>,
+) -> (DelayedReader, DelayedWriter, mpsc::Receiver<Msg>) {
     let wire = Wire {
         latency,
         busy_until: None,
@@ -131,30 +141,22 @@ fn wrap(link: Link, latency: Latency, cut: Option<Cut>, closer: Option<socket::S
     let (to_writer, writer_rx) = mpsc::channel::<Msg>();
     let ends = Ends {
         cut_at: Arc::new(Mutex::new(None)),
-        closer: Arc::new(Mutex::new(closer)),
+        closer,
         to_reader,
         to_writer,
     };
     if cut.is_some_and(|c| c.at == 0) {
         ends.sever(Instant::now());
     }
-    Link {
-        reader: Box::new(DelayedReader::new(
-            link.reader,
-            wire,
-            limit(Direction::In),
-            reader_rx,
-            ends.clone(),
-        )),
-        writer: Box::new(DelayedWriter::new(
-            link.writer,
-            wire,
-            limit(Direction::Out),
-            writer_rx,
-            ends,
-        )),
-        child: link.child,
-    }
+    let reader = DelayedReader::new(inner, wire, limit(Direction::In), reader_rx, ends.clone());
+    let writer = DelayedWriter {
+        tx: Some(ends.to_writer.clone()),
+        pump: None,
+        wire,
+        limit: limit(Direction::Out),
+        ends,
+    };
+    (reader, writer, writer_rx)
 }
 
 /// When bytes put on the wire now arrive: once the bytes queued ahead have
@@ -166,22 +168,53 @@ struct Wire {
 }
 
 impl Wire {
-    fn arrival(&mut self, len: usize) -> Instant {
+    fn arrival(&mut self, len: usize) -> Arrival {
         let now = Instant::now();
         let Some(rate) = self.latency.bytes_per_sec else {
-            return now + self.latency.one_way;
+            let at = now + self.latency.one_way;
+            return Arrival {
+                from: at,
+                to: at,
+                rate: None,
+            };
         };
         let start = self.busy_until.map_or(now, |b| b.max(now));
         let sent = start + Duration::from_secs_f64(len as f64 / rate);
         self.busy_until = Some(sent);
-        sent + self.latency.one_way
+        Arrival {
+            from: start + self.latency.one_way,
+            to: sent + self.latency.one_way,
+            rate: Some(rate),
+        }
+    }
+}
+
+/// When a buffer arrives: byte by byte at `rate` from `from` to `to`, or,
+/// with no cap, all at once.
+#[derive(Clone, Copy)]
+struct Arrival {
+    from: Instant,
+    to: Instant,
+    rate: Option<f64>,
+}
+
+impl Arrival {
+    /// How many of its `len` bytes have arrived by `t`.
+    fn by(&self, t: Instant, len: usize) -> usize {
+        if t >= self.to {
+            return len;
+        }
+        self.rate.map_or(0, |rate| {
+            let for_ = t.saturating_duration_since(self.from);
+            len.min((for_.as_secs_f64() * rate) as usize)
+        })
     }
 }
 
 /// What crosses a relay's channel.
 enum Msg {
     /// Bytes, and when they arrive.
-    Bytes(Instant, Vec<u8>),
+    Bytes(Arrival, Vec<u8>),
     /// A cut was scheduled: look at when.
     Cut,
     /// Nothing more comes this way: the writer was dropped, or the peer
@@ -196,8 +229,8 @@ struct Ends {
     /// When the link drops, once a cut is scheduled: nothing arriving after
     /// it is delivered either way.
     cut_at: Arc<Mutex<Option<Instant>>>,
-    /// The connection under a [`cut`] link, closed by the writer's pump.
-    closer: Arc<Mutex<Option<socket::Socket>>>,
+    /// The socket under a [`cut`] link, closed at the cut.
+    closer: Option<Arc<socket::Socket>>,
     to_reader: mpsc::Sender<Msg>,
     to_writer: mpsc::Sender<Msg>,
 }
@@ -205,9 +238,18 @@ struct Ends {
 impl Ends {
     /// Schedules the link to drop at `at` (or keeps an earlier time).
     fn sever(&self, at: Instant) {
-        {
+        let first = {
             let mut cut_at = self.cut_at.lock().unwrap_or_else(PoisonError::into_inner);
+            let first = cut_at.is_none();
             *cut_at = Some(cut_at.map_or(at, |t| t.min(at)));
+            first
+        };
+        if let Some(socket) = self.closer.clone().filter(|_| first) {
+            // A thread of its own: the close waits on nothing else.
+            thread::spawn(move || {
+                spin_until(at);
+                let _ = socket.shutdown(Shutdown::Both);
+            });
         }
         let _ = self.to_reader.send(Msg::Cut);
         let _ = self.to_writer.send(Msg::Cut);
@@ -222,15 +264,15 @@ impl Ends {
         self.cut_at().is_some_and(|t| Instant::now() >= t)
     }
 
-    /// Waits for bytes arriving at `at`: true when they arrive, false if
-    /// the link drops first and they are lost.
-    fn arrives(&self, at: Instant) -> bool {
+    /// Waits for `len` bytes on the wire: how many of them arrive, all of
+    /// them unless the link drops first and the rest are lost. Losing even
+    /// all of them is known only at the cut: the link is open until then.
+    fn arrives(&self, arrival: Arrival, len: usize) -> usize {
         loop {
-            if self.cut_at().is_some_and(|t| at > t) {
-                return false;
-            }
-            if Instant::now() >= at {
-                return true;
+            let cut_at = self.cut_at().filter(|&t| t < arrival.to);
+            let n = cut_at.map_or(len, |t| arrival.by(t, len));
+            if Instant::now() >= cut_at.unwrap_or(arrival.to) {
+                return n;
             }
             thread::yield_now();
         }
@@ -254,19 +296,6 @@ impl Ends {
             }
         }
     }
-
-    /// Shuts the connection under a cut link: both ways at a cut, which
-    /// wakes a relay blocked reading it and lets it close, or only this
-    /// end's writing when the writer is dropped.
-    fn close(&self, how: Shutdown) {
-        let mut closer = self.closer.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(stream) = closer.as_ref() {
-            let _ = stream.shutdown(how);
-        }
-        if how == Shutdown::Both {
-            closer.take();
-        }
-    }
 }
 
 /// Waits until `t` by yielding, not sleeping: on the Mac the spike was
@@ -279,31 +308,6 @@ fn spin_until(t: Instant) {
     }
 }
 
-/// Writes all of `bytes` to `inner`, retrying a write that timed out
-/// ([`PATIENCE`]) until the link drops.
-fn write_until_dropped(inner: &mut dyn Write, mut bytes: &[u8], ends: &Ends) -> io::Result<()> {
-    while !bytes.is_empty() {
-        match inner.write(bytes) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => bytes = &bytes[n..],
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) =>
-            {
-                if ends.dropped() {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    inner.flush()
-}
-
 struct DelayedWriter {
     tx: Option<mpsc::Sender<Msg>>,
     pump: Option<thread::JoinHandle<()>>,
@@ -313,45 +317,26 @@ struct DelayedWriter {
     ends: Ends,
 }
 
-impl DelayedWriter {
-    /// Writes what `rx` carries to `inner` as it arrives, until the link
-    /// drops; then closes the connection under a cut link both ways. When
-    /// the writer is dropped it closes only `inner`, so the peer reads the
-    /// end of the link.
-    fn new(
-        mut inner: Box<dyn Write + Send>,
-        wire: Wire,
-        limit: Option<u64>,
-        rx: mpsc::Receiver<Msg>,
-        ends: Ends,
-    ) -> DelayedWriter {
-        let tx = ends.to_writer.clone();
-        let pumping = ends.clone();
-        let pump = thread::spawn(move || {
-            while let Some(Msg::Bytes(at, bytes)) = pumping.next(&rx) {
-                if !pumping.arrives(at)
-                    || write_until_dropped(&mut inner, &bytes, &pumping).is_err()
-                {
-                    break;
-                }
+/// Writes what `rx` carries to `inner` as it arrives, for a [`delayed`]
+/// link; once the writer is dropped it closes `inner`, so the peer reads
+/// the end of the link.
+fn pump(
+    mut inner: Box<dyn Write + Send>,
+    rx: mpsc::Receiver<Msg>,
+    ends: Ends,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        while let Some(Msg::Bytes(arrival, bytes)) = ends.next(&rx) {
+            ends.arrives(arrival, bytes.len());
+            if inner
+                .write_all(&bytes)
+                .and_then(|()| inner.flush())
+                .is_err()
+            {
+                break;
             }
-            drop(inner);
-            match pumping.cut_at() {
-                Some(at) => {
-                    spin_until(at);
-                    pumping.close(Shutdown::Both);
-                }
-                None => pumping.close(Shutdown::Write),
-            }
-        });
-        DelayedWriter {
-            tx: Some(tx),
-            pump: Some(pump),
-            wire,
-            limit,
-            ends,
         }
-    }
+    })
 }
 
 impl Write for DelayedWriter {
@@ -369,13 +354,13 @@ impl Write for DelayedWriter {
         }
         let tx = self.tx.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
         // Stamped by what goes alone: bytes past the cut take no time.
-        let at = self.wire.arrival(go);
-        tx.send(Msg::Bytes(at, buf[..go].to_vec()))
+        let arrival = self.wire.arrival(go);
+        tx.send(Msg::Bytes(arrival, buf[..go].to_vec()))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         if let Some(left) = self.limit.as_mut() {
             *left -= go as u64;
             if *left == 0 {
-                self.ends.sever(at);
+                self.ends.sever(arrival.to);
             }
         }
         Ok(buf.len())
@@ -388,9 +373,9 @@ impl Write for DelayedWriter {
 
 impl Drop for DelayedWriter {
     fn drop(&mut self) {
-        // Closing the channel lets the pump deliver what's in flight and
-        // then close the pipe. The cut's own sender would keep it open, so
-        // the pump is told to finish.
+        // Whoever carries the bytes on delivers what's in flight and then
+        // ends. The cut's own sender would keep the channel open, so it's
+        // told.
         self.tx.take();
         let _ = self.ends.to_writer.send(Msg::Closed);
         if let Some(p) = self.pump.take() {
@@ -402,8 +387,7 @@ impl Drop for DelayedWriter {
 struct DelayedReader {
     rx: mpsc::Receiver<Msg>,
     ends: Ends,
-    pending: Vec<u8>,
-    at: usize,
+    pending: Cursor<Vec<u8>>,
     /// The link was cut: every read is the end.
     ended: bool,
 }
@@ -448,16 +432,20 @@ impl DelayedReader {
                     return;
                 }
                 if cut {
-                    relaying.sever(arrival);
+                    relaying.sever(arrival.to);
                     return;
                 }
             }
         });
+        DelayedReader::of(rx, ends)
+    }
+
+    /// Reads what `rx` carries, as it arrives.
+    fn of(rx: mpsc::Receiver<Msg>, ends: Ends) -> DelayedReader {
         DelayedReader {
             rx,
             ends,
-            pending: Vec::new(),
-            at: 0,
+            pending: Cursor::default(),
             ended: false,
         }
     }
@@ -465,26 +453,51 @@ impl DelayedReader {
 
 impl Read for DelayedReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.at == self.pending.len() {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pending.position() == self.pending.get_ref().len() as u64 {
             if self.ended {
                 return Ok(0);
             }
             match self.ends.next(&self.rx) {
-                Some(Msg::Bytes(at, bytes)) if self.ends.arrives(at) => {
-                    self.pending = bytes;
-                    self.at = 0;
+                Some(Msg::Bytes(arrival, mut bytes)) => {
+                    // What's still on the wire when the link drops is
+                    // lost.
+                    let n = self.ends.arrives(arrival, bytes.len());
+                    self.ended = n < bytes.len();
+                    bytes.truncate(n);
+                    self.pending = Cursor::new(bytes);
                 }
-                // The end, or bytes still on the wire when the link
-                // dropped: lost.
-                _ => {
-                    self.ended = true;
-                    return Ok(0);
-                }
+                _ => self.ended = true,
             }
         }
-        let n = out.len().min(self.pending.len() - self.at);
-        out[..n].copy_from_slice(&self.pending[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
+        self.pending.read(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_buffer_arrives_byte_by_byte_at_its_rate() {
+        let from = Instant::now();
+        let ms = Duration::from_millis;
+        let arrival = Arrival {
+            from,
+            to: from + ms(1000),
+            rate: Some(1000.0),
+        };
+        for (t, n) in [(0, 0), (1, 1), (500, 500), (999, 999), (1000, 1000)] {
+            assert_eq!(arrival.by(from + ms(t), 1000), n, "at {t} ms");
+        }
+        let whole = Arrival {
+            from: from + ms(10),
+            to: from + ms(10),
+            rate: None,
+        };
+        assert_eq!(whole.by(from + ms(9), 8), 0);
+        assert_eq!(whole.by(from + ms(10), 8), 8);
     }
 }

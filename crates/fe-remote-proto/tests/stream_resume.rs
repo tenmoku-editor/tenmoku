@@ -1179,11 +1179,15 @@ fn an_outward_cut_still_carries_what_arrives_before_it_inward() {
         at: n as u64,
     };
     let (mut ours, mut theirs) = testing::cut(slow(), cut).unwrap();
+    let start = Instant::now();
     ours.writer.write_all(&pattern(n)).unwrap();
     thread::sleep(Duration::from_millis(100));
     theirs.writer.write_all(b"early").unwrap();
     assert_eq!(read_until_closed(&mut ours.reader), b"early");
+    // Their end is read only now, after the cut.
     assert_eq!(read_until_closed(&mut theirs.reader), pattern(n));
+    // 100 kB through the shaper, then the latency.
+    assert!(start.elapsed() >= Duration::from_millis(1050));
 }
 
 #[test]
@@ -1194,8 +1198,7 @@ fn an_inward_cut_ends_the_link_though_the_peer_stopped_reading() {
         at: 10,
     };
     let (mut ours, mut theirs) = testing::cut(Latency::one_way(Duration::ZERO), cut).unwrap();
-    // More than the socket holds, which the peer never reads: the relay
-    // blocks writing it.
+    // More than the socket holds, which the peer never reads.
     ours.writer.write_all(&pattern(8 << 20)).unwrap();
     thread::sleep(Duration::from_millis(100));
     theirs.writer.write_all(&[9; 10]).unwrap();
