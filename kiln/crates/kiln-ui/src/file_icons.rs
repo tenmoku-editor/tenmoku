@@ -268,6 +268,8 @@ icons! {
         Landmark => "landmark",
         Languages => "languages",
         ShieldCheck => "shield-check",
+        // Restricted Mode: an untrusted folder's title bar and status pill.
+        ShieldAlert => "shield-alert",
         Globe => "globe",
         Calculator => "calculator",
     }

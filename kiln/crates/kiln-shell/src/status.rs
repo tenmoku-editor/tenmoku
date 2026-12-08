@@ -32,8 +32,8 @@ use kiln_command::Invocation;
 use kiln_l10n::verbatim;
 use kiln_platform::{command_actions::dispatch_invocation, keys};
 use kiln_ui::{
-    ActiveTheme as _, Icon, Role, StatusBarFrame, StatusEntry, StatusFill, StatusTone, node,
-    ui_theme,
+    ActiveTheme as _, Icon, Role, States, StatusBarFrame, StatusEntry, StatusFill, StatusTone,
+    node_with, ui_theme,
 };
 
 use crate::{ItemHandle, ItemId};
@@ -73,6 +73,9 @@ pub struct StatusItem {
     /// for an item that is only an icon, or whose text says less than its
     /// state ([`StatusItem::name`]).
     pub name: Option<SharedString>,
+    /// What a screen reader says after its name and role: the state the
+    /// item stands for, in words ([`StatusItem::description`]).
+    pub description: Option<SharedString>,
 }
 
 impl StatusItem {
@@ -97,6 +100,7 @@ impl StatusItem {
             tooltip: None,
             dot: false,
             name: None,
+            description: None,
         }
     }
 
@@ -139,6 +143,13 @@ impl StatusItem {
     /// Names the item `name` for a screen reader.
     pub fn name(mut self, name: impl Into<SharedString>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Describes the item as `description` for a screen reader, after its
+    /// name (its text, if it has no [`name`](Self::name)).
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
         self
     }
 }
@@ -223,6 +234,7 @@ fn frame<E: IntoElement>(
 /// those of `status-icon:{id}`, and its dot's, if it has one, those of
 /// `status-dot:{id}`.
 pub fn status_entry(item: StatusItem, cx: &App) -> impl IntoElement + use<> {
+    let text = item.text.clone();
     let mut entry = StatusEntry::new(item.id.clone(), item.text, &ui_theme(cx)).tone(item.tone);
     if let Some(icon) = item.icon {
         entry = entry.icon(icon);
@@ -245,6 +257,8 @@ pub fn status_entry(item: StatusItem, cx: &App) -> impl IntoElement + use<> {
         entry,
         dot: item.dot,
         name: item.name,
+        description: item.description,
+        text,
         button,
     }
 }
@@ -331,20 +345,23 @@ const DOT_LEFT: f32 = 17.;
 const DOT_TOP: f32 = 4.;
 const DOT_SIZE: f32 = 6.;
 
-/// An entry with its dot and accessible name, if it has either: in a
-/// wrapper then, the entry as it is otherwise.
+/// An entry with its dot, accessible name and description, if it has
+/// any: in a wrapper then, the entry as it is otherwise.
 #[derive(IntoElement)]
 struct Marked {
     id: SharedString,
     entry: StatusEntry,
     dot: bool,
     name: Option<SharedString>,
+    description: Option<SharedString>,
+    /// The label a described item without a name has: its text.
+    text: SharedString,
     button: bool,
 }
 
 impl RenderOnce for Marked {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        if !self.dot && self.name.is_none() {
+        if !self.dot && self.name.is_none() && self.description.is_none() {
             return self.entry.into_any_element();
         }
         let id = self.id;
@@ -372,16 +389,19 @@ impl RenderOnce for Marked {
                         .bg(accent),
                 )
             });
-        match self.name {
-            Some(name) => {
-                let role = match self.button {
-                    true => Role::Button,
-                    false => Role::Label,
-                };
-                node(wrapper, window, cx, role, name).into_any_element()
-            }
-            None => wrapper.into_any_element(),
+        if self.name.is_none() && self.description.is_none() {
+            return wrapper.into_any_element();
         }
+        let role = match self.button {
+            true => Role::Button,
+            false => Role::Label,
+        };
+        let label = self.name.unwrap_or(self.text);
+        let states = States {
+            description: self.description,
+            ..States::default()
+        };
+        node_with(wrapper, window, cx, role, label, states).into_any_element()
     }
 }
 

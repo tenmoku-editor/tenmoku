@@ -33,9 +33,9 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -115,9 +115,62 @@ struct TrustState {
     writes: Arc<Mutex<Writes>>,
     /// The running writer, which quitting waits for.
     writer: Rc<RefCell<Option<Task<()>>>>,
+    /// Each host's restricted mode, swept as each decision is made: GPUI
+    /// tells observers once per update however many decisions it held, so
+    /// a flip and its undoing in one update would be seen as neither.
+    restrictions: Rc<RefCell<Vec<Weak<RefCell<Restriction>>>>>,
 }
 
 impl Global for TrustState {}
+
+impl TrustState {
+    /// Whether a host whose resolved root is `root` is restricted under
+    /// these decisions: see [`RootTrust::restricted`].
+    fn restricts(&self, root: Option<&LocationKey>) -> bool {
+        self.path.is_some()
+            && root.is_some_and(|root| self.store.trust_of_location(root) != Trust::Trusted)
+    }
+
+    /// Records each host's flip under the decisions as they are now, and
+    /// forgets the hosts gone.
+    fn sweep(&self) {
+        self.restrictions.borrow_mut().retain(|restriction| {
+            let Some(restriction) = restriction.upgrade() else {
+                return false;
+            };
+            restriction.borrow_mut().track(self);
+            true
+        });
+    }
+}
+
+/// A host's restricted mode as its decisions were made, and the flips not
+/// yet told to it ([`TrustHost::restricted_changed`]).
+#[derive(Default)]
+struct Restriction {
+    /// Its resolved root.
+    root: Option<LocationKey>,
+    /// Whether it was last restricted.
+    restricted: bool,
+    /// Each flip since it was last told, in order.
+    flips: VecDeque<bool>,
+    /// Its flips are being told: one a hook's call causes waits behind
+    /// those still to tell.
+    telling: bool,
+    /// It's in [`TrustState::restrictions`].
+    registered: bool,
+}
+
+impl Restriction {
+    /// Records a flip, if `state` flips it.
+    fn track(&mut self, state: &TrustState) {
+        let restricted = state.restricts(self.root.as_ref());
+        if restricted != self.restricted {
+            self.restricted = restricted;
+            self.flips.push_back(restricted);
+        }
+    }
+}
 
 /// The decisions still to write to the trust file, by one writer at a
 /// time. Each write applies them to the file as it is then, so the
@@ -165,9 +218,12 @@ fn write(path: &Path, decisions: &BTreeMap<LocationKey, (bool, u64)>) {
 /// called, decisions last the session, nothing is asked, and every folder
 /// is untrusted.
 pub fn set_trust_file(cx: &mut App, path: PathBuf) {
-    let (writes, writer) = cx
+    let (writes, writer, restrictions) = cx
         .try_global::<TrustState>()
-        .map(|state| (state.writes.clone(), state.writer.clone()))
+        .map(|state| {
+            let restrictions = state.restrictions.clone();
+            (state.writes.clone(), state.writer.clone(), restrictions)
+        })
         .unwrap_or_default();
     {
         // Decisions not written yet were for the old file.
@@ -180,7 +236,9 @@ pub fn set_trust_file(cx: &mut App, path: PathBuf) {
         path: Some(path),
         writes,
         writer,
+        restrictions,
     });
+    cx.global::<TrustState>().sweep();
 }
 
 /// Holds the session's decisions unless [`set_trust_file`] came first,
@@ -216,6 +274,7 @@ pub fn decide_location(folder: &LocationKey, trusted: bool, cx: &mut App) {
     }
     let state = cx.global_mut::<TrustState>();
     state.store.decide_location(folder, trusted);
+    state.sweep();
     if state.path.is_none() {
         return;
     }
@@ -365,6 +424,23 @@ pub trait TrustHost: EventEmitter<TrustChanged> + Sized + 'static {
     fn root_unresolved(&mut self, failures: u32, window: &mut Window, cx: &mut Context<Self>) {
         let _ = (failures, window, cx);
     }
+
+    /// [`RootTrust::restricted`] flipped to `restricted`: as the root
+    /// resolves, as a decision is made for it in this window or another,
+    /// as the trust file is set, or as a new root comes. Called once per
+    /// flip, so never as a trusted root resolves. Nothing by default.
+    ///
+    /// Each flip is told, in order, even one undone within the same update
+    /// (a folder trusted and untrusted again at once), once the decisions'
+    /// observers run; [`RootTrust::restricted`] already says what's so.
+    fn restricted_changed(
+        &mut self,
+        restricted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = (restricted, window, cx);
+    }
 }
 
 /// A host's root folder, as trust sees it.
@@ -395,6 +471,8 @@ pub struct RootTrust {
     retrying: Option<Subscription>,
     /// The root's resolutions that failed.
     failures: u32,
+    /// Its restricted mode, followed decision by decision.
+    restriction: Rc<RefCell<Restriction>>,
     _observer: Option<Subscription>,
 }
 
@@ -413,6 +491,7 @@ impl RootTrust {
             reported: None,
             retrying: None,
             failures: 0,
+            restriction: Rc::default(),
             _observer: None,
         }
     }
@@ -424,11 +503,37 @@ impl RootTrust {
         self.trusted
     }
 
+    /// Whether the host is in restricted mode: its root is resolved, a
+    /// trust file is set ([`set_trust_file`]), and the root isn't
+    /// `Trusted`, being undecided or `Untrusted` by its own decision or its
+    /// nearest decided ancestor's. False with no root and before the root
+    /// resolves, so a trusted folder never shows as restricted, and false
+    /// without a trust file, where nothing is ever asked.
+    /// [`TrustHost::restricted_changed`] is told each time it flips.
+    pub fn restricted(&self, cx: &App) -> bool {
+        let root = self.folder();
+        cx.try_global::<TrustState>()
+            .is_some_and(|state| state.restricts(root))
+    }
+
+    /// The root's location, once resolved (a local one's canonical path).
+    pub fn folder(&self) -> Option<&LocationKey> {
+        self.resolved.as_ref().map(|(folder, _)| folder)
+    }
+
+    /// Whether the prompt asking whether to trust a folder shows, the one
+    /// asked the first time a folder is opened as one. The folder it asks
+    /// about may no longer be the root.
+    pub fn asking(&self) -> bool {
+        self.asking.is_some()
+    }
+
     /// Has `host` follow the decisions, wherever they're made; call once,
     /// as it's made.
     pub fn follow<H: TrustHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
         let observer = cx.observe_global_in::<TrustState>(window, |host, window, cx| {
             Self::changed(host, cx);
+            Self::flip(host, window, cx);
             Self::settle(host, window, cx);
             Self::ask(host, window, cx);
         });
@@ -474,6 +579,7 @@ impl RootTrust {
         trust.failures = 0;
         trust.rooted = root.is_some();
         Self::changed(host, cx);
+        Self::flip(host, window, cx);
         if let Some(root) = root {
             Self::attempt(host, root, as_folder, canonical, window, cx);
         }
@@ -531,6 +637,7 @@ impl RootTrust {
                     decide_location(&resolved, trusted, cx);
                 }
                 Self::changed(host, cx);
+                Self::flip(host, window, cx);
                 Self::settle(host, window, cx);
                 Self::ask(host, window, cx);
             })
@@ -579,6 +686,46 @@ impl RootTrust {
         host.root_decided(decided, window, cx);
     }
 
+    /// Tells `host` each flip of [`restricted`](Self::restricted) since it
+    /// was last told ([`TrustHost::restricted_changed`]): those the
+    /// decisions made meanwhile recorded, in order, then its root's own.
+    /// One the hook's call causes (a new root, say) is told after those
+    /// still to tell, by the call already telling them.
+    fn flip<H: TrustHost>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
+        let trust = host.root_trust();
+        let root = trust.folder().cloned();
+        let restriction = trust.restriction.clone();
+        {
+            let mut tracked = restriction.borrow_mut();
+            tracked.root = root;
+            if let Some(state) = cx.try_global::<TrustState>() {
+                if !tracked.registered {
+                    tracked.registered = true;
+                    let weak = Rc::downgrade(&restriction);
+                    state.restrictions.borrow_mut().push(weak);
+                }
+                tracked.track(state);
+            }
+            if tracked.telling || tracked.flips.is_empty() {
+                return;
+            }
+            tracked.telling = true;
+        }
+        cx.notify();
+        loop {
+            let next = {
+                let mut tracked = restriction.borrow_mut();
+                let next = tracked.flips.pop_front();
+                tracked.telling = next.is_some();
+                next
+            };
+            let Some(restricted) = next else {
+                return;
+            };
+            host.restricted_changed(restricted, window, cx);
+        }
+    }
+
     /// Emits [`TrustChanged`] if the root's trust changed.
     fn changed<H: TrustHost>(host: &mut H, cx: &mut Context<H>) {
         let trust = host.root_trust();
@@ -618,10 +765,12 @@ impl RootTrust {
         ];
         let answer = window.prompt(PromptLevel::Warning, &question, Some(&detail), &buttons, cx);
         trust.asking = Some(folder.clone());
+        cx.notify();
         cx.spawn_in(window, async move |host, cx| {
             let answer = answer.await;
             host.update_in(cx, |host, window, cx| {
                 host.root_trust().asking = None;
+                cx.notify();
                 // Gone without an answer (the window closed): nothing
                 // is decided. Nor is a folder given a decision of its
                 // own meanwhile (in another window, say): that one
@@ -635,6 +784,7 @@ impl RootTrust {
                     decide_location(&folder, button == 0, cx);
                 }
                 Self::changed(host, cx);
+                Self::flip(host, window, cx);
                 Self::ask(host, window, cx);
             })
             .ok();

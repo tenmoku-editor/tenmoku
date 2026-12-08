@@ -80,7 +80,7 @@ pub use picker::{FilteredRows, Picker, PickerDelegate};
 pub use root::Root;
 pub use shell::Shell;
 pub use status::{StatusItem, StatusItems, StatusSide};
-pub use title_bar::{TitleBar, TitleBarItems, TitleBarSlot};
+pub use title_bar::{TitleBar, TitleBarGround, TitleBarGroundFn, TitleBarItems, TitleBarSlot};
 pub use view_container::{ViewContainer, ViewSpec};
 pub use view_stack::{StackedView, ViewId, ViewStack};
 pub use workspace::{Workspace, WorkspaceEvent};

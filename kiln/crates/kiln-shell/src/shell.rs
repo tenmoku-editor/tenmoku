@@ -18,8 +18,8 @@ use kiln_platform::{Capabilities, focus};
 use kiln_ui::{ROW_HEIGHT, Role, ui_theme};
 
 use crate::{
-    Closing, DockPosition, MenuBarView, ModalId, ModalLayer, ModalView, TitleBar, TitleBarItems,
-    close, command_palette, dock,
+    Closing, DockPosition, MenuBarView, ModalId, ModalLayer, ModalView, TitleBar, TitleBarGroundFn,
+    TitleBarItems, close, command_palette, dock,
     menu_bar::Open,
     pane_group::{MIN_PANE_HEIGHT, MIN_PANE_WIDTH},
     window_frame::{self, TopRow},
@@ -59,6 +59,7 @@ pub struct Shell {
     text_size: Option<Pixels>,
     title_bar: bool,
     title_bar_items: TitleBarItems,
+    title_bar_ground: Option<TitleBarGroundFn>,
     menu_bar: Option<Entity<MenuBarView>>,
     window_frame: bool,
     client_tiling: Option<Tiling>,
@@ -114,6 +115,7 @@ impl Shell {
             text_size: None,
             title_bar: false,
             title_bar_items: TitleBarItems::default(),
+            title_bar_ground: None,
             menu_bar: None,
             window_frame: false,
             client_tiling: None,
@@ -173,6 +175,18 @@ impl Shell {
     /// title on the left: see [`TitleBarItems`].
     pub fn set_title_bar_items(&mut self, items: TitleBarItems, cx: &mut Context<Self>) {
         self.title_bar_items = items;
+        cx.notify();
+    }
+
+    /// What the unified title bar is drawn on, read each time it renders so
+    /// it follows a theme change: see [`TitleBarGround`](crate::TitleBarGround).
+    /// With none, or while it gives none, the bar is on `surface.chrome`.
+    pub fn set_title_bar_ground(
+        &mut self,
+        ground: Option<TitleBarGroundFn>,
+        cx: &mut Context<Self>,
+    ) {
+        self.title_bar_ground = ground;
         cx.notify();
     }
 
@@ -400,7 +414,12 @@ impl Render for Shell {
             .text_color(ui.text)
             .when_some(self.text_size, |shell, size| shell.text_size(size))
             .when(self.title_bar, |shell| {
-                shell.child(TitleBar::new(self.title.clone()).items(self.title_bar_items.clone()))
+                let ground = (self.title_bar_ground.as_ref()).and_then(|ground| ground(cx));
+                shell.child(
+                    TitleBar::new(self.title.clone())
+                        .items(self.title_bar_items.clone())
+                        .ground(ground),
+                )
             })
             .children(top_row)
             .child(main)

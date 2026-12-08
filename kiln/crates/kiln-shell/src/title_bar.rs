@@ -10,8 +10,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Div, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    RenderOnce, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, Div, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, RenderOnce, SharedString, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use kiln_platform::window_options::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHT_INSET};
 use kiln_ui::ActiveTheme as _;
@@ -37,17 +38,32 @@ impl TitleBarItems {
     }
 }
 
+/// What the bar is drawn on in place of `surface.chrome`: `fill`, with a
+/// 1 px line of `edge` inside the bar along its bottom, over its items.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TitleBarGround {
+    pub fill: Hsla,
+    pub edge: Hsla,
+}
+
+/// The bar's ground as it is now, if it has one: read each time the bar
+/// renders, so it follows a theme change.
+pub type TitleBarGroundFn = Rc<dyn Fn(&App) -> Option<TitleBarGround>>;
+
 /// Right of the right items, the same gap as the lights keep from the
 /// window's left edge, less the items' own padding.
 const RIGHT_PAD: gpui::Pixels = px(8.);
 
 /// The bar, titled `title`, on `surface.chrome`, with no line under it: the
-/// row below (a tab strip) carries on the same band. A press on it moves
-/// the window, and a double click does what the platform's title bar does.
+/// row below (a tab strip) carries on the same band; or on a ground of its
+/// own ([`TitleBar::ground`]). A press on it moves the window, and a double
+/// click does what the platform's title bar does. In tests the ground's
+/// edge has the bounds of the debug selector `title-bar-edge`.
 #[derive(IntoElement)]
 pub struct TitleBar {
     title: SharedString,
     items: TitleBarItems,
+    ground: Option<TitleBarGround>,
 }
 
 impl TitleBar {
@@ -55,7 +71,14 @@ impl TitleBar {
         Self {
             title: title.into(),
             items: TitleBarItems::default(),
+            ground: None,
         }
+    }
+
+    /// Draws the bar on `ground`, or on `surface.chrome` with none.
+    pub fn ground(mut self, ground: Option<TitleBarGround>) -> Self {
+        self.ground = ground;
+        self
     }
 
     /// The app's items: see [`TitleBarItems`].
@@ -80,6 +103,20 @@ fn slot(name: &'static str, slot: &TitleBarSlot, window: &mut Window, cx: &mut A
 impl RenderOnce for TitleBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = &cx.theme().colors;
+        let fill = self
+            .ground
+            .map_or(colors.surface.chrome, |ground| ground.fill);
+        // Inside the bar's height, over its items, so it moves none of them.
+        let edge = self.ground.map(|ground| {
+            div()
+                .debug_selector(|| "title-bar-edge".into())
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(1.))
+                .bg(ground.edge)
+        });
         let bar = div()
             .id("title-bar")
             .debug_selector(|| "title-bar".into())
@@ -87,8 +124,9 @@ impl RenderOnce for TitleBar {
             .w_full()
             .h(TITLE_BAR_HEIGHT)
             .flex()
+            .relative()
             .items_center()
-            .bg(colors.surface.chrome)
+            .bg(fill)
             .text_color(colors.text.primary)
             .on_mouse_down(MouseButton::Left, |event, window, cx| {
                 let ask = match event.click_count {
@@ -108,7 +146,6 @@ impl RenderOnce for TitleBar {
             // The title, centred clear of the lights on both sides; any
             // right items sit over its right margin.
             return bar
-                .relative()
                 .px(TRAFFIC_LIGHT_INSET)
                 .justify_center()
                 .child(title)
@@ -121,7 +158,8 @@ impl RenderOnce for TitleBar {
                             .h_full()
                             .child(slot("title-bar-right", &right, window, cx)),
                     )
-                });
+                })
+                .children(edge);
         };
         bar.pl(TRAFFIC_LIGHT_INSET)
             .pr(RIGHT_PAD)
@@ -136,5 +174,6 @@ impl RenderOnce for TitleBar {
             .when_some(right, |bar, right| {
                 bar.child(slot("title-bar-right", &right, window, cx))
             })
+            .children(edge)
     }
 }
