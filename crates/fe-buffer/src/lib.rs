@@ -35,7 +35,8 @@
 //! - Each origin's undo history is a tree ([`Buffer::undo_tree`]): a change
 //!   made after undoing keeps the redos as a branch, numbered and timed, and
 //!   [`Buffer::undo_to`] walks to any state; see [`undo_tree`].
-//! - [`UndoStore`] keeps each file's undo history on disk between opens, as
+//! - [`UndoStore`] keeps each file's undo history on disk between opens, its
+//!   whole tree too ([`UndoTreeRecord`]), as
 //!   [`Buffer::export_undo`] takes it and [`Buffer::import_undo`] gives it
 //!   back to a buffer holding the same text; see [`undo_store`].
 //!
@@ -76,7 +77,7 @@ pub use provenance::{Author, Provenance};
 pub use selection::{ResolvedSelection, Selection, SelectionSet};
 pub use snapshot::{Anchor, BufferId, BufferSnapshot, Version};
 pub use stream::{EditStream, StreamError};
-pub use undo_store::{UndoImportError, UndoRecord, UndoStore};
+pub use undo_store::{UndoImportError, UndoRecord, UndoStore, UndoTreeNode, UndoTreeRecord};
 pub use undo_tree::{BranchError, UndoNode, UndoPath, UndoTree, UndoWalk};
 
 #[cfg(test)]
