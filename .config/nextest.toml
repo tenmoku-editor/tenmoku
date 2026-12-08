@@ -76,8 +76,12 @@ not (
 [profile.ci.junit]
 path = "junit.xml"
 
-# These six tests use the real FSEvents, which under load can deliver late or
-# not at all, and no timeout bounds that. A pass after a retry is reported
+# These eight tests use the real FSEvents, which under load can deliver late or
+# not at all, and no timeout bounds that. The last two (fe-workbench's lane
+# terminal test and tenmoku-server's watch_service test) are in the fsevents
+# group too, but the group only keeps its tests apart from each other, not from
+# the rest of the run churning tempdirs beside them: both still failed in two
+# full Mac gate runs and pass alone (T866). A pass after a retry is reported
 # FLAKY in the JUnit report.
 [[profile.ci.overrides]]
 filter = '''
@@ -87,6 +91,10 @@ or (package(kiln-core) and (test(=tests::watch::watcher_follows_links_changed_wh
   or test(=tests::watch_late::late_user_event_does_not_hide_project_edit)))
 or (package(fe-project) and test(=tests::watcher::watcher_batches_create_rename_delete))
 or (package(kiln-platform) and test(=the_watcher_reloads_settings_saved_on_disk))
+or (package(fe-workbench)
+  and test(=lane_worktree::lane_terminal_tests::a_running_terminal_lane_is_reviewed_decided_and_written_again))
+or (package(tenmoku-server) and binary(=watch_service)
+  and test(=a_watch_of_this_host_reports_a_file_made_once_it_is_on))
 '''
 retries = 2
 
