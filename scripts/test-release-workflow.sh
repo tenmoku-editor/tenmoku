@@ -253,11 +253,13 @@ ok "each build job smoke-tests --version (linux also a 5 s launch under Xvfb) be
 pin=$(sed -n 's/^velopack = { version = "=\([^"]*\)".*/\1/p' "$root/Cargo.toml")
 [ -n "$pin" ] || fail "no pinned velopack version in Cargo.toml"
 feed_default="\${{ vars.TENMOKU_UPDATE_FEED || format('https://github.com/{0}/releases/latest/download', github.repository) }}"
+# gated NAME is the one form a secret takes: read only when the version job says this run signs.
+gated() { printf "%s: \${{ needs.version.outputs.sign == 'true' && secrets.%s || '' }}" "$1" "$1"; }
 # step JOB NAME prints that step of the job, from its name line to the next step.
 step() { job "$1" | awk -v n="      - name: $2" 'index($0, n) == 1 { on = 1; print; next } on && /^      - / { exit } on'; }
 for j in windows linux-x86_64; do
 	body=$(job "$j")
-	echo "$body" | grep -q -x '      - uses: actions/setup-dotnet@v5' || fail "$j does not set up .NET for vpk"
+	echo "$body" | grep -q -x -E '      - uses: actions/setup-dotnet@[0-9a-f]{40} # v5' || fail "$j does not set up .NET for vpk"
 	install=$(step "$j" "Install vpk at the velopack crate's pin")
 	echo "$install" | grep -q 'dotnet tool install vpk --version "\?\$pin"\? --tool-path ' || fail "$j does not install vpk at \$pin"
 	echo "$install" | grep -q 'velopack = ' || fail "$j does not read the pin from Cargo.toml"
@@ -273,7 +275,7 @@ for j in windows linux-x86_64; do
 		END { exit !(p && k && s && u && p < k && k < s && s < u) }
 	' || fail "$j does not pack after the portable smoke step, then smoke-test the pack, then upload"
 	pack=$(echo "$body" | awk '/- name: Pack (Setup.exe|the AppImage)/ { on = 1; print; next } on && /^      - / { exit } on')
-	echo "$pack" | grep -q -F 'TENMOKU_UPDATE_PRIVATE_KEY: ${{ secrets.TENMOKU_UPDATE_PRIVATE_KEY }}' ||
+	echo "$pack" | grep -q -F -- "$(gated TENMOKU_UPDATE_PRIVATE_KEY)" ||
 		fail "$j's pack step does not get the feed signing secret"
 	echo "$pack" | grep -q -F 'TENMOKU_UPDATE_PUBLIC_KEY: ${{ vars.TENMOKU_UPDATE_PUBLIC_KEY }}' ||
 		fail "$j's pack step does not get the public key to check the signer against"
@@ -298,7 +300,7 @@ ok "windows and linux install vpk $pin, bake in the feed and key, pack, then ins
 # The feeds' signing secret reaches only the two pack steps and the server's sums step, through env:.
 [ "$(grep -c 'secrets\.TENMOKU_UPDATE_PRIVATE_KEY' "$wf")" -eq 3 ] ||
 	fail "secrets.TENMOKU_UPDATE_PRIVATE_KEY appears other than in the two pack steps and the sums step"
-if grep -n 'TENMOKU_UPDATE_PRIVATE_KEY' "$wf" | grep -v -E '^[0-9]+:          TENMOKU_UPDATE_PRIVATE_KEY: \$\{\{ secrets\.TENMOKU_UPDATE_PRIVATE_KEY \}\}$' |
+if grep -n 'TENMOKU_UPDATE_PRIVATE_KEY' "$wf" | grep -v -x -E "[0-9]+:          TENMOKU_UPDATE_PRIVATE_KEY: .*" |
 	grep -v -F 'set TENMOKU_UPDATE_PRIVATE_KEY, or delete that asset first' | grep -v -E '^[0-9]+: *#'; then
 	fail "the lines above read the feed signing key in the workflow; only the pack and sums scripts may"
 fi
@@ -350,14 +352,14 @@ publish_job=$(job publish)
 echo "$publish_job" | grep -q -x '    needs: \[version, macos-arm64, windows, linux-x86_64, tenmoku-server-sums\]' || fail "publish does not need every build job"
 echo "$publish_job" | grep -q -x "    if: github.event_name == 'push' && github.ref_type == 'tag'" ||
 	fail "publish is not limited to tag pushes"
-echo "$publish_job" | grep -q 'actions/download-artifact@v8' || fail "publish does not download the build jobs' files"
+echo "$publish_job" | grep -q -E 'actions/download-artifact@[0-9a-f]{40} # v8' || fail "publish does not download the build jobs' files"
 echo "$publish_job" | grep -q -x '          merge-multiple: true' || fail "publish does not merge the artifacts into dist/"
 for j in version macos-arm64 windows linux-x86_64 tenmoku-server tenmoku-server-sums; do
 	job "$j" | grep -q 'gh release' && fail "$j runs gh release: only publish may"
 done
 # The body: the tag's notes file then the downloads text, as --notes-file on create and edit.
 first_step=$(echo "$publish_job" | awk '/^    steps:$/ { on = 1; next } on && /^      - / { print; exit }')
-[ "$first_step" = "      - uses: actions/checkout@v7" ] || fail "publish does not check out first: $first_step"
+echo "$first_step" | grep -q -x -E '      - uses: actions/checkout@[0-9a-f]{40} # v7' || fail "publish does not check out first: $first_step"
 echo "$publish_job" | grep -q -x '          ref: ${{ github.ref }}' || fail "publish does not check out the tag"
 echo "$publish_job" | grep -q -x '          persist-credentials: false' || fail "publish's checkout keeps the token"
 echo "$publish_job" | grep -q -F 'notes="release-notes/$version.md"' || fail "publish does not read release-notes/<version>.md"
@@ -379,7 +381,7 @@ for word in windows-x64-Setup.exe windows-arm64-Setup.exe linux-x86_64.AppImage;
 done
 ok "publish needs all four builds, runs on tag pushes only, and is the only job that publishes"
 
-# No secret inside a run: block; each secret is an env-style KEY: \${{ secrets.KEY }} line.
+# No secret inside a run: block; each secret is a gated env-style KEY: line.
 awk '
 	{ indent = match($0, /[^ ]/) - 1 }
 	inrun && ($0 ~ /^ *$/ || indent > runindent) { if ($0 ~ /secrets\./) bad = 1; next }
@@ -387,17 +389,17 @@ awk '
 	/^ *(- )?run:/ { inrun = 1; runindent = index($0, "run:") - 1; if ($0 ~ /secrets\./) bad = 1 }
 	END { exit bad }
 ' "$wf" || fail "a secret appears inside a run: block"
-if grep -n 'secrets\.' "$wf" | grep -v -E '^[0-9]+:          [A-Z_]+: \$\{\{ secrets\.[A-Z_]+ \}\}$'; then
+if grep -n 'secrets\.' "$wf" | grep -v -E "^[0-9]+:          [A-Z_]+: \\$\{\{ needs\.version\.outputs\.sign == 'true' && secrets\.[A-Z_]+ \|\| '' \}\}$"; then
 	fail "the lines above use a secret other than as a step env: value"
 fi
 for s in MACOS_CERTIFICATE MACOS_CERTIFICATE_PASSWORD MACOS_SIGN_IDENTITY APPLE_ID APPLE_TEAM_ID \
 	APPLE_APP_PASSWORD; do
-	grep -q -F "$s: \${{ secrets.$s }}" "$wf" || fail "release.yml does not pass secret $s"
+	grep -q -F -- "$(gated "$s")" "$wf" || fail "release.yml does not pass secret $s"
 done
 ok "the six secrets reach the signing step through env: only"
 [ "$(grep -c 'secrets\.SPARKLE_ED_PRIVATE_KEY' "$wf")" -eq 1 ] ||
 	fail "secrets.SPARKLE_ED_PRIVATE_KEY appears other than once"
-grep -q -F 'SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}' "$wf" ||
+grep -q -F -- "$(gated SPARKLE_ED_PRIVATE_KEY)" "$wf" ||
 	fail "release.yml does not pass secret SPARKLE_ED_PRIVATE_KEY"
 ok "SPARKLE_ED_PRIVATE_KEY reaches one step through env: only"
 
@@ -417,6 +419,26 @@ if grep -n -E 'sign_update|PRIVATE_KEY' "$here/make-appcast.sh"; then
 	fail "make-appcast.sh must not touch the private key (lines above)"
 fi
 ok "make-appcast.sh does not touch the private key"
+
+# Signing is limited to tag pushes and manual runs of the default branch, in the release
+# environment; no job restores a build cache; every action is pinned to a commit.
+sign_output="      sign: \${{ (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}"
+job version | grep -q -x -F -- "$sign_output" || fail "the version job's sign output is not tag pushes and default-branch dispatches"
+for j in macos-arm64 windows linux-x86_64 tenmoku-server-sums; do
+	job "$j" | grep -q -x -F -- "    environment: \${{ needs.version.outputs.sign == 'true' && 'release' || '' }}" ||
+		fail "$j is not in the release environment when it signs"
+done
+for j in publish preview-feed; do
+	job "$j" | grep -q -x '    environment: release' || fail "$j is not in the release environment"
+done
+for j in version tenmoku-server; do
+	job "$j" | grep -q 'secrets\.' && fail "$j reads a secret outside the release environment"
+done
+if grep -n -E 'uses: .*cache' "$wf"; then
+	fail "release.yml restores a cache (line above)"
+fi
+"$here/check-workflows.sh" || fail "an action is not pinned to a commit"
+ok "secrets are read only when signing, in the release environment; no cache; actions pinned"
 
 # The Sparkle steps, in order: fetch, bundle, zip, skip test, sign, appcast, publish.
 in_order() {
@@ -925,7 +947,7 @@ printf '%s\n' "$sums" | grep -q -x '          name: sign_update_feed-linux-x86_6
 step linux-x86_64 "Upload the feed signer" | grep -q -x '          path: target/release/examples/sign_update_feed' ||
 	fail "the linux job does not upload the feed signer it built"
 sums_step=$(step tenmoku-server-sums "Write and sign the tenmoku-server SHA256SUMS")
-for word in 'TENMOKU_UPDATE_PRIVATE_KEY: ${{ secrets.TENMOKU_UPDATE_PRIVATE_KEY }}' 'TENMOKU_UPDATE_PUBLIC_KEY: ${{ vars.TENMOKU_UPDATE_PUBLIC_KEY }}' \
+for word in "$(gated TENMOKU_UPDATE_PRIVATE_KEY)" 'TENMOKU_UPDATE_PUBLIC_KEY: ${{ vars.TENMOKU_UPDATE_PUBLIC_KEY }}' \
 	'scripts/build-tenmoku-server.sh --sums --signer "$signer" "$@" --version "$VERSION" --out dist' \
 	'if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then' 'set -- --require-signature' \
 	'sha256sum -c "tenmoku-server-$VERSION-SHA256SUMS"'; do

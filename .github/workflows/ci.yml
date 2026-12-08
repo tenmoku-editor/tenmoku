@@ -14,6 +14,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
+      - name: Release and registry workflows pin every action to a commit
+        run: scripts/check-workflows.sh
       # The debug test build plus the screenshots examples fill the runner's
       # disk (ld: write() failed, errno=28). Remove preinstalled things this
       # job never uses: the Android SDK, the tool cache (no setup-* actions

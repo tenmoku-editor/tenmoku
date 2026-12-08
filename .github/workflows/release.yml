@@ -23,6 +23,11 @@ name: Release
 # job requires of a tag. See docs/release/macos-signing.md, "Releasing", and
 # docs/release/platforms.md.
 #
+# The signing secrets are read only in jobs in the `release` environment, and only on a tag push
+# or a manual run on the default branch (the version job's `sign` output); a run of any other ref
+# builds unsigned. Every action is pinned to a commit (scripts/check-workflows.sh), and no job
+# restores a build cache. docs/release/channels.md, "Signing and the release environment".
+#
 # Every tag, stable and preview, also carries the remote development server, which no app bundle,
 # installer or Velopack package holds (docs/decisions/j8wvgszah0-remote-development.md § 4):
 # tenmoku-server-<v>-linux-x86_64.tar.gz and -linux-aarch64.tar.gz (static musl builds) and
@@ -48,8 +53,11 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      # 'true' for a tag push or a manual run on the default branch: the only runs that enter the
+      # release environment and read a signing secret. Any other run builds unsigned.
+      sign: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Check for Updates compares releases with the version built in from Cargo.toml. The
       # release notes, release-notes/<version>.md, are the release's body and the appcast's.
       - name: Check the tag is Cargo.toml's version and has its release notes
@@ -77,11 +85,13 @@ jobs:
     needs: version
     # macos-latest is Apple Silicon, so the binary is arm64.
     runs-on: macos-latest
+    environment: ${{ needs.version.outputs.sign == 'true' && 'release' || '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      # No build cache: this job's output is signed or published, and whatever can write a
+      # cache scope could put its own build outputs in it.
       - name: Build the release binary
         run: cargo build --release -p fastedit --locked
       - name: Fetch Sparkle
@@ -118,12 +128,12 @@ jobs:
           [ "$got" = "tenmoku $VERSION" ] || { echo "::error::--version printed '$got', not 'tenmoku $VERSION'"; exit 1; }
       - name: Sign and notarize (skipped when the secrets are absent)
         env:
-          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          MACOS_CERTIFICATE: ${{ needs.version.outputs.sign == 'true' && secrets.MACOS_CERTIFICATE || '' }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ needs.version.outputs.sign == 'true' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
+          MACOS_SIGN_IDENTITY: ${{ needs.version.outputs.sign == 'true' && secrets.MACOS_SIGN_IDENTITY || '' }}
+          APPLE_ID: ${{ needs.version.outputs.sign == 'true' && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ needs.version.outputs.sign == 'true' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ needs.version.outputs.sign == 'true' && secrets.APPLE_APP_PASSWORD || '' }}
         run: scripts/sign-notarize-macos.sh target/bundle/Tenmoku.app "$RUNNER_TEMP/notarize.zip"
       - name: Zip the app and its checksum
         env:
@@ -138,7 +148,7 @@ jobs:
       # version only in appcast-preview.xml (make-appcast.sh refuses it in the stable one).
       - name: Sign the zip for Sparkle and write the appcasts (skipped when the secret is absent)
         env:
-          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ needs.version.outputs.sign == 'true' && secrets.SPARKLE_ED_PRIVATE_KEY || '' }}
           SPARKLE_TOOLS: ${{ steps.sparkle.outputs.tools }}
           VERSION: ${{ steps.bundle.outputs.version }}
           DOWNLOAD_URL_PREFIX: ${{ vars.DOWNLOAD_URL_PREFIX || format('https://github.com/{0}/releases/download/v{1}', github.repository, steps.bundle.outputs.version) }}
@@ -172,7 +182,7 @@ jobs:
             --download-url "${DOWNLOAD_URL_PREFIX%/}/$name" --signature "$signature" \
             --out dist/appcast-preview.xml --channel-feed preview "$@"
       - name: Upload the zip as a workflow artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Tenmoku-${{ steps.bundle.outputs.version }}-macos-arm64
           path: dist/
@@ -195,13 +205,14 @@ jobs:
             target: aarch64-pc-windows-msvc
             machine: AA64
     runs-on: ${{ matrix.runner }}
+    environment: ${{ needs.version.outputs.sign == 'true' && 'release' || '' }}
     defaults:
       run:
         shell: pwsh
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install rustup if the image has none
         run: |
           if (Get-Command rustup -ErrorAction SilentlyContinue) { rustup --version; exit 0 }
@@ -214,9 +225,8 @@ jobs:
         run: |
           rustup toolchain install
           rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
+      # No build cache: this job's output is signed or published, and whatever can write a
+      # cache scope could put its own build outputs in it.
       # The target named, so an emulated x64 toolchain on the arm64 runner still builds arm64.
       # The C runtime linked in (crt-static, for the C and C++ dependencies too through cc and
       # cmake): the zip has no Visual C++ redistributable, which a fresh Windows lacks. Only the
@@ -263,7 +273,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "tenmoku --version exited $LASTEXITCODE" }
           Write-Output $got
           if ($got -ne "tenmoku $env:VERSION") { throw "--version printed '$got', not 'tenmoku $env:VERSION'" }
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '8.0.x'
       - name: Install vpk at the velopack crate's pin
@@ -278,7 +288,7 @@ jobs:
       - name: Pack Setup.exe and the Velopack feed
         env:
           TENMOKU_UPDATE_PUBLIC_KEY: ${{ vars.TENMOKU_UPDATE_PUBLIC_KEY }}
-          TENMOKU_UPDATE_PRIVATE_KEY: ${{ secrets.TENMOKU_UPDATE_PRIVATE_KEY }}
+          TENMOKU_UPDATE_PRIVATE_KEY: ${{ needs.version.outputs.sign == 'true' && secrets.TENMOKU_UPDATE_PRIVATE_KEY || '' }}
         run: |
           $name = "Tenmoku-$env:VERSION-windows-${{ matrix.arch }}"
           $unzipped = Join-Path $env:RUNNER_TEMP pack
@@ -326,7 +336,7 @@ jobs:
           }
           Write-Output 'installed per user, ran, and uninstalled'
       - name: Upload the zip, Setup.exe and feed as a workflow artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Tenmoku-${{ needs.version.outputs.version }}-windows-${{ matrix.arch }}
           path: dist/
@@ -334,13 +344,14 @@ jobs:
 
   linux-x86_64:
     needs: version
+    environment: ${{ needs.version.outputs.sign == 'true' && 'release' || '' }}
     runs-on: ubuntu-24.04
     outputs:
       glibc: ${{ steps.package.outputs.glibc }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install GPUI's libraries, and Xvfb and Mesa's Vulkan for the launch
         run: |
           sudo apt-get update
@@ -350,7 +361,8 @@ jobs:
             mesa-vulkan-drivers xvfb
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      # No build cache: this job's output is signed or published, and whatever can write a
+      # cache scope could put its own build outputs in it.
       # As on Windows: Velopack's feeds and public key baked in, and the feed signer built.
       - name: Build the release binary
         env:
@@ -401,7 +413,7 @@ jobs:
           echo "the app is alive after 5 s with no panic"
       - name: Install vpk's squashfs tools and FUSE for the AppImage
         run: sudo apt-get install -y squashfs-tools fuse3 libfuse2t64
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '8.0.x'
       - name: Install vpk at the velopack crate's pin
@@ -414,7 +426,7 @@ jobs:
       - name: Pack the AppImage and the Velopack feed
         env:
           TENMOKU_UPDATE_PUBLIC_KEY: ${{ vars.TENMOKU_UPDATE_PUBLIC_KEY }}
-          TENMOKU_UPDATE_PRIVATE_KEY: ${{ secrets.TENMOKU_UPDATE_PRIVATE_KEY }}
+          TENMOKU_UPDATE_PRIVATE_KEY: ${{ needs.version.outputs.sign == 'true' && secrets.TENMOKU_UPDATE_PRIVATE_KEY || '' }}
         run: |
           unpacked="$RUNNER_TEMP/pack"
           mkdir -p "$unpacked"
@@ -452,7 +464,7 @@ jobs:
           fi
           echo "the AppImage is alive after 5 s with no panic"
       - name: Upload the archive, AppImage and feed as a workflow artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Tenmoku-${{ needs.version.outputs.version }}-linux-x86_64
           path: dist/
@@ -460,7 +472,7 @@ jobs:
       # The feed signer, for the server sums job to sign with: building it there would build the
       # whole app's dependencies again. Not a Tenmoku-* artifact, so never published.
       - name: Upload the feed signer for the server sums job
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sign_update_feed-linux-x86_64
           path: target/release/examples/sign_update_feed
@@ -491,14 +503,13 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install toolchain from rust-toolchain.toml
         run: |
           rustup toolchain install
           rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
+      # No build cache: this job's output is signed or published, and whatever can write a
+      # cache scope could put its own build outputs in it.
       - name: Build and pack tenmoku-server
         run: scripts/build-tenmoku-server.sh --target ${{ matrix.target }} --version "$VERSION" --out dist
       # The client's handshake takes only a server of its own build, <version>+<commit>, which a
@@ -515,7 +526,7 @@ jobs:
           [ "$got" = "$want" ] || { echo "::error::--version printed '$got', not '$want'"; exit 1; }
           echo "size: $(wc -c <"dist/tenmoku-server-$VERSION-${{ matrix.asset }}.tar.gz") bytes packed, $(wc -c <"$smoke/tenmoku-server") unpacked"
       - name: Upload the archive as a workflow artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tenmoku-server-${{ needs.version.outputs.version }}-${{ matrix.asset }}
           path: dist/
@@ -527,26 +538,27 @@ jobs:
   # together or not at all. Without the secret the sums are left unsigned, as the feeds are.
   tenmoku-server-sums:
     needs: [version, tenmoku-server, linux-x86_64]
+    environment: ${{ needs.version.outputs.sign == 'true' && 'release' || '' }}
     runs-on: ubuntu-24.04
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download the tenmoku-server archives
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: tenmoku-server-*
           path: dist
           merge-multiple: true
       - name: Download the feed signer
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: sign_update_feed-linux-x86_64
           path: ${{ runner.temp }}/signer
       - name: Write and sign the tenmoku-server SHA256SUMS
         env:
           TENMOKU_UPDATE_PUBLIC_KEY: ${{ vars.TENMOKU_UPDATE_PUBLIC_KEY }}
-          TENMOKU_UPDATE_PRIVATE_KEY: ${{ secrets.TENMOKU_UPDATE_PRIVATE_KEY }}
+          TENMOKU_UPDATE_PRIVATE_KEY: ${{ needs.version.outputs.sign == 'true' && secrets.TENMOKU_UPDATE_PRIVATE_KEY || '' }}
         run: |
           # An artifact keeps no file mode.
           signer="$RUNNER_TEMP/signer/sign_update_feed"
@@ -564,7 +576,7 @@ jobs:
           fi
           ls -l dist
       - name: Upload the archives and signed sums as a workflow artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Tenmoku-${{ needs.version.outputs.version }}-tenmoku-server
           path: dist/
@@ -574,17 +586,18 @@ jobs:
     # Tag pushes only: a manual run leaves its files as the build jobs' artifacts.
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [version, macos-arm64, windows, linux-x86_64, tenmoku-server-sums]
+    environment: release
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       # For release-notes/<version>.md, at the tagged commit.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.ref }}
           persist-credentials: false
       - name: Download every build job's files
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: Tenmoku-*
           path: dist
@@ -665,6 +678,7 @@ jobs:
   preview-feed:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: publish
+    environment: release
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -673,12 +687,12 @@ jobs:
       cancel-in-progress: false
       queue: max
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.ref }}
           persist-credentials: false
       - name: Download every build job's files
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: Tenmoku-*
           path: dist

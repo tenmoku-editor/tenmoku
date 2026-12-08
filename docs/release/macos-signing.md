@@ -162,8 +162,10 @@ it replaces the files and sets the body again from the file (`gh release edit --
 a re-run leaves the body the tag's notes, whatever was edited by hand. Running the workflow by hand (Actions > Release > Run
 workflow) builds the same files as workflow artifacts and publishes nothing.
 
-Signing and notarization use six repository secrets (Settings > Secrets and variables >
-Actions). Each stage runs only when its secrets are all set; otherwise the log says
+Signing and notarization use six secrets of the `release` environment (Settings >
+Environments), read only on a tag push or a manual run of the default branch
+([channels.md](channels.md#signing-and-the-release-environment)). Each stage runs only when its
+secrets are all set; otherwise the log says
 `skipping ...` and the release carries on with what it has:
 
 | Secret | Stage | Value |

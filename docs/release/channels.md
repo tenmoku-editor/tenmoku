@@ -80,6 +80,29 @@ the previews' notes, so draft from the previous stable tag, not from the last pr
 scripts/draft-release-notes.sh --since v0.3.0 --version 0.4.0
 ```
 
+## Signing and the release environment
+
+The signing keys are the root of the update chain, so `release.yml` limits where they are read:
+
+- **Which runs sign.** A tag push, or a manual run on the default branch. A manual run of any
+  other branch or tag builds the same files unsigned: an ad-hoc signed macOS app, no appcasts,
+  and no `.sig` files.
+- **The `release` environment.** The jobs that read a signing secret, and the `publish` and
+  `preview-feed` jobs, run in it.
+- **No build cache.** No release job restores one, so a release build starts from nothing and
+  takes longer. The same holds for the grammar registry's jobs (`grammars.yml`).
+- **Pinned actions.** `release.yml` and `grammars.yml` name each action by its 40-hex commit,
+  with the tag in a comment; `scripts/check-workflows.sh`, run by CI, refuses anything else. To
+  update one, take the tag's commit (`gh api repos/<owner>/<repo>/commits/<tag> --jq .sha`) and
+  change both the SHA and the comment.
+
+The environment protects the secrets only once the repository is set up for it (Settings >
+Environments): create `release`, add required reviewers, limit its deployment branches and tags
+to the default branch and `v*` tags, then move `MACOS_CERTIFICATE`, `MACOS_CERTIFICATE_PASSWORD`,
+`MACOS_SIGN_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`,
+`SPARKLE_ED_PRIVATE_KEY` and `TENMOKU_UPDATE_PRIVATE_KEY` from the repository's secrets into it.
+While they are repository secrets, a branch with an edited workflow can still read them.
+
 ## Where the feeds live
 
 | Updater | Stable feed | Preview feed |
