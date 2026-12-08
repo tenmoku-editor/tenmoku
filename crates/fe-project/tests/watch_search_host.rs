@@ -3,6 +3,7 @@
 //! as calling fe-project's watcher, search and finder directly.
 
 use std::{
+    cell::Cell,
     collections::{BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
@@ -318,9 +319,22 @@ fn changes_through(
     last: &Path,
     quiet: Duration,
     deadline: Duration,
-    mut next: impl FnMut(Duration) -> Result<Vec<FsChange>, mpsc::RecvTimeoutError>,
+    next: impl FnMut(Duration) -> Result<Vec<FsChange>, mpsc::RecvTimeoutError>,
 ) -> Wait {
     let start = Instant::now();
+    changes_through_by(|| start.elapsed(), wanted, last, quiet, deadline, next)
+}
+
+/// `changes_through` with the time since the wait began read from `elapsed`,
+/// so a test can say when the deadline passes.
+fn changes_through_by(
+    elapsed: impl Fn() -> Duration,
+    wanted: &HashSet<FsChange>,
+    last: &Path,
+    quiet: Duration,
+    deadline: Duration,
+    mut next: impl FnMut(Duration) -> Result<Vec<FsChange>, mpsc::RecvTimeoutError>,
+) -> Wait {
     let mut wait = Wait {
         seen: HashSet::new(),
         timeline: Vec::new(),
@@ -328,7 +342,7 @@ fn changes_through(
     };
     let mut rewrites = 0;
     while !wait.missing(wanted).is_empty() {
-        let Some(left) = deadline.checked_sub(start.elapsed()) else {
+        let Some(left) = deadline.checked_sub(elapsed()) else {
             wait.failure = Some("changes missing at the deadline");
             break;
         };
@@ -336,14 +350,14 @@ fn changes_through(
             Ok(batch) => {
                 wait.timeline.push(format!(
                     "{:?}: batch after {rewrites} rewrites: {batch:?}",
-                    start.elapsed()
+                    elapsed()
                 ));
                 wait.seen.extend(batch);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 rewrites += 1;
                 wait.timeline
-                    .push(format!("{:?}: quiet, rewrote the file", start.elapsed()));
+                    .push(format!("{:?}: quiet, rewrote the file", elapsed()));
                 fs::write(last, "").unwrap();
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -459,14 +473,23 @@ fn a_watcher_that_never_names_the_file_fails_at_the_deadline_with_what_it_saw() 
     let dir = tempfile::tempdir().unwrap();
     let last = dir.path().join("last.rs");
     let other = dir.path().join("other.rs");
-    let (tx, rx) = mpsc::channel();
-    tx.send(batch(&[&other])).unwrap();
-    let wait = changes_through(
+    // The clock moves only when a quiet period is waited out, so a thread
+    // descheduled past the deadline still sees the batch and the rewrites.
+    let now = Cell::new(Duration::ZERO);
+    let quiet = Duration::from_millis(10);
+    let mut first = Some(batch(&[&other]));
+    let wait = changes_through_by(
+        || now.get(),
         &paths(&[&last]),
         &last,
-        Duration::from_millis(10),
+        quiet,
         Duration::from_millis(60),
-        |left| rx.recv_timeout(left),
+        |_| {
+            first.take().ok_or_else(|| {
+                now.set(now.get() + quiet);
+                mpsc::RecvTimeoutError::Timeout
+            })
+        },
     );
     assert_eq!(wait.failure, Some("changes missing at the deadline"));
     let report = wait.report("watcher");
