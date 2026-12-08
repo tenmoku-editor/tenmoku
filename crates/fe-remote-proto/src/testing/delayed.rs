@@ -75,6 +75,11 @@ pub fn delayed(link: Link, latency: Latency) -> Link {
 /// ways: each end reads the end of it, the one that was mid-frame with that
 /// frame cut short, and each end's writes fail.
 ///
+/// This end's descriptors are all closed then, not only shut down: on
+/// macOS a peer's write can still succeed while one is open. The relay's
+/// goes as the shutdown wakes it, so a write at `T` itself may not fail
+/// yet, but one soon after does.
+///
 /// What this end writes goes to the peer's reader through memory, stamped
 /// with its arrival, so what the peer reads depends only on `T`: not on
 /// when it reads, nor on any thread or socket buffer in between. What the
@@ -82,7 +87,7 @@ pub fn delayed(link: Link, latency: Latency) -> Link {
 /// `T`, it wakes a peer blocked writing, and this end's relay.
 pub fn cut(latency: Latency, cut: Cut) -> io::Result<(Link, Link)> {
     let (ours, theirs) = socket::pair()?;
-    let closer = Arc::new(ours.try_clone()?);
+    let closer = Arc::new(Mutex::new(Some(ours.try_clone()?)));
     let (reader, writer, to_peer) = wrap(Box::new(ours), latency, Some(cut), Some(closer));
     let peers = DelayedReader::of(to_peer, writer.ends.clone());
     Ok((Link::new(reader, writer), Link::new(peers, theirs)))
@@ -130,7 +135,7 @@ fn wrap(
     inner: Box<dyn Read + Send>,
     latency: Latency,
     cut: Option<Cut>,
-    closer: Option<Arc<socket::Socket>>,
+    closer: Option<Closer>,
 ) -> (DelayedReader, DelayedWriter, mpsc::Receiver<Msg>) {
     let wire = Wire {
         latency,
@@ -222,6 +227,9 @@ enum Msg {
     Closed,
 }
 
+/// A second descriptor of this end's socket, until the cut takes it.
+type Closer = Arc<Mutex<Option<socket::Socket>>>;
+
 /// What a cut reaches: both halves of the wrapped end, and the connection
 /// under them.
 #[derive(Clone)]
@@ -229,8 +237,9 @@ struct Ends {
     /// When the link drops, once a cut is scheduled: nothing arriving after
     /// it is delivered either way.
     cut_at: Arc<Mutex<Option<Instant>>>,
-    /// The socket under a [`cut`] link, closed at the cut.
-    closer: Option<Arc<socket::Socket>>,
+    /// The socket under a [`cut`] link, closed at the cut. The only other
+    /// descriptor of it is the relay's.
+    closer: Option<Closer>,
     to_reader: mpsc::Sender<Msg>,
     to_writer: mpsc::Sender<Msg>,
 }
@@ -244,11 +253,16 @@ impl Ends {
             *cut_at = Some(cut_at.map_or(at, |t| t.min(at)));
             first
         };
-        if let Some(socket) = self.closer.clone().filter(|_| first) {
+        if let Some(closer) = self.closer.clone().filter(|_| first) {
             // A thread of its own: the close waits on nothing else.
             thread::spawn(move || {
                 spin_until(at);
-                let _ = socket.shutdown(Shutdown::Both);
+                let socket = closer.lock().unwrap_or_else(PoisonError::into_inner).take();
+                // The shutdown wakes the relay, which drops its descriptor;
+                // this one is dropped here, whoever still holds the link.
+                if let Some(socket) = socket {
+                    let _ = socket.shutdown(Shutdown::Both);
+                }
             });
         }
         let _ = self.to_reader.send(Msg::Cut);
@@ -343,6 +357,10 @@ impl Write for DelayedWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.ends.dropped() {
             return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        // An empty message would read as the end at the peer.
+        if buf.is_empty() {
+            return Ok(0);
         }
         // Past an outward cut's bytes, nothing more goes: it's lost on the
         // wire until the link drops.

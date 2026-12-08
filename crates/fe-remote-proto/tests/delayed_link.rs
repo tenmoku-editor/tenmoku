@@ -33,6 +33,7 @@ fn inward(at: u64) -> (Link, Link) {
 
 #[test]
 fn a_cut_closes_after_the_pump_exits() {
+    let _watchdog = testing::watchdog();
     let (mut ours, mut theirs) = inward(4);
     // The peer closes its read half, so nothing carries our writes on.
     drop(theirs.reader);
@@ -47,6 +48,7 @@ fn a_cut_closes_after_the_pump_exits() {
 
 #[test]
 fn a_cut_closes_during_partial_writes() {
+    let _watchdog = testing::watchdog();
     let (mut ours, theirs) = inward(4);
     let Link {
         mut reader,
@@ -83,6 +85,7 @@ impl Write for Fails {
 
 #[test]
 fn a_timeout_ends_an_uncut_link() {
+    let _watchdog = testing::watchdog();
     for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
         let link = Link::new(io::empty(), Fails(kind));
         let mut link = testing::delayed(link, Latency::one_way(Duration::from_millis(1)));
@@ -100,6 +103,7 @@ fn a_timeout_ends_an_uncut_link() {
 
 #[test]
 fn a_buffer_crossing_the_cut_delivers_its_prefix() {
+    let _watchdog = testing::watchdog();
     // At 20 000 B/s the buffer takes 1 s and the cut's bytes 0.5 s.
     let latency = Latency {
         one_way: Duration::ZERO,
@@ -140,6 +144,7 @@ fn a_buffer_crossing_the_cut_delivers_its_prefix() {
 
 #[test]
 fn a_peer_reading_after_the_cut_gets_all_that_arrived() {
+    let _watchdog = testing::watchdog();
     // More than any socket buffer holds.
     let sent: Vec<u8> = (0..4 << 20).map(|i| (i % 251) as u8).collect();
     let cut = Cut {
@@ -150,7 +155,7 @@ fn a_peer_reading_after_the_cut_gets_all_that_arrived() {
     ours.writer.write_all(&sent).unwrap();
     thread::sleep(Duration::from_millis(500));
     // The link has closed, though the peer has read nothing yet.
-    assert!(theirs.writer.write_all(b"late").is_err());
+    assert!(closes(&mut theirs.writer), "the peer can still write");
     let mut got = Vec::new();
     theirs.reader.read_to_end(&mut got).unwrap();
     assert_eq!(got.len(), sent.len());
@@ -159,6 +164,7 @@ fn a_peer_reading_after_the_cut_gets_all_that_arrived() {
 
 #[test]
 fn a_buffer_due_after_the_cut_ends_the_link_only_at_the_cut() {
+    let _watchdog = testing::watchdog();
     let latency = Duration::from_secs(1);
     for direction in [Direction::In, Direction::Out] {
         let cut = Cut { direction, at: 4 };
@@ -181,4 +187,15 @@ fn a_buffer_due_after_the_cut_ends_the_link_only_at_the_cut() {
             start.elapsed()
         );
     }
+}
+
+#[test]
+fn an_empty_write_does_not_end_the_peers_reading() {
+    let _watchdog = testing::watchdog();
+    let (mut ours, mut theirs) = inward(4);
+    assert_eq!(ours.writer.write(&[]).unwrap(), 0);
+    ours.writer.write_all(b"more").unwrap();
+    let mut got = [0; 4];
+    theirs.reader.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"more");
 }

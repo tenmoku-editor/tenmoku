@@ -218,26 +218,31 @@ fn cut_and_resume(from_client: bool, inside_frame: bool) {
 
 #[test]
 fn client_to_server_cut_at_a_frame_boundary_resumes_exactly() {
+    let _watchdog = testing::watchdog();
     cut_and_resume(true, false);
 }
 
 #[test]
 fn client_to_server_cut_inside_a_frame_resumes_exactly() {
+    let _watchdog = testing::watchdog();
     cut_and_resume(true, true);
 }
 
 #[test]
 fn server_to_client_cut_at_a_frame_boundary_resumes_exactly() {
+    let _watchdog = testing::watchdog();
     cut_and_resume(false, false);
 }
 
 #[test]
 fn server_to_client_cut_inside_a_frame_resumes_exactly() {
+    let _watchdog = testing::watchdog();
     cut_and_resume(false, true);
 }
 
 #[test]
 fn both_directions_resume_across_one_cut() {
+    let _watchdog = testing::watchdog();
     let at = hello_len() + (0..3).map(frame_len).sum::<u64>() + 10;
     let cut = Cut {
         direction: Direction::Out,
@@ -268,6 +273,7 @@ fn both_directions_resume_across_one_cut() {
 
 #[test]
 fn a_server_past_its_cap_answers_a_gap_of_exactly_what_was_lost() {
+    let _watchdog = testing::watchdog();
     let cut = Cut {
         direction: Direction::In,
         at: welcome_len() + frame_len(0) + frame_len(1),
@@ -321,6 +327,7 @@ fn a_server_past_its_cap_answers_a_gap_of_exactly_what_was_lost() {
 
 #[test]
 fn a_client_refuses_to_keep_more_than_its_cap_while_down() {
+    let _watchdog = testing::watchdog();
     let (ours, theirs) = Link::pipe().unwrap();
     let (client, _, server) = connect(ours, theirs, None, None);
     let c = client.resumable(CHAN, 2 * LEN + 500).unwrap();
@@ -360,6 +367,7 @@ fn chunk(offset: u64, bytes: &[u8]) -> Chunk {
 
 #[test]
 fn a_receiver_takes_chunks_only_at_recv_next_and_drops_duplicates() {
+    let _watchdog = testing::watchdog();
     let (client, mut raw) = raw_server();
     let mut c = client.resumable(CHAN, 1 << 20).unwrap();
     raw.send(Kind::Data, CHAN, 0, &chunk(0, b"abc"));
@@ -380,6 +388,7 @@ fn a_receiver_takes_chunks_only_at_recv_next_and_drops_duplicates() {
 
 #[test]
 fn a_chunk_past_recv_next_fails_the_stream_as_a_protocol_error() {
+    let _watchdog = testing::watchdog();
     let (client, mut raw) = raw_server();
     let mut c = client.resumable(CHAN, 1 << 20).unwrap();
     raw.send(Kind::Data, CHAN, 0, &chunk(0, b"abc"));
@@ -404,6 +413,7 @@ fn a_chunk_past_recv_next_fails_the_stream_as_a_protocol_error() {
 
 #[test]
 fn chunks_sent_before_the_claim_are_taken_up_by_it() {
+    let _watchdog = testing::watchdog();
     let (client, mut raw) = raw_server();
     raw.send(Kind::Data, CHAN, 0, &chunk(0, b"early"));
     raw.send(Kind::End, CHAN, 0, &Status::Ok);
@@ -415,6 +425,7 @@ fn chunks_sent_before_the_claim_are_taken_up_by_it() {
 
 #[test]
 fn credit_on_a_resumable_stream_acknowledges_its_recv_next() {
+    let _watchdog = testing::watchdog();
     let (client, mut raw) = raw_server();
     let mut c = client.resumable(CHAN, 1 << 20).unwrap();
     let mut plain = client.stream(CHAN + 1).unwrap();
@@ -463,6 +474,7 @@ fn credit_on_a_resumable_stream_acknowledges_its_recv_next() {
 
 #[test]
 fn a_sender_keeps_no_more_than_window_and_grant_and_drops_what_is_acknowledged() {
+    let _watchdog = testing::watchdog();
     let config = Config {
         window: MIN_WINDOW,
         ..quiet()
@@ -511,6 +523,7 @@ fn a_sender_keeps_no_more_than_window_and_grant_and_drops_what_is_acknowledged()
 
 #[test]
 fn requests_and_plain_streams_end_at_a_cut_while_a_resumable_stream_waits() {
+    let _watchdog = testing::watchdog();
     let cut = Cut {
         direction: Direction::In,
         at: welcome_len() + 200 * 1024,
@@ -595,13 +608,15 @@ fn through_cut(cut: Cut, n: usize) -> (Vec<u8>, Vec<u8>) {
     let mut from_theirs = Vec::new();
     ours.reader.read_to_end(&mut from_theirs).unwrap();
     drop(ours);
-    drop(writer.join().unwrap());
+    within_10s(move || drop(writer.join().unwrap()))
+        .expect("the peer's writer is still blocked after the cut");
     assert!(out_written <= n);
     (from_ours, from_theirs)
 }
 
 #[test]
 fn the_cut_transport_delivers_exactly_the_bytes_before_the_cut_either_way() {
+    let _watchdog = testing::watchdog();
     let n = 50_000;
     let expect: Vec<u8> = (0..n).map(|i| (i % 253) as u8).collect();
     let (out, _) = through_cut(
@@ -624,6 +639,7 @@ fn the_cut_transport_delivers_exactly_the_bytes_before_the_cut_either_way() {
 
 #[test]
 fn a_resume_takes_the_stream_from_a_link_that_has_not_seen_it_drop() {
+    let _watchdog = testing::watchdog();
     let (ours, theirs) = Link::pipe().unwrap();
     let (old_client, _, old_server) = connect(ours, theirs, None, None);
     let mut c = old_client.resumable(CHAN, 1 << 20).unwrap();
@@ -658,6 +674,7 @@ fn a_resume_takes_the_stream_from_a_link_that_has_not_seen_it_drop() {
 
 #[test]
 fn a_gap_counts_from_the_offset_the_hello_gave_though_more_was_read_since() {
+    let _watchdog = testing::watchdog();
     let (ours, theirs) = Link::pipe().unwrap();
     let (_old_client, _, _old_server) = connect(ours, theirs, None, None);
     let mut c = _old_client.resumable(CHAN, 1 << 20).unwrap();
@@ -723,6 +740,7 @@ fn a_gap_counts_from_the_offset_the_hello_gave_though_more_was_read_since() {
 
 #[test]
 fn while_an_answer_stands_a_server_refuses_past_its_cap_and_the_gap_stays_exact() {
+    let _watchdog = testing::watchdog();
     let cut = Cut {
         direction: Direction::In,
         at: welcome_len() + frame_len(0) + frame_len(1),
@@ -768,6 +786,7 @@ fn while_an_answer_stands_a_server_refuses_past_its_cap_and_the_gap_stays_exact(
 
 #[test]
 fn an_answer_withdrawn_lets_the_cap_drop_the_oldest_again() {
+    let _watchdog = testing::watchdog();
     let (ours, theirs) = Link::pipe().unwrap();
     let (client, _, server) = connect(ours, theirs, None, None);
     let s = server.resumable(CHAN, 2 * LEN).unwrap();
@@ -801,6 +820,7 @@ fn stream_bytes(at: usize, n: usize) -> Vec<u8> {
 
 #[test]
 fn repeated_resumes_with_a_stalled_reader_hold_one_window_at_most() {
+    let _watchdog = testing::watchdog();
     let (ours, theirs) = Link::pipe().unwrap();
     let (client, _, server) = connect(ours, theirs, None, None);
     let mut c = client.resumable(CHAN, 1 << 20).unwrap();
@@ -855,6 +875,7 @@ fn end_len() -> u64 {
 
 #[test]
 fn an_end_whose_acknowledgement_a_cut_lost_is_acknowledged_by_the_resume() {
+    let _watchdog = testing::watchdog();
     // The link drops just as the End arrives, before the client can
     // acknowledge it.
     let cut = Cut {
@@ -881,6 +902,7 @@ fn an_end_whose_acknowledgement_a_cut_lost_is_acknowledged_by_the_resume() {
 
 #[test]
 fn a_stream_dropped_while_down_ends_and_cancels_at_the_resume() {
+    let _watchdog = testing::watchdog();
     let (ours, theirs) = Link::pipe().unwrap();
     let (client, _, server) = connect(ours, theirs, None, None);
     let c = client.resumable(CHAN, 1 << 20).unwrap();
@@ -906,6 +928,7 @@ fn a_stream_dropped_while_down_ends_and_cancels_at_the_resume() {
 
 #[test]
 fn a_cut_holds_a_servers_buffer_to_its_cap_with_no_more_sends() {
+    let _watchdog = testing::watchdog();
     let cut = Cut {
         direction: Direction::In,
         at: welcome_len() + frame_len(0),
@@ -921,6 +944,7 @@ fn a_cut_holds_a_servers_buffer_to_its_cap_with_no_more_sends() {
 
 #[test]
 fn a_cancel_a_cut_lost_while_the_link_seemed_up_goes_again_at_the_resume() {
+    let _watchdog = testing::watchdog();
     // The client's chunk 0 goes; the cut takes the first byte after it,
     // which is the Cancel its drop sends.
     let cut = Cut {
@@ -951,6 +975,7 @@ fn a_cancel_a_cut_lost_while_the_link_seemed_up_goes_again_at_the_resume() {
 
 #[test]
 fn a_client_waits_on_the_link_rather_than_pass_its_cap_so_a_cut_finds_it_within() {
+    let _watchdog = testing::watchdog();
     let (ours, theirs) = Link::pipe().unwrap();
     let (client, _, server) = connect(ours, theirs, None, None);
     let cap = 2 * LEN as u64;
@@ -983,6 +1008,7 @@ fn a_client_waits_on_the_link_rather_than_pass_its_cap_so_a_cut_finds_it_within(
 
 #[test]
 fn an_answer_on_a_link_still_up_keeps_its_gap_through_the_resume() {
+    let _watchdog = testing::watchdog();
     let (ours, theirs) = Link::pipe().unwrap();
     let (old_client, _, old_server) = connect(ours, theirs, None, None);
     let mut c = old_client.resumable(CHAN, 1 << 20).unwrap();
@@ -1020,6 +1046,7 @@ fn an_answer_on_a_link_still_up_keeps_its_gap_through_the_resume() {
 
 #[test]
 fn the_cut_transport_drops_the_link_at_a_boundary_with_nothing_more_sent() {
+    let _watchdog = testing::watchdog();
     let n = 20_000;
     let expect: Vec<u8> = (0..n).map(|i| (i % 253) as u8).collect();
     let (out, _) = through_cut(
@@ -1042,6 +1069,7 @@ fn the_cut_transport_drops_the_link_at_a_boundary_with_nothing_more_sent() {
 
 #[test]
 fn a_capped_sender_resumes_while_unread_data_remains() {
+    let _watchdog = testing::watchdog();
     let (ours, theirs) = Link::pipe().unwrap();
     let (client, _, server) = connect(ours, theirs, None, None);
     let cap = 2 * LEN as u64;
@@ -1085,6 +1113,7 @@ fn a_capped_sender_resumes_while_unread_data_remains() {
 
 #[test]
 fn an_outward_cut_loses_what_was_still_on_the_wire_inward() {
+    let _watchdog = testing::watchdog();
     use std::io::Write;
     // Wide margins: a relay may run late under load.
     let latency = Duration::from_secs(2);
@@ -1107,6 +1136,7 @@ fn an_outward_cut_loses_what_was_still_on_the_wire_inward() {
 
 #[test]
 fn an_outward_cut_closes_the_connection_for_a_peer_still_writing() {
+    let _watchdog = testing::watchdog();
     use std::io::Write;
     let cut = Cut {
         direction: Direction::Out,
@@ -1145,6 +1175,7 @@ fn slow() -> Latency {
 
 #[test]
 fn an_inward_cut_still_carries_what_arrives_before_it_outward() {
+    let _watchdog = testing::watchdog();
     use std::io::Write;
     let n = 100_000;
     let cut = Cut {
@@ -1172,6 +1203,7 @@ fn an_inward_cut_still_carries_what_arrives_before_it_outward() {
 
 #[test]
 fn an_outward_cut_still_carries_what_arrives_before_it_inward() {
+    let _watchdog = testing::watchdog();
     use std::io::Write;
     let n = 100_000;
     let cut = Cut {
@@ -1192,6 +1224,7 @@ fn an_outward_cut_still_carries_what_arrives_before_it_inward() {
 
 #[test]
 fn an_inward_cut_ends_the_link_though_the_peer_stopped_reading() {
+    let _watchdog = testing::watchdog();
     use std::io::Write;
     let cut = Cut {
         direction: Direction::In,
@@ -1220,6 +1253,7 @@ fn an_inward_cut_ends_the_link_though_the_peer_stopped_reading() {
 
 #[test]
 fn a_write_across_an_outward_cut_takes_only_the_time_of_what_goes() {
+    let _watchdog = testing::watchdog();
     use std::io::Write;
     let latency = Latency {
         one_way: Duration::ZERO,
@@ -1258,6 +1292,7 @@ fn within_10s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Opti
 
 #[test]
 fn a_reader_ahead_on_the_old_link_past_the_resend_lets_the_stream_go_on() {
+    let _watchdog = testing::watchdog();
     // Link A: the server's stream sends three windows to a raw client that
     // grants credit but acknowledges nothing, so it keeps them all.
     let (ours, theirs) = Link::pipe().unwrap();
@@ -1347,6 +1382,7 @@ fn a_reader_ahead_on_the_old_link_past_the_resend_lets_the_stream_go_on() {
 
 #[test]
 fn a_cancel_while_an_ended_stream_waits_to_resend_sends_its_end() {
+    let _watchdog = testing::watchdog();
     // The server keeps two windows and has ended; the link dropped before
     // the client read any of it.
     let (ours, theirs) = Link::pipe().unwrap();
@@ -1420,6 +1456,7 @@ fn a_cancel_while_an_ended_stream_waits_to_resend_sends_its_end() {
 
 #[test]
 fn a_failed_handshake_on_a_live_link_costs_nothing_at_a_later_disconnect() {
+    let _watchdog = testing::watchdog();
     let (ours, theirs) = Link::pipe().unwrap();
     let (client, _, server) = connect(ours, theirs, None, None);
     let mut c = client.resumable(CHAN, 1 << 20).unwrap();

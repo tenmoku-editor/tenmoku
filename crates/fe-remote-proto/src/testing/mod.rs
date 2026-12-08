@@ -15,7 +15,9 @@ use serde::Serialize;
 use std::cell::Cell;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 thread_local! {
     static SPAWNS_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
@@ -39,6 +41,29 @@ pub(crate) fn injected_spawn_failure() -> std::io::Result<()> {
         }
         None => Ok(()),
     })
+}
+
+/// How long a test under [`watchdog`] may run.
+const HUNG: Duration = Duration::from_secs(50);
+
+/// Fails the test holding what this returns if it's still running after
+/// 50 s, whatever it's blocked on, by ending its process: under nextest,
+/// that test alone.
+#[must_use]
+pub fn watchdog() -> mpsc::Sender<()> {
+    let (done, finished) = mpsc::channel();
+    let test = thread::current().name().unwrap_or("a test").to_owned();
+    thread::spawn(move || {
+        if finished.recv_timeout(HUNG) == Err(mpsc::RecvTimeoutError::Timeout) {
+            // Straight to stderr: the harness's capture would be lost.
+            let _ = writeln!(
+                std::io::stderr(),
+                "{test} hung: still running after {HUNG:?}"
+            );
+            std::process::exit(101);
+        }
+    });
+    done
 }
 
 /// The project a test's `Hello` names.
