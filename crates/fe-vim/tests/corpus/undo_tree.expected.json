@@ -1,0 +1,1340 @@
+{
+  "nvim": "0.12.4",
+  "cases": [
+    {
+      "name": "g_minus_crosses_to_the_abandoned_branch",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xujxg-",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d",
+            "linewise": false
+          },
+          "-": {
+            "text": "d",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "g_plus_back_to_the_newest",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xujxg-g-g+g+",
+      "expect": {
+        "buffer": "abc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d",
+            "linewise": false
+          },
+          "-": {
+            "text": "d",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "counted_g_minus",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxuujjx2g-",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "counted_g_plus",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxuujjx3g-2g+",
+      "expect": {
+        "buffer": "bc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "earlier_count_steps_like_g_minus",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxuujjx:earlier 2<CR>",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "later_count_steps_like_g_plus",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxuujjx:undo 0<CR>:later 2<CR>",
+      "expect": {
+        "buffer": "bc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_jumps_to_a_change",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxuujjx:undo 2<CR>",
+      "expect": {
+        "buffer": "bc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_zero_goes_to_the_original",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xujx:undo 0<CR>",
+      "expect": {
+        "buffer": "abc\ndef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d",
+            "linewise": false
+          },
+          "-": {
+            "text": "d",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "u_after_g_minus_walks_that_branch",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxuujjxg-u",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "ctrl_r_after_undo_n_walks_that_branch",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxuujjx:undo 1<CR><C-r>",
+      "expect": {
+        "buffer": "bc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "g_minus_at_the_oldest_stays",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xug-g-jx",
+      "expect": {
+        "buffer": "abc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d",
+            "linewise": false
+          },
+          "-": {
+            "text": "d",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_unknown_fails",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xujx:undo 7<CR>",
+      "expect": {
+        "buffer": "abc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d",
+            "linewise": false
+          },
+          "-": {
+            "text": "d",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "marks_after_g_minus",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "maxujmbxkmajjmcxg-g-",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        },
+        "marks": {
+          "a": [
+            0,
+            0
+          ],
+          "b": [
+            1,
+            0
+          ],
+          "c": [
+            2,
+            0
+          ]
+        }
+      }
+    },
+    {
+      "name": "g_plus_at_the_newest_stays",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xujxg+g+jx",
+      "expect": {
+        "buffer": "abc\nef\nhi",
+        "cursor": [
+          2,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "g_minus_three_branches",
+      "buffer": "abcdef",
+      "cursor": [
+        0,
+        2
+      ],
+      "keys": "xuiy<Esc>uiz<Esc>g-g-g-",
+      "expect": {
+        "buffer": "abcdef",
+        "cursor": [
+          0,
+          2
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "c",
+            "linewise": false
+          },
+          "-": {
+            "text": "c",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "g_plus_three_branches",
+      "buffer": "abcdef",
+      "cursor": [
+        0,
+        2
+      ],
+      "keys": "xuiy<Esc>uiz<Esc>9g-g+g+g+",
+      "expect": {
+        "buffer": "abzcdef",
+        "cursor": [
+          0,
+          2
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "c",
+            "linewise": false
+          },
+          "-": {
+            "text": "c",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "g_minus_over_dd_branches",
+      "buffer": "a\nb\nc\nd",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "ddujddjddg-g-",
+      "expect": {
+        "buffer": "b\nc\nd",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d\n",
+            "linewise": true
+          },
+          "1": {
+            "text": "d\n",
+            "linewise": true
+          },
+          "2": {
+            "text": "b\n",
+            "linewise": true
+          },
+          "3": {
+            "text": "a\n",
+            "linewise": true
+          }
+        }
+      }
+    },
+    {
+      "name": "g_minus_after_insert_rows",
+      "buffer": "abc\ndef",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "oNew<Esc>uGOtop<Esc>g-",
+      "expect": {
+        "buffer": "abc\nNew\ndef",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {}
+      }
+    },
+    {
+      "name": "g_minus_then_dot",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xujxg-.",
+      "expect": {
+        "buffer": "c\ndef\nghi",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "b",
+            "linewise": false
+          },
+          "-": {
+            "text": "b",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "u_after_g_plus",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxuujjx9g-g+g+u",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "ctrl_r_after_earlier_count",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxuujjx:earlier 3<CR><C-r><C-r>",
+      "expect": {
+        "buffer": "abc\ndef\nhi",
+        "cursor": [
+          2,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "u_after_undo_n_then_runs_out",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxuujjx:undo 2<CR>uuu",
+      "expect": {
+        "buffer": "abc\ndef\nghi",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "later_past_the_newest_stays",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xujx:undo 0<CR>:later 9<CR>",
+      "expect": {
+        "buffer": "abc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d",
+            "linewise": false
+          },
+          "-": {
+            "text": "d",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_deep_other_branch",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        2,
+        1
+      ],
+      "keys": "xkxkxuuu$x:undo 3<CR>",
+      "expect": {
+        "buffer": "ac\ndf\ngi",
+        "cursor": [
+          0,
+          1
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "i",
+            "linewise": false
+          },
+          "-": {
+            "text": "i",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "earlier_then_later_count",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xujx:earlier<CR>:later<CR>",
+      "expect": {
+        "buffer": "abc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d",
+            "linewise": false
+          },
+          "-": {
+            "text": "d",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "g_minus_with_a_count_past_the_oldest",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xujx9g-",
+      "expect": {
+        "buffer": "abc\ndef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d",
+            "linewise": false
+          },
+          "-": {
+            "text": "d",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "new_change_after_g_minus_branches_again",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xujxg-Gxg-g-",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_marks_back",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "maxjmbxujjmax:undo 1<CR>",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          2,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        },
+        "marks": {
+          "a": [
+            2,
+            0
+          ],
+          "b": [
+            1,
+            0
+          ]
+        }
+      }
+    },
+    {
+      "name": "g_minus_extent_start",
+      "buffer": "one two\nthree four\nfive six",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "wdwujwiXY<Esc>g-g-`[",
+      "expect": {
+        "buffer": "one two\nthree four\nfive six",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two",
+            "linewise": false
+          },
+          "-": {
+            "text": "two",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "g_minus_extent_end",
+      "buffer": "one two\nthree four\nfive six",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "wdwujwiXY<Esc>g-g-`]",
+      "expect": {
+        "buffer": "one two\nthree four\nfive six",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two",
+            "linewise": false
+          },
+          "-": {
+            "text": "two",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "g_minus_one_extent_start",
+      "buffer": "one two\nthree four\nfive six",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "wdwujwiXY<Esc>g-`[",
+      "expect": {
+        "buffer": "one \nthree four\nfive six",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two",
+            "linewise": false
+          },
+          "-": {
+            "text": "two",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "g_minus_one_extent_end",
+      "buffer": "one two\nthree four\nfive six",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "wdwujwiXY<Esc>g-`]",
+      "expect": {
+        "buffer": "one \nthree four\nfive six",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two",
+            "linewise": false
+          },
+          "-": {
+            "text": "two",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "g_plus_extent_start",
+      "buffer": "one two\nthree four\nfive six",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "wdwujwiXY<Esc>g-g-g+`[",
+      "expect": {
+        "buffer": "one \nthree four\nfive six",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two",
+            "linewise": false
+          },
+          "-": {
+            "text": "two",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "g_plus_extent_end",
+      "buffer": "one two\nthree four\nfive six",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "wdwujwiXY<Esc>g-g-g+`]",
+      "expect": {
+        "buffer": "one \nthree four\nfive six",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two",
+            "linewise": false
+          },
+          "-": {
+            "text": "two",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_extent_start",
+      "buffer": "one two\nthree four\nfive six",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "wdwujwiXY<Esc>:undo 1<CR>`[",
+      "expect": {
+        "buffer": "one \nthree four\nfive six",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two",
+            "linewise": false
+          },
+          "-": {
+            "text": "two",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_extent_end",
+      "buffer": "one two\nthree four\nfive six",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "wdwujwiXY<Esc>:undo 1<CR>`]",
+      "expect": {
+        "buffer": "one \nthree four\nfive six",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two",
+            "linewise": false
+          },
+          "-": {
+            "text": "two",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_zero_extent",
+      "buffer": "one two\nthree four\nfive six",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "wdwujwiXY<Esc>:undo 0<CR>'[",
+      "expect": {
+        "buffer": "one two\nthree four\nfive six",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two",
+            "linewise": false
+          },
+          "-": {
+            "text": "two",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "earlier_extent_end",
+      "buffer": "one two\nthree four\nfive six",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "wdwujwiXY<Esc>:earlier 1<CR>`]",
+      "expect": {
+        "buffer": "one \nthree four\nfive six",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two",
+            "linewise": false
+          },
+          "-": {
+            "text": "two",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "later_extent_start",
+      "buffer": "one two\nthree four\nfive six",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "wdwujwiXY<Esc>:undo 0<CR>:later 1<CR>`[",
+      "expect": {
+        "buffer": "one \nthree four\nfive six",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two",
+            "linewise": false
+          },
+          "-": {
+            "text": "two",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_dd_extent",
+      "buffer": "one two\nthree four\nfive six",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "jddujjddk:undo 1<CR>`[",
+      "expect": {
+        "buffer": "one two\nfive six",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "five six\n",
+            "linewise": true
+          },
+          "1": {
+            "text": "five six\n",
+            "linewise": true
+          },
+          "2": {
+            "text": "three four\n",
+            "linewise": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rows_g_minus_extent_start",
+      "buffer": "one\ntwo\nthree\nfour\nfive",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "jyjGpuggiX<Esc>g-g-`[",
+      "expect": {
+        "buffer": "one\ntwo\nthree\nfour\nfive",
+        "cursor": [
+          4,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two\nthree\n",
+            "linewise": true
+          },
+          "0": {
+            "text": "two\nthree\n",
+            "linewise": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rows_g_minus_extent_end",
+      "buffer": "one\ntwo\nthree\nfour\nfive",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "jyjGpuggiX<Esc>g-g-`]",
+      "expect": {
+        "buffer": "one\ntwo\nthree\nfour\nfive",
+        "cursor": [
+          4,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two\nthree\n",
+            "linewise": true
+          },
+          "0": {
+            "text": "two\nthree\n",
+            "linewise": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rows_undo_n_extent_start",
+      "buffer": "one\ntwo\nthree\nfour\nfive",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "jyjGpuggiX<Esc>:undo 1<CR>`[",
+      "expect": {
+        "buffer": "one\ntwo\nthree\nfour\nfive\ntwo\nthree",
+        "cursor": [
+          4,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two\nthree\n",
+            "linewise": true
+          },
+          "0": {
+            "text": "two\nthree\n",
+            "linewise": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rows_undo_n_extent_end",
+      "buffer": "one\ntwo\nthree\nfour\nfive",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "jyjGpuggiX<Esc>:undo 1<CR>`]",
+      "expect": {
+        "buffer": "one\ntwo\nthree\nfour\nfive\ntwo\nthree",
+        "cursor": [
+          6,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two\nthree\n",
+            "linewise": true
+          },
+          "0": {
+            "text": "two\nthree\n",
+            "linewise": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rows_g_plus_extent_end",
+      "buffer": "one\ntwo\nthree\nfour\nfive",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "jyjGpuggiX<Esc>g-g-ug+`]",
+      "expect": {
+        "buffer": "one\ntwo\nthree\nfour\nfive\ntwo\nthree",
+        "cursor": [
+          6,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "two\nthree\n",
+            "linewise": true
+          },
+          "0": {
+            "text": "two\nthree\n",
+            "linewise": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rows_undo_back_extent_start",
+      "buffer": "one\ntwo\nthree\nfour\nfive",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "jyjGpkkddggiX<Esc>:undo 1<CR>`[",
+      "expect": {
+        "buffer": "one\ntwo\nthree\nfour\nfive\ntwo\nthree",
+        "cursor": [
+          3,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "four\n",
+            "linewise": true
+          },
+          "0": {
+            "text": "two\nthree\n",
+            "linewise": true
+          },
+          "1": {
+            "text": "four\n",
+            "linewise": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rows_undo_back_extent_end",
+      "buffer": "one\ntwo\nthree\nfour\nfive",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "jyjGpkkddggiX<Esc>:undo 1<CR>`]",
+      "expect": {
+        "buffer": "one\ntwo\nthree\nfour\nfive\ntwo\nthree",
+        "cursor": [
+          3,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "four\n",
+            "linewise": true
+          },
+          "0": {
+            "text": "two\nthree\n",
+            "linewise": true
+          },
+          "1": {
+            "text": "four\n",
+            "linewise": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rows_earlier_extent_end",
+      "buffer": "one\ntwo\nthree\nfour\nfive",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "jyjGpkkddggiX<Esc>:earlier 2<CR>`]",
+      "expect": {
+        "buffer": "one\ntwo\nthree\nfour\nfive\ntwo\nthree",
+        "cursor": [
+          3,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "four\n",
+            "linewise": true
+          },
+          "0": {
+            "text": "two\nthree\n",
+            "linewise": true
+          },
+          "1": {
+            "text": "four\n",
+            "linewise": true
+          }
+        }
+      }
+    }
+  ]
+}

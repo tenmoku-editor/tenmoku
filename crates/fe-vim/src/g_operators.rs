@@ -53,13 +53,19 @@
 //! column 0.
 //!
 //! `g-` and `g+` (`vim.earlier` and `vim.later`, `:help g-`) go to older
-//! and newer text states, `count` of them: in fe-buffer's linear history
-//! they are `u` and `<C-r>`, through the same code, except that running out
-//! doesn't fail (nvim says "Already at oldest change"). They differ from
-//! nvim only after an undo followed by a new change: nvim's undo tree keeps
-//! the undone branch, which `g-` then reaches, while fe-buffer discards it.
-//! Like `u`, neither is repeated by `.`; after an operator or in a visual
-//! mode they cancel. See `ex/earlier.rs` for `:earlier` and `:later`.
+//! and newer text states, `count` of them, through fe-buffer's undo tree
+//! (`:help undo-branches`): to the state whose change number is the
+//! current one's less (or more) `count`, in the order the changes were
+//! made, whichever branch it is on. So after `ix`, `u`, `iy`, `g-` gives
+//! the text with x, and `g-` again the text before either. They undo up to
+//! where the branches meet and redo down the other, each step as `u` or
+//! `<C-r>` takes it (the marks are theirs, the caret the last step's), and
+//! `u` and `<C-r>` then walk the branch reached. Running out stops at the
+//! oldest or newest state without failing (nvim says "Already at oldest
+//! change"); a step another origin's edit would clobber fails and changes
+//! nothing. Like `u`, neither is repeated by `.`; after an operator or in a
+//! visual mode they cancel. See `ex/earlier.rs` for `:earlier` and
+//! `:later`, which share the walk.
 //!
 //! Known differences from nvim, at the edges: its undo puts back the marks
 //! a change moved, which fe-vim's doesn't (`J` alike); with a tab in the
@@ -172,8 +178,9 @@ fn register(registry: &mut Registry<VimCommands>) {
         .expect("vim's context predicate parses");
     for (id, later) in [("vim.earlier", false), ("vim.later", true)] {
         let run = move |target: &mut VimTarget<'_>, actor: &Actor, args: CountArgs| {
-            let count = args.count.unwrap_or(1);
-            history::step_quietly(target, actor, count, later)
+            let count = i64::from(args.count.unwrap_or(1));
+            let step = if later { count } else { -count };
+            history::travel(target, actor, step, history::Measure::Changes)
         };
         registry
             .register_with_args(id, &crate::l10n::command_title(id), run)

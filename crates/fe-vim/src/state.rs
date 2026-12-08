@@ -18,7 +18,7 @@ use crate::search::Pattern;
 use crate::{
     CommandLineKind, LastChange, Motion, Pending, Step, VimKey, VisualKind,
     cmdline::{self, CommandLine},
-    history::{Carets, LandedWrite},
+    history::{Carets, UndoKept},
     insert::{Closing, Completion, OneCommand, Session},
     jump,
     macros::Macros,
@@ -130,6 +130,35 @@ impl PutLanded {
 /// column, the last character search, the open insert session, the last
 /// change for `.`, the carets before each change for `u` and `<C-r>`, and
 /// the marks: they're per editor view, not per buffer as in Vim.
+/// What `:undolist` tells a change's age by: the time now, in
+/// milliseconds since the Unix epoch, and the local time's offset from UTC
+/// in seconds at a moment (given in those milliseconds).
+#[derive(Clone)]
+pub(crate) struct UndoClock {
+    pub(crate) now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    pub(crate) utc_offset: Arc<dyn Fn(u64) -> i32 + Send + Sync>,
+}
+
+impl Default for UndoClock {
+    /// The system's clock, as fe-buffer's history times are by default,
+    /// and UTC: fe-vim can't read the local time zone.
+    fn default() -> Self {
+        Self {
+            now: Arc::new(|| {
+                let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                since.map_or(0, |since| since.as_millis() as u64)
+            }),
+            utc_offset: Arc::new(|_| 0),
+        }
+    }
+}
+
+impl std::fmt::Debug for UndoClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UndoClock")
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct VimState {
     pub(crate) mode: Mode,
@@ -173,8 +202,11 @@ pub struct VimState {
     /// a clone is still closing (see `insert::Closing`).
     pub(crate) changes: u64,
     pub(crate) carets: Carets,
-    /// Where `:earlier` or `:later` by file write last went.
-    pub(crate) landed_write: Option<LandedWrite>,
+    /// The second and the write `:earlier` and `:later` count from, as of
+    /// the last step through the history (see `history::Place`).
+    pub(crate) undo_kept: UndoKept,
+    /// What `:undolist` reads the time from.
+    pub(crate) clock: UndoClock,
     /// Set while `.` replays a change inside its own transaction.
     pub(crate) replaying: bool,
     /// Set in a visual mode: its anchor and cursor.
@@ -299,6 +331,29 @@ impl VimState {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Has `:undolist` tell the age of changes by `now` (milliseconds since
+    /// the Unix epoch, as `fe_buffer::Buffer::set_clock`'s clock) and show
+    /// those 100 seconds old or more in the local time `utc_offset` gives
+    /// (seconds east of UTC at a moment, in those milliseconds). By
+    /// default, the system's clock and UTC.
+    pub fn set_clock(
+        &mut self,
+        now: impl Fn() -> u64 + Send + Sync + 'static,
+        utc_offset: impl Fn(u64) -> i32 + Send + Sync + 'static,
+    ) {
+        self.clock = UndoClock {
+            now: Arc::new(now),
+            utc_offset: Arc::new(utc_offset),
+        };
+    }
+
+    /// Has `:undolist` show times in the local time `utc_offset` gives
+    /// (as [`VimState::set_clock`]'s), on the system's clock: what a host
+    /// passes, such as `kiln_platform::local_time::utc_offset`.
+    pub fn set_utc_offset(&mut self, utc_offset: impl Fn(u64) -> i32 + Send + Sync + 'static) {
+        self.clock.utc_offset = Arc::new(utc_offset);
     }
 
     /// What the last put (`p`, `P`, a visual-mode put, as typed, replayed

@@ -18,7 +18,8 @@
 //! preferred languages, and the [`locale::ActiveLocale`] the string
 //! catalogue follows. [`Capabilities`] says what a
 //! platform does natively, and [`window_options`], [`fonts`] and
-//! [`dialogs`] act on it. [`crash_report`] writes a report of a panic or
+//! [`dialogs`] act on it. [`local_time`] is the local time zone's offset
+//! from UTC. [`crash_report`] writes a report of a panic or
 //! a stalled main thread for the user to send. With the `test-support`
 //! feature, `screenshots` is the golden-screenshot harness for an app's
 //! examples; [`SettleMotion`] is its word to animations.
@@ -35,6 +36,7 @@ pub mod fonts;
 pub mod frame_watch;
 pub mod keys;
 pub mod l10n;
+pub mod local_time;
 pub mod locale;
 pub mod menus;
 #[cfg(feature = "test-support")]

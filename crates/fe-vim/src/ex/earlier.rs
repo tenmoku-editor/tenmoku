@@ -1,53 +1,61 @@
 //! `:ea[rlier]` and `:lat[er]` (`:help :earlier`, `:help :later`): back
-//! (or forward) through the undo history by changes, by time or by file
-//! write. fe-buffer's history is linear, not nvim's tree: a new change after
-//! an undo discards what was undone, so these step along the one line of
-//! states `u` and `<C-r>` walk, and can't reach an abandoned branch as nvim
-//! can. `g-` and `g+` are the same as `:earlier` and `:later` with a count
-//! (see `g_operators.rs`).
+//! (or forward) through the undo tree by changes, by time or by file write,
+//! over every branch fe-buffer keeps, as nvim goes (`:help
+//! undo-branches`). `g-` and `g+` are `:earlier` and `:later` with a count
+//! (see `g_operators.rs`). The rules below are fitted to nvim 0.12, probed
+//! with `nvim --clean --headless`; `history::plan` picks the goal and
+//! `history::travel` goes there.
 //!
-//! - `:earlier {N}` and `:later {N}` (`N` 1 when left out) are `N` times
-//!   `u` or `<C-r>`, through the same code, so the carets and the marks are
-//!   theirs.
-//! - `{N}s`, `{N}m`, `{N}h` and `{N}d` go back (forward) to the state as of
-//!   `N` seconds, minutes, hours or days before (after) the current one's
-//!   time: the time its newest change was made at, or, with every change
-//!   undone, the oldest change's. Back, that undoes the changes made after
-//!   then; forward, it redoes those made up to then.
-//! - `{N}f` goes back (forward) to the text as of the `N`th file write
-//!   before (after) the current one, in the order the writes were made, as
-//!   nvim counts them: from the write `:earlier` or `:later` last went to,
-//!   if nothing has changed, been undone or redone, or been saved since; or
-//!   else from the newest write of the current state; or else, with changes
-//!   since, from the newest write of a state before it, those changes
-//!   counting as one write going back. So
-//!   `:earlier 1f` with changes since the last write reverts them, and
-//!   without, it goes to the write before, even when that saved a state
-//!   later in the history (a save after an undo). Past the oldest write
-//!   `:earlier` goes to before the first change, and past the newest
-//!   `:later` to the newest state. `0f` goes to the write counted from, and
-//!   with none stays. A write whose text undo and redo can no longer reach
-//!   is skipped (see `fe_buffer::Buffer::history_writes`): one discarded as
-//!   a redo by a newer change, a transaction that grew after it was saved,
-//!   or history the limit dropped. nvim keeps a tree, and where two writes
-//!   saved one state, it has the newer only, so it can step otherwise there.
+//! - `:earlier {N}` and `:later {N}` (`N` 1 when left out) go to the state
+//!   whose change number is the current state's less (or more) `N`, on
+//!   whatever branch: after `x`, `u`, `x`, `:earlier` is back to the first
+//!   `x`'s text. Below 0 is the state before the first change; above the
+//!   last change made, that change.
+//! - `{N}s`, `{N}m`, `{N}h` and `{N}d` count whole seconds, from the second
+//!   the current state counts from: the second the change last undone or
+//!   redone was made in, or, after a new change, the second after the one
+//!   it was made in. Going back, the change made nearest to that second
+//!   less `N` of those at or below the current change number is the one to
+//!   go back before (undone, it's what `<C-r>` makes again); going forward,
+//!   of those above it, the one nearest that second plus `N` is the one to
+//!   go to. Two changes made in the same second: back the older, forward
+//!   the newer; two equally near otherwise, the first from the root down,
+//!   each state's newest child first. A time at or before 1970 is the
+//!   state before the first change.
+//! - `{N}f` counts file writes. Each state holds its newest write (nvim
+//!   keeps one a state). The write steps count from is the newest write,
+//!   unless an undo or redo since went over a saved state: redoing to it
+//!   counts from its write, undoing it from the write before. Back, `N`
+//!   writes before that one, the changes since a write, if the current
+//!   state isn't a saved one, counting as one; at or before the first,
+//!   the state before the first change. Forward, `N` after it; past the
+//!   newest write, the newest change made. A write some state holds is
+//!   where it goes, whichever branch and whichever way; otherwise the
+//!   nearest write that way, as for time (back, before its change).
+//!   `0f` is the write counted from. So `:earlier 1f` with changes since
+//!   the last write reverts them, and a write made on a branch since
+//!   abandoned is gone to as any other. A write while the text was no state
+//!   of the tree (see `fe_buffer::UndoNode::with`) is on no state.
 //!
-//! Going past the oldest or newest state stops there and doesn't fail, as
-//! in nvim (which says "Already at oldest change"). Any other argument is
-//! `E475: Invalid argument`; neither takes a range or a `!`. Neither starts
-//! a transaction of its own, and `.` doesn't repeat them.
+//! fe-buffer times changes in milliseconds; nvim in seconds, which these
+//! count by. The second and the write counted from are those fe-vim's own
+//! undo, redo and walks left; after a step taken outside vim (the editor's
+//! Undo), the second is the one just after the current change's, or the
+//! one the change redo would make again was made in, if any, and the
+//! write is the newest. Going past the oldest or newest state stops there
+//! and doesn't fail, as in nvim (which says "Already at oldest change"). A
+//! walk another origin's edit would clobber fails before changing
+//! anything, which stops a `|` chain. Any other argument is `E475: Invalid
+//! argument`; neither takes a range or a `!`. Neither starts a transaction
+//! of its own, and `.` doesn't repeat them.
 
-use std::collections::HashMap;
-
-use fe_buffer::{Buffer, HistoryTime, Origin, TransactionId};
-use fe_command::{Actor, Dispatched, Effect};
-use fe_editor::commands::origin;
+use fe_command::Actor;
 
 use super::super::{Address, ExError, Handled, uncommented};
 use super::{Check, Entry};
 use crate::{
     VimTarget,
-    history::{self, LandedWrite},
+    history::{self, Measure},
 };
 
 pub(super) const EARLIER: Entry = Entry {
@@ -140,197 +148,14 @@ fn travel(
         return Err(ExError::NoRange);
     }
     let step = read(args).ok_or_else(|| ExError::InvalidArgument(args.to_string()))?;
-    if let Step::Changes(count) = step {
-        let count = u32::try_from(count).unwrap_or(u32::MAX);
-        return Ok(history::step_quietly(target, actor, count, later));
-    }
-    crate::commands::follow(target);
-    crate::insert::adopt_closing(target.state);
-    let origin = origin(actor);
-    let Some(plan) = plan(target, &origin, step, later) else {
-        return Ok(Ok(Dispatched::new(Effect::Nothing)));
+    let (count, measure) = match step {
+        Step::Changes(count) => (count, Measure::Changes),
+        Step::Millis(millis) => (millis / 1000, Measure::Seconds),
+        Step::Writes(count) => (count, Measure::Writes),
     };
-    let steps = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
-    let stepped = if plan.goal < plan.now {
-        history::step_quietly(target, actor, steps(plan.now - plan.goal), false)
-    } else {
-        history::step_quietly(target, actor, steps(plan.goal - plan.now), true)
-    };
-    if let Step::Writes(_) = step {
-        // Count the next from the write gone to, if it got there.
-        let buffer = target.model.buffer();
-        let state = here(&buffer.history_times(|of| *of == origin));
-        let (revision, last_write) = (buffer.history_revision(), last_write(&buffer, &origin));
-        drop(buffer);
-        target.state.landed_write =
-            plan.write
-                .filter(|_| state.0 == plan.goal)
-                .map(|number| LandedWrite {
-                    number,
-                    state,
-                    revision,
-                    last_write,
-                });
-    }
-    Ok(stepped)
-}
-
-/// Where `:earlier` or `:later` goes, in states: how many of the origin's
-/// changes are applied (0 with all of them undone, up to every change).
-struct Plan {
-    now: usize,
-    goal: usize,
-    /// For a step by write, the write `goal` is the state of (0 before the
-    /// first change), or `None` past the newest.
-    write: Option<u64>,
-}
-
-/// The current state, from the history's times: how many changes are
-/// applied, and the newest.
-fn here(times: &[HistoryTime]) -> (usize, Option<TransactionId>) {
-    let now = times.iter().take_while(|time| !time.undone).count();
-    (now, now.checked_sub(1).map(|ix| times[ix].transaction))
-}
-
-/// The newest write's number, of those `origin`'s changes can reach; 0 for
-/// none.
-fn last_write(buffer: &Buffer, origin: &Origin) -> u64 {
-    (buffer.history_writes(|of| of == origin).last()).map_or(0, |write| write.number)
-}
-
-/// Where a step by time or by write goes, for `origin`'s changes; `None`
-/// when there's nowhere to go.
-fn plan(target: &VimTarget<'_>, origin: &Origin, step: Step, later: bool) -> Option<Plan> {
-    let buffer = target.model.buffer();
-    let times = buffer.history_times(|of| of == origin);
-    let (now, newest_applied) = here(&times);
-    let newest = times.len();
-    let goal = match step {
-        Step::Changes(_) => return None,
-        Step::Millis(millis) => {
-            // When state `k` (from 1) was made.
-            let at = |k: usize| times[k - 1].at_unix_ms;
-            let current = match (now, times.first()) {
-                (0, Some(first)) => first.at_unix_ms,
-                (0, None) => return None,
-                (now, _) => at(now),
-            };
-            let mut goal = now;
-            if later {
-                let until = current.saturating_add(millis);
-                while goal < newest && at(goal + 1) <= until {
-                    goal += 1;
-                }
-            } else {
-                let since = current.checked_sub(millis);
-                while goal > 0 && since.is_none_or(|since| at(goal) > since) {
-                    goal -= 1;
-                }
-            }
-            goal
-        }
-        Step::Writes(count) => {
-            let states: HashMap<TransactionId, usize> = (times.iter().enumerate())
-                .map(|(ix, time)| (time.transaction, ix + 1))
-                .collect();
-            // Each write's number and state, in the order they were made.
-            let writes: Vec<(u64, usize)> = buffer
-                .history_writes(|of| of == origin)
-                .into_iter()
-                .filter_map(|write| {
-                    let state = match write.transaction {
-                        None => 0,
-                        Some(id) => *states.get(&id)?,
-                    };
-                    Some((write.number, state))
-                })
-                .collect();
-            // Unless nothing else happened since, count from the state.
-            let (revision, newest_write) = (buffer.history_revision(), last_write(&buffer, origin));
-            let landed = (target.state.landed_write).filter(|landed| {
-                landed.state == (now, newest_applied)
-                    && landed.revision == revision
-                    && landed.last_write == newest_write
-            });
-            let (position, at_write) = position(&writes, now, landed);
-            let (goal, write) = travel_writes(&writes, position, at_write, count, later)?;
-            return Some(Plan {
-                now,
-                goal: goal.unwrap_or(newest),
-                write,
-            });
-        }
-    };
-    Some(Plan {
-        now,
-        goal,
-        write: None,
-    })
-}
-
-/// The write the current state counts from, as its place in `writes` from
-/// 1 (0 for none), and whether the state is that write's (no changes since
-/// it): the one `landed` on if it's still there; or else the newest write of
-/// this state, or else the newest of a state before it; or else none.
-fn position(writes: &[(u64, usize)], now: usize, landed: Option<LandedWrite>) -> (usize, bool) {
-    let landed = landed.and_then(|landed| match landed.number {
-        0 => Some(0),
-        number => (writes.iter())
-            .position(|&(of, _)| of == number)
-            .map(|ix| ix + 1),
-    });
-    if let Some(position) = landed {
-        return (position, true);
-    }
-    if let Some(ix) = writes.iter().rposition(|&(_, state)| state == now) {
-        return (ix + 1, true);
-    }
-    match writes.iter().rposition(|&(_, state)| state < now) {
-        Some(ix) => (ix + 1, false),
-        None => (0, false),
-    }
-}
-
-/// `count` writes back (or forward if `later`) from `position`, as nvim
-/// counts them: changes since the write count as one going back. The goal
-/// state (`None` for the newest) and the write's number (0 before the first
-/// change, `None` past the newest); `None` for `0f` with no write to go to.
-fn travel_writes(
-    writes: &[(u64, usize)],
-    position: usize,
-    at_write: bool,
-    count: u64,
-    later: bool,
-) -> Option<(Option<usize>, Option<u64>)> {
-    let nth = |position: usize| writes[position - 1];
-    let ix = u64::try_from(position).unwrap_or(u64::MAX);
-    if count == 0 {
-        let (number, state) = (position > 0).then(|| nth(position))?;
-        return Some((Some(state), Some(number)));
-    }
-    if later {
-        let goal = ix.saturating_add(count);
-        return Some(
-            match usize::try_from(goal)
-                .ok()
-                .filter(|&goal| goal <= writes.len())
-            {
-                Some(goal) => {
-                    let (number, state) = nth(goal);
-                    (Some(state), Some(number))
-                }
-                None => (None, None),
-            },
-        );
-    }
-    let back = count - u64::from(!at_write);
-    Some(match ix.checked_sub(back).filter(|&goal| goal > 0) {
-        Some(goal) => {
-            let (number, state) = nth(goal as usize);
-            (Some(state), Some(number))
-        }
-        None => (Some(0), Some(0)),
-    })
+    let count = i64::try_from(count).unwrap_or(i64::MAX);
+    let step = if later { count } else { -count };
+    Ok(history::travel(target, actor, step, measure))
 }
 
 #[cfg(test)]

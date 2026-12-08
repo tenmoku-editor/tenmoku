@@ -878,6 +878,338 @@
           }
         }
       }
+    },
+    {
+      "name": "undo_n_back",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxjx:undo 1<CR>",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_forward",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxjx:undo 0<CR>:undo 2<CR>",
+      "expect": {
+        "buffer": "bc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_range",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxjx:1undo<CR>",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_abbreviated",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxjx:u 2<CR>",
+      "expect": {
+        "buffer": "bc\nef\nghi",
+        "cursor": [
+          2,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_current",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjx:undo 2<CR>",
+      "expect": {
+        "buffer": "bc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d",
+            "linewise": false
+          },
+          "-": {
+            "text": "d",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_other_branch",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xujx:undo 1<CR>",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          0,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d",
+            "linewise": false
+          },
+          "-": {
+            "text": "d",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_then_undo_key",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxujx:undo 2<CR>u",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_then_redo",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxjx:undo 1<CR>:redo<CR>",
+      "expect": {
+        "buffer": "bc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_bang",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxjx:undo! 1<CR>",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_comment",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjxjx:undo 1 \" why<CR>",
+      "expect": {
+        "buffer": "bc\ndef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "g",
+            "linewise": false
+          },
+          "-": {
+            "text": "g",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_too_large_fails",
+      "buffer": "abc\ndef\nghi",
+      "cursor": [
+        0,
+        0
+      ],
+      "keys": "xjx:undo 99999999999999999999<CR>",
+      "expect": {
+        "buffer": "bc\nef\nghi",
+        "cursor": [
+          1,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d",
+            "linewise": false
+          },
+          "-": {
+            "text": "d",
+            "linewise": false
+          }
+        }
+      }
+    },
+    {
+      "name": "undo_n_after_dd",
+      "buffer": "a\nb\nc\nd",
+      "cursor": [
+        1,
+        0
+      ],
+      "keys": "ddjddujdd:undo 1<CR>",
+      "expect": {
+        "buffer": "a\nc\nd",
+        "cursor": [
+          2,
+          0
+        ],
+        "mode": "n",
+        "registers": {
+          "\"": {
+            "text": "d\n",
+            "linewise": true
+          },
+          "1": {
+            "text": "d\n",
+            "linewise": true
+          },
+          "2": {
+            "text": "d\n",
+            "linewise": true
+          },
+          "3": {
+            "text": "b\n",
+            "linewise": true
+          }
+        }
+      }
     }
   ]
 }

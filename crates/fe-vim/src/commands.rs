@@ -64,6 +64,9 @@ pub fn dispatch(
     let mutates = registry
         .get(&invocation.command)
         .is_some_and(|meta| meta.mutates_buffer);
+    // What the history did since the last command (the editor's Undo, say),
+    // read now so the buffer's events don't pile up between walks.
+    target.state.undo_kept.note();
     let before = history::before(target, mutates);
     let mut dispatched = registry.dispatch(target, invocation);
     let made = match &dispatched {

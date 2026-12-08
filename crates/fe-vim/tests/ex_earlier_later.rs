@@ -1,6 +1,9 @@
-//! `:earlier`, `:later`, `g-` and `g+` over fe-buffer's linear undo
-//! history: by count (as `u` and `<C-r>`), by the time each change was made
-//! (through a fake clock on the buffer) and by file write.
+//! `:earlier`, `:later`, `g-` and `g+` over fe-buffer's undo tree, on
+//! histories with one branch: by count (as `u` and `<C-r>` there), by the
+//! time each change was made (through a fake clock on the buffer) and by
+//! file write. Each answer is nvim 0.12's (`nvim --clean --headless`, the
+//! same keys, each change its own undo block, `:w` for a save).
+//! tests/undo_tree_times.rs has trees of several branches.
 
 use std::sync::{
     Arc,
@@ -72,18 +75,21 @@ fn earlier_by_seconds_uses_entry_times() {
         vim.feed(keys).unwrap();
     }
     assert_eq!(vim.text(), "c\nef\nhi");
-    // The current state is 30 s in: back to 20 s in undoes only the newest.
-    ex(&mut vim, "earlier 10s");
-    assert_eq!(vim.text(), "bc\nef\nhi");
-    // Now 20 s in: back to 10 s in.
+    // Just after a change, the current state counts from the second after
+    // it, 31 s in: back to 21 s in, nearest the change made 20 s in, goes
+    // to before it.
     ex(&mut vim, "earlier 10s");
     assert_eq!(vim.text(), "bc\nef\nghi");
-    // Now 5 s in: forward to 20 s in redoes the change made then, no more.
+    // Now from 20 s in, the change undone: 10 s in is nearest the one made
+    // 5 s in.
+    ex(&mut vim, "earlier 10s");
+    assert_eq!(vim.text(), "bc\ndef\nghi");
+    // Now from 5 s in: forward to 20 s in redoes up to the change made then.
     ex(&mut vim, "later 15s");
     assert_eq!(vim.text(), "bc\nef\nhi");
-    // Less than a change's distance goes nowhere.
+    // 29 s in is nearest the change made 30 s in.
     ex(&mut vim, "later 9s");
-    assert_eq!(vim.text(), "bc\nef\nhi");
+    assert_eq!(vim.text(), "c\nef\nhi");
     ex(&mut vim, "later 10s");
     assert_eq!(vim.text(), "c\nef\nhi");
     // Minutes reach before the first change; hours back to the newest.
@@ -91,13 +97,15 @@ fn earlier_by_seconds_uses_entry_times() {
     assert_eq!(vim.text(), TEXT);
     ex(&mut vim, "later 1h");
     assert_eq!(vim.text(), "c\nef\nhi");
-    // The caret is where `u` would leave it.
+    // From 30 s in (the change redone), 5 s in is the second change's: back
+    // to before it, the caret where `u` would leave it.
     let mut twin = HeadlessVim::new(TEXT, (0, 0));
-    twin.feed("xjxjxggxuu").unwrap();
+    twin.feed("xjxjxggxuuu").unwrap();
     ex(&mut vim, "earlier 25s");
     assert_eq!(vim.text(), twin.text());
     assert_eq!(vim.cursor(), twin.cursor());
-    // Days, and as many seconds as fit.
+    // Days, and as many seconds as fit (where nvim's count overflows and
+    // it stays).
     ex(&mut vim, "later 1d");
     assert_eq!(vim.text(), "c\nef\nhi");
     ex(&mut vim, "earlier 99999999999999999999s");
@@ -150,8 +158,10 @@ fn earlier_1f_goes_to_the_previous_write() {
     ex(&mut vim, "later 1f|later 1f|earlier 0f");
     assert_eq!(vim.text(), "bc\nef\nhi");
 
-    // A write the history can't reach any more, its state discarded as a
-    // redo by a newer change, is skipped.
+    // A newer change leaves the second write on a branch of its own. A
+    // change doesn't move the write counted from, so back from the new
+    // branch is the first write, and forward from before the first change
+    // too; tests/undo_tree_times.rs reaches the abandoned write.
     ex(&mut vim, "later|earlier 2f");
     assert_eq!(vim.text(), "bc\ndef\nghi");
     vim.feed("Gx").unwrap();
@@ -164,11 +174,11 @@ fn earlier_1f_goes_to_the_previous_write() {
     assert_eq!(vim.text(), TEXT);
     ex(&mut vim, "later 1f");
     assert_eq!(vim.text(), "bc\ndef\nghi");
-    // No write at all: nowhere to go for `0f`, before the first change for
-    // `1f`.
+    // No write at all: the write counted from is none, so `0f` is before
+    // the first change, as is `1f`.
     let mut unsaved = three_changes();
     ex(&mut unsaved, "earlier 0f");
-    assert_eq!(unsaved.text(), "bc\nef\nhi");
+    assert_eq!(unsaved.text(), TEXT);
     ex(&mut unsaved, "earlier 1f");
     assert_eq!(unsaved.text(), TEXT);
     ex(&mut unsaved, "later 1f");
@@ -189,38 +199,44 @@ fn writes_count_in_the_order_they_were_made() {
         assert_eq!(vim.text(), "bc\ndef\nghi");
         vim
     };
-    // Back from the last write goes to the third, later in the history
-    // (as nvim 0.12.4 does), then the second and the first.
+    // Back from the last write goes to the third, later in the history,
+    // then the second and the first. Undoing the first change, whose state
+    // holds the fourth write, counts from the third; so back from before
+    // the first change is the third again.
     let mut vim = setup();
-    for text in ["bc\nef\nhi", "bc\nef\nghi", "bc\ndef\nghi", TEXT, TEXT] {
+    for text in ["bc\nef\nhi", "bc\nef\nghi", "bc\ndef\nghi", TEXT, "bc\nef\nhi"] {
         ex(&mut vim, "earlier 1f");
         assert_eq!(vim.text(), text);
     }
-    // And forward again, write by write, then to the newest state.
+    // And forward again from the third: the fourth (the first change's
+    // state, which then counts from the first write), the second, the
+    // third, and round again.
     for text in [
         "bc\ndef\nghi",
         "bc\nef\nghi",
         "bc\nef\nhi",
         "bc\ndef\nghi",
-        "bc\nef\nhi",
+        "bc\nef\nghi",
     ] {
         ex(&mut vim, "later 1f");
         assert_eq!(vim.text(), text);
     }
-    // From the third change, reached by redo, forward is the last write
-    // (as nvim 0.12.4 does).
+    // From the third change, reached by redo, forward is the last write.
+    // Back two from the fourth (the first change's state, counting from the
+    // first write) is before the first change, and `0f` from there is the
+    // third write the undo of the first change left it counting from.
     let mut vim = setup();
     ex(&mut vim, "later 2");
     ex(&mut vim, "later 1f");
     assert_eq!(vim.text(), "bc\ndef\nghi");
     ex(&mut vim, "earlier 2f");
-    assert_eq!(vim.text(), "bc\nef\nghi");
+    assert_eq!(vim.text(), TEXT);
     ex(&mut vim, "later 0f");
-    assert_eq!(vim.text(), "bc\nef\nghi");
+    assert_eq!(vim.text(), "bc\nef\nhi");
 
     // Leaving the write last gone to by undo and coming back by redo counts
     // from the newest write of the state again: the fourth, not the first
-    // gone to (as nvim 0.12.4 does).
+    // gone to.
     let mut vim = setup();
     for _ in 0..3 {
         ex(&mut vim, "earlier 1f");
@@ -254,8 +270,7 @@ fn writes_count_in_the_order_they_were_made() {
     assert_eq!(vim.text(), "bc\ndef\nghi");
 
     // A save after going to a write counts from that save: back is the
-    // write before it, not the one before the write gone to (each step as
-    // nvim 0.12.4 takes it).
+    // write before it, not the one before the write gone to.
     let mut vim = HeadlessVim::new(TEXT, (0, 0));
     for keys in ["x", "jx"] {
         vim.feed(keys).unwrap();
@@ -274,6 +289,8 @@ fn writes_count_in_the_order_they_were_made() {
     }
 }
 
+/// A walk that would undo text another origin has since changed fails
+/// before changing anything, even where its first steps could be taken.
 #[test]
 fn a_conflict_part_way_fails() {
     let ai = Origin::Ai {
@@ -299,24 +316,29 @@ fn a_conflict_part_way_fails() {
         ":earlier 1f<CR>",
     ] {
         let mut vim = setup();
-        vim.feed(keys).unwrap();
-        assert_eq!(vim.text(), "XZZbc\ndef\nghi", "{keys}");
-        assert!(vim.state().failed(), "{keys}");
+        // `g-` fails as a command, as `u` does; the ex line as a line.
+        let fed = vim.feed(keys);
+        assert_eq!(vim.text(), "XZZbc\ndf\nghi", "{keys}");
+        assert!(fed.is_err() || vim.state().failed(), "{keys}");
     }
     // A piped command after the failure doesn't run.
     let mut vim = setup();
-    vim.feed(":earlier 2|later 1<CR>").unwrap();
-    assert_eq!(vim.text(), "XZZbc\ndef\nghi");
-    assert!(vim.state().failed());
+    let fed = vim.feed(":earlier 2|s/b/Q/<CR>");
+    assert_eq!(vim.text(), "XZZbc\ndf\nghi");
+    assert!(fed.is_err() || vim.state().failed());
 }
 
 #[test]
 fn later_past_the_newest_stops_quietly() {
     let mut vim = three_changes();
-    for line in ["later", "later 5", "later 1s", "later 1f", "later 0f"] {
+    for line in ["later", "later 5", "later 1s", "later 1f"] {
         ex(&mut vim, line);
         assert_eq!(vim.text(), "bc\nef\nhi", ":{line}");
     }
+    // With no write, `0f` is before the first change, either way.
+    ex(&mut vim, "later 0f");
+    assert_eq!(vim.text(), TEXT);
+    ex(&mut vim, "later 2");
     ex(&mut vim, "earlier 7");
     assert_eq!(vim.text(), TEXT);
     for line in ["earlier", "earlier 5", "earlier 1d", "earlier 1f"] {

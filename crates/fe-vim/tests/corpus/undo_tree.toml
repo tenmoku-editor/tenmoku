@@ -1,0 +1,302 @@
+# The undo tree for fe-vim's oracle (`:help undo-branches`): `g-` and `g+`
+# step through change numbers across branches, `:earlier {N}` and
+# `:later {N}` as `g-` and `g+` with a count, `:undo {N}` to a change, and
+# `u` and `<C-r>` after them walking the branch reached; the caret and the
+# marks are nvim's. Trees of two or three branches, built with `x`,
+# `i…<Esc>`, `o`, `dd`, `u` and `<C-r>`. An error (E830 for a number nvim
+# hasn't got) ends a case: nvim flushes the keys after it.
+# Hand-written: name, buffer (rows joined with \n, no trailing newline),
+# cursor = [row, byte column] and keys in vim notation. What nvim does with
+# each is recorded in undo_tree.expected.json by the ignored
+# `record_corpus_with_neovim` test; edit a case, then re-record.
+
+[[case]]
+name = "g_minus_crosses_to_the_abandoned_branch"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xujxg-"
+
+[[case]]
+name = "g_plus_back_to_the_newest"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xujxg-g-g+g+"
+
+[[case]]
+name = "counted_g_minus"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxuujjx2g-"
+
+[[case]]
+name = "counted_g_plus"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxuujjx3g-2g+"
+
+[[case]]
+name = "earlier_count_steps_like_g_minus"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxuujjx:earlier 2<CR>"
+
+[[case]]
+name = "later_count_steps_like_g_plus"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxuujjx:undo 0<CR>:later 2<CR>"
+
+[[case]]
+name = "undo_n_jumps_to_a_change"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxuujjx:undo 2<CR>"
+
+[[case]]
+name = "undo_zero_goes_to_the_original"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xujx:undo 0<CR>"
+
+[[case]]
+name = "u_after_g_minus_walks_that_branch"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxuujjxg-u"
+
+[[case]]
+name = "ctrl_r_after_undo_n_walks_that_branch"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxuujjx:undo 1<CR><C-r>"
+
+[[case]]
+name = "g_minus_at_the_oldest_stays"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xug-g-jx"
+
+[[case]]
+name = "undo_n_unknown_fails"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xujx:undo 7<CR>"
+
+[[case]]
+name = "marks_after_g_minus"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "maxujmbxkmajjmcxg-g-"
+
+[[case]]
+name = "g_plus_at_the_newest_stays"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xujxg+g+jx"
+
+[[case]]
+name = "g_minus_three_branches"
+buffer = "abcdef"
+cursor = [0, 2]
+keys = "xuiy<Esc>uiz<Esc>g-g-g-"
+
+[[case]]
+name = "g_plus_three_branches"
+buffer = "abcdef"
+cursor = [0, 2]
+keys = "xuiy<Esc>uiz<Esc>9g-g+g+g+"
+
+[[case]]
+name = "g_minus_over_dd_branches"
+buffer = "a\nb\nc\nd"
+cursor = [0, 0]
+keys = "ddujddjddg-g-"
+
+[[case]]
+name = "g_minus_after_insert_rows"
+buffer = "abc\ndef"
+cursor = [0, 0]
+keys = "oNew<Esc>uGOtop<Esc>g-"
+
+[[case]]
+name = "g_minus_then_dot"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xujxg-."
+
+[[case]]
+name = "u_after_g_plus"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxuujjx9g-g+g+u"
+
+[[case]]
+name = "ctrl_r_after_earlier_count"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxuujjx:earlier 3<CR><C-r><C-r>"
+
+[[case]]
+name = "u_after_undo_n_then_runs_out"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxuujjx:undo 2<CR>uuu"
+
+[[case]]
+name = "later_past_the_newest_stays"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xujx:undo 0<CR>:later 9<CR>"
+
+[[case]]
+name = "undo_n_deep_other_branch"
+buffer = "abc\ndef\nghi"
+cursor = [2, 1]
+keys = "xkxkxuuu$x:undo 3<CR>"
+
+[[case]]
+name = "earlier_then_later_count"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xujx:earlier<CR>:later<CR>"
+
+[[case]]
+name = "g_minus_with_a_count_past_the_oldest"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xujx9g-"
+
+[[case]]
+name = "new_change_after_g_minus_branches_again"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xujxg-Gxg-g-"
+
+[[case]]
+name = "undo_n_marks_back"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "maxjmbxujjmax:undo 1<CR>"
+
+# '[ and '] after a walk, read by jumping to them: the oracle records
+# only a-z and the visual marks.
+
+[[case]]
+name = "g_minus_extent_start"
+buffer = "one two\nthree four\nfive six"
+cursor = [0, 0]
+keys = "wdwujwiXY<Esc>g-g-`["
+
+[[case]]
+name = "g_minus_extent_end"
+buffer = "one two\nthree four\nfive six"
+cursor = [0, 0]
+keys = "wdwujwiXY<Esc>g-g-`]"
+
+[[case]]
+name = "g_minus_one_extent_start"
+buffer = "one two\nthree four\nfive six"
+cursor = [0, 0]
+keys = "wdwujwiXY<Esc>g-`["
+
+[[case]]
+name = "g_minus_one_extent_end"
+buffer = "one two\nthree four\nfive six"
+cursor = [0, 0]
+keys = "wdwujwiXY<Esc>g-`]"
+
+[[case]]
+name = "g_plus_extent_start"
+buffer = "one two\nthree four\nfive six"
+cursor = [0, 0]
+keys = "wdwujwiXY<Esc>g-g-g+`["
+
+[[case]]
+name = "g_plus_extent_end"
+buffer = "one two\nthree four\nfive six"
+cursor = [0, 0]
+keys = "wdwujwiXY<Esc>g-g-g+`]"
+
+[[case]]
+name = "undo_n_extent_start"
+buffer = "one two\nthree four\nfive six"
+cursor = [0, 0]
+keys = "wdwujwiXY<Esc>:undo 1<CR>`["
+
+[[case]]
+name = "undo_n_extent_end"
+buffer = "one two\nthree four\nfive six"
+cursor = [0, 0]
+keys = "wdwujwiXY<Esc>:undo 1<CR>`]"
+
+[[case]]
+name = "undo_zero_extent"
+buffer = "one two\nthree four\nfive six"
+cursor = [0, 0]
+keys = "wdwujwiXY<Esc>:undo 0<CR>'["
+
+[[case]]
+name = "earlier_extent_end"
+buffer = "one two\nthree four\nfive six"
+cursor = [0, 0]
+keys = "wdwujwiXY<Esc>:earlier 1<CR>`]"
+
+[[case]]
+name = "later_extent_start"
+buffer = "one two\nthree four\nfive six"
+cursor = [0, 0]
+keys = "wdwujwiXY<Esc>:undo 0<CR>:later 1<CR>`["
+
+[[case]]
+name = "undo_n_dd_extent"
+buffer = "one two\nthree four\nfive six"
+cursor = [0, 0]
+keys = "jddujjddk:undo 1<CR>`["
+
+[[case]]
+name = "rows_g_minus_extent_start"
+buffer = "one\ntwo\nthree\nfour\nfive"
+cursor = [0, 0]
+keys = "jyjGpuggiX<Esc>g-g-`["
+
+[[case]]
+name = "rows_g_minus_extent_end"
+buffer = "one\ntwo\nthree\nfour\nfive"
+cursor = [0, 0]
+keys = "jyjGpuggiX<Esc>g-g-`]"
+
+[[case]]
+name = "rows_undo_n_extent_start"
+buffer = "one\ntwo\nthree\nfour\nfive"
+cursor = [0, 0]
+keys = "jyjGpuggiX<Esc>:undo 1<CR>`["
+
+[[case]]
+name = "rows_undo_n_extent_end"
+buffer = "one\ntwo\nthree\nfour\nfive"
+cursor = [0, 0]
+keys = "jyjGpuggiX<Esc>:undo 1<CR>`]"
+
+[[case]]
+name = "rows_g_plus_extent_end"
+buffer = "one\ntwo\nthree\nfour\nfive"
+cursor = [0, 0]
+keys = "jyjGpuggiX<Esc>g-g-ug+`]"
+
+[[case]]
+name = "rows_undo_back_extent_start"
+buffer = "one\ntwo\nthree\nfour\nfive"
+cursor = [0, 0]
+keys = "jyjGpkkddggiX<Esc>:undo 1<CR>`["
+
+[[case]]
+name = "rows_undo_back_extent_end"
+buffer = "one\ntwo\nthree\nfour\nfive"
+cursor = [0, 0]
+keys = "jyjGpkkddggiX<Esc>:undo 1<CR>`]"
+
+[[case]]
+name = "rows_earlier_extent_end"
+buffer = "one\ntwo\nthree\nfour\nfive"
+cursor = [0, 0]
+keys = "jyjGpkkddggiX<Esc>:earlier 2<CR>`]"

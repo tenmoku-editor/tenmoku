@@ -1,11 +1,16 @@
 //! `:u[ndo]` and `:red[o]` (`:help :undo`, `:help :redo`): `u` and `<C-r>`
 //! through the same code, so the caret, the marks and the failed flag are
-//! theirs (running out of changes fails). `:undo 0` undoes until nothing
-//! is left, and doesn't fail for having reached the start. `:undo {N}` (or
-//! `:{N}undo`) for N above 0 jumps in nvim's undo tree by change number,
-//! which fe-vim's linear history doesn't number: it is refused, and nothing
-//! changes. `:undo!` is `:undo`; `:redo` takes no range and no `!`. Neither
-//! starts a transaction of its own, and `.` doesn't repeat them.
+//! theirs (running out of changes fails). `:undo {N}` (or `:{N}undo`) goes
+//! to the state after change number `N` in fe-buffer's undo tree, on
+//! whatever branch (`:help undo-branches`), as `g-` and `g+` go (see
+//! `history::travel`): undoing up to where the branches meet and redoing
+//! down to it, after which `u` and `<C-r>` walk that branch. `:undo 0` is
+//! the state before the first change, and doesn't fail for being there
+//! already. A number the tree hasn't got (never made, or dropped by the
+//! history limit) is nvim's `E830: Undo number {N} not found`, and a walk
+//! another origin's edit would clobber fails; either changes nothing.
+//! `:undo!` is `:undo`; `:redo` takes no range and no `!`. Neither starts a
+//! transaction of its own, and `.` doesn't repeat them.
 
 use fe_command::Actor;
 
@@ -13,6 +18,7 @@ use kiln_l10n::tr;
 
 use super::super::{Address, ExError, Handled, uncommented};
 use super::{Check, Entry};
+use crate::messages::coded;
 use crate::{CountArgs, VimTarget, history};
 
 pub(super) const UNDO: Entry = Entry {
@@ -75,16 +81,13 @@ fn run_undo(
         ("", Some((_, end))) => u64::try_from(end).unwrap_or(1),
         (digits, _) => digits.parse::<u64>().unwrap_or(u64::MAX),
     };
-    match number {
-        0 => {
-            let failed = target.state.failed;
-            let done = step(target, actor, false, u32::MAX);
-            target.state.failed = failed;
-            done
-        }
-        number => Err(ExError::Pattern(
-            tr!("vim-undo-number-not-supported", number = number.to_string()).into(),
-        )),
+    match history::undo_to(target, actor, number) {
+        Ok(Some(done)) => Ok(Ok(done)),
+        Ok(None) => Err(ExError::Pattern(coded(
+            "E830",
+            tr!("vim-e830", number = number.to_string()),
+        ))),
+        Err(error) => Ok(Err(error)),
     }
 }
 

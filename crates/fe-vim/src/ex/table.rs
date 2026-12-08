@@ -50,6 +50,8 @@ mod registers;
 mod set;
 #[path = "undo.rs"]
 mod undo;
+#[path = "undolist.rs"]
+mod undolist;
 
 /// One ex command a module defines.
 pub(super) struct Entry {
@@ -101,6 +103,7 @@ pub(super) const COMMANDS: &[Entry] = &[
     set::COMMAND,
     undo::UNDO,
     undo::REDO,
+    undolist::COMMAND,
     earlier::EARLIER,
     earlier::LATER,
 ];

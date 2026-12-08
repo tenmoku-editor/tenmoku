@@ -5817,6 +5817,7 @@ dependencies = [
  "kiln-command",
  "kiln-core",
  "kiln-l10n",
+ "libc",
  "log",
  "objc2 0.6.4",
  "raw-window-handle",

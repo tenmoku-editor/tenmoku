@@ -1,7 +1,7 @@
 //! fe-vim's `:u[ndo]` and `:red[o]` against recorded Neovim:
 //! `tests/corpus/ex_undo.toml` and its expectations, which the ignored
-//! recorder in `tests/oracle.rs` writes; and `:undo {N}`, which fe-vim
-//! refuses.
+//! recorder in `tests/oracle.rs` writes; and `:undo {N}` for a change
+//! number the tree hasn't got.
 
 #[allow(dead_code)]
 use crate::support;
@@ -24,6 +24,11 @@ fn ex_undo_matches_neovim() {
         "undo_bang_fails",
         "dot_after_undo",
         "undo_from_global",
+        "undo_n_back",
+        "undo_n_forward",
+        "undo_n_range",
+        "undo_n_other_branch",
+        "undo_n_then_undo_key",
     ] {
         assert!(
             recorded.iter().any(|case| case.name == name),
@@ -43,13 +48,13 @@ fn ex_undo_matches_neovim() {
     );
 }
 
+/// A number the tree hasn't got is nvim's E830, and changes nothing.
 #[test]
-fn undo_to_a_change_number_is_refused() {
+fn undo_to_an_unknown_change_number_is_e830() {
     for (line, number) in [
-        (":undo 1<CR>", "1"),
-        (":u 2<CR>", "2"),
-        (":1undo<CR>", "1"),
-        (":3u<CR>", "3"),
+        (":undo 4<CR>", "4"),
+        (":u 9<CR>", "9"),
+        (":7undo<CR>", "7"),
         (":undo 18446744073709551615<CR>", "18446744073709551615"),
         (":undo 99999999999999999999999<CR>", "18446744073709551615"),
         (
@@ -65,9 +70,10 @@ fn undo_to_a_change_number_is_refused() {
         assert_eq!(vim.cursor(), cursor, "{line}");
         assert!(vim.state().failed(), "{line}");
         let message = vim.state().message().unwrap_or_default();
-        assert!(
-            message.contains(&format!(":undo {number}: not supported")),
-            "{line}: {message}"
+        assert_eq!(
+            message,
+            format!("E830: Undo number {number} not found"),
+            "{line}"
         );
     }
 }

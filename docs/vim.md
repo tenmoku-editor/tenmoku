@@ -122,8 +122,9 @@ stops, `@{a-z}` plays, `@@` plays the last one, `@:` repeats the
 last command line, and `Q` plays the last recorded macro
 (`crates/fe-vim/src/macros.rs`, `crates/fe-vim/tests/repeat_command_line_oracle.rs`). `.` repeats the
 last change, with a new count if given. `u` and `<C-r>` undo and redo,
-`U` undoes the last changed line, and `g-` `g+` and `:earlier` `:later`
-walk the history.
+`U` undoes the last changed line, and `g-` `g+`, `:undo {N}` and
+`:earlier` `:later` walk the undo tree across its branches, as Neovim's
+do (`crates/fe-vim/src/history.rs`).
 
 **Folds** (`crates/fe-vim/src/folds.rs`): `za zA zc zC zo zO zR zM zv zd
 zD zE`, `zf{motion}`, `zF`, visual `zf`, and `zj zk`.
@@ -186,8 +187,9 @@ full name and fails on E492.
 | `:noh[lsearch]` | Clear the search highlight until the next search. |
 | `:pu[t]` | Put a register as whole lines below (`!`: above) a line. |
 | `:se[t]` | Set `wrap`, `number`/`nu`, `relativenumber`/`rnu`, `cursorline`/`cul`, `scrolloff`/`so`, `tabstop`/`ts`, `shiftwidth`/`sw`, `expandtab`/`et`, `clipboard`/`cb`, `ignorecase`/`ic`, `smartcase`/`scs` or `incsearch`/`is` for this session (`crates/fe-vim/src/ex/set.rs`). |
-| `:u[ndo]` `:red[o]` | Undo and redo, as `u` and `<C-r>`. |
-| `:ea[rlier]` `:lat[er]` | Go back or forward through the undo history by changes, time or file writes. |
+| `:u[ndo]` `:red[o]` | Undo and redo, as `u` and `<C-r>`; `:undo {N}` goes to the state after change N (`:undo 0` before the first). |
+| `:ea[rlier]` `:lat[er]` | Go back or forward through the undo tree by changes, time or file writes, across branches. |
+| `:undol[ist]` | List the undo tree's leaves in a picker, with Neovim's columns; choosing one goes there as `:undo {N}`. |
 | `:marks` `:delm[arks]` | List marks in a picker; delete marks. |
 | `:ju[mps]` `:changes` `:cle[arjumps]` | List the jumplist or changelist in a picker; clear the jumplist. |
 | `:reg[isters]` `:di[splay]` | List registers in a picker; choosing one puts it. |
@@ -259,7 +261,6 @@ nothing. `crates/fe-vim/tests/ex_unsupported_doc.rs` runs each one.
 - `tag`
 - `terminal`
 - `undojoin`
-- `undolist`
 - `update`
 - `vertical`
 - `windo`
@@ -270,7 +271,6 @@ nothing. `crates/fe-vim/tests/ex_unsupported_doc.rs` runs each one.
 - `set foldmethod=indent` — refused: `foldmethod: not supported yet`
 - `set clipboard=unnamed` — refused: `clipboard=unnamed: not supported`
 - `sort x` — refused: `:sort x: not supported yet`
-- `undo 3` — refused: `:undo 3: not supported`
 - `put =` — refused: `the = register: not supported`
 - `on 2` — refused: `a window number: not supported yet`
 - `sp +3 file` — refused: `+cmd and ++opt: not supported yet`
@@ -494,11 +494,13 @@ refused as an unsupported offset (`crates/fe-vim/src/lib.rs`).
   `'"` (`crates/fe-vim/src/marks.rs`). Undo doesn't put back a mark its
   change deleted or moved (`crates/fe-vim/src/lib.rs`, "Known limits").
   Marks on rows `:m` moves stay behind on their rows (`crates/fe-vim/src/ex.rs`).
-- **Undo.** The history is linear, not Neovim's tree, so `:earlier`,
-  `:later`, `g-` and `g+` can't reach an abandoned branch, and `:undo {N}`
-  is refused (`crates/fe-vim/src/ex/earlier.rs`,
-  `crates/fe-vim/src/ex/undo.rs`, `crates/fe-vim/src/g_operators.rs`). A
-  change that changes no text leaves no undo step (`crates/fe-vim/src/lib.rs`).
+- **Undo.** The undo tree is walked as Neovim's is, but each origin has a
+  tree of its own: `g-`, `:undo {N}` and `:earlier` walk only the typing
+  origin's changes, and one that would undo text another origin has since
+  changed fails, changing nothing (`crates/fe-vim/src/history.rs`,
+  `crates/fe-vim/src/ex/earlier.rs`). A change that changes no text leaves
+  no undo step, so after `x` on an empty line the change numbers differ
+  from Neovim's (`crates/fe-vim/src/lib.rs`).
 - **Macros.** `q` starts recording only in normal mode with nothing
   pending, `@` plays only from normal mode, and only `a`–`z`, `@` and `:`
   play (`crates/fe-vim/src/reducer.rs`). A macro's changes are undone one at

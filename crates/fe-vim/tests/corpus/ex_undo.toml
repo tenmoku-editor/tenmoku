@@ -1,10 +1,9 @@
 # Ex `:u[ndo]` and `:red[o]` cases for fe-vim's oracle: they undo and redo as
-# `u` and `<C-r>` do, `:undo 0` undoes every change, and `:undo {N}` for N
-# above 0 (nvim's undo tree numbers, which fe-vim's linear history lacks) is
-# one fe-vim refuses, so only a change number nvim hasn't got (its E830,
-# which ends the case) is here. A bang is
-# `:undo`'s own and an error for `:redo`. An error ends a case: nvim
-# flushes the keys after it.
+# `u` and `<C-r>` do, `:undo 0` undoes every change, and `:undo {N}` (or
+# `:{N}undo`) goes to the state after change N in the undo tree, on whatever
+# branch, `u` and `<C-r>` then walking that branch; a change number nvim
+# hasn't got is its E830, which ends the case. A bang is `:undo`'s own and an
+# error for `:redo`. An error ends a case: nvim flushes the keys after it.
 # Hand-written: name, buffer (rows joined with \n, no trailing newline),
 # cursor = [row, byte column] and keys in vim notation. What nvim does with
 # each is recorded in ex_undo.expected.json by the ignored
@@ -213,3 +212,75 @@ name = "undo_then_new_change_then_redo_fails"
 buffer = "abc\ndef\nghi"
 cursor = [0, 0]
 keys = "xu:undo<CR>jx:redo<CR>"
+
+[[case]]
+name = "undo_n_back"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxjx:undo 1<CR>"
+
+[[case]]
+name = "undo_n_forward"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxjx:undo 0<CR>:undo 2<CR>"
+
+[[case]]
+name = "undo_n_range"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxjx:1undo<CR>"
+
+[[case]]
+name = "undo_n_abbreviated"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxjx:u 2<CR>"
+
+[[case]]
+name = "undo_n_current"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjx:undo 2<CR>"
+
+[[case]]
+name = "undo_n_other_branch"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xujx:undo 1<CR>"
+
+[[case]]
+name = "undo_n_then_undo_key"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxujx:undo 2<CR>u"
+
+[[case]]
+name = "undo_n_then_redo"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxjx:undo 1<CR>:redo<CR>"
+
+[[case]]
+name = "undo_n_bang"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxjx:undo! 1<CR>"
+
+[[case]]
+name = "undo_n_comment"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjxjx:undo 1 \" why<CR>"
+
+[[case]]
+name = "undo_n_too_large_fails"
+buffer = "abc\ndef\nghi"
+cursor = [0, 0]
+keys = "xjx:undo 99999999999999999999<CR>"
+
+[[case]]
+name = "undo_n_after_dd"
+buffer = "a\nb\nc\nd"
+cursor = [1, 0]
+keys = "ddjddujdd:undo 1<CR>"

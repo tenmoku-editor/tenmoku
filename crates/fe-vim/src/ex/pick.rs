@@ -43,6 +43,9 @@ pub enum PickThen {
     At { row: u32, column: u32 },
     /// Switch to buffer `N`, as `:b N` does.
     Buffer(u32),
+    /// Go to the state after change number `N` in the undo tree, as
+    /// `:undo N` does.
+    Undo(u64),
 }
 
 impl PickThen {
@@ -86,6 +89,10 @@ impl PickThen {
             Self::Buffer(number) => {
                 let command = CommandId::parse("vim.ex_line").expect("vim command IDs are valid");
                 Invocation::new(command).args(serde_json::json!({"text": format!("b {number}")}))
+            }
+            Self::Undo(number) => {
+                let command = CommandId::parse("vim.ex_line").expect("vim command IDs are valid");
+                Invocation::new(command).args(serde_json::json!({"text": format!("undo {number}")}))
             }
             Self::Put(name) => {
                 let command = CommandId::parse("vim.put").expect("vim command IDs are valid");

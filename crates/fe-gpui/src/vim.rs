@@ -1370,6 +1370,8 @@ impl EditorView {
         self.end_search_preview(true);
         self.vim = enabled.then(|| {
             let mut state = VimState::new();
+            // `:undolist` shows times as the user's clock read them.
+            state.set_utc_offset(kiln_platform::local_time::utc_offset);
             if let Some(vim) = cx.try_global::<Vim>() {
                 state.set_jump_on_s(vim.jump_on_s);
                 state.set_jump_style(vim.jump_style);
@@ -3705,6 +3707,64 @@ impl EditorView {
 
 #[cfg(test)]
 mod tests;
+
+/// `:undolist` through the vim state an editor makes: its times are local.
+#[cfg(test)]
+mod local_time_tests {
+    use fe_buffer::Buffer;
+    use fe_command::{Invocation, Value};
+    use fe_editor::EditorModel;
+    use fe_vim::HostCommand;
+    use gpui::{Focusable as _, TestAppContext};
+
+    use crate::{EditorTheme, EditorView, commands::RunCommand, init, set_vim_enabled};
+
+    /// Set in the child [`undolist_shows_local_times`] runs.
+    const CHILD: &str = "FE_GPUI_UNDOLIST_TEST_ZONE";
+
+    /// Runs itself again in a child with a zone 5:30 east of UTC (`TZ`
+    /// is read once per process), where a change made at
+    /// 2001-09-09 01:46:40 UTC lists as made at 07:16:40 that day.
+    #[gpui::test]
+    fn undolist_shows_local_times(cx: &mut TestAppContext) {
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "vim::local_time_tests::undolist_shows_local_times",
+                    "--test-threads=1",
+                ])
+                .env("TZ", "XST-5:30")
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        cx.update(init);
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut model = EditorModel::new(Buffer::new("abc"), None);
+            model.buffer_mut().set_clock(|| 1_000_000_000_000);
+            EditorView::new(model, EditorTheme::default_dark(cx), cx)
+        });
+        cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+        cx.update(|_, cx| set_vim_enabled(cx, true));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("x :");
+        // The line submitted as the status bar's command line does.
+        let submit = Invocation::of("vim.command_line_submit")
+            .unwrap()
+            .args(Value::from_iter([("text", "undolist")]));
+        cx.update(|window, cx| window.dispatch_action(Box::new(RunCommand(submit)), cx));
+        cx.run_until_parked();
+        let command = view.update(cx, |view, _| view.take_vim_host_command());
+        let Some(HostCommand::Pick(pick)) = command else {
+            panic!("{command:?}");
+        };
+        assert_eq!(pick.rows.len(), 1);
+        assert_eq!(pick.rows[0].cells[2], "2001/09/09 07:16:40");
+    }
+}
 
 #[cfg(test)]
 mod insert_tests;

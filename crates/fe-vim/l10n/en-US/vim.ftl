@@ -87,6 +87,14 @@ vim-jumps-title = Jumps
 vim-jumps-header = jump line  col file/text
 vim-changes-title = Changes
 vim-changes-header = change line  col text
+vim-undolist-title = Undo Tree Leaves
+vim-undolist-header = number changes  when               saved
+# `:undolist`'s when column for a change under 100 seconds old.
+vim-undolist-seconds-ago = { $seconds ->
+    [one] { $seconds } second ago
+   *[other] { $seconds } seconds ago
+}
+vim-undolist-nothing = Nothing to undo
 vim-marks-title = Marks
 vim-marks-header = mark line  col file/text
 vim-e283 = No marks matching "{ $marks }"
@@ -99,7 +107,7 @@ vim-e682 = Invalid search pattern or delimiter
 vim-e353 = Nothing in register { $register }
 vim-put-expression-register = the = register: not supported
 # `{ $number }` is the change number as fe-vim read it (saturating at 2^64 - 1).
-vim-undo-number-not-supported = :undo { $number }: not supported
+vim-e830 = Undo number { $number } not found
 vim-global-not-found = Pattern not found: { $pattern }
 vim-global-every-line = Pattern found in every line: { $pattern }
 vim-normal-fe-refused = fe: commands don't run inside :normal
