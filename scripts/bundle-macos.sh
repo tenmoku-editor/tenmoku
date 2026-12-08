@@ -7,6 +7,8 @@ root=$(cd "$here/.." && pwd)
 macos="$root/crates/fastedit/macos"
 icon_png="$root/crates/fastedit/assets/icon/fastedit-1024.png"
 
+. "$here/release-version.sh"
+
 default_preview_feed_url=https://github.com/tenmoku-editor/tenmoku/releases/download/preview/appcast-preview.xml
 
 usage() {
@@ -152,24 +154,14 @@ if [ -z "$version" ]; then
 	' "$root/Cargo.toml")
 	[ -n "$version" ] || die "no [workspace.package] version in $root/Cargo.toml"
 fi
-# X.Y.Z, or X.Y.Z-preview.N with N a number without a leading zero. Sparkle's comparator drops
-# everything from a "-" on (0.3.0-preview.1, 0.3.0-preview.2 and 0.3.0 compare equal), so a
-# preview's CFBundleVersion is X.Y.Z.preview.N: the letters make it older than X.Y.Z, and N
-# orders previews numerically. CFBundleShortVersionString keeps the version as given.
+# Sparkle's comparator drops everything from a "-" on (0.3.0-preview.1, 0.3.0-preview.2 and
+# 0.3.0 compare equal), so a preview's CFBundleVersion is X.Y.Z.preview.N: the letters make it
+# older than X.Y.Z, and N orders previews numerically. CFBundleShortVersionString keeps the
+# version as given.
+is_version "$version" || die "version must be X.Y.Z or X.Y.Z-preview.N, got '$version'"
 build_version=$version
 case "$version" in
-*-preview.*)
-	base=${version%%-preview.*}
-	n=${version#*-preview.}
-	case "$base" in
-	"" | *[!0-9.]* | .* | *. | *..*) die "version must be X.Y.Z or X.Y.Z-preview.N, got '$version'" ;;
-	esac
-	case "$n" in
-	"" | *[!0-9]* | 0?*) die "version must be X.Y.Z or X.Y.Z-preview.N, got '$version'" ;;
-	esac
-	build_version=$base.preview.$n
-	;;
-*[!0-9.]* | .* | *. | *..*) die "version must be X.Y.Z or X.Y.Z-preview.N, got '$version'" ;;
+*-preview.*) build_version=${version%%-preview.*}.preview.${version#*-preview.} ;;
 esac
 
 [ -f "$binary" ] || die "binary not found: $binary (this script does not build; run cargo build --release -p fastedit)"

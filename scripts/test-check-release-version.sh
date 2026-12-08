@@ -14,7 +14,7 @@ fail() {
 ok() { echo "ok: $*"; }
 
 mkdir -p "$t/scripts" "$t/release-notes"
-cp "$here/check-release-version.sh" "$t/scripts/"
+cp "$here/check-release-version.sh" "$here/release-version.sh" "$t/scripts/"
 check="$t/scripts/check-release-version.sh"
 
 # setup VERSION: Cargo.toml at VERSION, notes for it.
@@ -57,6 +57,21 @@ for bad in 0.3.0-preview 0.3.0-preview.01 0.3.0-rc.1 0.3.0-preview. 0.3.0-previe
 	refuses "v$bad"
 done
 ok "v0.3.0-preview, v0.3.0-preview.01, v0.3.0-rc.1 and other malformed tags are refused, even when Cargo.toml has them"
+for bad in 1-preview.2 0.3-preview.2 0.3.0.4-preview.2 00.3.0-preview.2; do
+	setup "$bad"
+	refuses "v$bad"
+	grep -q 'X\.Y\.Z-preview\.N' "$t/log" || fail "v$bad: the message does not name X.Y.Z-preview.N: $(cat "$t/log")"
+	if sh "$check" --notes "$bad" >"$t/log" 2>&1; then
+		fail "--notes $bad was accepted"
+	fi
+	grep -q 'X\.Y\.Z-preview\.N' "$t/log" || fail "--notes $bad: $(cat "$t/log")"
+done
+ok "a base that is not three numbers without leading zeros is refused, as a tag and by --notes"
+for good in 0.4.0-preview.4 0.4.0 10.0.1-preview.12; do
+	setup "$good"
+	accepts "v$good"
+done
+ok "v0.4.0-preview.4, v0.4.0 and v10.0.1-preview.12 are accepted"
 setup 0.3.0-preview.2
 refuses 0.3.0-preview.2
 ok "a tag without its v is refused"

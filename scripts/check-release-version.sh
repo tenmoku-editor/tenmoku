@@ -5,8 +5,8 @@
 # release's tag, so a release tagged otherwise would offer itself as its own update. The notes
 # file is the GitHub release's body, the Sparkle appcast's description and the What's New tab's
 # text (its rules: crates/fe-workbench/src/whats_new.rs).
-# A tag is vX.Y.Z or vX.Y.Z-preview.N (N a number without a leading zero); nothing else, so
-# v0.3.0-preview, v0.3.0-preview.01 and v0.3.0-rc.1 are refused even if Cargo.toml says so.
+# A tag is vX.Y.Z or vX.Y.Z-preview.N (numbers without leading zeros: scripts/release-version.sh);
+# nothing else, so v0.3-preview.2, v0.3.0-preview, v0.3.0-preview.01 and v0.3.0-rc.1 are refused even if Cargo.toml says so.
 # Usage: scripts/check-release-version.sh vX.Y.Z[-preview.N]
 #        scripts/check-release-version.sh --notes X.Y.Z[-preview.N]   (the notes file only)
 set -eu
@@ -15,19 +15,7 @@ die() {
 	echo "check-release-version: $*" >&2
 	exit 1
 }
-
-# is_version V: V is X.Y.Z or X.Y.Z-preview.N.
-is_version() {
-	base=${1%%-preview.*}
-	case "$base" in
-	"" | *[!0-9.]* | .* | *. | *..*) return 1 ;;
-	esac
-	[ "$base" != "$1" ] || return 0
-	n=${1#*-preview.}
-	case "$n" in
-	"" | *[!0-9]* | 0?*) return 1 ;;
-	esac
-}
+. "$root/scripts/release-version.sh"
 
 # check_notes X.Y.Z: the file is there and not empty, and no line of it breaks a line-level rule:
 # a line starting with "# " (an H1: the What's New tab and the release add their own title), a
@@ -63,6 +51,7 @@ version_of_cargo() {
 case "${1-}" in
 --notes)
 	[ $# -eq 2 ] && [ -n "$2" ] || die "usage: check-release-version.sh --notes X.Y.Z[-preview.N]"
+	is_version "$2" || die "the version '$2' isn't X.Y.Z or X.Y.Z-preview.N (numbers without leading zeros)"
 	check_notes "$2"
 	exit 0
 	;;
@@ -72,7 +61,7 @@ esac
 version=$(version_of_cargo)
 [ -n "$version" ] || die "no [workspace.package] version in $root/Cargo.toml"
 case "$1" in
-v*) is_version "${1#v}" || die "the tag '$1' isn't vX.Y.Z or vX.Y.Z-preview.N (N a number without a leading zero)" ;;
+v*) is_version "${1#v}" || die "the tag '$1' isn't vX.Y.Z or vX.Y.Z-preview.N (numbers without leading zeros)" ;;
 *) die "the tag '$1' isn't vX.Y.Z or vX.Y.Z-preview.N" ;;
 esac
 case "$1" in

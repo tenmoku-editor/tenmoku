@@ -74,6 +74,16 @@ for bad in 0.3.0-preview 0.3.0-preview.01 0.3.0-preview.x 0.3.0-rc.1 0.3.0-previ
 	fi
 done
 ok "preview versions: short string kept, CFBundleVersion X.Y.Z.preview.N, malformed refused"
+for bad in 1-preview.2 0.3-preview.2 0.3.0.4-preview.2 00.3.0-preview.2; do
+	if "$bundle" --binary "$t/tenmoku" --out "$t/pv" --version "$bad" >"$t/pv.log" 2>&1; then
+		fail "--version $bad was accepted"
+	fi
+	grep -q 'X\.Y\.Z-preview\.N' "$t/pv.log" || fail "--version $bad: $(cat "$t/pv.log")"
+done
+[ "$(build_of 0.4.0-preview.4)" = "0.4.0-preview.4 0.4.0.preview.4" ] || fail "0.4.0-preview.4 short/build wrong"
+[ "$(build_of 0.4.0)" = "0.4.0 0.4.0" ] || fail "0.4.0 short/build wrong"
+[ "$(build_of 10.0.1-preview.12)" = "10.0.1-preview.12 10.0.1.preview.12" ] || fail "10.0.1-preview.12 short/build wrong"
+ok "malformed bases refused; 0.4.0-preview.4, 0.4.0 and 10.0.1-preview.12 bundle"
 
 # Sparkle's own comparator orders those build versions: prev stable < preview.1 < preview.2 <
 # preview.10 < stable. Needs clang and a fetched Sparkle.framework (SPARKLE_FRAMEWORK or the

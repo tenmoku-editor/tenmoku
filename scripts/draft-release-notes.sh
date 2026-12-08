@@ -1,6 +1,8 @@
 #!/bin/sh
 # Draft release notes from git log, grouped by task type. See --help.
 set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/release-version.sh"
 
 usage() {
 	cat <<'EOF'
@@ -60,17 +62,7 @@ done
 git rev-parse --git-dir >/dev/null 2>&1 || die "not in a git repository"
 if [ -n "$version" ]; then
 	[ -z "$out" ] || die "--version and --out are two ways to say where the draft goes: pass one"
-	# X.Y.Z or X.Y.Z-preview.N, the forms scripts/check-release-version.sh accepts.
-	base=${version%%-preview.*}
-	case "$base" in
-	"" | *[!0-9.]* | .* | *. | *..*) die "--version must be X.Y.Z or X.Y.Z-preview.N, got '$version'" ;;
-	esac
-	if [ "$base" != "$version" ]; then
-		n=${version#*-preview.}
-		case "$n" in
-		"" | *[!0-9]* | 0?*) die "--version must be X.Y.Z or X.Y.Z-preview.N, got '$version'" ;;
-		esac
-	fi
+	is_version "$version" || die "--version must be X.Y.Z or X.Y.Z-preview.N, got '$version'"
 	top=$(git rev-parse --show-toplevel)
 	out="$top/release-notes/$version.md"
 fi

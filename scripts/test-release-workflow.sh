@@ -72,7 +72,7 @@ awk '
 # check-release-version.sh in a temp copy of the layout: scripts/, Cargo.toml, release-notes/.
 lay="$t/layout"
 mkdir -p "$lay/scripts" "$lay/release-notes"
-cp "$here/check-release-version.sh" "$lay/scripts/"
+cp "$here/check-release-version.sh" "$here/release-version.sh" "$lay/scripts/"
 check="$lay/scripts/check-release-version.sh"
 version=1.2.3
 printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "%s"\nedition = "2024"\n' "$version" >"$lay/Cargo.toml"
@@ -161,7 +161,7 @@ printf '%s\n\n## Unsorted\n\n- Something.\n' "$good" >"$notes"
 refused "an Unsorted heading" "release-notes/1.2.3.md:13: the draft's heading \"## Unsorted\""
 printf '## Fixed\n\n- A fix ]]> that ends CDATA.\n' >"$notes"
 refused "]]>" "release-notes/1.2.3.md:3: holds ]]>"
-"$check" "v$version.1" >"$t/check.log" 2>&1 && fail "a wrong tag passed"
+"$check" "v1.2.4" >"$t/check.log" 2>&1 && fail "a wrong tag passed"
 grep -q "isn't v$version" "$t/check.log" || fail "a wrong tag's message: $(cat "$t/check.log")"
 ok "a wrong tag is still refused for the tag, before its notes are read"
 

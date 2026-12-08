@@ -188,6 +188,15 @@ for bad in 0.12.1-preview 0.12.1-preview.01 0.12.1-rc.1 v0.12.1 -preview.1; do
 		fail "--version $bad was accepted"
 	fi
 done
+for bad in 1-preview.2 0.3-preview.2 0.3.0.4-preview.2 00.3.0-preview.2; do
+	if RGT="$t/rgt" "$draft" --version "$bad" >/dev/null 2>"$t/err.log"; then
+		fail "--version $bad was accepted"
+	fi
+	grep -q 'X\.Y\.Z-preview\.N' "$t/err.log" || fail "--version $bad: $(cat "$t/err.log")"
+done
+for good in 0.4.0-preview.4 0.4.0 10.0.1-preview.12; do
+	RGT="$t/rgt" "$draft" --version "$good" >/dev/null 2>"$t/err.log" || { cat "$t/err.log"; fail "--version $good was refused"; }
+done
 if RGT="$t/rgt" "$draft" --version 0.12.2 --out "$t/x.md" >/dev/null 2>&1; then
 	fail "--version with --out was accepted"
 fi
