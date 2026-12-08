@@ -40,6 +40,14 @@
 //! drag or [`DockState::max_size`] stops at what leaves the centre its
 //! least, as [`track_centre`], which the shell draws in it, measured it.
 //!
+//! A dock that opens takes its size at once, the centre beside it laid out
+//! once: only its column's content arrives, fading in from
+//! [`ARRIVAL_OFFSET`] toward the dock's edge over [`MOTION_BASE`]
+//! (kiln-ui's tween, settled with Reduce Motion). A bottom dock's rail,
+//! drawn while it was closed, isn't new: it's in its place, as the title
+//! row it leads is, from the first frame. Focus moves into it at once, as
+//! without the motion. Closing it, and dragging its edge, are instant.
+//!
 //! ```ignore
 //! let dock = cx.new(|cx| {
 //!     let mut dock = Dock::new(DockPosition::Left);
@@ -68,8 +76,9 @@ use kiln_command::{Invocation, Source, Value};
 use kiln_l10n::tr;
 use kiln_platform::{command_actions::dispatch_invocation, keys};
 use kiln_ui::{
-    ActiveTheme as _, ActivityRail, Badge, BadgeTone, Icon, IconButton, MenuEntry, MenuPanel,
-    RAIL_WIDTH, RailButton, Role, TAB_HEIGHT, Tab, TabBar, Tooltip, UI_HEADING, ui_theme,
+    ActiveTheme as _, ActivityRail, Badge, BadgeTone, Icon, IconButton, MOTION_BASE, MenuEntry,
+    MenuPanel, RAIL_WIDTH, RailButton, Role, TAB_HEIGHT, Tab, TabBar, Tooltip, Tween, UI_HEADING,
+    ui_theme,
 };
 
 use crate::KeyHints;
@@ -88,6 +97,9 @@ pub const MIN_DOCK_WIDTH: Pixels = px(160.);
 pub const MIN_DOCK_HEIGHT: Pixels = px(80.);
 /// How far across the inner edge's handle is, centred on its 1 px border.
 const HANDLE: f32 = 5.;
+/// How far toward its edge an opening dock's content starts, at opacity
+/// 0, on its way into place.
+pub const ARRIVAL_OFFSET: Pixels = px(8.);
 
 /// Where the centre that a window's docks surround was last laid out, and
 /// the window's content size then.
@@ -488,6 +500,8 @@ pub struct DrawnDock {
     hint: Rc<Cell<Bounds<Pixels>>>,
     /// The layer over the column the indicator is drawn in.
     layer: Rc<Cell<Bounds<Pixels>>>,
+    /// The opacity the column's content was drawn at.
+    opacity: Rc<Cell<f32>>,
 }
 
 impl DrawnDock {
@@ -510,6 +524,13 @@ impl DrawnDock {
         }
         let count = self.layout.children_count();
         self.layout.bounds_for_item(count.checked_sub(1)?)
+    }
+
+    /// The opacity the column's content (its title row and panel, or its
+    /// groups) was last drawn at: 1 at rest, less as it arrives in a dock
+    /// that opened ([`ARRIVAL_OFFSET`]).
+    pub fn content_opacity(&self) -> f32 {
+        self.opacity.get()
     }
 
     /// Where the dock's column, its title row then its panel, was laid
@@ -751,6 +772,11 @@ pub struct DockState {
     divider_press: Option<DividerPress>,
     /// The panel focus was last seen in ([`DockState::follow_focus`]).
     followed: Option<PanelId>,
+    /// Whether the dock went from hidden to shown since its column was
+    /// last drawn: the next frame that draws it starts `arrival`.
+    opening: Cell<bool>,
+    /// Its content's way in since it last opened: 0 to 1.
+    arrival: Cell<Option<Tween>>,
     drawn: DrawnDock,
 }
 
@@ -789,6 +815,8 @@ impl DockState {
             side_hint: Cell::new(None),
             divider_press: None,
             followed: None,
+            opening: Cell::new(false),
+            arrival: Cell::new(None),
             drawn: DrawnDock::default(),
         }
     }
@@ -1231,6 +1259,9 @@ impl DockState {
         // The one it showed keeps its tab.
         self.open_shown();
         self.set_active(panel);
+        if !self.visible {
+            self.opening.set(true);
+        }
         self.visible = true;
         self.opened.insert(panel);
         if joins {
@@ -1252,6 +1283,13 @@ impl DockState {
     /// ⋯ menu, giving focus in it back to what had it before once the
     /// frame without it is drawn, unless the host moves it first.
     pub fn set_visible(&mut self, visible: bool) {
+        // Opening, its content arrives; closing is instant.
+        if visible && !self.visible {
+            self.opening.set(true);
+        } else if !visible {
+            self.opening.set(false);
+            self.arrival.set(None);
+        }
         self.visible = visible;
         self.open_shown();
         if !visible {
@@ -1357,7 +1395,10 @@ impl DockState {
                 .find(|id| id.0 == name)
         };
         if let Some(visible) = saved.get("visible").and_then(Value::as_bool) {
+            // A layout put back is in place at once.
             self.visible = visible;
+            self.opening.set(false);
+            self.arrival.set(None);
         }
         let active = saved
             .get("active")
@@ -1880,6 +1921,17 @@ impl DockState {
         };
         let single = single.and_then(|(group, id)| Some((group, self.handle(id)?)));
         self.drawn.column_drawn.set(single.is_some() || split);
+        // The first frame to draw the column of a dock that opened starts
+        // its content's way in.
+        if (single.is_some() || split) && self.opening.take() {
+            self.arrival.set(Some(Tween::new(0., 1., MOTION_BASE, cx)));
+        }
+        self.drawn.opacity.set(1.);
+        let arrival = Arrival {
+            tween: self.arrival.get(),
+            position: self.position,
+            drawn: self.drawn.opacity.clone(),
+        };
         let (foot, top): (Vec<_>, Vec<_>) = (0..self.panels.len())
             .filter(|&ix| !self.rail_hidden && self.on_rail(self.panels[ix].id(), cx))
             .partition(|&ix| self.panels[ix].on_rail_foot(cx));
@@ -1977,7 +2029,7 @@ impl DockState {
             let column = if split {
                 let rail = (!self.rail_hidden).then(|| rail.into_any_element());
                 column
-                    .child(self.groups_row(&drawn, rail, cx))
+                    .child(self.groups_row(&drawn, rail, &arrival, cx))
                     .child(self.edge_handle(cx))
             } else {
                 let Some((view, label, header)) = body else {
@@ -1987,14 +2039,15 @@ impl DockState {
                     };
                 };
                 let title = match header {
-                    // The rail's buttons, if any, before the tabs.
+                    // The rail's buttons, if any, before the tabs: the
+                    // rail in place as it was, the tabs on their way in.
                     Header::Tabs(tabs) => div()
                         .flex_none()
                         .flex()
                         .h(TAB_HEIGHT)
                         .bg(ui.panel_background)
                         .when(!self.rail_hidden, |row| row.child(rail))
-                        .child(tabs.flex_1().min_w_0()),
+                        .child(arrival.of(tabs.flex_1().min_w_0())),
                     Header::Title(heading, controls) => div()
                         .flex_none()
                         .flex()
@@ -2006,12 +2059,21 @@ impl DockState {
                         .border_b_1()
                         .border_color(ui.border)
                         .when(!self.rail_hidden, |row| row.child(rail))
-                        .child(div().flex_1().min_w_0().flex().pl_3().child(heading))
-                        .child(controls),
+                        .child(
+                            arrival.of(div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().flex().pl_3().child(heading))
+                                .child(controls)),
+                        ),
                 };
                 let content = div().flex_1().min_h_0().flex().child(view);
+                let title = title.into_any_element();
                 column
-                    .children(self.single_group(title, content, label, &cell))
+                    .children(self.single_group(title, content, label, &cell, &arrival))
                     .child(self.edge_handle(cx))
             };
             let column = Landmark {
@@ -2073,7 +2135,7 @@ impl DockState {
         let column = match split {
             // Named by the focused group's panel.
             true => {
-                let groups = self.groups_row(&drawn, None, cx);
+                let groups = self.groups_row(&drawn, None, &arrival, cx);
                 Some((column().child(groups), self.title(cx).unwrap_or_default()))
             }
             false => body.map(|(view, label, header)| {
@@ -2089,7 +2151,8 @@ impl DockState {
                     }
                 });
                 let content = div().flex_1().min_h_0().flex().child(view);
-                let group = self.single_group(title, content, label.clone(), &cell);
+                let title = arrival.of(title).into_any_element();
+                let group = self.single_group(title, content, label.clone(), &cell, &arrival);
                 (column().children(group), label)
             }),
         };
@@ -2130,16 +2193,20 @@ impl DockState {
     /// A shown dock's `title` row and `content`, for its column: a tabbed
     /// dock's in its one group's cell, tracked by `cell`, a `Group` named
     /// `label`, its panel's title, as each of two groups is; otherwise
-    /// the column's own.
+    /// the column's own. The content draws on its way in by `arrival`; the
+    /// title row as the caller has it, which on a bottom dock keeps the
+    /// rail it leads with in place.
     fn single_group(
         &self,
-        title: gpui::Div,
+        title: AnyElement,
         content: gpui::Div,
         label: SharedString,
         cell: &ScrollHandle,
+        arrival: &Arrival,
     ) -> Vec<AnyElement> {
+        let content = arrival.of(content);
         if !self.tabs {
-            return vec![title.into_any_element(), content.into_any_element()];
+            return vec![title, content.into_any_element()];
         }
         let element = div()
             .id("dock-group")
@@ -2173,6 +2240,58 @@ struct Landmark {
 impl RenderOnce for Landmark {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         kiln_ui::node(self.element, window, cx, self.role, self.label)
+    }
+}
+
+/// An opening dock's content on its way in: the [`Tween`] since it opened,
+/// if it has, which elements of the content draw at
+/// ([`Arrival::of`]), each recording its opacity in `drawn`.
+#[derive(Clone)]
+struct Arrival {
+    tween: Option<Tween>,
+    position: DockPosition,
+    drawn: Rc<Cell<f32>>,
+}
+
+impl Arrival {
+    /// `element`, a child of the column, drawn where the arrival has it.
+    fn of<E: gpui::Styled + IntoElement + 'static>(&self, element: E) -> Arriving<E> {
+        Arriving {
+            element,
+            arrival: self.clone(),
+        }
+    }
+}
+
+/// An element of an opening dock's content, drawn as its [`Arrival`] has
+/// it: from opacity 0 and [`ARRIVAL_OFFSET`] toward the dock's edge to in
+/// place, its layout's bounds unchanged.
+#[derive(IntoElement)]
+struct Arriving<E: gpui::Styled + IntoElement + 'static> {
+    element: E,
+    arrival: Arrival,
+}
+
+impl<E: gpui::Styled + IntoElement + 'static> RenderOnce for Arriving<E> {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Arrival {
+            tween,
+            position,
+            drawn,
+        } = self.arrival;
+        let shown = tween.map_or(1., |tween| tween.sample(window, cx).value);
+        drawn.set(shown);
+        if shown >= 1. {
+            return self.element;
+        }
+        // Offset from its place, which leaves the layout as it is.
+        let away = ARRIVAL_OFFSET * (1. - shown);
+        let element = self.element.relative().opacity(shown);
+        match position {
+            DockPosition::Left => element.left(-away),
+            DockPosition::Right => element.left(away),
+            DockPosition::Bottom => element.top(away),
+        }
     }
 }
 

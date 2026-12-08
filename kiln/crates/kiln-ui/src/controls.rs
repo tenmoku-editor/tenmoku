@@ -359,7 +359,8 @@ pub struct ButtonLook {
 /// given one with [`Button::name`]: drawing one without is a debug
 /// assertion. An icon-only button shows its name, and its key if
 /// [`Button::shortcut`] gave one, in a tooltip; a labelled button shows a
-/// tooltip only for a key.
+/// tooltip only for a key. An [`Button::inert`] one is only its picture:
+/// drawn as it would be, it has no node, focus, hover, tooltip or handler.
 ///
 /// ```ignore
 /// Button::new("save", "Save")
@@ -382,6 +383,7 @@ pub struct Button {
     disabled: bool,
     focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
+    inert: bool,
 }
 
 impl Button {
@@ -431,6 +433,7 @@ impl Button {
             disabled: false,
             focus: None,
             on_click: None,
+            inert: false,
         }
     }
 
@@ -521,6 +524,14 @@ impl Button {
     /// that it's unavailable.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Makes it only a picture of itself, as something fading out draws
+    /// it: its look, enabled or not, with no accessibility node, focus,
+    /// hover, tooltip or handler.
+    pub fn inert(mut self) -> Self {
+        self.inert = true;
         self
     }
 
@@ -623,16 +634,16 @@ impl Button {
         assert_named(name.as_ref(), "Button::icon_only");
         let c = cx.theme().colors;
         let look = self.variant.look(self.disabled, &c);
-        let (size, disabled) = (self.size, self.disabled);
+        let (size, disabled, inert) = (self.size, self.disabled, self.inert);
         let icon_only = self.label.is_none();
         let tooltip = name
             .clone()
-            .filter(|_| icon_only || self.shortcut.is_some())
+            .filter(|_| !inert && (icon_only || self.shortcut.is_some()))
             .map(|name| name_tooltip(name, self.shortcut.clone()));
         let id = self.base.interactivity().element_id.clone();
         // Test-visible bounds of the label and the icon, from the button's id.
         let part_id = id.clone();
-        let focus = key_focus(id, self.focus.take(), disabled, window, cx);
+        let focus = key_focus(id, self.focus.take(), disabled || inert, window, cx);
         let base = styled(self.base, |base| {
             base.relative()
                 .flex()
@@ -650,7 +661,7 @@ impl Button {
                 .text_color(look.text)
                 .text_size(size.text())
                 .opacity(look.opacity)
-                .when(!disabled, |base| {
+                .when(!disabled && !inert, |base| {
                     base.cursor(CursorStyle::PointingHand)
                         .hover(move |style| style.bg(look.hover))
                         .active(move |style| style.bg(look.pressed))
@@ -692,14 +703,16 @@ impl Button {
             self.after_label
                 .map(|element| div().flex_none().child(element)),
         )
-        .when_some(self.on_click.filter(|_| !disabled), |base, on_click| {
-            base.on_click(move |event, window, cx| on_click(event, window, cx))
-        });
+        .when_some(
+            self.on_click.filter(|_| !disabled && !inert),
+            |base, on_click| base.on_click(move |event, window, cx| on_click(event, window, cx)),
+        );
         let base = with_key_focus(base, focus, look.radius, px(1.), &c);
-        Control::new(
-            named(base, window, cx, Role::Button, name, States::default()),
-            disabled,
-        )
+        let base = match inert {
+            true => base,
+            false => named(base, window, cx, Role::Button, name, States::default()),
+        };
+        Control::new(base, disabled)
     }
 }
 

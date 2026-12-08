@@ -610,6 +610,11 @@ file = "src/toast.rs"
 text = "toast-icon-{ix}"
 reason = "A toast icon's debug selector, not shown"
 
+[[literal]]
+file = "src/toast.rs"
+text = "toast-clip-{ix}"
+reason = "The debug selector of a fading toast's clip, not shown"
+
 # W7 (T331): element ids, and context text for the model.
 
 [[literal]]

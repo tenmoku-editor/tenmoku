@@ -33,6 +33,12 @@
 //! ring, and the toast's timer stops while it has focus. Once the toast
 //! goes, focus goes back where it was before `toast.focus`.
 //!
+//! A toast that shows slides up [`SLIDE`] into its place and fades in over
+//! `motion.base` (150 ms); one that goes, dismissed or expired, fades out
+//! where it was over `motion.fast` (80 ms), out of the layout, so the
+//! toasts left are in their places on the next frame. Both are kiln-ui's
+//! tween, settled with Reduce Motion.
+//!
 //! The queue and its timers are [`ToastQueue`], which knows nothing of
 //! GPUI: it's told the time.
 //!
@@ -48,7 +54,7 @@ use std::{
 
 use crate::workbench::git_commands::git_log::float_shadow;
 use fe_command::{CommandId, Invocation, Source, Value};
-use fe_ui::{ActiveTheme as _, Button, Icon, IconButton, radius};
+use fe_ui::{ActiveTheme as _, Button, Icon, IconButton, MOTION_BASE, MOTION_FAST, Tween, radius};
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, HoverListenerMode,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollHandle,
@@ -81,6 +87,9 @@ const WIDTH: f32 = 340.;
 
 /// How far a toast sits from the editor area's edges.
 const MARGIN: f32 = 12.;
+
+/// How far below its place a toast that shows starts, at opacity 0.
+const SLIDE: f32 = 8.;
 
 /// How many actions a toast has room for: its action, or its choices.
 pub(crate) const MAX_ACTIONS: usize = 2;
@@ -118,6 +127,15 @@ impl Choices {
     /// answered already.
     fn answer(&self, choice: Option<usize>) {
         self.reply.answer(choice);
+    }
+
+    /// The same buttons, answering no one: for a toast's look once it's
+    /// gone, which mustn't keep the reply from its answer of none.
+    fn inert(&self) -> Self {
+        Self {
+            titles: self.titles.clone(),
+            reply: Rc::new(Reply(RefCell::new(None))),
+        }
     }
 }
 
@@ -296,6 +314,13 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    /// A copy that draws as it does, its question answering no one.
+    fn inert(&self) -> Self {
+        let mut copy = self.clone();
+        copy.toast.choices = self.toast.choices.as_ref().map(Choices::inert);
+        copy
+    }
+
     /// Whether it's paused under the pointer.
     #[cfg(test)]
     pub(crate) fn hovered(&self) -> bool {
@@ -625,6 +650,24 @@ pub(crate) struct ToastLayer {
     /// The toasts shown when a screen reader was last told, each with its
     /// count then: one not among them is new, or shown again.
     announced: Vec<(ToastId, usize)>,
+    /// The toasts shown that the last frame drew, in order, as they looked
+    /// ([`Entry::inert`], with their More menus open or not), each with its
+    /// opacity: one gone since fades out from there.
+    drawn: Vec<Drawn>,
+    /// The toasts shown on their way into place, since they first drew.
+    arriving: Vec<(ToastId, Tween)>,
+    /// The toasts gone that are still fading out.
+    leaving: Vec<Leaving>,
+    /// The layer's frame, which the toasts fading out are placed in.
+    frame: ScrollHandle,
+    /// How far the frame reaches below the newest toast's place, as the
+    /// last frame drew it: [`SLIDE`] while a toast arrives, so the
+    /// column's clip doesn't cut it, else none. [`Placed`] puts the frame
+    /// that much lower.
+    overhang: Rc<Cell<Pixels>>,
+    /// What the last frame drew, for tests: each toast's message and
+    /// opacity, those shown top to bottom, then those fading out.
+    looks: Vec<(String, f32)>,
     _focus_in: Subscription,
     _focus_out: Subscription,
     _focus_lost: Subscription,
@@ -637,6 +680,31 @@ pub(crate) struct ToastLayer {
 enum Handle {
     Notification(NotificationId),
     Queued(ToastId),
+}
+
+/// A toast gone from the queue, fading out as and where the last frame
+/// drew it, clipped as the column clipped it then. The bounds are that
+/// frame's, as is `anchor`, the layer's frame's right edge and the newest
+/// toast's place's bottom, which the layer is placed by.
+/// A toast shown as the last frame drew it.
+struct Drawn {
+    entry: Entry,
+    /// Whether its More menu was open.
+    more_open: bool,
+    opacity: f32,
+}
+
+struct Leaving {
+    entry: Entry,
+    /// Whether its More menu was open as it went, which it stays as it
+    /// fades, whatever menu opens after.
+    more_open: bool,
+    tween: Tween,
+    /// The column's bounds, its scroll's clip.
+    clip: Bounds<Pixels>,
+    /// The card, scrolled and on its way in as it was.
+    card: Bounds<Pixels>,
+    anchor: gpui::Point<Pixels>,
 }
 
 /// The toast with keyboard focus, and where focus was before.
@@ -727,6 +795,12 @@ impl ToastLayer {
             fallback: None,
             window: handle,
             announced: Vec::new(),
+            drawn: Vec::new(),
+            arriving: Vec::new(),
+            leaving: Vec::new(),
+            frame: ScrollHandle::new(),
+            overhang: Rc::default(),
+            looks: Vec::new(),
             _focus_in: focus_in,
             _focus_out: focus_out,
             _focus_lost: focus_lost,
@@ -1272,14 +1346,18 @@ impl ToastLayer {
         .max(px(0.))
     }
 
-    /// The card for `entry`: an `Alert` named by its message, its detail
-    /// the description, holding its buttons.
+    /// The card for `entry`, its More menu open or not: an `Alert` named by
+    /// its message, its detail the description, holding its buttons. One no
+    /// longer `live`, fading out, is only a picture of itself: no node,
+    /// focus or hover, and its buttons inert.
     fn render_toast(
         &self,
         entry: &Entry,
+        live: bool,
+        more_open: bool,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> gpui::Stateful<gpui::Div> {
         let colors = cx.theme().colors;
         let look = card_look(&colors);
         let (icon, level) = match entry.toast.source {
@@ -1298,11 +1376,11 @@ impl ToastLayer {
         let layer = cx.weak_entity();
         // The focused toast's buttons take the layer's focus handles, in
         // its tab order.
-        let focused = self
-            .focused
-            .as_ref()
-            .is_some_and(|focused| focused.id == id);
-        let more_open = self.more == Some(id);
+        let focused = live
+            && self
+                .focused
+                .as_ref()
+                .is_some_and(|focused| focused.id == id);
         let order = entry.buttons(more_open);
         let focus_of = |button: ToastButton| {
             let at = order.iter().position(|b| *b == button)?;
@@ -1317,6 +1395,7 @@ impl ToastLayer {
         .when_some(focus_of(ToastButton::Close), |close, focus| {
             close.focus_handle(&focus)
         })
+        .when(!live, IconButton::inert)
         .on_click({
             let layer = layer.clone();
             move |_, _, cx| {
@@ -1348,6 +1427,7 @@ impl ToastLayer {
                         )
                         .small()
                         .when_some(focus, |button, focus| button.focus_handle(&focus))
+                        .when(!live, Button::inert)
                         .on_click(move |_, _, cx| {
                             choices.answer(Some(i));
                             layer
@@ -1374,6 +1454,7 @@ impl ToastLayer {
                             )
                             .small()
                             .when_some(focus, |button, focus| button.focus_handle(&focus))
+                            .when(!live, Button::inert)
                             .on_click(move |_, window, cx| {
                                 layer
                                     .update(cx, |layer, cx| layer.toggle_more(id, window, cx))
@@ -1426,6 +1507,7 @@ impl ToastLayer {
                             button.text_color(tint).border_color(tint)
                         })
                         .when_some(focus, |button, focus| button.focus_handle(&focus))
+                        .when(!live, Button::inert)
                         .on_click(move |event, window, cx| {
                             // Pressed from the keyboard, the command runs
                             // where focus was before the toast had it;
@@ -1444,16 +1526,20 @@ impl ToastLayer {
                         }),
                 )
         });
-        let hovered =
-            cx.listener(move |layer, hovered: &bool, _, cx| layer.set_hovered(id, *hovered, cx));
+        let hovered = live.then(|| {
+            cx.listener(move |layer, hovered: &bool, _, cx| layer.set_hovered(id, *hovered, cx))
+        });
         let states = fe_ui::States {
             description: entry.toast.detail.clone().map(SharedString::from),
             ..fe_ui::States::default()
         };
         let card = div().id(("toast", ix));
         let message = entry.toast.message.clone();
-        fe_ui::node_with(card, window, cx, fe_ui::Role::Alert, message, states)
-            .debug_selector(move || format!("toast-{ix}"))
+        let card = match live {
+            true => fe_ui::node_with(card, window, cx, fe_ui::Role::Alert, message, states),
+            false => card,
+        };
+        card.debug_selector(move || format!("toast-{ix}"))
             .when(focused, |card| {
                 card.key_context("toast")
                     .track_focus(&self.card)
@@ -1473,7 +1559,7 @@ impl ToastLayer {
                         },
                     ))
             })
-            .on_hover(hovered)
+            .when_some(hovered, |card, hovered| card.on_hover(hovered))
             .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .w(px(WIDTH))
             .max_w(self.max_width(window))
@@ -1574,6 +1660,9 @@ pub(crate) struct Placed {
     fallback_bottom: Pixels,
     /// Where it leaves the height the fallback has room for.
     fallback_height: Rc<Cell<Option<Pixels>>>,
+    /// How far the child reaches below where it goes, which is put that
+    /// much lower ([`ToastLayer::overhang`]).
+    overhang: Rc<Cell<Pixels>>,
 }
 
 impl Placed {
@@ -1590,6 +1679,7 @@ impl Placed {
             area: Box::new(area),
             room: layer.read(cx).room.clone(),
             fallback_height: layer.read(cx).fallback_height.clone(),
+            overhang: layer.read(cx).overhang.clone(),
         }
     }
 }
@@ -1658,14 +1748,16 @@ impl gpui::Element for Placed {
             window,
             cx,
         );
+        // The layer drew as it laid out: what reaches below goes below.
+        let overhang = self.overhang.get();
         let origin = match area {
             Some(area) => point(
                 area.right() - margin - size.width,
-                area.bottom() - margin - size.height,
+                area.bottom() - margin - size.height + overhang,
             ),
             None => point(
                 viewport.width - margin - size.width,
-                viewport.height - self.fallback_bottom - size.height,
+                viewport.height - self.fallback_bottom - size.height + overhang,
             ),
         };
         self.child.prepaint_at(origin, window, cx);
@@ -1686,6 +1778,70 @@ impl gpui::Element for Placed {
 }
 
 impl IntoElement for Placed {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+/// Its child laid out where its layout has it, drawn `by` from there: a
+/// toast on its way into place. Moved after layout, it leaves the column's
+/// layout, and so its scroll's extent, as they are.
+struct Shifted {
+    child: gpui::AnyElement,
+    by: gpui::Point<Pixels>,
+}
+
+impl gpui::Element for Shifted {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_element_offset(self.by, |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+impl IntoElement for Shifted {
     type Element = Self;
 
     fn into_element(self) -> Self {
@@ -1716,12 +1872,135 @@ pub(crate) fn run_action(
     });
 }
 
+impl ToastLayer {
+    /// Starts the motion of the toasts shown or gone since the last frame:
+    /// one new to it slides and fades in; one it drew that's gone fades
+    /// out where it was.
+    fn follow_shown(&mut self, cx: &App) {
+        let shown: Vec<ToastId> = self.queue.shown.iter().map(|entry| entry.id).collect();
+        let frame = self.frame.bounds();
+        // The newest toast's place's bottom, where it was.
+        let anchor = point(frame.right(), frame.bottom() - self.overhang.get());
+        let scrolled = self.scroll.offset();
+        for (ix, drawn) in self.drawn.iter().enumerate() {
+            let (entry, opacity) = (&drawn.entry, &drawn.opacity);
+            if shown.contains(&entry.id) {
+                continue;
+            }
+            // Laid out there, drawn scrolled, and lower while arriving.
+            let Some(laid_out) = self.scroll.bounds_for_item(ix) else {
+                continue;
+            };
+            let arriving = point(px(0.), px(SLIDE) * (1. - opacity));
+            self.leaving.push(Leaving {
+                entry: entry.clone(),
+                more_open: drawn.more_open,
+                tween: Tween::new(*opacity, 0., MOTION_FAST, cx),
+                clip: self.scroll.bounds(),
+                card: Bounds {
+                    origin: laid_out.origin + scrolled + arriving,
+                    size: laid_out.size,
+                },
+                anchor,
+            });
+        }
+        for &id in &shown {
+            if !self.drawn.iter().any(|drawn| drawn.entry.id == id) {
+                self.arriving
+                    .push((id, Tween::new(0., 1., MOTION_BASE, cx)));
+            }
+        }
+        self.arriving.retain(|(id, _)| shown.contains(id));
+    }
+}
+
+impl crate::Workbench {
+    /// What the window's toasts drew last frame: each one's message and
+    /// opacity, those shown top to bottom, then those fading out. For tests
+    /// outside the crate.
+    #[doc(hidden)]
+    pub fn drawn_toasts(&self, cx: &App) -> Vec<(String, f32)> {
+        self.toasts.read(cx).looks.clone()
+    }
+
+    /// Shows a toast asking `message` with a button per title, whose answer
+    /// goes nowhere: past two titles, a More menu holds the rest. For tests
+    /// outside the crate.
+    #[doc(hidden)]
+    pub fn ask_in_toast(cx: &mut App, message: String, titles: Vec<String>) {
+        show(cx, Toast::info(message).choices(titles, |_| {}));
+    }
+}
+
 impl Render for ToastLayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let toasts: Vec<_> = (self.queue.shown.iter())
-            .map(|entry| self.render_toast(entry, window, cx))
-            .collect();
-        div()
+        self.follow_shown(cx);
+        let mut looks = Vec::new();
+        let mut drawn = Vec::new();
+        // Shown: in their places, those arriving offset and faded.
+        let mut toasts = Vec::new();
+        for entry in &self.queue.shown {
+            let tween = self.arriving.iter().find(|(id, _)| *id == entry.id);
+            let shown = tween.map_or(1., |(_, tween)| tween.sample(window, cx).value);
+            looks.push((entry.toast.message.clone(), shown));
+            let more_open = self.more == Some(entry.id);
+            drawn.push(Drawn {
+                entry: entry.inert(),
+                more_open,
+                opacity: shown,
+            });
+            let card = self.render_toast(entry, true, more_open, window, cx);
+            toasts.push(match shown < 1. {
+                true => Shifted {
+                    child: card.opacity(shown).into_any_element(),
+                    by: point(px(0.), px(SLIDE) * (1. - shown)),
+                }
+                .into_any_element(),
+                false => card.into_any_element(),
+            });
+        }
+        let arriving = drawn.iter().any(|drawn| drawn.opacity < 1.);
+        self.drawn = drawn;
+        let slide = px(if arriving { SLIDE } else { 0. });
+        self.overhang.set(slide);
+        self.arriving
+            .retain(|(_, tween)| !tween.sample(window, cx).done);
+        // Gone: where they were, out of the layout, fading.
+        let mut leaving = Vec::new();
+        for gone in &self.leaving {
+            let sample = gone.tween.sample(window, cx);
+            if sample.done {
+                continue;
+            }
+            looks.push((gone.entry.toast.message.clone(), sample.value));
+            // In the clip the column had, at the size it was drawn.
+            let (clip, at) = (gone.clip, gone.card);
+            let card = self
+                .render_toast(&gone.entry, false, gone.more_open, window, cx)
+                .absolute()
+                .left(at.left() - clip.left())
+                .top(at.top() - clip.top())
+                .w(at.size.width)
+                .max_w(at.size.width)
+                .h(at.size.height)
+                .opacity(sample.value);
+            let ix = gone.entry.id.0;
+            leaving.push(
+                div()
+                    .debug_selector(move || format!("toast-clip-{ix}"))
+                    .absolute()
+                    .right(gone.anchor.x - clip.right())
+                    .bottom(gone.anchor.y - clip.bottom() + slide)
+                    .w(clip.size.width)
+                    .h(clip.size.height)
+                    .overflow_hidden()
+                    .child(card),
+            );
+        }
+        self.leaving
+            .retain(|gone| !gone.tween.sample(window, cx).done);
+        self.looks = looks;
+        let column = div()
             .id("toasts")
             .debug_selector(|| "toasts".into())
             // So a click on it reaches nothing under it, which could take
@@ -1731,22 +2010,35 @@ impl Render for ToastLayer {
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             // No taller than the room the editor area gives it, scrolling
             // past that, so each toast's buttons can be reached.
-            .when_some(self.room.get(), |layer, room| layer.max_h(room.height))
+            .when_some(self.room.get(), |layer, room| {
+                layer.max_h(room.height + slide)
+            })
             // With none, the viewport less the bottom offset and top margin:
             // a percentage has no definite parent to resolve against.
             .when(self.room.get().is_none(), |layer| {
                 match self.fallback_height.get() {
-                    Some(height) => layer.max_h(height),
+                    Some(height) => layer.max_h(height + slide),
                     None => layer.max_h_full(),
                 }
             })
+            // While one arrives, room for its offset below the newest,
+            // which `Placed` puts below its place.
+            .pb(slide)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .flex()
             .flex_col()
             .items_end()
             .gap_2()
-            .children(toasts)
+            .children(toasts);
+        div()
+            .id("toast-frame")
+            .relative()
+            .flex()
+            .flex_col()
+            .track_scroll(&self.frame)
+            .child(column)
+            .children(leaving)
     }
 }
 

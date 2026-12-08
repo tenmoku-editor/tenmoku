@@ -30,7 +30,8 @@ use kiln_l10n::tr;
 use kiln_ui::{Role, TAB_HEIGHT, ui_theme};
 
 use super::{
-    DockPosition, DockState, DockView, Landmark, MIN_DOCK_HEIGHT, MIN_DOCK_WIDTH, NoGhost, PanelId,
+    Arrival, DockPosition, DockState, DockView, Landmark, MIN_DOCK_HEIGHT, MIN_DOCK_WIDTH, NoGhost,
+    PanelId,
 };
 use crate::pane::{DropZone, TabGhost, insertion, marker, record};
 
@@ -904,11 +905,14 @@ impl DockState {
     /// strip, ending in its active panel's actions, over its active panel,
     /// the dock-wide controls at the end of the last strip, and a border
     /// that drags between each two. A bottom dock's rail, if it draws one,
-    /// leads the first strip.
+    /// leads the first strip. Each group's strip and panel draw on their
+    /// way in by `arrival`; the rail, shown before the dock opened, stays
+    /// where it is.
     pub(super) fn groups_row<V: DockView>(
         &self,
         drawn: &[usize],
         mut rail: Option<AnyElement>,
+        arrival: &Arrival,
         cx: &mut Context<V>,
     ) -> AnyElement {
         let ui = ui_theme(cx);
@@ -940,9 +944,10 @@ impl DockState {
                         .h(TAB_HEIGHT)
                         .bg(ui.panel_background)
                         .children(rail.take())
-                        .child(tabs.flex_1().min_w_0()),
-                    _ if left => tabs.border_r_1(),
-                    _ => tabs.border_l_1(),
+                        .child(arrival.of(tabs.flex_1().min_w_0()))
+                        .into_any_element(),
+                    _ if left => arrival.of(tabs.border_r_1()).into_any_element(),
+                    _ => arrival.of(tabs.border_l_1()).into_any_element(),
                 };
                 let cell = ScrollHandle::new();
                 self.drawn.groups.borrow_mut().push(DrawnGroup {
@@ -974,7 +979,7 @@ impl DockState {
                         }
                     }))
                     .child(header)
-                    .child(div().flex_1().min_h_0().flex().child(panel.to_any_view()))
+                    .child(arrival.of(div().flex_1().min_h_0().flex().child(panel.to_any_view())))
                     .when(ix > 0, |cell| {
                         cell.child(self.divider_handle(ix, drawn[ix - 1], cx))
                     });

@@ -28,6 +28,9 @@ type TooltipBuilder = Box<dyn Fn(&mut Window, &mut App) -> AnyView>;
 ///
 /// It's in the tab order, runs its handler on Enter or Space while
 /// focused, and shows the focus ring while focused from the keyboard.
+///
+/// An [`IconButton::inert`] one is only its picture: drawn as it would
+/// be, it has no node, focus, hover, tooltip or handler.
 #[derive(IntoElement)]
 pub struct IconButton {
     id: SharedString,
@@ -40,6 +43,7 @@ pub struct IconButton {
     selected: Option<bool>,
     on_click: Option<ClickHandler>,
     tooltip: Option<TooltipBuilder>,
+    inert: bool,
 }
 
 impl IconButton {
@@ -64,6 +68,7 @@ impl IconButton {
             selected: None,
             on_click: None,
             tooltip: None,
+            inert: false,
         }
     }
 
@@ -101,6 +106,14 @@ impl IconButton {
         self
     }
 
+    /// Makes it only a picture of itself, as something fading out draws
+    /// it: its look, enabled or not, with no accessibility node, focus,
+    /// hover, tooltip or handler.
+    pub fn inert(mut self) -> Self {
+        self.inert = true;
+        self
+    }
+
     /// Shown on hover, built when it shows: see [`crate::Tooltip`].
     pub fn tooltip(mut self, build: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
         self.tooltip = Some(Box::new(build));
@@ -124,8 +137,14 @@ impl IconButton {
         let selected_bg = colors.list.row_selected;
         let id = self.id.clone();
         let element_id = ElementId::Name(self.id);
-        let disabled = self.disabled;
-        let focus = key_focus(Some(element_id.clone()), self.focus, disabled, window, cx);
+        let (disabled, inert) = (self.disabled, self.inert);
+        let focus = key_focus(
+            Some(element_id.clone()),
+            self.focus,
+            disabled || inert,
+            window,
+            cx,
+        );
         let tooltip = self
             .tooltip
             .unwrap_or_else(|| Box::new(name_tooltip(self.name.clone(), self.shortcut.clone())));
@@ -155,21 +174,24 @@ impl IconButton {
                             .text_color(color),
                     ),
             )
-            .when(!disabled, |button| {
+            .when(!disabled && !inert, |button| {
                 button
                     .cursor(CursorStyle::PointingHand)
                     .hover(move |style| style.bg(hover))
                     .when_some(self.on_click, |button, on_click| button.on_click(on_click))
             })
-            .tooltip(move |window, cx| tooltip(window, cx));
+            .when(!inert, |button| {
+                button.tooltip(move |window, cx| tooltip(window, cx))
+            });
         let button = with_key_focus(button, focus, radius::CONTROL, px(0.), &colors);
         let states = States {
             toggled: self.selected,
             ..States::default()
         };
-        Control::new(
-            node_with(button, window, cx, Role::Button, self.name, states),
-            disabled,
-        )
+        let button = match inert {
+            true => button,
+            false => node_with(button, window, cx, Role::Button, self.name, states),
+        };
+        Control::new(button, disabled)
     }
 }

@@ -4,7 +4,10 @@
 //! with a 4 px radius, the primary one filled with the accent; disabled
 //! controls at half opacity; the 2 px accent focus ring, 1 px out from a
 //! focused input; a toggle's accent tint; a badge's corner and cut-out
-//! ring; icon-only buttons' names; and the focused selection's accent edge.
+//! ring; icon-only buttons' names; the focused selection's accent edge; and
+//! inert buttons, pictures of themselves.
+
+use std::{cell::Cell, rc::Rc};
 
 use gpui::{
     AppContext as _, Bounds, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -429,4 +432,80 @@ fn a_segmented_control_reports_the_segment_clicked(cx: &mut TestAppContext) {
     cx.simulate_click(project.center(), Modifiers::none());
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |view, _| view.scope), 1);
+}
+
+/// A button and an icon button, live then inert, every one counting its
+/// clicks.
+struct Pictures(Rc<Cell<usize>>);
+
+impl Render for Pictures {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let clicks = self.0.clone();
+        let click = move |_: &gpui::ClickEvent, _: &mut Window, _: &mut gpui::App| {
+            clicks.set(clicks.get() + 1);
+        };
+        let button = |id: &'static str| {
+            Button::new(id, Text::verbatim("Install"))
+                .small()
+                .on_click(click.clone())
+                .debug_selector(move || id.into())
+        };
+        let icon = |id: &'static str| {
+            IconButton::new(id, Icon::X, "Close", &UiTheme::default()).on_click(click.clone())
+        };
+        div()
+            .flex()
+            .items_start()
+            .child(button("live"))
+            .child(button("inert").inert())
+            .child(icon("live-x"))
+            .child(icon("inert-x").inert())
+    }
+}
+
+#[gpui::test]
+fn an_inert_button_is_a_picture_with_no_node_focus_or_click(cx: &mut TestAppContext) {
+    let clicks = Rc::new(Cell::new(0));
+    let counted = clicks.clone();
+    let (_, cx) = open(move |_, _| Pictures(counted), cx);
+    // Drawn as the live ones are.
+    for (live, inert) in [
+        ("live", "inert"),
+        ("icon-button:live-x", "icon-button:inert-x"),
+    ] {
+        assert_eq!(bounds(live, cx).size, bounds(inert, cx).size, "{inert}");
+    }
+    // Only the live ones are buttons to a screen reader.
+    let drawn = cx.update(|window, cx| crate::nodes(window, cx));
+    let buttons: Vec<_> = (drawn.iter())
+        .filter(|node| node.role == crate::Role::Button)
+        .map(|node| node.label.to_string())
+        .collect();
+    assert_eq!(buttons, ["Install", "Close"]);
+    // Clicked, the inert ones run nothing.
+    for selector in ["inert", "icon-button:inert-x"] {
+        let at = bounds(selector, cx).center();
+        cx.simulate_click(at, Modifiers::none());
+    }
+    assert_eq!(clicks.get(), 0);
+    for selector in ["live", "icon-button:live-x"] {
+        let at = bounds(selector, cx).center();
+        cx.simulate_click(at, Modifiers::none());
+    }
+    assert_eq!(clicks.get(), 2);
+    // Tab reaches only the live ones.
+    let mut focused = Vec::new();
+    for _ in 0..4 {
+        cx.update(|window, cx| {
+            window.focus_next(cx);
+            focused.push(window.focused(cx));
+        });
+    }
+    let mut distinct: Vec<gpui::FocusHandle> = Vec::new();
+    for handle in focused.into_iter().flatten() {
+        if !distinct.contains(&handle) {
+            distinct.push(handle);
+        }
+    }
+    assert_eq!(distinct.len(), 2, "two buttons take focus");
 }
