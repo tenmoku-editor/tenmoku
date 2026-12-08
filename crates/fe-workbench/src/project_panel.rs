@@ -441,6 +441,8 @@ pub struct ProjectPanel {
     pending_new_menu: u8,
     /// A drag of the tree's rows, while it's under way.
     drag: Option<drag::Drag>,
+    /// Where the last frame laid the panel out, for a drag.
+    drag_layout: Option<drag::Layout>,
     /// Each folder's build files a probe found, for its icon and its
     /// folders'.
     markers: MarkerCache,
@@ -561,6 +563,7 @@ impl ProjectPanel {
             new_menu: None,
             pending_new_menu: 0,
             drag: None,
+            drag_layout: None,
             markers: MarkerCache::default(),
             listed_markers: RefCell::default(),
             _watch: None,
@@ -2004,10 +2007,8 @@ impl Render for ProjectPanel {
             self.drawn_drop.clear();
             self.drawn_folders.clear();
         }
-        // A drag dropped elsewhere, or stopped; or rows moved under the
-        // pointer.
+        // A drag dropped elsewhere, or stopped.
         self.end_drag(cx);
-        self.settle_drag_drawn(window, cx);
         // Something selected a row of its own (the right-click menu, say):
         // the rows selected with the one before go.
         if !self.several() && !self.multi.is_empty() {
@@ -2042,6 +2043,8 @@ impl Render for ProjectPanel {
                 .child(div().min_w_0().truncate().child(name))
         });
         let field = self.list_field().is_some();
+        // How many rows the list holds, if it's drawn.
+        let mut listed = None;
         let body = match &self.state {
             State::NoFolder => self.no_folder(window, cx),
             State::Opening => div().into_any_element(),
@@ -2050,9 +2053,11 @@ impl Render for ProjectPanel {
                 let rows = if self.filtered().is_some_and(|view| view.is_empty()) && !field {
                     self.message(filter::no_matches().into(), cx)
                 } else {
+                    let count = self.list_count() + usize::from(field);
+                    listed = Some(count);
                     uniform_list(
                         "project-rows",
-                        self.list_count() + usize::from(field),
+                        count,
                         cx.processor(|panel, range, window, cx| {
                             panel.render_rows(range, window, cx)
                         }),
@@ -2128,7 +2133,8 @@ impl Render for ProjectPanel {
                 (self.status.as_ref()).map(|status| self.message(status.resolve().into(), cx)),
             )
             .children(self.render_menu(window, cx))
-            .children(self.render_new_menu(window, cx));
+            .children(self.render_new_menu(window, cx))
+            .child(self.drag_layout_probe(listed, cx));
         // To a screen reader the panel is the `Tree` "Files", its rows the
         // tree's items (the list holds no node of its own). It's what takes
         // focus, so the selected row can be its active descendant.

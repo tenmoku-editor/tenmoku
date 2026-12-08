@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 
+use fe_command::{ContextFrame, ContextStack, Invocation};
+use fe_gpui::commands::RunCommand;
 use fe_lsp::fake::{InitializeReply, Record, Reply, Script, Scripted};
 use gpui::{
     Entity, Focusable as _, Modifiers, MouseButton, Pixels, Point, TestAppContext,
@@ -708,4 +710,77 @@ fn rows_scrolled_under_a_still_pointer_are_the_target(cx: &mut TestAppContext) {
     release(d01, Modifiers::none(), cx);
     assert!(root.join("d04/d00/f.txt").is_file());
     assert!(!root.join("d01/d00").exists());
+}
+
+#[gpui::test]
+fn a_spring_opened_folder_stays_the_target(cx: &mut TestAppContext) {
+    let mut paths: Vec<String> = (0..40).map(|n| format!("p/s{n:02}/")).collect();
+    paths.extend(["a/", "b/", "c/", "z.txt"].map(String::from));
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let (_dir, root) = project(&paths);
+    let (_, panel, cx) = open(cx, &root);
+
+    let p = at(&panel, "p", cx);
+    hover(&panel, "z.txt", p, cx);
+    assert_eq!(target(&panel, &root, cx).0, Some("p".into()));
+    // It opens, the pointer still: no draw but what that asks for.
+    cx.executor().advance_clock(Duration::from_millis(700));
+    cx.run_until_parked();
+    assert_eq!(names(&panel, cx).len(), 45);
+    let (folder, tinted, _) = target(&panel, &root, cx);
+    assert_eq!(folder, Some("p".into()));
+    assert_eq!(tinted.first().map(String::as_str), Some("p"));
+    // No row under it is waited on.
+    cx.executor().advance_clock(Duration::from_millis(700));
+    cx.run_until_parked();
+    assert_eq!(names(&panel, cx).len(), 45);
+
+    release(p, Modifiers::none(), cx);
+    assert!(root.join("p/z.txt").is_file());
+}
+
+#[gpui::test]
+fn a_drag_straight_out_of_the_sidebar_has_no_target(cx: &mut TestAppContext) {
+    let (_dir, root) = project(&["d/e.txt", "a.txt"]);
+    let (_, panel, cx) = open(cx, &root);
+    click(&panel, "d", Modifiers::none(), cx);
+    let list = panel.read_with(cx, |panel, _| panel.list_bounds());
+    let outside = point(list.right() + px(200.), list.center().y);
+
+    start_at(&panel, "e.txt", outside, cx);
+    assert!(panel.read_with(cx, |panel, _| panel.is_dragging()));
+    assert_eq!(target(&panel, &root, cx), (None, Vec::new(), false));
+    release(outside, Modifiers::none(), cx);
+    assert!(root.join("d/e.txt").is_file());
+}
+
+#[gpui::test]
+fn a_resize_under_a_still_pointer_updates_the_target(cx: &mut TestAppContext) {
+    let (_dir, root) = project(&["d/e.txt", "a.txt"]);
+    let (_, panel, cx) = open(cx, &root);
+    click(&panel, "d", Modifiers::none(), cx);
+    // Hiding the status bar makes the panel taller; showing it, shorter,
+    // with no pointer event.
+    let toggle = |cx: &mut VisualTestContext| {
+        let run = RunCommand(
+            Invocation::of("view.toggle_status_bar")
+                .unwrap()
+                .context(ContextStack::new().with(ContextFrame::new("workbench"))),
+        );
+        cx.update(|window, cx| window.dispatch_action(Box::new(run), cx));
+        draw(cx);
+    };
+    let short = panel.read_with(cx, |panel, _| panel.list_bounds());
+    toggle(cx);
+    let tall = panel.read_with(cx, |panel, _| panel.list_bounds());
+    assert!(tall.bottom() > short.bottom(), "{short:?} {tall:?}");
+    let under = point(tall.center().x, tall.bottom() - px(2.));
+    assert!(under.y > short.bottom());
+    hover(&panel, "e.txt", under, cx);
+    assert_eq!(target(&panel, &root, cx).0, Some("".into()));
+
+    toggle(cx);
+    assert_eq!(target(&panel, &root, cx), (None, Vec::new(), false));
+    toggle(cx);
+    assert_eq!(target(&panel, &root, cx).0, Some("".into()));
 }

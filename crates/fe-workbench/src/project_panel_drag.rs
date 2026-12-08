@@ -7,9 +7,11 @@
 //! with it), drawn under the pointer as "3 items". A drop on a folder's row
 //! goes in that folder, on a file's in the file's folder, and on the
 //! root's row or the space below the rows in the root. Which row the
-//! pointer is over is worked out from the list's last layout and its
-//! scroll now, as the drag starts, as the pointer moves and as the panel
-//! draws, so rows scrolled under a still pointer count. While the pointer
+//! pointer is over is worked out from what the last layout measured (the
+//! panel's and list's bounds and the rows' height, [`Layout`]) and the
+//! list's scroll now, as the drag starts, as the pointer moves and after
+//! each layout, so rows that move or a panel resized under a still pointer
+//! count. While the pointer
 //! is over a folder a drop would go in, that folder's row and the rows
 //! under it are tinted; a collapsed folder under the pointer for
 //! [`SPRING_DELAY`] expands. Escape (with Option held too) stops the drag,
@@ -31,8 +33,8 @@ use std::{path::PathBuf, rc::Rc, time::Duration};
 
 use fe_project::{EntryKind, NodeId};
 use gpui::{
-    Bounds, Context, DragMoveEvent, EntityId, KeyDownEvent, Pixels, Point, SharedString, Task,
-    Window,
+    Bounds, Context, DragMoveEvent, EntityId, IntoElement, KeyDownEvent, Pixels, Point,
+    SharedString, Styled as _, Task, Window, canvas, px,
 };
 use kiln_l10n::tr;
 
@@ -66,13 +68,18 @@ pub(super) enum Over {
     Row(NodeId),
 }
 
+/// Where one frame laid the panel out.
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    panel: Bounds<Pixels>,
+    /// The list's bounds and its rows' height, if it was drawn with rows.
+    list: Option<(Bounds<Pixels>, Pixels)>,
+}
+
 /// A drag of the tree's rows, while it's under way.
 pub(super) struct Drag {
     /// What's dragged.
     paths: Rc<Vec<PathBuf>>,
-    /// Where the panel was laid out, as the last move over the window saw
-    /// it: until one has, the pointer is taken to be inside it.
-    bounds: Option<Bounds<Pixels>>,
     /// Where the pointer is.
     over: Over,
     /// The folder a drop would go in now, if a drop there would do
@@ -134,7 +141,6 @@ impl ProjectPanel {
         }
         self.drag = Some(Drag {
             paths: dragged.paths.clone(),
-            bounds: None,
             over: Over::Outside,
             target: None,
             spring: None,
@@ -143,8 +149,8 @@ impl ProjectPanel {
         cx.notify();
     }
 
-    /// The pointer moved while something is dragged, inside the panel's
-    /// `event.bounds` or not.
+    /// The pointer moved while something is dragged, inside the panel or
+    /// not.
     pub(super) fn drag_moved(
         &mut self,
         event: &DragMoveEvent<DraggedEntries>,
@@ -154,43 +160,30 @@ impl ProjectPanel {
         if event.drag(cx).panel != cx.entity_id() {
             return;
         }
-        let Some(drag) = self.drag.as_mut() else {
-            return;
-        };
-        drag.bounds = Some(event.bounds);
         if self.settle_drag(event.event.position, window, cx) {
             cx.notify();
         }
     }
 
-    /// Where `position` is in the panel, as the last frame laid out its
-    /// list, scrolled as it is now: over a row, the root (its row, the
+    /// Where `position` is in the panel, as the last frame laid it out,
+    /// scrolled as the list is now: over a row, the root (its row, the
     /// space below the rows, a new entry's field), or outside.
     fn over_at(&self, position: Point<Pixels>) -> Over {
-        let inside = (self.drag.as_ref().and_then(|drag| drag.bounds))
-            .is_none_or(|bounds| bounds.contains(&position));
-        if !inside {
+        let Some(layout) = self
+            .drag_layout
+            .filter(|layout| layout.panel.contains(&position))
+        else {
             return Over::Outside;
-        }
-        let state = self.scroll.0.borrow();
-        let list = state.base_handle.bounds();
-        if !list.contains(&position) {
-            return Over::Root;
-        }
-        let field = self.list_field();
-        let count = self.list_count() + usize::from(field.is_some());
-        let Some(size) = state.last_item_size.filter(|_| count > 0) else {
+        };
+        let Some((list, height)) = layout.list.filter(|(list, _)| list.contains(&position)) else {
             return Over::Root;
         };
-        let height = size.contents.height / count as f32;
-        if height <= Pixels::ZERO {
-            return Over::Root;
-        }
-        let y = position.y - list.origin.y - state.base_handle.offset().y;
+        let y = position.y - list.origin.y - self.scroll.0.borrow().base_handle.offset().y;
         if y < Pixels::ZERO {
             return Over::Root;
         }
         let at = (y / height).floor() as usize;
+        let field = self.list_field();
         let at = match field {
             Some((field, _)) if at == field => return Over::Root,
             Some((field, _)) if at > field => at - 1,
@@ -248,13 +241,51 @@ impl ProjectPanel {
         changed
     }
 
-    /// Takes in where the pointer is again as the panel draws: rows move
-    /// under a pointer that doesn't, as the list scrolls or a listing
-    /// lands.
-    pub(super) fn settle_drag_drawn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.is_some() {
-            self.settle_drag(window.mouse_position(), window, cx);
-        }
+    /// An element over the whole panel, its last child, so laid out after
+    /// the list: records what this frame measured, the list holding
+    /// `listed` rows if it's drawn, and then takes in where the pointer is
+    /// again, as rows move under a pointer that doesn't (the list scrolls,
+    /// a listing lands, a folder opens) or the panel is resized.
+    pub(super) fn drag_layout_probe(
+        &self,
+        listed: Option<usize>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let panel = cx.weak_entity();
+        canvas(
+            move |bounds, window, cx| {
+                let dragging = panel.update(cx, |panel, _| {
+                    let list = listed.filter(|&count| count > 0).and_then(|count| {
+                        let state = panel.scroll.0.borrow();
+                        let height = state.last_item_size?.contents.height / count as f32;
+                        (height > Pixels::ZERO).then(|| (state.base_handle.bounds(), height))
+                    });
+                    panel.drag_layout = Some(Layout {
+                        panel: bounds,
+                        list,
+                    });
+                    panel.drag.is_some()
+                });
+                if dragging.unwrap_or(false) {
+                    // Once the frame's drawn, so a change draws another.
+                    window.defer(cx, move |window, cx| {
+                        (panel.update(cx, |panel, cx| {
+                            if panel.settle_drag(window.mouse_position(), window, cx) {
+                                cx.notify();
+                            }
+                        }))
+                        .ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        // Over the panel's left border too.
+        .left(px(-1.))
+        .right_0()
+        .bottom_0()
     }
 
     /// The wait for collapsed folder `id` under the pointer is over: it
