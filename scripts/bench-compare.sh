@@ -58,7 +58,7 @@ jq -n -r --slurpfile base "$t/base" --slurpfile head "$t/head" \
   | . as $id
   | if ($b | has($id) | not) then ["new", $id, "", $h[$id], ""]
     elif ($h | has($id) | not) then ["gone", $id, $b[$id], "", ""]
-    else ($h[$id] / $b[$id] - 1) * 100 as $change
+    else (($h[$id] / $b[$id] - 1) * 100) as $change
       | [(if $change > $threshold then "SLOWER" else "ok" end), $id, $b[$id], $h[$id], $change]
     end
   | @tsv' >"$t/rows"
