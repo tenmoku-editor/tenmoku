@@ -135,6 +135,7 @@ mod quick_open;
 mod quickfix;
 mod quickfix_commands;
 mod quickfix_fill;
+mod rainbow_variables;
 mod reassigned_underline;
 mod references_panel;
 mod remote_pill;
@@ -300,6 +301,7 @@ pub fn init(cx: &mut App) {
     lane_diff::init(cx);
     lane_marks::init(cx);
     reassigned_underline::init(cx);
+    rainbow_variables::init(cx);
     debug_breakpoints::init(cx);
     debug_session::init(cx);
     run_consent::init(cx);

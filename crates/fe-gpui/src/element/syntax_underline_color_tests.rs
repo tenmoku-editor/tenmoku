@@ -185,3 +185,69 @@ fn an_inlay_inside_the_underline_is_left_out_of_it(cx: &mut TestAppContext) {
         "{extent} - {covered} should leave the ghost text's {ghost_width}"
     );
 }
+
+/// A rainbow variable's underline (T2200 over rainbow variables), named
+/// after its rainbow colour as a `mutable` token's is, or named nothing, to
+/// follow the text, as a reassigned name's is: either way it is painted in
+/// the rainbow colour its text is drawn in, not the `variable` colour
+/// beneath.
+#[gpui::test]
+fn a_rainbow_variables_underline_is_drawn_in_its_rainbow_colour(cx: &mut TestAppContext) {
+    cx.update(init);
+    let name = fe_editor::decorations::rainbow_variable("bump");
+    for underline_name in [name, ""] {
+        rainbow_underline(name, underline_name, cx);
+    }
+}
+
+fn rainbow_underline(name: &'static str, underline_name: &str, cx: &mut TestAppContext) {
+    let provider = Rc::new(RefCell::new(Fixed(vec![
+        Decoration::new(
+            word("bump"),
+            DecorationKind::Foreground(name.into()),
+            Tint::Muted,
+        ),
+        underline(word("bump"), underline_name),
+    ])));
+    let theme = cx.update(|cx| EditorTheme::default_dark(cx));
+    let (view, cx) = cx.add_window_view(move |_, cx| {
+        let mut model = EditorModel::new(Buffer::new(TEXT), None);
+        model.add_decoration_provider(provider);
+        EditorView::new(model, theme, cx)
+    });
+    view.update(cx, |view, cx| view.set_language(Some("rust"), cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let want = EditorPalette::fastedit_dark()
+        .syntax_color(name)
+        .expect("Yohen sets the rainbow colours");
+    let want: Hsla = gpui::Rgba {
+        r: f32::from(want.r()) / 255.,
+        g: f32::from(want.g()) / 255.,
+        b: f32::from(want.b()) / 255.,
+        a: 1.,
+    }
+    .into();
+    let drawn = painted(&view, word("bump").start, cx);
+    let function = view.read_with(cx, |view, _| {
+        let function = fe_syntax::Highlight::from_capture("function").unwrap();
+        view.theme.syntax_color(function)
+    });
+    assert_ne!(Some(drawn), function, "the rainbow colour wins");
+    let placed = view.read_with(cx, |view, _| {
+        view.layout.as_ref().unwrap().decorations.placed.clone()
+    });
+    assert_eq!(placed.len(), 1, "{underline_name:?}");
+    assert_eq!(
+        placed[0].color, drawn,
+        "{underline_name:?}: the underline takes the text's colour"
+    );
+    let close = |a: Hsla, b: Hsla| {
+        let (a, b) = (gpui::Rgba::from(a), gpui::Rgba::from(b));
+        (a.r - b.r).abs() < 0.01 && (a.g - b.g).abs() < 0.01 && (a.b - b.b).abs() < 0.01
+    };
+    assert!(close(drawn, want), "{drawn:?} is {name}'s {want:?}");
+}

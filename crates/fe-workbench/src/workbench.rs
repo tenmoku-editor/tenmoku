@@ -218,6 +218,9 @@ pub struct Workbench {
     /// `workbench.preview_tabs`: whether a file clicked once in the
     /// project panel opens in a preview tab.
     preview_tabs: bool,
+    /// Whether locals and parameters are drawn in rainbow colours
+    /// ([`crate::rainbow_variables`]): off until a setting turns it on.
+    pub(crate) rainbow_variables: bool,
     /// Hands the editors still saving to [`DetachedSaves`] as the
     /// workbench goes, with its window.
     _release: Subscription,
@@ -890,6 +893,7 @@ impl Workbench {
             tree_opens: HashMap::new(),
             preview_tabs: (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
                 .is_none_or(|global| global.settings().workbench.preview_tabs),
+            rainbow_variables: false,
             start_page_on: (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
                 .is_none_or(|global| global.settings().workbench.start_page),
             start_page_shown: false,

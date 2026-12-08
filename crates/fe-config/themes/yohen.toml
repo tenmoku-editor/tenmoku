@@ -340,6 +340,13 @@ ansi_15 = "#f8f2e8"  # ink, one step lighter
 "type.parameter" = "#7fc9be"
 "variable.builtin" = "#ede4d6"
 "variable.parameter" = "#ede4d6"
+# Rainbow variables: a local variable or parameter is drawn in one of these
+# five, chosen by a hash of its name.
+"variable.rainbow.1" = "#eb9a78"
+"variable.rainbow.2" = "#95b568"
+"variable.rainbow.3" = "#46b6c9"
+"variable.rainbow.4" = "#8e9fed"
+"variable.rainbow.5" = "#d487be"
 
 # Font styles for captures (docs/design/design-system.md#syntax): comments
 # italic, function definitions bold. Markup's styles (strong bold, emphasis

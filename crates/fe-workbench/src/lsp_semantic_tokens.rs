@@ -9,16 +9,23 @@
 //! `Strikethrough` ones for `deprecated`), shared
 //! by its editors. An answer lands only for the buffer's current version; the
 //! decorations already shown follow edits until the next answer.
+//!
+//! With [rainbow variables](crate::rainbow_variables) on, each `variable` and
+//! `parameter` token also gets its name's rainbow colour, over its own, and
+//! an underline over it is drawn in that colour too.
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use fe_buffer::{BufferId, Version};
-use fe_editor::decorations::{Decoration, DecorationKind, DecorationSet, ProviderId, Tint};
+use fe_editor::decorations::{
+    Decoration, DecorationKind, DecorationProvider as _, DecorationSet, ProviderId, Tint,
+    rainbow_variable_in,
+};
 use fe_gpui::EditorView;
 use fe_lsp::{Feature, LspError, LspManager, SemanticTokens, ServerId};
 use gpui::{App, Context, Entity, EntityId, Task};
 
-use crate::Workbench;
+use crate::{Workbench, rainbow_variables::rainbow_variables_enabled};
 
 /// How long the buffer holds still before tokens are asked for.
 const REST: Duration = Duration::from_millis(250);
@@ -177,6 +184,11 @@ struct Slot {
     /// Whether a slow server has been logged for the buffer since its last
     /// answer.
     slow_logged: bool,
+    /// Whether an answer's decorations show.
+    shown: bool,
+    /// Whether rainbow variables were on when the tokens shown were last
+    /// coloured: a change recolours them where they are ([`recoloured`]).
+    rainbow: bool,
 }
 
 /// Every shown buffer's tokens.
@@ -197,10 +209,18 @@ impl Slots {
 }
 
 impl Workbench {
+    /// Whether `buffer` shows a language server's semantic tokens: an
+    /// answer has landed for it from the server providing them now.
+    pub(crate) fn shows_semantic_tokens(&self, buffer: BufferId) -> bool {
+        self.lsp.semantic_highlighting_on.get()
+            && (self.lsp.semantic_tokens.slots.get(&buffer)).is_some_and(|slot| slot.shown)
+    }
+
     /// Brings each buffer's tokens up to date with its version and server:
     /// run by [`Self::sync_lsp`] after each draw.
     pub(super) fn sync_semantic_tokens(&mut self, cx: &mut Context<Self>) {
         let on = self.lsp.semantic_highlighting_on.get();
+        let rainbow = rainbow_variables_enabled(self);
         let manager = self.lsp.manager.clone();
         let mut wanted: HashMap<BufferId, (ServerId, Vec<Entity<EditorView>>)> = HashMap::new();
         if on && let Some(manager) = manager.clone() {
@@ -247,6 +267,8 @@ impl Workbench {
                     keys_unchecked: None,
                     task: None,
                     slow_logged: false,
+                    shown: false,
+                    rainbow,
                 });
             let ids: Vec<EntityId> = editors.iter().map(|e| e.entity_id()).collect();
             slot.editors.retain(|id, _| ids.contains(id));
@@ -269,10 +291,20 @@ impl Workbench {
             }
             let name = (manager.as_ref())
                 .and_then(|manager| provider_name(&super::lock(manager), buffer, slot.server));
-            Self::check_keys(slot, name.as_deref(), cx);
+            Self::check_keys(slot, name.as_deref(), rainbow, cx);
+            if slot.rainbow != rainbow {
+                slot.rainbow = rainbow;
+                Self::recolour(slot, rainbow, cx);
+            }
             let version = editors[0].read(cx).model().snapshot().version();
             if slot.seen == Some(version) {
                 continue;
+            }
+            // The tokens shown follow the edit until the answer for it lands;
+            // a name edited meanwhile takes its new name's colour now, as an
+            // answer that never comes can't give it.
+            if rainbow && slot.shown {
+                Self::recolour(slot, true, cx);
             }
             let first = slot.seen.is_none();
             slot.seen = Some(version);
@@ -350,6 +382,7 @@ impl Workbench {
         if !self.lsp.semantic_highlighting_on.get() {
             return;
         }
+        let rainbow = rainbow_variables_enabled(self);
         let manager = self.lsp.manager.clone();
         let Some(slot) = self.lsp.semantic_tokens.slots.get_mut(&buffer) else {
             return;
@@ -395,10 +428,51 @@ impl Workbench {
         slot.slow_logged = false;
         let name = (manager.as_ref())
             .and_then(|manager| provider_name(&super::lock(manager), buffer, slot.server));
-        let (items, checked) = decorations(&tokens, &slot.editors, version, name.as_deref(), cx);
+        let rainbow = rainbow.then(|| snapshot.text());
+        let (items, checked) = decorations(
+            &tokens,
+            &slot.editors,
+            version,
+            name.as_deref(),
+            rainbow,
+            cx,
+        );
         slot.keys_unchecked = (!checked).then(|| (version, tokens.clone()));
+        slot.rainbow = rainbow.is_some();
         slot.previous = Some(tokens);
         slot.set.borrow_mut().apply(&snapshot, version, items);
+        slot.shown = true;
+        for (editor, _) in slot.editors.values() {
+            editor.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// Rainbow variables turned on or off, or a buffer they're on in edited:
+    /// the tokens shown, where they are now, in the colours they now take
+    /// ([`recoloured`]), without asking the server, so an answer that never
+    /// comes can't leave the old ones, each named by the text it now covers.
+    /// Set again only if a colour changed.
+    fn recolour(slot: &mut Slot, rainbow: bool, cx: &mut Context<Self>) {
+        let Some((editor, _)) = slot.editors.values().next() else {
+            return;
+        };
+        let snapshot = editor.read(cx).model().snapshot().clone();
+        let mut shown = Vec::new();
+        slot.set
+            .borrow()
+            .decorations(&snapshot, 0..snapshot.len(), &mut shown);
+        if shown.is_empty() {
+            return;
+        }
+        let items = recoloured(shown.clone(), rainbow.then(|| snapshot.text()));
+        if items == shown
+            || !slot
+                .set
+                .borrow_mut()
+                .apply(&snapshot, snapshot.version(), items)
+        {
+            return;
+        }
         for (editor, _) in slot.editors.values() {
             editor.update(cx, |_, cx| cx.notify());
         }
@@ -407,7 +481,7 @@ impl Workbench {
     /// Shows `slot`'s tokens again if they landed before the grammar had
     /// parsed their version and it now has, so keys leave `property`. An
     /// edit since drops them: the answer for the new version checks keys.
-    fn check_keys(slot: &mut Slot, server: Option<&str>, cx: &mut Context<Self>) {
+    fn check_keys(slot: &mut Slot, server: Option<&str>, rainbow: bool, cx: &mut Context<Self>) {
         let Some((version, tokens)) = &slot.keys_unchecked else {
             return;
         };
@@ -420,7 +494,8 @@ impl Workbench {
             slot.keys_unchecked = None;
             return;
         }
-        let (items, checked) = decorations(tokens, &slot.editors, version, server, cx);
+        let rainbow = rainbow.then(|| snapshot.text());
+        let (items, checked) = decorations(tokens, &slot.editors, version, server, rainbow, cx);
         if !checked {
             return;
         }
@@ -433,7 +508,9 @@ impl Workbench {
 }
 
 /// The decorations of `tokens`, landed for `version` of the buffer of
-/// `editors`, and whether its `property` tokens could be checked for keys:
+/// `editors`, with each variable's and parameter's rainbow colour when
+/// `rainbow` holds the text of that version, and whether its `property`
+/// tokens could be checked for keys:
 /// false while no editor's grammar has parsed `version` (one behind another
 /// tab isn't drawn, so it doesn't catch up) or the language loads.
 ///
@@ -445,6 +522,7 @@ fn decorations(
     editors: &HashMap<EntityId, (Entity<EditorView>, ProviderId)>,
     version: Version,
     server: Option<&str>,
+    rainbow: Option<&fe_text::Text>,
     cx: &App,
 ) -> (Vec<Decoration>, bool) {
     let views = || editors.values().map(|(editor, _)| editor.read(cx));
@@ -472,7 +550,75 @@ fn decorations(
         }
         items.extend(modifier_marks(token.range.clone(), name, &token.modifiers));
     }
-    (items, checked)
+    (recoloured(items, rainbow), checked)
+}
+
+/// `shown`, a buffer's token decorations as they lie in `text`'s version,
+/// with rainbow colours taken off, and given again when `text` is there:
+/// each `variable` and `parameter` token's name colour after its own, so it
+/// wins, and its underline in that colour. Constants and properties keep
+/// theirs.
+fn recoloured(shown: Vec<Decoration>, text: Option<&fe_text::Text>) -> Vec<Decoration> {
+    let is_rainbow = |name: &str| name.starts_with("variable.rainbow.");
+    // Each token's own colour, by range, which its underline goes back to.
+    let own: HashMap<std::ops::Range<usize>, Arc<str>> = (shown.iter())
+        .filter_map(|item| match &item.kind {
+            DecorationKind::Foreground(name) if !is_rainbow(name) => {
+                Some((item.range.clone(), name.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let colour = |range: &std::ops::Range<usize>| {
+        let own = own.get(range)?;
+        matches!(&**own, "variable" | "variable.parameter")
+            .then_some(text?)
+            .and_then(|text| rainbow_name(text, range.clone()))
+    };
+    let mut items = Vec::with_capacity(shown.len());
+    for mut item in shown {
+        match &item.kind {
+            DecorationKind::Foreground(name) if is_rainbow(name) => continue,
+            DecorationKind::Foreground(_) => {
+                let rainbow = colour(&item.range);
+                let range = item.range.clone();
+                items.push(item);
+                if let Some(rainbow) = rainbow {
+                    items.push(Decoration::new(
+                        range,
+                        DecorationKind::Foreground(Arc::from(rainbow)),
+                        Tint::Muted,
+                    ));
+                }
+                continue;
+            }
+            DecorationKind::SyntaxUnderline(name)
+                if is_rainbow(name) || own.contains_key(&item.range) =>
+            {
+                let name = match colour(&item.range) {
+                    Some(rainbow) => Arc::from(rainbow),
+                    None => own
+                        .get(&item.range)
+                        .cloned()
+                        .unwrap_or_else(|| name.clone()),
+                };
+                item.kind = DecorationKind::SyntaxUnderline(name);
+            }
+            _ => {}
+        }
+        items.push(item);
+    }
+    items
+}
+
+/// The rainbow colour of the variable or parameter at `range` of `text`,
+/// named by the text there; none for a range that isn't text's.
+fn rainbow_name(text: &fe_text::Text, range: std::ops::Range<usize>) -> Option<&'static str> {
+    let fits = !range.is_empty()
+        && range.end <= text.len()
+        && text.is_char_boundary(range.start)
+        && text.is_char_boundary(range.end);
+    fits.then(|| rainbow_variable_in(text.chunks_in_range(range)))
 }
 
 /// The marks a token's `modifiers` add over its range, `name` being its

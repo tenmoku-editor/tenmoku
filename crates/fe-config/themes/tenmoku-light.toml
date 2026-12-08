@@ -167,6 +167,13 @@ minimap_gutter_deleted = "#d6a2a7"
 "type.parameter" = "#b07a1c"
 "variable.builtin" = "#e45649"
 "variable.parameter" = "#e45649"
+# Rainbow variables: a local variable or parameter is drawn in one of these
+# five, chosen by a hash of its name.
+"variable.rainbow.1" = "#994d30"
+"variable.rainbow.2" = "#6c720d"
+"variable.rainbow.3" = "#037570"
+"variable.rainbow.4" = "#576cac"
+"variable.rainbow.5" = "#763d74"
 
 [terminal]
 # The 16 ANSI colours: xterm's hues, as the terminal drew them before themes.

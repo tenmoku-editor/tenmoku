@@ -242,3 +242,10 @@ minimap_gutter_deleted = "#AD0707"
 "type" = "#267F99"
 "variable" = "#1F2328"
 "variable.builtin" = "#0550AE"
+# Rainbow variables: a local variable or parameter is drawn in one of these
+# five, chosen by a hash of its name.
+"variable.rainbow.1" = "#893742"
+"variable.rainbow.2" = "#82662E"
+"variable.rainbow.3" = "#107F52"
+"variable.rainbow.4" = "#195B69"
+"variable.rainbow.5" = "#7059A2"

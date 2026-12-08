@@ -63,6 +63,14 @@ const NAMES: &[&str] = &[
     "variable",
     "variable.builtin",
     "variable.parameter",
+    // Rainbow variables' five colours: no grammar captures them, the
+    // workbench draws a local or parameter in one by a hash of its name.
+    // A theme without them draws each in its `variable` colour.
+    "variable.rainbow.1",
+    "variable.rainbow.2",
+    "variable.rainbow.3",
+    "variable.rainbow.4",
+    "variable.rainbow.5",
 ];
 
 /// Capture names some grammars use for something in [`NAMES`].

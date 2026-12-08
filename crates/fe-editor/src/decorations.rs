@@ -165,6 +165,51 @@ impl Decoration {
     }
 }
 
+/// The highlight names of the five rainbow-variable colours, which a theme
+/// sets in its `[syntax]` table. A theme without them draws each in its
+/// `variable` colour, its dotted parent's.
+pub const RAINBOW_VARIABLES: [&str; 5] = [
+    "variable.rainbow.1",
+    "variable.rainbow.2",
+    "variable.rainbow.3",
+    "variable.rainbow.4",
+    "variable.rainbow.5",
+];
+
+/// FNV-1a, 32 bits, over `bytes`: a hash fixed across runs, builds and
+/// machines, unlike the standard library's seeded ones.
+pub fn fnv1a(bytes: &[u8]) -> u32 {
+    fnv1a_on(0x811c_9dc5, bytes)
+}
+
+/// [`fnv1a`] carried on from `hash` over `bytes`, for a name in pieces.
+fn fnv1a_on(hash: u32, bytes: &[u8]) -> u32 {
+    bytes.iter().fold(hash, |hash, &byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// Which of the five rainbow colours, from 1 to 5, a local variable or
+/// parameter named `name` is drawn in: [`fnv1a`] of its UTF-8 bytes, modulo
+/// 5. The same name is the same colour everywhere, in every session.
+pub fn rainbow_index(name: &str) -> usize {
+    (fnv1a(name.as_bytes()) % 5) as usize + 1
+}
+
+/// The highlight name of `name`'s rainbow colour, one of
+/// [`RAINBOW_VARIABLES`].
+pub fn rainbow_variable(name: &str) -> &'static str {
+    RAINBOW_VARIABLES[rainbow_index(name) - 1]
+}
+
+/// [`rainbow_variable`] of the name made of `pieces` in order, as a rope's
+/// chunks give it, without copying it out.
+pub fn rainbow_variable_in<'a>(pieces: impl IntoIterator<Item = &'a str>) -> &'static str {
+    let hash =
+        (pieces.into_iter()).fold(fnv1a(b""), |hash, piece| fnv1a_on(hash, piece.as_bytes()));
+    RAINBOW_VARIABLES[(hash % 5) as usize]
+}
+
 /// Whether a decoration over `item` overlaps `range`: they share text, or
 /// either is empty and touches the other, ends included.
 pub fn overlaps(item: &Range<usize>, range: &Range<usize>) -> bool {

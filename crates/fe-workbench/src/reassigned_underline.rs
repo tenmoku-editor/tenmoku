@@ -14,6 +14,11 @@
 //!   the marks follow edits meanwhile. A parse lands inside the editor's
 //!   frame, without a notification, so a parse found behind is looked at
 //!   again, [`RETRIES`] times at most until the next change.
+//! - **Rainbow variables.** While they're on
+//!   ([`crate::rainbow_variables`]), each underline has no colour of its
+//!   own and is drawn in the colour of the text under it: its name's
+//!   rainbow colour where the name is drawn in it, and whatever colour a
+//!   server's semantic tokens give it otherwise, not `variable`'s.
 //! - **Switch.** `editor.underline_reassigned`, given each window by
 //!   [`set_enabled`] as it opens and reloads. Off, the window's marks and
 //!   their providers are taken away; rust-analyzer's stay.
@@ -39,7 +44,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, EntityId, Global, Subscription, Task, WeakEntity,
 };
 
-use crate::Workbench;
+use crate::{Workbench, rainbow_variables::rainbow_variables_enabled};
 
 /// How long an editor holds still before its marks are found again.
 pub(crate) const REST: Duration = Duration::from_millis(300);
@@ -52,6 +57,10 @@ const VARIABLE: &str = "variable";
 
 /// ... and a parameter's.
 const PARAMETER: &str = "variable.parameter";
+
+/// With rainbow variables on: no colour of its own, so the underline takes
+/// the colour the text under it is drawn in.
+const FOLLOWS_TEXT: &str = "";
 
 /// The workbenches whose `editor.underline_reassigned` is off.
 #[derive(Default)]
@@ -95,9 +104,10 @@ impl DecorationProvider for Marks {
     }
 }
 
-/// What an editor's marks were found for: its buffer's version and its
-/// language, `None` for one with no reassigned query.
-type Made = (Version, Option<&'static str>);
+/// What an editor's marks were found for: its buffer's version, its
+/// language, `None` for one with no reassigned query, and whether rainbow
+/// variables were on.
+type Made = (Version, Option<&'static str>, bool);
 
 /// An editor with marks.
 struct Slot {
@@ -127,6 +137,8 @@ impl Slot {
 struct State {
     slots: HashMap<EntityId, Slot>,
     issued: Vec<ProviderId>,
+    /// Whether rainbow variables are on, as the workbench last said.
+    rainbow: bool,
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -164,6 +176,7 @@ fn adopt(workbench: &mut Workbench, state: &Shared, cx: &mut Context<Workbench>)
         let Ok(mut shared) = state.try_borrow_mut() else {
             return;
         };
+        shared.rainbow = rainbow_variables_enabled(workbench);
         let open = |id: &EntityId| editors.iter().any(|e| e.entity_id() == *id);
         let gone: Vec<Slot> = {
             let ids: Vec<EntityId> = (shared.slots.iter())
@@ -248,12 +261,13 @@ fn attach(editor: Entity<EditorView>, state: &Shared, cx: &mut Context<Workbench
     follow(id, state, 0, cx);
 }
 
-/// What `view`'s marks would be found for now.
-fn wanted(view: &EditorView) -> Made {
+/// What `view`'s marks would be found for now, `rainbow` saying whether
+/// rainbow variables are on.
+fn wanted(view: &EditorView, rainbow: bool) -> Made {
     let language = (view.syntax())
         .map(|syntax| syntax.language().name())
         .filter(|name| fe_syntax::reassigned_supported(name));
-    (view.model().snapshot().version(), language)
+    (view.model().snapshot().version(), language, rainbow)
 }
 
 /// As editor `id` changes: for new text or a new language, its marks are
@@ -265,8 +279,8 @@ fn follow(id: EntityId, state: &Shared, retry: u32, cx: &mut Context<Workbench>)
     else {
         return;
     };
-    let now = wanted(editor.read(cx));
     let mut shared = state.borrow_mut();
+    let now = wanted(editor.read(cx), shared.rainbow);
     let Some(slot) = shared.slots.get_mut(&id) else {
         return;
     };
@@ -339,10 +353,11 @@ fn start(
             // Too big, or the parse gave up: none to show.
             log::debug!("no reassigned marks: {error:?}");
             let mut shared = state.borrow_mut();
+            let rainbow = shared.rainbow;
             let slot = shared.slots.get_mut(&id)?;
             slot.finding = None;
             slot.marks.borrow_mut().0.clear();
-            slot.made = Some(wanted(view));
+            slot.made = Some(wanted(view, rainbow));
             drop(shared);
             editor.update(cx, |_, cx| cx.notify());
             return None;
@@ -360,6 +375,7 @@ fn landed(
     cx: &mut Context<Workbench>,
 ) {
     let mut shared = state.borrow_mut();
+    let rainbow = shared.rainbow;
     let Some(slot) = shared.slots.get_mut(&id) else {
         return;
     };
@@ -373,7 +389,11 @@ fn landed(
     let snapshot = view.model().snapshot();
     let items = (found.into_iter())
         .map(|it| {
-            let name = if it.parameter { PARAMETER } else { VARIABLE };
+            let name = match (rainbow, it.parameter) {
+                (true, _) => FOLLOWS_TEXT,
+                (false, true) => PARAMETER,
+                (false, false) => VARIABLE,
+            };
             Decoration::new(
                 it.range,
                 DecorationKind::SyntaxUnderline(name.into()),
@@ -382,8 +402,8 @@ fn landed(
         })
         .collect();
     if slot.marks.borrow_mut().0.apply(snapshot, version, items) {
-        let language = wanted(view).1;
-        slot.made = Some((version, language));
+        let language = wanted(view, rainbow).1;
+        slot.made = Some((version, language, rainbow));
     }
     drop(shared);
     editor.update(cx, |_, cx| cx.notify());
