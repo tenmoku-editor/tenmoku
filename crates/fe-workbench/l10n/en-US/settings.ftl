@@ -111,6 +111,7 @@ workbench-settings-label-editor-completion-min_word_chars = Min Word Chars
 workbench-settings-label-editor-completion-words = Words
 workbench-settings-label-editor-cursor_line = Cursor Line
 workbench-settings-label-editor-cursor_surrounding_lines = Cursor Surrounding Lines
+workbench-settings-label-editor-smooth_caret = Smooth Caret
 workbench-settings-label-editor-default_color_decorators = Default Color Decorators
 workbench-settings-label-editor-font_family = Editor font
 workbench-settings-label-editor-font_ligatures = Font Ligatures

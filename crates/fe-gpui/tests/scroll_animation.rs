@@ -5,6 +5,8 @@
 //! reduced motion a jump lands on its next frame; a key, a command that
 //! isn't a jump, a click or the wheel ends a glide where it's presented, or
 //! one asked for before its first frame, and a second jump starts there.
+//! A jump's caret stays in view while rows go on being wrapped after it
+//! lands, gliding or not, until input moves the view.
 
 use std::time::Duration;
 
@@ -289,7 +291,10 @@ fn enter_on_the_last_row_shown_scrolls_at_once(cx: &mut TestAppContext) {
     let (_, bottom) = shown_rows(&view, cx);
     jump_at_once(&view, bottom as usize, cx);
     let before = y(&view, cx);
-    cx.simulate_keystrokes("end enter");
+    // The caret glides to the row's end (`editor.smooth_caret`) first.
+    cx.simulate_keystrokes("end");
+    settle(&view, cx);
+    cx.simulate_keystrokes("enter");
     draw(cx);
     let at = y(&view, cx);
     assert!(at > before, "{before} to {at}");
@@ -580,4 +585,63 @@ fn rows_wrapping_mid_glide_still_bring_the_caret_into_view(cx: &mut TestAppConte
     settle(&view, cx);
     assert!(!wrapping(&view, cx));
     assert!(view.read_with(cx, |view, _| view.shows_buffer_row(3_000)) == Some(true));
+}
+
+// A jump's caret, revealed, stays in view while rows go on being wrapped
+// after it lands: a later slice that wraps rows above it again keeps the
+// top where it is, and would take it out of view. Input ends that.
+
+/// Delivers frames 50 ms apart until none is asked for, asserting that
+/// each shows buffer row `row`.
+fn keeps_showing(view: &Entity<EditorView>, row: u32, cx: &mut VisualTestContext) {
+    for at in 1..200 {
+        let (asked, _) = frame(view, Duration::from_millis(50), cx);
+        let shown = view.read_with(cx, |view, _| view.shows_buffer_row(row));
+        assert!(shown == Some(true), "frame {at}: row {row} out of view");
+        if asked == 0 {
+            assert!(!wrapping(view, cx));
+            return;
+        }
+    }
+    panic!("still asking for frames");
+}
+
+#[gpui::test]
+fn rows_wrapping_after_a_jumps_glide_keep_the_caret_in_view(cx: &mut TestAppContext) {
+    let (view, cx) = editor_on(long_rows(), cx, false);
+    motion(true, cx);
+    wrap_then_narrow(&view, cx);
+    jump(&view, 3_000, cx);
+    // The glide, over motion.base, ends with rows still to wrap.
+    for _ in 0..4 {
+        frame(&view, Duration::from_millis(50), cx);
+    }
+    assert!(wrapping(&view, cx));
+    keeps_showing(&view, 3_000, cx);
+}
+
+#[gpui::test]
+fn with_reduced_motion_rows_wrapping_after_a_jump_keep_the_caret_in_view(cx: &mut TestAppContext) {
+    let (view, cx) = editor_on(long_rows(), cx, false);
+    motion(true, cx);
+    wrap_then_narrow(&view, cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    jump(&view, 3_000, cx);
+    assert!(wrapping(&view, cx));
+    assert!(view.read_with(cx, |view, _| view.shows_buffer_row(3_000)) == Some(true));
+    keeps_showing(&view, 3_000, cx);
+}
+
+#[gpui::test]
+fn the_wheel_after_a_jump_while_rows_wrap_leaves_the_caret_out_of_view(cx: &mut TestAppContext) {
+    let (view, cx) = editor_on(long_rows(), cx, false);
+    motion(true, cx);
+    wrap_then_narrow(&view, cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    jump(&view, 3_000, cx);
+    wheel(-200., cx);
+    assert!(wrapping(&view, cx));
+    settle(&view, cx);
+    assert!(!wrapping(&view, cx));
+    assert!(view.read_with(cx, |view, _| view.shows_buffer_row(3_000)) == Some(false));
 }

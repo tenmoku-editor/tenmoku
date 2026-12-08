@@ -1390,6 +1390,10 @@ pub struct EditorSettings {
     /// default is off and VS Code's on; Tenmoku keeps the editor default.
     /// `:set cursorline` changes one editor's.
     pub cursor_line: bool,
+    /// Glide a lone caret to where it moves, over 80 ms, when it moves up
+    /// to a screen away. Typing, a click and an edit place it at once, as
+    /// does the system's Reduce Motion.
+    pub smooth_caret: bool,
     /// Which diagnostics show their message, dimmed, after the end of their
     /// row, as VS Code's Error Lens extension: `"off"`, `"error"`,
     /// `"warning"` (errors and warnings) or `"all"` (information and hints
@@ -1775,6 +1779,7 @@ impl Default for EditorSettings {
             line_numbers: LineNumbersSetting::default(),
             cursor_surrounding_lines: 3,
             cursor_line: true,
+            smooth_caret: true,
             inline_diagnostics: InlineDiagnostics::default(),
             spell_check: true,
             spell_check_scopes: vec![SpellScope::Comments, SpellScope::Strings, SpellScope::Text],

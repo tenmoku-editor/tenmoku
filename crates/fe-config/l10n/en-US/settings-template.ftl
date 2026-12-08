@@ -147,6 +147,11 @@ settings-template-editor-cursor_line =
     Fill the caret's row with a band. nvim's default is off and VS Code's on;
     Tenmoku keeps the editor default. :set cursorline changes one editor's.
 
+settings-template-editor-smooth_caret =
+    Glide a lone caret to where it moves, over 80 ms, when it moves up to a
+    screen away. Typing, a click and an edit place it at once, as does the
+    system's Reduce Motion.
+
 settings-template-editor-inline_diagnostics =
     Show a row's most severe diagnostic message, dimmed, after the row's end:
     "off", "error", "warning" (errors and warnings) or "all" (information and

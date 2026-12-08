@@ -573,6 +573,13 @@ Shade code in another language than the text around it (a Markdown fence, an HTM
 - Type: boolean
 - Default: `false`
 
+### `editor.smooth_caret`
+
+Glide a lone caret to where it moves, over 80 ms, when it moves up to a screen away. Typing, a click and an edit place it at once, as does the system's Reduce Motion.
+
+- Type: boolean
+- Default: `true`
+
 ### `editor.soft_wrap`
 
 Whether long lines wrap at the window's edge. `alt-z` toggles it per editor.

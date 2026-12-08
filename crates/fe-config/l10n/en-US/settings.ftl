@@ -397,6 +397,11 @@ settings-editor-shade_embedded =
     fence, an HTML `<style>` or `<script>`, a template's islands) with a
     faint ground. Off by default.
 
+settings-editor-smooth_caret =
+    Glide a lone caret to where it moves, over 80 ms, when it moves up
+    to a screen away. Typing, a click and an edit place it at once, as
+    does the system's Reduce Motion.
+
 settings-editor-soft_wrap =
     Whether long lines wrap at the window's edge. `alt-z` toggles it per
     editor.

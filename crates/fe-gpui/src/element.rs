@@ -1750,6 +1750,9 @@ impl Element for EditorElement {
                 || view.sticky_reveal.is_some()
                 || view.reveal_hunk.is_some();
             let host_placed = view.host_top_holds();
+            // A scroll asked for since supersedes a reveal kept while rows
+            // wrap, as the host placing the view does.
+            view.reveal_while_wrapping &= !asked && !host_placed;
             let glide_from = (view.glide_from.take()).filter(|_| !edited && !host_placed);
             let glide = view.glide.take();
             let mut glide = glide.filter(|glide| !asked && glide.presented == view.scroll);
@@ -1758,8 +1761,10 @@ impl Element for EditorElement {
                 view.scroll.y = px(at.value);
                 if at.done {
                     // Rows a wrap moved since may have taken the caret out
-                    // of view from the end: this frame brings it back.
+                    // of view from the end: this frame brings it back, and
+                    // so do the frames after while rows are still wrapped.
                     view.autoscroll |= glide_now.reveals && glide_now.moved;
+                    view.reveal_while_wrapping |= glide_now.reveals;
                     glide = None;
                 }
             }
@@ -1769,6 +1774,7 @@ impl Element for EditorElement {
         let mut from_moved = false;
         let pending = self.view.update(cx, |view, _| {
             if !view.model.display().wrap_is_pending() {
+                view.reveal_while_wrapping = false;
                 return false;
             }
             // The scroll goes by screen rows, which the blocks before and
@@ -1795,6 +1801,13 @@ impl Element for EditorElement {
             if !view.autoscroll {
                 let top = blocks.to_screen_top(top) + in_block;
                 view.scroll.y = px(top.max(0.) * line_height_f32);
+            }
+            // A caret a glide revealed, once it has ended: the slice may
+            // have wrapped rows above it again, which the top kept its
+            // place through, taking it out of view. This frame keeps it
+            // in, from that top, until the rows are done or input ends it.
+            if view.reveal_while_wrapping && gliding.is_none() && glide_from.is_none() {
+                view.autoscroll = true;
             }
             pending
         });
@@ -2061,6 +2074,10 @@ impl Element for EditorElement {
         // where the view was, and this frame is laid out at the glide's
         // start. Settled (reduced motion, a screenshot, tests that leave
         // motion off), it's there already.
+        // One that lands at once (settled, or no scroll at all) has revealed
+        // the caret, as one that ends does, and keeps it in view while rows
+        // are still being wrapped.
+        let mut revealed_at_once = glide_from.is_some() && input.autoscroll;
         let glide_started = glide_from
             .filter(|from| *from != frame.scroll.y)
             .map(|from| crate::view::Glide::new(from, frame.scroll.y, input.autoscroll, cx))
@@ -2070,6 +2087,7 @@ impl Element for EditorElement {
                 if at.done {
                     return None;
                 }
+                revealed_at_once = false;
                 frame = settle(&FrameInput {
                     scroll: Vec2 {
                         x: frame.scroll.x,
@@ -2261,6 +2279,7 @@ impl Element for EditorElement {
                 glide.presented = scroll;
                 glide
             });
+            view.reveal_while_wrapping |= revealed_at_once;
             view.autoscroll = false;
             view.clear_band = clear_later;
             view.band_spares_caret = spares;
@@ -2478,7 +2497,7 @@ impl Element for EditorElement {
         let underlines = hover.as_ref().map_or_else(Vec::new, |range| {
             underlines(&mut layout, range, theme.foreground)
         });
-        let carets: Vec<_> = match focused {
+        let mut carets: Vec<_> = match focused {
             false => Vec::new(),
             true if block => {
                 let text = view.model.text();
@@ -2554,6 +2573,46 @@ impl Element for EditorElement {
                 carets
             }
         };
+        // A lone caret glides to where it moved (`editor.smooth_caret`).
+        let mut caret_glide = view.caret_glide;
+        let lone = (carets.len() == 1 && view.composition().is_none())
+            .then(|| view.model.selections())
+            .filter(|selections| selections.len() == 1 && selections[0].range.is_empty())
+            .map(|selections| {
+                let (caret, scroll) = (carets[0], layout.frame.scroll);
+                let to_frame = layout.to_frame(caret.origin);
+                let rect = Rect {
+                    x: to_frame.x + scroll.x,
+                    y: to_frame.y + scroll.y,
+                    width: caret.size.width.into(),
+                    height: caret.size.height.into(),
+                };
+                crate::view::PresentedCaret {
+                    rect,
+                    target: rect,
+                    head: selections[0].head(),
+                    version: layout.version,
+                    shape,
+                }
+            });
+        // A screen away: the text area across, its visible rows down.
+        let reach = (
+            layout.frame.text_bounds().width,
+            layout.frame.visible_rows() as f32 * layout.frame.line_height,
+        );
+        let laid_out = lone.map(|caret| caret.target);
+        let presented = caret_glide.present(lone, view.smooth_caret, reach, window, cx);
+        // Gliding, it's painted where the glide has got to; landed, where
+        // it's laid out, exactly.
+        if let Some(rect) = presented.filter(|&rect| Some(rect) != laid_out) {
+            let scroll = layout.frame.scroll;
+            carets[0] = layout.bounds(Rect {
+                x: rect.x - scroll.x,
+                y: rect.y - scroll.y,
+                ..rect
+            });
+        }
+        caret_glide.painted(presented.map(|_| carets[0]));
         // Composed text is underlined in the text colour; ghost text isn't.
         let composed = layout.composition.is_some();
         let composition_underline = layout.frame.inlay.filter(|_| composed).map(|inlay| {
@@ -3102,6 +3161,7 @@ impl Element for EditorElement {
             view.lens_rows = lens_rows;
             view.inlay_hints_bounds = inlay_hints_bounds;
             view.glyph_hit = glyph.map(|(_, bounds, _)| bounds);
+            view.caret_glide = caret_glide;
             #[cfg(test)]
             {
                 view.painted_carets = painted;

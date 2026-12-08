@@ -129,6 +129,15 @@ pub struct EditorView {
     /// A key's command asked for `glide_from`, which that key's own
     /// listeners, after it, leave be. Until the next frame.
     pub(crate) glide_keyed: bool,
+    /// The caret a glide revealed, which frames keep in view while rows
+    /// are still being wrapped, until they're done or input ends it
+    /// ([`EditorView::stop_glide`]): a later wrap slice can move it.
+    pub(crate) reveal_while_wrapping: bool,
+    /// `editor.smooth_caret`: a lone caret glides to where it moves
+    /// ([`CaretGlide`]).
+    pub(crate) smooth_caret: bool,
+    /// The lone caret as frames paint it, gliding to where it moved.
+    pub(crate) caret_glide: CaretGlide,
     /// A vim scroll (`zt`, `<C-e>`, `H`…) placed the view, which keeps
     /// nvim's top rows, or the view is too short to show the caret's row
     /// below sticky scroll's band: the band leaves the caret's row out
@@ -495,6 +504,108 @@ impl Glide {
     }
 }
 
+/// A lone caret's glide to where it moved (`editor.smooth_caret`), over
+/// `motion.fast` along kiln-ui's tween: the caret as the last frame painted
+/// it, which a glide starts from, and the glide under way. Paint keeps it
+/// ([`CaretGlide::present`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CaretGlide {
+    /// The lone caret the last frame painted, if it painted one.
+    presented: Option<PresentedCaret>,
+    /// The glide under way: how far along, and where it started, in the
+    /// text's coordinates.
+    glide: Option<(fe_ui::Tween, fe_display::layout::Rect)>,
+    /// The caret the last frame painted, in window coordinates.
+    painted: Option<Bounds<Pixels>>,
+    /// A press since the last frame: where it puts the caret, the caret
+    /// lands at once.
+    pub(crate) pressed: bool,
+}
+
+/// A lone caret a frame paints.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PresentedCaret {
+    /// Its box in the text's coordinates: the frame's, scrolled back, so
+    /// that it moves with its text as the view scrolls. Partway through a
+    /// glide, where it's painted.
+    pub(crate) rect: fe_display::layout::Rect,
+    /// Where it's laid out, in the same coordinates: where a glide lands,
+    /// which the next move's distance is measured from.
+    pub(crate) target: fe_display::layout::Rect,
+    /// The buffer offset it's at, in the text of `version`.
+    pub(crate) head: usize,
+    pub(crate) version: Version,
+    pub(crate) shape: crate::vim::CaretShape,
+}
+
+impl CaretGlide {
+    /// Where a frame paints the lone caret it lays out at `target`, in the
+    /// text's coordinates; `None` for none (several carets, a selection,
+    /// none on screen or the editor unfocused), which ends a glide.
+    ///
+    /// A caret that moved since the last frame, in the same text and shape,
+    /// glides from where the last frame painted it, partway through a glide
+    /// or not, if `smooth` and the move is no further than `reach`: the
+    /// text area's width across and its visible rows' height up or down,
+    /// from where the last frame laid it out (not where it painted it, so
+    /// moves each within a screen glide however they add up). A move by a
+    /// press, an edit (typing, any command's) or a further one lands at
+    /// once, as does any with reduced motion. One that didn't move carries
+    /// on gliding to where it's laid out now. Asks for the next frame while
+    /// it glides; call it only while drawing.
+    pub(crate) fn present(
+        &mut self,
+        target: Option<PresentedCaret>,
+        smooth: bool,
+        reach: (f32, f32),
+        window: &Window,
+        cx: &App,
+    ) -> Option<fe_display::layout::Rect> {
+        let pressed = std::mem::take(&mut self.pressed);
+        let Some(target) = target else {
+            *self = Self::default();
+            return None;
+        };
+        let last = self.presented.filter(|last| {
+            last.version == target.version && last.shape == target.shape && smooth && !pressed
+        });
+        self.glide = match last {
+            None => None,
+            Some(last) if last.head == target.head => self.glide,
+            Some(last)
+                if (target.target.x - last.target.x).abs() <= reach.0
+                    && (target.target.y - last.target.y).abs() <= reach.1 =>
+            {
+                Some((fe_ui::Tween::new(0., 1., fe_ui::MOTION_FAST, cx), last.rect))
+            }
+            Some(_) => None,
+        };
+        let mut rect = target.target;
+        if let Some((progress, from)) = self.glide {
+            let at = progress.sample(window, cx);
+            match at.done {
+                true => self.glide = None,
+                false => {
+                    let along = |from: f32, to: f32| from + (to - from) * at.value;
+                    rect = fe_display::layout::Rect {
+                        x: along(from.x, rect.x),
+                        y: along(from.y, rect.y),
+                        width: along(from.width, rect.width),
+                        height: along(from.height, rect.height),
+                    };
+                }
+            }
+        }
+        self.presented = Some(PresentedCaret { rect, ..target });
+        Some(rect)
+    }
+
+    /// Notes the window bounds the caret `present`ed was painted at.
+    pub(crate) fn painted(&mut self, bounds: Option<Bounds<Pixels>>) {
+        self.painted = bounds;
+    }
+}
+
 /// What a mouse drag extends: characters, or whole words or rows starting
 /// from the range first clicked, or an alt-shift-drag's box from the
 /// (buffer row, display column) it started at; or the minimap's slider
@@ -547,6 +658,9 @@ impl EditorView {
             glide_from: None,
             glide: None,
             glide_keyed: false,
+            reveal_while_wrapping: false,
+            smooth_caret: true,
+            caret_glide: CaretGlide::default(),
             band_spares_caret: false,
             clear_band: false,
             reveal_hunk: None,
@@ -969,13 +1083,14 @@ impl EditorView {
         }
     }
 
-    /// Takes `editor.wrap_column`, `editor.wrap_mode` and
-    /// `[editor.completion]` from `settings`: for
+    /// Takes `editor.wrap_column`, `editor.wrap_mode`,
+    /// `editor.smooth_caret` and `[editor.completion]` from `settings`: for
     /// an editor made from them rather than applied to ([`EditorView::apply_settings`]
     /// does too). The frame loop wraps at the new width when it next draws.
     pub fn set_wrap_settings(&mut self, settings: &EditorSettings) {
         self.wrap_column = settings.effective_wrap_column();
         self.wrap_mode = settings.wrap_mode;
+        self.smooth_caret = settings.smooth_caret;
         self.set_completion_settings(&settings.completion);
     }
 
@@ -1193,6 +1308,7 @@ impl EditorView {
     pub(crate) fn stop_glide(&mut self) {
         self.glide = None;
         self.glide_from = None;
+        self.reveal_while_wrapping = false;
     }
 
     /// A key pressed: ends a glide, as [`EditorView::stop_glide`] does,
@@ -1203,6 +1319,13 @@ impl EditorView {
             true => self.glide = None,
             false => self.stop_glide(),
         }
+    }
+
+    /// The lone caret as the last frame painted it, in window coordinates:
+    /// partway through a glide (`editor.smooth_caret`), where it had got
+    /// to. `None` if it painted several carets, a selection's, or none.
+    pub fn presented_caret(&self) -> Option<Bounds<Pixels>> {
+        self.caret_glide.painted
     }
 
     /// How far the view is scrolled across and down, in pixels, as the last
@@ -2208,8 +2331,12 @@ impl Render for EditorView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             // Any press ends a glide where it's presented, before what it
-            // does: a sticky header's click glides from there.
-            .capture_any_mouse_down(cx.listener(|view, _, _, _| view.stop_glide()))
+            // does: a sticky header's click glides from there. Where it
+            // puts the caret, the caret lands at once.
+            .capture_any_mouse_down(cx.listener(|view, _, _, _| {
+                view.stop_glide();
+                view.caret_glide.pressed = true;
+            }))
             .capture_key_down(cx.listener(|view, _, _, _| view.key_stops_glide()))
             .on_modifiers_changed(crate::element::modifiers_changed)
             .on_action(cx.listener(|view, run: &RunCommand, window, cx| {

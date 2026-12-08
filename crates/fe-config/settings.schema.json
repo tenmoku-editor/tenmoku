@@ -796,6 +796,11 @@
           "description": "Shade code in another language than the text around it (a Markdown\nfence, an HTML `<style>` or `<script>`, a template's islands) with a\nfaint ground. Off by default.",
           "type": "boolean"
         },
+        "smooth_caret": {
+          "default": true,
+          "description": "Glide a lone caret to where it moves, over 80 ms, when it moves up\nto a screen away. Typing, a click and an edit place it at once, as\ndoes the system's Reduce Motion.",
+          "type": "boolean"
+        },
         "soft_wrap": {
           "default": false,
           "description": "Whether long lines wrap at the window's edge. `alt-z` toggles it per\neditor.",
@@ -2529,6 +2534,7 @@
         "rulers": [],
         "semantic_highlighting": true,
         "shade_embedded": false,
+        "smooth_caret": true,
         "soft_wrap": false,
         "spell_check": true,
         "spell_check_language": "auto",
