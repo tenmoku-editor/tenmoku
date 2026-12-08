@@ -433,110 +433,85 @@ fn double_quoted(string: &str) -> String {
 /// `puppet` or `pascal`, by the first [`SNIFF_BYTES`] of `text_start`, or
 /// `None` when unsure.
 ///
-/// Each line is read by both languages' lexers ([`PuppetLexer`],
-/// [`PascalLexer`]), which carry comments, and Puppet's strings, from line to
-/// line. Pascal's signals ([`pascal_line`]) are looked for only in what both
-/// read as code, so nothing in either's comments or strings counts. Puppet's
-/// ([`puppet_line`]), which all start a line, are looked for in what Puppet
-/// reads as code or as a string opened on the line, less what a Pascal
-/// comment opened at a place Puppet reads as code takes out: a `//` comment,
-/// a `(* *)` one, and the lines after the one where a `{` opens a comment that
-/// doesn't close on it (the `{` itself and the rest of its line stay
-/// Puppet's, as in `class x {` or `file { 'title':`). Taken-out text reads as
-/// spaces, so what follows a comment's end may still start a line.
+/// One tokenizer ([`PpLexer`]) reads the text for both languages, so each
+/// character is code, a string or a comment for both: text in a comment or
+/// string of either language neither opens a string or comment nor counts as
+/// a signal. Pascal's signals ([`pascal_line`]) are looked for in a line's
+/// code; Puppet's ([`puppet_line`]) in its code and the strings opened on it
+/// (comments and strings from earlier lines read as spaces, so what follows
+/// a comment's end may still start a line), and a collector
+/// ([`has_collector`]) anywhere in its code. The first line with a strong
+/// signal decides, Puppet's checked first; with none, weak signals of one
+/// side only do (see [`PpLexer`]). Puppet's words are matched exactly,
+/// Pascal's in any ASCII case.
 ///
-/// The first line with a strong signal decides, Puppet's checked first; with
-/// none, weak signals of one side only do. Weak signals are comments: for
-/// Puppet a `#` comment (`#` then whitespace, `@`, `=`, `-` or the line's end,
-/// not Pascal's `#13` or `#$0D` character codes) with nothing both read as
-/// code before it on its line, or a `/*` comment; for Pascal a `//` comment
-/// with nothing both read as code before it, a `(*` comment, or a `{ }`
-/// comment with nothing both read as code before it, once its `}` is read (an
-/// unclosed `{` could be Puppet's, so a long licence block leaves the file
-/// unsure). Puppet's words are matched exactly, Pascal's in any ASCII case.
+/// The text is read with Puppet's `\` escapes in `'` strings, unless that
+/// leaves a `'` string open at the end of what's read while Pascal's literal
+/// `\` doesn't: then it's read again with the literal `\`, as in
+/// `WriteLn('C:\'); x := 1;`. A Puppet string that runs on to a later line,
+/// as in `notice('it\'` then `begin` then `')`, closes, so it keeps Puppet's
+/// escapes.
 ///
-/// Known limits, follow-up T2380: each lexer reads the other's comment
-/// contents (an apostrophe in a `(* *)` comment opens a Puppet string), a
-/// Pascal `#13` or `#$0D` character code or a `\` before a closing quote
-/// hides the rest of its line (and a string's next lines) from Pascal's
-/// signals, a `{ }` comment and a Puppet block are told apart only by where
-/// the `{` is, and a collector counts only at a line's start.
+/// Known limits:
+/// - a `{` after `(`, `,` or `[` is a comment that says neither language,
+///   so a Puppet hash there hides its body: `create_resources('file', {`
+///   then `'/tmp/x' => {},` then `})` is unsure;
+/// - a `{` after a name that isn't one of [`PASCAL_BRACE_WORDS`] opens a
+///   Puppet block, so a Pascal comment there is code: `end else {` then
+///   `include foo` then `}` is Puppet;
+/// - a `{` that starts a line is a Pascal comment, so a Puppet `class foo`
+///   with its `{` on the next line, the body in that comment, is Pascal;
+/// - a `#` then a digit with no code before it on its line is a comment
+///   that says neither language, so a Pascal line of character codes says
+///   nothing, and one after code that's followed by `)`, `;`, `,`, `+`, `]`,
+///   `'` or the line's end is Pascal code, so Puppet's `foo() #1, x := 1`
+///   is Pascal.
 pub(crate) fn language_name_for_pp_file(text_start: &str) -> Option<&'static str> {
     let head = head(text_start).trim_start_matches('\u{feff}');
-    let (mut puppet, mut pascal) = (PuppetLexer::default(), PascalLexer::default());
-    let mut overlay = PascalOverlay::default();
-    let (mut weak_puppet, mut weak_pascal) = (false, false);
-    // A `{` comment with nothing both read as code before it is open.
-    let mut weak_brace = false;
-    for line in head.lines() {
-        let chars: Vec<char> = line.chars().collect();
-        let puppet_classes = puppet.line(&chars);
-        let pascal_classes = pascal.line(&chars);
-        let mut both = String::with_capacity(line.len());
-        let mut code_before = false;
-        for (at, &c) in chars.iter().enumerate() {
-            let (puppet_class, pascal_class) = (puppet_classes[at], pascal_classes[at]);
-            if !code_before {
-                match puppet_class {
-                    Lexed::Opens(Opener::Hash) => {
-                        weak_puppet |= is_hash_comment(chars.get(at + 1).copied());
-                    }
-                    Lexed::Opens(Opener::Block) => weak_puppet = true,
-                    _ => {}
-                }
-                match pascal_class {
-                    Lexed::Opens(Opener::Slashes) => weak_pascal = true,
-                    Lexed::Opens(Opener::Brace) => weak_brace = true,
-                    _ => {}
-                }
-            } else if pascal_class == Lexed::Opens(Opener::Brace) {
-                weak_brace = false;
-            }
-            if puppet_class == Lexed::Opens(Opener::Block) {
-                weak_puppet = true;
-            }
-            if pascal_class == Lexed::Opens(Opener::Paren) {
-                weak_pascal = true;
-            }
-            if pascal_class == Lexed::Closes(Opener::Brace) {
-                weak_pascal |= weak_brace;
-                weak_brace = false;
-            }
-            let code = puppet_class == Lexed::Code && pascal_class == Lexed::Code;
-            code_before |= code && !c.is_whitespace();
-            both.push(if code { c } else { ' ' });
+    let lines: Vec<Vec<char>> = head.lines().map(|line| line.chars().collect()).collect();
+    let read = |literal: bool| {
+        let mut lexer = PpLexer {
+            literal,
+            ..PpLexer::default()
+        };
+        let classes: Vec<Vec<Lexed>> = lines.iter().map(|line| lexer.line(line)).collect();
+        (lexer, classes)
+    };
+    // Puppet's escapes, unless they leave a `'` string open at the end and
+    // Pascal's literal `\` doesn't.
+    let (mut lexer, mut classes) = read(false);
+    if lexer.open == PpOpen::String('\'') && head.contains('\\') {
+        let (literal, literal_classes) = read(true);
+        if !matches!(literal.open, PpOpen::String(_)) {
+            (lexer, classes) = (literal, literal_classes);
         }
-        let puppet_text = overlay.line(&chars, &puppet_classes);
-        if puppet_line(puppet_text.trim_start()) {
+    }
+    for (chars, classes) in lines.iter().zip(classes) {
+        let mut puppet_text = String::with_capacity(chars.len());
+        let mut code = String::with_capacity(chars.len());
+        for (&c, class) in chars.iter().zip(classes) {
+            puppet_text.push(if matches!(class, Lexed::Code | Lexed::Text) {
+                c
+            } else {
+                ' '
+            });
+            code.push(if class == Lexed::Code { c } else { ' ' });
+        }
+        if puppet_line(puppet_text.trim_start()) || has_collector(&code) {
             return Some("puppet");
         }
-        if pascal_line(both.trim_start()) {
+        if pascal_line(code.trim_start()) {
             return Some("pascal");
         }
     }
-    match (weak_puppet, weak_pascal) {
+    match (lexer.weak_puppet, lexer.weak_pascal) {
         (true, false) => Some("puppet"),
         (false, true) => Some("pascal"),
         _ => None,
     }
 }
 
-/// A comment's opening.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Opener {
-    /// Puppet's `#`.
-    Hash,
-    /// Puppet's `/*`.
-    Block,
-    /// Pascal's `//`.
-    Slashes,
-    /// Pascal's `(*`.
-    Paren,
-    /// Pascal's `{`, not a `{$` directive.
-    Brace,
-}
-
-/// What a lexer reads a character as.
+/// What [`PpLexer`] reads a character as.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Lexed {
     Code,
@@ -544,204 +519,201 @@ enum Lexed {
     Text,
     /// In a Puppet string opened on an earlier line.
     CarriedText,
-    /// The first character of a comment.
-    Opens(Opener),
-    /// The last character of a comment's closer (Pascal's `}` or `*)`).
-    Closes(Opener),
     Comment,
 }
 
-/// Puppet's reading of the text, line by line: `#` comments to the line's
-/// end, `/* */` comments, and strings quoted by `'` or `"`, with `\` escapes,
-/// which may run on to later lines; and a `/regex/`, on its line, after
-/// `node`, `=~`, `!~`, `,`, `(` or `[`.
-#[derive(Default)]
-struct PuppetLexer {
-    /// The closing quote of the string the text is in.
-    string: Option<char>,
-    in_comment: bool,
+/// What [`PpLexer`] is in at a line's end, carried to the next.
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+enum PpOpen {
+    #[default]
+    Code,
+    /// A string quoted by this character (or a Puppet `/regex/`).
+    String(char),
+    /// Puppet's `/* */` comment.
+    Block,
+    /// Pascal's `(* *)` comment.
+    Paren,
+    /// Pascal's `{ }` comment, and whether it's a weak Pascal signal once
+    /// its `}` is read.
+    Brace { says_pascal: bool },
 }
 
-impl PuppetLexer {
+/// Pascal words after which a `{` opens a comment, not a Puppet block, in
+/// any ASCII case.
+const PASCAL_BRACE_WORDS: &[&str] = &[
+    "begin", "end", "then", "do", "of", "repeat", "try", "finally", "except", "var", "const",
+    "type",
+];
+
+/// The one reading of a `.pp` file's text for both Puppet and Pascal, line by
+/// line, carrying comments and Puppet's strings from line to line:
+///
+/// - Puppet's `#` comment to the line's end, unless the `#` is after code
+///   on its line and starts Pascal character codes ([`is_char_code`]), as in
+///   `WriteLn(#13);` or `'a' + #$0D;`, which are code;
+/// - Pascal's `//` comment to the line's end;
+/// - Puppet's `/* */` and Pascal's `(* *)` comments;
+/// - a `{` (not a `{$` directive) opens a Pascal `{ }` comment, unless what
+///   comes before it on its line opens a Puppet block or hash there: a name
+///   (not one of [`PASCAL_BRACE_WORDS`]), a string or regex, `)`, `]`, `:`,
+///   `=`, `>` or `|`, as in `class x {`, `File {`, `node 'x' {`,
+///   `if ($x) {`, `default: {` or `=> {`;
+/// - strings quoted by `'` or `"`, with Puppet's `\` escapes, or, when
+///   [`Self::literal`], with `\` literal in `'` strings opened on their line
+///   (Pascal's `'C:\'`);
+/// - a Puppet `/regex/`, on its line, after `node`, `=~`, `!~`, `,`, `(` or
+///   `[`.
+///
+/// It notes the weak signals, which are comments: for Puppet a `#` comment
+/// (`#` then whitespace, `@`, `=`, `-` or the line's end) with no code before
+/// it on its line, or a `/*` comment; for Pascal a `//` comment with no code
+/// before it, a `(*` comment, or a `{ }` comment once its `}` is read (an
+/// unclosed `{` could be Puppet's, so a long licence block leaves the file
+/// unsure), unless it's after `(`, `,` or `[`, where it could be a Puppet
+/// hash.
+#[derive(Default)]
+struct PpLexer {
+    open: PpOpen,
+    /// Whether `\` is literal in `'` strings opened on their line, as in
+    /// Pascal, rather than escaping, as in Puppet.
+    literal: bool,
+    weak_puppet: bool,
+    weak_pascal: bool,
+}
+
+impl PpLexer {
+    /// How the line whose characters are `chars` reads.
     fn line(&mut self, chars: &[char]) -> Vec<Lexed> {
         let mut out = Vec::with_capacity(chars.len());
-        let mut carried = self.string.is_some();
+        // The line's code so far, the rest as spaces.
+        let mut code = String::with_capacity(chars.len());
+        // The last character of code before, a string or regex reading as
+        // its quote.
+        let mut last = None;
+        let mut carried = matches!(self.open, PpOpen::String(_));
         let mut at = 0;
         while at < chars.len() {
             let (c, next) = (chars[at], chars.get(at + 1).copied());
-            if self.in_comment {
-                out.push(Lexed::Comment);
-                if c == '*' && next == Some('/') {
-                    out.push(Lexed::Comment);
-                    at += 1;
-                    self.in_comment = false;
+            let mut class = Lexed::Comment;
+            let mut width = 1;
+            match self.open {
+                PpOpen::Block | PpOpen::Paren => {
+                    let closer = if self.open == PpOpen::Block { '/' } else { ')' };
+                    if c == '*' && next == Some(closer) {
+                        width = 2;
+                        self.open = PpOpen::Code;
+                    }
                 }
-            } else if let Some(close) = self.string {
-                let text = if carried {
-                    Lexed::CarriedText
-                } else {
-                    Lexed::Text
-                };
-                out.push(text);
-                if c == '\\' && next.is_some() {
-                    out.push(text);
-                    at += 1;
-                } else if c == close {
-                    self.string = None;
-                    carried = false;
+                PpOpen::Brace { says_pascal } => {
+                    if c == '}' {
+                        self.weak_pascal |= says_pascal;
+                        self.open = PpOpen::Code;
+                    }
                 }
-            } else if c == '#' {
-                out.push(Lexed::Opens(Opener::Hash));
-                out.resize(chars.len(), Lexed::Comment);
-                break;
-            } else if c == '/' && next == Some('*') {
-                out.extend([Lexed::Opens(Opener::Block), Lexed::Comment]);
-                at += 1;
-                self.in_comment = true;
-            } else if matches!(c, '\'' | '"') || (c == '/' && regex_may_start(&chars[..at])) {
-                out.push(Lexed::Text);
-                self.string = Some(c);
-            } else {
-                out.push(Lexed::Code);
+                PpOpen::String(close) => {
+                    class = if carried {
+                        Lexed::CarriedText
+                    } else {
+                        Lexed::Text
+                    };
+                    let escapes = !(self.literal && close == '\'' && !carried);
+                    if c == '\\' && next.is_some() && escapes {
+                        width = 2;
+                    } else if c == close {
+                        self.open = PpOpen::Code;
+                        carried = false;
+                        last = Some('\'');
+                    }
+                }
+                PpOpen::Code => {
+                    let code_before = last.is_some();
+                    if c == '#' && !(code_before && is_char_code(&chars[at..])) {
+                        self.weak_puppet |= !code_before && is_hash_comment(next);
+                        width = chars.len() - at;
+                    } else if c == '/' && next == Some('/') {
+                        self.weak_pascal |= !code_before;
+                        width = chars.len() - at;
+                    } else if c == '/' && next == Some('*') {
+                        self.weak_puppet = true;
+                        width = 2;
+                        self.open = PpOpen::Block;
+                    } else if c == '(' && next == Some('*') {
+                        self.weak_pascal = true;
+                        width = 2;
+                        self.open = PpOpen::Paren;
+                    } else if c == '{' && next != Some('$') && !opens_puppet_block(last, &code) {
+                        let says_pascal = !matches!(last, Some('(' | ',' | '['));
+                        self.open = PpOpen::Brace { says_pascal };
+                    } else if matches!(c, '\'' | '"') || (c == '/' && regex_may_start(&code)) {
+                        class = Lexed::Text;
+                        self.open = PpOpen::String(c);
+                    } else {
+                        class = Lexed::Code;
+                        if !c.is_whitespace() {
+                            last = Some(c);
+                        }
+                    }
+                }
             }
-            at += 1;
+            for _ in 0..width {
+                out.push(class);
+                code.push(if class == Lexed::Code { c } else { ' ' });
+            }
+            at += width;
         }
         // A regex ends with its line.
-        if self.string == Some('/') {
-            self.string = None;
+        if self.open == PpOpen::String('/') {
+            self.open = PpOpen::Code;
         }
         out
     }
 }
 
-/// Whether a `/` after `before` on its line starts a Puppet regex: after
-/// `node`, `=~`, `!~`, `,`, `(` or `[`.
-fn regex_may_start(before: &[char]) -> bool {
-    let before: String = before.iter().collect();
+/// Whether the `#` that `text` starts with, after code on its line, starts
+/// Pascal character codes: one or more of `#` then digits or `#$` then hex
+/// digits, then, past spaces, the line's end, `)`, `;`, `,`, `+`, `]` or `'`.
+fn is_char_code(mut text: &[char]) -> bool {
+    let mut codes = 0;
+    while let ['#', rest @ ..] = text {
+        let (digits, rest): (fn(&char) -> bool, &[char]) = match rest {
+            ['$', rest @ ..] => (char::is_ascii_hexdigit, rest),
+            _ => (char::is_ascii_digit, rest),
+        };
+        let len = rest.iter().take_while(|c| digits(c)).count();
+        if len == 0 {
+            return false;
+        }
+        text = &rest[len..];
+        codes += 1;
+    }
+    let next = text.iter().find(|c| !c.is_whitespace());
+    codes > 0 && next.is_none_or(|c| ");,+]'".contains(*c))
+}
+
+/// Whether a `{` after the line's code `code`, whose last character is
+/// `last` (a string or regex reading as `'`), opens a Puppet block or hash
+/// (see [`PpLexer`]).
+fn opens_puppet_block(last: Option<char>, code: &str) -> bool {
+    match last {
+        Some(c) if is_word_char(c) => {
+            let code = code.trim_end();
+            let start = code.trim_end_matches(|c: char| is_word_char(c) || c == ':' || c == '$');
+            let word = &code[start.len()..];
+            !(PASCAL_BRACE_WORDS.iter()).any(|pascal| pascal.eq_ignore_ascii_case(word))
+        }
+        Some(c) => "'\")]:=>|".contains(c),
+        None => false,
+    }
+}
+
+/// Whether a `/` after `before`, the line's code so far, starts a Puppet
+/// regex: after `node`, `=~`, `!~`, `,`, `(` or `[`.
+fn regex_may_start(before: &str) -> bool {
     let before = before.trim_end();
     before.ends_with(['~', ',', '(', '['])
         || before
             .strip_suffix("node")
             .is_some_and(|start| !start.ends_with(is_word_char))
-}
-
-/// Pascal's reading of the text, line by line: `//` comments to the line's
-/// end, `{ }` comments (not `{$` directives) and `(* *)` comments, which may
-/// run on to later lines, and strings quoted by `'`, `''` being two in a row,
-/// which end with their line.
-#[derive(Default)]
-struct PascalLexer {
-    /// The comment the text is in.
-    comment: Option<Opener>,
-}
-
-impl PascalLexer {
-    fn line(&mut self, chars: &[char]) -> Vec<Lexed> {
-        let mut out = Vec::with_capacity(chars.len());
-        let mut in_string = false;
-        let mut at = 0;
-        while at < chars.len() {
-            let (c, next) = (chars[at], chars.get(at + 1).copied());
-            match self.comment {
-                Some(Opener::Brace) if c == '}' => {
-                    out.push(Lexed::Closes(Opener::Brace));
-                    self.comment = None;
-                }
-                Some(Opener::Paren) if c == '*' && next == Some(')') => {
-                    out.extend([Lexed::Comment, Lexed::Closes(Opener::Paren)]);
-                    at += 1;
-                    self.comment = None;
-                }
-                Some(_) => out.push(Lexed::Comment),
-                None if in_string => {
-                    out.push(Lexed::Text);
-                    in_string = c != '\'';
-                }
-                None if c == '/' && next == Some('/') => {
-                    out.push(Lexed::Opens(Opener::Slashes));
-                    out.resize(chars.len(), Lexed::Comment);
-                    break;
-                }
-                None if c == '(' && next == Some('*') => {
-                    out.extend([Lexed::Opens(Opener::Paren), Lexed::Comment]);
-                    at += 1;
-                    self.comment = Some(Opener::Paren);
-                }
-                None if c == '{' && next != Some('$') => {
-                    out.push(Lexed::Opens(Opener::Brace));
-                    self.comment = Some(Opener::Brace);
-                }
-                None if c == '\'' => {
-                    out.push(Lexed::Text);
-                    in_string = true;
-                }
-                None => out.push(Lexed::Code),
-            }
-            at += 1;
-        }
-        out
-    }
-}
-
-/// The Pascal comments that take text out of Puppet's reading of a line
-/// (see [`language_name_for_pp_file`]): one opened where Puppet reads code,
-/// carried from line to line like Pascal's own.
-#[derive(Default)]
-struct PascalOverlay {
-    /// The closer of the comment the text is in, from an earlier line for `}`.
-    closer: Option<char>,
-}
-
-impl PascalOverlay {
-    /// Puppet's reading of the line whose characters are `chars`, read by
-    /// Puppet as `puppet`: code and strings opened on the line as they are,
-    /// and Puppet's comments, strings from earlier lines and what a Pascal
-    /// comment takes out as spaces.
-    fn line(&mut self, chars: &[char], puppet: &[Lexed]) -> String {
-        let mut text = String::with_capacity(chars.len());
-        // A `{` on this line, its comment not closed yet.
-        let mut brace = false;
-        let mut at = 0;
-        while at < chars.len() {
-            let (c, next) = (chars[at], chars.get(at + 1).copied());
-            let code = puppet[at] == Lexed::Code;
-            if c == '}' {
-                brace = false;
-            }
-            match self.closer {
-                Some('}') => {
-                    text.push(' ');
-                    if c == '}' {
-                        self.closer = None;
-                    }
-                }
-                Some(_) => {
-                    text.push(' ');
-                    if c == '*' && next == Some(')') {
-                        text.push(' ');
-                        at += 1;
-                        self.closer = None;
-                    }
-                }
-                None if code && c == '/' && next == Some('/') => break,
-                None if code && c == '(' && next == Some('*') => {
-                    text.push_str("  ");
-                    at += 1;
-                    self.closer = Some(')');
-                }
-                None => {
-                    brace |= code && c == '{' && next != Some('$');
-                    let kept = matches!(puppet[at], Lexed::Code | Lexed::Text);
-                    text.push(if kept { c } else { ' ' });
-                }
-            }
-            at += 1;
-        }
-        if brace {
-            self.closer = Some('}');
-        }
-        text
-    }
 }
 
 /// Words after Pascal's `class` that aren't a Puppet class's name:
@@ -767,10 +739,10 @@ const PASCAL_CLASS_WORDS: &[&str] = &[
 /// or `=~`); `include`, `require` or `contain` then a class name and no `;`;
 /// `if $`, `unless `, or `case $` on a line ending `{`; `function <name>(` on
 /// a line ending `{`; and, whatever word the line starts with, an attribute
-/// (`<word> =>`), a resource (`<type> { '<title>':`, or `"<title>":` or
-/// `$var:`, virtual or exported too) or a collector (`<type> <|` or `<<|`).
+/// (`<word> =>`) or a resource (`<type> { '<title>':`, or `"<title>":` or
+/// `$var:`, virtual or exported too).
 fn puppet_line(text: &str) -> bool {
-    puppet_statement(text) || is_attribute(text) || is_resource(text) || is_collector(text)
+    puppet_statement(text) || is_attribute(text) || is_resource(text)
 }
 
 /// The keyword-led part of [`puppet_line`].
@@ -814,11 +786,17 @@ fn puppet_statement(text: &str) -> bool {
     }
 }
 
-/// A Puppet collector: a type, then `<|` or `<<|`.
-fn is_collector(text: &str) -> bool {
-    let kind = class_name(text);
-    let rest = text[kind.len()..].trim_start();
-    !kind.is_empty() && (rest.starts_with("<|") || rest.starts_with("<<|"))
+/// Whether a line's code `code` has a Puppet collector anywhere in it, as
+/// in `User <| |>` or `File['/x'] -> Service <<| |>>`: a type, then `<|` or
+/// `<<|`.
+fn has_collector(code: &str) -> bool {
+    code.match_indices("<|").any(|(at, _)| {
+        let before = code[..at].strip_suffix('<').unwrap_or(&code[..at]);
+        let before = before.trim_end();
+        let start = before.trim_end_matches(|c: char| is_word_char(c) || c == ':');
+        let kind = &before[start.len()..];
+        !kind.is_empty() && class_name(kind) == kind && !start.ends_with('$')
+    })
 }
 
 /// A Puppet attribute: a word, then `=>`.

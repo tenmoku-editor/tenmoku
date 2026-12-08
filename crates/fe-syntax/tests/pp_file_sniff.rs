@@ -6,13 +6,15 @@
 //! compound extension's owner and a third claimant registered first still
 //! win. The JSON fixture stands in for both grammars.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+mod support;
+
+use std::path::Path;
 
 use fe_syntax::{
-    GrammarSpec, detect_language, detect_language_associated, is_sniffed_path, register_language,
-    sniff_refuses, sniffed_missing_language, unregister_language,
+    detect_language, detect_language_associated, is_sniffed_path, sniff_refuses,
+    sniffed_missing_language,
 };
+use support::lock;
 
 /// Each Puppet signal at least once, and Puppet traps for Pascal's.
 const PUPPET: &[&str] = &[
@@ -83,6 +85,15 @@ const PUPPET: &[&str] = &[
     "/* a\n */ include foo\n",
     // A resource default, its body hidden from Pascal, then a signal.
     "Exec {\n  path => '/bin',\n}\ninclude foo\n",
+    // A string with an escaped quote, run on to later lines.
+    "notice('it\\'\nbegin\n')\ninclude foo\n",
+    // Numbered comments, which aren't character codes.
+    "#1 example: x := 1\ninclude foo\n",
+    "#$0D example: x := 1\ninclude foo\n",
+    // Indented by a space wider than a byte.
+    "\u{2003}File {\n owner => 'root',\n}\n",
+    "\u{2003}File <| |>\n",
+    "\u{2003}File['/x'] -> Service <| |>\n",
 ];
 
 /// Each Pascal signal at least once, in any ASCII case, and Pascal traps for
@@ -146,6 +157,10 @@ const PASCAL: &[&str] = &[
     "WriteLn({ note\ninclude foo\n} 'hi');\nend.\n",
     "WriteLn({ note include foo } 'hi');\nbegin\n",
     "x(\n  { $x = 1\n  file { '/etc/x':\n  }\n);\nend;\n",
+    // Pascal's literal `\`, its quotes in step again on later lines.
+    "WriteLn('C:\\');\nWriteLn('x');\nend.\n",
+    // Weak only: a `{` comment after a statement.
+    "WriteLn('hi'); { note\ninclude foo\n}\n",
 ];
 
 /// Neither language's signals, or weak ones of both: Pascal when it's loaded.
@@ -177,6 +192,11 @@ const UNSURE: &[&str] = &[
     // Escaped quotes in Puppet's single-quoted strings.
     "notice('it\\'s := text')\n",
     "notice('it\\'s <| text')\n",
+    // Markers in a Puppet string with an escaped quote, run on to later
+    // lines.
+    "notice('a\\'\nx := 1\n')\n",
+    // Character codes at a line's start, which could be a numbered comment.
+    "#13 x := 1\n",
     // Weak signals of both sides on one line, or a block comment then a
     // line comment.
     "/* header */ // Pascal header\n",
@@ -184,50 +204,19 @@ const UNSURE: &[&str] = &[
     "/*\n header */ // Pascal header\n",
     "(*\n header *) # Puppet header\n",
     "{ header } # Puppet header\n",
-    // A `{` comment after code: no weak signal, as `{` is Puppet's too.
-    "WriteLn('hi'); { note\ninclude foo\n}\n",
-    // A collector needs its type first.
+    // A collector in a `{` comment, which could be a Puppet hash after `(`.
     "WriteLn({ <| } 'x');\n",
 ];
 
-/// One test at a time: they register and withdraw the same names.
-fn lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn manifest_dir() -> PathBuf {
-    // Read at run time: a path compiled in can name a deleted snapshot.
-    PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo"))
-}
-
 /// `extensions/grammars/puppet/test/sample.pp`.
 fn puppet_sample() -> String {
-    sample("puppet/test/sample.pp")
-}
-
-/// `extensions/grammars/<path>`.
-fn sample(path: &str) -> String {
-    let path = manifest_dir().join("../../extensions/grammars").join(path);
-    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    support::grammar_file("puppet/test/sample.pp")
 }
 
 /// Registers stand-ins for `languages`, each with its extensions, in order,
 /// after withdrawing any registered by an earlier test.
 fn registered(languages: &[(&str, &[&str])]) {
-    for name in ["puppet", "pascal", "ppthird"] {
-        unregister_language(name);
-    }
-    let wasm = manifest_dir().join("tests/fixtures/tree-sitter-json.wasm");
-    for (language, extensions) in languages {
-        register_language(&GrammarSpec {
-            language: (*language).into(),
-            wasm: wasm.clone(),
-            extensions: extensions.iter().map(|&e| e.into()).collect(),
-            ..GrammarSpec::default()
-        })
-        .unwrap();
-    }
+    support::registered(&["puppet", "pascal", "ppthird"], languages);
 }
 
 fn detect(path: &str, text: &str) -> Option<&'static str> {
@@ -269,6 +258,55 @@ fn each_signal_and_trap_sniffs_as_its_language() {
     assert_eq!(missing("a.pp", &late), None);
 }
 
+/// T2380: comment and string contents, Pascal's character codes and
+/// backslashes, `{` comments beside Puppet blocks and collectors in a chain
+/// each used to pick the wrong language or none. Each is checked with
+/// neither, one and both of the two loaded.
+#[test]
+fn edge_cases_pick_the_written_language() {
+    let _lock = lock();
+    let cases: &[(&str, &str)] = &[
+        // A `{` comment at a line's start, a Puppet block after a type.
+        ("{ header } include foo\n", "puppet"),
+        ("File {\n owner => 'root',\n}\n", "puppet"),
+        // Pascal's backslash doesn't escape its closing quote.
+        ("WriteLn('C:\\'); x := 1;\n", "pascal"),
+        ("WriteLn('C:\\');\nend.\n", "pascal"),
+        // One reading's comment hides its text from the other.
+        ("(* don't *)\ninclude foo\n", "puppet"),
+        ("/* (* */\nbegin\n", "pascal"),
+        ("(* # *) x := 1;\n", "pascal"),
+        ("(* # *)\nWriteLn('x'); x := 1;\n", "pascal"),
+        // Character codes aren't `#` comments.
+        ("WriteLn(#13); x := 1;\n", "pascal"),
+        ("WriteLn(#$0D); x := 1;\n", "pascal"),
+        // Collectors later in a chain.
+        ("File['/tmp/x'] -> Service <| |>\n", "puppet"),
+        ("File['/tmp/x'] -> Service <<| |>>\n", "puppet"),
+    ];
+    for &(text, want) in cases {
+        let other = if want == "puppet" { "pascal" } else { "puppet" };
+        registered(&[]);
+        assert_eq!(missing("a.pp", text), Some(want), "neither {text:?}");
+        assert_eq!(detect("a.pp", text), None, "neither {text:?}");
+        registered(&[(other, &["pp"])]);
+        assert_eq!(missing("a.pp", text), Some(want), "{other} {text:?}");
+        assert_ne!(detect("a.pp", text), Some(other), "{other} {text:?}");
+        registered(&[(want, &["pp"])]);
+        assert_eq!(detect("a.pp", text), Some(want), "{want} {text:?}");
+        for order in [[want, other], [other, want]] {
+            registered(&[(order[0], &["pp"]), (order[1], &["pp"])]);
+            assert_eq!(detect("a.pp", text), Some(want), "{order:?} {text:?}");
+            assert_eq!(missing("a.pp", text), None, "{order:?} {text:?}");
+        }
+        assert_eq!(
+            sniff_refuses(Path::new("a.pp"), "puppet", text),
+            want == "pascal",
+            "{text:?}"
+        );
+    }
+}
+
 #[test]
 fn the_puppet_sample_sniffs_as_puppet() {
     let _lock = lock();
@@ -285,7 +323,7 @@ fn the_puppet_sample_sniffs_as_puppet() {
 #[test]
 fn the_pascal_sample_sniffs_as_pascal() {
     let _lock = lock();
-    let sample = sample("pascal/test/sample.pas");
+    let sample = support::grammar_file("pascal/test/sample.pas");
     registered(&[]);
     assert_eq!(missing("a.pp", &sample), Some("pascal"));
     for order in [["puppet", "pascal"], ["pascal", "puppet"]] {

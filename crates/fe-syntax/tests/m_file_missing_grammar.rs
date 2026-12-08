@@ -7,53 +7,25 @@
 //! JSON fixture stands in for both grammars; the text is each grammar's own
 //! sample, read at run time.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+mod support;
 
-use fe_syntax::{
-    GrammarSpec, detect_language, detect_language_associated, register_language,
-    unregister_language,
-};
+use std::path::Path;
+
+use fe_syntax::{detect_language, detect_language_associated};
+use support::lock;
 
 /// Neither language's markers.
 const UNSURE: &[&str] = &["", "x = 1;\ny = 2;\n", "foo(bar);\n", "end\n"];
 
-/// One test at a time: they register and withdraw the same names.
-fn lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn manifest_dir() -> PathBuf {
-    // Read at run time: a path compiled in can name a deleted snapshot.
-    PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo"))
-}
-
 /// `extensions/grammars/<language>/test/sample.m`.
 fn sample(language: &str) -> String {
-    let path = manifest_dir()
-        .join("../../extensions/grammars")
-        .join(language)
-        .join("test/sample.m");
-    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    support::grammar_file(&format!("{language}/test/sample.m"))
 }
 
 /// Registers stand-ins for `languages`, each with its extensions, in order,
 /// after withdrawing any registered by an earlier test.
 fn registered(languages: &[(&str, &[&str])]) {
-    for name in ["objc", "matlab", "mercury"] {
-        unregister_language(name);
-    }
-    let wasm = manifest_dir().join("tests/fixtures/tree-sitter-json.wasm");
-    for (language, extensions) in languages {
-        register_language(&GrammarSpec {
-            language: (*language).into(),
-            wasm: wasm.clone(),
-            extensions: extensions.iter().map(|&e| e.into()).collect(),
-            ..GrammarSpec::default()
-        })
-        .unwrap();
-    }
+    support::registered(&["objc", "matlab", "mercury"], languages);
 }
 
 fn detect(path: &str, text: &str) -> Option<&'static str> {
