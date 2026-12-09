@@ -4,6 +4,13 @@
 //!
 //! - [`extract`] reads one file as the editor's loader does and lists its
 //!   definitions with [`fe_syntax::symbols`], as [`FileSymbols`].
+//! - [`extract_chunks`] reads one file the same way and cuts it into
+//!   searchable [`Chunk`]s: a definition with its doc comment, long ones
+//!   windowed, the file's header and each markdown section, with the
+//!   [`terms`] of each field.
+//! - [`terms`] turns code or a plain-language question into the same search
+//!   words: identifiers split, plurals and verb endings folded, question
+//!   words dropped.
 //! - [`SymbolIndex`] holds them compactly, finds a name's definitions by a
 //!   hash lookup ([`SymbolIndex::definitions`]) and fuzzy-matches names
 //!   ([`SymbolIndex::fuzzy`]).
@@ -35,6 +42,7 @@
 //! This crate must never depend on GPUI.
 
 mod build;
+mod chunks;
 mod extract;
 mod index;
 pub mod l10n;
@@ -43,10 +51,12 @@ mod references;
 mod scip;
 mod scip_provider;
 mod search;
+pub mod terms;
 
 pub use build::{
     BuildOptions, BuildSummary, Extracted, MAX_BATCH_FILES, SkipCounts, build, extract_all,
 };
+pub use chunks::{Chunk, ChunkKind, ChunkWords, FileChunks, MAX_FILE_CHUNKS, extract_chunks};
 pub use extract::{FileSymbols, Skipped, Symbol, extract};
 pub use fe_syntax::OutlineKind;
 pub use index::{IndexStats, Reindex, SymbolIndex, SymbolMatch, SymbolRef};

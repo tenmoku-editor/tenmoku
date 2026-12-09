@@ -8,9 +8,9 @@ use std::{
     time::SystemTime,
 };
 
-use fe_buffer::Buffer;
+use fe_buffer::{Buffer, Text};
 use fe_syntax::{
-    NoOutline, OutlineKind, Syntax, language_by_name, language_name_for_path, symbols,
+    Language, NoOutline, OutlineKind, Syntax, language_by_name, language_name_for_path, symbols,
     symbols_supported,
 };
 
@@ -114,33 +114,13 @@ pub(crate) fn extract_with(
     rel: &Path,
     parse: impl FnOnce(&mut Syntax),
 ) -> Result<FileSymbols, Skipped> {
-    let language = symbols_language(rel)
-        .and_then(language_by_name)
-        .ok_or(Skipped::Unsupported)?;
-    let unreadable = |err: io::Error| Skipped::Unreadable(err.kind());
-    let file = fe_project::open_file_under(root, rel).map_err(|err| match err.kind() {
-        // A path that isn't below the root names nothing in it.
-        io::ErrorKind::InvalidInput => Skipped::Unreadable(io::ErrorKind::NotFound),
-        kind => Skipped::Unreadable(kind),
-    })?;
-    let metadata = file.metadata().map_err(unreadable)?;
-    if metadata.is_dir() {
-        return Err(Skipped::Unreadable(io::ErrorKind::IsADirectory));
-    }
-    if !metadata.is_file() {
-        return Err(Skipped::Unreadable(io::ErrorKind::InvalidInput));
-    }
-    let limit = language.parse_limit();
-    if metadata.len() > limit as u64 {
-        return Err(Skipped::TooLarge);
-    }
-    let buffer = read(file, limit)?;
-    let mut syntax = Syntax::new(language, buffer.current());
-    parse(&mut syntax);
-    let outline = symbols(&syntax).map_err(|err| match err {
-        NoOutline::TooLarge => Skipped::TooLarge,
-        NoOutline::Unsupported | NoOutline::NotParsed => Skipped::ParseFailed,
-    })?;
+    let Parsed {
+        language,
+        syntax,
+        metadata,
+        ..
+    } = parse_file(root, rel, symbols_supported, parse)?;
+    let outline = symbols(&syntax).map_err(outline_skipped)?;
     let items = &outline.items;
     let symbols = items
         .iter()
@@ -164,6 +144,67 @@ pub(crate) fn extract_with(
         symbols,
         truncated: outline.truncated,
     })
+}
+
+/// One file read as the editor's loader does and parsed whole, by
+/// [`parse_file`].
+pub(crate) struct Parsed {
+    pub language: &'static Language,
+    pub syntax: Syntax,
+    /// The loaded text, as [`Symbol`]'s offsets index it.
+    pub text: Text,
+    /// Of the handle that was read.
+    pub metadata: fs::Metadata,
+}
+
+/// Reads `root/rel` (with `root` canonical) as [`extract`] describes, if
+/// its language, chosen by file name, is one `supported` names, and parses
+/// it with `parse`, which leaves the tree unparsed to give up: the file is
+/// then [`Skipped::ParseFailed`] when its outline is asked for.
+pub(crate) fn parse_file(
+    root: &Path,
+    rel: &Path,
+    supported: impl Fn(&str) -> bool,
+    parse: impl FnOnce(&mut Syntax),
+) -> Result<Parsed, Skipped> {
+    let language = language_name_for_path(rel)
+        .filter(|name| supported(name))
+        .and_then(language_by_name)
+        .ok_or(Skipped::Unsupported)?;
+    let unreadable = |err: io::Error| Skipped::Unreadable(err.kind());
+    let file = fe_project::open_file_under(root, rel).map_err(|err| match err.kind() {
+        // A path that isn't below the root names nothing in it.
+        io::ErrorKind::InvalidInput => Skipped::Unreadable(io::ErrorKind::NotFound),
+        kind => Skipped::Unreadable(kind),
+    })?;
+    let metadata = file.metadata().map_err(unreadable)?;
+    if metadata.is_dir() {
+        return Err(Skipped::Unreadable(io::ErrorKind::IsADirectory));
+    }
+    if !metadata.is_file() {
+        return Err(Skipped::Unreadable(io::ErrorKind::InvalidInput));
+    }
+    let limit = language.parse_limit();
+    if metadata.len() > limit as u64 {
+        return Err(Skipped::TooLarge);
+    }
+    let buffer = read(file, limit)?;
+    let mut syntax = Syntax::new(language, buffer.current());
+    parse(&mut syntax);
+    Ok(Parsed {
+        language,
+        syntax,
+        text: buffer.text().clone(),
+        metadata,
+    })
+}
+
+/// Why an outline of a parsed file couldn't be had.
+pub(crate) fn outline_skipped(err: NoOutline) -> Skipped {
+    match err {
+        NoOutline::TooLarge => Skipped::TooLarge,
+        NoOutline::Unsupported | NoOutline::NotParsed => Skipped::ParseFailed,
+    }
 }
 
 /// Reads at most `limit` bytes of `file` into a buffer, as the loader
