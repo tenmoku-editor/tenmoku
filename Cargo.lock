@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "fe-collab"
-version = "0.4.0-preview.3"
+version = "0.4.0-preview.5"
 dependencies = [
  "fe-buffer",
  "fe-text",
@@ -2482,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "fe-emmet"
-version = "0.4.0-preview.3"
+version = "0.4.0-preview.5"
 dependencies = [
  "fe-editor",
  "serde_json",
