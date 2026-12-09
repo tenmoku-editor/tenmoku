@@ -7,7 +7,7 @@
 //! Rows are split as [`fe_text::Text`] splits them: `\r\n`, `\r` and `\n` all
 //! end a row, so a text ending in a line break has an empty last row.
 
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 use imara_diff::InternedInput;
 
@@ -62,11 +62,49 @@ impl Hunk {
     }
 }
 
+/// One hunk's rows top to bottom: `(Some(l), Some(r))` across from each
+/// other, `(Some(l), None)` or `(None, Some(r))` against a filler. Covers each
+/// of the hunk's rows on both sides exactly once, in order.
+pub type RowPairs = Vec<(Option<u32>, Option<u32>)>;
+
+/// A hunk's own row pairing and the fillers it gives each side, kept so
+/// [`TextDiff::fillers_iter`] doesn't walk the pairs on every call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Alignment {
+    rows: RowPairs,
+    left_fillers: Vec<(u32, u32)>,
+    right_fillers: Vec<(u32, u32)>,
+}
+
+/// The fillers one side of an aligned hunk shows, from that side's column of
+/// the pairing: each run of `None` sits above the next own row, or `end`.
+fn aligned_fillers(column: impl Iterator<Item = Option<u32>>, end: u32) -> Vec<(u32, u32)> {
+    let mut fillers = Vec::new();
+    let mut run = 0;
+    for row in column {
+        match row {
+            Some(row) => {
+                if run > 0 {
+                    fillers.push((row, run));
+                    run = 0;
+                }
+            }
+            None => run += 1,
+        }
+    }
+    if run > 0 {
+        fillers.push((end, run));
+    }
+    fillers
+}
+
 /// The row diff of a left and a right text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextDiff {
     hunks: Vec<Hunk>,
     too_large: bool,
+    /// The aligned hunks, by index.
+    alignments: BTreeMap<usize, Alignment>,
 }
 
 impl TextDiff {
@@ -78,6 +116,7 @@ impl TextDiff {
             return Self {
                 hunks: Vec::new(),
                 too_large: true,
+                ..Self::default()
             };
         }
         let (mut left_scratch, mut right_scratch) = (String::new(), String::new());
@@ -97,6 +136,7 @@ impl TextDiff {
         Self {
             hunks,
             too_large: false,
+            alignments: BTreeMap::new(),
         }
     }
 
@@ -111,21 +151,72 @@ impl TextDiff {
         &self.hunks
     }
 
+    /// Sets hunk `ix`'s row pairing; `None` goes back to the default (the
+    /// shorter side padded at the end). A pairing that doesn't cover the
+    /// hunk's rows exactly once, in order, or that has a `(None, None)`, is
+    /// refused, as is an `ix` with no hunk (returns false, nothing changed).
+    /// Only the side-by-side layout follows it: staging and navigation go by
+    /// hunk.
+    pub fn set_alignment(&mut self, ix: usize, rows: Option<RowPairs>) -> bool {
+        let Some(hunk) = self.hunks.get(ix) else {
+            return false;
+        };
+        let Some(rows) = rows else {
+            self.alignments.remove(&ix);
+            return true;
+        };
+        let covers = !rows.contains(&(None, None))
+            && rows.iter().filter_map(|pair| pair.0).eq(hunk.left.clone())
+            && rows.iter().filter_map(|pair| pair.1).eq(hunk.right.clone());
+        if !covers {
+            return false;
+        }
+        let left_fillers = aligned_fillers(rows.iter().map(|pair| pair.0), hunk.left.end);
+        let right_fillers = aligned_fillers(rows.iter().map(|pair| pair.1), hunk.right.end);
+        self.alignments.insert(
+            ix,
+            Alignment {
+                rows,
+                left_fillers,
+                right_fillers,
+            },
+        );
+        true
+    }
+
+    /// Hunk `ix`'s row pairing, if one is set.
+    pub fn alignment(&self, ix: usize) -> Option<&RowPairs> {
+        self.alignments.get(&ix).map(|alignment| &alignment.rows)
+    }
+
     /// Side by side, the filler rows `side` shows so the k-th rows after
     /// every hunk line up, as `(row they sit above, rows)`, sorted: for each
-    /// hunk the shorter side gets the difference above its range's end.
+    /// hunk the shorter side gets the difference above its range's end,
+    /// unless [`Self::set_alignment`] puts the hunk's fillers elsewhere.
     pub fn fillers(&self, side: Side) -> Vec<(u32, u32)> {
         self.fillers_iter(side).collect()
     }
 
     fn fillers_iter(&self, side: Side) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.hunks.iter().filter_map(move |hunk| {
-            let (own, other) = match side {
-                Side::Left => (&hunk.left, &hunk.right),
-                Side::Right => (&hunk.right, &hunk.left),
+        self.hunks.iter().enumerate().flat_map(move |(ix, hunk)| {
+            let (padding, aligned) = match self.alignments.get(&ix) {
+                Some(alignment) => {
+                    let fillers = match side {
+                        Side::Left => &alignment.left_fillers,
+                        Side::Right => &alignment.right_fillers,
+                    };
+                    (None, fillers.as_slice())
+                }
+                None => {
+                    let (own, other) = match side {
+                        Side::Left => (&hunk.left, &hunk.right),
+                        Side::Right => (&hunk.right, &hunk.left),
+                    };
+                    let short = other.len().saturating_sub(own.len()) as u32;
+                    ((short > 0).then_some((own.end, short)), &[][..])
+                }
             };
-            let short = other.len().saturating_sub(own.len()) as u32;
-            (short > 0).then_some((own.end, short))
+            padding.into_iter().chain(aligned.iter().copied())
         })
     }
 
