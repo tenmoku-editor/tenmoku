@@ -539,6 +539,7 @@ mod tests {
     }
 
     /// Runs `git` in `dir`, the developer's own config shut out.
+    #[cfg(unix)]
     fn git(dir: &Path, args: &[&str]) {
         let output = std::process::Command::new("git")
             .args(["-c", "init.defaultBranch=main", "-c", "user.name=t"])

@@ -2123,7 +2123,7 @@ impl CellState {
     }
 
     /// The text of [`Self::layout`], in runs of one tint.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn segments(&self) -> Vec<(Tint, Vec<Shown>)> {
         (self.layout().into_iter())
             .filter_map(|piece| match piece {

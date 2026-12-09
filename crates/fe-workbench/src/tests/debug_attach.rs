@@ -4,22 +4,30 @@
 //! `${command:pickProcess}` show, and the ptrace toast for an attach Linux
 //! refuses. Also the attach arguments each adapter is given.
 
-use std::{fs, path::Path, process::Child, sync::Arc};
+use std::{fs, path::Path, sync::Arc};
 
 use fe_dap::{
-    AdapterSpec, AdapterTransport, HostOs, SessionState, StartRequest,
+    AdapterSpec, HostOs, SessionState,
     fake::{Fault, FaultKind, Script},
 };
-use gpui::Entity;
 use kiln_l10n::tr;
-use serde_json::Value;
+#[cfg(unix)]
+use {
+    crate::{
+        Picker,
+        debug_session::launch,
+        launch_defs::{AdapterRef, Cwd, LaunchConfig, Pid, Request, Source, variables::Values},
+        process_picker::{Process, ProcessPicker, ShownProcess},
+    },
+    fe_dap::{AdapterTransport, StartRequest},
+    gpui::Entity,
+    serde_json::Value,
+    std::process::Child,
+};
 
 use super::debug_commands::{Debug, requests, script, spinning, trusted};
 use crate::{
-    Picker,
-    debug_session::{DebugHost, launch, set_debug_host},
-    launch_defs::{AdapterRef, Cwd, LaunchConfig, Pid, Request, Source, variables::Values},
-    process_picker::{Process, ProcessPicker, ShownProcess},
+    debug_session::{DebugHost, set_debug_host},
     workbench::toast::Level,
 };
 
@@ -68,8 +76,10 @@ fn attaching<'a>(
 }
 
 /// A process of the user's to attach to, killed when dropped.
+#[cfg(unix)]
 struct Sleeper(Child);
 
+#[cfg(unix)]
 impl Sleeper {
     fn spawn() -> Self {
         Self(
@@ -85,6 +95,7 @@ impl Sleeper {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Sleeper {
     fn drop(&mut self) {
         self.0.kill().ok();
@@ -92,6 +103,7 @@ impl Drop for Sleeper {
     }
 }
 
+#[cfg(unix)]
 impl Debug<'_> {
     /// The process picker, if it's the modal showing.
     fn process_picker(&mut self) -> Option<Entity<Picker<ProcessPicker>>> {
@@ -132,7 +144,9 @@ impl Debug<'_> {
         });
         self.draw();
     }
+}
 
+impl Debug<'_> {
     /// The host's ptrace scope reads `scope` from now on.
     fn set_ptrace_scope(&mut self, scope: &'static str) {
         self.cx.update(|_, cx| {

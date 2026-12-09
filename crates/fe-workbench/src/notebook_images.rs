@@ -96,7 +96,7 @@ pub(crate) fn release(cx: &mut App) {
 
 /// Which windows' atlases each released image was dropped from: its
 /// `RenderImage` id and the window.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn released() -> Vec<(gpui::ImageId, gpui::WindowId)> {
     RELEASED.with(|released| released.borrow().clone())
 }
@@ -107,14 +107,14 @@ thread_local! {
 }
 
 /// How many dropped pictures wait to be [`release`]d.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn retired() -> usize {
     RETIRED.with(|retired| retired.borrow().len())
 }
 
 /// What the layer last drew, on this thread: each image's block id, the
 /// bounds it was drawn in and its clip.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn drawn() -> Vec<Drawn> {
     DRAWN.with(|drawn| drawn.borrow().clone())
 }
@@ -129,7 +129,7 @@ thread_local! {
 }
 
 /// How many decoded pictures are alive on this thread.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn live() -> usize {
     LIVE.with(Cell::get)
 }
