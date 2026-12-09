@@ -263,6 +263,12 @@ pub struct DiffView {
     /// title ([`DiffView::with_compared_path`]).
     compared_path: Option<PathBuf>,
     titles: [SharedString; 2],
+    /// A host's view across the top, above the side headers
+    /// ([`DiffView::set_toolbar`]).
+    toolbar: Option<AnyView>,
+    /// The titles given at `new`, which name the tab and window whatever
+    /// [`DiffView::set_title`] shows in the headers.
+    tab_titles: [SharedString; 2],
     /// Whether each side's header is an agent's ([`DiffSide::agent`]).
     agent: [bool; 2],
     views: [Entity<EditorView>; 2],
@@ -424,7 +430,9 @@ impl DiffView {
         let mut this = Self {
             file_name,
             compared_path: None,
+            tab_titles: titles.clone(),
             titles,
+            toolbar: None,
             agent,
             views,
             tints,
@@ -491,6 +499,34 @@ impl DiffView {
     /// The sides' header titles, left then right.
     pub fn titles(&self) -> [SharedString; 2] {
         self.titles.clone()
+    }
+
+    /// Replaces a side's header title, as a host that changes what the side
+    /// shows does. The tab's and window's titles name the file and stay.
+    pub fn set_title(
+        &mut self,
+        side: Side,
+        title: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let ix = match side {
+            Side::Left => 0,
+            Side::Right => 1,
+        };
+        self.titles[ix] = title.into();
+        cx.notify();
+    }
+
+    /// Shows `toolbar` full width above the side headers, or none. It sits
+    /// in the diff view's key context and doesn't take focus from the
+    /// sides.
+    pub fn set_toolbar(&mut self, toolbar: Option<AnyView>, cx: &mut Context<Self>) {
+        self.toolbar = toolbar;
+        cx.notify();
+    }
+
+    pub fn toolbar(&self) -> Option<&AnyView> {
+        self.toolbar.as_ref()
     }
 
     pub fn left(&self) -> &Entity<EditorView> {
@@ -1191,8 +1227,11 @@ impl Render for DiffView {
         let theme = self.views[0].read(cx).theme.clone();
         let mut key_context = KeyContext::default();
         key_context.add(KEY_CONTEXT);
-        let header = |title: &SharedString, agent: bool, message: Option<SharedString>| {
-            let mut header = div();
+        let header = |title: &SharedString,
+                      agent: bool,
+                      message: Option<SharedString>,
+                      name: &'static str| {
+            let mut header = div().debug_selector(|| name.into());
             if agent {
                 header = header.text_color(theme.agent_lane);
             }
@@ -1206,7 +1245,13 @@ impl Render for DiffView {
                 .py(px(2.))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .child(div().flex_1().min_w_0().child(title.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .debug_selector(|| format!("{name}:{title}"))
+                        .child(title.clone()),
+                )
                 .children(message.map(|message| div().flex_none().child(message)))
         };
         let buttons = self.change_buttons(window, cx);
@@ -1226,6 +1271,11 @@ impl Render for DiffView {
             .flex_col()
             .bg(theme.background)
             .on_action(cx.listener(Self::on_run_command))
+            .children(
+                self.toolbar
+                    .clone()
+                    .map(|toolbar| div().flex_none().child(toolbar)),
+            )
             .child(
                 div()
                     .flex_none()
@@ -1237,8 +1287,17 @@ impl Render for DiffView {
                     .text_color(theme.gutter_active_foreground)
                     .text_size(theme.font_size)
                     .font_family(theme.font_family.clone())
-                    .children((!self.inline).then(|| header(&self.titles[0], self.agent[0], None)))
-                    .child(header(&self.titles[1], self.agent[1], self.status()))
+                    .children(
+                        (!self.inline).then(|| {
+                            header(&self.titles[0], self.agent[0], None, "diff-header-left")
+                        }),
+                    )
+                    .child(header(
+                        &self.titles[1],
+                        self.agent[1],
+                        self.status(),
+                        "diff-header-right",
+                    ))
                     .child(buttons),
             )
             .child(
@@ -1269,7 +1328,7 @@ impl PaneItem for DiffView {
 
     /// `a.rs (Index ↔ Working Tree)`.
     fn tab_title(&self, _: &App) -> SharedString {
-        let [left, right] = &self.titles;
+        let [left, right] = &self.tab_titles;
         let name = &self.file_name;
         tr!(
             "gpui-diff-tab-title",
@@ -1374,6 +1433,10 @@ mod diff_view_words_tests;
 #[cfg(test)]
 #[path = "diff_view_change_buttons_tests.rs"]
 mod diff_view_change_buttons_tests;
+
+#[cfg(test)]
+#[path = "diff_view_toolbar_tests.rs"]
+mod diff_view_toolbar_tests;
 
 #[cfg(test)]
 #[path = "diff_fold_tests.rs"]
