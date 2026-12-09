@@ -309,6 +309,8 @@ pub struct DiffView {
     revealed: Vec<Range<u32>>,
     /// The blocks hidden.
     hidden: Vec<HiddenBlock>,
+    /// The blocks a host added to each side ([`DiffView::set_side_blocks`]).
+    side_blocks: [Vec<HostBlock>; 2],
     /// Each side's folds as last set, as `(start, end)`, and the buffer
     /// version they were set at.
     folded: [Option<fold::Folded>; 2],
@@ -442,6 +444,7 @@ impl DiffView {
             folding: true,
             revealed: Vec::new(),
             hidden: Vec::new(),
+            side_blocks: [Vec::new(), Vec::new()],
             folded: [None, None],
             outlines: [None, None],
             outlining: [None, None],
@@ -595,6 +598,7 @@ impl DiffView {
         self.texts = texts;
         self.rows = rows;
         self.words = words.map(Arc::new);
+        self.prune_side_blocks(cx);
         for (ix, side) in [(0, Side::Left), (1, Side::Right)] {
             let mut tints = self.tints[ix].borrow_mut();
             tints.rows = tinted_rows(&self.diff, side);
@@ -636,10 +640,10 @@ impl DiffView {
         }
         let mut blocks = self.header_blocks(ix);
         match self.inline {
-            true => blocks.extend(inline::removed_blocks(
+            true => blocks.extend(inline::with_left_blocks(
                 &self.diff,
-                &self.texts[0],
-                &self.words[0],
+                inline::removed_blocks(&self.diff, &self.texts[0], &self.words[0]),
+                self.own_host_blocks(0),
             )),
             false => blocks.extend((self.diff.fillers(side).into_iter().enumerate()).map(
                 |(id, (above, rows))| HostBlock {
@@ -651,7 +655,91 @@ impl DiffView {
             )),
         }
         blocks.extend(self.label_blocks(ix));
+        blocks.extend(self.host_blocks(ix));
         blocks
+    }
+
+    /// Shows `blocks` on `side` beside the diff's own, replacing the ones
+    /// set before: each sits above its `above` row, after the diff's own
+    /// blocks there, so one "after row `r`" is `above: r + 1`. The other
+    /// side gets a filler as tall at the row it maps to, which for a row
+    /// inside a hunk is the hunk's end there, so the rows after stay
+    /// aligned; inline, a left block follows the removed rows it comes
+    /// after. They stay through re-diffs, folds and the inline toggle; one
+    /// whose row is gone with the text is dropped.
+    pub fn set_side_blocks(&mut self, side: Side, blocks: Vec<HostBlock>, cx: &mut Context<Self>) {
+        let ix = side_ix(side);
+        self.side_blocks[ix] = blocks;
+        self.prune_side_blocks(cx);
+        self.show_blocks(cx);
+        cx.notify();
+    }
+
+    /// Drops the host's blocks whose row the side's text no longer has: by
+    /// the model as it is, not the last diff, which may be of an older text.
+    fn prune_side_blocks(&mut self, cx: &App) {
+        for ix in 0..2 {
+            let rows = self.views[ix].read(cx).model().text().row_count();
+            self.side_blocks[ix].retain(|block| block.above <= rows);
+        }
+    }
+
+    /// Where the last frame put the [`HostBlockKind::Reserve`] blocks set on
+    /// `side` ([`DiffView::set_side_blocks`]), with the ids the host gave
+    /// them: on that side's view, or inline, the right one.
+    pub fn reserved_side_blocks(&self, side: Side, cx: &App) -> Vec<crate::ReservedBlock> {
+        let ix = side_ix(side);
+        let view = &self.views[if self.inline { 1 } else { ix }];
+        (view.read(cx).reserved_blocks().iter())
+            .filter_map(|reserved| {
+                let n = reserved.id.checked_sub(HOST_IDS)?;
+                (n >> HOST_SIDE_SHIFT == ix as u64).then_some(())?;
+                let block = self.side_blocks[ix].get((n & HOST_N_MASK) as usize)?;
+                Some(crate::ReservedBlock {
+                    id: block.id,
+                    ..*reserved
+                })
+            })
+            .collect()
+    }
+
+    /// Removes the blocks [`DiffView::set_side_blocks`] set on `side`.
+    pub fn clear_side_blocks(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.set_side_blocks(side, Vec::new(), cx);
+    }
+
+    /// Side `ix`'s host blocks under ids of the view's own, in
+    /// [`HOST_IDS`]'s range, which no block of the diff's is in: a host's id
+    /// could be taken for one's ([`DiffView::reserved_side_blocks`] gives
+    /// the host's back).
+    fn own_host_blocks(&self, ix: usize) -> Vec<HostBlock> {
+        (self.side_blocks[ix].iter().enumerate())
+            .map(|(n, block)| HostBlock {
+                id: HOST_IDS + ((ix as u64) << HOST_SIDE_SHIFT) + n as u64,
+                ..block.clone()
+            })
+            .collect()
+    }
+
+    /// The host's blocks on side `ix`, and fillers for the other side's.
+    /// Inline the left's are placed with the removed rows
+    /// ([`inline::with_left_blocks`]), not here.
+    fn host_blocks(&self, ix: usize) -> Vec<HostBlock> {
+        let mut out = self.own_host_blocks(ix);
+        if self.inline {
+            return out;
+        }
+        let other = 1 - ix;
+        let from = [Side::Left, Side::Right][other];
+        out.extend(
+            (self.side_blocks[other].iter().enumerate()).map(|(n, block)| HostBlock {
+                above: other_row(&self.diff, from, block.above),
+                rows: block.rows,
+                kind: HostBlockKind::Filler,
+                id: SIDE_FILLER_IDS + n as u64,
+            }),
+        );
+        out
     }
 
     /// Moves the focused side's caret to the start of the next hunk
@@ -824,6 +912,43 @@ impl DiffView {
 
 /// The single-key shortcut that runs `command` in a diff view, as the
 /// keymap has it now.
+/// The first id of the fillers across from a host's side blocks.
+const SIDE_FILLER_IDS: u64 = 1 << 34;
+
+/// The first id a host's block is shown under: with the side it was set on
+/// above [`HOST_SIDE_SHIFT`], and its place in that side's list below.
+const HOST_IDS: u64 = 1 << 35;
+const HOST_SIDE_SHIFT: u32 = 24;
+const HOST_N_MASK: u64 = (1 << HOST_SIDE_SHIFT) - 1;
+
+fn side_ix(side: Side) -> usize {
+    match side {
+        Side::Left => 0,
+        Side::Right => 1,
+    }
+}
+
+/// The row of the side across from `side` that `above`, a row of `side`,
+/// maps to side by side: the row at the same distance from the hunks
+/// around, and for one inside a hunk, the end of its rows there.
+fn other_row(diff: &TextDiff, side: Side, above: u32) -> u32 {
+    let other = match side {
+        Side::Left => Side::Right,
+        Side::Right => Side::Left,
+    };
+    let mut shift = 0i64;
+    for hunk in diff.hunks() {
+        let (own, theirs) = (hunk.range(side), hunk.range(other));
+        if own.start < above && above < own.end {
+            return theirs.end;
+        }
+        if own.end <= above {
+            shift += theirs.len() as i64 - own.len() as i64;
+        }
+    }
+    (i64::from(above) + shift).max(0) as u32
+}
+
 fn key_label(command: &str, cx: &App) -> Option<String> {
     kiln_shell::KeyHints::in_contexts(&[KEY_CONTEXT]).single(command, cx)
 }

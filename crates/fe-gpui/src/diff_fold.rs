@@ -622,11 +622,19 @@ impl DiffView {
 
     /// The right side's screen rows as its blocks and folds are now.
     pub(super) fn right_screen_rows(&self) -> ScreenRows {
-        let hidden = (self.hidden.iter())
+        let hidden: Vec<Range<u32>> = (self.hidden.iter())
             .map(|block| folded_rows(&block.right))
             .filter(|rows| !rows.is_empty())
             .collect();
-        ScreenRows::new(&self.blocks_of(1), hidden)
+        // The view shows no block above a row a fold hides, so none counts.
+        let blocks: Vec<_> = (self.blocks_of(1).into_iter())
+            .filter(|block| {
+                !hidden
+                    .iter()
+                    .any(|rows: &Range<u32>| rows.contains(&block.above))
+            })
+            .collect();
+        ScreenRows::new(&blocks, hidden)
     }
 
     /// Finds each side's outline again, off the main thread, when its
@@ -990,7 +998,7 @@ fn header_rows(view: &crate::EditorView) -> Vec<(usize, Bounds<Pixels>, Bounds<P
     (frame.blocks.iter())
         .filter_map(|laid| {
             let block = blocks.get(usize::try_from(laid.id).ok()?)?;
-            let n = block.id.checked_sub(HEADER_IDS)?;
+            let n = block.id.checked_sub(HEADER_IDS).filter(|&n| n < 1 << 32)?;
             let bounds = layout.bounds(Rect {
                 x: 0.,
                 y: laid.rect.y,

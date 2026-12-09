@@ -42,6 +42,100 @@ pub(super) fn paired_right_row(diff: &TextDiff, row: u32) -> u32 {
     (i64::from(row) + shift).max(0) as u32
 }
 
+/// The right row a left block above left row `above` sits above inline: for
+/// one after rows a hunk removed, the hunk's row, so it follows the removed
+/// rows there; otherwise the row at the same distance from the hunks.
+pub(super) fn left_block_row(diff: &TextDiff, above: u32) -> u32 {
+    let in_hunk =
+        (diff.hunks().iter()).find(|hunk| hunk.left.start < above && above <= hunk.left.end);
+    match in_hunk {
+        Some(hunk) => hunk.right.start,
+        None => super::other_row(diff, Side::Left, above),
+    }
+}
+
+/// The first id of the pieces a removed block is split into.
+const SPLIT_IDS: u64 = 1 << 31;
+
+/// `removed` ([`removed_blocks`]) with the host's blocks of the left side
+/// among its rows: one after left rows inside a hunk splits the hunk's
+/// removed rows there, so it sits beside the row it follows; the others
+/// follow the removed rows of the hunk they come after, or are placed as
+/// the rows they map to ([`left_block_row`]).
+pub(super) fn with_left_blocks(
+    diff: &TextDiff,
+    removed: Vec<HostBlock>,
+    left: Vec<HostBlock>,
+) -> Vec<HostBlock> {
+    if left.is_empty() {
+        return removed;
+    }
+    let ranges: Vec<_> = diff
+        .removed_above()
+        .into_iter()
+        .map(|(_, rows)| rows)
+        .collect();
+    let mut used = vec![false; left.len()];
+    let (mut out, mut splits) = (Vec::new(), 0);
+    for (block, range) in removed.into_iter().zip(ranges) {
+        let mut inside: Vec<usize> = (0..left.len())
+            .filter(|&n| range.start < left[n].above && left[n].above < range.end)
+            .collect();
+        inside.sort_by_key(|&n| left[n].above);
+        let HostBlockKind::Lines { lines, tint, words } = &block.kind else {
+            out.push(block);
+            continue;
+        };
+        if inside.is_empty() {
+            out.push(block);
+            continue;
+        }
+        let piece = |from: usize, to: usize, id: u64| HostBlock {
+            above: block.above,
+            rows: (to - from) as u32,
+            kind: HostBlockKind::Lines {
+                lines: lines[from..to].to_vec(),
+                tint: *tint,
+                words: words
+                    .get(from.min(words.len())..to.min(words.len()))
+                    .unwrap_or_default()
+                    .to_vec(),
+            },
+            id,
+        };
+        let mut cursor = 0;
+        for n in inside {
+            used[n] = true;
+            let at = (left[n].above - range.start) as usize;
+            if at > cursor {
+                let id = if cursor == 0 {
+                    block.id
+                } else {
+                    splits += 1;
+                    SPLIT_IDS + splits
+                };
+                out.push(piece(cursor, at, id));
+                cursor = at;
+            }
+            out.push(HostBlock {
+                above: block.above,
+                ..left[n].clone()
+            });
+        }
+        splits += 1;
+        out.push(piece(cursor, lines.len(), SPLIT_IDS + splits));
+    }
+    for (block, used) in left.into_iter().zip(used) {
+        if !used {
+            out.push(HostBlock {
+                above: left_block_row(diff, block.above),
+                ..block
+            });
+        }
+    }
+    out
+}
+
 /// The blocks of removed rows above the right side, from the left text,
 /// their changed words (`words`, the left side's) highlighted.
 pub(super) fn removed_blocks(diff: &TextDiff, left: &str, words: &Words) -> Vec<HostBlock> {
