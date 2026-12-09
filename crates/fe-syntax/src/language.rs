@@ -123,11 +123,13 @@ impl Language {
     }
 }
 
-/// Which of a language's queries [`Language::new`] couldn't compile.
+/// Which of a language's queries [`Language::new`], or its indent rules,
+/// couldn't compile.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum QueryKind {
     Highlights,
     Injections,
+    Indents,
 }
 
 impl std::fmt::Display for QueryKind {
@@ -135,6 +137,7 @@ impl std::fmt::Display for QueryKind {
         f.write_str(match self {
             Self::Highlights => "highlights",
             Self::Injections => "injections",
+            Self::Indents => "indents",
         })
     }
 }

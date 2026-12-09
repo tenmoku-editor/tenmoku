@@ -24,7 +24,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
-        Condvar, Mutex, OnceLock, PoisonError, RwLock,
+        Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -38,6 +38,7 @@ use tree_sitter::{
 
 use crate::{
     CommentTokens, Language, detect,
+    indent::Rules,
     language::{self, QueryKind},
 };
 
@@ -99,6 +100,14 @@ pub struct GrammarSpec {
     pub highlights: Option<PathBuf>,
     /// The query marking code in other languages, as in Markdown fences.
     pub injections: Option<PathBuf>,
+    /// The indent query [`crate::suggest_indent`] reads, with the captures
+    /// and properties `indent.rs` lists; without one it suggests nothing
+    /// and the editor copies the row before's indentation. One that doesn't
+    /// compile, or has a capture or predicate `indent.rs` doesn't know,
+    /// leaves the language without indents rather than refusing it
+    /// ([`register_language_reporting`]); one that can't be read refuses it,
+    /// as any of its files does.
+    pub indents: Option<PathBuf>,
     /// Whether the first of several patterns capturing a node wins, as in
     /// tree-sitter's own highlighter and most grammars' queries. Otherwise the
     /// last does, as in Neovim's.
@@ -229,7 +238,24 @@ impl std::error::Error for GrammarError {}
 ///
 /// Compiling the module takes a while (see the crate's tests), so call it off
 /// the main thread.
+///
+/// An [indents query](GrammarSpec::indents) that doesn't load is logged, and
+/// the language registered without it; see [`register_language_reporting`].
 pub fn register_language(spec: &GrammarSpec) -> Result<&'static Language, GrammarError> {
+    register_language_reporting(spec, |error| {
+        log::warn!("grammar {} has no indents: {error}", spec.language);
+    })
+}
+
+/// [`register_language`], giving `left_out` the error for each part of
+/// `spec` the language is registered without instead of refusing it: an
+/// [indents query](GrammarSpec::indents) that doesn't compile, or has a
+/// capture or predicate `indent.rs` doesn't know. Called once registering
+/// is done, so a caller can say whose grammar it is.
+pub fn register_language_reporting(
+    spec: &GrammarSpec,
+    mut left_out: impl FnMut(GrammarError),
+) -> Result<&'static Language, GrammarError> {
     if let Some((built_in, clash)) = language::built_in_clash(spec) {
         return Err(GrammarError::Clash {
             language: spec.language.clone(),
@@ -241,6 +267,7 @@ pub fn register_language(spec: &GrammarSpec) -> Result<&'static Language, Gramma
     let wasm = read(&spec.wasm)?;
     let highlights = spec.highlights.as_deref().map(read_text).transpose()?;
     let injections = spec.injections.as_deref().map(read_text).transpose()?;
+    let indents = spec.indents.as_deref().map(read_text).transpose()?;
     let grammar_name = grammar_name(&spec.wasm);
 
     let mut hasher = DefaultHasher::new();
@@ -269,27 +296,31 @@ pub fn register_language(spec: &GrammarSpec) -> Result<&'static Language, Gramma
                 spec.earlier_patterns_win,
                 injections.as_deref(),
             )
-            .map_err(|(kind, error)| {
-                let file = match kind {
-                    QueryKind::Highlights => spec.highlights.clone(),
-                    QueryKind::Injections => spec.injections.clone(),
-                };
-                GrammarError::Query {
-                    file: file.unwrap_or_default(),
-                    error,
-                }
-            })?;
+            .map_err(|(kind, error)| query_error(spec, kind, error))?;
             language.wasm = Some(spec.wasm.clone());
             // Kept for the process's life from here: counted once it is.
             LOADED_GRAMMARS.fetch_add(1, Ordering::Relaxed);
             &*Box::leak(Box::new(language))
         }
     };
+    // On the entry, as the comment tokens are: registering the same
+    // grammar with another query keeps the language.
+    let mut dropped = None;
+    let indents = indents.and_then(|indents| {
+        match Rules::new(&language.grammar, &indents, injections.as_deref()) {
+            Ok(rules) => Some(Arc::new(rules)),
+            Err((kind, error)) => {
+                dropped = Some(query_error(spec, kind, error));
+                None
+            }
+        }
+    });
     let entry = Registered {
         name: language.name(),
         extensions: spec.extensions.clone(),
         file_names: spec.file_names.clone(),
         comments: comment_tokens_of(spec),
+        indents,
         shebangs: (spec.shebangs.iter())
             .filter(|name| !name.is_empty())
             .cloned()
@@ -302,7 +333,24 @@ pub fn register_language(spec: &GrammarSpec) -> Result<&'static Language, Gramma
         Some(other) => *other = entry,
         None => registry.push(entry),
     }
+    drop(registry);
+    if let Some(error) = dropped {
+        left_out(error);
+    }
     Ok(language)
+}
+
+/// The error for `spec`'s query of `kind`.
+fn query_error(spec: &GrammarSpec, kind: QueryKind, error: QueryError) -> GrammarError {
+    let file = match kind {
+        QueryKind::Highlights => &spec.highlights,
+        QueryKind::Injections => &spec.injections,
+        QueryKind::Indents => &spec.indents,
+    };
+    GrammarError::Query {
+        file: file.clone().unwrap_or_default(),
+        error,
+    }
 }
 
 /// Withdraws the language registered as `name` ([`register_language`]):
@@ -517,6 +565,8 @@ struct Registered {
     /// `None` when its spec gave no tokens, as for a language without
     /// them before they could be given.
     comments: Option<CommentTokens>,
+    /// `None` without an indents query, or with one that didn't load.
+    indents: Option<Arc<Rules>>,
     shebangs: Vec<String>,
     language: &'static Language,
     /// A hash of the files it was loaded from.
@@ -567,6 +617,13 @@ fn intern(text: &str) -> &'static str {
 
 pub(crate) fn comment_tokens(name: &str) -> Option<CommentTokens> {
     find(|entry| (entry.name == name).then_some(entry.comments)).flatten()
+}
+
+/// The indent rules of `language` while it's the one registered under its
+/// name: a query compiled for a grammar registered since doesn't fit its
+/// trees.
+pub(crate) fn indent_rules(language: &Language) -> Option<Arc<Rules>> {
+    find(|entry| std::ptr::eq(entry.language, language).then(|| entry.indents.clone())).flatten()
 }
 
 /// The registered language whose shebangs match the interpreter `program`,

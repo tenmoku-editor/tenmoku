@@ -96,7 +96,8 @@ pub use reassigned::{
 };
 pub use runtime::{
     Clash, GrammarDeadlines, GrammarError, GrammarSpec, MAX_GRAMMAR_BYTES, WasmStats,
-    register_language, set_grammar_deadlines, unregister_language, wasm_stats,
+    register_language, register_language_reporting, set_grammar_deadlines, unregister_language,
+    wasm_stats,
 };
 pub use select::larger_syntax_node;
 pub use syntax::{ParseJob, Parsed, Syntax, TREE_BYTES_PER_NODE};

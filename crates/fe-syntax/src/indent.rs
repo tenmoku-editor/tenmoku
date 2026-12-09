@@ -9,7 +9,11 @@
 //!
 //! Each language's rules are an indent query in `queries/indents/`, adapted
 //! from nvim-treesitter's `indents.scm` too, run over the root tree
-//! [`Syntax`] already keeps. Its captures mark nodes:
+//! [`Syntax`] already keeps. A [registered](crate::register_language)
+//! language's is the one its spec names
+//! ([`GrammarSpec::indents`](crate::GrammarSpec::indents)), read the same
+//! way; one that doesn't load leaves it without, where a built-in's panics.
+//! Its captures mark nodes:
 //!
 //! - `@indent.begin`: the rows after the node's first row, up to its last,
 //!   are one level deeper. `#set! indent.immediate` lets a node on one row
@@ -64,17 +68,19 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use fe_buffer::Text;
 use tree_sitter::{
-    Node, Point, Query, QueryCursor, QueryPredicate, QueryPredicateArg, StreamingIterator as _,
+    Node, Point, Query, QueryCursor, QueryError, QueryErrorKind, QueryPredicate, QueryPredicateArg,
+    StreamingIterator as _,
 };
 
 use crate::{
     Language, Syntax,
-    language::{Injected, injected_language},
+    language::{Injected, QueryKind, injected_language},
+    runtime,
     syntax::chunks,
 };
 
@@ -357,8 +363,7 @@ fn unfinished(node: Node) -> bool {
 
 /// What finding a row's indentation needs.
 struct Indents<'a> {
-    language: &'static Language,
-    compiled: &'static Compiled,
+    rules: Arc<Rules>,
     root: Node<'a>,
     text: &'a Text,
 }
@@ -369,14 +374,14 @@ impl<'a> Indents<'a> {
             return None;
         }
         let language = syntax.language();
-        let compiled = query_for(language.name())?.compiled(language);
-        let root = syntax.tree()?.root_node();
-        let indents = Self {
-            language,
-            compiled,
-            root,
-            text,
+        // By where the language is from, not its name: an extension may
+        // register a name the table has whose built-in this build leaves out.
+        let rules = match language.wasm {
+            Some(_) => runtime::indent_rules(language)?,
+            None => query_for(language.name())?.rules(language),
         };
+        let root = syntax.tree()?.root_node();
+        let indents = Self { rules, root, text };
         (!indents.injected(row as usize)).then_some(indents)
     }
 
@@ -505,7 +510,7 @@ impl<'a> Indents<'a> {
 
     /// Adds the captures of the matches rooted at `node` to `marks`.
     fn mark(&self, cursor: &mut QueryCursor, node: Node, marks: &mut HashMap<usize, Mark>) {
-        let compiled = self.compiled;
+        let compiled = &self.rules.compiled;
         let text = self.text;
         let source = |node: Node| chunks(text, node.byte_range());
         let query = if node.is_error() && node.child_count() > WIDE_ERROR {
@@ -548,9 +553,7 @@ impl<'a> Indents<'a> {
     /// Whether `row` is inside an injection of a language of this build:
     /// past the content's first row, and starting before its end.
     fn injected(&self, row: usize) -> bool {
-        let Some(injections) =
-            query_for(self.language.name()).and_then(|query| query.injections(self.language))
-        else {
+        let Some(injections) = &self.rules.injections else {
             return false;
         };
         let Some(content) = injections.content else {
@@ -638,15 +641,44 @@ impl<'a> Indents<'a> {
     }
 }
 
-/// A language's indents query, and the injections query that finds the
-/// rows it doesn't look at.
+/// A built-in language's indents query, and the injections query that finds
+/// the rows it doesn't look at.
 struct IndentQuery {
     language: &'static str,
     /// Concatenated in order, as nvim-treesitter's `; inherits:` does.
     parts: &'static [&'static str],
     injections: Option<&'static str>,
-    compiled: OnceLock<Compiled>,
-    injections_compiled: OnceLock<Option<Injections>>,
+    rules: OnceLock<Arc<Rules>>,
+}
+
+/// A language's indents query and injections query, compiled: a built-in's
+/// ([`QUERIES`]), or a [registered](crate::register_language) one's, which
+/// its registry entry holds.
+pub(crate) struct Rules {
+    compiled: Compiled,
+    injections: Option<Injections>,
+}
+
+impl Rules {
+    /// `indents` and `injections` compiled for `grammar`. An indents query
+    /// with a capture or predicate we don't know is an error too, of kind
+    /// [`QueryErrorKind::Capture`] or [`QueryErrorKind::Predicate`] at its
+    /// first use. The error says which query it's in.
+    pub(crate) fn new(
+        grammar: &tree_sitter::Language,
+        indents: &str,
+        injections: Option<&str>,
+    ) -> Result<Self, (QueryKind, QueryError)> {
+        let compiled =
+            Compiled::new(grammar, indents).map_err(|error| (QueryKind::Indents, error))?;
+        let injections = (injections.map(|source| Injections::new(grammar, source)))
+            .transpose()
+            .map_err(|error| (QueryKind::Injections, error))?;
+        Ok(Self {
+            compiled,
+            injections,
+        })
+    }
 }
 
 struct Compiled {
@@ -753,94 +785,130 @@ impl IndentQuery {
             language,
             parts,
             injections,
-            compiled: OnceLock::new(),
-            injections_compiled: OnceLock::new(),
+            rules: OnceLock::new(),
         }
     }
 
     /// A query that doesn't compile, or has a capture or predicate we don't
     /// know, is a bug: it panics naming the language.
-    fn compiled(&self, language: &Language) -> &Compiled {
-        self.compiled.get_or_init(|| {
-            let name = self.language;
+    fn rules(&self, language: &Language) -> Arc<Rules> {
+        let rules = self.rules.get_or_init(|| {
             let source = self.parts.concat();
-            let query = Query::new(&language.grammar, &source)
-                .unwrap_or_else(|error| panic!("{name} indents query: {error}"));
-            let captures = (query.capture_names().iter())
-                .map(|&capture| match capture {
-                    "indent.begin" => Some(Capture::Begin),
-                    "indent.end" => Some(Capture::End),
-                    "indent.branch" => Some(Capture::Branch),
-                    "indent.dedent" => Some(Capture::Dedent),
-                    "indent.auto" => Some(Capture::Auto),
-                    "indent.ignore" => Some(Capture::Ignore),
-                    "indent.zero" => Some(Capture::Zero),
-                    _ if capture.starts_with('_') => None,
-                    _ => panic!("{name} indents query: unknown capture @{capture}"),
-                })
-                .collect();
-            let patterns = (0..query.pattern_count())
-                .map(|ix| {
-                    let set =
-                        |key: &str| (query.property_settings(ix).iter()).any(|p| &*p.key == key);
-                    let predicates = (query.general_predicates(ix).iter())
-                        .map(|predicate| {
-                            Predicate::new(predicate).unwrap_or_else(|| {
-                                panic!(
-                                    "{name} indents query: unknown predicate #{}",
-                                    predicate.operator
-                                )
-                            })
-                        })
-                        .collect();
-                    Pattern {
-                        immediate: set("indent.immediate"),
-                        start_at_same_line: set("indent.start_at_same_line"),
-                        predicates,
-                    }
-                })
-                .collect();
-            let mut wide_error = Query::new(&language.grammar, &source)
-                .unwrap_or_else(|error| panic!("{name} indents query: {error}"));
-            for ix in 0..wide_error.pattern_count() {
-                let pattern = &source[query.start_byte_for_pattern(ix)..];
-                if pattern
-                    .trim_start_matches(['(', '[', ' ', '\n'])
-                    .starts_with("ERROR")
-                {
-                    wide_error.disable_pattern(ix);
-                }
-            }
-            Compiled {
-                query,
-                wide_error,
-                captures,
-                patterns,
-            }
-        })
+            let rules = Rules::new(&language.grammar, &source, self.injections);
+            let rules = rules
+                .unwrap_or_else(|(kind, error)| panic!("{} {kind} query: {error}", self.language));
+            Arc::new(rules)
+        });
+        Arc::clone(rules)
     }
+}
 
-    fn injections(&self, language: &Language) -> Option<&Injections> {
-        (self.injections_compiled)
-            .get_or_init(|| {
-                let source = self.injections?;
-                let query = Query::new(&language.grammar, source)
-                    .unwrap_or_else(|error| panic!("{} injections query: {error}", self.language));
-                let languages = (0..query.pattern_count())
-                    .map(|ix| {
-                        (query.property_settings(ix).iter())
-                            .find(|p| &*p.key == "injection.language")
-                            .and_then(|p| p.value.clone())
+impl Compiled {
+    fn new(grammar: &tree_sitter::Language, source: &str) -> Result<Self, QueryError> {
+        let query = Query::new(grammar, source)?;
+        let captures = (query.capture_names().iter())
+            .map(|&capture| match capture {
+                "indent.begin" => Ok(Some(Capture::Begin)),
+                "indent.end" => Ok(Some(Capture::End)),
+                "indent.branch" => Ok(Some(Capture::Branch)),
+                "indent.dedent" => Ok(Some(Capture::Dedent)),
+                "indent.auto" => Ok(Some(Capture::Auto)),
+                "indent.ignore" => Ok(Some(Capture::Ignore)),
+                "indent.zero" => Ok(Some(Capture::Zero)),
+                _ if capture.starts_with('_') => Ok(None),
+                _ => Err(unknown(source, 0, '@', capture, QueryErrorKind::Capture)),
+            })
+            .collect::<Result<_, _>>()?;
+        let patterns = (0..query.pattern_count())
+            .map(|ix| {
+                let set = |key: &str| (query.property_settings(ix).iter()).any(|p| &*p.key == key);
+                // Tree-sitter leaves `#is?` and `#is-not?` to us, and no rule
+                // needs them.
+                if let Some((_, is)) = query.property_predicates(ix).first() {
+                    let start = query.start_byte_for_pattern(ix);
+                    let operator = if *is { "is?" } else { "is-not?" };
+                    return Err(unknown(
+                        source,
+                        start,
+                        '#',
+                        operator,
+                        QueryErrorKind::Predicate,
+                    ));
+                }
+                let predicates = (query.general_predicates(ix).iter())
+                    .map(|predicate| {
+                        Predicate::new(predicate).ok_or_else(|| {
+                            let start = query.start_byte_for_pattern(ix);
+                            let operator = &predicate.operator;
+                            unknown(source, start, '#', operator, QueryErrorKind::Predicate)
+                        })
                     })
-                    .collect();
-                Some(Injections {
-                    content: query.capture_index_for_name("injection.content"),
-                    language: query.capture_index_for_name("injection.language"),
-                    languages,
-                    query,
+                    .collect::<Result<_, _>>()?;
+                Ok(Pattern {
+                    immediate: set("indent.immediate"),
+                    start_at_same_line: set("indent.start_at_same_line"),
+                    predicates,
                 })
             })
-            .as_ref()
+            .collect::<Result<_, QueryError>>()?;
+        let mut wide_error = Query::new(grammar, source)?;
+        for ix in 0..wide_error.pattern_count() {
+            let pattern = &source[query.start_byte_for_pattern(ix)..];
+            if pattern
+                .trim_start_matches(['(', '[', ' ', '\n'])
+                .starts_with("ERROR")
+            {
+                wide_error.disable_pattern(ix);
+            }
+        }
+        Ok(Self {
+            query,
+            wide_error,
+            captures,
+            patterns,
+        })
+    }
+}
+
+/// The error for a capture or predicate we don't know, `name` after
+/// `sigil`, at its first use in `source` from `from` on.
+fn unknown(source: &str, from: usize, sigil: char, name: &str, kind: QueryErrorKind) -> QueryError {
+    let named = format!("{sigil}{name}");
+    let offset = (source[from..].match_indices(&named))
+        .map(|(at, _)| from + at)
+        .find(|&at| {
+            let after = source[at + named.len()..].chars().next();
+            !after.is_some_and(|c| c.is_alphanumeric() || "_.-?!".contains(c))
+        })
+        .unwrap_or(from);
+    let line_start = source[..offset]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    QueryError {
+        row: source[..offset].matches('\n').count(),
+        column: offset - line_start,
+        offset,
+        message: name.to_owned(),
+        kind,
+    }
+}
+
+impl Injections {
+    fn new(grammar: &tree_sitter::Language, source: &str) -> Result<Self, QueryError> {
+        let query = Query::new(grammar, source)?;
+        let languages = (0..query.pattern_count())
+            .map(|ix| {
+                (query.property_settings(ix).iter())
+                    .find(|p| &*p.key == "injection.language")
+                    .and_then(|p| p.value.clone())
+            })
+            .collect();
+        Ok(Self {
+            content: query.capture_index_for_name("injection.content"),
+            language: query.capture_index_for_name("injection.language"),
+            languages,
+            query,
+        })
     }
 }
 

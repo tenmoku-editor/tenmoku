@@ -315,6 +315,9 @@ pub(crate) struct ExtensionGrammar {
     file_names: Vec<String>,
     highlights: Option<String>,
     injections: Option<String>,
+    /// The indent query, as `indents.scm`: one that doesn't load leaves the
+    /// language without indents, with a warning.
+    indents: Option<String>,
     /// Whether the first of several patterns capturing a node wins, as in
     /// tree-sitter's own highlighter, rather than the last.
     #[serde(default)]
@@ -485,6 +488,7 @@ fn extension_grammars(extensions: &[kiln::core::Manifest]) -> Vec<Grammar> {
                     wasm: file(&grammar.wasm)?,
                     highlights: grammar.highlights.as_deref().map(file).transpose()?,
                     injections: grammar.injections.as_deref().map(file).transpose()?,
+                    indents: grammar.indents.as_deref().map(file).transpose()?,
                     language: grammar.language.clone(),
                     extensions: grammar.extensions.clone(),
                     file_names: grammar.file_names.clone(),
@@ -530,7 +534,14 @@ fn grammar_files(manifest: &kiln::core::Manifest) -> Vec<PathBuf> {
     };
     grammars
         .into_iter()
-        .flat_map(|grammar| [Some(grammar.wasm), grammar.highlights, grammar.injections])
+        .flat_map(|grammar| {
+            [
+                Some(grammar.wasm),
+                grammar.highlights,
+                grammar.injections,
+                grammar.indents,
+            ]
+        })
         .flatten()
         .map(PathBuf::from)
         .collect()
@@ -603,18 +614,35 @@ fn register_grammars(batch: u64, grammars: Vec<Grammar>) -> Option<BTreeSet<Stri
         fe_syntax::unregister_language(name);
         false
     });
-    for Grammar { id, dir, spec } in grammars {
+    for grammar in grammars {
         if stale() {
             return None;
         }
-        match fe_syntax::register_language(&spec) {
-            Ok(_) => {
-                registered.insert(spec.language.clone(), dir);
-            }
-            Err(error) => log::warn!("extension {id}'s grammar {}: {error}", spec.language),
+        if register_grammar(&grammar, |warning| log::warn!("{warning}")) {
+            registered.insert(grammar.spec.language, grammar.dir);
         }
     }
     (!stale()).then(|| registered.keys().cloned().collect())
+}
+
+/// Registers `grammar`, giving `warn` what went wrong with its extension's
+/// ID: why it's refused, or why it's registered without part of it, as an
+/// indents query that doesn't load. Whether it's registered.
+fn register_grammar(grammar: &Grammar, mut warn: impl FnMut(String)) -> bool {
+    let Grammar { id, spec, .. } = grammar;
+    let language = &spec.language;
+    let left_out = |error| {
+        warn(format!(
+            "extension {id}'s grammar {language} has no indents: {error}"
+        ))
+    };
+    match fe_syntax::register_language_reporting(spec, left_out) {
+        Ok(_) => true,
+        Err(error) => {
+            warn(format!("extension {id}'s grammar {language}: {error}"));
+            false
+        }
+    }
 }
 
 /// Detects again the language of each tab editor in every window, and of
@@ -826,5 +854,69 @@ fn package_entries_limited(dir: &Path, max: usize) -> (Vec<PathBuf>, Vec<PathBuf
 pub(crate) fn log_keymap_report(cx: &App) {
     for issue in fe_gpui::keymap_report(cx) {
         log::info!("keymap: {issue}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An extension's `indents` key reaches the grammar's spec, and an
+    /// indents query that doesn't compile, or has a capture or predicate
+    /// `indent.rs` doesn't know, registers the language without indents,
+    /// with a warning naming the extension.
+    #[test]
+    fn a_bad_indents_query_is_reported_with_its_extension() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fe-syntax/tests/fixtures");
+        let bad = [
+            ("indents-bad-syntax.scm", "Invalid syntax"),
+            ("indents-bad-capture.scm", "indent.align"),
+            ("indents-bad-predicate.scm", "is-shallow?"),
+            ("indents-bad-is.scm", "is?"),
+            ("indents-bad-is-not.scm", "is-not?"),
+        ];
+        for (file, says) in bad {
+            let grammars: toml::Value = toml::from_str(&format!(
+                r#"
+                    [[grammars]]
+                    language = "cfg_bad_indents"
+                    wasm = "tree-sitter-json.wasm"
+                    indents = "{file}"
+                "#
+            ))
+            .unwrap();
+            let manifest = kiln::core::Manifest {
+                dir: dir.clone(),
+                id: "example.bad_indents".into(),
+                name: "Bad indents".into(),
+                version: (1, 0, 0),
+                description: None,
+                license: kiln::core::License::parse("MIT").unwrap(),
+                engine: kiln::core::ApiVersion { major: 1, minor: 0 },
+                themes: Vec::new(),
+                keymaps: Vec::new(),
+                menus: Vec::new(),
+                app: BTreeMap::from([("grammars".into(), grammars["grammars"].clone())]),
+            };
+            let [grammar] = &extension_grammars(&[manifest])[..] else {
+                panic!("{file}: one grammar");
+            };
+            let indents = dunce::canonicalize(dir.join(file)).unwrap();
+            assert_eq!(grammar.spec.indents, Some(indents));
+
+            let mut warnings = Vec::new();
+            assert!(register_grammar(grammar, |warning| warnings.push(warning)));
+            let [warning] = &warnings[..] else {
+                panic!("{file}: one warning, not {warnings:?}");
+            };
+            let head = "extension example.bad_indents's grammar cfg_bad_indents has no indents: ";
+            assert!(warning.starts_with(head), "{warning}");
+            assert!(
+                warning.contains(file) && warning.contains(says),
+                "{warning}"
+            );
+            assert!(fe_syntax::language_by_name("cfg_bad_indents").is_some());
+        }
+        assert!(fe_syntax::unregister_language("cfg_bad_indents"));
     }
 }
