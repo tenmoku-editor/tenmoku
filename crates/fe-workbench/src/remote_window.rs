@@ -43,7 +43,12 @@
 
 #[cfg(unix)]
 use std::path::Path;
-use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use fe_host::{HostId, HostSet, ProjectLocation, RemotePath};
 use fe_remote_client::{Connection, Failed, State};
@@ -75,6 +80,9 @@ pub struct Dial {
     /// then stops what it's doing (ssh, a sign-in prompt, the server's
     /// download or upload) and fails soon after.
     pub cancel: fe_remote_client::Cancel,
+    /// The connect's log, read live by Show Log while it runs: a dialer
+    /// writes it, or hands it to the connector.
+    pub log: fe_remote_client::Log,
 }
 
 /// Connects to a host, blocking until connected or failed: ssh
@@ -172,6 +180,12 @@ pub(crate) struct RemoteLink {
     dialing: bool,
     /// Cancels the connect in progress.
     cancel: Option<fe_remote_client::Cancel>,
+    /// The log of the connect in progress, or the last, which Show Log
+    /// reads while it runs.
+    pub(crate) live: fe_remote_client::Log,
+    /// Woken with each step and line of a connect, and at its end, for
+    /// the Show Log tabs following it.
+    followers: Arc<Mutex<Vec<async_channel::Sender<()>>>>,
     /// The connect cancelled last, whose log, ending `cancelled`, Show Log
     /// shows once it has ended, if no other has started.
     cancelled: Option<u64>,
@@ -215,6 +229,8 @@ impl RemoteLink {
             attempt: 0,
             dialing: false,
             cancel: None,
+            live: fe_remote_client::Log::default(),
+            followers: Arc::default(),
             cancelled: None,
             fresh: true,
             #[cfg(unix)]
@@ -272,7 +288,38 @@ impl RemoteLink {
                 return log;
             }
         }
-        self.log.clone()
+        match self.dialing {
+            // The connect's steps, and its lines so far.
+            true => format!("{}{}", self.log, self.live.text()),
+            false => self.log.clone(),
+        }
+    }
+
+    /// Drops the dial in progress without running it, so the connect stays
+    /// pending: a test's dial runs on its thread, where a window waiting on
+    /// the connect can't be left, so the host's reads fail meanwhile.
+    #[cfg(all(test, unix))]
+    pub(crate) fn stall_dial(&mut self) {
+        self._dial = None;
+        // The window's reads fail at once instead of waiting on it.
+        self.pending.failed();
+    }
+
+    /// Wakes the tabs following the log.
+    fn wake(&self) {
+        wake_all(&self.followers);
+    }
+
+    /// A tab following the log: woken with each line and step of a connect
+    /// and at its end, across connects.
+    pub(crate) fn follow(&self) -> async_channel::Receiver<()> {
+        let (wake, woken) = async_channel::bounded(1);
+        (self
+            .followers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))
+        .push(wake);
+        woken
     }
 
     fn note(&mut self, line: impl AsRef<str>) {
@@ -328,7 +375,13 @@ impl RemoteLink {
             .and_then(|settings| settings.settings().remote.dev_server.clone());
         let cancel = fe_remote_client::Cancel::new();
         self.cancel = Some(cancel.clone());
+        self.live = fe_remote_client::Log::default();
+        self.live.watch({
+            let followers = self.followers.clone();
+            move || wake_all(&followers)
+        });
         let dial = Dial {
+            log: self.live.clone(),
             host: self.host.clone(),
             path: self.path.clone(),
             sign_in,
@@ -395,6 +448,7 @@ impl RemoteLink {
         }
         if self.state != state {
             self.note(format!("{state:?}"));
+            self.wake();
             self.state = state;
             cx.notify();
             cx.refresh_windows();
@@ -413,6 +467,7 @@ impl RemoteLink {
                 // Its log, up to the cancel, is the link's last.
                 Err(failed) if self.cancelled == Some(attempt) => {
                     self.log = failed.log;
+                    self.wake();
                     cx.notify();
                 }
                 Err(_) => {}
@@ -421,6 +476,7 @@ impl RemoteLink {
         }
         self.dialing = false;
         self.cancel = None;
+        self.wake();
         match ended {
             Ok(connection) => self.connected(connection, cx),
             Err(failed) => {
@@ -500,6 +556,7 @@ impl RemoteLink {
     /// No connection, and none being made: its windows' calls fail.
     fn disconnected(&mut self, cx: &mut Context<Self>) {
         self.dialing = false;
+        self.wake();
         self.state = PillState::Disconnected;
         self._lost = None;
         self._opens = None;
@@ -1001,14 +1058,18 @@ pub(crate) fn run_action(
             }
         }
         PillAction::ShowLog => {
-            let (host, log) = {
-                let link = link.read(cx);
-                (link.host_label(), link.log())
-            };
+            let (host, log, following) = link.update(cx, |link, _| {
+                // While a connect runs the tab follows it.
+                let following = link.dialing.then(|| link.follow());
+                (link.host_label(), link.log(), following)
+            });
             if let Some(workbench) = workbench.upgrade() {
-                workbench.update(cx, |workbench, cx| {
+                let editor = workbench.update(cx, |workbench, cx| {
                     show_log(workbench, &host, &log, window, cx)
                 });
+                if let Some(woken) = following {
+                    follow_log(link.downgrade(), editor.downgrade(), woken, cx);
+                }
             }
         }
         PillAction::CloseWindow => close_window(window, cx),
@@ -1055,7 +1116,7 @@ fn show_log(
     log: &str,
     window: &mut Window,
     cx: &mut Context<Workbench>,
-) {
+) -> Entity<fe_gpui::EditorView> {
     use gpui::Focusable as _;
     let model = fe_editor::EditorModel::new(fe_buffer::Buffer::from_file_contents(log), None);
     let title = tr!("workbench-remote-log-title", host = host);
@@ -1069,6 +1130,49 @@ fn show_log(
         editor
     });
     window.focus(&editor.focus_handle(cx), cx);
+    editor
+}
+
+/// Wakes the tabs following a link's log, dropping those that have gone.
+fn wake_all(followers: &Mutex<Vec<async_channel::Sender<()>>>) {
+    (followers.lock().unwrap_or_else(PoisonError::into_inner))
+        .retain(|follower| follower.try_send(()).is_ok() || !follower.is_closed());
+}
+
+/// Keeps `editor`, a connection log's tab, at the link's log as `woken`
+/// wakes: with each line of the connect and at its end, until the tab has
+/// gone.
+fn follow_log(
+    link: WeakEntity<RemoteLink>,
+    editor: WeakEntity<fe_gpui::EditorView>,
+    woken: async_channel::Receiver<()>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        while woken.recv().await.is_ok() {
+            let more = cx.update(|cx| {
+                let link = link.upgrade()?;
+                let editor = editor.upgrade()?;
+                let text = link.read(cx).log();
+                editor.update(cx, |editor, _| {
+                    let model = editor.model_mut();
+                    model.sync_display();
+                    let mut buffer = model.buffer_mut();
+                    if buffer.text().to_string() != text {
+                        let end = buffer.len();
+                        buffer.edit([(0..end, text.as_str())], fe_buffer::Origin::User);
+                        buffer.did_save();
+                    }
+                });
+                cx.notify(editor.entity_id());
+                Some(())
+            });
+            if more.is_none() {
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
 /// `answer`, which asks in a window, reporting Needs sign-in to `on_state`
@@ -1147,7 +1251,7 @@ fn ssh_dial(dial: Dial) -> Result<Connection, Failed> {
             answer: Arc::new(|_, _| None),
         }),
     };
-    connector.connect_until(&dial.cancel, move |state| {
+    connector.connect_logged(&dial.cancel, dial.log.clone(), move |state| {
         if let Some(state) = pill_state_of(state) {
             on_state(state);
         }

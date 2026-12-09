@@ -45,7 +45,7 @@ mod update_signature;
 
 pub use bootstrap::{Asset, Probe};
 pub use connect::{
-    Answer, Cancel, ConnectError, Connection, Connector, Failed, SignIn, State, server_build,
+    Answer, Cancel, ConnectError, Connection, Connector, Failed, Log, SignIn, State, server_build,
 };
 pub use fetch::{
     CACHE_DIR, Download, DownloadError, FetchError, Fetching, GRANTED_HOSTS, PUBLIC_KEY, RELEASES,

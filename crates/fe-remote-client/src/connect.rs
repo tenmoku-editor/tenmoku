@@ -324,8 +324,12 @@ impl Connection {
 }
 
 /// ssh's stderr and the bootstrap's transcript, as Show Log shows them.
+///
+/// A handle on one connect's log, shared with its [`Connect`], its
+/// [`Connection`] and, through [`Connector::connect_logged`], whoever made
+/// it: it reads while the connect is still running.
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<LogLines>>);
+pub struct Log(Arc<Mutex<LogLines>>);
 
 #[derive(Default)]
 struct LogLines {
@@ -334,6 +338,8 @@ struct LogLines {
     stderr: VecDeque<String>,
     /// Its last line is written: what comes after isn't kept.
     ended: bool,
+    /// Called, from the writing thread, after each line is kept.
+    watchers: Vec<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl LogLines {
@@ -360,7 +366,30 @@ impl Log {
     }
 
     fn push(&self, line: String, stderr: bool) {
-        self.lock().push(line, stderr);
+        let watchers = {
+            let mut lines = self.lock();
+            if lines.ended {
+                return;
+            }
+            lines.push(line, stderr);
+            lines.watchers.clone()
+        };
+        for watch in watchers {
+            watch();
+        }
+    }
+
+    /// Calls `watch` after each line is written, from the thread writing
+    /// it, so it must not block.
+    pub fn watch(&self, watch: impl Fn() + Send + Sync + 'static) {
+        self.lock().watchers.push(Arc::new(watch));
+    }
+
+    /// Writes `line` as a bootstrap transcript line does, for a connect
+    /// that isn't ssh's: a test's.
+    #[doc(hidden)]
+    pub fn note(&self, line: impl Into<String>) {
+        self.boot(line);
     }
 
     /// A line of the bootstrap's transcript.
@@ -370,12 +399,24 @@ impl Log {
 
     /// Writes its last line, `line`, unless that's written.
     fn end(&self, line: &str) {
-        let mut lines = self.lock();
-        lines.push(line.to_owned(), false);
-        lines.ended = true;
+        let watchers = {
+            let mut lines = self.lock();
+            let was = lines.ended;
+            lines.push(line.to_owned(), false);
+            lines.ended = true;
+            if was {
+                Vec::new()
+            } else {
+                lines.watchers.clone()
+            }
+        };
+        for watch in watchers {
+            watch();
+        }
     }
 
-    fn text(&self) -> String {
+    /// Everything logged so far, a line each.
+    pub fn text(&self) -> String {
         let lines = self.lock();
         let mut text = String::new();
         for line in &lines.all {
@@ -420,6 +461,17 @@ impl Connector {
         cancel: &Cancel,
         on_state: impl Fn(&State) + Send + Sync + 'static,
     ) -> Result<Connection, Failed> {
+        self.connect_logged(cancel, Log::default(), on_state)
+    }
+
+    /// [`Connector::connect_until`], writing the connect's log to `log`,
+    /// which the caller keeps a handle on and can read while this blocks.
+    pub fn connect_logged(
+        &self,
+        cancel: &Cancel,
+        log: Log,
+        on_state: impl Fn(&State) + Send + Sync + 'static,
+    ) -> Result<Connection, Failed> {
         let on_state: States = Arc::new(on_state);
         let declined = Arc::new(AtomicBool::new(false));
         let askpass = {
@@ -443,7 +495,7 @@ impl Connector {
                 },
             )
         };
-        let (log, cut) = (Log::default(), Arc::<Mutex<Option<Cut>>>::default());
+        let cut = Arc::<Mutex<Option<Cut>>>::default();
         // At the cancel: the log ends, and the link is cut.
         let hook = cancel.on_cancel({
             let (log, cut) = (log.clone(), cut.clone());
