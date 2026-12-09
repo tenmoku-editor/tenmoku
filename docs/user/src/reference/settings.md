@@ -539,6 +539,13 @@ Keep each file's undo history on disk when it's saved or closed, so `u` and `<C-
 - Type: boolean
 - Default: `true`
 
+### `editor.rainbow_variables`
+
+Colour each local variable and parameter by a hash of its name, so the same name is the same colour everywhere (JetBrains' semantic highlighting). Off by default.
+
+- Type: boolean
+- Default: `false`
+
 ### `editor.render_whitespace`
 
 Which spaces and tabs show a mark, a dot or an arrow, in the theme's `whitespace` colour, as VS Code's `editor.renderWhitespace`.

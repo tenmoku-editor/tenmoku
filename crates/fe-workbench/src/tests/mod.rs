@@ -270,6 +270,7 @@ pub(crate) mod quick_open;
 mod quick_open_races;
 mod rail_b3;
 mod rail_badge_placement;
+mod rainbow_variables_setting;
 mod reassigned_underline;
 mod reassigned_underline_setting;
 mod references_landing;

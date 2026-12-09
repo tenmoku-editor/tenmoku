@@ -1354,6 +1354,10 @@ pub struct EditorSettings {
     /// fence, an HTML `<style>` or `<script>`, a template's islands) with a
     /// faint ground. Off by default.
     pub shade_embedded: bool,
+    /// Colour each local variable and parameter by a hash of its name, so the
+    /// same name is the same colour everywhere (JetBrains' semantic
+    /// highlighting). Off by default.
+    pub rainbow_variables: bool,
     /// The minimap: the whole file drawn small beside the text, VS Code's
     /// `editor.minimap.*`.
     pub minimap: MinimapSettings,
@@ -1770,6 +1774,7 @@ impl Default for EditorSettings {
             bracket_pair_colors: true,
             underline_reassigned: true,
             shade_embedded: false,
+            rainbow_variables: false,
             minimap: MinimapSettings::default(),
             sticky_scroll: StickyScrollSettings::default(),
             completion: CompletionSettings::default(),

@@ -555,6 +555,7 @@ impl Workbench {
         let (format_on_type, format_on_paste) = (settings.format_on_type, settings.format_on_paste);
         let inline_blame = settings.inline_blame;
         let underline_reassigned = settings.underline_reassigned;
+        let rainbow_variables = settings.rainbow_variables;
         let spelling = crate::spell_squiggles::Spelling::new(&settings);
         let todos = crate::todo_comments::Todos::new(&settings);
         let embedded_shading = crate::embedded_shading::EmbeddedShading::new(&settings);
@@ -893,7 +894,7 @@ impl Workbench {
             tree_opens: HashMap::new(),
             preview_tabs: (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
                 .is_none_or(|global| global.settings().workbench.preview_tabs),
-            rainbow_variables: false,
+            rainbow_variables,
             start_page_on: (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
                 .is_none_or(|global| global.settings().workbench.start_page),
             start_page_shown: false,

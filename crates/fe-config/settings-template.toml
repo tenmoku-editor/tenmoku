@@ -128,6 +128,9 @@
 # Shade code in another language than the text around it with a faint ground.
 # shade_embedded = false
 
+# Colour each local variable and parameter by a hash of its name.
+# rainbow_variables = false
+
 # Which spaces and tabs show a mark, in the theme's whitespace colour: "none",
 # "boundary" (all but a single space between words), "selection" (only those
 # selected), "trailing" (only those after a row's last other character) or

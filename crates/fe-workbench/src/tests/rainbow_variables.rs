@@ -32,7 +32,7 @@ fn draw(cx: &mut VisualTestContext) {
 
 /// Long enough for the language to load, the parse to land and the marks
 /// to be found.
-fn settle(cx: &mut VisualTestContext) {
+pub(crate) fn settle(cx: &mut VisualTestContext) {
     draw(cx);
     for _ in 0..8 {
         cx.executor().advance_clock(REST);
@@ -41,7 +41,7 @@ fn settle(cx: &mut VisualTestContext) {
     }
 }
 
-fn workbench(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext) {
+pub(crate) fn workbench(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext) {
     let launch = Launch {
         root: None,
         file: None,
@@ -51,13 +51,13 @@ fn workbench(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestCont
     (workbench, cx)
 }
 
-fn write(dir: &TempDir, name: &str, text: &str) -> PathBuf {
+pub(crate) fn write(dir: &TempDir, name: &str, text: &str) -> PathBuf {
     let path = dir.path().join(name);
     fs::write(&path, text).unwrap();
     path
 }
 
-fn open(
+pub(crate) fn open(
     workbench: &Entity<Workbench>,
     path: &Path,
     cx: &mut VisualTestContext,
@@ -81,7 +81,7 @@ fn turn_on(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) {
 /// Each `Foreground` decoration in `editor`, or each `SyntaxUnderline` one
 /// if `underlines`, whose highlight name is a rainbow colour: its range, the
 /// text under it and the name, in order.
-fn rainbow(
+pub(crate) fn rainbow(
     editor: &Entity<EditorView>,
     underlines: bool,
     cx: &mut VisualTestContext,
@@ -106,13 +106,13 @@ fn rainbow(
 }
 
 /// The text of each rainbow mark, with its colour's name.
-fn named(found: &[(Range<usize>, String, String)]) -> Vec<(&str, &str)> {
+pub(crate) fn named(found: &[(Range<usize>, String, String)]) -> Vec<(&str, &str)> {
     (found.iter())
         .map(|(_, text, name)| (text.as_str(), name.as_str()))
         .collect()
 }
 
-const TYPESCRIPT: &str = "\
+pub(crate) const TYPESCRIPT: &str = "\
 const LIMIT = 10;
 let count = 0;
 class Box {
@@ -152,7 +152,7 @@ fn typescript_locals_and_parameters_take_their_names_colours(cx: &mut TestAppCon
 
 /// Every local and parameter of [`TYPESCRIPT`], in order, with the colour
 /// its name hashes to.
-fn want_in_order() -> Vec<(&'static str, &'static str)> {
+pub(crate) fn want_in_order() -> Vec<(&'static str, &'static str)> {
     [
         "count", "by", "by", "count", "step", "count", "total", "step", "count", "total",
     ]

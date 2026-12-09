@@ -7,8 +7,8 @@
 //! everything else keep their colours.
 //!
 //! - **Switch.** [`rainbow_variables_enabled`] is the one place that says
-//!   whether any are drawn; off by default, for the
-//!   `editor.rainbow_variables` setting to come.
+//!   whether any are drawn; off by default, and
+//!   following the `editor.rainbow_variables` setting live.
 //! - **Where names come from.** A buffer showing a language server's
 //!   semantic tokens gets its colours with them
 //!   ([`crate::lsp_semantic_tokens`]), from its `variable` and `parameter`
@@ -418,4 +418,4 @@ fn marks(
 
 #[cfg(test)]
 #[path = "tests/rainbow_variables.rs"]
-mod tests;
+pub(crate) mod tests;
