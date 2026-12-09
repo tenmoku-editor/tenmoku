@@ -2815,6 +2815,7 @@ dependencies = [
  "fe-structural",
  "fe-syntax",
  "fe-text",
+ "imara-diff",
  "log",
  "memchr",
  "regex",

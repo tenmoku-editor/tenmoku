@@ -1,6 +1,6 @@
 [package]
 name = "fe-structural"
-description = "Structural (syntax-tree) search patterns, ast-grep style. Must not depend on GPUI."
+description = "Structural (syntax-tree) search and diff. Must not depend on GPUI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,8 @@ fe-project.workspace = true
 fe-syntax.workspace = true
 # BOM-less UTF-16, told from UTF-8 as the editor tells it.
 fe-text.workspace = true
+# The syntax diff's LCS of subtree hashes.
+imara-diff.workspace = true
 log.workspace = true
 # The scan's literal prefilter (already in the lock).
 memchr = "2.8"

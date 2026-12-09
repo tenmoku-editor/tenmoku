@@ -1,9 +1,11 @@
 //! Structural search: ast-grep-style patterns compiled into syntax-tree
 //! patterns for a language, matched against files' trees, and rewritten
-//! with templates, headless; and a project scanned for a pattern.
+//! with templates, headless; and a project scanned for a pattern. Also a
+//! syntax-aware diff of two texts (`diff`).
 
 mod captures;
 mod constraints;
+pub mod diff;
 mod error;
 mod matcher;
 mod multi;
@@ -13,6 +15,7 @@ mod rewrite;
 mod scan;
 
 pub use captures::Captures;
+pub use diff::{Fallback, Limits, SyntaxDiff, syntax_diff};
 pub use error::{PatternError, PatternErrorKind};
 pub use matcher::{Match, MatchOptions, Stopped};
 pub use pattern::{Metavar, Pattern, PatternNode, Wildcard};
