@@ -262,6 +262,8 @@ pub struct ChatView {
     /// The host's chooser, shown while the chat can't send and has no
     /// turns ([`ChatView::set_setup`]).
     pub(crate) setup: Option<ChatSetup>,
+    /// Whether the user asked for the chooser ([`ChatView::ask_setup`]).
+    pub(crate) asked: bool,
     /// The host's guided setup, shown in the chooser's place
     /// ([`ChatView::set_setup_steps`]).
     pub(crate) steps: Option<SetupSteps>,
@@ -274,6 +276,13 @@ pub struct ChatView {
 }
 
 impl EventEmitter<ChatViewEvent> for ChatView {}
+
+/// The context the user took off a view's next message.
+#[derive(Clone, Debug, Default)]
+pub struct ContextChoices {
+    dismissed: HashSet<Discriminant<ContextKind>>,
+    removed: Vec<ContextItem>,
+}
 
 /// One of the user's attachments: ready, or still being read.
 #[derive(Clone, Debug)]
@@ -487,6 +496,7 @@ impl ChatView {
             hosted: false,
             blocked: None,
             setup: None,
+            asked: false,
             steps: None,
             block_step: None,
             copied: None,
@@ -547,7 +557,34 @@ impl ChatView {
     /// Whether the chooser, or the guided setup, shows in place of the
     /// transcript now: nothing sends meanwhile.
     pub fn setup_shown(&self) -> bool {
-        self.setup_wanted() && (!self.hosted || self.setup.is_some() || self.steps.is_some())
+        self.asked
+            || self.setup_wanted() && (!self.hosted || self.setup.is_some() || self.steps.is_some())
+    }
+
+    /// Shows the chooser because the user asked for it: whether or not the
+    /// chat can send, over its turns too, in the guided setup's place, with
+    /// a Close button. Choosing a row, Close or
+    /// [`ChatView::close_setup`] ends it.
+    pub fn ask_setup(&mut self, cx: &mut Context<Self>) {
+        if !self.asked {
+            self.asked = true;
+            self.lock_composer(cx);
+            cx.notify();
+        }
+    }
+
+    /// Ends what [`ChatView::ask_setup`] showed: the chat is as it was.
+    pub fn close_setup(&mut self, cx: &mut Context<Self>) {
+        if self.asked {
+            self.asked = false;
+            self.lock_composer(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether the chooser shows because the user asked for it.
+    pub fn setup_asked(&self) -> bool {
+        self.asked
     }
 
     /// Sets the guided setup (see [`crate::setup_steps`]), shown in the
@@ -573,7 +610,7 @@ impl ChatView {
 
     /// Whether the guided setup shows now.
     pub fn setup_steps_shown(&self) -> bool {
-        self.setup_wanted() && self.steps.is_some()
+        !self.asked && self.setup_wanted() && self.steps.is_some()
     }
 
     /// Sets the step shown under the state in place of the send, while one
@@ -890,6 +927,21 @@ impl ChatView {
             let text = String::new();
             self.removed.push(ContextItem { kind, label, text });
         }
+        cx.notify();
+    }
+
+    /// What the user took off the next message, to give a replacement view
+    /// ([`ChatView::set_context_choices`]).
+    pub fn context_choices(&self) -> ContextChoices {
+        ContextChoices {
+            dismissed: self.dismissed.clone(),
+            removed: self.removed.clone(),
+        }
+    }
+
+    /// Takes off what `choices` (another view's) had taken off.
+    pub fn set_context_choices(&mut self, choices: ContextChoices, cx: &mut Context<Self>) {
+        (self.dismissed, self.removed) = (choices.dismissed, choices.removed);
         cx.notify();
     }
 
@@ -1855,10 +1907,18 @@ impl ChatView {
     }
 }
 
+impl ChatView {
+    /// Asks the host for the key, ending a chooser the user asked for.
+    pub(crate) fn request_key(&mut self, cx: &mut Context<Self>) {
+        self.close_setup(cx);
+        cx.emit(ChatViewEvent::SetKeyRequested);
+    }
+}
+
 /// The Set API Key button, which asks the host for the key: the no-key
 /// state's, and the chooser's API key row's.
 pub(crate) fn set_key_button(cx: &mut Context<ChatView>) -> impl IntoElement + use<> {
-    let set_key = cx.listener(|_, _, _, cx| cx.emit(ChatViewEvent::SetKeyRequested));
+    let set_key = cx.listener(|this, _, _, cx| this.request_key(cx));
     Button::new("chat-set-key", text!("chat-view-action-set-key"))
         .small()
         .primary()
@@ -1903,13 +1963,14 @@ impl Render for ChatView {
         let setup = self.setup_shown();
         let no_key = (!setup && self.provider.is_none() && !self.hosted)
             .then(|| self.render_no_key(&ui, cx));
-        let transcript = if let Some(steps) = self.steps.clone().filter(|_| setup) {
-            self.render_steps(&steps, &ui, cx)
-        } else if setup {
-            self.render_setup(&ui, cx)
-        } else {
-            transcript.into_any_element()
-        };
+        let transcript =
+            if let Some(steps) = self.steps.clone().filter(|_| self.setup_steps_shown()) {
+                self.render_steps(&steps, &ui, cx)
+            } else if setup {
+                self.render_setup(&ui, cx)
+            } else {
+                transcript.into_any_element()
+            };
         let block_step = (self.block_step.clone())
             .filter(|_| self.blocked.is_some())
             .map(|step| self.render_step_link(StepAt::Block, &step, &ui, cx));

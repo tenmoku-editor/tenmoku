@@ -86,6 +86,7 @@ keymap-menu-problems = Problems
 keymap-menu-toggle-dock = Toggle Dock
 keymap-menu-toggle-terminal = Toggle Terminal
 keymap-menu-chat = Chat
+keymap-menu-set-up-ai-chat = Set Up AI Chat…
 keymap-menu-toggle-breadcrumbs = Toggle Breadcrumbs
 keymap-menu-status-bar = Status Bar
 keymap-menu-soft-wrap = Soft Wrap

@@ -315,7 +315,7 @@ fn hosts_extend_and_replace() {
     );
     assert_eq!(ids(&bar, "Tools"), ["tools.run_tests"]);
     assert_eq!(
-        &ids(&bar, "View")[..9],
+        &ids(&bar, "View")[..10],
         [
             "dock.show_project",
             "search.show",
@@ -324,6 +324,7 @@ fn hosts_extend_and_replace() {
             "dock.toggle",
             "terminal.toggle",
             "chat.open",
+            "chat.setup",
             "view.toggle_breadcrumbs",
             "view.toggle_status_bar",
         ]

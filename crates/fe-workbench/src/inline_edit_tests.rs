@@ -48,14 +48,14 @@ fn reply(text: &str) -> Vec<ChatEvent> {
     ]
 }
 
-fn draw(cx: &mut VisualTestContext) {
+pub(crate) fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.run_until_parked();
 }
 
-struct Fixture {
-    workbench: Entity<Workbench>,
+pub(crate) struct Fixture {
+    pub(crate) workbench: Entity<Workbench>,
     editor: Entity<EditorView>,
     provider: Arc<ScriptedProvider>,
     _dir: tempfile::TempDir,
@@ -63,7 +63,7 @@ struct Fixture {
 
 /// `main.go` open with `SELECTION` selected and focused, over a provider
 /// giving `replies`, with a key if `key`.
-fn setup(
+pub(crate) fn setup(
     cx: &mut TestAppContext,
     replies: Vec<Vec<ChatEvent>>,
     key: bool,
@@ -140,12 +140,12 @@ fn run(id: &str, contexts: &[&str], cx: &mut VisualTestContext) {
     cx.update(|window, cx| window.dispatch_action(Box::new(run), cx));
 }
 
-fn open_input(cx: &mut VisualTestContext) {
+pub(crate) fn open_input(cx: &mut VisualTestContext) {
     run("ai.inline_edit", &["workbench", "editor"], cx);
     draw(cx);
 }
 
-fn submit(cx: &mut VisualTestContext) {
+pub(crate) fn submit(cx: &mut VisualTestContext) {
     run(
         "inline_edit.submit",
         &["workbench", "editor", "inline_edit", "text_input"],
@@ -161,7 +161,7 @@ fn escape(cx: &mut VisualTestContext) {
     );
 }
 
-fn input_of(f: &Fixture, cx: &mut VisualTestContext) -> Option<Entity<InlineEdit>> {
+pub(crate) fn input_of(f: &Fixture, cx: &mut VisualTestContext) -> Option<Entity<InlineEdit>> {
     let id = f.editor.entity_id();
     cx.update(|_, cx| {
         cx.try_global::<InlineEdits>()
@@ -169,7 +169,7 @@ fn input_of(f: &Fixture, cx: &mut VisualTestContext) -> Option<Entity<InlineEdit
     })
 }
 
-fn type_text(open: &Entity<InlineEdit>, text: &str, cx: &mut VisualTestContext) {
+pub(crate) fn type_text(open: &Entity<InlineEdit>, text: &str, cx: &mut VisualTestContext) {
     let input = open.read_with(cx, |open, _| open.input().clone());
     input.update(cx, |input, cx| input.set_text(text, cx));
 }
@@ -300,7 +300,7 @@ fn no_key_toasts(cx: &mut TestAppContext) {
     type_text(&open, "make it ten", cx);
     submit(cx);
     draw(cx);
-    assert_eq!(toasts(&f, cx), ["Set an API key in the chat"]);
+    assert_eq!(toasts(&f, cx), ["Inline edit needs an Anthropic API key"]);
     assert!(input_of(&f, cx).is_some());
     assert!(f.provider.requests().is_empty());
 }

@@ -32,6 +32,7 @@ command-chat-new = New Chat
 command-chat-open = Chat: Open
 command-chat-review_latest_changes = Review Latest Chat Changes
 command-chat-set_api_key = Chat: Set API Key…
+command-chat-setup = Chat: Set Up AI Chat…
 
 command-commit_diff-collapse_all = Commit Diff: Collapse All
 command-commit_diff-expand_all = Commit Diff: Expand All

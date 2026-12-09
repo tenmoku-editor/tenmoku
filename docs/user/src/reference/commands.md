@@ -69,6 +69,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `chat.review_latest_changes` | Review Latest Chat Changes | — | — |
 | `chat.send` | Send Message | <kbd>↩</kbd> | <kbd>Enter</kbd> |
 | `chat.set_api_key` | Chat: Set API Key… | — | — |
+| `chat.setup` | Chat: Set Up AI Chat… | — | — |
 | `chat.stop` | Stop Reply | <kbd>⎋</kbd> | <kbd>Esc</kbd> |
 
 ## `command_palette`

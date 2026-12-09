@@ -21,9 +21,9 @@ use gpui::{
     SharedString, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use kiln_l10n::{text, tr, verbatim};
-use kiln_ui::{Button, EmptyState, Icon, UiTheme, h_flex, v_flex};
+use kiln_ui::{Button, EmptyState, Icon, ScrollArea, UiTheme, h_flex, v_flex};
 
-use crate::{ChatView, ChatViewEvent, view::set_key_button};
+use crate::{ChatView, view::set_key_button};
 
 /// The chooser's debug selector, which tests (and the no-key state's
 /// earlier tests) find it by.
@@ -117,10 +117,14 @@ impl ChatView {
         let Some(row) = self.setup.as_ref().and_then(|setup| setup.rows.get(index)) else {
             return;
         };
-        match row.live_action() {
-            SetupAction::Choose => cx.emit(SetupEvent::Chosen(row.id.clone())),
-            SetupAction::SetKey => cx.emit(ChatViewEvent::SetKeyRequested),
-            SetupAction::Retry => cx.emit(SetupEvent::Retry(row.id.clone())),
+        let (action, id) = (row.live_action(), row.id.clone());
+        match action {
+            SetupAction::Choose => {
+                self.close_setup(cx);
+                cx.emit(SetupEvent::Chosen(id));
+            }
+            SetupAction::SetKey => self.request_key(cx),
+            SetupAction::Retry => cx.emit(SetupEvent::Retry(id)),
             SetupAction::None => {}
         }
     }
@@ -163,7 +167,27 @@ impl ChatView {
                 .on_click(open),
             );
         }
-        frame.into_any_element()
+        if self.asked {
+            let close = cx.listener(|this, _, _, cx| this.close_setup(cx));
+            frame = frame.action(
+                Button::new(
+                    verbatim!("chat-setup-close"),
+                    text!("chat-view-setup-close"),
+                )
+                .small()
+                .ghost()
+                .debug_selector(|| verbatim!("chat-setup-close").into())
+                .on_click(close),
+            );
+        }
+        // A narrow, short panel wraps the rows taller than it: scrolled as
+        // one, still centred where they fit.
+        ScrollArea::new(verbatim!("chat-setup-scroll"))
+            .debug_selector(|| verbatim!("chat-setup-scroll").into())
+            .flex_1()
+            .min_h_0()
+            .child(v_flex().flex_none().min_h_full().py_2().child(frame))
+            .into_any_element()
     }
 }
 

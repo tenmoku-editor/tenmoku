@@ -222,6 +222,7 @@ View
     dock.toggle = Toggle Dock
     terminal.toggle = Toggle Terminal
     chat.open = Chat
+    chat.setup = Set Up AI Chat…
     view.toggle_breadcrumbs = Toggle Breadcrumbs
     view.toggle_status_bar = Status Bar
     editor.toggle_soft_wrap = Soft Wrap
@@ -346,6 +347,7 @@ View
     dock.toggle = Toggle Dock
     terminal.toggle = Toggle Terminal
     chat.open = Chat
+    chat.setup = Set Up AI Chat…
     view.toggle_breadcrumbs = Toggle Breadcrumbs
     view.toggle_status_bar = Status Bar
     editor.toggle_soft_wrap = Soft Wrap

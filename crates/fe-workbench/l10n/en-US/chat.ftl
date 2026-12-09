@@ -154,7 +154,8 @@ workbench-chat-changes-count-stale = { $count } stale
 ## The inline edit input (inline_edit.rs)
 
 workbench-chat-inline-placeholder = Edit selected code, or describe code to insert
-workbench-chat-inline-no-key = Set an API key in the chat
+workbench-chat-inline-no-key = Inline edit needs an Anthropic API key
+workbench-chat-inline-set-key = Set API Key…
 workbench-chat-inline-read-only = This editor is read-only
 workbench-chat-inline-generating = Generating…  Cancel (Esc)
 workbench-chat-inline-deleted-nothing = The selection was deleted: nothing edited
@@ -165,7 +166,8 @@ workbench-chat-inline-no-change = The reply changes nothing
 
 ## Asking the agent from elsewhere (agent_actions.rs)
 
-workbench-chat-ask-no-key = The draft is in the chat: set an API key to send it.
+workbench-chat-ask-no-key = The draft is in the chat: set up AI chat to send it.
+workbench-chat-ask-set-up = Set Up AI Chat…
 workbench-chat-ask-untrusted = The draft is in the chat: this folder isn't trusted, so it isn't sent.
 
 ## The tool loop (chat_tool_loop.rs)

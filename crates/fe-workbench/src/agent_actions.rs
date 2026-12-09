@@ -3,11 +3,13 @@
 //! only if the chat can. A button elsewhere (Problems, Runs, Terminal) builds
 //! an [`AgentAsk`], with [`text_item`] and [`rows_item`] for its items.
 
-use std::path::Path;
+use std::{cell::Cell, path::Path, rc::Rc};
 
 use fe_chat::{ChatKind, ContextItem, ContextKind, Rows};
-use gpui::{Context, Focusable as _, Window};
-use kiln_l10n::tr;
+use fe_chat_view::ChatView;
+use fe_command::CommandId;
+use gpui::{Context, Entity, Focusable as _, Window};
+use kiln_l10n::{tr, verbatim};
 
 use super::{
     ChatPanel,
@@ -113,7 +115,10 @@ impl ChatPanel {
         if self.current.is_none() {
             toast::show(
                 cx,
-                Toast::info(tr!("workbench-chat-ask-no-key").to_string()),
+                Toast::info(tr!("workbench-chat-ask-no-key").to_string()).action(
+                    tr!("workbench-chat-ask-set-up").to_string(),
+                    CommandId::parse(verbatim!("chat.setup")).expect("a valid command ID"),
+                ),
             );
         } else if !trusted {
             toast::show(
@@ -140,6 +145,9 @@ impl Workbench {
         let Some(panel) = self.dock().read(cx).chat().cloned() else {
             return;
         };
+        // A chooser asked for would hide the draft and refuse the send.
+        let view = panel.read(cx).view.clone();
+        view.update(cx, |view, cx| view.close_setup(cx));
         let root = self.root().map(Path::to_owned);
         let trusted = root.is_none() || self.root_trusted();
         panel.update(cx, |panel, cx| {
@@ -191,8 +199,30 @@ impl Workbench {
 }
 
 /// The chat chooser's reach into the panel (`chat_onboarding`, T839): the
-/// header's Agent choice, read and made as its button makes it.
+/// header's Agent choice, read and made as its button makes it, and the
+/// chat brought into sight for `chat.setup` (T841).
 impl ChatPanel {
+    /// Closes History and the file picker, which stand in the chat's place,
+    /// and focuses the chat.
+    pub(crate) fn reveal_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history.is_some() || self.picker {
+            (self.history, self.listing, self.picker) = (None, None, false);
+            let focus = self.focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+        }
+    }
+
+    /// The shown chat's view.
+    pub(crate) fn shown_view(&self) -> Entity<ChatView> {
+        self.view.clone()
+    }
+
+    /// Whether the folder's newest chat may yet replace the shown one.
+    pub(crate) fn may_restore(&self) -> bool {
+        !self.restored || self.restoring.is_some()
+    }
+
     /// The shown chat's agent.
     pub(crate) fn agent_kind(&self) -> ChatKind {
         self.shown_kind()
@@ -207,9 +237,63 @@ impl ChatPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.shown_kind() != kind {
-            self.toggle_agent(window, cx);
+        let view = self.view.clone();
+        if view.read(cx).reading() {
+            // A file still being read lands in this view and nowhere else:
+            // the switch waits for it, or for the read to be dropped.
+            let done = Rc::new(Cell::new(false));
+            cx.observe_in(&view, window, move |panel, view, window, cx| {
+                if done.get() || view.read(cx).reading() {
+                    return;
+                }
+                done.set(true);
+                if panel.view == view {
+                    panel.switch_agent(kind, window, cx);
+                }
+            })
+            .detach();
+            return;
         }
+        self.switch_agent(kind, window, cx);
+    }
+
+    /// The switch itself: it makes a new view, and the draft, what was
+    /// attached and what the user took off go to it (the Ask agent toast's
+    /// flow).
+    fn switch_agent(&mut self, kind: ChatKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown_kind() == kind {
+            return;
+        }
+        let (draft, attached, choices) = self.view.read_with(cx, |view, cx| {
+            (
+                view.composer_text(cx),
+                view.attachments(),
+                view.context_choices(),
+            )
+        });
+        let before = self.views_made;
+        self.toggle_agent(window, cx);
+        if self.views_made == before {
+            return;
+        }
+        self.view.update(cx, |view, cx| {
+            for item in attached {
+                view.attach(item, cx);
+            }
+            view.set_context_choices(choices, cx);
+            view.set_composer_text(&draft, cx);
+        });
+    }
+
+    /// The epoch of the Claude Agent chat whose session is still loading.
+    pub(crate) fn resuming_epoch(&self) -> Option<u64> {
+        let agent = self.agent.as_ref()?;
+        agent.resuming.is_some().then_some(agent.epoch)
+    }
+
+    /// The epoch of the shown Claude Agent chat.
+    pub(crate) fn agent_epoch(&self) -> Option<u64> {
+        self.agent.as_ref().map(|agent| agent.epoch)
     }
 }
 

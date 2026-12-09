@@ -30,6 +30,7 @@ use fe_buffer::{Anchor, BufferId};
 use fe_chat::{
     ChatProvider, ChatSettings, InlineEditInput, InlineEditUpdate, run_inline_edit, to_proposal,
 };
+use fe_command::CommandId;
 use fe_gpui::{EditorView, commands::RunCommand};
 use fe_ui::{TextInput, ui_theme};
 use futures::StreamExt as _;
@@ -39,7 +40,7 @@ use gpui::{
     Task, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use kiln::platform::command_actions::typed_command;
-use kiln_l10n::{text, tr};
+use kiln_l10n::{text, tr, verbatim};
 
 use crate::{
     Workbench, chat_panel,
@@ -153,7 +154,10 @@ impl Workbench {
         let Some((provider, settings)) = chat_panel::provider(self, cx) else {
             return toast::show(
                 cx,
-                Toast::info(tr!("workbench-chat-inline-no-key").to_string()),
+                Toast::info(tr!("workbench-chat-inline-no-key").to_string()).action(
+                    tr!("workbench-chat-inline-set-key").to_string(),
+                    CommandId::parse(verbatim!("chat.set_api_key")).expect("a valid command ID"),
+                ),
             );
         };
         let root = self.root().map(std::path::Path::to_owned);
@@ -533,4 +537,4 @@ impl Render for InlineEdit {
 
 #[cfg(test)]
 #[path = "inline_edit_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -37,6 +37,7 @@ mod build_timeline_view;
 mod chat_onboarding;
 mod chat_panel;
 mod chat_setup;
+mod chat_setup_command;
 mod chat_tool_loop;
 mod closed_editors;
 mod closing_brace_hints;
@@ -352,6 +353,7 @@ pub fn init(cx: &mut App) {
     // The AI chat's view's commands, and `chat.open` from anywhere.
     fe_chat_view::init(cx);
     chat_panel::init(cx);
+    chat_setup_command::init(cx);
     // The chooser in chats that can't send yet.
     chat_onboarding::init(cx);
     // Each window's claim on its root's lanes, and their record.

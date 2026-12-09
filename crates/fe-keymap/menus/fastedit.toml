@@ -386,6 +386,10 @@ title_key = "keymap-menu-chat"
 command = "chat.open"
 
 [[menus.items]]
+title_key = "keymap-menu-set-up-ai-chat"
+command = "chat.setup"
+
+[[menus.items]]
 title_key = "keymap-menu-toggle-breadcrumbs"
 command = "view.toggle_breadcrumbs"
 

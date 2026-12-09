@@ -772,6 +772,60 @@ fn a_saved_agent_chat_reopens_at_once_then_resumes_with_session_load(cx: &mut Te
     assert_eq!(text(cx), ["Hello, as replayed.", "Still here."]);
 }
 
+/// T841 review F2: a chooser asked for while a saved Claude Agent chat's
+/// session loads is in the view that replaces the transcript once it has.
+#[gpui::test]
+fn a_chooser_asked_while_a_chat_resumes_stays_when_it_has(cx: &mut TestAppContext) {
+    let dirs = dirs();
+    let gate = dirs.fake.path().join("loaded");
+    let script = json!({
+        "replay": [
+            { "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": "Hi" } },
+            { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Replayed." } },
+        ],
+        "load_gate": gate,
+        "turns": [{ "updates": ["Hello."] }],
+    });
+    let (launcher, record) = fake_launcher(dirs.fake.path(), script);
+    let (_, panel, cx) = open_chat(&dirs, launcher, true, cx);
+    click("chat-agent-choice", cx);
+    send(&panel, "Hi", cx);
+    until(cx, |cx| finished(&panel, 1, cx));
+    until(cx, |_| !saved_agent_chats(dirs.state.path()).is_empty());
+    let id = panel.read_with(cx, |panel, _| panel.agent_chat()).unwrap();
+    click("chat-new", cx);
+    cx.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.open_chat_from_history(id, window, cx))
+    });
+    until(cx, |_| recorded(&record, "session/load").len() == 1);
+    assert!(blocked(&panel, cx).is_some(), "still resuming");
+
+    // Set Up AI Chat… while it loads.
+    let stack = ContextStack::new().with(ContextFrame::new(crate::KEY_CONTEXT));
+    let run = RunCommand(Invocation::of("chat.setup").unwrap().context(stack));
+    cx.update(|window, cx| window.dispatch_action(Box::new(run), cx));
+    draw(cx);
+    let asked =
+        |cx: &mut VisualTestContext| view(&panel, cx).read_with(cx, |view, _| view.setup_asked());
+    assert!(asked(cx));
+    let loading = view(&panel, cx);
+
+    // The replay replaces the view, and the chooser goes with it.
+    std::fs::write(&gate, "").unwrap();
+    until(cx, |cx| blocked(&panel, cx).is_none());
+    assert_ne!(view(&panel, cx), loading, "the transcript's own view");
+    assert!(asked(cx));
+    assert_eq!(
+        view(&panel, cx).read_with(cx, |view, _| view.conversation().turns.len()),
+        1
+    );
+
+    // Closing it goes back to the chat.
+    view(&panel, cx).update(cx, |view, cx| view.close_setup(cx));
+    draw(cx);
+    assert!(!asked(cx));
+}
+
 #[gpui::test]
 fn a_saved_agent_chat_whose_lane_is_gone_stays_read_only(cx: &mut TestAppContext) {
     let dirs = dirs();

@@ -29,6 +29,9 @@
 //! failed or Claude Agent stopped being offered, and while a check runs,
 //! whatever an earlier one found: an empty one's composer stays closed
 //! until the check for things as they are now says it works.
+//!
+//! `chat.setup` asks for the chooser ([`ChatOnboarding::ask`], T841):
+//! any view then shows it, until a row is chosen or it's closed.
 
 use std::{collections::HashMap, ffi::OsString, path::PathBuf, rc::Rc};
 
@@ -143,6 +146,8 @@ struct Followed {
     /// Whether it wanted the chooser when last looked at: its chooser
     /// opens when this turns true.
     wanted: bool,
+    /// Whether its chooser was asked for when last looked at.
+    asked: bool,
 }
 
 /// A window's chooser: its chat views, the preflight's answer, and what
@@ -160,6 +165,13 @@ pub(crate) struct ChatOnboarding {
     task: Option<Task<()>>,
     /// Where the folder stood when last looked at.
     place: Option<Place>,
+    /// Whether a chooser asked for goes on to the chat the panel is still
+    /// restoring.
+    carry: bool,
+    /// The epoch of the Claude Agent chat that was resuming when the
+    /// chooser was asked for: its transcript replaces the view once the
+    /// session loads, and the chooser goes with it.
+    resume: Option<u64>,
     /// The Chat panel's changes (its key), once it exists.
     panel: Option<(EntityId, Subscription)>,
     _subscriptions: Vec<Subscription>,
@@ -222,6 +234,8 @@ impl ChatOnboarding {
             checks: 0,
             task: None,
             place: None,
+            carry: false,
+            resume: None,
             panel: None,
             _subscriptions: subscriptions,
         }
@@ -236,15 +250,82 @@ impl ChatOnboarding {
             cx.subscribe_in(&view, window, |this, _, event: &StepEvent, window, cx| {
                 this.step_event(event, window, cx)
             }),
-            cx.observe(&view, |_, view, cx| chat_setup::show_block_step(&view, cx)),
+            cx.observe(&view, |this, view, cx| {
+                this.view_changed(&view, cx);
+                chat_setup::show_block_step(&view, cx);
+            }),
         ];
         self.views.push(Followed {
             view: view.downgrade(),
             _events: events,
             _steps: steps,
             wanted: false,
+            asked: false,
         });
+        // The restored chat, replacing the one the chooser was asked in.
+        if self.carry && !view.read(cx).conversation().turns.is_empty() {
+            self.carry = false;
+            view.update(cx, |view, cx| view.ask_setup(cx));
+        }
+        // The resumed chat's transcript, replacing the one shown while its
+        // session loaded.
+        if let Some(epoch) = self.resume
+            && let Some(panel) = self.panel(cx)
+        {
+            let (shown, now, resuming) = panel.read_with(cx, |panel, _| {
+                (
+                    panel.shown_view(),
+                    panel.agent_epoch(),
+                    panel.resuming_epoch(),
+                )
+            });
+            if now != Some(epoch) {
+                self.resume = None;
+            } else if resuming.is_none() && shown.entity_id() == view.entity_id() {
+                self.resume = None;
+                view.update(cx, |view, cx| view.ask_setup(cx));
+            }
+        }
         self.refresh(cx);
+    }
+
+    /// Shows the chooser in `view` whether or not it can send, checking
+    /// Claude Agent afresh; `restoring` if the panel may yet replace the
+    /// view with the folder's last chat, and `resuming` the epoch of the
+    /// Claude Agent chat still loading its session, whose transcript will.
+    pub(crate) fn ask(
+        &mut self,
+        view: &Entity<ChatView>,
+        restoring: bool,
+        resuming: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        // A chat resuming is one History opened: no restore replaces it.
+        self.carry = restoring && resuming.is_none();
+        self.resume = resuming;
+        for followed in &mut self.views {
+            if followed.view.entity_id() == view.entity_id() {
+                // As an opening: the preflight runs again.
+                followed.wanted = false;
+            }
+        }
+        view.update(cx, |view, cx| view.ask_setup(cx));
+        self.refresh(cx);
+    }
+
+    /// A chooser asked for was closed, or a row chosen: the view's chooser
+    /// goes back to what its own state calls for.
+    fn view_changed(&mut self, view: &Entity<ChatView>, cx: &mut Context<Self>) {
+        let closed = !view.read(cx).setup_asked()
+            && self
+                .views
+                .iter()
+                .any(|followed| followed.asked && followed.view.entity_id() == view.entity_id());
+        if closed {
+            self.carry = false;
+            self.resume = None;
+            self.refresh(cx);
+        }
     }
 
     /// The window's Chat panel, followed from the first time it's seen.
@@ -292,7 +373,8 @@ impl ChatOnboarding {
             let Some(view) = followed.view.upgrade() else {
                 continue;
             };
-            let wants = view.read(cx).setup_wanted();
+            followed.asked = view.read(cx).setup_asked();
+            let wants = followed.asked || view.read(cx).setup_wanted();
             opened |= wants && !followed.wanted;
             wanted |= wants;
             followed.wanted = wants;
@@ -323,7 +405,8 @@ impl ChatOnboarding {
             .and_then(|found| chat_setup::steps(found, self.task.is_some()));
         for view in views {
             let hosted = view.read(cx).is_hosted();
-            let setup = (!hosted || agent_cant).then(|| setup.clone());
+            let asked = view.read(cx).setup_asked();
+            let setup = (asked || !hosted || agent_cant).then(|| setup.clone());
             let steps = steps.clone().filter(|_| hosted);
             view.update(cx, |view, cx| {
                 view.set_setup(setup, cx);

@@ -153,6 +153,8 @@ chat-view-setup-choose = Use
 chat-view-setup-retry = Check Again
 # The link under the rows to the agent settings.
 chat-view-setup-settings = Open agent settings
+# Closes the chooser the user asked for.
+chat-view-setup-close = Close
 
 ## A host's guided setup: its steps, and these.
 
