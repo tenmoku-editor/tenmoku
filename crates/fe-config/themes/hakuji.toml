@@ -330,12 +330,12 @@ ansi_15 = "#5f6670"  # ink, one step lighter
 "punctuation.special" = "#7b36a8"
 "string" = "#2f6f1f"
 "string.placeholder" = "#a32f6b"
-"string.special" = "#0d6e66"
+"string.special" = "#2457c5"
 "string.special.key" = "#2457c5"
 "tag" = "#0d6e66"
 "type" = "#0d6e66"
 "type.parameter" = "#0d6e66"
-"variable.builtin" = "#7b36a8"
+"variable.builtin" = "#1f2328"
 "variable.parameter" = "#1f2328"
 
 # Font styles for captures (docs/design/design-system.md#syntax): comments

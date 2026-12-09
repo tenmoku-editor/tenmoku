@@ -1,7 +1,9 @@
 ; From tree-sitter-ssh-config at 0c35b243392268f48fd096607da192d76c843398,
 ; https://github.com/tree-sitter-grammars/tree-sitter-ssh-config, path
 ; queries/highlights.scm, license MIT (LICENSE). Changes: the wildcards "*"
-; and "?" are @string.special rather than @character.special.
+; and "?" are @string.special rather than @character.special; "Host" and
+; "Match" are @keyword, as the other directives are, rather than @module,
+; which wore the colour of the host patterns after them (T2118).
 ; Order kept: the later pattern wins here, as in upstream's nvim-style query.
 
 ; Literals
@@ -70,7 +72,7 @@
 
 ; Keywords
 
-[ "Host" "Match" ] @module
+[ "Host" "Match" ] @keyword
 
 (parameter keyword: _ @keyword)
 

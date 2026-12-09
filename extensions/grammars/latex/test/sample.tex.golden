@@ -94,7 +94,7 @@
 24:1-8 module "\\author"
 24:8-9 punctuation.bracket "{"
 24:9-18 markup.heading "A. Author"
-24:19-23 function "\\and"
+24:19-23 punctuation.delimiter "\\and"
 24:24-33 markup.heading "B. Writer"
 24:33-34 punctuation.bracket "}"
 26:1-7 module "\\begin"

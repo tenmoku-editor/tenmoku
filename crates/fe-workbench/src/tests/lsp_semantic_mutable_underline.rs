@@ -6,6 +6,19 @@ use super::*;
 
 const LINE: &str = "fn f(&mut self) -> Self {}";
 
+/// The bundled dark palette with `self` (`variable.builtin`) in a colour of
+/// its own. Yohen draws it in ink, the foreground (T2118), and these tests
+/// tell the underline's colour from the foreground's by it.
+fn self_apart() -> fe_config::EditorPalette {
+    let mut palette = fe_config::EditorPalette::fastedit_dark().clone();
+    let builtin = (palette.syntax.iter_mut())
+        .find(|(name, _)| name == "variable.builtin")
+        .expect("Yohen lists variable.builtin");
+    builtin.1 = "#e06c75".parse().unwrap();
+    assert_ne!(builtin.1, palette.editor.foreground);
+    palette
+}
+
 fn script() -> (Script, u32, u32, u32) {
     let mut script = super::script();
     let init = match &mut script.initialize {
@@ -56,6 +69,7 @@ fn a_mutable_self_is_underlined_in_its_texts_colour(cx: &mut TestAppContext) {
         .read_with(&s.cx, |w, cx| w.active_editor(cx).cloned())
         .expect("main.rs is shown");
     s.cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+    editor.update(&mut s.cx, |view, cx| view.set_colors(&self_apart(), cx));
     s.draw();
     s.until("the first ask", |s| {
         s.clock.advance(Duration::from_millis(20));
@@ -265,7 +279,8 @@ mod scene {
             DecorationKind::SyntaxUnderline("".into()),
             Tint::Muted,
         )])));
-        let theme = cx.update(|cx| EditorTheme::default_dark(cx));
+        let theme = cx
+            .update(|cx| EditorTheme::from_palette(&super::self_apart(), &Default::default(), cx));
         let foreground = theme.foreground;
         let window = cx
             .open_window(size(px(480.), px(160.)), |_, cx| {

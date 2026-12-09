@@ -53,7 +53,17 @@ fn underline(range: Range<usize>, name: &str) -> Decoration {
 fn check(name: &str, cx: &mut TestAppContext) {
     cx.update(init);
     let palette = match name {
-        "tenmoku-dark" => EditorPalette::fastedit_dark().clone(),
+        // Yohen, the bundled dark palette, draws `self` in ink, the
+        // foreground (T2118): give it a colour of its own, so the underline
+        // can be told to take the text's colour.
+        "tenmoku-dark" => {
+            let mut palette = EditorPalette::fastedit_dark().clone();
+            let builtin = (palette.syntax.iter_mut())
+                .find(|(name, _)| name == "variable.builtin")
+                .expect("Yohen lists variable.builtin");
+            builtin.1 = "#e06c75".parse().unwrap();
+            palette
+        }
         other => {
             let data = ThemeData::from_file(&find(other).expect("bundled").file());
             EditorPalette::for_theme(&data).0

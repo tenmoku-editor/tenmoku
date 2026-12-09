@@ -80,15 +80,27 @@ for everyone.
 | Number, constant | `#f0a3c2` | `#a32f6b` | Peach bloom | |
 | Macro, attribute | `#8db1f2` | `#2457c5` | Lapis | |
 | Property | `#8db1f2` | `#2457c5` | Lapis | |
-| Key | `#8db1f2` | `#2457c5` | Lapis | |
-| Variable | `#ede4d6` | `#1f2328` | ink | |
+| Key | `#8db1f2` | `#2457c5` | Lapis | Data-file keys; symbols and atoms (`string.special`) |
+| Variable | `#ede4d6` | `#1f2328` | ink | Builtins too (`self`, `this`, `window`) |
 | Punctuation | `#a89a8c` | `#596069` | Iron | |
+| Operator | `#a89a8c` | `#596069` | Iron | |
 | Comment | `#9e9b97` | `#69727c` | Wood ash | Italic |
 
 A name that labels a value is Property: member access, field declarations,
 named arguments and the keys written in object, struct and table literals.
 Key (`string.special.key`) is only for the keys of data files. In Yohen and
 Hakuji both are Lapis.
+
+Neighbouring tokens of different roles don't share a colour, in any language:
+`crates/fe-config/tests/grammar_colour_distinction.rs` checks every grammar's
+golden in Yohen and Hakuji, with the pairs the design means to share listed and
+explained there. So a builtin variable (`self`, `this`) is ink, not the keyword
+colour it would merge with in `return self`, and a symbol or atom (`:ok`,
+Elixir's `name:`) is Lapis like a key, not Seiji beside a type or tag.
+Escapes and format placeholders (`\n`, `%d`) are Peach bloom, constants
+inside a string. Two pairs touch in one glaze on purpose: operators and
+punctuation are both Iron, the code's quiet scaffolding, and template
+delimiters (`{{`, `${`) wear the keyword glaze, as the keywords inside them do.
 
 Brackets pair by depth in function, keyword and type colours. Mutable bindings
 get a quiet solid underline in their own colour; warnings and errors use wavy

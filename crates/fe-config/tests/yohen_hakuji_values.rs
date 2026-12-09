@@ -62,9 +62,16 @@ const ROLES: &[(&str, &[&str])] = &[
         &["syntax.function.macro", "syntax.attribute"],
     ),
     ("Property", &["syntax.property"]),
-    ("Key", &["syntax.string.special.key"]),
-    ("Variable", &["editor.foreground"]),
+    (
+        "Key",
+        &["syntax.string.special.key", "syntax.string.special"],
+    ),
+    (
+        "Variable",
+        &["editor.foreground", "syntax.variable.builtin"],
+    ),
     ("Punctuation", &["syntax.punctuation"]),
+    ("Operator", &["syntax.operator"]),
     ("Comment", &["syntax.comment"]),
     // Surfaces.
     ("Chrome", &["surface.chrome"]),
@@ -154,7 +161,7 @@ fn every_design_role_has_the_design_value() {
     named.sort_unstable();
     mapped.sort_unstable();
     assert_eq!(named, mapped, "every role of the design, and no other");
-    assert_eq!(design.len(), 7 + 12 + 10 + 3);
+    assert_eq!(design.len(), 7 + 13 + 10 + 3);
 
     for (id, column) in [("yohen", 1), ("hakuji", 2)] {
         let bundled = themes::find(id).unwrap();

@@ -10,7 +10,8 @@
 ;; `#match?` (with `%%` as `%`). `@spell`, `@nospell`, `@none` and the captures no editor colour uses
 ;; (`@markup.math`, `@markup.italic`, `@markup.strong`) are dropped. Environment
 ;; names are `@type`, not `@label`. Added at the end: escaped characters and
-;; numbers.
+;; numbers. An author list's `\and` is `@punctuation.delimiter`, not a command's
+;; `@function`, which wore the colour of the author names around it (T2118).
 
 ; General syntax
 (command_name) @function
@@ -158,6 +159,9 @@
   command: _ @module
   authors: (curly_group_author_list
     (author)+ @markup.heading.1))
+
+(curly_group_author_list
+  (command_name) @punctuation.delimiter)
 
 (chapter
   command: _ @module
