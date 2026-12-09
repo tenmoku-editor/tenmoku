@@ -138,6 +138,7 @@ mod coloured_icon_surfaces;
 mod commit_diff_b3;
 mod completion_as_you_type;
 mod completion_words;
+mod csv_records;
 mod debug_attach;
 mod debug_breakpoints;
 mod debug_commands;

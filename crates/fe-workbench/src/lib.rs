@@ -44,6 +44,7 @@ mod color_literals;
 mod config_problems;
 pub mod coverage;
 mod crash_notice;
+pub mod csv_records;
 pub mod debug_breakpoints;
 mod debug_consent;
 pub mod debug_gutter;
@@ -176,6 +177,8 @@ mod test_run_view;
 pub mod test_runnables;
 pub mod test_runner;
 #[cfg(any(test, feature = "test-support"))]
+// Its `pub` is for hosts, which only the feature exports it to.
+#[cfg_attr(not(feature = "test-support"), allow(unreachable_pub))]
 mod test_support_window;
 mod theme_picker;
 mod title_bar;
