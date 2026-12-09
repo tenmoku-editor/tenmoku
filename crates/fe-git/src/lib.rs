@@ -9,6 +9,9 @@
 //! a branch's or every branch's commits with parents and ref names ([`Repo::log`]) and the
 //! files a commit changed ([`Repo::commit_files`]) with their line counts ([`Repo::commit_stats`]), with [`graph`] laying out their lanes;
 //! and the files it tracks or would add ([`Repo::listed_files`]).
+//! A pull request is fetched into private refs without checking it out
+//! ([`Repo::fetch_pull_request`]), and read from its [`Repo::merge_base`] with
+//! [`Repo::range_files`] and [`Repo::range_stats`].
 //! An agent lane's linked worktree is added, listed and removed here
 //! ([`Repo::add_worktree_detached`], [`Repo::worktrees`], [`Repo::remove_worktree`]),
 //! and its whole state frozen as a commit on a private ref through a temporary
@@ -51,7 +54,7 @@ pub use index::SplitStatus;
 pub use log::FileCommit;
 pub use refs::Upstream;
 pub use refs::{Branch, Head, Tag};
-pub use remote::{PullMode, RemoteError};
+pub use remote::{PullMode, PullRefs, RemoteError};
 pub use stash::{StashEntry, StashError};
 pub use worktree::{EntryMode, RefNamespace, Revision, TreeEntry, Worktree};
 

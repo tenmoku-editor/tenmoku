@@ -1,4 +1,5 @@
-//! Each file's added and removed line counts for a commit, from `git show --numstat`.
+//! Each file's added and removed line counts for a commit or a range, from
+//! `git diff-tree --numstat`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -19,7 +20,7 @@ pub struct FileStat {
     pub removed: Option<u32>,
 }
 
-/// The files a commit changed with their line counts, sorted by path.
+/// The files a commit or a range changed, with their line counts, sorted by path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommitStats {
     pub files: Vec<FileStat>,
@@ -39,30 +40,45 @@ impl CommitStats {
 
 impl Repo {
     /// The line counts of `commit` (an id or any revision) against its first
-    /// parent, or the empty tree for a root commit, renames detected. Runs one
-    /// `git show`; blocks until it exits.
+    /// parent, or the empty tree for a root commit (a shallow clone's oldest
+    /// included), renames detected. Blocks until git exits.
     pub fn commit_stats(&self, commit: &str) -> Result<CommitStats, GitError> {
+        let id = self.resolve_commit(commit)?;
+        // `rev-list`, unlike the commit object, knows a shallow clone's cuts.
+        let args = ["rev-list", "--parents", "--max-count=1", id.as_str()].map(OsString::from);
+        let stdout = cli::run(&self.workdir, Access::Read, &args, None)?;
+        let ids = String::from_utf8_lossy(&stdout);
+        self.stats_between(ids.split_whitespace().nth(1), &id)
+    }
+
+    /// The line counts between commits `from` and `to`, as
+    /// [`Repo::range_files`] compares them.
+    pub fn range_stats(&self, from: &str, to: &str) -> Result<CommitStats, GitError> {
+        let from = self.resolve_commit(from)?;
+        let to = self.resolve_commit(to)?;
+        self.stats_between(Some(&from), &to)
+    }
+
+    /// [`Repo::range_stats`] of full ids; `from` `None` is the empty tree.
+    fn stats_between(&self, from: Option<&str>, to: &str) -> Result<CommitStats, GitError> {
         let mut args: Vec<OsString> = [
-            "show",
-            "--numstat",
+            "diff-tree",
+            "-r",
             "-z",
-            "--format=",
             "-M",
-            "-m",
-            "--first-parent",
-            "--root",
+            "--numstat",
             "--no-relative",
-            "--end-of-options",
+            "--no-commit-id",
         ]
         .map(OsString::from)
         .into();
-        args.push(commit.into());
+        args.push(from.unwrap_or("--root").into());
+        args.push(to.into());
         let stdout = cli::run(&self.workdir, Access::Read, &args, None)?;
 
         let mut files = Vec::new();
         let mut tokens = stdout.split(|&byte| byte == 0);
         while let Some(record) = tokens.next() {
-            let record = record.strip_prefix(b"\n").unwrap_or(record);
             if record.is_empty() {
                 continue;
             }

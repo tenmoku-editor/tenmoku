@@ -364,6 +364,23 @@ impl Repo {
             }
         };
         let commit = repo.find_commit(id).map_err(GitError::from_gix)?;
+        let parent = commit.parent_ids().next().map(|parent| parent.to_string());
+        self.files_between(parent.as_deref(), &commit.id.to_string())
+    }
+
+    /// The files that differ between commits `from` and `to` (ids, ref names
+    /// or anything else that names one), renames detected, by path. The two
+    /// are compared as they are: pass their [`Repo::merge_base`] as `from`
+    /// for what `to`'s side changed. Blocks until git exits.
+    pub fn range_files(&self, from: &str, to: &str) -> Result<Vec<CommitFile>, GitError> {
+        let from = self.resolve_commit(from)?;
+        let to = self.resolve_commit(to)?;
+        self.files_between(Some(&from), &to)
+    }
+
+    /// [`Repo::range_files`] of full ids; `from` `None` is the empty tree,
+    /// for a `to` with no parent.
+    fn files_between(&self, from: Option<&str>, to: &str) -> Result<Vec<CommitFile>, GitError> {
         let mut args: Vec<OsString> = [
             "diff-tree",
             "-r",
@@ -375,11 +392,8 @@ impl Repo {
         ]
         .map(OsString::from)
         .into();
-        match commit.parent_ids().next() {
-            Some(parent) => args.push(parent.to_string().into()),
-            None => args.push("--root".into()),
-        }
-        args.push(commit.id.to_string().into());
+        args.push(from.unwrap_or("--root").into());
+        args.push(to.into());
         let stdout = cli::run(&self.workdir, Access::Read, &args, None)?;
 
         let mut files = Vec::new();

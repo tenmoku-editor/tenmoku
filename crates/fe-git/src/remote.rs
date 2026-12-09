@@ -27,9 +27,29 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
+use kiln_l10n::verbatim;
+
 use crate::askpass::Askpass;
 use crate::cli::{Access, Start, run, run_raw, run_raw_with};
-use crate::{GitError, Repo};
+use crate::{GitError, RefNamespace, Repo};
+
+/// The commits [`Repo::fetch_pull_request`] fetched, as full ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRefs {
+    /// The pull request's head.
+    pub head: String,
+    /// The branch it's to be merged into, as the remote has it.
+    pub base: String,
+    /// Where `head` forked from `base`; `None` when they share no history (or
+    /// a shallow clone doesn't reach it).
+    pub merge_base: Option<String>,
+}
+
+/// The refs pull request `number` is fetched into.
+fn pull_request_namespace(number: u32) -> RefNamespace {
+    RefNamespace::new(&format!(verbatim!("refs/tenmoku/pr/{}"), number))
+        .expect("a number is a ref component")
+}
 
 /// How [`Repo::pull`] brings in the upstream's commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +148,87 @@ impl Repo {
         args.extend(["--".into(), (&remote).into()]);
         let output = self.run_remote(&remote, &args)?;
         outcome(output)
+    }
+
+    /// Fetches pull request `number`'s head (`refs/pull/<number>/head`, as
+    /// GitHub serves it) and `base_branch` from `remote` into
+    /// `refs/tenmoku/pr/<number>/head` and `/base`, moving them wherever the
+    /// remote's now are. No tags, remote-tracking branches, `FETCH_HEAD` or
+    /// submodules are fetched or written, and nothing is checked out, so none
+    /// of the pull request's files reach the working tree. A `base_branch`
+    /// that can't name a branch, or a ref the remote lacks, is
+    /// [`RemoteError::Failed`].
+    pub fn fetch_pull_request(
+        &self,
+        remote: &str,
+        number: u32,
+        base_branch: &str,
+    ) -> Result<PullRefs, RemoteError> {
+        let base_ref = format!(verbatim!("refs/heads/{}"), base_branch);
+        // `RefNamespace` drops a trailing `/`; a `:` or `*`, which it refuses,
+        // would change what the refspec means.
+        if base_branch.ends_with(['/', '.']) || RefNamespace::new(&base_ref).is_none() {
+            return Err(RemoteError::Failed {
+                output: kiln_l10n::tr!("git-switch-invalid-name").to_string(),
+            });
+        }
+        let namespace = pull_request_namespace(number);
+        let head = format!(verbatim!("{}/head"), namespace.as_str());
+        let base = format!(verbatim!("{}/base"), namespace.as_str());
+        // An empty `--refmap` keeps the remote's configured refspecs from
+        // also moving its remote-tracking branch, which a later
+        // `--force-with-lease` trusts to be what the user has seen.
+        let mut args: Vec<OsString> = [
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            // `fetch.prune` and `fetch.pruneTags` would delete local tags and
+            // branches the remote lacks.
+            "--no-prune",
+            "--refmap=",
+            "--end-of-options",
+            remote,
+        ]
+        .map(OsString::from)
+        .into();
+        args.push(format!(verbatim!("+refs/pull/{}/head:{}"), number, head).into());
+        args.push(format!(verbatim!("+{}:{}"), base_ref, base).into());
+        outcome(self.run_remote(remote, &args)?)?;
+        let head = self.resolve_commit(&head)?;
+        let base = self.resolve_commit(&base)?;
+        let merge_base = self.merge_base(&base, &head)?;
+        Ok(PullRefs {
+            head,
+            base,
+            merge_base,
+        })
+    }
+
+    /// Deletes the refs [`Repo::fetch_pull_request`] wrote for `number`, and
+    /// returns how many there were.
+    pub fn delete_pull_request_refs(&self, number: u32) -> Result<usize, GitError> {
+        self.delete_namespace(&pull_request_namespace(number))
+    }
+
+    /// The best common ancestor of commits `a` and `b` (ids, ref names or
+    /// anything else that names one), as a full id; `None` when they share no
+    /// history.
+    pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>, GitError> {
+        let args = [
+            "merge-base".to_owned(),
+            self.resolve_commit(a)?,
+            self.resolve_commit(b)?,
+        ]
+        .map(OsString::from);
+        let output = run_raw(&self.workdir, Access::Read, &args, None, &[])?;
+        // Exit 1: no common ancestor.
+        match output.status.code() {
+            Some(0) => Ok(non_empty(&output.stdout)),
+            Some(1) => Ok(None),
+            _ => Err(command_error(&args, &output)),
+        }
     }
 
     /// Fetches HEAD's upstream and brings its commits into HEAD's branch as

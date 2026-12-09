@@ -561,7 +561,7 @@ impl Repo {
 
     /// `commit`'s full id, so no argument handed to git can read as an
     /// option.
-    fn resolve_commit(&self, commit: &str) -> Result<String, GitError> {
+    pub(crate) fn resolve_commit(&self, commit: &str) -> Result<String, GitError> {
         let missing = || {
             GitError::Gix(
                 kiln_l10n::tr!("git-commit-missing", commit = commit.to_string()).to_string(),
