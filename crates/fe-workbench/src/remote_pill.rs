@@ -534,7 +534,9 @@ impl Render for RemotePill {
             .text_color(text)
             .name(name)
             .focus_handle(&self.focus)
-            .flex_none()
+            // A long host ends in an ellipsis in a narrow bar.
+            .flex_shrink(1.)
+            .min_w_0()
             .h(px(20.))
             .debug_selector(|| PILL_ID.into())
             .tooltip(move |_, cx| {
@@ -558,7 +560,8 @@ impl Render for RemotePill {
         div()
             .relative()
             .flex()
-            .flex_none()
+            .flex_shrink(1.)
+            .min_w_0()
             .child(button)
             // As a running row's in the Runs panel: filled to the progress,
             // or faint across the whole width when it isn't known.

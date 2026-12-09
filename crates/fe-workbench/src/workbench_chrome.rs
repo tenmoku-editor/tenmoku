@@ -60,8 +60,11 @@ impl Workbench {
         let mut items = title_bar::items(cx.entity().downgrade());
         let terminal = self.terminal().clone();
         run_widget::install(&mut items, &cx.entity(), &terminal, cx);
+        // Restricted Mode's band, read as the bar draws.
+        let ground = title_bar::ground(cx.entity().downgrade());
         self.shell.update(cx, |shell, cx| {
             shell.set_title_bar_items(items, cx);
+            shell.set_title_bar_ground(Some(ground), cx);
             shell.set_title_bar(shown, cx);
         });
         self.own_title_bar = shown;

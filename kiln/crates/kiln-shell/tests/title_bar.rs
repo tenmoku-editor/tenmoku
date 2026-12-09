@@ -143,6 +143,7 @@ fn items_sit_after_the_lights_and_at_the_far_end(cx: &mut TestAppContext) {
     let items = TitleBarItems {
         left: Some(item("left-item", clicks.clone())),
         right: Some(item("right-item", clicks.clone())),
+        ..TitleBarItems::default()
     };
     let (_, cx) = cx.add_window_view(|_, _| Bar { items });
     cx.run_until_parked();
@@ -178,6 +179,7 @@ fn right_items_alone_keep_the_title_centred(cx: &mut TestAppContext) {
     let items = TitleBarItems {
         left: None,
         right: Some(item("right-item", clicks)),
+        ..TitleBarItems::default()
     };
     let (_, cx) = cx.add_window_view(|_, _| Bar { items });
     cx.run_until_parked();
@@ -186,4 +188,61 @@ fn right_items_alone_keep_the_title_centred(cx: &mut TestAppContext) {
     assert!(near(label.center().x, width / 2.));
     let right = cx.debug_bounds("right-item").unwrap();
     assert!(right.right() < width && right.left() > label.right(), "{right:?}");
+}
+
+/// A slot of one item, `name`, `width` wide unless the bar is narrower,
+/// its own debug selector: an item that gives way, as a label that ends
+/// in an ellipsis does.
+fn shrinking(name: &'static str, width: f32) -> TitleBarSlot {
+    Rc::new(move |_, _| {
+        div()
+            .debug_selector(move || name.into())
+            .flex_shrink(1.)
+            .min_w_0()
+            .w(px(width))
+            .h(px(20.))
+            .into_any_element()
+    })
+}
+
+#[gpui::test]
+fn the_right_yields_give_way_first_then_the_left_never_the_right(cx: &mut TestAppContext) {
+    let clicks = Rc::new(Cell::new(0));
+    let items = TitleBarItems {
+        left: Some(shrinking("left-item", 200.)),
+        right_yields: Some(shrinking("yields-item", 100.)),
+        right: Some(item("right-item", clicks)),
+    };
+    let (_, cx) = cx.add_window_view(|_, _| Bar { items });
+    let bounds = |name: &'static str, cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.debug_bounds(name).expect(name)
+    };
+    // Wide: each at its width, the yielding items right before the right
+    // ones, the window's empty space between them and the left.
+    cx.simulate_resize(gpui::size(px(800.), px(200.)));
+    let (left, yields) = (bounds("left-item", cx), bounds("yields-item", cx));
+    let right = bounds("right-item", cx);
+    assert_eq!((left.size.width, yields.size.width), (px(200.), px(100.)));
+    assert!(near(yields.right(), right.left()), "{yields:?} {right:?}");
+    assert!(left.right() + px(100.) < yields.left());
+
+    // The inset, the left, the yielding and right items and the right pad
+    // take 80 + 200 + 100 + 40 + 8. Narrower, the yielding items give way
+    // first, and the left ones keep their width.
+    let width = |cx: &mut VisualTestContext, name| f32::from(bounds(name, cx).size.width);
+    cx.simulate_resize(gpui::size(px(378.), px(200.)));
+    assert!((width(cx, "left-item") - 200.).abs() < 0.5);
+    assert!((width(cx, "yields-item") - 50.).abs() < 0.5);
+    assert_eq!(width(cx, "right-item"), 40.);
+
+    // Once they're gone, the left ones give way; the right ones never do,
+    // and stay in the window.
+    cx.simulate_resize(gpui::size(px(278.), px(200.)));
+    assert!(width(cx, "yields-item") < 0.5);
+    assert!((width(cx, "left-item") - 150.).abs() < 0.5);
+    assert_eq!(width(cx, "right-item"), 40.);
+    let right = bounds("right-item", cx);
+    assert!(right.right() <= px(278.), "{right:?}");
+    assert!(bounds("title-bar-left", cx).right() <= right.left() + px(0.5));
 }

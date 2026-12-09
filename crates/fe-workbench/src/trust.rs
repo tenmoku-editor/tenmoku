@@ -243,14 +243,15 @@ impl TrustHost for Workbench {
 }
 
 /// The command that reviews the root's trust ([`Workbench::manage_trust`]):
-/// what the Restricted Mode pill and the tree's shield run.
+/// what the Restricted Mode pill, the tree's shield and the title bar's
+/// chip run.
 pub(crate) const MANAGE_TRUST: &str = verbatim!("workbench.manage_trust");
 
-/// A root in Restricted Mode, as the status bar's pill and the project
-/// tree's shield show it: what they say of it is resolved as they draw,
-/// so it follows the locale.
+/// A root in Restricted Mode, as the status bar's pill, the project tree's
+/// shield and the title bar's chip show it: what they say of it is
+/// resolved as they draw, so it follows the locale.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Restricted(LocationKey);
+pub(crate) struct Restricted(pub(crate) LocationKey);
 
 impl Restricted {
     /// Its name, to a screen reader, and the pill's text.
@@ -448,13 +449,22 @@ impl Workbench {
     /// the root's first resolve.
     pub(crate) fn show_restricted(&mut self, cx: &mut Context<Self>) {
         let folder = self.trust.folder().cloned();
-        let shown = (folder.clone())
-            .filter(|_| self.trust.restricted(cx))
-            .map(Restricted);
+        let shown = self.restricted_root(cx);
         let bar = self.status_bar().clone();
         bar.update(cx, |bar, cx| bar.set_restricted(folder, shown.clone(), cx));
         let panel = self.panel().clone();
         panel.update(cx, |panel, cx| panel.set_restricted(shown, cx));
+        // The title bar's band and chip read it as the bar draws.
+        cx.notify();
+    }
+
+    /// The resolved root while it's in Restricted Mode
+    /// ([`RootTrust::restricted`]), none otherwise: what the status bar's
+    /// pill, the tree's shield and the title bar's chip and band show.
+    pub(crate) fn restricted_root(&self, cx: &App) -> Option<Restricted> {
+        (self.trust.folder().cloned())
+            .filter(|_| self.trust.restricted(cx))
+            .map(Restricted)
     }
 
     /// Manage Folder Trust…: asks about the resolved root's trust. In

@@ -42,6 +42,11 @@
 //! `[theme] light` (`kohiki_scene`): the tree, and a Rust file with its
 //! comment, a selection and the cursor line.
 //!
+//! Last of all, Restricted Mode, dark and light (`restricted_scene`): the
+//! demo workbench with its folder untrusted, its title bar tinted with the
+//! chip, the status bar's pill and the tree's shield. It runs last because
+//! the trust file it sets can't be unset in-process.
+//!
 //! `audit <out-dir>` compares nothing: it writes every surface the UI polish
 //! audit looks at, dark (Yohen) and light (Hakuji), as
 //! `<out-dir>/<surface>_<dark|light>.png`, and the chrome under every bundled
@@ -68,6 +73,8 @@ mod markdown_scene;
 mod plugin_panel_scene;
 #[cfg(target_os = "macos")]
 mod remote_scene;
+#[cfg(target_os = "macos")]
+mod restricted_scene;
 #[cfg(target_os = "macos")]
 mod scenes;
 #[cfg(target_os = "macos")]

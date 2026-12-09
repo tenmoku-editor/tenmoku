@@ -284,6 +284,7 @@ mod remote_trust_not_local;
 mod remote_window;
 mod restore_lsp_clean;
 mod restricted_mode;
+mod restricted_title_bar;
 mod run_consent;
 mod run_process;
 mod run_widget_b3;

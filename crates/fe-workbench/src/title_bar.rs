@@ -13,6 +13,13 @@
 //!   (its short id when detached), its marks and ahead/behind arrows
 //!   (`git_branch`, [`crate::git::sync_arrows`]) and a muted chevron, which opens the branches menu under it (`git.branches_menu`),
 //!   shown only in a repository; its tooltip names the branch's upstream.
+//!   Between the project and the branch, while the window's folder is in
+//!   Restricted Mode ([`kiln_shell::trust::RootTrust::restricted`]), the
+//!   Restricted Mode chip, the shield and its label in the `restricted`
+//!   colours inside an outline, which reviews the folder's trust
+//!   (`workbench.manage_trust`); the whole bar is then on
+//!   `restricted.ground` with a `restricted.border` line along its bottom
+//!   ([`ground`]). Neither takes any room otherwise.
 //!   After the branch, while any agent lane is Working, the chip `N agents
 //!   working` in `agent.base` (never the accent), which shows the Agents
 //!   panel (`agent.show_panel`). Where the platform draws the title bar the
@@ -26,23 +33,24 @@
 //! tooltip shows). A click runs its command as from the mouse, as the
 //! pane toolbar's buttons do, and leaves focus where it was.
 
-use std::{collections::HashMap, path::Path, rc::Rc};
+use std::{cell::OnceCell, collections::HashMap, path::Path, rc::Rc};
 
 use fe_command::Source;
 use fe_host::ProjectLocation;
 use fe_ui::{Button, Icon, IconButton, Tooltip};
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Empty, Entity, Global, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, WindowId, canvas, div, px,
+    AnyElement, App, AppContext as _, Bounds, Empty, Entity, FocusHandle, Global,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, WindowId, canvas, div, px,
 };
 use kiln_l10n::{Text, tr};
-use kiln_shell::{TitleBarItems, TitleBarSlot};
+use kiln_shell::{TitleBarGround, TitleBarGroundFn, TitleBarItems, TitleBarSlot};
 
 use crate::{
     Workbench,
     pane_toolbar::{self, NavButtons},
     remote_pill::RemotePill,
+    trust::{MANAGE_TRUST, Restricted},
     workbench::recent_picker::remote_label,
 };
 
@@ -109,6 +117,9 @@ thread_local! {
     /// accessible name.
     /// The colour the agents chip last drew its text in.
     pub(crate) static CHIP_COLOR: std::cell::Cell<Option<gpui::Hsla>> = const { std::cell::Cell::new(None) };
+    /// What the Restricted Mode chip last drew, if it drew: see
+    /// [`DrawnRestricted`].
+    pub(crate) static RESTRICTED_DRAWN: std::cell::RefCell<Option<DrawnRestricted>> = const { std::cell::RefCell::new(None) };
     pub(crate) static DRAWN: std::cell::RefCell<Vec<(&'static str, SharedString)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -124,6 +135,18 @@ pub(crate) fn record_requests(cx: &mut gpui::App) {
         };
         REQUESTS.with_borrow_mut(|requests| requests.push(request));
     });
+}
+
+/// The Restricted Mode chip's id and debug selector.
+pub(crate) const RESTRICTED_ID: &str = kiln_l10n::verbatim!("title-restricted");
+
+/// How the Restricted Mode chip was last drawn, under test.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct DrawnRestricted {
+    pub(crate) icon: Icon,
+    pub(crate) description: SharedString,
+    pub(crate) focus: FocusHandle,
 }
 
 /// Where each window's bar last drew its branch widget, which the branches
@@ -186,13 +209,37 @@ pub(crate) fn items(workbench: WeakEntity<Workbench>) -> TitleBarItems {
         let workbench = workbench.read(cx);
         let mut state = workbench.title_bar_state();
         state.working = workbench.lanes.read(cx).counts().working;
-        Some(state)
+        Some((state, workbench.restricted_root(cx)))
     };
+    slots(state, pill)
+}
+
+/// The bar's items for a fixed `state`, in Restricted Mode for
+/// `restricted`, with no remote pill.
+#[cfg(test)]
+pub(crate) fn items_for(state: State, restricted: Option<Restricted>) -> TitleBarItems {
+    slots(move |_| Some((state.clone(), restricted.clone())), |_| None)
+}
+
+/// The bar's items, reading the bar's `state` (and the root in Restricted
+/// Mode, if it is) and the remote `pill` each time the bar draws.
+fn slots(
+    state: impl Fn(&App) -> Option<(State, Option<Restricted>)> + 'static,
+    pill: impl Fn(&App) -> Option<Entity<RemotePill>> + 'static,
+) -> TitleBarItems {
     let state = Rc::new(state);
+    // The chip's, kept while it comes and goes, so it keeps its focus.
+    let focus = Rc::new(OnceCell::<FocusHandle>::new());
     let left: TitleBarSlot = Rc::new({
         let state = state.clone();
         move |_, cx| match state(cx) {
-            Some(state) => left_with(&state, pill(cx), cx),
+            Some((state, restricted)) => {
+                let restricted = restricted.map(|root| {
+                    let focus = focus.get_or_init(|| cx.focus_handle()).clone();
+                    (root, focus)
+                });
+                left_with(&state, pill(cx), restricted, cx)
+            }
             None => Empty.into_any_element(),
         }
     });
@@ -203,21 +250,47 @@ pub(crate) fn items(workbench: WeakEntity<Workbench>) -> TitleBarItems {
     TitleBarItems {
         left: Some(left),
         right: Some(right),
+        ..TitleBarItems::default()
     }
 }
 
-/// Back, forward, the project widget and the branch widget: a local
-/// window's [`left_with`].
-#[cfg_attr(not(test), allow(dead_code))]
-fn left(state: &State, cx: &App) -> AnyElement {
-    left_with(state, None, cx)
+/// What the bar is drawn on for `workbench`: `restricted.ground`, with a
+/// `restricted.border` line along its bottom, while its root is in
+/// Restricted Mode; `surface.chrome` otherwise. Read as the bar draws, so
+/// it follows the theme.
+pub(crate) fn ground(workbench: WeakEntity<Workbench>) -> TitleBarGroundFn {
+    Rc::new(move |cx| {
+        use fe_ui::ActiveTheme as _;
+        workbench.upgrade()?.read(cx).restricted_root(cx)?;
+        let restricted = &cx.theme().colors.restricted;
+        Some(TitleBarGround {
+            fill: restricted.ground,
+            edge: restricted.border,
+        })
+    })
 }
 
-/// Back, forward, a remote window's `pill`, the project widget and the
-/// branch widget.
-fn left_with(state: &State, pill: Option<Entity<RemotePill>>, cx: &App) -> AnyElement {
+/// Back, forward, the project widget and the branch widget: a local
+/// window's [`left_with`], not in Restricted Mode.
+#[cfg_attr(not(test), allow(dead_code))]
+fn left(state: &State, cx: &App) -> AnyElement {
+    left_with(state, None, None, cx)
+}
+
+/// Back, forward, a remote window's `pill`, the project widget, the
+/// Restricted Mode chip for a `restricted` root (with its focus handle) and
+/// the branch widget.
+fn left_with(
+    state: &State,
+    pill: Option<Entity<RemotePill>>,
+    restricted: Option<(Restricted, FocusHandle)>,
+    cx: &App,
+) -> AnyElement {
     #[cfg(test)]
-    DRAWN.with_borrow_mut(Vec::clear);
+    {
+        DRAWN.with_borrow_mut(Vec::clear);
+        RESTRICTED_DRAWN.with_borrow_mut(|drawn| *drawn = None);
+    }
     let nav = div()
         .flex()
         .flex_none()
@@ -254,6 +327,7 @@ fn left_with(state: &State, pill: Option<Entity<RemotePill>>, cx: &App) -> AnyEl
         "workbench.open_recent",
         cx,
     );
+    let restricted = restricted.map(|(root, focus)| restricted_chip(&root, &focus, cx));
     let branch = state.branch.clone().map(|branch| {
         let sync = match &state.tracking {
             Tracking::Upstream(upstream) => crate::git::sync_counts(Some(upstream)),
@@ -343,6 +417,7 @@ fn left_with(state: &State, pill: Option<Entity<RemotePill>>, cx: &App) -> AnyEl
                 .gap(GAP)
                 .children(pill)
                 .child(project)
+                .children(restricted)
                 .children(branch)
                 .children(chip(state.working, cx)),
         )
@@ -393,6 +468,55 @@ fn chip(working: usize, cx: &App) -> Option<gpui::Stateful<gpui::Div>> {
             )
             .child(text),
     )
+}
+
+/// The Restricted Mode chip for `root`, tracking `focus`: the shield in
+/// `restricted.icon` and Restricted Mode in `restricted.text`, inside a
+/// `restricted.border` outline, filled while hovered. It reviews the root's
+/// trust (`workbench.manage_trust`), from a click or, focused, Enter or
+/// Space; what that means is its tooltip and its description. It never
+/// gives way: in a narrow bar the project and branch names do.
+fn restricted_chip(root: &Restricted, focus: &FocusHandle, cx: &App) -> Button {
+    use fe_ui::ActiveTheme as _;
+    let colors = &cx.theme().colors.restricted;
+    let label = Restricted::label();
+    let detail = root.detail();
+    const ICON: Icon = Icon::ShieldAlert;
+    #[cfg(test)]
+    {
+        DRAWN.with_borrow_mut(|drawn| drawn.push((RESTRICTED_ID, label.clone())));
+        RESTRICTED_DRAWN.with_borrow_mut(|drawn| {
+            *drawn = Some(DrawnRestricted {
+                icon: ICON,
+                description: detail.clone(),
+                focus: focus.clone(),
+            })
+        });
+    }
+    // The button's own icon slot would take its chevron's selector.
+    let icon = gpui::svg()
+        .path(ICON.path())
+        .size(px(14.))
+        .flex_none()
+        .text_color(colors.icon)
+        .debug_selector(|| "title-restricted-icon".into());
+    Button::new(RESTRICTED_ID, Text::Verbatim(label.clone()))
+        .ghost()
+        // With no icon of its own, before the label.
+        .after_icon(icon)
+        .name(label)
+        .focus_handle(focus)
+        .flex_none()
+        .h(px(24.))
+        .px(px(8.))
+        .rounded(px(4.))
+        .border_color(colors.border)
+        .text_color(colors.text)
+        .whitespace_nowrap()
+        .debug_selector(|| RESTRICTED_ID.into())
+        .aria_description(detail.clone())
+        .tooltip(tooltip(detail, MANAGE_TRUST))
+        .on_click(move |_, window, cx| run(MANAGE_TRUST, window, cx))
 }
 
 /// Search and the settings gear.

@@ -25,6 +25,7 @@
 //! rerun stays tracked. How a session goes is the window's debugger's.
 
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -33,9 +34,9 @@ use fe_config::debug_settings::DebugSettings;
 use fe_project::FsChange;
 use fe_ui::{Button, Icon, IconButton, Tooltip};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    WeakEntity, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Empty, Entity, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 use kiln_l10n::{Text, tr};
 use kiln_shell::{TitleBarItems, TitleBarSlot};
@@ -203,10 +204,28 @@ pub(crate) fn install(
             widget.root_changed(cx);
         });
     });
+    // The label, in the bar's items that give way first, drawn before the
+    // rest, its play and debug buttons and the rest after it, in those
+    // that never do: built once, the label's slot leaving the rest here.
+    let drawn: Rc<RefCell<Option<Option<AnyElement>>>> = Rc::default();
+    let label: TitleBarSlot = {
+        let (widget, drawn) = (widget.clone(), drawn.clone());
+        Rc::new(move |_, cx| {
+            debug::drawing();
+            let (label, shown) = match widget.read(cx).element(&widget, cx) {
+                Some((label, shown)) => (label, Some(shown)),
+                None => (None, None),
+            };
+            drawn.replace(Some(shown));
+            label.unwrap_or_else(|| Empty.into_any_element())
+        })
+    };
     let rest = items.right.take();
     let slot: TitleBarSlot = Rc::new(move |window, cx| {
-        debug::drawing();
-        let shown = widget.read(cx).element(&widget, cx);
+        let shown = drawn.take().unwrap_or_else(|| {
+            debug::drawing();
+            widget.read(cx).element(&widget, cx).map(|(_, shown)| shown)
+        });
         let rest = rest.as_ref().map(|rest| rest(window, cx));
         div()
             .flex()
@@ -217,6 +236,7 @@ pub(crate) fn install(
             .children(rest)
             .into_any_element()
     });
+    items.right_yields = Some(label);
     items.right = Some(slot);
 }
 
@@ -669,8 +689,10 @@ impl RunWidget {
         debug::show_session_menu(&workbench, choose, window, cx);
     }
 
-    /// The widget's elements, none with neither tasks nor configurations.
-    fn element(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
+    /// The widget's elements, none with neither tasks nor configurations:
+    /// its label, which gives way in a narrow bar, if it has one apart, and
+    /// the rest, which doesn't.
+    fn element(&self, entity: &Entity<Self>, cx: &App) -> Option<(Option<AnyElement>, AnyElement)> {
         let look = self.look(cx)?;
         let widget = entity.downgrade();
         if let Look::Session(..) = look {
@@ -679,12 +701,8 @@ impl RunWidget {
                 (widget.update(cx, |widget, cx| widget.session_menu(window, cx))).ok();
             };
             let debugger = debugger.read(cx);
-            return Some(debug::session_element(
-                debugger,
-                on_label,
-                LABEL_MAX_WIDTH,
-                cx,
-            ));
+            let session = debug::session_element(debugger, on_label, LABEL_MAX_WIDTH, cx);
+            return Some((None, session));
         }
         let choose = match self.configs().is_empty() {
             true => tr!("workbench-run-choose"),
@@ -756,16 +774,15 @@ impl RunWidget {
             .debug_selector(|| "title-run".into())
             .tooltip(tooltip(choose, Some("tasks.run")))
             .on_click(pick);
-        Some(
-            div()
-                .flex()
-                .min_w_0()
-                .items_center()
-                .gap(GAP)
-                .child(label)
-                .children(actions)
-                .into_any_element(),
-        )
+        let label = div()
+            .flex()
+            .flex_shrink(1.)
+            .min_w_0()
+            .items_center()
+            .pr(GAP)
+            .child(label);
+        let actions = div().flex().items_center().gap(GAP).children(actions);
+        Some((Some(label.into_any_element()), actions.into_any_element()))
     }
 }
 

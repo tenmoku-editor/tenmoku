@@ -11,8 +11,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Div, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, RenderOnce, SharedString, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    ParentElement as _, RenderOnce, SharedString, Styled as _, Window, div, px,
 };
 use kiln_platform::window_options::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHT_INSET};
 use kiln_ui::ActiveTheme as _;
@@ -24,19 +23,37 @@ use crate::window_frame::{WindowRequest, request};
 pub type TitleBarSlot = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 
 /// The app's items in the bar: `left` right after the traffic lights, in
-/// place of the centred title, and `right` at the bar's far end. A press
-/// on either slot is the items' own: it neither moves nor zooms the window.
+/// place of the centred title, and `right` at the bar's far end, with
+/// `right_yields` right before it. A press on any slot is the items' own:
+/// it neither moves nor zooms the window.
+///
+/// In a bar too narrow for them all, `right_yields` gives way first, down
+/// to nothing (an item of its that shrinks ending its label in an
+/// ellipsis, and what still doesn't fit clipped, with room for a focus
+/// ring), then the left items, clipped at the gap; the right items never
+/// do.
 #[derive(Clone, Default)]
 pub struct TitleBarItems {
     pub left: Option<TitleBarSlot>,
+    pub right_yields: Option<TitleBarSlot>,
     pub right: Option<TitleBarSlot>,
 }
 
 impl TitleBarItems {
     pub fn is_empty(&self) -> bool {
-        self.left.is_none() && self.right.is_none()
+        self.left.is_none() && self.right_yields.is_none() && self.right.is_none()
     }
 }
+
+/// How much faster `right_yields` gives way than the left items: so much
+/// that they keep their width, to a fraction of a pixel, until it's gone.
+const YIELDS_FIRST: f32 = 1_000_000.;
+
+/// Room around `right_yields` for a focus ring (2 px, 1 px out, around a
+/// 1 px border) that its clip would cut: padding it takes back with as
+/// much negative margin, so it moves nothing, and its least width, so
+/// that at nothing it doesn't pull the right items over the left ones.
+const RING_ROOM: gpui::Pixels = px(4.);
 
 /// What the bar is drawn on in place of `surface.chrome`: `fill`, with a
 /// 1 px line of `edge` inside the bar along its bottom, over its items.
@@ -141,39 +158,50 @@ impl RenderOnce for TitleBar {
             .min_w_0()
             .truncate()
             .child(self.title);
-        let TitleBarItems { left, right } = self.items;
+        let TitleBarItems {
+            left,
+            right_yields,
+            right,
+        } = self.items;
+        // Built in order, left to right, as an app may record what it drew.
+        let left = left.map(|left| slot("title-bar-left", &left, window, cx));
+        let yields = right_yields.map(|yields| {
+            slot("title-bar-right-yields", &yields, window, cx)
+                .flex_shrink(YIELDS_FIRST)
+                .min_w(RING_ROOM * 2.)
+                .overflow_hidden()
+                .px(RING_ROOM)
+                .mx(-RING_ROOM)
+        });
+        let right = right.map(|right| slot("title-bar-right", &right, window, cx));
         let Some(left) = left else {
             // The title, centred clear of the lights on both sides; any
             // right items sit over its right margin.
+            let right = (yields.is_some() || right.is_some()).then(|| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .right(RIGHT_PAD)
+                    .h_full()
+                    .flex()
+                    .children(yields)
+                    .children(right)
+            });
             return bar
                 .px(TRAFFIC_LIGHT_INSET)
                 .justify_center()
                 .child(title)
-                .when_some(right, |bar, right| {
-                    bar.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .right(RIGHT_PAD)
-                            .h_full()
-                            .child(slot("title-bar-right", &right, window, cx)),
-                    )
-                })
+                .children(right)
                 .children(edge);
         };
         bar.pl(TRAFFIC_LIGHT_INSET)
             .pr(RIGHT_PAD)
-            // A long left item gives way first, clipped at the gap.
-            .child(
-                slot("title-bar-left", &left, window, cx)
-                    .flex_shrink(1.)
-                    .min_w_0()
-                    .overflow_hidden(),
-            )
+            // A long left item gives way, clipped at the gap, once
+            // `right_yields` has.
+            .child(left.flex_shrink(1.).min_w_0().overflow_hidden())
             .child(div().flex_1().min_w_0())
-            .when_some(right, |bar, right| {
-                bar.child(slot("title-bar-right", &right, window, cx))
-            })
+            .children(yields)
+            .children(right)
             .children(edge)
     }
 }

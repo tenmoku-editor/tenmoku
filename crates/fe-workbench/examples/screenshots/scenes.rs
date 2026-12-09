@@ -323,7 +323,9 @@ pub(crate) fn main() -> ExitCode {
             .and_then(|matched| Ok(crate::setup_scene::check(&mut cx)? && matched))
             .and_then(|matched| Ok(crate::icons_scene::check(&mut cx)? && matched))
             .and_then(|matched| Ok(crate::language_icons_scene::check(&mut cx)? && matched))
-            .and_then(|matched| Ok(crate::kohiki_scene::check(&mut cx)? && matched)),
+            .and_then(|matched| Ok(crate::kohiki_scene::check(&mut cx)? && matched))
+            // Last of all: its trust file can't be unset.
+            .and_then(|matched| Ok(crate::restricted_scene::check(&mut cx)? && matched)),
         Some(_) => {
             Err("usage: screenshots [render <out.png> <dir> [--size WxH] | audit <out-dir>]".into())
         }
