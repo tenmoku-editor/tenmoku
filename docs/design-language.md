@@ -384,6 +384,7 @@ GPUI's default 16 px: `px_1` is 4, `px_2` 8, `px_3` 12, `gap_0p5` 2.
 | 26 | A settings select and control | `crates/fe-workbench/src/settings_editor_controls.rs:SELECT_HEIGHT`, `crates/fe-workbench/src/settings_editor.rs:CONTROL_HEIGHT` (both `roles::height::CONTROL`) |
 | 26 | A shortcuts row | `crates/fe-workbench/src/shortcuts_editor.rs:LINE_HEIGHT` |
 | 28 | The menu bar | `kiln/crates/kiln-ui/src/menu_bar.rs:MENU_BAR_HEIGHT` |
+| 32 | A scrubber: an 18 px band of marks over a `UI_SMALL` (14 px) row of group labels | `kiln/crates/kiln-ui/src/scrubber.rs:SCRUBBER_HEIGHT` |
 | 34 | The tab bar | `kiln/crates/kiln-ui/src/tab_bar.rs:TAB_HEIGHT` |
 | 38 | The title bar | `kiln/crates/kiln-platform/src/window_options.rs:TITLE_BAR_HEIGHT` |
 | 42 | The activity rail's width | `kiln/crates/kiln-ui/src/activity_rail.rs:RAIL_WIDTH` |

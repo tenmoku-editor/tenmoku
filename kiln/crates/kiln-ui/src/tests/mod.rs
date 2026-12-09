@@ -25,6 +25,7 @@ mod nav_step;
 mod popup_menu;
 mod prompt;
 mod roles;
+mod scrubber;
 mod tabs;
 mod text_field;
 mod text_input;

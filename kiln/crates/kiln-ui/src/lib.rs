@@ -10,7 +10,8 @@
 //! them with [`nav_key`] (by [`NavKey`], [`page_rows`] to a screen) or, in a
 //! menu that wraps around, [`step_wrapping`]. A popup menu's highlight,
 //! keys, hover and dismissal are a [`PopupMenu`]'s, drawn as a
-//! [`MenuPanel`]. Anything that moves does it with a [`Tween`].
+//! [`MenuPanel`]. A [`Scrubber`] is a strip of marks with a handle
+//! dragged between them. Anything that moves does it with a [`Tween`].
 //!
 //! Depends on GPUI and kiln-core (theme data, and [`TextField`]'s editing
 //! model). Written for kiln, except [`TextField`], which is based on GPUI's
@@ -40,6 +41,7 @@ mod popup_menu;
 mod prompt;
 mod roles;
 mod scroll_area;
+mod scrubber;
 mod segmented;
 mod spinner;
 mod split_pane;
@@ -95,6 +97,7 @@ pub use roles::{
     UI_SMALL, glyph, height, radius, space, width,
 };
 pub use scroll_area::{SCROLLBAR_WIDTH, ScrollArea};
+pub use scrubber::{SCRUBBER_HEIGHT, Scrubber, ScrubberMark, ScrubberStyle};
 pub use segmented::SegmentedControl;
 #[cfg(any(test, feature = "test-support"))]
 pub use spinner::{DrawnSpinner, take_drawn_spinners};
