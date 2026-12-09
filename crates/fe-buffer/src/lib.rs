@@ -60,9 +60,9 @@ pub mod undo_tree;
 pub use backup::{Backup, BackupId, BackupMeta, BackupStore, ParseBackupIdError};
 pub use buffer::{
     Buffer, BufferEvent, EditError, EditKind, HistoryTime, HistoryWrite, Origin, SaveSnapshot,
-    Subscription, TransactionId, UndoError,
+    Subscription, TransactionId, UndoError, differing_ranges, normalize_newlines,
 };
-pub use edit::Edit;
+pub use edit::{Edit, Mapping, map_offset, normalize};
 /// A file's stamp lives in fe-host, which reads and writes files; buffers
 /// record it.
 pub use fe_host::DiskStamp;

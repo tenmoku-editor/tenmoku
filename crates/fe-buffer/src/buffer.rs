@@ -31,10 +31,16 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Origin {
     User,
-    Ai { agent: Arc<str>, session: Arc<str> },
+    Ai {
+        agent: Arc<str>,
+        session: Arc<str>,
+    },
     Lsp,
     Format,
     Host(Arc<str>),
+    /// Another person, editing the same document from elsewhere (live
+    /// pairing); the name is theirs.
+    Peer(Arc<str>),
 }
 
 impl Origin {
@@ -3821,7 +3827,9 @@ fn clip_range(text: &Text, range: Range<usize>) -> Range<usize> {
     text.clip_offset(start, Bias::Left)..text.clip_offset(end, Bias::Right)
 }
 
-fn normalize_newlines(text: Arc<str>) -> Arc<str> {
+/// `text` with `\r\n` and lone `\r` turned into `\n`, as a buffer's text
+/// holds them: what [`Buffer::edit`] does to each edit's text.
+pub fn normalize_newlines(text: Arc<str>) -> Arc<str> {
     if text.contains('\r') {
         text.replace("\r\n", "\n").replace('\r', "\n").into()
     } else {
@@ -4191,7 +4199,7 @@ fn reapply(text: &mut Text, batch: &UndoBatch) -> Result<(), UndoImportError> {
 /// The ranges of `old` and `new` between their longest common prefix and
 /// suffix, on char boundaries: replacing the first with the second's text
 /// turns `old` into `new`. Walks both texts without copying either.
-fn differing_ranges(old: &Text, new: &Text) -> (Range<usize>, Range<usize>) {
+pub fn differing_ranges(old: &Text, new: &Text) -> (Range<usize>, Range<usize>) {
     let prefix = common_prefix(old, new);
     // The bytes before `prefix` are the same in both, so a char boundary in
     // one is one in the other.

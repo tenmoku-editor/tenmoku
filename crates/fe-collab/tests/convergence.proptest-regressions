@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cc23235f59a68bc1920210793ea3887eb362cf08372d8766c6a9f6f271490bb9 # shrinks to text = "aaaaa", steps = [Edit(0, [((234215573668382736, 2), "")]), Edit(0, [((11453767943685397256, 3), "é"), ((0, 0), "🌍")]), Edit(0, [((7879600070038109808, 1), ""), ((6177652125802509286, 1), "")]), Send(0), Receive(0), Edit(1, [((0, 0), "a")]), Edit(0, [((0, 0), "")]), Edit(0, [((0, 0), "")])]

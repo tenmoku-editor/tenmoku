@@ -12,9 +12,10 @@ pub struct Edit {
 }
 
 /// How an offset moves where an edit touches it. Anchors use their bias for
-/// both cases; restoring deleted text needs them to differ.
+/// both cases; restoring deleted text needs them to differ. A [`Bias`]
+/// converts to the mapping that uses it for both.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Mapping {
+pub struct Mapping {
     /// Side to take when text is inserted exactly at the offset.
     pub insertion: Bias,
     /// Side to take when the offset is strictly inside a replaced range.
@@ -49,7 +50,7 @@ impl From<Bias> for Mapping {
 /// - at the start of a replaced range: stays at the start;
 /// - at the end of a replaced range: moves to the end of the new text;
 /// - strictly inside a replaced range: `mapping.inside` picks the end.
-pub(crate) fn map_offset(edits: &[Edit], offset: usize, mapping: impl Into<Mapping>) -> usize {
+pub fn map_offset(edits: &[Edit], offset: usize, mapping: impl Into<Mapping>) -> usize {
     let ix = edits.partition_point(|edit| edit.old.end < offset);
     map_offset_at(edits, ix, offset, mapping.into())
 }
@@ -113,7 +114,7 @@ fn map_offset_at(edits: &[Edit], mut ix: usize, offset: usize, mapping: Mapping)
 /// Sorts edits and merges any that overlap, plus insertions at the same
 /// offset, so they can be applied as one batch. Overlapping edits keep their
 /// texts in the order given. No-op edits are dropped.
-pub(crate) fn normalize(mut edits: Vec<(Range<usize>, Arc<str>)>) -> Vec<(Range<usize>, Arc<str>)> {
+pub fn normalize(mut edits: Vec<(Range<usize>, Arc<str>)>) -> Vec<(Range<usize>, Arc<str>)> {
     edits.sort_by_key(|(range, _)| (range.start, range.end));
     let mut merged: Vec<(Range<usize>, Arc<str>)> = Vec::with_capacity(edits.len());
     for (range, text) in edits {

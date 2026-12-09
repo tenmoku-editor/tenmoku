@@ -38,6 +38,8 @@ pub enum Author {
     /// An editor tool: `"lsp"` or `"format"`.
     Tool(&'static str),
     Host(Arc<str>),
+    /// Another person, by name, as [`Origin::Peer`] names them.
+    Peer(Arc<str>),
 }
 
 impl From<&Origin> for Author {
@@ -51,6 +53,7 @@ impl From<&Origin> for Author {
             Origin::Lsp => Author::Tool("lsp"),
             Origin::Format => Author::Tool("format"),
             Origin::Host(name) => Author::Host(name.clone()),
+            Origin::Peer(name) => Author::Peer(name.clone()),
         }
     }
 }
@@ -60,7 +63,7 @@ impl Author {
     fn row_rank(&self) -> u8 {
         match self {
             Author::Ai { .. } => 2,
-            Author::User => 1,
+            Author::User | Author::Peer(_) => 1,
             Author::Tool(_) | Author::Host(_) => 0,
         }
     }

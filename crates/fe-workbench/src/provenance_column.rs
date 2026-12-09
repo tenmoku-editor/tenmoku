@@ -179,7 +179,7 @@ fn label(author: &Author) -> Option<String> {
         Author::Tool("lsp") => tr!("workbench-editor-provenance-lsp").into(),
         Author::Tool("format") => tr!("workbench-editor-provenance-format").into(),
         Author::Tool(name) => (*name).to_owned(),
-        Author::Host(name) => name.to_string(),
+        Author::Host(name) | Author::Peer(name) => name.to_string(),
     })
 }
 
