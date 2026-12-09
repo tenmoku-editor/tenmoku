@@ -474,9 +474,14 @@ fn a_running_terminal_lane_is_reviewed_decided_and_written_again(cx: &mut TestAp
         lane_of(&workbench, id, cx).expect("a lane").state,
         LaneState::Accepted
     );
-    // Written to again: the watcher starts the next turn.
+    // Written to again: the watcher's debounced check starts the next turn.
+    // The test runs that check itself each round instead of waiting for an
+    // FSEvents event, whose delivery latency is unbounded under load.
     replace(&path.join("a.txt"), "eight", "EIGHT");
     until(cx, "the lane working again", |cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.check_lane_tree(id, cx).detach()
+        });
         lane_of(&workbench, id, cx).expect("a lane").state == LaneState::Working
     });
     // And back to review at its next Review lane.
