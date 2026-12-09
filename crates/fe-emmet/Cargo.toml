@@ -1,0 +1,19 @@
+[package]
+name = "fe-emmet"
+description = "Emmet abbreviations expanded to snippet text with tabstops. Must not depend on GPUI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The snippet table, data/html.json.
+serde_json.workspace = true
+
+[dev-dependencies]
+# The tests read each expansion's tabstops with the editor's own snippet parser.
+fe-editor.workspace = true
+
+[lints]
+workspace = true

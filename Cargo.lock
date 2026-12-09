@@ -2481,6 +2481,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fe-emmet"
+version = "0.4.0-preview.3"
+dependencies = [
+ "fe-editor",
+ "serde_json",
+]
+
+[[package]]
 name = "fe-fileview"
 version = "0.4.0-preview.5"
 dependencies = [

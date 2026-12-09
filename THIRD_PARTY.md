@@ -47,6 +47,7 @@ this repository. Change both files together.
 | `crates/fe-syntax/queries/outline/scala.scm` | tree-sitter-scala crate `queries/tags.scm` | version 0.26.2 | MIT |
 | `crates/fe-syntax/queries/definitions/scala.scm` | tree-sitter-scala crate `queries/tags.scm` | version 0.26.2 | MIT |
 | `crates/fe-syntax/queries/outline/lua.scm` | tree-sitter-lua crate `queries/tags.scm` | version 0.5.0 | MIT |
+| `crates/fe-emmet/src/data.rs` | [Emmet](https://github.com/emmetio/emmet) `src/snippets/html.json` and `src/markup/lorem/latin.json`, as `crates/fe-emmet/data/html.json` and `data/lorem.txt`; the lists in `src/config.ts`, `src/snippets/variables.json` and `src/markup/implicit-tag.ts` | `9f0944960ec3f14c994dfbe23a925e55858c7f43` | MIT |
 | `kiln/crates/kiln-ui/src/text_field.rs` | [gpui-pre](https://crates.io/crates/gpui-pre) 0.3.7 `examples/input.rs` (Zed's Apache-2.0 GPUI) | zed `1a28cff` | Apache-2.0 |
 
 gpui-kit is Copyright 2024 - 2026 Longbridge. Its files carry no license
@@ -58,6 +59,17 @@ kiln's `TextField` adapts the text-input example that ships with GPUI
 (Copyright Zed Industries, Apache-2.0): its line shaping, selection and caret
 quads, IME marked-range underline and input-handler methods. The file's
 header names the source and licence and its module docs say what was changed.
+
+`crates/fe-emmet` expands Emmet abbreviations with Emmet's own snippet
+data (Copyright (c) 2020 Sergey Chikuyonok, MIT): `data/html.json` is
+Emmet's `src/snippets/html.json` unchanged, `data/lorem.txt` its Latin
+lorem ipsum vocabulary moved from JSON to text with a header naming the
+source, and `src/data.rs` loads them and carries Emmet's default lists
+(inline elements, boolean attributes, implicit children, two variables).
+The parser and formatter are ours, written fresh in Rust from the
+behaviour of Emmet's reference implementation (`@emmetio/abbreviation`
+and Emmet's markup formatter, also MIT); the crate's README says how to
+update the data.
 
 `crates/fe-syntax/src/indent.rs` reimplements in Rust the walk of
 nvim-treesitter's `indent.lua` that works a row's indentation out from those

@@ -90,6 +90,11 @@ tree-sitter-batch (highlight query, adapted in extensions/grammars/batch/highlig
 Copyright (c) 2026 WharfLab
 Licensed under the MIT License.
 
+Emmet (snippet table and lorem ipsum vocabulary, copied into crates/fe-emmet/data
+from emmetio/emmet 9f0944960ec3f14c994dfbe23a925e55858c7f43)
+Copyright (c) 2020 Sergey Chikuyonok <serge.che@gmail.com>
+Licensed under the MIT License.
+
 Lucide icons (lucide-icons/lucide 1.52.0, in kiln/crates/kiln-ui/assets/icons;
 stroke width set to 1.75)
 Copyright (c) 2026 Lucide Icons and Contributors.

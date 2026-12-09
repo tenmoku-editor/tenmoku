@@ -37,6 +37,7 @@ fe-syntax = { path = "crates/fe-syntax" }
 fe-language-gallery = { path = "crates/fe-language-gallery" }
 fe-project = { path = "crates/fe-project" }
 fe-structural = { path = "crates/fe-structural" }
+fe-emmet = { path = "crates/fe-emmet" }
 fe-remote-proto = { path = "crates/fe-remote-proto" }
 tenmoku-server = { path = "crates/tenmoku-server" }
 fe-remote-client = { path = "crates/fe-remote-client" }
