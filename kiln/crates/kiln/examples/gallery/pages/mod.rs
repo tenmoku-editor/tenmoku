@@ -11,9 +11,11 @@ mod prompts;
 mod text;
 mod theme;
 
+use std::cell::RefCell;
+
 use gpui::{
-    App, Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, div,
-    px,
+    App, Context, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString, Styled as _,
+    Window, div, px,
 };
 use kiln::{
     prelude::*,
@@ -117,12 +119,38 @@ pub(crate) fn labelled(
         .child(content)
 }
 
+thread_local! {
+    /// The page root a scene asked to open at its end, and the handle it
+    /// scrolls with: [`scroll_to_end`].
+    static AT_END: RefCell<Option<(&'static str, ScrollHandle)>> = const { RefCell::new(None) };
+}
+
+/// Opens the page whose root is `id` ([`page_root`]) scrolled to its end
+/// the next time a window draws it, as a screenshot scene shows a long
+/// page's last sections.
+#[allow(dead_code, reason = "for gallery-screenshots")]
+pub(crate) fn scroll_to_end(id: &'static str) {
+    let handle = ScrollHandle::new();
+    handle.scroll_to_bottom();
+    AT_END.with(|at_end| *at_end.borrow_mut() = Some((id, handle)));
+}
+
 /// A page's root: it scrolls, on the window's background. The sidebar
 /// beside it is on the panel colour.
 pub(crate) fn page_root(id: &'static str, cx: &App) -> ScrollArea {
-    ScrollArea::new(id)
+    let root = ScrollArea::new(id)
         .size_full()
-        .bg(cx.theme().colors.surface.background)
+        .bg(cx.theme().colors.surface.background);
+    let at_end = AT_END.with(|at_end| {
+        let mut at_end = at_end.borrow_mut();
+        let asked = at_end.as_ref().is_some_and(|(asked, _)| *asked == id);
+        asked.then(|| at_end.take()).flatten()
+    });
+    match at_end {
+        // The area keeps the handle it's first drawn with.
+        Some((_, handle)) => root.track_scroll(&handle),
+        None => root,
+    }
 }
 
 /// A page's frame: its title and a line saying what it shows, then its

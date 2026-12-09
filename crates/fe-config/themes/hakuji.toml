@@ -112,6 +112,15 @@ inactive = "#f2f2f4"
 base = "#3a5f81"
 soft = "#e8eff7"
 
+# Restricted Mode, a folder opened without trust: its band, pill and chip
+# ground, label, shield glyph and edge. The ground is the chrome moved 22% to
+# kiseto, with sumi text and kiseto marks.
+[restricted]
+ground = "#d7d4be"
+text = "#1f2328"
+icon = "#776a00"
+border = "#776a00"
+
 [editor]
 background = "#ffffff"
 # Variable: ink.

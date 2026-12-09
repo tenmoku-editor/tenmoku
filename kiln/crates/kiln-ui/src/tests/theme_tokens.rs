@@ -439,6 +439,9 @@ fn assert_high_contrast(name: &str, normal: &Tokens, high: &Tokens) {
         "list.row_hover",
         "list.row_selected",
         "list.row_selected_inactive",
+        "restricted.text",
+        "restricted.icon",
+        "restricted.border",
     ]
     .into();
     for &(key, rule) in RULES {

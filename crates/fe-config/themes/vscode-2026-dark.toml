@@ -94,6 +94,15 @@ active_text = "#BFBFBF"
 thumb = "#A8A9AA85"
 thumb_hover = "#A8A9AA90"
 
+# Restricted Mode, a folder opened without trust: its band, pill and chip
+# ground, label, shield glyph and edge. The ground is the chrome moved 22% to
+# the warning amber.
+[restricted]
+ground = "#463D31"
+text = "#BFBFBF"
+icon = "#E5BA7D"
+border = "#E5BA7D"
+
 [editor]
 background = "#121314"
 foreground = "#BBBEBF"

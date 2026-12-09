@@ -21,9 +21,9 @@ pub use color::Color;
 pub use file::{ALIAS_TABLE, ALIASES, THEME_VERSION, ThemeFile};
 pub use tokens::{
     Accent, Agent, Border, Contrast, HIGH_CONTRAST_FAINT, HIGH_CONTRAST_TEXT, List, ROW_GROUNDS,
-    RULES, Rule, SOFT, Scrollbar, State, Status, Surface, TOKEN_GROUPS, TOKEN_KEYS, Tab, Text,
-    Tokens, Vcs, at_least, contrast_ratio, high_contrast, least_contrast, luminance, over, resolve,
-    room_for_text, rule, surface_grounds, text_grounds,
+    RULES, Restricted, Rule, SOFT, Scrollbar, State, Status, Surface, TOKEN_GROUPS, TOKEN_KEYS,
+    Tab, Text, Tokens, Vcs, at_least, contrast_ratio, high_contrast, least_contrast, luminance,
+    oklab, over, resolve, room_for_text, rule, surface_grounds, text_grounds,
 };
 use toml::Table;
 

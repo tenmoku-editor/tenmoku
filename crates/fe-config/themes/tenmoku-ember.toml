@@ -51,6 +51,16 @@ active_text = "#e3d6c3"
 [agent]
 base = "#8d9bb0"
 
+# Restricted Mode, a folder opened without trust: its band, pill and chip
+# ground, label, shield glyph and edge. The ground is the chrome moved 22% to
+# the warning amber; the active tab's text, as the primary text is under 4.5:1
+# on it.
+[restricted]
+ground = "#42331d"
+text = "#e3d6c3"
+icon = "#e0a84e"
+border = "#e0a84e"
+
 [editor]
 background = "#1c1814"
 foreground = "#e3d6c3"

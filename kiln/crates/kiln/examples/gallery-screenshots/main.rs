@@ -71,6 +71,11 @@ fn capture(
     size: Size<Pixels>,
 ) -> Result<RgbaImage> {
     cx.update_app(|cx| cx.set_theme_mode(mode));
+    // The Theme page is far longer than a window: its scene shows its end,
+    // the groups added last.
+    if page == Page::Theme {
+        pages::scroll_to_end("theme-page");
+    }
     let window = cx.open_offscreen_window(size, |window, cx| {
         let gallery = cx.new(|cx| Gallery::new(window, cx));
         gallery.update(cx, |gallery, cx| gallery.show(page, window, cx));

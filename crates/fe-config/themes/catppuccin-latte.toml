@@ -101,6 +101,16 @@ active_text = "#8839EF"
 thumb = "#ACB0BE80"
 thumb_hover = "#9CA0B0"
 
+# Restricted Mode, a folder opened without trust: its band, pill and chip
+# ground, label, shield glyph and edge. The ground is the mantle moved 22% to
+# peach; the glyph and edge a darker peach, as peach itself is under 3:1 on the
+# light grounds.
+[restricted]
+ground = "#EBCCBD"
+text = "#4C4F69"
+icon = "#B24608"
+border = "#B24608"
+
 [editor]
 background = "#EFF1F5"
 foreground = "#4C4F69"

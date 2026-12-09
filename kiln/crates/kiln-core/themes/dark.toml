@@ -48,3 +48,13 @@ active_text = "#c8ccd4"
 # An agent's colour, which must never be the accent: a quiet silver-blue.
 [agent]
 base = "#8d9bb0"
+
+# Restricted Mode, a folder opened without trust: its band, pill and chip
+# ground, label, shield glyph and edge. The ground is the chrome moved 22% to
+# the warning amber; the text is the active tab's, as the primary text is under
+# 4.5:1 on it.
+[restricted]
+ground = "#3c3129"
+text = "#c8ccd4"
+icon = "#d19a66"
+border = "#d19a66"

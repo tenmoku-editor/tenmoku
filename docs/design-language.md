@@ -215,6 +215,29 @@ Git log's lane colours read it (`crates/fe-workbench/src/git_panel.rs:letter_col
 | `vcs.ignored` | Ignored | Same as `text.muted` |
 | `vcs.conflict` | An unresolved merge conflict | Same as `status.warning` |
 
+### restricted
+
+Restricted Mode: a folder opened without trust. Its band in the title bar, its pill
+and its chip sit on an amber ground apart from the chrome, and the project tree's
+root row carries its shield. Nothing draws them yet; T2326's later parts do. Kiln
+Dark, Kiln Light and every bundled kiln theme set all four, held to their floors at
+normal contrast, under Increase Contrast and with the colour-blind tables
+(`crates/fe-config/tests/restricted_tokens.rs`): the label 4.5:1 on the ground and
+on a hovered chip, the shield 3:1 on the ground, the panel and the root row's drop
+tint, the edge 3:1 against the chrome and the ground, and the ground at least 0.05
+from `surface.chrome` in OKLab. Increase Contrast keeps the ground and lifts the
+label to 7:1 and the shield and edge to 4.5:1
+(`kiln/crates/kiln-core/src/theme/tokens.rs:high_contrast`). A light theme's
+warning is often too pale for the shield and edge, so those take a darker amber.
+`kiln/crates/kiln-core/src/theme/tokens.rs:Restricted`.
+
+| Token | For | If left out |
+| --- | --- | --- |
+| `restricted.ground` | The band's, the pill's and the chip's ground | `surface.chrome` 22% towards `status.warning` |
+| `restricted.text` | A label on the ground | Same as `text.primary` |
+| `restricted.icon` | The shield glyph, on the ground and in the project tree | Same as `status.warning` |
+| `restricted.border` | The band's edge and the chip's outline | Same as `status.warning` |
+
 ### Editor and syntax colours
 
 `crates/fe-config/src/theme.rs:EditorColors` is the `[editor]` table, its keys in

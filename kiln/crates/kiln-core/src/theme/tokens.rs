@@ -235,6 +235,19 @@ tokens! {
         /// An unresolved merge conflict.
         conflict,
     }
+    /// Restricted Mode: a folder opened without trust, its band in the
+    /// title bar, its pill and its chip. Amber, apart from the chrome it
+    /// sits in.
+    restricted: Restricted {
+        /// The band's, the pill's and the chip's ground.
+        ground,
+        /// A label on the ground.
+        text,
+        /// The shield glyph, on the ground and in the project tree.
+        icon,
+        /// The band's edge and the chip's outline.
+        border,
+    }
 }
 
 /// How a token follows others when a theme doesn't set it.
@@ -342,6 +355,13 @@ pub const RULES: &[(&str, Rule)] = &[
     ("vcs.untracked", Rule::Same("status.success")),
     ("vcs.ignored", Rule::Same("text.muted")),
     ("vcs.conflict", Rule::Same("status.warning")),
+    (
+        "restricted.ground",
+        Rule::Mix("surface.chrome", "status.warning", 0.22),
+    ),
+    ("restricted.text", Rule::Same("text.primary")),
+    ("restricted.icon", Rule::Same("status.warning")),
+    ("restricted.border", Rule::Same("status.warning")),
 ];
 
 /// A soft ground's alpha: a signal's colour at 15%.
@@ -446,7 +466,13 @@ pub const ROW_GROUNDS: [&str; 6] = [
 ///   background, so the muted text's colour unless a border is stronger
 ///   already;
 /// - `state.focus_ring` and `list.row_focus_border` opaque (the ring's
-///   2 px is kiln-ui's `FOCUS_RING`).
+///   2 px is kiln-ui's `FOCUS_RING`);
+/// - Restricted Mode's ground as it is, and its marks fitted to the
+///   grounds each is drawn on: `restricted.text` at least
+///   [`HIGH_CONTRAST_TEXT`] on the ground and on a hovered chip,
+///   `restricted.icon` at least [`HIGH_CONTRAST_FAINT`] on the ground, the
+///   panel and a drop-tinted root row, and `restricted.border` at least
+///   that against the chrome and the ground.
 ///
 /// Tokens derived from these follow them ([`RULES`]), as `vcs.ignored`
 /// follows `text.muted`; every other token keeps its colour.
@@ -503,7 +529,54 @@ pub fn high_contrast(tokens: &Tokens) -> Tokens {
         ),
     ];
     set.extend(ROW_GROUNDS.map(|key| (key, *rows.get(key).expect("row grounds are tokens"))));
+    // The ground stays, though it derives from the chrome and the warning:
+    // the marks were fitted to it.
+    let restricted = &tokens.restricted;
+    let grounds = restricted_grounds(tokens, rows.state.hover);
+    set.extend([
+        ("restricted.ground", restricted.ground),
+        (
+            "restricted.text",
+            at_least(restricted.text, &grounds.text, HIGH_CONTRAST_TEXT),
+        ),
+        (
+            "restricted.icon",
+            at_least(restricted.icon, &grounds.icon, HIGH_CONTRAST_FAINT),
+        ),
+        (
+            "restricted.border",
+            at_least(restricted.border, &grounds.border, HIGH_CONTRAST_FAINT),
+        ),
+    ]);
     resolve(set, Some(tokens))
+}
+
+/// How strongly kiln-ui's tree rows tint a row a drop would go in:
+/// `state.drop_target` at this opacity (`TreeRow::drop_color`).
+const DROP_TINT: f32 = 0.2;
+
+/// What Restricted Mode's marks are drawn on, each opaque.
+struct RestrictedGrounds {
+    /// The label's: the ground over the chrome, and a hovered chip
+    /// (`hover` over that).
+    text: [Color; 2],
+    /// The shield's: the ground, the panel (the project tree), and the
+    /// tree's root row tinted as a drop target over the panel.
+    icon: [Color; 3],
+    /// The edge's: the chrome and the ground.
+    border: [Color; 2],
+}
+
+fn restricted_grounds(tokens: &Tokens, hover: Color) -> RestrictedGrounds {
+    let [_, panel, chrome, _] = surface_grounds(tokens);
+    let ground = over(tokens.restricted.ground, chrome);
+    let drop = tokens.state.drop_target;
+    let alpha = (f32::from(drop.a()) * DROP_TINT).round() as u8;
+    RestrictedGrounds {
+        text: [ground, over(hover, ground)],
+        icon: [ground, panel, over(drop.with_alpha(alpha), panel)],
+        border: [chrome, ground],
+    }
 }
 
 /// `row`, a background drawn over each of `surfaces` with text on it, as
@@ -578,6 +651,29 @@ pub fn luminance(color: Color) -> f32 {
         }
     };
     0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+}
+
+/// An opaque colour in OKLab: lightness, then a and b (Björn Ottosson's
+/// matrices), for how far apart two colours look.
+pub fn oklab(color: Color) -> [f64; 3] {
+    let linear = |channel: u8| {
+        let c = f64::from(channel) / 255.;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let [r, g, b] = [color.r(), color.g(), color.b()].map(linear);
+    let l = 0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b;
+    let m = 0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b;
+    let s = 0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b;
+    let [l, m, s] = [l, m, s].map(f64::cbrt);
+    [
+        0.210_454_255_3 * l + 0.793_617_785_0 * m - 0.004_072_046_8 * s,
+        1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s,
+        0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s,
+    ]
 }
 
 /// WCAG's contrast ratio of two opaque colours, 1 to 21.
