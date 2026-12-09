@@ -17,14 +17,14 @@ use crate::Workbench;
 const VIM_FLAG: &str = "vim";
 
 /// Seconds since the epoch.
-pub(super) fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0, |since| since.as_secs() as i64)
 }
 
 /// How long ago `seconds` was: `just now`, `5 minutes ago`, `1 day ago`,
 /// as the branch picker says it.
-pub(super) fn ago(seconds: i64) -> String {
+pub(crate) fn ago(seconds: i64) -> String {
     const MINUTE: i64 = 60;
     const HOUR: i64 = 60 * MINUTE;
     const DAY: i64 = 24 * HOUR;

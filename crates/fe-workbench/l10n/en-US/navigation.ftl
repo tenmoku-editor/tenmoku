@@ -204,6 +204,26 @@ workbench-navigation-local-history-not-a-version = Open a Local History version 
 workbench-navigation-local-history-restore-moved = { $name } changed while it was restored
 workbench-navigation-local-history-restore-moved-detail = It wasn't restored. Try again.
 
+## A file's timeline (file_timeline.rs): its commits, local history entries
+## and undo states, as one list.
+
+# A commit: its short id and summary, author, and how long ago.
+workbench-navigation-timeline-commit = { $short } { $summary } · { $author } · { $ago }
+# A local history entry: why it was kept ($reason is saved or external),
+# when ($stamp) and its size.
+workbench-navigation-timeline-history = { $reason ->
+        [saved] Saved
+       *[external] Changed on disk
+    } · { $stamp } · { $size }
+# An undo state: its change number, how long ago, and the bytes it inserted
+# and removed.
+workbench-navigation-timeline-change = Change { $seq } · { $ago } · +{ $inserted } −{ $removed }
+# The day a point falls on, when it's today or yesterday.
+workbench-navigation-timeline-today = Today
+workbench-navigation-timeline-yesterday = Yesterday
+workbench-navigation-timeline-no-history = Local history isn't kept
+workbench-navigation-timeline-change-gone = Change { $seq } is no longer kept
+
 ## The ignore assist's hover over a pattern.
 ##
 ## $count is how many paths it matches; $paths lists those shown, as a

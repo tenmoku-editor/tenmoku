@@ -57,6 +57,13 @@ mod local_history_view;
 #[path = "local_history_view_tests.rs"]
 mod local_history_view_tests;
 
+#[path = "file_timeline.rs"]
+mod file_timeline;
+
+#[cfg(test)]
+#[path = "file_timeline_tests.rs"]
+mod file_timeline_tests;
+
 #[path = "provenance_column.rs"]
 pub(crate) mod provenance_column;
 
