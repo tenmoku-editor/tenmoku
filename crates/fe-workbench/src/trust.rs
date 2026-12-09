@@ -31,9 +31,9 @@
 use std::path::{Path, PathBuf};
 
 use fe_host::{HostId, ProjectLocation, RemotePath};
-use gpui::{App, Context, Window};
+use gpui::{App, Context, PromptButton, PromptLevel, SharedString, Window};
 use kiln::core::layout::LocationKey;
-use kiln_l10n::{text, tr};
+use kiln_l10n::{text, tr, verbatim};
 #[cfg(test)]
 pub(crate) use kiln_shell::trust::decide;
 use kiln_shell::trust::{RootTrust, TrustHost, TrustPrompt};
@@ -180,10 +180,13 @@ impl TrustHost for Workbench {
         &mut self.trust
     }
 
-    /// A remote root settled untrusted (Don't Trust, or remembered so):
-    /// the restricted-mode notice says what's off, and that the project's
-    /// plugins never load in a remote window, with a Trust Folder button.
+    /// The root's decision settled: Restricted Mode is shown as it is now
+    /// ([`Workbench::show_restricted`]). A remote root settled untrusted
+    /// (Don't Trust, or remembered so): the restricted-mode notice says
+    /// what's off, and that the project's plugins never load in a remote
+    /// window, with a Trust Folder button.
     fn root_decided(&mut self, decided: Option<bool>, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_restricted(cx);
         let Some(location) = self.location.as_ref().filter(|l| l.is_remote()) else {
             return;
         };
@@ -217,6 +220,105 @@ impl TrustHost for Workbench {
         })
         .detach();
     }
+
+    /// Restricted Mode turned on (`restricted`) or off: shown on the next
+    /// frame, and said to a screen reader if the root was already shown
+    /// as it was, not as it first resolves ([`Workbench::show_restricted`]).
+    fn restricted_changed(&mut self, restricted: bool, _: &mut Window, cx: &mut Context<Self>) {
+        let bar = self.status_bar().clone();
+        let known =
+            bar.read(cx).trust_root().is_some() && bar.read(cx).trust_root() == self.trust.folder();
+        self.show_restricted(cx);
+        if !known {
+            return;
+        }
+        let said = match restricted {
+            true => tr!("workbench-chrome-restricted-on"),
+            false => tr!("workbench-chrome-restricted-off"),
+        };
+        #[cfg(test)]
+        bar.update(cx, |bar, _| bar.said_restricted(said.clone()));
+        fe_ui::announce(cx, said, fe_ui::Politeness::Polite);
+    }
+}
+
+/// The command that reviews the root's trust ([`Workbench::manage_trust`]):
+/// what the Restricted Mode pill and the tree's shield run.
+pub(crate) const MANAGE_TRUST: &str = verbatim!("workbench.manage_trust");
+
+/// A root in Restricted Mode, as the status bar's pill and the project
+/// tree's shield show it: what they say of it is resolved as they draw,
+/// so it follows the locale.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Restricted(LocationKey);
+
+impl Restricted {
+    /// Its name, to a screen reader, and the pill's text.
+    pub(crate) fn label() -> SharedString {
+        tr!("workbench-chrome-restricted-label")
+    }
+
+    /// What it means, the tooltip and the description: the root's full
+    /// path (a remote one's with its host), that its code won't run, and
+    /// that activating it reviews its trust.
+    pub(crate) fn detail(&self) -> SharedString {
+        let uri = match &self.0 {
+            LocationKey::Local(path) => {
+                let folder = path.display().to_string();
+                return tr!("workbench-chrome-restricted-detail", folder = folder);
+            }
+            LocationKey::Remote(uri) => uri,
+        };
+        match ProjectLocation::parse(uri) {
+            Ok(ProjectLocation::Remote { host, path }) => tr!(
+                "workbench-chrome-restricted-detail-remote",
+                folder = path.to_string(),
+                host = host.to_string()
+            ),
+            _ => tr!("workbench-chrome-restricted-detail", folder = uri.clone()),
+        }
+    }
+}
+
+/// What Manage Folder Trust… asks of a trusted folder at `folder`: whether
+/// to stop trusting it, a remote one's on its host.
+fn untrust_prompt(folder: &LocationKey) -> (String, String) {
+    let uri = match folder {
+        LocationKey::Local(path) => {
+            let folder = path.display().to_string();
+            let detail = tr!("workbench-extensions-trust-untrust-detail", folder = folder);
+            return (
+                tr!("workbench-extensions-trust-untrust-question").into(),
+                detail.into(),
+            );
+        }
+        LocationKey::Remote(uri) => uri,
+    };
+    let Ok(ProjectLocation::Remote { host, path }) = ProjectLocation::parse(uri) else {
+        let detail = tr!(
+            "workbench-extensions-trust-untrust-detail",
+            folder = uri.clone()
+        );
+        return (
+            tr!("workbench-extensions-trust-untrust-question").into(),
+            detail.into(),
+        );
+    };
+    let name = (path.file_name()).map_or_else(
+        || path.to_string(),
+        |name| String::from_utf8_lossy(name).into_owned(),
+    );
+    let question = tr!(
+        "workbench-extensions-trust-untrust-remote-question",
+        folder = name,
+        host = host.to_string()
+    );
+    let detail = tr!(
+        "workbench-extensions-trust-untrust-remote-detail",
+        folder = path.to_string(),
+        host = host.to_string()
+    );
+    (question.into(), detail.into())
 }
 
 /// How long after its `failures`th failure a remote root's resolution is
@@ -337,6 +439,66 @@ impl Workbench {
     /// its nearest decided ancestor's (on its own host, for a remote root).
     pub fn root_trusted(&self) -> bool {
         self.trust.trusted()
+    }
+
+    /// Shows Restricted Mode as it is now: the status bar's pill and the
+    /// project tree's shield while the root is restricted
+    /// ([`RootTrust::restricted`]), neither otherwise. The bar keeps the
+    /// resolved root it was last told of, so a flip can tell a change from
+    /// the root's first resolve.
+    pub(crate) fn show_restricted(&mut self, cx: &mut Context<Self>) {
+        let folder = self.trust.folder().cloned();
+        let shown = (folder.clone())
+            .filter(|_| self.trust.restricted(cx))
+            .map(Restricted);
+        let bar = self.status_bar().clone();
+        bar.update(cx, |bar, cx| bar.set_restricted(folder, shown.clone(), cx));
+        let panel = self.panel().clone();
+        panel.update(cx, |panel, cx| panel.set_restricted(shown, cx));
+    }
+
+    /// Manage Folder Trust…: asks about the resolved root's trust. In
+    /// Restricted Mode, as its first open did, with Trust and Stay
+    /// Restricted (and Escape) buttons; trusted, whether to stop, with
+    /// Untrust and Keep Trusted (and Escape). The answer is the folder's
+    /// own decision, for every window; Stay Restricted, Keep Trusted and
+    /// Escape decide nothing. With no root, one not resolved, or the
+    /// first-open prompt showing, nothing.
+    pub(crate) fn manage_trust(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.trust.asking() {
+            return;
+        }
+        let Some(folder) = self.trust.folder().cloned() else {
+            return;
+        };
+        let trusted = self.trust.trusted();
+        if !trusted && !self.trust.restricted(cx) {
+            return;
+        }
+        let ((question, detail), buttons) = match trusted {
+            true => (
+                untrust_prompt(&folder),
+                [
+                    PromptButton::ok(tr!("workbench-extensions-trust-manage-untrust")),
+                    PromptButton::cancel(tr!("workbench-extensions-trust-manage-keep")),
+                ],
+            ),
+            false => (
+                prompt().text(&folder),
+                [
+                    PromptButton::ok(tr!("workbench-extensions-trust-manage-trust")),
+                    PromptButton::cancel(tr!("workbench-extensions-trust-manage-stay")),
+                ],
+            ),
+        };
+        let answer = window.prompt(PromptLevel::Warning, &question, Some(&detail), &buttons, cx);
+        cx.spawn(async move |_, cx| {
+            // Gone without an answer, or the second button: as it was.
+            if let Ok(0) = answer.await {
+                cx.update(|cx| kiln_shell::trust::decide_location(&folder, !trusted, cx));
+            }
+        })
+        .detach();
     }
 
     /// Records whether the root's folder is trusted, as Trust This Folder

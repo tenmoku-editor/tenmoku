@@ -2294,6 +2294,13 @@ impl Workbench {
         self.trust_command(false, cx);
     }
 
+    /// Manage Folder Trust…
+    #[command(id = "workbench.manage_trust")]
+    fn manage_trust_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.manage_trust(cx.window, cx.cx);
+    }
+
     /// Vim: Cancel Filter
     #[command(id = "workbench.cancel_vim_filter")]
     fn cancel_vim_filter_command(&mut self, cx: &mut Cx<Self>) {

@@ -282,6 +282,7 @@ mod remote_pty_window;
 mod remote_trust_not_local;
 mod remote_window;
 mod restore_lsp_clean;
+mod restricted_mode;
 mod run_consent;
 mod run_process;
 mod run_widget_b3;
@@ -397,6 +398,39 @@ pub(crate) fn open_with_hosts(
         }
     });
     (workbench, cx, loaded.get())
+}
+
+/// A trust file under a state directory in `state`, not made yet, with
+/// `trusted` already trusted in it.
+pub(crate) fn trust_file(state: &tempfile::TempDir, trusted: &[&Path]) -> std::path::PathBuf {
+    let decided: Vec<_> = trusted.iter().map(|folder| (*folder, true)).collect();
+    trust_file_deciding(state, &decided)
+}
+
+/// [`trust_file`], with each folder of `decided` trusted (`true`) or
+/// untrusted (`false`) in it. Called again, it adds to what's there.
+pub(crate) fn trust_file_deciding(
+    state: &tempfile::TempDir,
+    decided: &[(&Path, bool)],
+) -> std::path::PathBuf {
+    let file = state.path().join("state").join("trust.toml");
+    let mut store = fe_config::trust::TrustStore::load(&file);
+    for (folder, trusted) in decided {
+        let folder = fe_config::trust::canonical(folder);
+        store.set(&folder, *trusted).unwrap();
+    }
+    file
+}
+
+/// A new folder `name` in `dir`, by its canonical path; `/` in `name`
+/// separates folders within folders.
+pub(crate) fn trust_folder(dir: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+    // A part at a time, so the path reads as the trust prompt shows it
+    // (`\` on Windows).
+    let base = fe_config::trust::canonical(dir.path());
+    let path = (name.split('/')).fold(base, |path, part| path.join(part));
+    std::fs::create_dir_all(&path).unwrap();
+    path
 }
 
 /// A workbench rooted at `root`.

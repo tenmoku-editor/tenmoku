@@ -981,6 +981,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `workbench.keep_editor` | Keep Editor | — | — |
 | `workbench.last_editor_in_group` | Last Editor in Group | — | — |
 | `workbench.link_extension_folder` | Extensions: Install Folder for Development… | — | — |
+| `workbench.manage_trust` | Manage Folder Trust… | — | — |
 | `workbench.new_file` | New File | <kbd>⌘N</kbd> | <kbd>Ctrl+N</kbd> |
 | `workbench.next_tab` | Next Tab | <kbd>&#93; B</kbd>, <kbd>⇧⌘&#93;</kbd> | <kbd>&#93; B</kbd>, <kbd>Ctrl+PageDown</kbd> |
 | `workbench.open_editor_at_index1` | Open Editor at Index 1 | <kbd>⌃1</kbd> | <kbd>Alt+1</kbd> |

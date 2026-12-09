@@ -428,6 +428,7 @@ command-workbench-install_plugin_from_registry = Extensions: Install Plugin from
 command-workbench-keep_editor = Keep Editor
 command-workbench-last_editor_in_group = Last Editor in Group
 command-workbench-link_extension_folder = Extensions: Install Folder for Development…
+command-workbench-manage_trust = Manage Folder Trust…
 command-workbench-new_file = New File
 command-workbench-next_tab = Next Tab
 command-workbench-open_editor_at_index1 = Open Editor at Index 1

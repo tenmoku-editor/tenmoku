@@ -20,7 +20,9 @@
 //! row the list shows ([`ProjectPanel::selection`]).
 //!
 //! The tree's first row is the root, the folder's name in its own case;
-//! rows are 24 px, in UI body. The dock's header names the view
+//! rows are 24 px, in UI body. While the window's folder isn't trusted the
+//! root's row ends with Restricted Mode's shield, which reviews its trust
+//! ([`ProjectPanel::set_restricted`]). The dock's header names the view
 //! ("Project") and carries its actions ([`pane_actions`]).
 //!
 //! Rows show git's status as the Changes panel lists it
@@ -70,13 +72,15 @@ use fe_ui::{
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     Global, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, ScrollStrategy, SharedString, Styled as _, Task,
-    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
+    ParentElement as _, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px,
+    uniform_list,
 };
 use kiln_l10n::{Text, text, tr, verbatim};
 use kiln_shell::PaneAction;
 
 use crate::git_panel;
+use crate::trust::{MANAGE_TRUST, Restricted};
 use crate::workbench::toast::{self, Toast};
 use ops::EditKind;
 
@@ -110,6 +114,13 @@ const REVEAL_ACTIVE: &str = verbatim!("project_panel.reveal_active");
 /// The root row's text's inset: where a depth-0 row's chevron starts, its
 /// selection box's inset and the row's padding.
 const ROOT_INSET: gpui::Pixels = px(10.);
+
+/// The root row's Restricted Mode shield, a button: its element id and
+/// debug selector.
+pub(crate) const RESTRICTED_ID: &str = verbatim!("project-root-restricted");
+
+/// The shield's glyph's size.
+const RESTRICTED_GLYPH: gpui::Pixels = px(14.);
 
 /// The colour of a row of git status `kind`: the theme's `vcs.*` token for
 /// it, never the accent, which is the user's focus.
@@ -406,6 +417,11 @@ pub struct ProjectPanel {
     /// The root row's text the last frame drew, if it drew one.
     #[cfg(test)]
     drawn_root: Option<String>,
+    /// The root in Restricted Mode, whose row shows the shield.
+    restricted: Option<Restricted>,
+    /// The shield's name and tooltip the last frame drew, if it drew it.
+    #[cfg(test)]
+    drawn_restricted: Option<(String, String)>,
     /// Each row the last frame drew tinted as where a drop would go, by
     /// name, and whether it drew the root so.
     #[cfg(test)]
@@ -545,6 +561,9 @@ impl ProjectPanel {
             drawn_status: Vec::new(),
             #[cfg(test)]
             drawn_root: None,
+            restricted: None,
+            #[cfg(test)]
+            drawn_restricted: None,
             #[cfg(test)]
             drawn_drop: Vec::new(),
             #[cfg(test)]
@@ -1969,6 +1988,19 @@ impl ProjectPanel {
         self.menu.is_some() || self.new_menu.is_some()
     }
 
+    /// Shows Restricted Mode's shield on the root's row for `restricted`,
+    /// none for `None`: the root's row is then drawn as ever.
+    pub(crate) fn set_restricted(
+        &mut self,
+        restricted: Option<Restricted>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.restricted != restricted {
+            self.restricted = restricted;
+            cx.notify();
+        }
+    }
+
     /// Says how many rows are selected to a screen reader, as the
     /// selection grows or shrinks by a click or a key.
     fn selected_count_changed(&mut self, cx: &mut Context<Self>) {
@@ -1980,6 +2012,58 @@ impl ProjectPanel {
         }
         fe_ui::announce(cx, said, fe_ui::Politeness::Polite);
     }
+}
+
+/// The root row's Restricted Mode shield for `root`: the 14 px
+/// shield-alert glyph in `restricted.icon`, a button named Restricted Mode
+/// with what that means as its tooltip and description, which runs
+/// `workbench.manage_trust`. A press leaves the focus where it is.
+fn restricted_shield(root: &Restricted, window: &mut Window, cx: &mut App) -> gpui::AnyElement {
+    let label = Restricted::label();
+    let detail = root.detail();
+    let color = cx.theme().colors.restricted.icon;
+    let tooltip = detail.clone();
+    let shield = div()
+        .id(RESTRICTED_ID)
+        .debug_selector(|| RESTRICTED_ID.into())
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .ml_1()
+        .size(RESTRICTED_GLYPH + px(4.))
+        .rounded(px(3.))
+        .cursor_pointer()
+        .hover(|style| style.bg(cx.theme().colors.list.row_hover))
+        .child(
+            gpui::svg()
+                .path(Icon::ShieldAlert.path())
+                .size(RESTRICTED_GLYPH)
+                .flex_none()
+                .text_color(color),
+        )
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_click(|_, window, cx| {
+            let manage = fe_command::Invocation::of(MANAGE_TRUST).expect("a valid command ID");
+            let dispatched =
+                kiln::platform::command_actions::dispatch_invocation(manage, window, cx);
+            if let Err(error) = dispatched {
+                log::warn!("{error}");
+            }
+        })
+        .tooltip(move |_, cx| {
+            let tooltip =
+                fe_ui::Tooltip::new(tooltip.clone(), None::<SharedString>, &fe_ui::ui_theme(cx));
+            cx.new(|_| tooltip).into()
+        });
+    let states = fe_ui::States {
+        description: Some(detail),
+        ..fe_ui::States::default()
+    };
+    fe_ui::node_with(shield, window, cx, Role::Button, label, states).into_any_element()
 }
 
 impl Render for ProjectPanel {
@@ -2029,6 +2113,18 @@ impl Render for ProjectPanel {
             self.drawn_root = root.clone();
             self.drawn_root_drop = root_drop;
         }
+        let shield = (self.root.is_some())
+            .then(|| {
+                self.restricted
+                    .as_ref()
+                    .map(|root| restricted_shield(root, window, cx))
+            })
+            .flatten();
+        #[cfg(test)]
+        {
+            self.drawn_restricted =
+                (shield.as_ref()).map(|_| (Restricted::label().into(), self.restricted_detail()));
+        }
         let root = root.map(|name| {
             div()
                 .debug_selector(|| "project-root".into())
@@ -2041,6 +2137,7 @@ impl Render for ProjectPanel {
                 .pr_2()
                 .font_weight(FontWeight::MEDIUM)
                 .child(div().min_w_0().truncate().child(name))
+                .children(shield)
         });
         let field = self.list_field().is_some();
         // How many rows the list holds, if it's drawn.
@@ -2507,6 +2604,16 @@ impl ProjectPanel {
     /// The root row's text the last frame drew, if it drew one.
     pub(crate) fn drawn_root(&self) -> Option<String> {
         self.drawn_root.clone()
+    }
+
+    /// The Restricted Mode shield's name and tooltip the last frame drew,
+    /// if it drew it.
+    pub(crate) fn drawn_restricted(&self) -> Option<(String, String)> {
+        self.drawn_restricted.clone()
+    }
+
+    fn restricted_detail(&self) -> String {
+        (self.restricted.as_ref()).map_or_else(String::new, |root| root.detail().into())
     }
 
     /// Each row the last frame drew tinted as where a drop would go, by

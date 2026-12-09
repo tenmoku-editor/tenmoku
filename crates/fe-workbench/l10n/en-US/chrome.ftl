@@ -24,6 +24,19 @@ workbench-chrome-agents-working = { $count ->
 workbench-chrome-go-to-file = Go to File
 workbench-chrome-settings = Settings
 
+## Restricted Mode (status_bar.rs, project_panel.rs, trust.rs)
+
+# The status bar's pill, and the accessible name of it and of the project
+# tree root's shield, while the window's folder isn't trusted.
+workbench-chrome-restricted-label = Restricted Mode
+# Their tooltip and description: $folder is the folder's full path.
+workbench-chrome-restricted-detail = { $folder } isn't trusted. Tenmoku won't run this folder's code: its language servers, tasks and debug configurations stay off. Activate to review the folder's trust.
+# A remote folder's: $folder is its path on $host, the host as typed.
+workbench-chrome-restricted-detail-remote = { $folder } on { $host } isn't trusted. Tenmoku won't run this folder's code: its language servers, tasks and debug configurations stay off. Activate to review the folder's trust.
+# Said to a screen reader as Restricted Mode turns on or off while the window is open.
+workbench-chrome-restricted-on = Restricted Mode on: Tenmoku won't run this folder's code
+workbench-chrome-restricted-off = Restricted Mode off: this folder is trusted
+
 ## The remote pill (remote_pill.rs), in a remote window's title bar
 
 # What the pill reads while connected with forwarded ports. $host is the

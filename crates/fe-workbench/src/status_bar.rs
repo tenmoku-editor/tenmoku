@@ -6,6 +6,8 @@
 //! endings and language on the right ([`fe_gpui::pane_item::status`]); and
 //! whatever items a host sets: on the left, after the mode, the error and
 //! warning counts, each with its glyph (`problems_panel.rs`);
+//! leftmost of all, while the window's folder isn't trusted, the
+//! Restricted Mode pill ([`StatusItem::TRUST`], [`restricted_item`]);
 //! on the right, first, the language server's (`lsp.rs`), and last the
 //! notification bell ([`StatusItem::NOTIFICATIONS`], kept in step by
 //! `notification_inbox_view.rs`). No branch: that is the title bar's
@@ -59,7 +61,10 @@ use kiln_shell::{
 };
 
 use crate::{
-    encoding_picker::CHANGE_ENCODING, operations::Operations, operations_status::OperationsStatus,
+    encoding_picker::CHANGE_ENCODING,
+    operations::Operations,
+    operations_status::OperationsStatus,
+    trust::{MANAGE_TRUST, Restricted},
 };
 
 pub(crate) use built_in::{language_label, plain_text};
@@ -136,6 +141,41 @@ impl StatusItem {
     /// The notification bell, an icon with no text, last on the right; a
     /// click runs `notifications.show`: priority [`BELL_PRIORITY`].
     pub const NOTIFICATIONS: &str = verbatim!("notifications");
+    /// `Restricted Mode`, a pill in the `restricted` colours with the
+    /// shield, while the window's folder isn't trusted; a click runs
+    /// `workbench.manage_trust`: leftmost on the left, priority
+    /// [`RESTRICTED_PRIORITY`].
+    pub const TRUST: &str = verbatim!("trust");
+}
+
+/// The Restricted Mode pill's priority: before every other item on the
+/// left, the vim mode's included.
+pub(crate) const RESTRICTED_PRIORITY: i32 = -1_000;
+
+/// The Restricted Mode pill for `root`, which reviews its trust: the
+/// shield and its label on the theme's `restricted` ground, with what it
+/// means as its tooltip and its description to a screen reader.
+pub(crate) fn restricted_item(root: &Restricted, cx: &App) -> kiln_shell::StatusItem {
+    let restricted = &cx.theme().colors.restricted;
+    let fill = kiln::ui::StatusFill {
+        background: restricted.ground,
+        foreground: restricted.text,
+    };
+    let label = Restricted::label();
+    let detail = root.detail();
+    let manage = Invocation::of(MANAGE_TRUST).expect("a valid command ID");
+    kiln_shell::StatusItem::new(
+        StatusItem::TRUST,
+        StatusSide::Left,
+        RESTRICTED_PRIORITY,
+        label.clone(),
+    )
+    .icon(fe_ui::Icon::ShieldAlert)
+    .fill(fill)
+    .name(label)
+    .description(detail.clone())
+    .tooltip(detail)
+    .command(manage)
 }
 
 /// The agents item's priority: after vim's message, which the operation in
@@ -228,6 +268,14 @@ pub struct StatusBar {
     bell: Option<(usize, bool)>,
     /// The lanes Working, for the `agents` item ([`StatusBar::set_agents`]).
     agents: usize,
+    /// The window's resolved root as trust last told the bar, and the
+    /// root in Restricted Mode, for the `trust` pill
+    /// ([`StatusBar::set_restricted`]).
+    trust_root: Option<kiln::core::layout::LocationKey>,
+    restricted: Option<Restricted>,
+    /// What was said of Restricted Mode turning on or off, in order.
+    #[cfg(test)]
+    said_restricted: Vec<SharedString>,
     /// The operation in progress, after the vim mode, while one runs
     /// ([`StatusBar::set_operations`]).
     operations: Option<Running>,
@@ -295,6 +343,28 @@ impl StatusBar {
             self.agents = working;
             cx.notify();
         }
+    }
+
+    /// Shows the `trust` pill for `restricted`, none for `None`; its text
+    /// is made as the bar renders, in the locale and theme then. `root` is
+    /// the window's resolved root, or `None` before it resolves.
+    pub(crate) fn set_restricted(
+        &mut self,
+        root: Option<kiln::core::layout::LocationKey>,
+        restricted: Option<Restricted>,
+        cx: &mut Context<Self>,
+    ) {
+        self.trust_root = root;
+        if self.restricted != restricted {
+            self.restricted = restricted;
+            cx.notify();
+        }
+    }
+
+    /// The window's resolved root as [`StatusBar::set_restricted`] last
+    /// gave it.
+    pub(crate) fn trust_root(&self) -> Option<&kiln::core::layout::LocationKey> {
+        self.trust_root.as_ref()
     }
 
     /// Shows the operation in progress of `operations`, after the vim mode,
@@ -387,10 +457,12 @@ impl StatusBar {
     pub(crate) fn items(&self, cx: &App) -> Vec<kiln_shell::StatusItem> {
         let colors = &cx.theme().colors;
         let agents = agents_item(self.agents, colors.agent.base, colors.agent.soft);
+        let restricted = (self.restricted.as_ref()).map(|root| restricted_item(root, cx));
         let bell = (self.bell)
             .map(|(needs_you, focus)| bell_item(needs_you, focus))
             .into_iter()
-            .chain(agents);
+            .chain(agents)
+            .chain(restricted);
         let Some(item) = self.item.as_deref() else {
             return self.items.merged(bell);
         };
@@ -430,13 +502,54 @@ impl StatusBar {
 impl Render for StatusBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(line) = self.render_line(cx) {
+            // Restricted Mode's pill stays, leftmost, before the line.
+            let pill = (self.restricted.as_ref()).map(|root| restricted_item(root, cx));
             #[cfg(test)]
             {
                 self.renders += 1;
-                self.drawn.clear();
+                self.drawn = (pill.iter())
+                    .map(|item| (item.side, item.id.clone(), item.text.clone()))
+                    .collect();
             }
+            // A press on it runs its command at once, before the line's
+            // press-outside handler cancels the line (both in GPUI's
+            // capture phase, the pill's first, as it's drawn first): the
+            // cancel would redraw the pill on the bar between the press and
+            // the release, and the click would be lost.
+            let pill = pill.map(|item| {
+                let colors = &cx.theme().colors;
+                div()
+                    .id("status-line-trust")
+                    .capture_any_mouse_down(|event, window, cx| {
+                        if event.button != gpui::MouseButton::Left {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        let manage = Invocation::of(MANAGE_TRUST).expect("a valid command ID");
+                        let dispatched = kiln::platform::command_actions::dispatch_invocation(
+                            manage, window, cx,
+                        );
+                        if let Err(error) = dispatched {
+                            log::warn!("{error}");
+                        }
+                    })
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(fe_ui::height::STATUS_BAR)
+                    .bg(colors.surface.chrome)
+                    .border_t_1()
+                    .border_color(colors.border.default)
+                    .child(kiln_shell::status::status_entry(item, cx))
+            });
             // In the bar's place, so in its landmark.
-            let line = div().id("status-bar-line").w_full().child(line);
+            let line = div()
+                .id("status-bar-line")
+                .w_full()
+                .flex()
+                .children(pill)
+                .child(div().flex_1().min_w_0().child(line));
             return StatusBarFrame::region(line, window, cx).into_any_element();
         }
         let items = self.items(cx);
@@ -457,14 +570,20 @@ impl Render for StatusBar {
         let Some(operation) = operation else {
             return self.widths.bar(items, cx).into_any_element();
         };
-        // The operation goes after the vim mode and its recording.
+        // The operation goes after Restricted Mode, the vim mode and its
+        // recording.
         let (left, right): (Vec<_>, Vec<_>) = items
             .into_iter()
             .partition(|item| item.side == StatusSide::Left);
         let after = left
             .iter()
             .take_while(|item| {
-                item.id == StatusItem::VIM_MODE || item.id == StatusItem::VIM_RECORDING
+                [
+                    StatusItem::TRUST,
+                    StatusItem::VIM_MODE,
+                    StatusItem::VIM_RECORDING,
+                ]
+                .contains(&item.id.as_ref())
             })
             .count();
         let mut entries: Vec<gpui::AnyElement> = left
@@ -496,6 +615,16 @@ impl StatusBar {
     /// How many times the bar has rendered.
     pub(crate) fn renders(&self) -> usize {
         self.renders
+    }
+
+    /// Notes `said`, said of Restricted Mode turning on or off.
+    pub(crate) fn said_restricted(&mut self, said: SharedString) {
+        self.said_restricted.push(said);
+    }
+
+    /// What was said of Restricted Mode turning on or off, in order.
+    pub(crate) fn restricted_said(&self) -> &[SharedString] {
+        &self.said_restricted
     }
 }
 

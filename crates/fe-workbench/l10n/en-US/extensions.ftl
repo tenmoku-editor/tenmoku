@@ -19,6 +19,28 @@ workbench-extensions-trust-remote-detail =
 workbench-extensions-trust-remote-plugins = Plugins from this project aren't loaded in remote windows.
 # The restricted-mode notice of a remote window whose folder isn't trusted: $folder is its path on $host; $plugins is workbench-extensions-trust-remote-plugins.
 workbench-extensions-trust-remote-restricted = Restricted mode: { $folder } on { $host } isn't trusted, so no language servers, tasks, runs or notebook kernels start in it. { $plugins }
+# Manage Folder Trust… (workbench.manage_trust) on a folder in Restricted
+# Mode asks workbench-extensions-trust-question, or the remote question, with
+# these two buttons; Escape is Stay Restricted.
+workbench-extensions-trust-manage-trust = Trust
+workbench-extensions-trust-manage-stay = Stay Restricted
+# On a trusted folder it asks whether to stop trusting it, with these two
+# buttons; Escape is Keep Trusted.
+workbench-extensions-trust-manage-untrust = Untrust
+workbench-extensions-trust-manage-keep = Keep Trusted
+workbench-extensions-trust-untrust-question = Stop trusting this folder?
+# $folder is the folder's full path.
+workbench-extensions-trust-untrust-detail =
+    { $folder }
+
+    Untrusting this folder puts it in Restricted Mode: Tenmoku stops starting language servers, tasks and debug configurations in it, so its code doesn't run. Its subfolders are untrusted too, unless they're trusted themselves.
+# A remote folder's: $folder is the folder's name, $host the host it's on, as typed.
+workbench-extensions-trust-untrust-remote-question = Stop trusting the folder { $folder } on { $host }?
+# $folder is the folder's path on $host.
+workbench-extensions-trust-untrust-remote-detail =
+    { $folder } on { $host }
+
+    Untrusting this folder puts it in Restricted Mode: Tenmoku stops starting language servers, tasks, runs and notebook kernels in it on { $host }, so its code doesn't run there. Its subfolders on { $host } are untrusted too, unless they're trusted themselves.
 # A notebook kernel's run asked for in a remote window.
 workbench-extensions-trust-remote-kernels = Notebook kernels don't run in remote windows yet.
 

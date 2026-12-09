@@ -409,6 +409,7 @@ const LISTED_ANYWHERE: &[&str] = &[
     "workbench.keep_editor",
     "workbench.last_editor_in_group",
     "workbench.link_extension_folder",
+    "workbench.manage_trust",
     "workbench.new_file",
     "workbench.next_tab",
     "workbench.open_editor_at_index1",

@@ -4,21 +4,19 @@
 
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
-use std::{
-    cell::RefCell,
-    fs,
-    path::{Path, PathBuf},
-    rc::Rc,
-};
+use std::{cell::RefCell, fs, path::Path, rc::Rc};
 
 use fe_buffer::Buffer;
 use fe_command::{ContextFrame, ContextStack, Invocation};
-use fe_config::trust::{Trust, TrustStore, canonical};
+use fe_config::trust::{Trust, TrustStore};
 use fe_gpui::{EditorSettings, EditorTheme, commands::RunCommand};
 use gpui::{Entity, Focusable as _, Subscription, TestAppContext, VisualTestContext};
 
 use super::{TrustChanged, set_trust_file};
-use crate::{Launch, Workbench};
+use crate::{
+    Launch, Workbench,
+    tests::{trust_file, trust_folder as folder},
+};
 
 /// A workbench in a window of its own, the [`TrustChanged`]s it emits, and
 /// the subscription that collects them.
@@ -107,26 +105,6 @@ fn init(cx: &mut TestAppContext) {
         fe_gpui::init(cx);
         crate::init(cx);
     });
-}
-
-/// A trust file under a state directory not made yet, with `trusted`
-/// already trusted in it.
-fn trust_file(state: &tempfile::TempDir, trusted: &[&Path]) -> PathBuf {
-    let file = state.path().join("state").join("trust.toml");
-    let mut store = TrustStore::load(&file);
-    for folder in trusted {
-        store.set(&canonical(folder), true).unwrap();
-    }
-    file
-}
-
-/// A new folder `name` in `dir`, by its canonical path.
-fn folder(dir: &tempfile::TempDir, name: &str) -> PathBuf {
-    // A part at a time, so the path reads as the prompt shows it (`\` on
-    // Windows).
-    let path = (name.split('/')).fold(canonical(dir.path()), |path, part| path.join(part));
-    fs::create_dir_all(&path).unwrap();
-    path
 }
 
 /// The pending prompt's detail, or `None`.
