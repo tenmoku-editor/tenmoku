@@ -1116,7 +1116,9 @@ fn pass(time: Duration, cx: &mut VisualTestContext) {
 #[gpui::test]
 fn an_empty_replay_replaces_the_saved_transcript_and_its_title_applies(cx: &mut TestAppContext) {
     let dirs = dirs();
+    let gate = dirs.fake.path().join("loaded");
     let script = json!({
+        "load_gate": gate,
         "replay": [{ "sessionUpdate": "session_info_update", "title": "As loaded" }],
         "turns": [{ "updates": ["Hello."] }],
     });
@@ -1126,6 +1128,7 @@ fn an_empty_replay_replaces_the_saved_transcript_and_its_title_applies(cx: &mut 
 
     reopen(&panel, id, cx);
     assert_eq!(texts(&panel, cx), ["Hello."]);
+    std::fs::write(&gate, "").unwrap();
     until(cx, |cx| blocked(&panel, cx).is_none() && !busy(&panel, cx));
     assert_eq!(texts(&panel, cx), Vec::<String>::new());
     let view = view(&panel, cx);
