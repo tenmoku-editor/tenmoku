@@ -150,3 +150,23 @@ pub fn lock_held(paths: &Paths) -> bool {
 pub fn exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
+
+/// Polls `daemon` until `seen` holds of its snapshot, for up to `limit`:
+/// false if it never did. Unlike [`Daemon::wait_for`], whose limit is
+/// nextest's own 60 s, a miss here is reported by the test's assert.
+pub fn wait_within(
+    daemon: &Daemon,
+    limit: std::time::Duration,
+    mut seen: impl FnMut(&tenmoku_server::Snapshot) -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if seen(&daemon.snapshot()) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+}

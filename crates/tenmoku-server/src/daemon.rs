@@ -252,6 +252,8 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
 
 /// A link over a connected socket. The writer's drop is the hang-up the
 /// peer reads as EOF: the reader's copy of the socket would hold it open.
+/// It shuts both directions: on macOS a write-only shutdown can go unseen
+/// by a peer read already blocked, while this end's reader is parked too.
 pub fn socket_link(stream: UnixStream) -> io::Result<Link> {
     struct Writer(UnixStream);
     impl io::Write for Writer {
@@ -264,7 +266,7 @@ pub fn socket_link(stream: UnixStream) -> io::Result<Link> {
     }
     impl Drop for Writer {
         fn drop(&mut self) {
-            let _ = self.0.shutdown(std::net::Shutdown::Write);
+            let _ = self.0.shutdown(std::net::Shutdown::Both);
         }
     }
     Ok(Link::new(stream.try_clone()?, Writer(stream)))

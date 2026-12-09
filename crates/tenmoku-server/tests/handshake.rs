@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{Host, client_config, handshake, location, run_daemon, socket_link};
+use common::{Host, client_config, handshake, location, run_daemon, socket_link, wait_within};
 use fe_remote_proto::testing::RawPeer;
 use fe_remote_proto::{
     BUILD, Config as MuxConfig, ControlOp, Event, HandshakeError, IoKind, Kind, Link, OpenTarget,
@@ -98,7 +98,13 @@ fn resuming_a_session_in_its_grace_attaches_to_it() {
     let (client, welcome) = handshake(socket_link(&host.paths()), client_config(), None).unwrap();
     let token = welcome.session;
     drop(client);
-    assert!(daemon.wait_for(|s| s.session(token).is_some_and(|s| !s.attached)));
+    assert!(
+        wait_within(daemon, std::time::Duration::from_secs(20), |s| s
+            .session(token)
+            .is_some_and(|s| !s.attached)),
+        "the daemon never saw the dropped client hang up: {:?}",
+        daemon.snapshot()
+    );
 
     let resume = Resume {
         session: token,
