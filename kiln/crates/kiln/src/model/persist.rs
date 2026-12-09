@@ -7,13 +7,13 @@
 use std::{
     cell::RefCell,
     fs,
-    io::Write as _,
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
 };
 
 use gpui::{App, Global, Task};
+use kiln_core::platform::{WriteOptions, write_atomic};
 use kiln_shell::persist::Writer;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -144,14 +144,12 @@ fn load<M: DeserializeOwned + Default>(path: &Path) -> M {
 
 /// Puts `bytes` in place at `path` whole, through a temporary file.
 fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let mut file = fs::File::create(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, path)
+    write_atomic(
+        path,
+        bytes,
+        WriteOptions {
+            create_dirs: true,
+            ..WriteOptions::default()
+        },
+    )
 }

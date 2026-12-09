@@ -28,11 +28,6 @@ reason = "A temporary file's name"
 
 [[literal]]
 file = "src/secrets.rs"
-text = ".{name}.{}.{}.tmp"
-reason = "A temporary file's name"
-
-[[literal]]
-file = "src/secrets.rs"
 text = "ext.{}.{name}"
 reason = "A secret's account in the platform's store"
 

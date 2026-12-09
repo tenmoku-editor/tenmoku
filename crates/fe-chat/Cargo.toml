@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 fe-buffer.workspace = true
 futures.workspace = true
+kiln-core.workspace = true
 kiln-l10n.workspace = true
 serde.workspace = true
 serde_json.workspace = true

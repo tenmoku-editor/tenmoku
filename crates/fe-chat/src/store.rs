@@ -7,13 +7,13 @@
 //! with no `kind` is an API chat, as every file written before Claude Agent
 //! is.
 
+use kiln_core::platform::{WriteOptions, write_atomic};
 use kiln_l10n::tr;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -164,9 +164,6 @@ impl std::error::Error for StoreError {}
 /// saving or deleting one chat take turns.
 static WRITING: Mutex<()> = Mutex::new(());
 
-/// Tells the temporary files of concurrent saves apart.
-static TEMPORARIES: AtomicU64 = AtomicU64::new(0);
-
 /// What a file holds, to write.
 #[derive(Serialize)]
 struct Saved<'a> {
@@ -270,8 +267,6 @@ impl ChatStore {
 
     fn write(&self, body: Body<'_>, base: Option<u64>) -> Result<u64, StoreError> {
         let file = self.file(body.id());
-        let unique = TEMPORARIES.fetch_add(1, Ordering::Relaxed);
-        let tmp = file.with_extension(format!("json.{}-{unique}.tmp", std::process::id()));
         let io = |path: &Path| {
             let path = path.to_owned();
             move |error| StoreError::Io { path, error }
@@ -304,22 +299,16 @@ impl ChatStore {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&self.dir).map_err(io(&self.dir))?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let written = options.open(&tmp).and_then(|mut out| {
-            out.write_all(&text)?;
-            out.sync_all()
-        });
-        if let Err(error) = written {
-            fs::remove_file(&tmp).ok();
-            return Err(StoreError::Io { path: tmp, error });
-        }
-        fs::rename(&tmp, &file).map(|()| revision).map_err(|error| {
-            fs::remove_file(&tmp).ok();
-            StoreError::Io { path: file, error }
-        })
+        write_atomic(
+            &file,
+            &text,
+            WriteOptions {
+                private: true,
+                ..WriteOptions::default()
+            },
+        )
+        .map(|()| revision)
+        .map_err(io(&file))
     }
 
     /// The API chat `id`, or an error naming its file if that can't be

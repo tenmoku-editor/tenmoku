@@ -66,8 +66,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, VecDeque},
-    fs::{self, OpenOptions},
-    io::{self, Write as _},
+    fs, io,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -88,6 +87,7 @@ use gpui::{
     WeakEntity,
 };
 use imara_diff::{Algorithm, Diff, InternedInput};
+use kiln_core::platform::{WriteOptions, write_atomic};
 use kiln_l10n::{tr, verbatim};
 use serde_json::{Map, Value};
 
@@ -558,27 +558,14 @@ impl Writes {
 /// Writes `path` through a temporary file beside it, synced and then
 /// renamed over it, making its folder first.
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(verbatim!("."));
-    name.push(std::process::id().to_string());
-    name.push(verbatim!(".tmp"));
-    let temp = dir.join(name);
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    write_atomic(
+        path,
+        bytes,
+        WriteOptions {
+            create_dirs: true,
+            ..WriteOptions::default()
+        },
+    )
 }
 
 /// A project's breakpoints: see the [module](self).

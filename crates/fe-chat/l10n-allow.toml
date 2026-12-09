@@ -44,11 +44,6 @@ reason = "A file name"
 
 [[literal]]
 file = "src/store.rs"
-text = "json.{}-{unique}.tmp"
-reason = "A temporary file's extension"
-
-[[literal]]
-file = "src/store.rs"
 text = "chat: skipping {}: {error}"
 reason = "A developer log line on stderr, logged once per unreadable file"
 

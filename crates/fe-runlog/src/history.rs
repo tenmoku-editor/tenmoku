@@ -7,9 +7,9 @@
 //! is passed in; nothing here reads `$HOME`.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use kiln_core::platform::{WriteOptions, write_atomic};
 use serde_json::{Value, json};
 
 use crate::TestId;
@@ -196,28 +196,7 @@ impl History {
         let text = json!({"seq": self.seq, "tests": tests}).to_string();
         let dir = path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
-        // A temp file of this writer's own, made exclusively (so a planted
-        // symlink is never followed), renamed over the history.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let tmp = path.with_extension(format!(
-            "json.{}.{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let written = (|| {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp, path)
-        })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        written
+        write_atomic(path, text.as_bytes(), WriteOptions::default())
     }
 }
 

@@ -19,11 +19,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use kiln_core::platform::{WriteOptions, write_atomic};
 use kiln_core::secrets::{Secret, SecretError, SecretStore};
 use kiln_l10n::tr;
 use serde::{Deserialize, Serialize};
@@ -222,27 +222,10 @@ impl PluginSecrets {
 
 /// Writes `contents` to `path` through a file of its own, so a reader never sees half of it.
 fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temporary = path.with_file_name(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        sync_dir(path.parent().unwrap_or(Path::new(".")))
-    })();
-    if written.is_err() {
-        drop(fs::remove_file(&temporary));
-    }
-    written
+    write_atomic(path, contents, WriteOptions::default())?;
+    // Not `WriteOptions::sync_dir`: this module's own `sync_dir` is the seam its tests inject a
+    // failure through.
+    sync_dir(path.parent().unwrap_or(Path::new(".")))
 }
 
 /// Flushes `dir`'s entries, so a rename or a new file in it survives a crash. Nothing to do on

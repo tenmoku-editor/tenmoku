@@ -2348,6 +2348,7 @@ version = "0.4.0-preview.5"
 dependencies = [
  "fe-buffer",
  "futures",
+ "kiln-core",
  "kiln-l10n",
  "serde",
  "serde_json",
@@ -2804,6 +2805,7 @@ dependencies = [
 name = "fe-runlog"
 version = "0.4.0-preview.5"
 dependencies = [
+ "kiln-core",
  "serde_json",
 ]
 
