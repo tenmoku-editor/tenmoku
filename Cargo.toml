@@ -207,7 +207,7 @@ protobuf = "3.7"
 # Command args, invocation records and their schemas (all already in the lock through gpui).
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 # The remote protocol's bodies (fe-remote-proto; docs/decisions/j8wvgszah0-remote-development.md
 # § 2.3): postcard 1 (MIT OR Apache-2.0), already in the lock through wasmtime,
 # and serde_bytes (MIT OR Apache-2.0), already there through zvariant.
