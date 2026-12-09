@@ -515,7 +515,10 @@ fn a_rewritten_report_is_the_newest_by_its_time(cx: &mut TestAppContext) {
     );
 }
 
+// Not on macOS: its 1024-byte PATH_MAX keeps a real state folder too short
+// for the issue URL to overflow MAX_URL, and these fixtures can't be made there.
 /// The app's own command ids, longest first.
+#[cfg(not(target_os = "macos"))]
 fn long_command_ids(count: usize) -> Vec<String> {
     let mut ids: Vec<String> = (fe_workbench::command_list().iter())
         .map(|meta| meta.id.to_string())
@@ -529,6 +532,7 @@ fn long_command_ids(count: usize) -> Vec<String> {
 /// A report folder `depth` folders deep, each named with 50 CJK characters
 /// (450 bytes once percent-encoded), and a panic report in it naming
 /// `commands`.
+#[cfg(not(target_os = "macos"))]
 fn deep_report(depth: usize, commands: &[String]) -> Folders {
     let name = "漢".repeat(50);
     let state: Vec<&str> = std::iter::repeat_n(name.as_str(), depth).collect();
@@ -550,6 +554,7 @@ fn deep_report(depth: usize, commands: &[String]) -> Folders {
 /// C2: only the last 20 command ids are named, and when the URL wouldn't
 /// fit 8 KB the oldest of those go first; what's kept still says where the
 /// full report is, whole.
+#[cfg(not(target_os = "macos"))]
 #[gpui::test]
 fn the_oldest_commands_are_cut_to_fit(cx: &mut TestAppContext) {
     let ids = long_command_ids(50);
@@ -575,6 +580,7 @@ fn the_oldest_commands_are_cut_to_fit(cx: &mut TestAppContext) {
 
 /// How deep [`the_oldest_commands_are_cut_to_fit`]'s folder is: deep enough
 /// that the 20 commands don't all fit, not so deep that none do.
+#[cfg(not(target_os = "macos"))]
 const DEEP_FOR_COMMANDS: usize = 16;
 
 /// C2, C3 (review vhv8hr F4, pmxv59 F4): a custom state folder so long
@@ -583,6 +589,7 @@ const DEEP_FOR_COMMANDS: usize = 16;
 /// commands; the report is shown in the file manager, where its path is
 /// (as `TENMOKU_STATE_DIR` or `XDG_STATE_HOME` may put it anywhere), and
 /// the issue says so.
+#[cfg(not(target_os = "macos"))]
 #[gpui::test]
 fn a_long_report_path_names_both_files_whole(cx: &mut TestAppContext) {
     let ids = long_command_ids(20);
