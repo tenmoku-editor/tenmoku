@@ -37,3 +37,11 @@ GitHub CI's linux job on main has failed on its last runs because the runner's d
 - Print `df -h /` after the Test build and before the tenmoku-server build.
 
 Evidence needs a GH run: commit, then block for the lead to push a ci/* branch and open a draft PR (workers don't push). Not part of this card: windows Clippy (T2357) and the language_icons screenshot goldens (T2372).
+
+## Implementation notes
+
+- Linux job only: `CARGO_PROFILE_DEV_DEBUG=0`, more preinstalled directories removed (all of
+  `/opt/hostedtoolcache`), the real-sshd step moved after "Free the workspace's test binaries"
+  with `--test real_sshd` so nothing else in fe-remote-client is relinked, and `df -h /` after
+  Test and before the server build. `scripts/ci-sshd.sh` needed no change.
+- Reused the existing free-disk steps and the status-keeping `df` pattern of the kiln step.
