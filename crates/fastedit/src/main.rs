@@ -1111,6 +1111,9 @@ fn main() {
     // the state folder's `crashes/`, from here on. The panic still reaches
     // the log: the hook before this one, the standard library's, runs first.
     let crash_reports = crash_reports(fe_config::paths::state_dir());
+    // What the last runs left, to offer once a window opens: made before
+    // anything this run could write.
+    let crash_notice = crash_reports.clone().map(fe_workbench::CrashNotice::new);
     if let Some(reports) = &crash_reports {
         kiln_platform::crash_report::install_panic_hook(reports.clone());
     }
@@ -1483,6 +1486,13 @@ fn main() {
             settled.recv().await.ok();
         };
         fe_workbench::offer_whats_new(window, setup, settled, cx);
+        // Once, for this first window: the last run's crash or hang, if it
+        // left a report not yet offered. Never mid-`--wait` or `--perf`.
+        if let Some(notice) = crash_notice.clone()
+            && setup != fe_workbench::SetupLaunch::Never
+        {
+            fe_workbench::offer_crash_report(window, notice, cx);
+        }
         let landed = ipc::while_open(window, landed, cx);
         match waiter {
             Some(waiter) => wait::add(waiter, waited_on, landed, cx),

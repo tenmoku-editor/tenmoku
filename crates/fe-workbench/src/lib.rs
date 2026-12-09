@@ -43,6 +43,7 @@ mod closing_brace_hints;
 mod color_literals;
 mod config_problems;
 pub mod coverage;
+mod crash_notice;
 pub mod debug_breakpoints;
 mod debug_consent;
 pub mod debug_gutter;
@@ -195,6 +196,7 @@ use fe_command::{
 use fe_keymap::{CatalogError, CommandCatalog};
 use gpui::App;
 
+pub use crash_notice::{CrashNotice, MAX_URL, OFFERED_FOR, offer_crash_report};
 pub use debug_consent::{
     DEBUG_ADAPTERS_KIND, DEBUG_CONSENT_FILE, DebugConsent, ExtensionAdapter, PendingAdapterConsent,
     adapter_files, debug_adapters_kind, decline_extension_adapter, extension_adapter_specs,
