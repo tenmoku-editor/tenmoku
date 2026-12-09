@@ -263,8 +263,9 @@ colors! {
         /// Behind code in another language than the text around it, with
         /// `editor.shade_embedded`: an injected fragment, as a Markdown
         /// fence's code or an HTML `<style>`'s, or a template language's
-        /// islands, as Blade's `{{ }}`. Very faint, the foreground at about
-        /// 5%, so the text on it keeps its contrast.
+        /// islands, as Blade's `{{ }}`. Faint, the foreground at about
+        /// 5% on light grounds and 10% on dark ones, so the text on it keeps
+        /// its contrast.
         embedded_background,
         /// Behind the minimap.
         minimap_background,
