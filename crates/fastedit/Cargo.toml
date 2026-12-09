@@ -28,6 +28,9 @@ fe-config.workspace = true
 # depended on now so its catalogue is the app's, as tests/l10n_catalogue.rs requires of
 # every crate with an l10n/ directory.
 fe-dap.workspace = true
+# Pull requests and their review threads from GitHub. Nothing calls it yet;
+# depended on now so its catalogue is the app's, as tests/l10n_catalogue.rs requires.
+fe-forge.workspace = true
 fe-gpui.workspace = true
 fe-lsp.workspace = true
 fe-net.workspace = true

@@ -1,0 +1,54 @@
+{
+  "data": {
+    "search": {
+      "pageInfo": {
+        "hasNextPage": true,
+        "endCursor": "Y3Vyc29yOjM="
+      },
+      "nodes": [
+        {
+          "number": 15297,
+          "title": "B5690EEEBB952194Add GitHub CLI installation to devcontainer",
+          "url": "https://github.com/cli/cli/pull/15297",
+          "isDraft": true,
+          "updatedAt": "2026-12-08T23:28:43Z",
+          "headRefName": "patch-1",
+          "baseRefName": "trunk",
+          "isCrossRepository": true,
+          "reviewDecision": "REVIEW_REQUIRED",
+          "author": {
+            "login": "mm2847515-sys"
+          }
+        },
+        {
+          "number": 15294,
+          "title": "chore(deps): Bump golang.org/x/crypto from 0.59.0 to 0.60.0",
+          "url": "https://github.com/cli/cli/pull/15294",
+          "isDraft": false,
+          "updatedAt": "2026-12-08T14:21:56Z",
+          "headRefName": "dependabot/go_modules/golang.org/x/crypto-0.60.0",
+          "baseRefName": "trunk",
+          "isCrossRepository": false,
+          "reviewDecision": "REVIEW_REQUIRED",
+          "author": {
+            "login": "dependabot"
+          }
+        },
+        {
+          "number": 15293,
+          "title": "Record automated bug-fix terminal outcomes",
+          "url": "https://github.com/cli/cli/pull/15293",
+          "isDraft": false,
+          "updatedAt": "2026-12-08T13:32:14Z",
+          "headRefName": "tidy-dev-record-bug-fixer-outcomes",
+          "baseRefName": "trunk",
+          "isCrossRepository": false,
+          "reviewDecision": "REVIEW_REQUIRED",
+          "author": {
+            "login": "tidy-dev"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,6 @@
+all = true
+
+[[literal]]
+file = "src/github.rs"
+text = "repo:{}/{} is:pr is:open{scope}"
+reason = "GitHub's search syntax sent on the wire: qualifiers and the repository's owner/name, never shown"

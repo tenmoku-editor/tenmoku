@@ -1,0 +1,26 @@
+[package]
+name = "fe-forge"
+description = "Reads a forge's pull requests and their review threads (GitHub's GraphQL API) through fe-net. Must not depend on GPUI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fe-net.workspace = true
+futures.workspace = true
+http.workspace = true
+kiln-command.workspace = true
+kiln-core.workspace = true
+kiln-l10n.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# RFC 3339 times in replies, read as kiln-core reads them (already a kiln-core dependency).
+toml.workspace = true
+
+[dev-dependencies]
+kiln-l10n = { workspace = true, features = ["lint"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,126 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "number": 13982,
+        "title": "Add --latest-pre-release and --pin flags to gh extension upgrade",
+        "body": "Add some gh extension upgrade support for prereleases:\r\n- `--latest-pre-release` to make it easier to keep abreast of extension development\r\n- `--pin` to work with an explicit version, prerelease or otherwise, of an extension\r\n\r\nFixes https://github.com/cli/cli/issues/13968",
+        "url": "https://github.com/cli/cli/pull/13982",
+        "state": "OPEN",
+        "isDraft": false,
+        "author": {
+          "login": "offbyone"
+        },
+        "baseRefName": "trunk",
+        "baseRefOid": "e83adbc0642994fae7c39a9a012eb34b8c81f4f1",
+        "headRefName": "o1/add-latest-pre-release-and-pin-flags-to-gh-extension-upgrade/nysoxynolqlo",
+        "headRefOid": "a560bea91b8cd58b3c0d78e5db98c7fdc8e5036b",
+        "isCrossRepository": true,
+        "headRepositoryOwner": {
+          "login": "offbyone"
+        },
+        "reviewThreads": {
+          "pageInfo": {
+            "hasNextPage": true,
+            "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0wNy0yOFQwNTo0MjoxMVrOlEvNZg=="
+          },
+          "nodes": [
+            {
+              "id": "PRRT_kwDODKw3uc6UGuUx",
+              "path": "pkg/extensions/extension.go",
+              "diffSide": "RIGHT",
+              "line": 34,
+              "startLine": 33,
+              "originalLine": 34,
+              "isOutdated": true,
+              "isResolved": false,
+              "subjectType": "LINE",
+              "comments": {
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0wNy0yN1QxNToxMToxM1rO2g9qHg=="
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_kwDODKw3uc7aD2oe",
+                    "body": "The godoc for `UpgradeOptions.Force` says it upgrades even when the extension is already up to date, but the current upgrade flow still returns `upToDateError` when no update is available (regardless of `Force`). This comment should describe the actual behavior to avoid misleading API consumers.",
+                    "createdAt": "2026-07-27T15:11:13Z",
+                    "url": "https://github.com/cli/cli/pull/13982#discussion_r3658443294",
+                    "author": {
+                      "login": "copilot-pull-request-reviewer"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_kwDODKw3uc6UGuVW",
+              "path": "pkg/cmd/extension/http.go",
+              "diffSide": "RIGHT",
+              "line": null,
+              "startLine": null,
+              "originalLine": 160,
+              "isOutdated": true,
+              "isResolved": false,
+              "subjectType": "LINE",
+              "comments": {
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0wNy0yN1QxNToxMToxM1rO2g9qTw=="
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_kwDODKw3uc7aD2pP",
+                    "body": "This comment has a small grammatical issue (\"page of release\") and is missing terminal punctuation. Since it’s in a new/updated comment block, it’s worth tightening for readability.",
+                    "createdAt": "2026-07-27T15:11:13Z",
+                    "url": "https://github.com/cli/cli/pull/13982#discussion_r3658443343",
+                    "author": {
+                      "login": "copilot-pull-request-reviewer"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_kwDODKw3uc6US81G",
+              "path": "pkg/cmd/extension/http.go",
+              "diffSide": "RIGHT",
+              "line": 223,
+              "startLine": 223,
+              "originalLine": 205,
+              "isOutdated": false,
+              "isResolved": false,
+              "subjectType": "LINE",
+              "comments": {
+                "pageInfo": {
+                  "hasNextPage": true,
+                  "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0wOC0wMlQwNDoyODoxNlrO3Gf__Q=="
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_kwDODKw3uc7aVhjj",
+                    "body": ":exclamation: `v1.0.0.beta.2` (for example, the tag from the linked issue) isn't valid semver, so `version.NewVersion` errors and we would `continue` past it. \n\nWith a mix of parseable and unparseable tags we keep the highest parseable one, which can be older than the release the user wants. \n\nInstead, can we return an error when the newest release won't parse and point at `--pin`? \n\nThis is also a unit test gap.",
+                    "createdAt": "2026-07-28T05:42:11Z",
+                    "url": "https://github.com/cli/cli/pull/13982#discussion_r3663075555",
+                    "author": {
+                      "login": "BagToad"
+                    }
+                  },
+                  {
+                    "id": "PRRC_kwDODKw3uc7cZ__9",
+                    "body": "How do you define \"newest release\" in this case? Do you mean just \"the first release returned in the API\" because if the version won't parse then I don't know how else you'd define \"newest\". It's inherently not ordered as a version if it's unparseable.\r\n\r\nI look at this and I think that this is the best of possible options; it might be reasonable to issue a warning if we can't parse a version, but I think we should only fail if we can't parse _any_ version. Which, I think, is what's happening here.",
+                    "createdAt": "2026-08-02T04:28:16Z",
+                    "url": "https://github.com/cli/cli/pull/13982#discussion_r3697803261",
+                    "author": {
+                      "login": "offbyone"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

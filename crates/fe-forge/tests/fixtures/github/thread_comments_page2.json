@@ -1,0 +1,23 @@
+{
+  "data": {
+    "node": {
+      "comments": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0wOC0wM1QxNTo1ODo0MFrO3N8icg=="
+        },
+        "nodes": [
+          {
+            "id": "PRRC_kwDODKw3uc7c3yJy",
+            "body": "I've pushed an update with a skipped test that expresses this; feedback is welcome.",
+            "createdAt": "2026-08-03T15:58:40Z",
+            "url": "https://github.com/cli/cli/pull/13982#discussion_r3705610866",
+            "author": {
+              "login": "offbyone"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

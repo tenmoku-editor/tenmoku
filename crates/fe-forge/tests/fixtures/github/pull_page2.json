@@ -1,0 +1,181 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "number": 13982,
+        "title": "Add --latest-pre-release and --pin flags to gh extension upgrade",
+        "body": "Add some gh extension upgrade support for prereleases:\r\n- `--latest-pre-release` to make it easier to keep abreast of extension development\r\n- `--pin` to work with an explicit version, prerelease or otherwise, of an extension\r\n\r\nFixes https://github.com/cli/cli/issues/13968",
+        "url": "https://github.com/cli/cli/pull/13982",
+        "state": "OPEN",
+        "isDraft": false,
+        "author": {
+          "login": "offbyone"
+        },
+        "baseRefName": "trunk",
+        "baseRefOid": "e83adbc0642994fae7c39a9a012eb34b8c81f4f1",
+        "headRefName": "o1/add-latest-pre-release-and-pin-flags-to-gh-extension-upgrade/nysoxynolqlo",
+        "headRefOid": "a560bea91b8cd58b3c0d78e5db98c7fdc8e5036b",
+        "isCrossRepository": true,
+        "headRepositoryOwner": {
+          "login": "offbyone"
+        },
+        "reviewThreads": {
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0wOC0wMlQwNDoyODoxNlrOlFLzDw=="
+          },
+          "nodes": [
+            {
+              "id": "PRRT_kwDODKw3uc6US81i",
+              "path": "pkg/cmd/extension/http.go",
+              "diffSide": "RIGHT",
+              "line": 183,
+              "startLine": 162,
+              "originalLine": 167,
+              "isOutdated": false,
+              "isResolved": false,
+              "subjectType": "LINE",
+              "comments": {
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0wNy0yOFQwNTo0MjoxMVrO2lYZAw=="
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_kwDODKw3uc7aVhkD",
+                    "body": ":nail_care:I recognize this is not a pattern you introduced, but new API methods should use a `cli/go-gh` APIClient type, not a raw HTTP client, where it is possible. This aligns it more with newer implementations in the codebase.",
+                    "createdAt": "2026-07-28T05:42:11Z",
+                    "url": "https://github.com/cli/cli/pull/13982#discussion_r3663075587",
+                    "author": {
+                      "login": "BagToad"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_kwDODKw3uc6_OtU2",
+              "path": "skills/gh/SKILL.md",
+              "diffSide": "LEFT",
+              "line": 343,
+              "startLine": 343,
+              "originalLine": 343,
+              "isOutdated": true,
+              "isResolved": false,
+              "subjectType": "LINE",
+              "comments": {
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0xMi0wM1QxNToyNTo1MFrPAAAAAR1ToCw="
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_kwDODKw3uc8AAAABHVMFMw",
+                    "body": "> Events are only available on github.com, and this\n\nDid you remove this phrase so that the docs here are more evergreen/durable and don't rely on the state of the rollout? Because this still stands today - GHES and GHE.com won't be able to use the API.\n\nThat being said, this is still kind of covered with \"This preview needs a user account enabled for the Event Subscriptions API.\", in the sense that no user accounts on GHE.com are currently enabled for this, for example. So I think this is all fine 👍 ",
+                    "createdAt": "2026-12-03T15:22:58Z",
+                    "url": "https://github.com/cli/cli/pull/15223#discussion_r4786947379",
+                    "author": {
+                      "login": "iancanderson"
+                    }
+                  },
+                  {
+                    "id": "PRRC_kwDODKw3uc8AAAABHVOgLA",
+                    "body": "Yes, that's the point.",
+                    "createdAt": "2026-12-03T15:25:50Z",
+                    "url": "https://github.com/cli/cli/pull/15223#discussion_r4786987052",
+                    "author": {
+                      "login": "babakks"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_kwDOKbIFZc6_5Ga9",
+              "path": "crates/uv-pypi-types/src/entry_points.rs",
+              "diffSide": "RIGHT",
+              "line": 1,
+              "startLine": null,
+              "originalLine": 1,
+              "isOutdated": false,
+              "isResolved": false,
+              "subjectType": "FILE",
+              "comments": {
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0xMi0wOFQxNDozODoyMVrPAAAAASChbAk="
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_kwDOKbIFZc8AAAABHmzvCg",
+                    "body": "Noting: I guess it's a little goofy to put these in `uv-pypi-types` since they're functions, not types. We could I guess have a `ScriptEntryPointName` type, but feels a little overkill...",
+                    "createdAt": "2026-12-04T20:15:52Z",
+                    "url": "https://github.com/astral-sh/uv/pull/23558#discussion_r4805422858",
+                    "author": {
+                      "login": "woodruffw"
+                    }
+                  },
+                  {
+                    "id": "PRRC_kwDOKbIFZc8AAAABIIlVKg",
+                    "body": "I'm a fan of putting everything in types, it enforces that all paths where one can be constructed are covered and you get sentry integration for free (with the hope we'll get more json in the future)",
+                    "createdAt": "2026-12-08T12:37:19Z",
+                    "url": "https://github.com/astral-sh/uv/pull/23558#discussion_r4840838442",
+                    "author": {
+                      "login": "konsti-openai"
+                    }
+                  },
+                  {
+                    "id": "PRRC_kwDOKbIFZc8AAAABIKFsCQ",
+                    "body": "SG, I'll refactor.",
+                    "createdAt": "2026-12-08T14:38:21Z",
+                    "url": "https://github.com/astral-sh/uv/pull/23558#discussion_r4842417161",
+                    "author": {
+                      "login": "woodruffw"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_kwDODKw3uc7BOKXX",
+              "path": "git/client.go",
+              "diffSide": "RIGHT",
+              "line": 166,
+              "startLine": 166,
+              "originalLine": 155,
+              "isOutdated": false,
+              "isResolved": true,
+              "subjectType": "LINE",
+              "comments": {
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0xMi0wOFQxNjo1MDoxN1rPAAAAASC-szY="
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_kwDODKw3uc8AAAABIJlxQw",
+                    "body": "Thanks for dropping most of the nil checks in `multi_account.go`! A few defensive ones are still around, so I'll list them here rather than commenting on each. Like on #15248, in production these values are always set, so the checks only matter when a caller is wired incorrectly, and then they turn a clear panic at the source into a silent skip or a quietly wrong answer, which is much harder to debug.\n\n- `AuthEnv` here, `authEnv` in the extension manager, and `AccountEnv` in `copilot` and `skills search` (plus the `execCommand` fallback there).\n- In `gh auth git-credential`, the `opts.Config != nil` clause in the requested-username condition, and the `fullConfig`, `cfg` and `auth` nil checks in `matchesLegacySingleAccount` and `hasDirectConfiguredHost`.\n- `NewCmdShellAlias` and `NewCmdAlias` in `pkg/cmd/root/alias.go` now only exist to pass a nil factory, and only tests call them. With the nil check gone from `AccountEnv`, running a shell alias built that way would panic. Could the tests call the unexported constructors with a factory instead, so the exported wrappers can go?\n\nCould the tests provide these explicitly, the same way we did for the resolver in #15248, so production code can assume they're set? Nil checks on genuinely optional results, like flag lookups or walking up the command parents, are of course fine.",
+                    "createdAt": "2026-12-08T14:00:53Z",
+                    "url": "https://github.com/cli/cli/pull/15250#discussion_r4841894211",
+                    "author": {
+                      "login": "babakks"
+                    }
+                  },
+                  {
+                    "id": "PRRC_kwDODKw3uc8AAAABIL6zNg",
+                    "body": "Done in [`6168ed744`](https://github.com/cli/cli/pull/15250/commits/6168ed74445eb2baa8585f22c360139195f7fb5f) and [`1983c7e62`](https://github.com/cli/cli/pull/15250/commits/1983c7e624f0fba9363053280b49594ab223cedb). Dropped the nil guards in `skills/search` and `gitcredential/helper.go`, reverted `alias.go` (so the test-only wrappers are gone), and removed `authEnv`/`AccountEnv` from `extension/manager` and `copilot`. I kept `if c.AuthEnv != nil` in `git/client.go` because removing it broke 10 existing trunk packages whose tests construct bare `&git.Client{}` structs (`git`, `gist/clone`, `issue/develop`, `pr/{checkout,create,merge}`, `repo/{clone,create,fork}`, and `skills/publish`).",
+                    "createdAt": "2026-12-08T16:50:17Z",
+                    "url": "https://github.com/cli/cli/pull/15250#discussion_r4844335926",
+                    "author": {
+                      "login": "BagToad"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,68 @@
+{
+  "data": {
+    "search": {
+      "pageInfo": {
+        "hasNextPage": false,
+        "endCursor": "Y3Vyc29yOjc="
+      },
+      "nodes": [
+        {
+          "number": 15292,
+          "title": "Enable auto-merge for bug-fixer pull requests",
+          "url": "https://github.com/cli/cli/pull/15292",
+          "isDraft": false,
+          "updatedAt": "2026-12-08T12:59:58Z",
+          "headRefName": "tidy-dev-auto-merge-bug-fixer-prs",
+          "baseRefName": "trunk",
+          "isCrossRepository": false,
+          "reviewDecision": "REVIEW_REQUIRED",
+          "author": {
+            "login": "tidy-dev"
+          }
+        },
+        {
+          "number": 15108,
+          "title": "Default to expiring login tokens",
+          "url": "https://github.com/cli/cli/pull/15108",
+          "isDraft": false,
+          "updatedAt": "2026-11-23T14:11:27Z",
+          "headRefName": "bagtoad/expiring-login-tokens",
+          "baseRefName": "trunk",
+          "isCrossRepository": false,
+          "reviewDecision": "APPROVED",
+          "author": {
+            "login": "BagToad"
+          }
+        },
+        {
+          "number": 13982,
+          "title": "Add --latest-pre-release and --pin flags to gh extension upgrade",
+          "url": "https://github.com/cli/cli/pull/13982",
+          "isDraft": false,
+          "updatedAt": "2026-08-03T15:58:40Z",
+          "headRefName": "o1/add-latest-pre-release-and-pin-flags-to-gh-extension-upgrade/nysoxynolqlo",
+          "baseRefName": "trunk",
+          "isCrossRepository": true,
+          "reviewDecision": "CHANGES_REQUESTED",
+          "author": {
+            "login": "offbyone"
+          }
+        },
+        {
+          "number": 3650,
+          "title": "globset: implement Extend and FromIterator for GlobSetBuilder",
+          "url": "https://github.com/BurntSushi/ripgrep/pull/3650",
+          "isDraft": false,
+          "updatedAt": "2026-12-07T13:34:17Z",
+          "headRefName": "globset-builder-extend-from-iterator",
+          "baseRefName": "master",
+          "isCrossRepository": true,
+          "reviewDecision": null,
+          "author": {
+            "login": "saurabhbhoir456"
+          }
+        }
+      ]
+    }
+  }
+}

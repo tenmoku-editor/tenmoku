@@ -2242,6 +2242,7 @@ dependencies = [
  "fe-buffer",
  "fe-config",
  "fe-dap",
+ "fe-forge",
  "fe-gpui",
  "fe-lsp",
  "fe-net",
@@ -2486,6 +2487,21 @@ name = "fe-fonts"
 version = "0.4.0-preview.5"
 dependencies = [
  "ttf-parser",
+]
+
+[[package]]
+name = "fe-forge"
+version = "0.4.0-preview.4"
+dependencies = [
+ "fe-net",
+ "futures",
+ "http",
+ "kiln-command",
+ "kiln-core",
+ "kiln-l10n",
+ "serde",
+ "serde_json",
+ "toml 1.1.6+spec-1.1.0",
 ]
 
 [[package]]

@@ -55,6 +55,7 @@ fe-chat = { path = "crates/fe-chat" }
 fe-chat-anthropic = { path = "crates/fe-chat-anthropic" }
 fe-chat-view = { path = "crates/fe-chat-view" }
 fe-net = { path = "crates/fe-net" }
+fe-forge = { path = "crates/fe-forge" }
 fe-plugin = { path = "crates/fe-plugin" }
 kiln-plugin = { path = "kiln/crates/kiln-plugin" }
 fe-registry = { path = "crates/fe-registry" }
