@@ -3671,6 +3671,44 @@ impl EditorView {
         ok
     }
 
+    /// Stores `text` as the unnamed register a yank writes (and the
+    /// clipboard too with `clipboard=unnamedplus`), so a put repeats it:
+    /// [`EditorView::paste_text`]'s. Does nothing with vim off.
+    pub(crate) fn write_unnamed_yank(
+        &mut self,
+        text: &str,
+        linewise: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vim.is_none() {
+            return;
+        }
+        let page_rows = self.page_rows();
+        let syntax = synced_syntax(&self.syntax, &self.model);
+        let language = loaded_language(&self.syntax);
+        let server_folds = self.server_fold_ranges();
+        // Out of the global while the host holds `cx`, and back after.
+        let mut registers = std::mem::take(&mut cx.default_global::<Vim>().registers);
+        let mut host = ViewHost {
+            cx,
+            page_rows,
+            syntax,
+            server_folds,
+            language,
+            vim: true,
+        };
+        let written = registers.write(
+            None,
+            fe_vim::Write::Yank,
+            fe_vim::Register::new(text, linewise),
+            &mut host,
+        );
+        if let Err(error) = written {
+            log::warn!("{error}");
+        }
+        cx.default_global::<Vim>().registers = registers;
+    }
+
     /// Builds the [`VimTarget`] and dispatches; `None` with vim off.
     fn dispatch_vim(
         &mut self,

@@ -101,6 +101,7 @@ pub fn decoration_tint_color(theme: &EditorTheme, tint: fe_editor::decorations::
 pub use timing::{FrameTiming, FrameTimings};
 pub use view::EditorView;
 pub use view::GhostTextEvent;
+pub use view::PasteMode;
 pub use view::line_numbers;
 pub use view::minimap_options;
 pub use view::{

@@ -2606,7 +2606,9 @@ pub use context_menu::{
     set_editor_menu_provider,
 };
 pub use ghost_text::GhostTextEvent;
-pub use host::{EditorInputEvent, EditorViewEvent, HostBlock, HostBlockKind, ReservedBlock};
+pub use host::{
+    EditorInputEvent, EditorViewEvent, HostBlock, HostBlockKind, PasteMode, ReservedBlock,
+};
 pub use minimap::minimap_options;
 pub(crate) use proposal::ProposalButton;
 pub use proposal::{ProposalBadge, ProposalEvent};
@@ -2617,6 +2619,9 @@ mod a11y_announce_tests;
 
 #[cfg(test)]
 mod ime_tests;
+
+#[cfg(test)]
+mod paste_text_tests;
 
 #[cfg(test)]
 mod lens_bounds_tests;

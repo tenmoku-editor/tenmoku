@@ -36,6 +36,15 @@ use gpui::{Bounds, Context, EventEmitter, Pixels, SharedString, px};
 use super::EditorView;
 use crate::vim;
 
+/// How [`EditorView::paste_text`] pastes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PasteMode {
+    /// As Cmd-V does, and with vim in normal mode as `p` does.
+    AsPaste,
+    /// Charwise at every caret, with no paste event and no register touched.
+    Plain,
+}
+
 /// nvim's message for an edit to a buffer that isn't 'modifiable': `E21:`,
 /// an id, before its text in the active locale.
 pub(crate) fn e21() -> String {
@@ -237,6 +246,73 @@ impl EditorView {
     /// at it.
     pub fn caret_bounds_at(&mut self, offset: usize) -> Option<gpui::Bounds<Pixels>> {
         self.layout.as_mut()?.caret_bounds(offset)
+    }
+
+    /// Pastes `text` into this editor, as [`PasteMode`] says. `linewise` is
+    /// the text's kind (a whole-line copy, a linewise yank). Refused in a
+    /// read-only editor ([`EditorView::refuse_edit`]), as `editor.paste` is.
+    /// Returns whether it pasted.
+    ///
+    /// [`PasteMode::AsPaste`] pastes as Cmd-V does (`EditorModel::paste`: one
+    /// line per caret when the counts match, else the text at each caret) as
+    /// one undo step, and tells the host ([`EditorInputEvent::Pasted`]) so
+    /// format-on-paste runs. With vim in normal or visual mode it stores the
+    /// text as an unnamed yank and runs `vim.put` or `vim.visual_put`, as `p`
+    /// does: after the caret, below the row when linewise, with `p`'s count
+    /// and dot-repeat, and recorded in a macro as that command.
+    ///
+    /// [`PasteMode::Plain`] inserts the text, charwise and with `\r\n` as
+    /// `\n`, at every caret as one undo step, without the event. In vim's
+    /// normal mode it leaves the mode and every register alone.
+    pub fn paste_text(
+        &mut self,
+        text: &str,
+        linewise: bool,
+        mode: PasteMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.read_only {
+            self.refuse_edit(cx);
+            return false;
+        }
+        self.sync_vim(cx);
+        let vim_mode = self.vim.as_ref().map(VimState::mode);
+        if mode == PasteMode::AsPaste {
+            match vim_mode {
+                Some(Mode::Normal) | Some(Mode::Visual(_)) => {
+                    self.write_unnamed_yank(text, linewise, cx);
+                    let command = if matches!(vim_mode, Some(Mode::Visual(_))) {
+                        "vim.visual_put"
+                    } else {
+                        "vim.put"
+                    };
+                    let invocation = Invocation::of(command)
+                        .expect("a vim command ID")
+                        .args(Value::from_iter([("register", "\"")]));
+                    return self.run_command(invocation, None, cx);
+                }
+                // A command line takes no paste.
+                Some(Mode::CmdLine(_)) => return false,
+                _ => {}
+            }
+        } else if matches!(vim_mode, Some(Mode::CmdLine(_))) {
+            return false;
+        }
+        let before = self.model.buffer().version();
+        let at = self.paste_anchor();
+        match mode {
+            PasteMode::AsPaste => {
+                self.split_session(fe_vim::Splits::Edits, |model| model.paste(text), cx);
+                self.emit_pasted_at(&at, before, cx);
+            }
+            PasteMode::Plain => {
+                let text = text.replace("\r\n", "\n");
+                self.split_session(fe_vim::Splits::Edits, |model| model.insert(&text), cx);
+            }
+        }
+        self.sync_completion(cx);
+        self.changed(cx);
+        self.model.buffer().version() != before
     }
 
     /// Where a paste puts its text: an anchor before the primary
