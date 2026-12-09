@@ -2,7 +2,8 @@
 // Adapted from gpui-pre 0.3.7 examples/input.rs (zed@1a28cff); Apache-2.0
 
 //! [`TextField`]: a single-line text field with a caret, a selection, IME
-//! composition, undo and the clipboard. It's a GPUI view: create it with
+//! composition, undo and the clipboard (copy and cut recorded in the
+//! clipboard history, [`crate::clipboard`]). It's a GPUI view: create it with
 //! `cx.new(|cx| TextField::new(window, cx).placeholder("Search"))`, render
 //! the entity as a child, and follow it with `cx.subscribe_in(&field, ..)`
 //! for its [`TextFieldEvent`]s. Its editing state is a
@@ -27,17 +28,18 @@ use kiln_l10n::Text;
 use std::{cell::Cell, ops::Range, rc::Rc};
 
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, Hsla, InteractiveElement as _, IntoElement, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, Role,
-    ShapedLine, SharedString, Style, Styled as _, Subscription, TextRun, UTF16Selection,
-    UnderlineStyle, WeakEntity, Window, accesskit, actions, div, fill, point,
-    prelude::FluentBuilder as _, px, relative, size,
+    App, Bounds, ContentMask, Context, CursorStyle, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
+    InteractiveElement as _, IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, Role, ShapedLine,
+    SharedString, Style, Styled as _, Subscription, TextRun, UTF16Selection, UnderlineStyle,
+    WeakEntity, Window, accesskit, actions, div, fill, point, prelude::FluentBuilder as _, px,
+    relative, size,
 };
 use kiln_core::{Motion, TextEdit};
 use unicode_segmentation::UnicodeSegmentation as _;
 
+use crate::clipboard::{self, Origin, OriginKind};
 use crate::{ActiveTheme as _, focus_ring, height, radius, text_input::A11yLine};
 
 actions!(
@@ -419,7 +421,8 @@ impl TextField {
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let selected = self.edit.selected_text();
         if !self.masked && !selected.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(selected.to_string()));
+            let origin = Origin::new(OriginKind::Copy);
+            clipboard::write_text(cx, selected.to_string(), origin);
         }
     }
 
@@ -428,7 +431,7 @@ impl TextField {
             return;
         }
         if let Some(text) = self.edit.cut() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            clipboard::write_text(cx, text, Origin::new(OriginKind::Cut));
             self.edited(true, cx);
         }
     }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod clipboard_history;
 mod keymap;
 mod layout;
 mod local_time;

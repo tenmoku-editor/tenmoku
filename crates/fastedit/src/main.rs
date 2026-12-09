@@ -598,6 +598,13 @@ impl A11yDump {
 /// view's, one the platform forced) reads its own tree and no frame has to be
 /// asked for. A frame inside the second is written when it ends, from the
 /// latest frame then. An idle window draws nothing and serializes nothing.
+/// The app's clipboard history, which kiln's text fields record their
+/// copies and cuts in (masked fields never), at the default limits.
+fn install_clipboard_log(cx: &mut App) {
+    use kiln::ui::clipboard::{ClipboardLog, Limits};
+    ClipboardLog::install(cx, Limits::default());
+}
+
 fn install_a11y_dump(path: PathBuf, source: A11ySource, cx: &mut App) {
     cx.set_global(A11yDumpBudget::default());
     let dump = Rc::new(A11yDump {
@@ -1202,6 +1209,7 @@ fn main() {
         };
         // The system's accessibility options, before any window draws.
         kiln::platform::system_a11y::install(cx);
+        install_clipboard_log(cx);
         fe_workbench::begin_setup(setup, cx);
         // Paths macOS handed the app before this point (a cold launch by
         // open-document event): the first is the launch's when argv gave
@@ -1584,6 +1592,25 @@ mod tests {
                 TICKS.with(|t| *t.borrow_mut().entry(id).or_default() += 1);
             }
         }))
+    }
+
+    /// The launch's clipboard log records what kiln writes to the clipboard.
+    #[gpui::test]
+    fn the_launch_installs_the_clipboard_log(cx: &mut TestAppContext) {
+        use kiln::ui::clipboard::{self, Origin, OriginKind};
+        cx.update(|cx| {
+            assert!(clipboard::history(cx).is_none());
+            super::install_clipboard_log(cx);
+            assert!(clipboard::is_recording(cx));
+            clipboard::write_text(cx, "copied".into(), Origin::new(OriginKind::Copy));
+            let history = clipboard::history(cx).expect("installed");
+            let history = history.borrow();
+            let texts: Vec<&str> = history.entries().map(|entry| &*entry.text).collect();
+            assert_eq!(texts, ["copied"]);
+            assert_eq!(history.limits(), clipboard::Limits::default());
+        });
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(text.as_deref(), Some("copied"));
     }
 
     /// Every window `new_workbench` makes gets the frame watchdog, and its

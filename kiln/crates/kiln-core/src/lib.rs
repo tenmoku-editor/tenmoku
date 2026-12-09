@@ -25,9 +25,13 @@
 //! [`secrets`] keeps secrets such as API keys in the platform keychain,
 //! by the app id and a name per key.
 //!
+//! [`ClipboardHistory`] keeps the texts an app copied, cut or yanked,
+//! with pins and limits.
+//!
 //! [`theme`] reads theme files of semantic colour tokens, laid over a
 //! bundled dark or light base.
 
+pub mod clipboard_history;
 pub mod diagnostic;
 pub mod extension;
 mod keymap;
@@ -52,6 +56,7 @@ pub mod watch;
 pub mod watch_tree;
 pub mod write;
 
+pub use clipboard_history::ClipboardHistory;
 pub use diagnostic::{Diagnostic, Severity};
 pub use extension::{
     ApiVersion, AppKind, ExtensionApi, ExtensionSet, License, LicenseClass, LicenseNotice,

@@ -11,7 +11,9 @@
 //! menu that wraps around, [`step_wrapping`]. A popup menu's highlight,
 //! keys, hover and dismissal are a [`PopupMenu`]'s, drawn as a
 //! [`MenuPanel`]. A [`Scrubber`] is a strip of marks with a handle
-//! dragged between them. Anything that moves does it with a [`Tween`].
+//! dragged between them. Anything that moves does it with a [`Tween`]. Text
+//! goes to the system clipboard through [`clipboard::write_text`], which
+//! records it in the app's clipboard history.
 //!
 //! Depends on GPUI and kiln-core (theme data, and [`TextField`]'s editing
 //! model). Written for kiln, except [`TextField`], which is based on GPUI's
@@ -23,6 +25,7 @@ mod activity_rail;
 mod assets;
 mod badge;
 mod breadcrumbs;
+pub mod clipboard;
 mod controls;
 mod empty_state;
 mod file_icons;
