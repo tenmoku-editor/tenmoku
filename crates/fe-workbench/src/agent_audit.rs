@@ -32,7 +32,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     thread::JoinHandle,
-    time::{SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
 use fe_buffer::Buffer;
@@ -41,6 +41,7 @@ use fe_editor::EditorModel;
 use gpui::{App, AppContext as _, Context, Focusable as _, Global, Window};
 use kiln::core::path_util::canonical_or_self;
 use kiln::{Cx, platform::command_actions::dispatch_window};
+use kiln_core::platform::local_time::utc_rfc3339 as rfc3339;
 use kiln_l10n::tr;
 use serde::Serialize;
 
@@ -216,37 +217,6 @@ impl Entry {
     pub(crate) fn line(&self) -> String {
         serde_json::to_string(self).expect("an audit entry serializes")
     }
-}
-
-/// `time` as RFC 3339 in UTC, to the millisecond:
-/// `2026-11-14T09:05:07.123Z`.
-pub(crate) fn rfc3339(time: SystemTime) -> String {
-    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = since.as_secs();
-    let (days, of_day) = (secs / 86_400, secs % 86_400);
-    let (year, month, day) = civil(days as i64);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        of_day / 3600,
-        of_day / 60 % 60,
-        of_day % 60,
-        since.subsec_millis()
-    )
-}
-
-/// The proleptic Gregorian date `days` after 1970-01-01 (Howard Hinnant's
-/// `civil_from_days`).
-fn civil(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (year, month, day)
 }
 
 /// Appends `line` and a line break to the log `file`, rotating it first if

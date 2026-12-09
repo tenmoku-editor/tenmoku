@@ -22,8 +22,10 @@ toml_edit.workspace = true
 unicode-segmentation.workspace = true
 
 # O_NONBLOCK, for opening untrusted files (src/platform/fs.rs); process groups
-# and signals (src/platform/process_tree.rs); `hw.memsize` on macOS (src/platform/memory.rs).
-[target.'cfg(unix)'.dependencies]
+# and signals (src/platform/process_tree.rs); `hw.memsize` on macOS (src/platform/memory.rs);
+# local time from the C library's `localtime_r`, `_localtime64_s` on Windows
+# (src/platform/local_time.rs).
+[target.'cfg(any(unix, windows))'.dependencies]
 libc.workspace = true
 
 # The platform keychain behind KeychainStore (src/secrets.rs); each store's

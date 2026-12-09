@@ -952,7 +952,10 @@ mod freedesktop {
             },
         },
         path::{Path, PathBuf},
+        time::SystemTime,
     };
+
+    use kiln_core::platform::local_time::{local, unix_seconds};
 
     use super::{
         NAME_MAX, Owned, Point, Target, check, cut, discard, mkdir_at, open_dir_at, open_in, reach,
@@ -1263,23 +1266,15 @@ mod freedesktop {
 
     /// Now, local time, as `YYYY-MM-DDThh:mm:ss`.
     fn deletion_date() -> String {
-        // SAFETY: a null argument is allowed.
-        let now = unsafe { libc::time(std::ptr::null_mut()) };
-        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-        // SAFETY: `now` and `tm` are valid for the call.
-        if unsafe { libc::localtime_r(&now, tm.as_mut_ptr()) }.is_null() {
-            return String::from("1970-01-01T00:00:00");
-        }
-        // SAFETY: `localtime_r` succeeded, so it filled `tm`.
-        let tm = unsafe { tm.assume_init() };
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec,
+        // Before the epoch too, as `libc::time` gave it.
+        local(unix_seconds(SystemTime::now())).map_or_else(
+            || String::from("1970-01-01T00:00:00"),
+            |at| {
+                format!(
+                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                    at.year, at.month, at.day, at.hour, at.minute, at.second,
+                )
+            },
         )
     }
 }

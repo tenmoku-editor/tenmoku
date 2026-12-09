@@ -23,11 +23,6 @@ sys-locale = "0.3.2"
 gpui_platform = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 
-# The local time zone's offset from UTC (src/local_time.rs): the C
-# library's `localtime_r` (`_localtime64_s` on Windows).
-[target.'cfg(any(unix, windows))'.dependencies]
-libc.workspace = true
-
 # The frame-request watchdog's nudge and native state (src/frame_watch/macos.rs),
 # through the window's NSView; both already in the lock through gpui.
 [target.'cfg(target_os = "macos")'.dependencies]

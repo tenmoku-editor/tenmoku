@@ -21,6 +21,7 @@ pub use fs::{
     private, program_candidates, replace_file, sync_dir, write_atomic,
 };
 pub(crate) mod keychain;
+pub mod local_time;
 mod memory;
 pub(crate) mod process_tree;
 pub(crate) mod stdio;

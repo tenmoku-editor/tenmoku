@@ -2,6 +2,7 @@
 
 mod keymap;
 mod layout;
+mod local_time;
 mod paths;
 mod settings;
 mod text_edit;

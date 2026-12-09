@@ -26,6 +26,8 @@ fe-buffer.workspace = true
 fe-command.workspace = true
 fe-editor.workspace = true
 fe-text.workspace = true
+# Civil dates for `:undolist` (src/ex/undolist.rs).
+kiln-core.workspace = true
 kiln-l10n.workspace = true
 regex.workspace = true
 regex-automata = "0.4"

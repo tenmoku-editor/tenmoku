@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Local time for the freedesktop trash's DeletionDate (src/fs_ops.rs).
+kiln-core.workspace = true
 kiln-l10n.workspace = true
 dunce.workspace = true
 fe-host.workspace = true

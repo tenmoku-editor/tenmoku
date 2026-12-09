@@ -17,6 +17,7 @@
 use fe_buffer::UndoTree;
 use fe_command::{Actor, Dispatched, Effect};
 use fe_editor::commands::origin;
+use kiln_core::platform::local_time::civil_from_days;
 use kiln_l10n::tr;
 
 use super::super::{Address, ExError, Handled, HostCommand, Pick, PickRow, PickThen, uncommented};
@@ -109,40 +110,14 @@ fn when(now: u64, at: u64, offset: i32) -> String {
     if age < 12 * 3600 {
         return time;
     }
-    let (year, month, day) = civil(days);
+    let (year, month, day) = civil_from_days(days);
     // strftime's `%Y/%m/%d %H:%M:%S`, as nvim prints it in every language.
     format!("{:04}/{:02}/{:02} {}", year, month, day, time)
 }
 
-/// The proleptic Gregorian date `days` after 1970-01-01.
-fn civil(days: i64) -> (i64, i64, i64) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let of_era = days.rem_euclid(146_097);
-    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted = (5 * of_year + 2) / 153;
-    let day = of_year - (153 * shifted + 2) / 5 + 1;
-    let month = if shifted < 10 {
-        shifted + 3
-    } else {
-        shifted - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{civil, when};
-
-    #[test]
-    fn dates_are_gregorian() {
-        assert_eq!(civil(0), (1970, 1, 1));
-        assert_eq!(civil(-1), (1969, 12, 31));
-        assert_eq!(civil(11_016), (2000, 2, 29));
-        assert_eq!(civil(20_795), (2026, 12, 8));
-    }
+    use super::when;
 
     #[test]
     fn when_reads_as_nvim_prints_it() {

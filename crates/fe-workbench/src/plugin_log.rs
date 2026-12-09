@@ -13,7 +13,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
 use fe_buffer::{Buffer, BufferId, Origin};
@@ -21,6 +21,7 @@ use fe_editor::EditorModel;
 use fe_gpui::EditorView;
 use gpui::{App, Context, Entity, Focusable as _, Global, SharedString, Subscription, Window};
 use kiln::platform::locale::ActiveLocale;
+use kiln_core::platform::local_time::{local, unix_seconds};
 use kiln_l10n::tr;
 
 use crate::Workbench;
@@ -143,30 +144,15 @@ pub(crate) fn push(id: &str, level: log::Level, message: impl Into<String>, cx: 
 
 /// `time` in local time: `2026-11-06 14:05:07`.
 fn stamp(time: SystemTime) -> String {
-    let seconds = time
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let seconds = libc::time_t::try_from(seconds).unwrap_or(libc::time_t::MAX);
-    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // SAFETY: `seconds` and `tm` are valid for the call.
-    #[cfg(unix)]
-    let failed = unsafe { libc::localtime_r(&seconds, tm.as_mut_ptr()) }.is_null();
-    // SAFETY: as above; Windows' CRT has `localtime_s`, which returns 0 on success.
-    #[cfg(windows)]
-    let failed = unsafe { libc::localtime_s(tm.as_mut_ptr(), &seconds) } != 0;
-    if failed {
-        return String::from("1970-01-01 00:00:00");
-    }
-    // SAFETY: the call succeeded, so it filled `tm`.
-    let tm = unsafe { tm.assume_init() };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        i64::from(tm.tm_year) + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
+    // A time before the epoch reads as the epoch.
+    local(unix_seconds(time).max(0)).map_or_else(
+        || String::from("1970-01-01 00:00:00"),
+        |at| {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                at.year, at.month, at.day, at.hour, at.minute, at.second,
+            )
+        },
     )
 }
 
