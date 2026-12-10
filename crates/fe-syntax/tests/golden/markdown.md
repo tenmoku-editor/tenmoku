@@ -68,6 +68,10 @@ fn main() {
 
 Final paragraph with a footnote-like marker[^1].
 
+```python
+print("hello")
+```
+
 ```mermaid
 graph TD; A-->B
 ```

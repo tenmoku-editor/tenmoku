@@ -79,14 +79,6 @@ const ALLOWED: &[(&str, &str, &str, &str, &str)] = &[
         "operators are Iron with punctuation (the Syntax table's Operator row): the \
          code's quiet scaffolding, so the names and values between them carry the colour",
     ),
-    (
-        "",
-        "markup.raw",
-        "string",
-        "",
-        "T2461: a fenced or raw block's injected code keeps the block's raw capture (Oribe) \
-         over its uncaptured gaps, so the brackets around a string take the string's colour",
-    ),
 ];
 
 /// The themes audited: `(id, whether a finding fails the test)`.

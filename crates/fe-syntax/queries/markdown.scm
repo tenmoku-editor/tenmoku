@@ -2,7 +2,8 @@
 ; patterns win where they capture the same node.
 
 ; The crate's query clears a fence's code with `@none`; we keep it
-; `markup.raw`, so a fence in a language we lack still stands out.
+; `markup.raw`, so a fence in a language we lack still stands out. An injected
+; language's layer takes it off the code it covers.
 (code_fence_content) @text.literal
 
 ; A quote's text takes the quote's colour; its `>` markers, nested in it,

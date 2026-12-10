@@ -63,7 +63,6 @@ fn markdown_inline_and_fenced_code_are_highlighted() {
             ("fn", "keyword"),
             ("main", "function"),
             ("rust\n", "markup.raw"),
-            (" ", "markup.raw"),
         ],
     );
     // Emphasis is `markup.italic`, its delimiters punctuation; the quote's

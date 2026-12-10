@@ -55,7 +55,8 @@
 //! An injected language whose query isn't compiled yet stays plain, and is
 //! reported so the caller can compile it off the UI thread. Inside a layer's
 //! ranges its highlights win, and bytes it leaves uncaptured keep the
-//! host's: fenced code stays `markup.raw` around its keywords. Bytes it
+//! host's, except `markup.raw`: a fence's code takes the editor's ink around
+//! its keywords, and stays `markup.raw` only in a language we lack. Bytes it
 //! clears with `@none` stay plain, as Scala's interpolated code does in a
 //! PHP nowdoc. A language that isn't in this build, such as `regex` or
 //! `jsdoc`, stays plain.
@@ -74,7 +75,7 @@ use tree_sitter::{
 
 use crate::{
     Language,
-    highlight::{HighlightSpan, Painted, clip, overlay},
+    highlight::{Highlight, HighlightSpan, Painted, clip, overlay},
     language::{Injected, injected_language},
     runtime::ThreadParser,
     syntax::{
@@ -792,6 +793,26 @@ fn subtract(ranges: &[Range<usize>], cut: &[Range<usize>]) -> Vec<Range<usize>> 
     left
 }
 
+/// `spans` without the bytes of `ranges`, sorted and apart, in those that are
+/// `markup.raw`.
+fn uncover_raw(spans: Vec<Painted>, ranges: &[Range<usize>]) -> Vec<Painted> {
+    let raw = Highlight::from_capture("markup.raw");
+    let mut left = Vec::with_capacity(spans.len());
+    for span in spans {
+        if span.highlight != raw {
+            left.push(span);
+            continue;
+        }
+        let first = ranges.partition_point(|range| range.end <= span.range.start);
+        let parts = subtract(std::slice::from_ref(&span.range), &ranges[first..]);
+        left.extend(parts.into_iter().map(|range| HighlightSpan {
+            range,
+            highlight: span.highlight,
+        }));
+    }
+    left
+}
+
 /// The tree that layers are injected into.
 pub(crate) struct Host<'a> {
     pub(crate) language: &'a Language,
@@ -942,7 +963,12 @@ impl Painter<'_> {
                 depth + 1,
                 own,
             );
-            spans = overlay(spans, clip(own, &injection.ranges));
+            // The layer's code is drawn as in a file of its language, so
+            // the block it's in doesn't colour what it leaves uncaptured.
+            spans = overlay(
+                uncover_raw(spans, &injection.ranges),
+                clip(own, &injection.ranges),
+            );
         }
         spans
     }
