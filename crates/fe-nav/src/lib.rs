@@ -11,6 +11,9 @@
 //! - [`terms`] turns code or a plain-language question into the same search
 //!   words: identifiers split, plurals and verb endings folded, question
 //!   words dropped.
+//! - [`build_chunks`] and [`extract_all_chunks`] are [`build`] and
+//!   [`extract_all`] for chunks, on the same pipeline. A session using both
+//!   navigation and Ask parses a file twice, a known cost.
 //! - [`SymbolIndex`] holds them compactly, finds a name's definitions by a
 //!   hash lookup ([`SymbolIndex::definitions`]) and fuzzy-matches names
 //!   ([`SymbolIndex::fuzzy`]).
@@ -54,7 +57,8 @@ mod search;
 pub mod terms;
 
 pub use build::{
-    BuildOptions, BuildSummary, Extracted, MAX_BATCH_FILES, SkipCounts, build, extract_all,
+    BuildOptions, BuildSummary, Extracted, ExtractedChunks, MAX_BATCH_FILES, SkipCounts, build,
+    build_chunks, extract_all, extract_all_chunks,
 };
 pub use chunks::{Chunk, ChunkKind, ChunkWords, FileChunks, MAX_FILE_CHUNKS, extract_chunks};
 pub use extract::{FileSymbols, Skipped, Symbol, extract};

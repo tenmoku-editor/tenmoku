@@ -1,5 +1,12 @@
 //! Building the index in the background: walking the project and
-//! extracting each file's definitions on worker threads.
+//! extracting each file's definitions, or its chunks, on worker threads.
+//!
+//! For definitions, call [`build`] for the whole project and
+//! [`extract_all`] for the files that changed. For searchable chunks, call
+//! [`build_chunks`] and [`extract_all_chunks`]. Both share one pipeline and
+//! its walk, batching and cancel rules. A session using both navigation
+//! and Ask parses a file twice, once for each; this is a known cost (a
+//! follow-up could parse once when both are wanted at once).
 //!
 //! The walk runs on a thread of its own and queues paths for extraction,
 //! which runs on the workers, or on the calling thread with one thread.
@@ -30,7 +37,8 @@ use std::{
 use fe_project::FinderIndex;
 
 use crate::{
-    FileSymbols, Skipped,
+    FileChunks, FileSymbols, Skipped,
+    chunks::{chunk_language, extract_chunks_in},
     extract::{extract_in, symbols_language},
 };
 
@@ -47,10 +55,10 @@ const DONE_QUEUE: usize = 256;
 /// queries see files soon after they're indexed.
 const FLUSH_AFTER: Duration = Duration::from_millis(100);
 
-/// How a [`build`] runs.
+/// How a [`build`] or [`build_chunks`] runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BuildOptions {
-    /// Threads extracting definitions. 0 means half the available cores, at
+    /// Threads extracting. 0 means half the available cores, at
     /// least 1, so a build never takes every core from the UI. 1 extracts
     /// on the calling thread, in the walk's batch order.
     pub threads: usize,
@@ -91,15 +99,17 @@ impl SkipCounts {
     }
 }
 
-/// What a [`build`] did.
+/// What a [`build`] or [`build_chunks`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BuildSummary {
     /// Files the walk listed.
     pub files_seen: usize,
-    /// Files handed to the sink, and their symbols.
+    /// Files handed to the sink, and (in `symbols`) their symbols, or their
+    /// chunks from [`build_chunks`].
     pub files_indexed: usize,
     /// Files the walk listed and the sink didn't get. A file whose language
-    /// has no definitions is skipped before it's opened. Unless the build
+    /// has no definitions (or, for chunks, no outline) is skipped before
+    /// it's opened. Unless the build
     /// was cancelled, `files_seen == files_indexed + skipped.total()`.
     pub skipped: SkipCounts,
     pub symbols: usize,
@@ -138,28 +148,78 @@ pub fn build(
     )
 }
 
+/// Walks and extracts as [`build`] does, but hands `sink` every file's
+/// [`FileChunks`], read as [`crate::extract_chunks`] does: every language
+/// with an outline query, markdown among them. [`BuildSummary::symbols`]
+/// counts the chunks.
+pub fn build_chunks(
+    root: impl AsRef<Path>,
+    options: &BuildOptions,
+    cancel: Arc<AtomicBool>,
+    sink: impl FnMut(Vec<FileChunks>),
+) -> BuildSummary {
+    build_with(
+        root.as_ref(),
+        options,
+        &cancel,
+        &Counters::default(),
+        sink,
+        &extract_chunks_in,
+    )
+}
+
+/// What the pipeline extracts from a file.
+trait Indexed: Send {
+    /// Whether the walk should queue `rel`, judged by file name alone.
+    fn supports(rel: &Path) -> bool;
+
+    /// What [`BuildSummary::symbols`] counts.
+    fn items(&self) -> usize;
+}
+
+impl Indexed for FileSymbols {
+    fn supports(rel: &Path) -> bool {
+        symbols_language(rel).is_some()
+    }
+
+    fn items(&self) -> usize {
+        self.symbols.len()
+    }
+}
+
+impl Indexed for FileChunks {
+    fn supports(rel: &Path) -> bool {
+        chunk_language(rel)
+    }
+
+    fn items(&self) -> usize {
+        self.chunks.len()
+    }
+}
+
 /// What the walk thread counts.
 #[derive(Debug, Default)]
 struct Counters {
     /// Paths listed.
     seen: AtomicUsize,
-    /// Paths listed whose language has no definitions.
+    /// Paths listed that [`Indexed::supports`] turned down.
     unsupported: AtomicUsize,
     /// Paths queued for extraction.
     queued: AtomicUsize,
 }
 
 /// [`build`], extracting with `extract` and counting into `counters`.
-fn build_with<E>(
+fn build_with<T, E>(
     root: &Path,
     options: &BuildOptions,
     cancel: &Arc<AtomicBool>,
     counters: &Counters,
-    sink: impl FnMut(Vec<FileSymbols>),
+    sink: impl FnMut(Vec<T>),
     extract: &E,
 ) -> BuildSummary
 where
-    E: Fn(&Path, &Path) -> Result<FileSymbols, Skipped> + Sync,
+    T: Indexed,
+    E: Fn(&Path, &Path) -> Result<T, Skipped> + Sync,
 {
     let started = Instant::now();
     let mut out = Out {
@@ -177,7 +237,7 @@ where
         let root = root.as_path();
         let (paths_tx, paths_rx) = mpsc::sync_channel(PATH_QUEUE);
         thread::scope(|scope| {
-            scope.spawn(move || walk(root, cancel, counters, paths_tx));
+            scope.spawn(move || walk(root, cancel, counters, T::supports, paths_tx));
             match options.worker_threads() {
                 1 => extract_here(root, paths_rx, &mut out, extract),
                 threads => extract_on_workers(root, threads, paths_rx, &mut out, extract),
@@ -193,16 +253,21 @@ where
     summary
 }
 
-/// Lists the project's paths and queues those whose language has
-/// definitions, until the walk ends, it's cancelled or extraction stops.
-fn walk(root: &Path, cancel: &Arc<AtomicBool>, counters: &Counters, paths: SyncSender<PathBuf>) {
+/// Lists the project's paths and queues those `supported` takes, until the walk ends, it's cancelled or extraction stops.
+fn walk(
+    root: &Path,
+    cancel: &Arc<AtomicBool>,
+    counters: &Counters,
+    supported: fn(&Path) -> bool,
+    paths: SyncSender<PathBuf>,
+) {
     FinderIndex::walk(root, cancel.clone(), |batch| {
         for rel in batch {
             if cancelled(cancel) {
                 return;
             }
             counters.seen.fetch_add(1, Ordering::Relaxed);
-            if symbols_language(&rel).is_none() {
+            if !supported(&rel) {
                 counters.unsupported.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -224,13 +289,14 @@ fn walk(root: &Path, cancel: &Arc<AtomicBool>, counters: &Counters, paths: SyncS
 }
 
 /// Extracts on the calling thread, in the walk's order.
-fn extract_here<E>(
+fn extract_here<T, E>(
     root: &Path,
     paths: Receiver<PathBuf>,
-    out: &mut Out<'_, impl FnMut(Vec<FileSymbols>)>,
+    out: &mut Out<'_, T, impl FnMut(Vec<T>)>,
     extract: &E,
 ) where
-    E: Fn(&Path, &Path) -> Result<FileSymbols, Skipped>,
+    T: Indexed,
+    E: Fn(&Path, &Path) -> Result<T, Skipped>,
 {
     loop {
         if cancelled(out.cancel) {
@@ -252,14 +318,15 @@ fn extract_here<E>(
 
 /// Extracts on `threads` workers while the calling thread batches their
 /// results.
-fn extract_on_workers<E>(
+fn extract_on_workers<T, E>(
     root: &Path,
     threads: usize,
     paths: Receiver<PathBuf>,
-    out: &mut Out<'_, impl FnMut(Vec<FileSymbols>)>,
+    out: &mut Out<'_, T, impl FnMut(Vec<T>)>,
     extract: &E,
 ) where
-    E: Fn(&Path, &Path) -> Result<FileSymbols, Skipped> + Sync,
+    T: Indexed,
+    E: Fn(&Path, &Path) -> Result<T, Skipped> + Sync,
 {
     // Dropped with the last worker, which stops the walk.
     let paths = Arc::new(Mutex::new(paths));
@@ -296,17 +363,17 @@ fn extract_on_workers<E>(
 }
 
 /// The build's results so far, and the batch the sink gets next.
-struct Out<'a, F> {
+struct Out<'a, T, F> {
     summary: BuildSummary,
-    batch: Vec<FileSymbols>,
+    batch: Vec<T>,
     /// When the batch's first file came in.
     first: Option<Instant>,
     cancel: &'a AtomicBool,
     sink: F,
 }
 
-impl<F: FnMut(Vec<FileSymbols>)> Out<'_, F> {
-    fn record(&mut self, extracted: Result<FileSymbols, Skipped>) {
+impl<T: Indexed, F: FnMut(Vec<T>)> Out<'_, T, F> {
+    fn record(&mut self, extracted: Result<T, Skipped>) {
         match extracted {
             Ok(file) => {
                 self.first.get_or_insert_with(Instant::now);
@@ -344,7 +411,7 @@ impl<F: FnMut(Vec<FileSymbols>)> Out<'_, F> {
         }
         let batch = std::mem::take(&mut self.batch);
         self.summary.files_indexed += batch.len();
-        self.summary.symbols += batch.iter().map(|file| file.symbols.len()).sum::<usize>();
+        self.summary.symbols += batch.iter().map(T::items).sum::<usize>();
         (self.sink)(batch);
     }
 }
@@ -383,11 +450,46 @@ pub fn extract_all(
     threads: usize,
     cancel: &AtomicBool,
 ) -> Extracted {
-    let mut out = Extracted::default();
+    let (files, failed) = extract_each(root.as_ref(), paths, threads, cancel, extract_in);
+    Extracted { files, failed }
+}
+
+/// What [`extract_all_chunks`] read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtractedChunks {
+    pub files: Vec<FileChunks>,
+    /// The files that couldn't be extracted, and why.
+    pub failed: Vec<(PathBuf, Skipped)>,
+}
+
+/// [`extract_all`] for chunks: reads the files at `paths`, relative to
+/// `root`, as [`crate::extract_chunks`] does, with the same threads, order,
+/// cancel and `root` rules. `root` must already be canonical.
+pub fn extract_all_chunks(
+    root: impl AsRef<Path>,
+    paths: &[PathBuf],
+    threads: usize,
+    cancel: &AtomicBool,
+) -> ExtractedChunks {
+    let (files, failed) = extract_each(root.as_ref(), paths, threads, cancel, extract_chunks_in);
+    ExtractedChunks { files, failed }
+}
+
+/// What was extracted and what failed, each in `paths`' order.
+type Each<T> = (Vec<T>, Vec<(PathBuf, Skipped)>);
+
+/// [`extract_all`], extracting with `extract`.
+fn extract_each<T: Send>(
+    root: &Path,
+    paths: &[PathBuf],
+    threads: usize,
+    cancel: &AtomicBool,
+    extract: fn(&Path, &Path) -> Result<T, Skipped>,
+) -> Each<T> {
+    let (mut files, mut failed) = (Vec::new(), Vec::new());
     if paths.is_empty() || cancelled(cancel) {
-        return out;
+        return (files, failed);
     }
-    let root = root.as_ref();
     let next = AtomicUsize::new(0);
     // Takes the next path until none are left or the cancel is set.
     let work = || {
@@ -397,7 +499,7 @@ pub fn extract_all(
             let Some(rel) = paths.get(ix) else {
                 break;
             };
-            done.push((ix, extract_in(root, rel)));
+            done.push((ix, extract(root, rel)));
         }
         done
     };
@@ -419,11 +521,11 @@ pub fn extract_all(
     done.sort_unstable_by_key(|&(ix, _)| ix);
     for (ix, result) in done {
         match result {
-            Ok(file) => out.files.push(file),
-            Err(skipped) => out.failed.push((paths[ix].clone(), skipped)),
+            Ok(file) => files.push(file),
+            Err(skipped) => failed.push((paths[ix].clone(), skipped)),
         }
     }
-    out
+    (files, failed)
 }
 
 fn cancelled(cancel: &AtomicBool) -> bool {

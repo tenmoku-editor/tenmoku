@@ -3,12 +3,16 @@
 //! section, with the search words of each field.
 
 use std::{
+    cell::OnceCell,
+    collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
-use fe_syntax::{OutlineItem, OutlineKind, comment_tokens, outline, outline_supported};
+use fe_syntax::{
+    OutlineItem, OutlineKind, comment_tokens, language_name_for_path, outline, outline_supported,
+};
 
 use crate::{
     Skipped,
@@ -114,12 +118,24 @@ pub struct ChunkWords {
 /// [`extract`](crate::extract) describes.
 pub fn extract_chunks(root: &Path, rel: &Path) -> Result<FileChunks, Skipped> {
     let root = dunce::canonicalize(root).map_err(|err| Skipped::Unreadable(err.kind()))?;
+    extract_chunks_in(&root, rel)
+}
+
+/// Whether `rel`'s language, chosen by file name alone, is chunked. Cheap:
+/// it reads nothing.
+pub(crate) fn chunk_language(rel: &Path) -> bool {
+    language_name_for_path(rel).is_some_and(outline_supported)
+}
+
+/// [`extract_chunks`] with `root` already canonical, as a build resolves it
+/// once.
+pub(crate) fn extract_chunks_in(root: &Path, rel: &Path) -> Result<FileChunks, Skipped> {
     let Parsed {
         language,
         syntax,
         text,
         metadata,
-    } = parse_file(&root, rel, outline_supported, |syntax| {
+    } = parse_file(root, rel, outline_supported, |syntax| {
         syntax.finish(syntax.parse_job().run());
     })?;
     let outline = outline(&syntax).map_err(outline_skipped)?;
@@ -141,7 +157,13 @@ struct Source {
     /// The byte where each row starts.
     starts: Vec<usize>,
     language: &'static str,
+    /// [`Self::attributes`], found when first asked for.
+    attributes: OnceCell<Attributes>,
 }
+
+/// The top row of each attribute or decorator construct, by the row it ends
+/// on and its top row's indent.
+type Attributes = HashMap<(u32, usize), u32>;
 
 /// A chunk before it's windowed and its words are read.
 struct Whole {
@@ -178,6 +200,7 @@ impl Source {
             text,
             starts,
             language,
+            attributes: OnceCell::new(),
         }
     }
 
@@ -240,12 +263,7 @@ impl Source {
             } else if is_symbol(item.kind) && !holds_code[index] {
                 let above = self.doc_above(item.range.start);
                 let start = (above.as_ref()).map_or(item.range.start, |above| above.range.start);
-                let doc = (self.docstring(item))
-                    .map(|range| Doc {
-                        range,
-                        gaps: Vec::new(),
-                    })
-                    .or(above);
+                let doc = self.docstring(item).or(above);
                 wholes.push(Whole {
                     kind: ChunkKind::Definition(item.kind),
                     name: Some(name_of(item)),
@@ -388,6 +406,14 @@ impl Source {
             if line.is_empty() {
                 break;
             }
+            // The attribute is looked for first: one may end in a comment.
+            if let Some(&attribute) = self.attributes().get(&(row, indent)) {
+                if bottom.is_some() {
+                    pending = Some(attribute..pending.map_or(row + 1, |rows| rows.end));
+                }
+                row = attribute;
+                continue;
+            }
             let aligned = self.indent(row) == indent;
             let opening = if aligned && tokens.line.is_some_and(|token| line.starts_with(token)) {
                 Some(row)
@@ -406,13 +432,6 @@ impl Source {
                 top = Some(opening);
                 bottom.get_or_insert(row);
                 row = opening;
-                continue;
-            }
-            if let Some(attribute) = self.attribute_ending(row, indent) {
-                if bottom.is_some() {
-                    pending = Some(attribute..pending.map_or(row + 1, |rows| rows.end));
-                }
-                row = attribute;
                 continue;
             }
             break;
@@ -454,48 +473,85 @@ impl Source {
         None
     }
 
-    /// The first row of the attributes or decorators, such as
-    /// `#[derive(Debug)]`, `@property` or a `@route(…)` over several rows,
-    /// that end on `row`: the nearest row at or above it, indented by
-    /// `indent`, that starts one, whose attributes run to `row`'s end.
-    fn attribute_ending(&self, row: u32, indent: usize) -> Option<u32> {
-        let lowest = row.saturating_sub(MAX_ATTRIBUTE_ROWS);
-        for top in (lowest..=row).rev() {
-            let line = self.row(top).trim();
-            if top < row && line.is_empty() {
-                return None;
-            }
-            let opens = line.starts_with("#[")
-                || line.starts_with('@')
-                || (self.language == "csharp" && line.starts_with('['));
-            if opens {
-                if self.indent(top) != indent {
-                    return None;
+    /// Every attribute or decorator construct, such as `#[derive(Debug)]`,
+    /// `@property` or a `@route(…)` over several rows, blank rows and
+    /// comments among them, found in one pass down the file.
+    fn attributes(&self) -> &Attributes {
+        self.attributes.get_or_init(|| {
+            let mut found = Attributes::new();
+            // Bounds the whole pass on a file of brackets that never close,
+            // each of which is otherwise followed to the end.
+            let mut budget = self.text.len() * 4 + 64 * 1024;
+            for row in 0..self.row_count() {
+                let indent = self.indent(row);
+                let from = self.row_start(row) + indent;
+                if !self.opens_attribute(&self.text[from..]) {
+                    continue;
                 }
-                let from = self.row_start(top) + self.indent(top);
-                let to = self.row_start(row) + self.row(row).trim_end().len();
-                return self.attributes_fill(&self.text[from..to]).then_some(top);
+                let rest = &self.text[from..self.text.floor_char_boundary(from + budget)];
+                let (end, read) = self.attributes_end(rest);
+                budget = budget.saturating_sub(read);
+                if let Some(end) = end {
+                    // A later top, so a nearer one, replaces an earlier.
+                    found.insert((self.row_of(from + end - 1), indent), row);
+                }
             }
-        }
-        None
+            found
+        })
     }
 
-    /// Whether `text` is nothing but attributes or decorators, with
-    /// perhaps a line comment after the last.
-    fn attributes_fill(&self, text: &str) -> bool {
-        let mut rest = text;
+    fn opens_attribute(&self, text: &str) -> bool {
+        // `#[` is a comment where `#` starts one, as in Python.
+        let hash = comment_tokens(self.language).and_then(|tokens| tokens.line) == Some("#");
+        (!hash && text.starts_with("#["))
+            || text.starts_with('@')
+            || (self.language == "csharp" && text.starts_with('['))
+    }
+
+    /// Where the attributes `text` starts with end, if nothing but comments
+    /// follows them on their last row: the attributes themselves and any
+    /// more beginning on that row. Also gives the bytes read.
+    fn attributes_end(&self, text: &str) -> (Option<usize>, usize) {
+        let mut at = 0;
         loop {
-            let Some(end) = self.attribute_end(rest) else {
-                return false;
+            let Some(end) = self.attribute_end(&text[at..]) else {
+                return (None, text.len());
             };
-            rest = rest[end..].trim_start();
-            let comment = comment_tokens(self.language)
-                .and_then(|tokens| tokens.line)
-                .is_some_and(|token| rest.starts_with(token));
-            if rest.is_empty() || comment {
-                return true;
+            at += end;
+            let end = at;
+            // Past the rest of the row: blanks and comments.
+            loop {
+                at = text.len() - text[at..].trim_start_matches([' ', '\t']).len();
+                match self.comment_end(text, at) {
+                    Some(after) => at = after,
+                    None => break,
+                }
+            }
+            if at == text.len() || text[at..].starts_with('\n') {
+                // A block comment may carry the construct over more rows.
+                let last = text[..at].trim_end().len().max(end);
+                return (Some(last), at);
+            }
+            if !self.opens_attribute(&text[at..]) {
+                return (None, at);
             }
         }
+    }
+
+    /// The byte past the comment starting at `at` in `text`, a line
+    /// comment's line break left out. An unclosed block comment runs to the
+    /// end.
+    fn comment_end(&self, text: &str, at: usize) -> Option<usize> {
+        let tokens = comment_tokens(self.language)?;
+        let rest = &text[at..];
+        if let Some((open, close)) = tokens.block
+            && let Some(inner) = rest.strip_prefix(open)
+        {
+            let len = (inner.find(close)).map_or(rest.len(), |n| open.len() + n + close.len());
+            return Some(at + len);
+        }
+        let line = tokens.line.is_some_and(|token| rest.starts_with(token));
+        line.then(|| at + rest.find('\n').unwrap_or(rest.len()))
     }
 
     /// The end of the attribute or decorator `text` starts with: `#[…]`,
@@ -525,12 +581,20 @@ impl Source {
     }
 
     /// The byte past the bracket that closes the one at `open` in `text`,
-    /// skipping double-quoted strings and, outside Rust, single-quoted ones.
+    /// skipping comments, double-quoted strings and, outside Rust,
+    /// single-quoted ones.
     fn matching_close(&self, text: &str, open: usize) -> Option<usize> {
         let bytes = text.as_bytes();
         let mut depth = 0usize;
         let mut at = open;
         while at < bytes.len() {
+            // A multi-byte character starts no comment token.
+            if text.is_char_boundary(at)
+                && let Some(after) = self.comment_end(text, at)
+            {
+                at = after;
+                continue;
+            }
             match bytes[at] {
                 b'(' | b'[' | b'{' => depth += 1,
                 b')' | b']' | b'}' => {
@@ -554,9 +618,11 @@ impl Source {
 
     /// A Python function's or class's docstring: a string literal, or
     /// adjacent ones, that is the whole of its body's first statement, as
-    /// Python reads it. Comments and line breaks before it are skipped, and
-    /// it may follow the header's colon on the same row.
-    fn docstring(&self, item: &OutlineItem) -> Option<Range<usize>> {
+    /// Python reads it, parentheses around it and backslash continuations
+    /// included. Comments and line breaks before it are skipped, and it may
+    /// follow the header's colon on the same row. Comments between its
+    /// literals are gaps in it.
+    fn docstring(&self, item: &OutlineItem) -> Option<Doc> {
         if self.language != "python"
             || !matches!(
                 item.kind,
@@ -588,35 +654,70 @@ impl Source {
             }
             at += 1;
         }
-        // The first statement: past blanks, comments and continuations.
-        at += 1;
-        loop {
-            match *bytes.get(at).filter(|_| at < end)? {
-                b' ' | b'\t' | b'\n' | b'\x0c' => at += 1,
-                b'\\' if bytes.get(at + 1) == Some(&b'\n') => at += 2,
-                b'#' => at = self.skip_comment(at, end),
-                _ => break,
-            }
+        // The first statement: past blanks, comments and continuations, and
+        // the parentheses it opens with.
+        let mut comments = Vec::new();
+        at = self.skip_blank(at + 1, end, true, &mut comments);
+        let mut parens = 0;
+        while at < end && bytes[at] == b'(' {
+            parens += 1;
+            at = self.skip_blank(at + 1, end, true, &mut comments);
         }
         let start = at;
         let mut stop = python_docstring_part(bytes, at, end)?;
-        // Adjacent literals on the row make one string.
+        // Adjacent literals make one string; inside parentheses they may be
+        // on rows of their own.
+        let mut gaps = Vec::new();
         loop {
-            let mut next = stop;
-            while next < end && matches!(bytes[next], b' ' | b'\t') {
-                next += 1;
-            }
-            match python_docstring_part(bytes, next, end) {
-                Some(part_end) => stop = part_end,
-                None => break,
-            }
+            comments.clear();
+            let next = self.skip_blank(stop, end, parens > 0, &mut comments);
+            let Some(part_end) = python_docstring_part(bytes, next, end) else {
+                break;
+            };
+            stop = part_end;
+            gaps.append(&mut comments);
         }
         // Nothing else may follow in the statement.
         let mut after = stop;
-        while after < end && matches!(bytes[after], b' ' | b'\t') {
+        for _ in 0..parens {
+            after = self.skip_blank(after, end, true, &mut comments);
+            if after >= end || bytes[after] != b')' {
+                return None;
+            }
             after += 1;
         }
-        (after >= end || matches!(bytes[after], b'\n' | b'#' | b';')).then_some(start..stop)
+        after = self.skip_blank(after, end, false, &mut comments);
+        (after >= end || matches!(bytes[after], b'\n' | b'#' | b';')).then_some(Doc {
+            range: start..stop,
+            gaps,
+        })
+    }
+
+    /// The byte past the Python blanks and backslash continuations at `at`
+    /// and, when `lines` (before a statement or inside parentheses), line
+    /// breaks and comments, which are added to `comments`.
+    fn skip_blank(
+        &self,
+        mut at: usize,
+        end: usize,
+        lines: bool,
+        comments: &mut Vec<Range<usize>>,
+    ) -> usize {
+        let bytes = self.text.as_bytes();
+        while at < end {
+            match bytes[at] {
+                b' ' | b'\t' | b'\x0c' => at += 1,
+                b'\\' if bytes.get(at + 1) == Some(&b'\n') => at += 2,
+                b'\n' if lines => at += 1,
+                b'#' if lines => {
+                    let stop = self.skip_comment(at, end);
+                    comments.push(at..stop);
+                    at = stop;
+                }
+                _ => break,
+            }
+        }
+        at
     }
 
     /// The line break ending the comment at `at`, or `end`.
@@ -624,9 +725,6 @@ impl Source {
         (self.text[at..end].find('\n')).map_or(end, |n| at + n)
     }
 }
-
-/// How many rows above an item an attribute's start is looked for.
-const MAX_ATTRIBUTE_ROWS: u32 = 50;
 
 /// The end of a string literal that may be part of a docstring, starting
 /// at `at`: plain, `r` or `u`, not `f` or `b`, which aren't docstrings.
@@ -703,4 +801,79 @@ fn is_code(kind: OutlineKind) -> bool {
             | OutlineKind::Impl
             | OutlineKind::Type
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text of the doc of the chunk named `name` in `source`.
+    fn doc(file: &str, source: &str, name: &str) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(file), source).unwrap();
+        let chunks = extract_chunks(dir.path(), Path::new(file)).unwrap().chunks;
+        let chunk = (chunks.iter())
+            .find(|chunk| chunk.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no {name} in {chunks:?}"));
+        chunk.doc.clone().map(|doc| source[doc].to_owned())
+    }
+
+    #[test]
+    fn parenthesized_and_continued_docstrings() {
+        for (body, expected) in [
+            ("(\"Doc.\")", Some("\"Doc.\"")),
+            (
+                "(  # why\n        \"One \"\n        \"two.\"\n    )",
+                Some("\"One \"\n        \"two.\""),
+            ),
+            ("((\"Doc.\"))  # end", Some("\"Doc.\"")),
+            (
+                "\"One \" \\\n    \"two.\"",
+                Some("\"One \" \\\n    \"two.\""),
+            ),
+            ("(\"Not.\",)", None),
+            ("(\"Not.\").strip()", None),
+            ("(\"Not.\") + x", None),
+            ("\"Not.\" \\\n    % x", None),
+        ] {
+            let source = format!("def f(x):\n    {body}\n    return x\n");
+            assert_eq!(doc("a.py", &source, "f").as_deref(), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn long_or_spaced_attributes_keep_the_doc() {
+        let rows = "    a,\n".repeat(80);
+        for attribute in [
+            format!("#[cfg(any(\n{rows}))]"),
+            "#[cfg(any(\n    a,\n\n    b,\n))]".to_owned(),
+            "#[cfg(any( // )]\n    a, /* ] */\n))] // (".to_owned(),
+            "#[inline] /* a\n note */".to_owned(),
+            "#[inline] #[cfg(any(\n    a\n))]".to_owned(),
+        ] {
+            let source = format!("/// Doc.\n{attribute}\nfn f() {{}}\n");
+            assert_eq!(
+                doc("a.rs", &source, "f").as_deref(),
+                Some("/// Doc."),
+                "{attribute}"
+            );
+        }
+        let source = "# Doc.\n@route(\n\n    # )\n    \"/\",\n)\ndef f():\n    pass\n";
+        assert_eq!(doc("a.py", source, "f").as_deref(), Some("# Doc."));
+        let source = "#[1]\ndef f():\n    pass\n";
+        assert_eq!(doc("a.py", source, "f").as_deref(), Some("#[1]"));
+    }
+
+    #[test]
+    fn a_commented_attribute_does_not_swallow_code() {
+        let source = "/// Of X.\n#[cfg(unix)] // only\nconst X: u8 = 0;\n#[inline]\nfn f() {}\n";
+        assert_eq!(doc("a.rs", source, "f"), None);
+    }
+
+    #[test]
+    fn brackets_that_never_close_are_bounded() {
+        let source = format!("{}fn f() {{}}\n", "#[a(\n".repeat(20_000));
+        let source = Source::new(source, "rust");
+        assert!(source.attributes().is_empty());
+    }
 }
