@@ -21,8 +21,11 @@
 #   binary).
 # - Each directory is tenmoku.grammar_<language>/ with that language's
 #   registry artifact: the wasm, extension.toml, highlights.scm,
-#   injections.scm, LICENSE, any LICENSE-* and any NOTICE, and nothing else
-#   (not test/ or grammar-source.toml).
+#   injections.scm, the indents.scm its extension.toml names if it names one,
+#   LICENSE, any LICENSE-* and any NOTICE, and nothing else (not test/ or
+#   grammar-source.toml). For a language with an indents.scm that's its
+#   <language>.indents entry's artifact, which apps from 0.4.0-preview.5 and
+#   before don't load: docs/decisions/r3txg04bqv-indents-in-the-registry.md.
 #
 # .github/workflows/grammars.yml runs this and publishes the files.
 # docs/release/language-pack.md is the install guide.
@@ -71,6 +74,20 @@ field() {
   sed -n "s/^$2 *= *\"\(.*\)\"\$/\1/p" "$1" | head -n 1
 }
 
+# The indents query extension.toml $1 names, or nothing if no line sets
+# indents. Dies, in a command substitution only that subshell, so call it as
+# `indents=$(indents_of ...) || exit 1`, on a line setting indents whose value
+# isn't a one-line string: left unread, the pack would name a query it hasn't.
+indents_of() {
+  local line value
+  line=$(grep -E '^[[:space:]]*indents[[:space:]]*=' "$1") || return 0
+  [ "$(grep -c . <<<"$line")" = 1 ] || die "$1 sets indents more than once"
+  value=$(sed -nE "s/^[[:space:]]*indents[[:space:]]*=[[:space:]]*(\"([^\"\\\\]*)\"|'([^']*)')[[:space:]]*(#.*)?\$/\2\3/p" <<<"$line")
+  [ -n "$value" ] ||
+    die "$1 sets indents with \"$line\", which isn't a one-line string: set it as indents = \"indents.scm\""
+  printf '%s\n' "$value"
+}
+
 languages=()
 if [ -n "$pack" ]; then
   index=${GRAMMAR_INDEX:-target/registry/index.json}
@@ -98,6 +115,13 @@ for language in "${languages[@]}"; do
   wasm=$(field "$grammars/$language/extension.toml" wasm)
   [ -n "$wasm" ] || die "$grammars/$language/extension.toml names no wasm"
   [ -f "$grammars/$language/LICENSE" ] || die "$grammars/$language has no LICENSE"
+  indents=$(indents_of "$grammars/$language/extension.toml") || exit 1
+  if [ -n "$indents" ]; then
+    [[ $indents != */* && $indents != .* ]] ||
+      die "$grammars/$language/extension.toml's indents $indents isn't a plain file name"
+    [ -f "$grammars/$language/$indents" ] ||
+      die "$grammars/$language/extension.toml names indents $indents, which $grammars/$language doesn't have"
+  fi
   [ -f "$wasm_dir/$wasm" ] || missing+=("$wasm_dir/$wasm")
 done
 if [ "${#missing[@]}" -gt 0 ]; then
@@ -114,6 +138,10 @@ for language in "${languages[@]}"; do
   mkdir "$dir"
   wasm=$(field "$src/extension.toml" wasm)
   cp "$src/extension.toml" "$src/highlights.scm" "$src/injections.scm" "$src/LICENSE" "$dir/"
+  indents=$(indents_of "$src/extension.toml") || exit 1
+  if [ -n "$indents" ]; then
+    cp "$src/$indents" "$dir/"
+  fi
   # fe_registry::grammars::generate's licence files too.
   for licence in "$src"/LICENSE-* "$src"/NOTICE; do
     if [ -f "$licence" ]; then

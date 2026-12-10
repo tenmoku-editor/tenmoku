@@ -40,6 +40,9 @@ const LANGUAGES: [(&str, &[&str], &[&str]); 4] = [
     ("scala", &["jvm", "functional"], &[]),
 ];
 
+/// The fixture's language whose manifest names an `indents.scm`.
+const WITH_INDENTS: &str = "ruby";
+
 fn root() -> PathBuf {
     // Read at run time: a path compiled in can name a deleted snapshot.
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo");
@@ -158,6 +161,13 @@ impl Fixture {
                 wasm_name(language),
                 packs.join(", ")
             );
+            let manifest = match language {
+                WITH_INDENTS => {
+                    fs::write(dir.join("indents.scm"), "(block) @indent.begin\n").unwrap();
+                    format!("{manifest}indents = \"indents.scm\"\n")
+                }
+                _ => manifest,
+            };
             fs::write(dir.join("extension.toml"), manifest).unwrap();
             fs::write(dir.join("highlights.scm"), format!("; {language}\n")).unwrap();
             fs::write(dir.join("injections.scm"), "; none\n").unwrap();
@@ -280,7 +290,8 @@ impl Fixture {
                 "LICENSE",
             ];
             let wasm = wasm_name(language);
-            for file in files.iter().chain(licences).chain([&wasm.as_str()]) {
+            let indents = (language == WITH_INDENTS).then_some(&"indents.scm");
+            for file in (files.iter().chain(licences).chain([&wasm.as_str()])).chain(indents) {
                 expected.insert(format!("tenmoku.grammar_{language}/{file}"));
             }
         }
@@ -330,6 +341,66 @@ fn pack_packs_only_its_languages_with_their_licenses() {
         fixture.listing("Tenmoku-language-pack-web.tar.gz"),
         fixture.expected(&["ruby"])
     );
+}
+
+/// A language's `indents.scm` is in the pack as its manifest names it, however
+/// the line setting it is spaced, quoted or commented, and one it names but
+/// doesn't have, or names in a way the script can't read, fails the script,
+/// writing nothing.
+#[test]
+fn named_indents_query_is_packed_or_fails_the_script() {
+    if skip() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let tarball = fixture.dist().join("Tenmoku-language-pack-web.tar.gz");
+    let source = fixture.grammars().join(WITH_INDENTS);
+    let manifest = fs::read_to_string(source.join("extension.toml")).unwrap();
+    let set_indents = |line: &str| {
+        let rest = manifest.replace("indents = \"indents.scm\"\n", "");
+        fs::write(source.join("extension.toml"), format!("{rest}{line}\n")).unwrap();
+    };
+    for line in [
+        "indents = \"indents.scm\"",
+        "  indents\t=  \"indents.scm\"  ",
+        "indents='indents.scm' # the query",
+    ] {
+        set_indents(line);
+        succeeded(&fixture.package(&["--pack", "web"]));
+        let unpacked = tempfile::tempdir().unwrap();
+        let untar = Command::new("tar")
+            .arg("-xzf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(unpacked.path())
+            .status()
+            .unwrap();
+        assert!(untar.success());
+        let packed = unpacked
+            .path()
+            .join(format!("tenmoku.grammar_{WITH_INDENTS}"));
+        for file in ["indents.scm", "extension.toml"] {
+            assert_eq!(
+                fs::read(packed.join(file)).unwrap(),
+                fs::read(source.join(file)).unwrap(),
+                "{line:?}: {file}"
+            );
+        }
+        fs::remove_file(&tarball).unwrap();
+    }
+
+    let fails = |expected: &str| {
+        let output = fixture.package(&["--pack", "web"]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!tarball.exists());
+    };
+    set_indents("indents = indents.scm");
+    fails("which isn't a one-line string");
+    set_indents("\tindents = \"indents.scm\"");
+    fs::remove_file(source.join("indents.scm")).unwrap();
+    fails("names indents indents.scm, which");
 }
 
 #[test]

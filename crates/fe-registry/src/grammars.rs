@@ -14,6 +14,12 @@
 //! each artifact; [`finalize`] fills in the tarballs once they're packed.
 //! The output is deterministic: maps sorted by key, and nothing that varies
 //! but [`Index::serial`], which the caller passes.
+//!
+//! A language whose manifest names an `indents.scm` has two entries: its
+//! own, without the query, which apps from before indents install, and
+//! `<language>.indents` ([`INDENTS_SUFFIX`]) with it, which an app that
+//! loads indents takes in its place ([`Index::resolve_indents`]).
+//! `docs/decisions/r3txg04bqv-indents-in-the-registry.md` has why.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -44,6 +50,27 @@ pub const INDEX_FILE: &str = "index.json";
 /// The directory under the output directory holding each language's
 /// artifact, `languages/<language>/`.
 pub const LANGUAGES_DIR: &str = "languages";
+
+/// What a language's key ends in for its entry with its `indents.scm`: the
+/// language's artifact as its manifest has it. The language's own entry is
+/// that artifact without the query, and without the manifest's `indents`
+/// key, which an app from before indents refuses. Its indents entry claims
+/// no extension, file name or shebang and is in no pack, so such an app
+/// never offers it; an app that loads indents takes it in place of the
+/// language's ([`Index::resolve_indents`]).
+pub const INDENTS_SUFFIX: &str = ".indents";
+
+/// `language`'s indents entry's key ([`INDENTS_SUFFIX`]).
+pub fn indents_key(language: &str) -> String {
+    format!("{language}{INDENTS_SUFFIX}")
+}
+
+/// The language `key` is the indents entry of, if it's one
+/// ([`INDENTS_SUFFIX`]).
+pub fn indents_of(key: &str) -> Option<&str> {
+    key.strip_suffix(INDENTS_SUFFIX)
+        .filter(|language| !language.is_empty())
+}
 
 /// The offline tarball of `pack`, as `scripts/package-language-pack.sh
 /// --pack` names it.
@@ -224,6 +251,22 @@ impl Index {
             {
                 return bad(format!("{key}'s digest or tag isn't its files'"));
             }
+            if let Some(of) = indents_of(key) {
+                if !self.languages.contains_key(of) {
+                    return bad(format!(
+                        "{key} is the indents entry of {of}, which the index doesn't have"
+                    ));
+                }
+                let claims = !(language.extensions.is_empty()
+                    && language.file_names.is_empty()
+                    && language.shebangs.is_empty()
+                    && language.packs.is_empty());
+                if claims {
+                    return bad(format!(
+                        "{key}, an indents entry, claims files or lists packs, which only {of} may"
+                    ));
+                }
+            }
             for pack in &language.packs {
                 let listed = (self.packs.get(pack)).is_some_and(|p| p.languages.contains(key));
                 if !listed {
@@ -255,6 +298,30 @@ impl Index {
             plugin.check(key).map_err(Error::Index)?;
         }
         Ok(())
+    }
+
+    /// Puts each language's indents entry ([`INDENTS_SUFFIX`]) in its place:
+    /// the language keeps its name, claims and packs, and takes the indents
+    /// entry's version, tag, digest, engine and files. Removes every indents
+    /// entry, one whose language isn't here too. What an app that loads
+    /// `indents.scm` offers and installs; the tags are then no longer
+    /// [`tag`] of their keys, so [`Index::check`] isn't for the result.
+    pub fn resolve_indents(&mut self) {
+        let keys: Vec<String> = (self.languages.keys())
+            .filter(|key| indents_of(key).is_some())
+            .cloned()
+            .collect();
+        for key in keys {
+            let with = self.languages.remove(&key).expect("a key of the map");
+            let of = indents_of(&key).expect("filtered above");
+            if let Some(language) = self.languages.get_mut(of) {
+                language.version = with.version;
+                language.tag = with.tag;
+                language.digest = with.digest;
+                language.engine = with.engine;
+                language.files = with.files;
+            }
+        }
     }
 }
 
@@ -352,6 +419,7 @@ struct ManifestGrammar {
     packs: Vec<String>,
     highlights: Option<String>,
     injections: Option<String>,
+    indents: Option<String>,
 }
 
 /// The packs `<grammars>/<language>/extension.toml` lists, in its order, for
@@ -423,34 +491,47 @@ pub fn generate(grammars: &Path, wasm: &Path, serial: u64) -> Result<Generated, 
         }
 
         let files = artifact_files(&dir, &manifest_path, &grammar, wasm)?;
-        let entries: Vec<FileEntry> = (files.iter())
-            .map(|(name, bytes)| FileEntry::of(name, bytes))
-            .collect();
-        let digest = digest(&entries);
         let abi = read_abi(&wasm.join(format!("{}.abi", grammar.wasm)))?;
-        languages.insert(
-            key.clone(),
+        let entry = |key: &str, files: &[(String, Vec<u8>)], claims: bool| {
+            let entries: Vec<FileEntry> = (files.iter())
+                .map(|(name, bytes)| FileEntry::of(name, bytes))
+                .collect();
+            let digest = digest(&entries);
+            let claimed = |list: &Vec<String>| if claims { list.clone() } else { Vec::new() };
             Language {
                 name: (manifest.name.strip_suffix(" syntax"))
                     .unwrap_or(&manifest.name)
                     .to_owned(),
-                version: manifest.version,
-                tag: tag(&key, &digest),
+                version: manifest.version.clone(),
+                tag: tag(key, &digest),
                 digest,
-                extensions: grammar.extensions,
-                file_names: grammar.file_names,
-                shebangs: grammar.shebangs,
-                packs: grammar.packs,
-                license: manifest.license,
+                extensions: claimed(&grammar.extensions),
+                file_names: claimed(&grammar.file_names),
+                shebangs: claimed(&grammar.shebangs),
+                packs: claimed(&grammar.packs),
+                license: manifest.license.clone(),
                 engine: Engine {
-                    tenmoku: manifest.engine.tenmoku,
+                    tenmoku: manifest.engine.tenmoku.clone(),
                     abi,
                     captures: CAPTURES,
                 },
                 files: entries,
-            },
-        );
-        artifacts.insert(key, files);
+            }
+        };
+        match &grammar.indents {
+            None => {
+                languages.insert(key.clone(), entry(&key, &files, true));
+                artifacts.insert(key, files);
+            }
+            Some(indents) => {
+                let without = without_indents(&manifest_path, &files, indents)?;
+                let with_key = indents_key(&key);
+                languages.insert(key.clone(), entry(&key, &without, true));
+                languages.insert(with_key.clone(), entry(&with_key, &files, false));
+                artifacts.insert(key, without);
+                artifacts.insert(with_key, files);
+            }
+        }
     }
 
     let packs = (registry.packs.into_iter())
@@ -583,6 +664,14 @@ fn language_dirs(grammars: &Path) -> Result<Vec<String>, Error> {
         if !is_plain_name(&name) {
             return Err(invalid(&path, "a language's directory name must be plain"));
         }
+        if indents_of(&name).is_some() {
+            return Err(invalid(
+                &path,
+                format!(
+                    "a language's directory name can't end in {INDENTS_SUFFIX}, which its indents entry's key does"
+                ),
+            ));
+        }
         languages.push(name);
     }
     languages.sort();
@@ -631,6 +720,15 @@ fn artifact_files(
         }
         names.push(query.clone());
     }
+    if let Some(indents) = &grammar.indents {
+        if !is_plain_name(indents) {
+            return Err(invalid(
+                manifest_path,
+                format!("indents {indents:?} isn't a plain file name"),
+            ));
+        }
+        names.push(indents.clone());
+    }
     for entry in fs::read_dir(dir).map_err(io_error(dir))? {
         let entry = entry.map_err(io_error(dir))?;
         let Ok(name) = entry.file_name().into_string() else {
@@ -664,6 +762,60 @@ fn artifact_files(
         ));
     }
     Ok(files)
+}
+
+/// `files`, a language's artifact whose manifest names `indents`, as an app
+/// from before indents installs it: without that file, and with the
+/// manifest's lines setting `indents` left out. Refuses a manifest where
+/// leaving them out doesn't give the same TOML less only that key, such as
+/// one that sets it over several lines.
+fn without_indents(
+    manifest_path: &Path,
+    files: &[(String, Vec<u8>)],
+    indents: &str,
+) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    let manifest = (files.iter())
+        .find(|(name, _)| name == "extension.toml")
+        .map(|(_, bytes)| bytes)
+        .expect("an artifact has its manifest");
+    let text =
+        std::str::from_utf8(manifest).map_err(|error| invalid(manifest_path, error.to_string()))?;
+    let kept: String = (text.split_inclusive('\n'))
+        .filter(|line| !sets_indents(line))
+        .collect();
+    let parse = |text: &str| {
+        toml::from_str::<toml::Value>(text)
+            .map_err(|error| invalid(manifest_path, error.to_string()))
+    };
+    let mut expected = parse(text)?;
+    if let Some(grammars) = (expected.get_mut("contributes"))
+        .and_then(|contributes| contributes.get_mut("grammars"))
+        .and_then(toml::Value::as_array_mut)
+    {
+        for grammar in grammars.iter_mut().filter_map(toml::Value::as_table_mut) {
+            grammar.remove("indents");
+        }
+    }
+    if parse(&kept).ok() != Some(expected) {
+        return Err(invalid(
+            manifest_path,
+            "leaving out its lines setting indents, for apps from before indents, \
+             changes more than that key: set it on one line, `indents = \"indents.scm\"`",
+        ));
+    }
+    Ok((files.iter())
+        .filter(|(name, _)| name != indents)
+        .map(|(name, bytes)| match name.as_str() {
+            "extension.toml" => (name.clone(), kept.clone().into_bytes()),
+            _ => (name.clone(), bytes.clone()),
+        })
+        .collect())
+}
+
+/// Whether `line` of a manifest sets the key `indents`.
+fn sets_indents(line: &str) -> bool {
+    (line.trim_start().strip_prefix("indents"))
+        .is_some_and(|rest| rest.trim_start().starts_with('='))
 }
 
 /// The ABI in a module's `.abi` file: one line holding a number.

@@ -63,7 +63,7 @@ fn fixture_files(language: &str, injections: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 /// An engine this app loads.
-fn engine() -> Engine {
+pub(crate) fn engine() -> Engine {
     Engine {
         tenmoku: "1.0".to_owned(),
         abi: tree_sitter::LANGUAGE_VERSION as u32,
@@ -72,7 +72,7 @@ fn engine() -> Engine {
 }
 
 /// An entry for `files`, claiming `extensions`, in `packs`.
-fn entry(
+pub(crate) fn entry(
     language: &str,
     files: &[(String, Vec<u8>)],
     extensions: &[&str],
@@ -249,6 +249,100 @@ fn install_from_an_entry_writes_every_file_and_the_loader_registers_it(cx: &mut 
         highlighted,
         vec![1..4],
         "the installed highlights.scm is used"
+    );
+}
+
+/// A language with an indents entry (`<language>.indents`) is offered once,
+/// under its own key, claims and packs, and installs from the indents entry:
+/// its `indents.scm` with the manifest naming it, which indent.rs then uses.
+#[gpui::test]
+fn a_language_with_an_indents_entry_installs_its_indents_query(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    let (extensions, sender) = loader(state.path(), cx);
+    let own = fixture_files("jsonind", "; none\n");
+    let mut with = own.clone();
+    for (name, bytes) in &mut with {
+        if name == "extension.toml" {
+            bytes.extend(b"indents = \"indents.scm\"\n");
+        }
+    }
+    let query = include_str!("../../fe-syntax/queries/indents/json.scm");
+    with.push(("indents.scm".into(), query.as_bytes().to_vec()));
+    with.sort_by(|a, b| a.0.cmp(&b.0));
+    let indents = entry("jsonind.indents", &with, &[], &[], engine());
+    let catalog = Arc::new(catalog(vec![
+        (
+            "jsonind",
+            entry("jsonind", &own, &["jsonind"], &["bundle"], engine()),
+        ),
+        ("jsonind.indents", indents.clone()),
+    ]));
+
+    let languages: Vec<&String> = catalog.index().languages.keys().collect();
+    assert_eq!(languages, ["jsonind"]);
+    let resolved = catalog.get("jsonind").unwrap().entry;
+    assert_eq!(
+        (&resolved.tag, &resolved.files),
+        (&indents.tag, &indents.files)
+    );
+    let (fetch, _) = fetcher(served(&catalog, "jsonind", &with));
+    let hooks = IndexHooks {
+        fetch: fetch.clone(),
+        registered: std::rc::Rc::new(|_: &str, _: &gpui::App| true),
+    };
+    let offers = index_offers_with(
+        catalog.clone(),
+        TEMPLATE.to_owned(),
+        hooks,
+        extensions.clone(),
+        None,
+    );
+    let offered: Vec<(&str, &str, &[String], &[String])> = (offers.catalog.iter())
+        .map(|offer| {
+            let (language, sha256) = (offer.language.as_str(), offer.sha256.as_str());
+            (
+                language,
+                sha256,
+                offer.extensions.as_slice(),
+                offer.packs.as_slice(),
+            )
+        })
+        .collect();
+    let (jsonind, bundle) = (["jsonind".to_owned()], ["bundle".to_owned()]);
+    assert_eq!(
+        offered,
+        [(
+            "jsonind",
+            indents.digest.as_str(),
+            &jsonind[..],
+            &bundle[..]
+        )]
+    );
+
+    let dir = block_on(install_entry(
+        &catalog,
+        TEMPLATE,
+        "jsonind",
+        &extensions,
+        &fetch,
+    ))
+    .unwrap();
+    for (name, bytes) in &with {
+        assert_eq!(&fs::read(dir.join(name)).unwrap(), bytes, "{name}");
+    }
+
+    sender.send(vec![extensions]);
+    let language = registers("jsonind", cx);
+    let buffer = fe_buffer::Buffer::new("{\n\"a\": 1\n}");
+    let mut syntax = fe_syntax::Syntax::new(language, &buffer.snapshot());
+    assert!(syntax.parse_within(Duration::from_secs(10)));
+    assert_eq!(
+        fe_syntax::suggest_indent(&syntax, buffer.text(), 1),
+        Some(fe_syntax::IndentSuggestion::Relative {
+            basis_row: 0,
+            delta: 1
+        }),
+        "the installed indents.scm is used"
     );
 }
 

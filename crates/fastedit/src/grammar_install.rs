@@ -563,11 +563,18 @@ pub(crate) struct Grammar {
 }
 
 /// The names an entry's files may have besides its wasm, which its
-/// `extension.toml` names.
+/// `extension.toml` names. `indents.scm` came after 0.4.0-preview.5: apps
+/// until then refuse it, and get a language's entry without it
+/// ([`fe_registry::grammars::INDENTS_SUFFIX`]).
 fn allowed_name(name: &str) -> bool {
     matches!(
         name,
-        "extension.toml" | "highlights.scm" | "injections.scm" | "LICENSE" | "NOTICE"
+        "extension.toml"
+            | "highlights.scm"
+            | "injections.scm"
+            | "indents.scm"
+            | "LICENSE"
+            | "NOTICE"
     ) || name
         .strip_prefix("LICENSE-")
         .is_some_and(|rest| !rest.is_empty())

@@ -34,6 +34,7 @@ built-in language's), holding:
 | `extension.toml` | The extension's manifest (below). |
 | `highlights.scm` | The highlight query. |
 | `injections.scm` | The injection query; comments only if it has none. |
+| `indents.scm` | Optional: the indent query, for indent on Enter ([below](#the-queries)). `extension.toml` names it as `indents`. |
 | `LICENSE` | The grammar's licence text. |
 | `LICENSE-*`, `NOTICE` | Optional: another licence's text, such as a query's (Kotlin's `LICENSE-APACHE`). |
 | `*.patch` | Optional: fixes to the grammar's source, each listed in `grammar-source.toml`'s `patches` ([below](#patching-a-grammars-source)). |
@@ -210,7 +211,10 @@ injections = "injections.scm"
 ```
 
 `id` and `language` are the directory's name, and `highlights` and
-`injections` are those file names, which the installer writes. The grammar
+`injections` are those file names, which the installer writes. A grammar with
+an indent query adds `indents = "indents.scm"`, on a line of its own: the
+registry leaves that line out of the language's entry for apps from before
+indents (`docs/decisions/r3txg04bqv-indents-in-the-registry.md`). The grammar
 may also have `file_names` (whole names, such as `Gemfile`),
 `earlier_patterns_win` and `license`, as any extension's may, and `packs`
 (below)
@@ -264,7 +268,25 @@ comment at the top where the file came from, at which commit, and under what
 licence (Kotlin's `highlights.scm` is an example). If that licence isn't the
 grammar's, add its text as `LICENSE-<name>`.
 
-Every capture must be one of fe-syntax's highlight names, or a more specific
+`indents.scm` is optional. Without it, Enter copies the previous row's
+indentation, as before. With it, `crates/fe-syntax/src/indent.rs` suggests
+each new row's level from the tree, as for its built-in languages (its module
+comment gives the rules, and where they differ from nvim-treesitter's): adapt
+nvim-treesitter's `indents.scm` for the grammar if there is one. Brackets
+`(`, `[` and `{` need no captures. Its captures may be only `@indent.begin`,
+`@indent.end`, `@indent.branch`, `@indent.dedent`, `@indent.auto`,
+`@indent.ignore` and `@indent.zero`, or start with `_`; its properties
+`#set! indent.immediate` and `#set! indent.start_at_same_line`; and its
+predicates tree-sitter's own (`#eq?`, `#match?`, …) and `#kind-eq?`,
+`#not-kind-eq?`, `#has-parent?` and `#not-has-parent?`. A query that doesn't
+compile against the grammar, or has another capture or predicate, leaves the
+installed language without indents (logged with its extension ID).
+`every_extension_is_well_formed` checks the file by its text: named as
+`indents = "indents.scm"` exactly when the directory has it, with only those
+captures. The module check the script runs, `every_extension_highlights_its_sample`,
+registers the module with it and fails a query that doesn't compile.
+
+Every capture in `highlights.scm` must be one of fe-syntax's highlight names, or a more specific
 one (`@function.method.call` is `function.method`): see `NAMES` and `ALIASES`
 in `crates/fe-syntax/src/highlight.rs`. A capture used only by a predicate
 starts with `_` (`@_name`); rename others the editor has no colour for, such

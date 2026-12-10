@@ -19,8 +19,14 @@
 //! the injection stays unresolved and the golden file differs. A built-in
 //! language is found by name without that.
 //!
+//! It registers each module with the `indents.scm` its manifest names, if it
+//! names one, and fails a query that doesn't compile against the module or
+//! has a capture or predicate indent.rs doesn't take: the app would install
+//! that language without indents.
+//!
 //! The others need no module. `every_extension_is_well_formed` checks what a
-//! language card may get wrong ([`problems`]); the `*_extension_is_as_built_in`
+//! language card may get wrong ([`problems`]), an `indents.scm` by its text
+//! alone; the `*_extension_is_as_built_in`
 //! ones keep what the extensions hold from drifting from what the built-in
 //! languages use, so a grammar bump in `Cargo.lock` or a query change fails
 //! here too, on every run.
@@ -35,7 +41,7 @@ use std::{
 use fe_buffer::Buffer;
 use fe_syntax::{
     Clash, GrammarError, GrammarSpec, Highlight, Language, Syntax, register_language,
-    unregister_language,
+    register_language_reporting, unregister_language,
 };
 
 const SCRIPT: &str = "scripts/build-grammar-wasm.sh";
@@ -234,7 +240,16 @@ fn load(modules: &Path, language: &str) -> &'static Language {
 
 /// `language`'s module registered as `name`.
 fn load_as(modules: &Path, language: &str, name: &str) -> Result<&'static Language, String> {
-    let dir = extension(language);
+    load_dir(&extension(language), modules, name).map_err(|error| format!("{language}: {error}"))
+}
+
+/// The module of the extension directory `dir`, in `modules`, registered as
+/// `name` with the directory's queries, its `indents.scm` if its manifest
+/// names one. An indents query the registration leaves out, as the app
+/// would, fails it.
+fn load_dir(dir: &Path, modules: &Path, name: &str) -> Result<&'static Language, String> {
+    let dir = dir.to_owned();
+    let language = dir.file_name().unwrap_or_default().to_string_lossy();
     let wasm = modules.join(grammar_string(&dir, "wasm")?);
     if !wasm.is_file() {
         return Err(format!(
@@ -247,15 +262,32 @@ fn load_as(modules: &Path, language: &str, name: &str) -> Result<&'static Langua
         "contributes.grammars",
         "earlier_patterns_win",
     );
-    register_language(&GrammarSpec {
+    let indents = value_in(
+        &dir.join("extension.toml"),
+        "contributes.grammars",
+        "indents",
+    );
+    let spec = GrammarSpec {
         language: name.to_owned(),
         wasm,
         highlights: Some(dir.join(grammar_string(&dir, "highlights")?)),
         injections: Some(dir.join(grammar_string(&dir, "injections")?)),
+        indents: indents
+            .map(|_| grammar_string(&dir, "indents").map(|file| dir.join(file)))
+            .transpose()?,
         earlier_patterns_win: earlier_patterns_win.as_deref() == Some("true"),
         ..GrammarSpec::default()
-    })
-    .map_err(|error| format!("{language}: {error}"))
+    };
+    let mut left_out = None;
+    let registered = register_language_reporting(&spec, |error| left_out = Some(error))
+        .map_err(|error| error.to_string())?;
+    if let Some(error) = left_out {
+        unregister_language(name);
+        return Err(format!(
+            "its indents.scm doesn't load, so the app installs it without indents: {error}"
+        ));
+    }
+    Ok(registered)
 }
 
 /// One line per highlight span, as `src/tests/golden.rs` writes them.
@@ -451,6 +483,64 @@ const REQUIRED: [&str; 5] = [
     "injections.scm",
 ];
 
+/// The optional indent query a manifest may name as `indents`.
+const INDENTS: &str = "indents.scm";
+
+/// The captures indent.rs takes (its `Compiled::new`), besides those
+/// starting with `_`.
+const INDENT_CAPTURES: [&str; 7] = [
+    "indent.begin",
+    "indent.end",
+    "indent.branch",
+    "indent.dedent",
+    "indent.auto",
+    "indent.ignore",
+    "indent.zero",
+];
+
+/// An `indents.scm`, by its text: the manifest names it as [`INDENTS`] if
+/// and only if the directory has it, and it captures only
+/// [`INDENT_CAPTURES`] and `_` names. Whether it compiles against the module
+/// is `every_extension_highlights_its_sample`'s, which has the modules.
+fn check_indents(dir: &Path, say: &mut dyn FnMut(String)) {
+    let named = value_in(
+        &dir.join("extension.toml"),
+        "contributes.grammars",
+        "indents",
+    );
+    let file = dir.join(INDENTS);
+    match named {
+        Some(value) if string(&value) != Some(INDENTS) => {
+            say(format!(
+                "extension.toml: indents is {value}, not {INDENTS:?}"
+            ));
+        }
+        Some(_) if !file.is_file() => {
+            say(format!(
+                "extension.toml names indents {INDENTS:?}, which it doesn't have"
+            ));
+        }
+        None if file.exists() => {
+            say(format!(
+                "has {INDENTS}, which extension.toml doesn't name: add indents = \"{INDENTS}\""
+            ));
+        }
+        _ => {}
+    }
+    let Ok(query) = fs::read_to_string(&file) else {
+        return;
+    };
+    for capture in captures(&query) {
+        if !capture.starts_with('_') && !INDENT_CAPTURES.contains(&capture) {
+            say(format!(
+                "{INDENTS} captures @{capture}, which indent.rs doesn't take: use one of \
+                 @{}, or start it with _ if a predicate needs it",
+                INDENT_CAPTURES.join(", @")
+            ));
+        }
+    }
+}
+
 /// The keys of each form of `grammar-source.toml`, besides `parity_needs` and
 /// `patches`.
 const CARGO_LOCK_KEYS: [&str; 4] = ["crate", "version", "src", "grammar"];
@@ -639,6 +729,7 @@ fn check_files(dir: &Path, native: bool, say: &mut dyn FnMut(String)) {
             ));
         } else if is_dir
             || !(REQUIRED.contains(&name.as_str())
+                || name == INDENTS
                 || name.starts_with("LICENSE-")
                 || name == "NOTICE"
                 || patches.contains(&name.as_str()))
@@ -964,6 +1055,7 @@ fn problems(root: &Path) -> Vec<String> {
         let grammar = found.as_ref().map(|(grammar, _)| grammar.as_str());
         let injected = injected_by_another(language);
         let claims = check_manifest(&dir, language, grammar, injected, &mut say);
+        check_indents(&dir, &mut say);
         if let Some((grammar, source)) = found {
             exports.entry(grammar).or_default().push((language, source));
         }
@@ -1328,6 +1420,75 @@ fn a_capture_no_highlight_takes_is_a_problem() {
     )
     .unwrap();
     root.assert_problem("highlights.scm captures @spell, which no highlight takes");
+}
+
+/// An `indents.scm` is optional; one the manifest names must be there, be
+/// named `indents.scm`, and capture only what indent.rs takes; one it
+/// doesn't name mustn't be.
+#[test]
+fn an_indents_query_is_named_present_and_of_indent_captures() {
+    let root = Root::new("indents");
+    let dir = root.add("zzlang", GIT_SOURCE);
+    let manifest = fs::read_to_string(dir.join("extension.toml")).unwrap();
+    let naming = |setting: &str| {
+        fs::write(dir.join("extension.toml"), format!("{manifest}{setting}\n")).unwrap();
+    };
+    let query = "; A comment with @spell in it.\n(block) @indent.begin\n\"}\" @indent.branch\n\
+                 ((comment) @indent.auto @_c (#match? @_c \"^<#\"))\n";
+    fs::write(dir.join(INDENTS), query).unwrap();
+    naming("indents = \"indents.scm\"");
+    assert_eq!(root.problems(), Vec::<String>::new());
+
+    fs::remove_file(dir.join(INDENTS)).unwrap();
+    root.assert_problem("names indents \"indents.scm\", which it doesn't have");
+    fs::write(dir.join(INDENTS), "(block) @indent.align\n").unwrap();
+    root.assert_problem("indents.scm captures @indent.align, which indent.rs doesn't take");
+    fs::write(dir.join(INDENTS), query).unwrap();
+    naming("indents = \"indent.scm\"");
+    root.assert_problem("indents is \"indent.scm\", not \"indents.scm\"");
+    naming("");
+    root.assert_problem("has indents.scm, which extension.toml doesn't name");
+}
+
+/// The module check registers a directory's module with its `indents.scm`:
+/// a query that compiles with only indent.rs's captures registers, and one
+/// the app would leave out fails, naming why.
+#[test]
+fn the_module_check_fails_an_indents_query_that_does_not_load() {
+    let root = Root::new("indents-load");
+    let dir = root.add("zzjson", GIT_SOURCE);
+    let manifest = fs::read_to_string(dir.join("extension.toml")).unwrap();
+    let manifest = manifest.replace("tree-sitter-zzjson.wasm", "tree-sitter-json.wasm");
+    fs::write(
+        dir.join("extension.toml"),
+        format!("{manifest}indents = \"indents.scm\"\n"),
+    )
+    .unwrap();
+    fs::write(dir.join("highlights.scm"), "(string) @string\n").unwrap();
+    let fixtures = repository().join("crates/fe-syntax/tests/fixtures");
+    let good = repository().join("crates/fe-syntax/queries/indents/json.scm");
+    fs::copy(good, dir.join(INDENTS)).unwrap();
+    load_dir(&dir, &fixtures, "zzjson_indents_good").unwrap();
+    unregister_language("zzjson_indents_good");
+
+    for bad in [
+        "indents-bad-syntax.scm",
+        "indents-bad-capture.scm",
+        "indents-bad-predicate.scm",
+    ] {
+        fs::copy(fixtures.join(bad), dir.join(INDENTS)).unwrap();
+        let error = load_dir(&dir, &fixtures, "zzjson_indents_bad")
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            error.contains("its indents.scm doesn't load"),
+            "{bad}: {error}"
+        );
+        assert!(
+            fe_syntax::language_by_name("zzjson_indents_bad").is_none(),
+            "{bad}"
+        );
+    }
 }
 
 #[test]

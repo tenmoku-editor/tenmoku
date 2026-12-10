@@ -183,6 +183,7 @@ impl Extension {
             file_names: grammar.file_names.clone(),
             highlights: grammar.highlights.as_ref().map(|file| dir.join(file)),
             injections: grammar.injections.as_ref().map(|file| dir.join(file)),
+            indents: grammar.indents.as_ref().map(|file| dir.join(file)),
             earlier_patterns_win: grammar.earlier_patterns_win,
             ..fe_syntax::GrammarSpec::default()
         }
@@ -214,6 +215,8 @@ pub(crate) struct Grammar {
     pub(crate) file_names: Vec<String>,
     highlights: Option<String>,
     injections: Option<String>,
+    /// Optional, as in the app.
+    indents: Option<String>,
     #[serde(default)]
     earlier_patterns_win: bool,
     #[serde(default)]
@@ -249,5 +252,37 @@ impl GrammarSource {
             Some(version) => format!("https://crates.io/crates/{krate}/{version}"),
             None => format!("https://crates.io/crates/{krate}"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::Sources;
+
+    /// The grammar is registered with the queries its manifest names, its
+    /// `indents.scm` included when it names one.
+    #[test]
+    fn spec_has_the_queries_the_manifest_names() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = Sources::repository(root.path());
+        let manifest = "id = \"tenmoku.grammar_x\"\nname = \"X syntax\"\nlicense = \"MIT\"\n\n\
+                        [[contributes.grammars]]\nlanguage = \"x\"\nwasm = \"tree-sitter-x.wasm\"\n\
+                        highlights = \"highlights.scm\"\ninjections = \"injections.scm\"\n";
+        let dir = sources.grammars.join("x");
+        fs::create_dir_all(&dir).unwrap();
+        for (indents, expected) in [
+            ("", None),
+            ("indents = \"indents.scm\"\n", Some("indents.scm")),
+        ] {
+            fs::write(dir.join("extension.toml"), format!("{manifest}{indents}")).unwrap();
+            let extension = sources.extension("x").unwrap();
+            let spec = extension.spec(&dir, &sources.modules);
+            assert_eq!(spec.wasm, sources.modules.join("tree-sitter-x.wasm"));
+            assert_eq!(spec.highlights, Some(dir.join("highlights.scm")));
+            assert_eq!(spec.injections, Some(dir.join("injections.scm")));
+            assert_eq!(spec.indents, expected.map(|file| dir.join(file)));
+        }
     }
 }

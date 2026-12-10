@@ -144,6 +144,10 @@ EOF
 language kotlin Kotlin jvm $'crate = "tree-sitter-kotlin-sg"\nversion = "0.4.1"\ngrammar = "kotlin"'
 language ruby Ruby web $'git = "https://github.com/tree-sitter/tree-sitter-ruby"\nrev = "0123456789abcdef0123456789abcdef01234567"'
 echo "ruby's NOTICE" >"$grammars/ruby/NOTICE"
+# Ruby has an indents.scm, so the index has ruby.indents beside ruby: its own
+# release, with ruby's source in its notes.
+echo '(block) @indent.begin' >"$grammars/ruby/indents.scm"
+echo 'indents = "indents.scm"' >>"$grammars/ruby/extension.toml"
 
 # The fixture plugin, its module prebuilt.
 cat >"$plugins/demo/extension.toml" <<'EOF'
@@ -194,7 +198,8 @@ tag_of() { "${registry[@]}" languages --index "$dist/index.json" | awk -F'\t' -v
 files_of() { "${registry[@]}" languages --index "$dist/index.json" "$1" | cut -f1 | tr '\n' ' ' | sed 's/ $//'; }
 kotlin=$(tag_of kotlin)
 ruby=$(tag_of ruby)
-[ -n "$kotlin" ] && [ -n "$ruby" ] || fail "the fixture index has no tags"
+ruby_indents=$(tag_of ruby.indents)
+[ -n "$kotlin" ] && [ -n "$ruby" ] && [ -n "$ruby_indents" ] || fail "the fixture index has no tags"
 
 # Runs the publish script with the fake gh and a fresh log; true if it succeeds.
 run() {
@@ -226,9 +231,11 @@ run || fail "the first publish failed"
 expected="view index
 view $kotlin
 view $ruby
+view $ruby_indents
 view $plugin_tag
 create $kotlin $(files_of kotlin)
 create $ruby $(files_of ruby)
+create $ruby_indents $(files_of ruby.indents)
 create $plugin_tag $plugin_file
 create index
 upload index Tenmoku-language-pack-jvm.tar.gz Tenmoku-language-pack-jvm.tar.gz.sha256 Tenmoku-language-pack-web.tar.gz Tenmoku-language-pack-web.tar.gz.sha256 Tenmoku-language-pack.tar.gz Tenmoku-language-pack.tar.gz.sha256
@@ -241,6 +248,8 @@ $expected"
 ok "a new tag is created with exactly its files, and the index uploads come last, the sig before the index"
 [ "$(files_of ruby)" = "LICENSE NOTICE extension.toml highlights.scm injections.scm tree-sitter-ruby.wasm" ] ||
   fail "ruby's files: $(files_of ruby)"
+[ "$(files_of ruby.indents)" = "LICENSE NOTICE extension.toml highlights.scm indents.scm injections.scm tree-sitter-ruby.wasm" ] ||
+  fail "ruby.indents' files: $(files_of ruby.indents)"
 held=$(cd "$t/state/$kotlin" && printf '%s ' *)
 [ "$held" = "$(files_of kotlin) " ] || fail "kotlin's release holds $held"
 cmp -s "$t/state/$plugin_tag/$plugin_file" "$dist/$plugin_path" || fail "the plugin's release doesn't hold its archive"
@@ -323,9 +332,11 @@ commands=$(grep '^gh ' "$t/out" | awk '{ print $2, $3, $4 }')
 expected="release view index
 release view $kotlin
 release view $ruby
+release view $ruby_indents
 release view $plugin_tag
 release create $kotlin
 release create $ruby
+release create $ruby_indents
 release create $plugin_tag
 release create index
 release upload index
@@ -343,6 +354,10 @@ ok "--dry-run prints every gh command and runs none"
 # The release notes name the source pin and the commit.
 grep -q "Grammar source: the crate tree-sitter-kotlin-sg 0.4.1" "$t/out" || fail "kotlin's notes"
 grep -q "tree-sitter-ruby at 0123456789abcdef0123456789abcdef01234567" "$t/out" || fail "ruby's notes"
+indents_create=$(grep "^gh release create $ruby_indents " "$t/out") || fail "no ruby.indents create"
+grep -qF -- '--title Ruby\ syntax\ 1.2.3\ with\ indents.scm ' <<<"$indents_create" &&
+  grep -qF 'tree-sitter-ruby at 0123456789abcdef0123456789abcdef01234567' <<<"$indents_create" ||
+  fail "ruby.indents' release doesn't have ruby's title and source: $indents_create"
 grep -q "abc123" "$t/out" || fail "the notes don't name the commit"
 ok "the release notes give the source pin and the commit"
 

@@ -792,7 +792,9 @@ pub(crate) struct Entry<'a> {
 impl Catalog {
     /// `index` without the languages `engine` refuses, each logged once
     /// here, and without them in its packs' lists. A pack left with none is
-    /// dropped too.
+    /// dropped too. A language with an indents entry this engine loads is
+    /// offered and installed from it, its `indents.scm` included
+    /// ([`Index::resolve_indents`]).
     pub(crate) fn new(mut index: Index, engine: &EngineSupport) -> Catalog {
         index.languages.retain(|language, entry| {
             let refused = engine.refuses(&entry.engine);
@@ -801,6 +803,7 @@ impl Catalog {
             }
             refused.is_none()
         });
+        index.resolve_indents();
         for pack in index.packs.values_mut() {
             pack.languages
                 .retain(|language| index.languages.contains_key(language));
@@ -1319,28 +1322,13 @@ mod cache_read_tests {
 mod tie_tests {
     use std::path::Path;
 
-    use fe_registry::grammars::{CAPTURES, Engine, FileEntry, Language};
+    use fe_registry::grammars::Language;
 
     use super::pick;
+    use crate::grammar_install_index_tests::{engine, entry};
 
     fn language(name: &str, extensions: &[&str]) -> Language {
-        Language {
-            name: name.to_owned(),
-            version: "0.1.0".to_owned(),
-            tag: String::new(),
-            digest: String::new(),
-            extensions: extensions.iter().map(|&e| e.to_owned()).collect(),
-            file_names: Vec::new(),
-            shebangs: Vec::new(),
-            packs: Vec::new(),
-            license: "MIT".to_owned(),
-            engine: Engine {
-                tenmoku: "1.0".to_owned(),
-                abi: 15,
-                captures: CAPTURES,
-            },
-            files: vec![FileEntry::of("extension.toml", b"")],
-        }
+        entry(name, &[], extensions, &[], engine())
     }
 
     /// What `pick` takes for `path` from `names`, all tied by extension, in

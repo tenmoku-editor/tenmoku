@@ -78,8 +78,8 @@ fn wasm_name(language: &str) -> String {
 }
 
 /// The files besides the wasm that the pack has of `language`, as its
-/// directory has them: extension.toml, the queries, LICENSE, any LICENSE-*
-/// and any NOTICE.
+/// directory has them: extension.toml, the queries (an indents.scm if the
+/// manifest names one), LICENSE, any LICENSE-* and any NOTICE.
 fn text_files(language: &str) -> Vec<String> {
     let dir = root().join(format!("extensions/grammars/{language}"));
     let mut files: Vec<String> = [
@@ -90,6 +90,11 @@ fn text_files(language: &str) -> Vec<String> {
     ]
     .map(str::to_owned)
     .into();
+    let manifest: toml::Table =
+        toml::from_str(&fs::read_to_string(dir.join("extension.toml")).unwrap()).unwrap();
+    if let Some(indents) = manifest["contributes"]["grammars"][0].get("indents") {
+        files.push(indents.as_str().unwrap().to_owned());
+    }
     for entry in fs::read_dir(dir).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         if name.starts_with("LICENSE-") || name == "NOTICE" {

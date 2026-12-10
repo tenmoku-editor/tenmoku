@@ -125,6 +125,17 @@ impl Fixture {
         self
     }
 
+    /// Has `language`'s manifest name an `indents.scm`, on one line at the
+    /// end of its grammar's table, and writes the query.
+    fn indents(&self, language: &str) -> &Fixture {
+        let dir = self.language_dir(language);
+        let mut manifest = fs::read_to_string(dir.join("extension.toml")).unwrap();
+        manifest.push_str("indents = \"indents.scm\"\n");
+        fs::write(dir.join("extension.toml"), manifest).unwrap();
+        fs::write(dir.join("indents.scm"), "(block) @indent.begin\n").unwrap();
+        self
+    }
+
     fn abi(&self, language: &str) -> PathBuf {
         self.wasm()
             .join(format!("{}.abi", Fixture::wasm_name(language)))
@@ -595,4 +606,243 @@ fn every_first_party_pack_is_defined() {
     ] {
         assert_eq!(packs[language], theirs, "{language}");
     }
+}
+
+/// The keys of a language's entry in the index the released apps (0.3.0 to
+/// 0.4.0-preview.5) parse, each type `deny_unknown_fields`: one more and
+/// they refuse the whole index.
+const RELEASED_LANGUAGE_KEYS: [&str; 11] = [
+    "digest",
+    "engine",
+    "extensions",
+    "file_names",
+    "files",
+    "license",
+    "name",
+    "packs",
+    "shebangs",
+    "tag",
+    "version",
+];
+
+/// The names a released app's install takes in an entry, besides its wasm
+/// and `LICENSE-*`: `allowed_name` in `crates/fastedit/src/grammar_install.rs`
+/// up to 0.4.0-preview.5.
+const RELEASED_FILE_NAMES: [&str; 5] = [
+    "LICENSE",
+    "NOTICE",
+    "extension.toml",
+    "highlights.scm",
+    "injections.scm",
+];
+
+/// A language naming an `indents.scm` keeps the entry it had without one,
+/// byte for byte, which is what an app from before indents installs; the
+/// query goes in a `<language>.indents` entry that claims nothing and is in
+/// no pack, which such an app never offers. Both parse as the released
+/// index's types.
+#[test]
+fn an_indents_query_gets_an_entry_of_its_own_beside_the_language_as_before() {
+    let fixture = Fixture::new();
+    fixture
+        .language("kotlin", &["jvm", "mobile"])
+        .language("verse", &["functional"]);
+    let before = fixture.generate().unwrap();
+    fixture.indents("verse");
+    let generated = fixture.write();
+    let index = &generated.index;
+
+    assert_eq!(
+        index.languages.keys().collect::<Vec<_>>(),
+        ["kotlin", "verse", "verse.indents"]
+    );
+    assert_eq!(index.languages["kotlin"], before.index.languages["kotlin"]);
+    assert_eq!(index.languages["verse"], before.index.languages["verse"]);
+    assert_eq!(generated.artifacts["verse"], before.artifacts["verse"]);
+    assert_eq!(index.packs, before.index.packs);
+
+    let with = &index.languages["verse.indents"];
+    assert_eq!(
+        names(&with.files),
+        [
+            "LICENSE",
+            "extension.toml",
+            "highlights.scm",
+            "indents.scm",
+            "injections.scm",
+            "tree-sitter-verse.wasm",
+        ]
+    );
+    assert!(with.tag.starts_with("verse.indents-"), "{}", with.tag);
+    assert!(
+        with.extensions.is_empty()
+            && with.file_names.is_empty()
+            && with.shebangs.is_empty()
+            && with.packs.is_empty(),
+        "{with:?}"
+    );
+    let (name, version, engine) = (&with.name, &with.version, &with.engine);
+    let own = &index.languages["verse"];
+    assert_eq!(
+        (name, version, engine),
+        (&own.name, &own.version, &own.engine)
+    );
+    let dir = fixture.language_dir("verse");
+    let written = read_dir(&fixture.out().join(LANGUAGES_DIR).join("verse.indents"));
+    assert_eq!(
+        written["indents.scm"],
+        fs::read(dir.join("indents.scm")).unwrap()
+    );
+    assert_eq!(
+        written["extension.toml"],
+        fs::read(dir.join("extension.toml")).unwrap()
+    );
+    let own_dir = read_dir(&fixture.out().join(LANGUAGES_DIR).join("verse"));
+    let manifest = String::from_utf8(own_dir["extension.toml"].clone()).unwrap();
+    assert!(!manifest.contains("indents"), "{manifest}");
+
+    // As a released app reads it.
+    let text = fs::read_to_string(fixture.out().join(INDEX_FILE)).unwrap();
+    assert_eq!(Index::parse(&text).unwrap(), *index);
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for (key, language) in json["languages"].as_object().unwrap() {
+        // Sorted: with serde_json's preserve_order on, as in the
+        // workspace build, keys come in the order they were written.
+        let mut keys: Vec<&str> = language
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let mut released = RELEASED_LANGUAGE_KEYS;
+        released.sort_unstable();
+        assert_eq!(keys, released, "{key}");
+    }
+    for file in &index.languages["verse"].files {
+        let name = file.name.as_str();
+        assert!(
+            RELEASED_FILE_NAMES.contains(&name) || name.ends_with(".wasm"),
+            "{name}"
+        );
+    }
+}
+
+/// An app that loads indents installs each language from its indents entry,
+/// under the language's own key, claims and packs.
+#[test]
+fn resolving_puts_each_indents_entry_in_its_languages_place() {
+    let fixture = Fixture::new();
+    fixture
+        .language("kotlin", &["jvm"])
+        .language("verse", &["functional"])
+        .indents("verse");
+    let generated = fixture.generate().unwrap();
+    let mut index = generated.index.clone();
+    index.resolve_indents();
+
+    assert_eq!(
+        index.languages.keys().collect::<Vec<_>>(),
+        ["kotlin", "verse"]
+    );
+    assert_eq!(index.packs, generated.index.packs);
+    assert_eq!(
+        index.languages["kotlin"],
+        generated.index.languages["kotlin"]
+    );
+    let (own, with) = (
+        &generated.index.languages["verse"],
+        &generated.index.languages["verse.indents"],
+    );
+    let verse = &index.languages["verse"];
+    assert_eq!((&verse.tag, &verse.digest), (&with.tag, &with.digest));
+    assert_eq!(verse.files, with.files);
+    assert_eq!(verse.extensions, own.extensions);
+    assert_eq!(verse.file_names, own.file_names);
+    assert_eq!(verse.shebangs, own.shebangs);
+    assert_eq!(verse.packs, own.packs);
+
+    // An indents entry whose language is gone (an engine the app refuses) is
+    // dropped; a language whose indents entry is gone keeps its own.
+    let mut index = generated.index.clone();
+    index.languages.remove("verse");
+    index.resolve_indents();
+    assert_eq!(index.languages.keys().collect::<Vec<_>>(), ["kotlin"]);
+    let mut index = generated.index.clone();
+    index.languages.remove("verse.indents");
+    index.resolve_indents();
+    assert_eq!(index.languages["verse"], *own);
+}
+
+/// A manifest naming an `indents.scm` it doesn't have, or naming it in a way
+/// the language's own entry can't leave out, is refused, as is a language
+/// directory with an indents entry's name.
+#[test]
+fn an_indents_query_that_cannot_be_published_is_refused() {
+    let fixture = Fixture::new();
+    fixture.language("verse", &[]).indents("verse");
+    let dir = fixture.language_dir("verse");
+    fs::remove_file(dir.join("indents.scm")).unwrap();
+    let error = fixture.generate().unwrap_err();
+    assert!(
+        matches!(&error, Error::Io { path, .. } if path.ends_with("indents.scm")),
+        "{error}"
+    );
+
+    fs::write(dir.join("indents.scm"), "; none\n").unwrap();
+    let manifest = fs::read_to_string(dir.join("extension.toml")).unwrap();
+    for (setting, refusal) in [
+        ("indents = \"../indents.scm\"", "isn't a plain file name"),
+        (
+            "indents = \"\"\"\nindents.scm\"\"\"",
+            "changes more than that key",
+        ),
+    ] {
+        let named = manifest.replace("indents = \"indents.scm\"", setting);
+        fs::write(dir.join("extension.toml"), named).unwrap();
+        let error = fixture.generate().unwrap_err().to_string();
+        assert!(error.contains(refusal), "{setting}: {error}");
+    }
+
+    let fixture = Fixture::new();
+    fixture.language("verse.indents", &[]);
+    let error = fixture.generate().unwrap_err().to_string();
+    assert!(error.contains("can't end in .indents"), "{error}");
+}
+
+/// The index refuses an indents entry without its language, or one claiming
+/// files or listing a pack, which would have an older app offer it.
+#[test]
+fn an_indents_entry_must_claim_nothing_beside_its_language() {
+    let fixture = Fixture::new();
+    fixture.language("verse", &["functional"]).indents("verse");
+    let index = fixture.generate().unwrap().index;
+    index.check().unwrap();
+
+    let mut orphan = index.clone();
+    orphan.languages.remove("verse");
+    orphan.packs.clear();
+    let error = orphan.check().unwrap_err().to_string();
+    assert!(error.contains("doesn't have"), "{error}");
+    for claim in ["extensions", "file_names", "shebangs"] {
+        let mut claiming = index.clone();
+        let with = claiming.languages.get_mut("verse.indents").unwrap();
+        match claim {
+            "extensions" => with.extensions.push("verse".into()),
+            "file_names" => with.file_names.push("Versefile".into()),
+            _ => with.shebangs.push("verse".into()),
+        }
+        let error = claiming.check().unwrap_err().to_string();
+        assert!(
+            error.contains("claims files or lists packs"),
+            "{claim}: {error}"
+        );
+    }
+    let mut packed = index.clone();
+    (packed.languages.get_mut("verse.indents").unwrap().packs).push("functional".into());
+    let pack = packed.packs.get_mut("functional").unwrap();
+    pack.languages.push("verse.indents".into());
+    pack.languages.sort();
+    let error = packed.check().unwrap_err().to_string();
+    assert!(error.contains("claims files or lists packs"), "{error}");
 }

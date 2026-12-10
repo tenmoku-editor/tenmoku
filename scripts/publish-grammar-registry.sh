@@ -127,9 +127,11 @@ source_value() {
 }
 
 # The release notes of language $1: where its grammar comes from, and the
-# commit that built it.
+# commit that built it. An entry `<language>.indents`, the language with its
+# indents.scm (fe_registry::grammars::INDENTS_SUFFIX), has no directory of its
+# own under the grammars: its source is its language's.
 notes() {
-  local file=$grammars/$1/grammar-source.toml pin
+  local file=$grammars/${1%.indents}/grammar-source.toml pin
   [ -f "$file" ] || die "$1: no $file for its release notes"
   if [ -n "$(source_value git "$file")" ]; then
     pin="$(source_value git "$file") at $(source_value rev "$file")"
@@ -369,6 +371,8 @@ done
 for language in ${create[@]+"${create[@]}"}; do
   line=$(awk -F'\t' -v language="$language" '$1 == language' <<<"$languages")
   IFS=$'\t' read -r _ tag version name <<<"$line"
+  title="$name syntax $version"
+  [[ $language != *.indents ]] || title+=" with indents.scm"
   files=$("${registry[@]}" languages --index "$index" "$language")
   text=$(notes "$language")
   paths=()
@@ -376,7 +380,7 @@ for language in ${create[@]+"${create[@]}"}; do
     paths+=("$dist/languages/$language/$file")
   done <<<"$files"
   gh_run release create "$tag" --repo "$repo" --target main --latest=false \
-    --title "$name syntax $version" --notes "$text" "${paths[@]}"
+    --title "$title" --notes "$text" "${paths[@]}"
 done
 
 # The new plugin archives' releases.
