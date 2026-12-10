@@ -1,0 +1,13 @@
+[package]
+name = "fe-db"
+description = "Database support's text logic: SQL split into statements, the statement at a caret, and what a statement does (read, write, schema, destructive). Must not depend on GPUI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
