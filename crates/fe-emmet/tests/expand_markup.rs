@@ -294,11 +294,3 @@ fn wrapping_repeats_over_the_lines() {
     let escaped = wrap("p", &["$5"], &options).unwrap().snippet;
     assert_eq!(escaped, "<p>\\$5</p>${0}");
 }
-
-#[test]
-fn css_is_not_supported_yet() {
-    assert_eq!(
-        expand("m10", &Options::new(Syntax::Css)),
-        Err(Error::Unsupported)
-    );
-}

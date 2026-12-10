@@ -12,8 +12,10 @@
 //! The grammar and output follow Emmet's reference implementation
 //! (`@emmetio/abbreviation` and `emmet`'s markup formatter, MIT), written
 //! here from its behaviour; its snippet table and lorem vocabulary are
-//! copied into `data/` ([`data`] says from where). Markup only for now:
-//! [`Syntax::Css`] is [`Error::Unsupported`].
+//! copied into `data/` ([`data`] says from where). [`Syntax::Css`] expands
+//! CSS abbreviations (`m10-20`, `bgc#fff`, `d:f`, joined by `+`) to
+//! `property: value;` rows with the same tabstops; [`wrap`] is markup only,
+//! [`Error::Unsupported`] for CSS.
 //!
 //! The output: each empty attribute value and each empty element's content
 //! is a tabstop, numbered in document order, as are a snippet's own fields
@@ -30,6 +32,7 @@
 //! else [`Error::TooLarge`]; parsing is one pass over the input. Malformed
 //! input is an [`Error::Invalid`], never a panic.
 
+mod css;
 mod data;
 mod extract;
 mod lorem;
@@ -44,7 +47,7 @@ pub enum Syntax {
     Html,
     /// JSX and TSX: `className`, `htmlFor`, void elements closed with `/>`.
     Jsx,
-    /// Stylesheets. Not expanded yet: [`Error::Unsupported`].
+    /// Stylesheets: `m10` is `margin: 10px;`.
     Css,
 }
 
@@ -107,7 +110,7 @@ pub enum Error {
     /// [`MAX_DEPTH`], unroll too many repeats of nothing, or number past
     /// what fits in a `usize` (`$@99999999999999999999`).
     TooLarge,
-    /// The syntax isn't supported yet.
+    /// The syntax isn't supported for this call: [`wrap`] in CSS.
     Unsupported,
 }
 
@@ -148,7 +151,10 @@ pub fn extract(before_caret: &str, syntax: Syntax) -> Option<Extracted> {
 
 /// `abbreviation` expanded.
 pub fn expand(abbreviation: &str, options: &Options) -> Result<Expansion, Error> {
-    markup::expand(abbreviation, None, options)
+    match options.syntax {
+        Syntax::Css => css::expand(abbreviation),
+        Syntax::Html | Syntax::Jsx => markup::expand(abbreviation, None, options),
+    }
 }
 
 /// `abbreviation` expanded around `content`, its lines, as Emmet's "Wrap
@@ -162,7 +168,8 @@ pub fn wrap(abbreviation: &str, content: &[&str], options: &Options) -> Result<E
 
 /// Whether a bare word (no operator) is worth expanding: a known HTML
 /// element, a snippet name (`a:link`, `!`) or lorem ipsum (`lorem`,
-/// `lorem10`). `foo` isn't. Never, for now, for [`Syntax::Css`].
+/// `lorem10`). `foo` isn't. In [`Syntax::Css`], a `css.json` key (`df`,
+/// `pos:a`) or a property the word abbreviates (`bgi`); `zzz` isn't.
 pub fn is_known(word: &str, syntax: Syntax) -> bool {
     match syntax {
         Syntax::Html | Syntax::Jsx => {
@@ -170,6 +177,6 @@ pub fn is_known(word: &str, syntax: Syntax) -> bool {
                 || data::snippet(word).is_some()
                 || lorem::words(word).is_some()
         }
-        Syntax::Css => false,
+        Syntax::Css => css::is_known(word),
     }
 }

@@ -1,18 +1,20 @@
 //! Emmet's data, copied from emmetio/emmet at commit
 //! `9f0944960ec3f14c994dfbe23a925e55858c7f43` (MIT License, Copyright (c)
-//! 2020 Sergey Chikuyonok): `data/html.json` is its `src/snippets/html.json`
-//! unchanged, `data/lorem.txt` its `src/markup/lorem/latin.json` as text;
+//! 2020 Sergey Chikuyonok): `data/html.json` and `data/css.json` are its
+//! `src/snippets/html.json` and `src/snippets/css.json` unchanged,
+//! `data/lorem.txt` its `src/markup/lorem/latin.json` as text;
 //! the inline-element, boolean-attribute and implicit-child lists and the
 //! two variables are its `src/config.ts`, `src/snippets/variables.json` and
 //! `src/markup/implicit-tag.ts` defaults. The HTML element and void-element
 //! lists are ours, from the HTML standard.
 //!
-//! Both files are compiled in and parsed once.
+//! All three files are compiled in and parsed once.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 const HTML_JSON: &str = include_str!("../data/html.json");
+const CSS_JSON: &str = include_str!("../data/css.json");
 const LOREM_TXT: &str = include_str!("../data/lorem.txt");
 
 /// The markup snippet a name expands to (`"a"` gives `"a[href]"`), as an
@@ -255,4 +257,118 @@ const ELEMENTS: &[&str] = &[
 
 pub(crate) fn is_html_element(name: &str) -> bool {
     ELEMENTS.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// A CSS snippet: what a `css.json` key stands for.
+pub(crate) struct CssEntry {
+    /// The property it declares; empty for an at-rule snippet (`@media`),
+    /// whose `default` is the whole text.
+    pub(crate) property: String,
+    /// What it expands to without a value, as snippet text: the table's
+    /// single value (`${1:#fff}`, `url(${0})`) or its first keyword.
+    pub(crate) default: Option<String>,
+    /// The keywords a value may abbreviate (`d:f` is `flex`), in the
+    /// table's order.
+    pub(crate) keywords: Vec<String>,
+}
+
+impl CssEntry {
+    /// `property` or `property:value|value`, as `css.json` writes it: one
+    /// value is the default, several are keywords, the first of which is
+    /// the default unless it is a snippet (`url(${0})|continue`).
+    fn parse(text: &str) -> CssEntry {
+        let (property, values) = text.split_once(':').unwrap_or((text, ""));
+        let mut default = None;
+        let mut keywords = Vec::new();
+        let values: Vec<&str> = values.split('|').filter(|v| !v.is_empty()).collect();
+        match values.as_slice() {
+            [] => {}
+            [only] => default = Some(only.to_string()),
+            [first, rest @ ..] => {
+                if first.contains('$') {
+                    default = Some(first.to_string());
+                } else {
+                    keywords.push(first.to_string());
+                    default = Some(format!("${{1:{first}}}"));
+                }
+                keywords.extend(
+                    rest.iter()
+                        .filter(|v| !v.contains('$'))
+                        .map(|v| v.to_string()),
+                );
+            }
+        }
+        CssEntry {
+            property: property.to_string(),
+            default,
+            keywords,
+        }
+    }
+}
+
+struct CssTable {
+    entries: HashMap<String, CssEntry>,
+    /// Every property the table declares, sorted, each with the keywords
+    /// of its shortest key and no default.
+    properties: Vec<CssEntry>,
+}
+
+fn css_table() -> &'static CssTable {
+    static TABLE: OnceLock<CssTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let table: HashMap<String, String> =
+            serde_json::from_str(CSS_JSON).expect("data/css.json is a JSON object of strings");
+        let mut entries = HashMap::new();
+        let mut properties: HashMap<String, (usize, &str, CssEntry)> = HashMap::new();
+        for (keys, value) in &table {
+            let entry = if keys.starts_with('@') {
+                CssEntry {
+                    property: String::new(),
+                    default: Some(value.clone()),
+                    keywords: Vec::new(),
+                }
+            } else {
+                CssEntry::parse(value)
+            };
+            for key in keys.split('|') {
+                if !entry.property.is_empty() {
+                    let shorter =
+                        |(len, k, _): &(usize, &str, CssEntry)| (key.len(), key) < (*len, *k);
+                    let slot = properties.get(&entry.property);
+                    if slot.is_none_or(shorter) {
+                        let plain = CssEntry {
+                            property: entry.property.clone(),
+                            default: None,
+                            keywords: entry.keywords.clone(),
+                        };
+                        properties.insert(entry.property.clone(), (key.len(), key, plain));
+                    }
+                }
+                let copy = CssEntry {
+                    property: entry.property.clone(),
+                    default: entry.default.clone(),
+                    keywords: entry.keywords.clone(),
+                };
+                entries.insert(key.to_string(), copy);
+            }
+        }
+        let mut properties: Vec<CssEntry> = properties.into_values().map(|(_, _, e)| e).collect();
+        properties.sort_by(|a, b| a.property.cmp(&b.property));
+        CssTable {
+            entries,
+            properties,
+        }
+    })
+}
+
+/// The `css.json` entry for `key`; `css_entry("df")` is none, for it isn't
+/// one: `d` with the keyword `f`.
+pub(crate) fn css_entry(key: &str) -> Option<&'static CssEntry> {
+    css_table().entries.get(key)
+}
+
+/// Every property `css.json` declares, sorted, with its keywords and no
+/// default.
+pub(crate) fn css_properties() -> &'static [CssEntry] {
+    &css_table().properties
 }

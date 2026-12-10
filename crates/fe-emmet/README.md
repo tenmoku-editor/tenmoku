@@ -20,10 +20,11 @@ implementation (`@emmetio/abbreviation` and Emmet's markup formatter, MIT).
 - `src/extract.rs`: the abbreviation before the caret.
 - `src/lorem.rs`: lorem ipsum from a fixed seed.
 - `src/data.rs`: the data below, loaded once, and Emmet's default lists.
-- `data/html.json`, `data/lorem.txt`: Emmet's data (below).
+- `src/css.rs`: CSS abbreviations (`m10-20`, `bgc#fff`, `d:f`, joined by
+  `+`): property lookup, values, `!important`, tabstop numbering.
+- `data/html.json`, `data/css.json`, `data/lorem.txt`: Emmet's data (below).
 
-Markup only: `Syntax::Css` returns `Error::Unsupported` until CSS
-abbreviations are added.
+`wrap` is markup only: `Error::Unsupported` for `Syntax::Css`.
 
 ## Emmet's data
 
@@ -33,10 +34,13 @@ Sergey Chikuyonok; see `NOTICE` and `THIRD_PARTY.md`):
 
 - `data/html.json` is `src/snippets/html.json`, unchanged. JSON has no
   comments, so this README names its source.
+- `data/css.json` is `src/snippets/css.json`, unchanged: a key is a
+  property (`m`, `bgc`), with a default value or `|`-separated keywords
+  (`d:f` is `display: flex`) after a `:`.
 - `data/lorem.txt` is `src/markup/lorem/latin.json` as text: a header comment
   naming the source, the `common` words on the first line, then `words`.
 
-To update, copy the two files from a newer commit, redo `lorem.txt`'s
+To update, copy the three files from a newer commit, redo `lorem.txt`'s
 conversion, change the commit here, in `lorem.txt`'s header, in
 `src/data.rs`'s header, in `THIRD_PARTY.md` and in `NOTICE`, and run
 `cargo test -p fe-emmet`.
