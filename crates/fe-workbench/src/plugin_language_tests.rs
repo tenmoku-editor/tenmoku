@@ -930,6 +930,9 @@ fn plugin_action_edits_refused_once_its_load_is_gone(cx: &mut TestAppContext) {
 /// Notes, a markdown file no language server is configured for.
 const NOTES: &str = "notes.md";
 const NOTES_TEXT: &str = "# Notes\n\nSome text.\n";
+/// The plugin's one symbol in [`NOTES`], named unlike its heading, which tree-sitter's
+/// outline shows until the plugin answers.
+const NOTES_SYMBOL: &str = "The plugin's notes";
 
 /// The workbench with [`NOTES`] open and focused, on no server, and the plugin, loaded, its
 /// providers for markdown (`md`) and TOML (`toml`) giving definitions, references, document
@@ -1005,7 +1008,7 @@ pub(crate) fn notes(cx: &mut TestAppContext) -> Notes {
     let languages = Languages::default();
     let plugin = Arc::new(Mutex::new(Plugin::default()));
     lock(&plugin).symbols = vec![fe_plugin::language::Symbol {
-        name: "Notes".into(),
+        name: NOTES_SYMBOL.into(),
         kind: fe_plugin::language::SymbolKind::Module,
         detail: None,
         range: kiln_plugin::bindings::kiln::extension::types::Range { start: 0, end: 7 },
@@ -1046,10 +1049,13 @@ fn plugin_outline_without_a_server(cx: &mut TestAppContext) {
     let Notes { mut s, plugin, .. } = notes(cx);
     s.run("outline.show");
     let panel = (s.workbench).read_with(&s.cx, |w, cx| w.dock().read(cx).outline().clone());
-    s.until("the plugin's outline", |s| {
-        panel.read_with(&s.cx, |panel, _| panel.rows()) == [(0, "Notes".to_owned())]
+    s.until("the plugin's symbol in place of the heading", |s| {
+        panel.read_with(&s.cx, |panel, _| panel.rows()) == [(0, NOTES_SYMBOL.to_owned())]
     });
-    assert!(lock(&plugin).calls.contains(&"document-symbols".to_owned()));
+    assert!(
+        lock(&plugin).calls.contains(&"document-symbols".to_owned()),
+        "the plugin was asked for the document's symbols"
+    );
 }
 
 #[gpui::test]
