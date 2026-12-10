@@ -4,7 +4,6 @@
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap, HashSet},
-    fmt, fs,
     mem::size_of,
     ops::Range,
     path::{Path, PathBuf},
@@ -12,11 +11,15 @@ use std::{
     time::SystemTime,
 };
 
-use fe_project::{FileSetDelta, FinderIndex, FsChange};
+use fe_project::{FileSetDelta, FsChange};
 use fe_syntax::OutlineKind;
 use frizbee::{CaseMatching, Config, Matcher, SortStrategy};
 
-use crate::{Extracted, FileSymbols, Symbol, extract::symbols_language};
+use crate::{
+    Extracted, FileSymbols, Reindex, Symbol,
+    extract::symbols_language,
+    file_set::{FileSet, FileState},
+};
 
 /// No name: a symbol without a container.
 const NONE: u32 = u32::MAX;
@@ -50,8 +53,8 @@ const NONE: u32 = u32::MAX;
 /// while an earlier one is being extracted.
 ///
 /// Which files exist, and which the project ignores, is a
-/// [`FinderIndex`]'s business: the index keeps one as its file set, fed by
-/// [`SymbolIndex::extend`] and kept current by `plan`.
+/// [`fe_project::FinderIndex`]'s business: the index keeps one as its file
+/// set, fed by [`SymbolIndex::extend`] and kept current by `plan`.
 #[derive(Debug)]
 pub struct SymbolIndex {
     root: PathBuf,
@@ -67,29 +70,6 @@ pub struct SymbolIndex {
     /// Names with at least one symbol, rather than only containers.
     distinct_names: usize,
     complete: bool,
-}
-
-/// The files that exist and aren't ignored, as watcher batches report
-/// them.
-struct FileSet(FinderIndex);
-
-impl fmt::Debug for FileSet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (files, complete) = self.0.progress();
-        f.debug_struct("FileSet")
-            .field("files", &files)
-            .field("complete", &complete)
-            .finish()
-    }
-}
-
-/// The files a watcher batch, or the end of a build, asks to extract
-/// again: from [`SymbolIndex::plan`] or [`SymbolIndex::finish`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Reindex {
-    /// Relative to the root, sorted: each is new or changed, and its
-    /// language has definitions.
-    pub extract: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -122,9 +102,9 @@ struct Posting {
 }
 
 /// Interned strings, counted by the records naming them, and freed once
-/// none do.
+/// none do. [`crate::CodeIndex`] keeps its chunks' names in one too.
 #[derive(Debug, Default)]
-struct Names {
+pub(crate) struct Names {
     /// By id; `None` for a free id.
     strings: Vec<Option<Arc<str>>>,
     ids: HashMap<Arc<str>, u32>,
@@ -136,7 +116,7 @@ struct Names {
 }
 
 impl Names {
-    fn intern(&mut self, name: &str) -> u32 {
+    pub(crate) fn intern(&mut self, name: &str) -> u32 {
         if let Some(&id) = self.ids.get(name) {
             self.refs[id as usize] += 1;
             return id;
@@ -159,7 +139,7 @@ impl Names {
         id
     }
 
-    fn release(&mut self, id: u32) {
+    pub(crate) fn release(&mut self, id: u32) {
         let refs = &mut self.refs[id as usize];
         *refs -= 1;
         if *refs == 0
@@ -171,7 +151,18 @@ impl Names {
         }
     }
 
-    fn get(&self, id: u32) -> &str {
+    /// The memory held, estimated from capacities and strings.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.strings.capacity() * size_of::<Option<Arc<str>>>()
+            + self.ids.capacity() * (size_of::<(Arc<str>, u32)>() + 1)
+            + self.refs.capacity() * size_of::<u32>()
+            + self.free.capacity() * size_of::<u32>()
+            // Each string, with its `Arc`'s two counts.
+            + self.bytes
+            + self.ids.len() * 2 * size_of::<usize>()
+    }
+
+    pub(crate) fn get(&self, id: u32) -> &str {
         self.strings[id as usize]
             .as_deref()
             .expect("a record's name is interned")
@@ -210,8 +201,8 @@ pub struct IndexStats {
     /// Distinct symbol names (containers that name no symbol don't count).
     pub distinct_names: usize,
     /// The memory the index holds, estimated from its collections'
-    /// capacities and strings. Its file set, a [`FinderIndex`] of the
-    /// project's paths, isn't counted.
+    /// capacities and strings. Its file set, a [`fe_project::FinderIndex`]
+    /// of the project's paths, isn't counted.
     pub approx_bytes: usize,
 }
 
@@ -219,7 +210,7 @@ impl SymbolIndex {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         Self {
-            file_set: FileSet(FinderIndex::new(&root)),
+            file_set: FileSet::new(&root),
             root,
             files: Vec::new(),
             free_files: Vec::new(),
@@ -241,7 +232,7 @@ impl SymbolIndex {
     /// canonical, as watchers report paths. [`crate::extract_all`] reads
     /// from it, so a root swapped for a symlink since isn't followed.
     pub fn canonical_root(&self) -> &Path {
-        self.file_set.0.root_path()
+        self.file_set.root_path()
     }
 
     /// Adds a batch of files. A file already in the index, by its relative
@@ -260,7 +251,7 @@ impl SymbolIndex {
             .filter_map(|rel| self.by_rel.get(rel.as_path()).copied())
             .collect();
         self.drop_files(&replaced);
-        self.file_set.0.extend(order.iter().cloned());
+        self.file_set.extend(order.iter().cloned());
         for rel in order {
             if let Some(file) = last.remove(&rel) {
                 self.insert(file);
@@ -297,12 +288,12 @@ impl SymbolIndex {
     /// removed files' symbols are dropped here; see [`SymbolIndex::plan`].
     pub fn finish(&mut self) -> Reindex {
         self.complete = true;
-        let delta = self.file_set.0.finish();
+        let delta = self.file_set.finish();
         self.reindex(delta)
     }
 
     /// Applies a batch of changes from a [`fe_project::ProjectWatcher`] to
-    /// the file set, as [`FinderIndex::apply`] does, with its ignore rules
+    /// the file set, as [`fe_project::FinderIndex::apply`] does, with its ignore rules
     /// and its limits. Drops the symbols of every file it removed, and
     /// returns the files to extract again: those it added or found
     /// changed whose language has definitions, and which aren't indexed
@@ -316,7 +307,7 @@ impl SymbolIndex {
     /// checks each changed path on disk, and walks a new directory, or the
     /// whole root for a [`FsChange::Rescan`].
     pub fn plan(&mut self, changes: &[FsChange]) -> Reindex {
-        let delta = self.file_set.0.apply(changes);
+        let delta = self.file_set.apply(changes);
         self.reindex(delta)
     }
 
@@ -334,19 +325,10 @@ impl SymbolIndex {
     /// files it didn't start, which keep their old symbols: extract the
     /// whole `Reindex` again rather than dropping it.
     pub fn update(&mut self, extracted: Extracted) {
-        let mut dead: Vec<u32> = (extracted.failed.iter())
-            .filter_map(|(rel, _)| self.by_rel.get(rel.as_path()).copied())
-            .collect();
-        let mut files = Vec::with_capacity(extracted.files.len());
-        for file in extracted.files {
-            if self.file_set.0.contains(&file.rel) {
-                files.push(file);
-            } else if let Some(&id) = self.by_rel.get(file.rel.as_path()) {
-                dead.push(id);
-            }
-        }
-        dead.sort_unstable();
-        dead.dedup();
+        let (dead, files) =
+            (self.file_set).admit(extracted.files, &extracted.failed, &self.by_rel, |file| {
+                &file.rel
+            });
         self.drop_files(&dead);
         self.extend(files);
     }
@@ -466,13 +448,7 @@ impl SymbolIndex {
             + self.free_files.capacity() * size_of::<u32>()
             + self.by_rel.capacity() * (size_of::<(Arc<Path>, u32)>() + 1)
             + self.postings.capacity() * size_of::<Vec<Posting>>()
-            + (self.names.strings.capacity()) * size_of::<Option<Arc<str>>>()
-            + self.names.ids.capacity() * (size_of::<(Arc<str>, u32)>() + 1)
-            + self.names.refs.capacity() * size_of::<u32>()
-            + self.names.free.capacity() * size_of::<u32>()
-            // Each string, with its `Arc`'s two counts.
-            + self.names.bytes
-            + self.names.ids.len() * 2 * size_of::<usize>();
+            + self.names.approx_bytes();
         for file in self.files.iter().flatten() {
             bytes += file.rel.as_os_str().len()
                 + 2 * size_of::<usize>()
@@ -492,31 +468,15 @@ impl SymbolIndex {
     /// Drops the symbols of the files `delta` removed, and lists the files
     /// it added or changed that need extracting.
     fn reindex(&mut self, delta: FileSetDelta) -> Reindex {
-        let mut removed: Vec<u32> = (delta.removed.iter())
-            .filter_map(|rel| self.by_rel.get(rel.as_path()).copied())
-            .collect();
-        if delta.rescanned {
-            // The repair for anything missed: whatever the walk didn't find
-            // goes, whether or not the file set held it.
-            removed.extend(
-                (self.by_rel.iter())
-                    .filter(|(rel, _)| !self.file_set.0.contains(rel))
-                    .map(|(_, &id)| id),
-            );
-            removed.sort_unstable();
-            removed.dedup();
-        }
+        let files = &self.files;
+        let (removed, reindex) = self.file_set.reindex(
+            delta,
+            &self.by_rel,
+            |id| file_state(files, id),
+            |rel| symbols_language(rel).is_some(),
+        );
         self.drop_files(&removed);
-        let root = self.file_set.0.root_path();
-        let extract = (delta.present.into_iter())
-            .filter(|rel| {
-                symbols_language(rel).is_some()
-                    && self
-                        .file_state(rel)
-                        .is_none_or(|indexed| disk_state(root, rel) != Some(indexed))
-            })
-            .collect();
-        Reindex { extract }
+        reindex
     }
 
     fn file(&self, id: u32) -> &File {
@@ -655,13 +615,12 @@ impl SymbolIndex {
     }
 }
 
-/// The length and modification time of the regular file `root/rel`, as
-/// [`FileSymbols`] records them, or `None` if it isn't one.
-fn disk_state(root: &Path, rel: &Path) -> Option<(u64, Option<SystemTime>)> {
-    let metadata = fs::symlink_metadata(root.join(rel)).ok()?;
-    metadata
-        .is_file()
-        .then(|| (metadata.len(), metadata.modified().ok()))
+/// The length and modification time file `id` had when it was read.
+fn file_state(files: &[Option<File>], id: u32) -> FileState {
+    let file = files[id as usize]
+        .as_ref()
+        .expect("an indexed file's id is used");
+    (file.len, file.modified)
 }
 
 /// A symbol [`SymbolIndex::fuzzy`] may return, ordered best first: by

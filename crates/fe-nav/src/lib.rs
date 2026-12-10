@@ -23,6 +23,10 @@
 //! - [`SymbolIndex::plan`] keeps it current from watcher batches, naming
 //!   the files to extract again ([`extract_all`]) for
 //!   [`SymbolIndex::update`].
+//! - [`CodeIndex`] holds every chunk by its search words and ranks them
+//!   for a question with BM25F ([`CodeIndex::search`]), built with
+//!   [`build_chunks`] and kept current as [`SymbolIndex`] is, through the
+//!   same file-set upkeep.
 //! - [`NavigationProvider`] is the seam navigation answers come through:
 //!   by search here, precisely from a language server elsewhere.
 //!   [`Navigation`] routes each request to the best provider ready for its
@@ -46,7 +50,9 @@
 
 mod build;
 mod chunks;
+mod code_index;
 mod extract;
+mod file_set;
 mod index;
 pub mod l10n;
 mod provider;
@@ -61,9 +67,11 @@ pub use build::{
     build_chunks, extract_all, extract_all_chunks,
 };
 pub use chunks::{Chunk, ChunkKind, ChunkWords, FileChunks, MAX_FILE_CHUNKS, extract_chunks};
+pub use code_index::{CodeHit, CodeIndex, CodeIndexStats, SearchOptions};
 pub use extract::{FileSymbols, Skipped, Symbol, extract};
 pub use fe_syntax::OutlineKind;
-pub use index::{IndexStats, Reindex, SymbolIndex, SymbolMatch, SymbolRef};
+pub use file_set::Reindex;
+pub use index::{IndexStats, SymbolIndex, SymbolMatch, SymbolRef};
 pub use provider::{
     Answer, Definition, Definitions, FileReferences, Location, NavError, NavRequest, Navigation,
     NavigationProvider, Precision, Readiness, Reference, ReferencesSummary, Related, Tier,
