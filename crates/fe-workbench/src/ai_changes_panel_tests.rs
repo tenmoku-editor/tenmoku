@@ -907,7 +907,7 @@ fn new_file_row_opens_when_accepted(cx: &mut TestAppContext) {
         workbench.dock().read(cx).ai_changes().cloned().unwrap()
     });
     cx.update(|window, cx| window.focus(&panel.focus_handle(cx), cx));
-    panel.update(cx, |panel, cx| panel.move_selection(true, cx));
+    panel.update(cx, |panel, cx| panel.select_file(true, cx));
     cx.simulate_keystrokes("enter");
     draw(cx);
     assert_eq!(active_path(&workbench, cx), Some(created.clone()));

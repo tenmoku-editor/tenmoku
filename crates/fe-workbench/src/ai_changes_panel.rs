@@ -6,7 +6,8 @@
 //! hunks are pending, accepted and rejected, and Accept File and Reject File
 //! buttons (`ai-changes-accept-<path>`, `ai-changes-reject-<path>`).
 //!
-//! Clicking a row, or Enter on it, opens the file in the active pane, shows
+//! The rows are a kiln-ui [`List`], which takes their keys. Clicking a row,
+//! or Enter on it, opens the file in the active pane, shows
 //! the file's proposal in its editor and moves to its first pending hunk;
 //! the editor's own buttons then decide hunks one by one, and the counts
 //! follow its [`fe_gpui::ProposalEvent`]s. The header's buttons run the
@@ -46,13 +47,14 @@ use fe_buffer::{BufferId, HunkId, HunkStatus, ProposedChange, TransactionId, Ver
 use fe_command::Source;
 use fe_editor::{ChangesetError, Counts, FileEntry, RevertOutcome, Summary};
 use fe_gpui::{EditorView, ProposalEvent};
-use fe_ui::{Button, Icon, ROW_HEIGHT, file_icon_ref};
+use fe_ui::{
+    Button, Icon, List, ListEvent, OwnedRows, ROW_HEIGHT, RowState, RowsOwner, file_icon_ref,
+};
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EntityId, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyContext, ParentElement as _, PromptButton,
-    PromptLevel, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, UniformListScrollHandle, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px, uniform_list,
+    PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use kiln_l10n::{Text, text, tr, verbatim};
 
@@ -227,8 +229,16 @@ pub(crate) struct AiChangesPanel {
     focus: FocusHandle,
     root: Option<PathBuf>,
     listing: Listing,
-    selected: Option<usize>,
-    scroll: UniformListScrollHandle,
+    /// Moves on with each listing: the rows' ids carry it, so a press on a
+    /// row and a release on the one that replaced it aren't a click.
+    listed: u64,
+    /// The rows: their selection, keys and scrolling.
+    list: Entity<List<OwnedRows<Self>>>,
+    /// The list's selection, read without the list.
+    selection: Rc<dyn Fn() -> Option<usize>>,
+    /// Redraws the panel as the list's selection moves: the selected
+    /// file's hunks show under the rows.
+    _selected: Subscription,
     /// The hunks of the listed files, for Comment and Send.
     hunks: Vec<ListedHunk>,
     /// The review the hunks and the request box belong to: its draft goes
@@ -245,15 +255,24 @@ impl AiChangesPanel {
         &self.listing
     }
 
-    pub(crate) fn new(workbench: WeakEntity<Workbench>, cx: &mut App) -> Self {
+    pub(crate) fn new(workbench: WeakEntity<Workbench>, cx: &mut Context<Self>) -> Self {
         let request = fe_chat_view::ChatView::composer_editor(cx);
+        let rows = OwnedRows::new(cx.weak_entity()).confirm_on_click(true);
+        let list = cx.new(|cx| List::new(rows, cx));
+        let selected = cx.subscribe(&list, |_, _, event, cx| {
+            if let ListEvent::Selected(_) = event {
+                cx.notify();
+            }
+        });
         Self {
             workbench,
-            focus: cx.focus_handle(),
+            focus: list.focus_handle(cx),
             root: None,
             listing: Listing::default(),
-            selected: None,
-            scroll: UniformListScrollHandle::new(),
+            listed: 0,
+            selection: list.read(cx).selection(),
+            list,
+            _selected: selected,
             hunks: Vec::new(),
             review: None,
             request,
@@ -279,7 +298,7 @@ impl AiChangesPanel {
 
     /// The selected file's hunks.
     fn selected_hunks(&self) -> Vec<(usize, &ListedHunk)> {
-        let Some(path) = self.selected_path() else {
+        let Some(path) = self.selected_file().map(|file| file.path.as_path()) else {
             return Vec::new();
         };
         (self.hunks.iter())
@@ -390,49 +409,48 @@ impl AiChangesPanel {
         if self.listing == listing && self.root == root {
             return;
         }
-        let selected = self.selected_path().map(Path::to_owned);
-        self.selected = selected
+        let was = self.list.read(cx).selected();
+        let path = was.and_then(|ix| Some(self.listing.files.get(ix)?.path.clone()));
+        let selected = path
             .and_then(|path| listing.files.iter().position(|file| file.path == path))
-            .or_else(|| (self.selected.is_some() && !listing.files.is_empty()).then_some(0));
+            .or_else(|| (was.is_some() && !listing.files.is_empty()).then_some(0));
         self.root = root;
         self.listing = listing;
+        self.listed += 1;
+        // A message shows in place of the rows.
+        let count = match self.message() {
+            Some(_) => 0,
+            None => self.listing.files.len(),
+        };
+        let id = SharedString::from(format!("{}{}", verbatim!("ai-changes-"), self.listed));
+        let listed = self.listed;
+        self.list.update(cx, |list, cx| {
+            list.delegate_mut().set_rows(count, id, listed);
+            list.rows_changed(cx);
+            list.keep_selected(selected, cx);
+        });
         cx.notify();
     }
 
-    fn selected_path(&self) -> Option<&Path> {
-        let file = self.listing.files.get(self.selected?)?;
-        Some(&file.path)
+    /// The selected file, if any.
+    fn selected_file(&self) -> Option<&ListedFile> {
+        self.listing.files.get((self.selection)()?)
     }
 
     /// Selects the next or previous file, wrapping; with none selected, the
     /// first or the last.
-    pub(crate) fn move_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let count = self.listing.files.len();
-        if count == 0 {
-            return;
-        }
-        let to = match self.selected {
-            None if forward => 0,
-            None => count - 1,
-            Some(selected) if forward => (selected + 1) % count,
-            Some(selected) => (selected + count - 1) % count,
-        };
-        self.select(to, cx);
+    pub(crate) fn select_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let by = if forward { 1 } else { -1 };
+        self.list
+            .update(cx, |list, cx| list.select_by(by, true, cx));
     }
 
-    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.selected = Some(ix);
-        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
-        cx.notify();
-    }
-
-    /// Selects file `ix` and opens it.
+    /// Opens file `ix`.
     fn open(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(file) = self.listing.files.get(ix) else {
             return;
         };
         let path = file.path.clone();
-        self.select(ix, cx);
         // The workbench lists into this panel as it opens the file.
         let workbench = self.workbench.clone();
         window.defer(cx, move |window, cx| {
@@ -559,21 +577,24 @@ impl AiChangesPanel {
             can_revert,
         ))
     }
+}
 
-    fn render_rows(
+impl RowsOwner for AiChangesPanel {
+    fn render_list_row(
         &mut self,
-        range: std::ops::Range<usize>,
-        window: &Window,
+        ix: usize,
+        state: RowState,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
         let selected_bg = if self.focus.contains_focused(window, cx) {
             ui.row_selected
         } else {
             ui.row_selected_inactive
         };
-        range
-            .filter_map(|ix| {
+        Some(ix)
+            .and_then(|ix| {
                 let file = self.listing.files.get(ix)?;
                 let shown = self.display_path(&file.path);
                 let name = file.path.file_name().unwrap_or_default().to_string_lossy();
@@ -640,11 +661,8 @@ impl AiChangesPanel {
                         .justify_center()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .when(self.selected == Some(ix), |row| row.bg(selected_bg))
+                        .when(state.selected, |row| row.bg(selected_bg))
                         .hover(move |row| row.bg(ui.row_hover))
-                        .on_click(
-                            cx.listener(move |panel, _, window, cx| panel.open(ix, window, cx)),
-                        )
                         .child(
                             div()
                                 .flex()
@@ -672,7 +690,20 @@ impl AiChangesPanel {
                         .into_any_element(),
                 )
             })
-            .collect()
+            .unwrap_or_else(|| div().into_any_element())
+    }
+
+    /// Opens file `ix`, if the listing it was confirmed in is still shown.
+    fn list_row_confirmed(
+        &mut self,
+        ix: usize,
+        listed: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if listed == self.listed {
+            self.open(ix, window, cx);
+        }
     }
 }
 
@@ -794,7 +825,7 @@ impl AiChangesPanel {
     /// them: not a whole-only preview's, nor a file operation's; Accept
     /// only while something's left to decide.
     fn decide_selected(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(file) = self.selected.and_then(|ix| self.listing.files.get(ix)) else {
+        let Some(file) = self.selected_file() else {
             return;
         };
         let whole = (self.listing.preview.as_ref()).is_some_and(|head| !head.decidable)
@@ -891,32 +922,8 @@ impl Render for AiChangesPanel {
         let ui = fe_ui::ui_theme(cx);
         let message = self.message();
         let request_shown = self.listing.preview.is_none() && !self.listing.files.is_empty();
-        let count = if message.is_some() {
-            0
-        } else {
-            self.listing.files.len()
-        };
-        let list = uniform_list(
-            "ai-changes-rows",
-            count,
-            cx.processor(|panel, range, window, cx| panel.render_rows(range, window, cx)),
-        )
-        .track_scroll(&self.scroll)
-        .flex_1();
-        <Self as kiln::ViewCommands>::attach(div().track_focus(&self.focus), cx)
+        <Self as kiln::ViewCommands>::attach(div(), cx)
             .key_context(self.key_context())
-            .on_key_down(
-                cx.listener(|panel, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "enter"
-                        && event.keystroke.modifiers.number_of_modifiers() == 0
-                        && !panel.request.focus_handle(cx).contains_focused(window, cx)
-                        && let Some(ix) = panel.selected
-                    {
-                        panel.open(ix, window, cx);
-                        cx.stop_propagation();
-                    }
-                }),
-            )
             .debug_selector(|| "sidebar-panel".into())
             .flex_1()
             .min_w_0()
@@ -949,7 +956,7 @@ impl Render for AiChangesPanel {
                         .child(message),
                 )
             })
-            .child(list)
+            .child(div().flex_1().min_h_0().child(self.list.clone()))
             .when(request_shown, |panel| panel.child(self.render_request(cx)))
     }
 }
@@ -1415,7 +1422,7 @@ impl Workbench {
             AiChangesOp::NextFile | AiChangesOp::PreviousFile => {
                 let forward = op == AiChangesOp::NextFile;
                 let panel = self.ai_changes_panel(cx);
-                panel.update(cx, |panel, cx| panel.move_selection(forward, cx));
+                panel.update(cx, |panel, cx| panel.select_file(forward, cx));
             }
             AiChangesOp::AcceptAll | AiChangesOp::RejectAll if self.reviewing() => {
                 self.decide_refactor_all(op == AiChangesOp::AcceptAll, cx)
@@ -1794,7 +1801,7 @@ impl AiChangesPanel {
     }
 
     pub(crate) fn selected(&self) -> Option<usize> {
-        self.selected
+        (self.selection)()
     }
 
     pub(crate) fn test_key_context(&self) -> KeyContext {

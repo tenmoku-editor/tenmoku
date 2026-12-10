@@ -7,8 +7,9 @@
 //!
 //! The rows are the lists `quickfix_commands.rs` keeps, read as they're
 //! drawn: the panel holds no copy, and the workbench tells it when a list
-//! changes ([`Workbench::quickfix_changed`]). Up and Down (with vim on,
-//! `j`, `k`, `gg` and `G` too) move a cursor through the rows, which starts
+//! changes ([`Workbench::quickfix_changed`]). The rows are a kiln-ui
+//! [`List`], whose keys (with vim on, `j`, `k`, `gg` and `G` too) move a
+//! cursor through them, which starts
 //! on the current item whenever it moves; Enter (with vim on, `o`) or a
 //! click lands on the row's item as `:cc N` does, making it current, in the
 //! pane whose list it is. With vim on, the panel's key context has the
@@ -21,13 +22,11 @@ use std::{ops::Range, path::PathBuf};
 
 use fe_editor::diagnostics::Severity;
 use fe_gpui::EditorTheme;
-use fe_ui::{Icon, ROW_HEIGHT};
+use fe_ui::{Icon, List, ListDelegate as _, OwnedRows, ROW_HEIGHT, RowState, RowsOwner};
 use gpui::{
-    AnyElement, App, Context, ElementId, EntityId, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, KeyContext, KeyDownEvent, ParentElement as _, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
-    uniform_list,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EntityId, FocusHandle, Focusable,
+    Hsla, InteractiveElement as _, IntoElement, KeyContext, ParentElement as _, Render,
+    SharedString, Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use kiln_l10n::tr;
 
@@ -61,16 +60,13 @@ pub(crate) struct QuickfixPanel {
     workbench: WeakEntity<Workbench>,
     /// The window's lists are its workbench's.
     workbench_id: EntityId,
-    focus: FocusHandle,
+    /// The list's.
+    pub(crate) focus: FocusHandle,
     /// The pane whose location list it shows; none for the quickfix list.
     source: Option<EntityId>,
-    /// The cursor's row.
-    selected: usize,
-    /// Vim's `g`, waiting for the second of `gg`.
-    pending_g: bool,
-    /// Drops `pending_g` when focus leaves, however it does.
-    focus_out: Option<gpui::Subscription>,
-    scroll: UniformListScrollHandle,
+    /// The rows, and their cursor (the list's selection), keys and
+    /// scrolling.
+    pub(crate) list: Entity<List<OwnedRows<Self>>>,
     /// Error, warning, then info and note.
     colors: [Hsla; 3],
     #[cfg(test)]
@@ -103,19 +99,18 @@ impl QuickfixPanel {
     pub(crate) fn new(
         workbench: &gpui::Entity<Workbench>,
         theme: &EditorTheme,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> Self {
         let colors = [Severity::Error, Severity::Warning, Severity::Information]
             .map(|severity| theme.diagnostic_color(severity));
+        let rows = OwnedRows::new(cx.weak_entity()).confirm_on_click(true);
+        let list = cx.new(|cx| List::new(rows, cx));
         Self {
             workbench: workbench.downgrade(),
             workbench_id: workbench.entity_id(),
-            focus: cx.focus_handle(),
+            focus: list.focus_handle(cx),
             source: None,
-            selected: 0,
-            pending_g: false,
-            focus_out: None,
-            scroll: UniformListScrollHandle::new(),
+            list,
             colors,
             #[cfg(test)]
             test: TestHooks::default(),
@@ -139,7 +134,29 @@ impl QuickfixPanel {
     pub(crate) fn list_changed(&mut self, cx: &mut Context<Self>) {
         let (source, workbench) = (self.source, self.workbench_id);
         let current = shown_list(workbench, source, cx).map_or(0, |list| list.current);
-        self.select(current, cx);
+        self.sync_rows(cx);
+        self.list
+            .update(cx, |list, cx| list.set_selected(Some(current), cx));
+    }
+
+    /// Gives the list the rows of the list shown: the shown list's
+    /// identity is in each row's ID, so a press on one list's row and a
+    /// release on the next's are not a click.
+    fn sync_rows(&mut self, cx: &mut Context<Self>) {
+        let len = self.len(cx);
+        let revision = shown_revision(self.workbench_id, self.source, cx);
+        let id = SharedString::from(format!(
+            "quickfix-row-{:?}-{}",
+            self.source,
+            revision.unwrap_or(0)
+        ));
+        self.list.update(cx, |list, cx| {
+            let resized = list.delegate().count() != len;
+            list.delegate_mut().set_rows(len, id, revision.unwrap_or(0));
+            if resized {
+                list.rows_changed(cx);
+            }
+        });
     }
 
     /// The title row's text: which list it shows.
@@ -160,24 +177,6 @@ impl QuickfixPanel {
         self.list(cx).map_or(0, |list| list.items.len())
     }
 
-    /// Puts the cursor on row `ix` (clamped), scrolled into view.
-    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let len = self.len(cx);
-        self.selected = ix.min(len.saturating_sub(1));
-        self.pending_g = false;
-        if len > 0 {
-            self.scroll
-                .scroll_to_item(self.selected, ScrollStrategy::Nearest);
-        }
-        cx.notify();
-    }
-
-    /// Moves the cursor `by` rows, stopping at either end.
-    fn move_selection(&mut self, by: isize, cx: &mut Context<Self>) {
-        let ix = self.selected.saturating_add_signed(by);
-        self.select(ix, cx);
-    }
-
     /// Lands on row `ix`'s item, as `:cc N` does, in the pane whose list it
     /// is.
     /// Nothing if the list shown is no longer the one `revision` names,
@@ -186,7 +185,6 @@ impl QuickfixPanel {
         if shown_revision(self.workbench_id, self.source, cx) != Some(revision) {
             return;
         }
-        self.selected = ix;
         let source = self.source;
         if let Some(workbench) = self.workbench.upgrade() {
             // The workbench tells the panel of the move, so not inside an
@@ -199,13 +197,6 @@ impl QuickfixPanel {
         }
     }
 
-    /// Lands on the cursor's row.
-    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(revision) = shown_revision(self.workbench_id, self.source, cx) {
-            self.open(self.selected, revision, window, cx);
-        }
-    }
-
     /// Its element's key context: [`KEY_CONTEXT`], with the `vim` flag
     /// while vim is on.
     fn key_context(&self, cx: &App) -> KeyContext {
@@ -215,33 +206,6 @@ impl QuickfixPanel {
             context.add(VIM_FLAG);
         }
         context
-    }
-
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        let modifiers = keystroke.modifiers;
-        let shift_only = modifiers.shift
-            && !(modifiers.control || modifiers.alt)
-            && !(modifiers.platform || modifiers.function);
-        if modifiers.modified() && !shift_only {
-            return;
-        }
-        let vim = fe_gpui::vim_enabled(cx);
-        let pending_g = std::mem::take(&mut self.pending_g);
-        let shifted = modifiers.shift;
-        match keystroke.key.as_str() {
-            "up" if !shifted => self.move_selection(-1, cx),
-            "down" if !shifted => self.move_selection(1, cx),
-            "enter" if !shifted => self.open_selected(window, cx),
-            "k" if vim && !shifted => self.move_selection(-1, cx),
-            "j" if vim && !shifted => self.move_selection(1, cx),
-            "o" if vim && !shifted => self.open_selected(window, cx),
-            "g" if vim && !shifted && pending_g => self.select(0, cx),
-            "g" if vim && !shifted => self.pending_g = true,
-            "g" if vim && shifted => self.select(usize::MAX, cx),
-            _ => return,
-        }
-        cx.stop_propagation();
     }
 
     fn color(&self, kind: QuickfixKind) -> Option<Hsla> {
@@ -265,33 +229,53 @@ impl QuickfixPanel {
             .collect()
     }
 
-    fn render_rows(
+    /// The header: the list's title and how many items it has, or what
+    /// shows in place of a list.
+    fn header(&self, cx: &mut App) -> (String, String) {
+        match self.list(cx) {
+            Some(list) => {
+                let count = tr!("workbench-lsp-quickfix-items", count = list.items.len());
+                (list.title.clone(), count.into())
+            }
+            None if self.source.is_some() => (
+                tr!("workbench-lsp-quickfix-no-location-list").into(),
+                String::new(),
+            ),
+            None => (
+                tr!("workbench-lsp-quickfix-no-quickfix-list").into(),
+                String::new(),
+            ),
+        }
+    }
+}
+
+impl RowsOwner for QuickfixPanel {
+    fn render_list_row(
         &mut self,
-        range: Range<usize>,
-        window: &Window,
+        ix: usize,
+        state: RowState,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
         let root = (self.workbench.upgrade())
             .and_then(|workbench| workbench.read(cx).root().map(ToOwned::to_owned));
         let current = self.list(cx).map(|list| list.current);
-        let texts = self.row_texts(range.clone(), root, cx);
+        let texts = self.row_texts(ix..ix + 1, root, cx);
         let focused = self.focus.contains_focused(window, cx);
         let cursor_bg = if focused {
             ui.row_selected
         } else {
             ui.row_selected_inactive
         };
-        // The shown list's identity is in each row's ID, so a press on one
-        // list's row and a release on the next's are not a click.
         let revision = shown_revision(self.workbench_id, self.source, cx);
         let name = SharedString::from(format!(
             "quickfix-row-{:?}-{}",
             self.source,
             revision.unwrap_or(0)
         ));
-        (range.zip(texts))
-            .map(|(ix, row)| {
+        (texts.into_iter().next())
+            .map(|row| {
                 #[cfg(test)]
                 self.test
                     .rows
@@ -317,13 +301,8 @@ impl QuickfixPanel {
                             .border_l_2()
                             .border_color(ui.row_focus_border)
                     })
-                    .when(self.selected == ix && focused, |row| row.bg(cursor_bg))
+                    .when(state.selected && focused, |row| row.bg(cursor_bg))
                     .hover(move |row| row.bg(ui.row_hover))
-                    .on_click(cx.listener(move |panel, _, window, cx| {
-                        if let Some(revision) = revision {
-                            panel.open(ix, revision, window, cx);
-                        }
-                    }))
                     .child(div().flex_none().text_color(ui.muted_text).child(row.place))
                     .child(
                         div()
@@ -335,26 +314,23 @@ impl QuickfixPanel {
                     )
                     .into_any_element()
             })
-            .collect()
+            .unwrap_or_else(|| div().into_any_element())
     }
 
-    /// The header: the list's title and how many items it has, or what
-    /// shows in place of a list.
-    fn header(&self, cx: &mut App) -> (String, String) {
-        match self.list(cx) {
-            Some(list) => {
-                let count = tr!("workbench-lsp-quickfix-items", count = list.items.len());
-                (list.title.clone(), count.into())
-            }
-            None if self.source.is_some() => (
-                tr!("workbench-lsp-quickfix-no-location-list").into(),
-                String::new(),
-            ),
-            None => (
-                tr!("workbench-lsp-quickfix-no-quickfix-list").into(),
-                String::new(),
-            ),
-        }
+    /// Lands on row `ix`'s item, unless the list it was confirmed in has
+    /// been replaced since.
+    fn list_row_confirmed(
+        &mut self,
+        ix: usize,
+        revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open(ix, revision, window, cx);
+    }
+
+    fn list_vim_keys(&self, cx: &App) -> bool {
+        fe_gpui::vim_enabled(cx)
     }
 }
 
@@ -402,12 +378,9 @@ impl Focusable for QuickfixPanel {
 }
 
 impl Render for QuickfixPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.focus_out.is_none() {
-            self.focus_out = Some(cx.on_focus_out(&self.focus, window, |panel, _, _, _| {
-                panel.pending_g = false;
-            }));
-        }
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The lists are read as they're drawn.
+        self.sync_rows(cx);
         #[cfg(test)]
         {
             self.test.rows.clear();
@@ -419,18 +392,8 @@ impl Render for QuickfixPanel {
         {
             self.test.header = Some((title.clone(), count.clone()));
         }
-        let len = self.len(cx);
-        let list = uniform_list(
-            "quickfix-rows",
-            len,
-            cx.processor(|panel, range, window, cx| panel.render_rows(range, window, cx)),
-        )
-        .track_scroll(&self.scroll)
-        .flex_1();
         div()
-            .track_focus(&self.focus)
             .key_context(self.key_context(cx))
-            .on_key_down(cx.listener(Self::on_key_down))
             .debug_selector(|| "sidebar-panel".into())
             .flex_1()
             .min_w_0()
@@ -454,7 +417,7 @@ impl Render for QuickfixPanel {
                     .child(div().flex_1().min_w_0().overflow_hidden().child(title))
                     .child(div().flex_none().text_color(ui.muted_text).child(count)),
             )
-            .child(list)
+            .child(div().flex_1().min_h_0().child(self.list.clone()))
     }
 }
 

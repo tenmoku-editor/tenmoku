@@ -348,7 +348,7 @@ fn lens_reply(title: Option<&str>) -> Value {
 fn open_reference(s: &mut Lsp, panel: &Entity<ReferencesPanel>, n: isize) -> (String, String) {
     s.cx.update(|window, cx| {
         panel.update(cx, |p, cx| {
-            p.move_selection(n, cx);
+            p.select_by(n, cx);
             p.open_selected(window, cx)
         })
     });

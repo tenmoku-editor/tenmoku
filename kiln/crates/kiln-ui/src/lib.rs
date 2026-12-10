@@ -81,7 +81,7 @@ pub use file_icons_tinted::TintedIcons;
 pub use highlighted_label::{HighlightedLabel, char_ranges};
 pub use icon_button::IconButton;
 pub use layout::{h_flex, v_flex};
-pub use list::{List, ListDelegate, ListEvent, ListRow, RowState};
+pub use list::{List, ListDelegate, ListEvent, ListRow, OwnedRows, RowState, RowsOwner};
 pub use menu_bar::{MENU_BAR_HEIGHT, MenuEntry, MenuPanel, MenuStrip};
 pub use motion::{
     KEPT_TWEEN_FRAMES, MOTION_BASE, MOTION_FAST, MOTION_MAX, Tween, TweenFrame, TweenFrames,

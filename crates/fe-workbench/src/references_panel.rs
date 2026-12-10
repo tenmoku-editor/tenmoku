@@ -12,6 +12,10 @@
 //! move while results stream in. Dropping the panel, as closing the
 //! workbench does, cancels the run.
 //!
+//! The rows are a kiln-ui [`List`]: the panel keeps the results, and the list
+//! the selection, which only references take (not files' headers), and its
+//! scrolling.
+//!
 //! The results stay, whatever the dock shows meanwhile, until the next
 //! shift-alt-F12, or until the workbench is re-rooted: their paths are
 //! relative to the root they were found in.
@@ -25,6 +29,7 @@ mod landing;
 use std::{
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -36,13 +41,14 @@ use fe_buffer::{Bias, Text};
 use fe_nav::{
     Answer, FileReferences, NavError, NavRequest, Navigation, Reference, ReferencesSummary,
 };
-use fe_ui::{HighlightedLabel, ROW_HEIGHT, UiTheme};
+use fe_ui::{
+    HighlightedLabel, List, ListEvent, OwnedRows, ROW_HEIGHT, RowState, RowsOwner, UiTheme,
+};
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, KeyContext, ParentElement as _, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
-    uniform_list,
+    ScrollStrategy, SharedString, Styled as _, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use kiln_l10n::{tr, verbatim};
 
@@ -101,6 +107,7 @@ enum Row {
 
 pub struct ReferencesPanel {
     workbench: WeakEntity<Workbench>,
+    /// The list's.
     focus: FocusHandle,
     /// The word the results are of.
     word: Option<String>,
@@ -119,9 +126,16 @@ pub struct ReferencesPanel {
     rows: Vec<Row>,
     /// The `Row::Ref`s in `rows`.
     references: usize,
-    /// A `Row::Ref`'s index in `rows`.
-    selected: Option<usize>,
+    /// The rows: their selection, a `Row::Ref`'s index in `rows`, and
+    /// scrolling.
+    list: Entity<List<OwnedRows<Self>>>,
+    /// The list's selection, read without the list.
+    selection: Rc<dyn Fn() -> Option<usize>>,
+    /// The list's.
     scroll: UniformListScrollHandle,
+    /// Redraws the panel as the list's selection moves, for a peek's
+    /// excerpt that follows it.
+    _selected: Subscription,
     /// In a peek's list: see [`ReferencesPanel::peeked`].
     peeked: bool,
     #[cfg(test)]
@@ -135,10 +149,37 @@ impl EventEmitter<OpenPeeked> for ReferencesPanel {}
 
 impl ReferencesPanel {
     /// A panel with no results, opening them through `workbench`.
-    pub(crate) fn new(workbench: WeakEntity<Workbench>, cx: &mut App) -> Self {
+    pub(crate) fn new(workbench: WeakEntity<Workbench>, cx: &mut Context<Self>) -> Self {
+        Self::with(workbench, false, cx)
+    }
+
+    /// A panel for a peek's list: a click on a reference selects it, and a
+    /// double-click or Enter emits [`OpenPeeked`] rather than opening it.
+    pub(crate) fn peeked(workbench: WeakEntity<Workbench>, cx: &mut Context<Self>) -> Self {
+        Self::with(workbench, true, cx)
+    }
+
+    /// A panel, in a peek's list if `peeked`: see [`ReferencesPanel::peeked`].
+    fn with(workbench: WeakEntity<Workbench>, peeked: bool, cx: &mut Context<Self>) -> Self {
+        // Outside a peek a click opens a reference.
+        let rows = OwnedRows::new(cx.weak_entity()).confirm_on_click(!peeked);
+        let list = cx.new(|cx| List::new(rows, cx));
+        let (focus, selection, scroll) = {
+            let list = list.read(cx);
+            (
+                list.focus_handle(cx),
+                list.selection(),
+                list.scroll_handle().clone(),
+            )
+        };
+        let selected = cx.subscribe(&list, |_, _, event, cx| {
+            if let ListEvent::Selected(_) = event {
+                cx.notify();
+            }
+        });
         Self {
             workbench,
-            focus: cx.focus_handle(),
+            focus,
             word: None,
             root: None,
             landings: landing::Landings::default(),
@@ -149,20 +190,14 @@ impl ReferencesPanel {
             files: Vec::new(),
             rows: Vec::new(),
             references: 0,
-            selected: None,
-            scroll: UniformListScrollHandle::new(),
-            peeked: false,
+            list,
+            selection,
+            scroll,
+            _selected: selected,
+            peeked,
             #[cfg(test)]
             test: TestHooks::default(),
         }
-    }
-
-    /// A panel for a peek's list: a click on a reference selects it, and a
-    /// double-click or Enter emits [`OpenPeeked`] rather than opening it.
-    pub(crate) fn peeked(workbench: WeakEntity<Workbench>, cx: &mut App) -> Self {
-        let mut panel = Self::new(workbench, cx);
-        panel.peeked = true;
-        panel
     }
 
     /// Cancels the running search and clears its results, for a new
@@ -175,10 +210,17 @@ impl ReferencesPanel {
         self.files.clear();
         self.rows.clear();
         self.references = 0;
-        self.selected = None;
         self.word = None;
         self.root = None;
         self.landings.clear();
+        // A row's identity is its generation's too, so one pressed before a
+        // rerun isn't clicked as the row that replaced it.
+        let generation = self.generation;
+        let id = SharedString::from(format!("reference-{generation}"));
+        self.list.update(cx, |list, cx| {
+            list.delegate_mut().set_rows(0, id, generation);
+            list.rows_changed(cx);
+        });
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
         self.generation
@@ -276,6 +318,7 @@ impl ReferencesPanel {
         if generation != self.generation {
             return;
         }
+        let first = self.rows.len();
         for file in batch {
             let ix = self.files.len();
             self.rows.push(Row::File(ix));
@@ -284,9 +327,18 @@ impl ReferencesPanel {
             self.references += file.refs.len();
             self.files.push(file);
         }
-        if self.selected.is_none() {
-            self.selected = self.rows.iter().position(|row| matches!(row, Row::Ref(..)));
-        }
+        let first_ref = self.rows.iter().position(|row| matches!(row, Row::Ref(..)));
+        let rows = &self.rows[first..];
+        self.list.update(cx, |list, cx| {
+            let delegate = list.delegate_mut();
+            for row in rows {
+                delegate.push(matches!(row, Row::Ref(..)));
+            }
+            list.rows_changed(cx);
+            if list.selected().is_none() {
+                list.keep_selected(first_ref, cx);
+            }
+        });
         cx.notify();
     }
 
@@ -319,7 +371,7 @@ impl ReferencesPanel {
 
     /// Which of [`ReferencesPanel::found`] is selected.
     pub(crate) fn selected_reference(&self) -> Option<usize> {
-        let selected = self.selected?;
+        let selected = (self.selection)()?;
         let refs = self.rows[..selected].iter();
         Some(refs.filter(|row| matches!(row, Row::Ref(..))).count())
     }
@@ -384,38 +436,16 @@ impl ReferencesPanel {
     }
 
     /// Moves the selection `delta` references on, clamped to the first and
-    /// last, skipping file headers, and scrolls it into view.
-    pub(crate) fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(selected) = self.selected else {
-            return;
-        };
-        let refs = (self.rows.iter().enumerate())
-            .filter(|(_, row)| matches!(row, Row::Ref(..)))
-            .map(|(ix, _)| ix);
-        let refs: Vec<usize> = refs.collect();
-        let Ok(at) = refs.binary_search(&selected) else {
-            return;
-        };
-        let to = at.saturating_add_signed(delta).min(refs.len() - 1);
-        self.select(refs[to], cx);
+    /// last, past file headers, and scrolls it into view.
+    pub(crate) fn select_by(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.list
+            .update(cx, |list, cx| list.select_by(delta, false, cx));
     }
 
     /// Selects the last reference, if `last`, or else the first, and
     /// scrolls it into view.
     pub(crate) fn select_end(&mut self, last: bool, cx: &mut Context<Self>) {
-        let mut refs = (self.rows.iter().enumerate())
-            .filter(|(_, row)| matches!(row, Row::Ref(..)))
-            .map(|(ix, _)| ix);
-        let end = if last { refs.next_back() } else { refs.next() };
-        if let Some(ix) = end {
-            self.select(ix, cx);
-        }
-    }
-
-    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.selected = Some(ix);
-        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
-        cx.notify();
+        self.list.update(cx, |list, cx| list.select_end(last, cx));
     }
 
     /// Opens reference row `ix`, if it's still `generation`'s, in the active
@@ -432,7 +462,6 @@ impl ReferencesPanel {
         let Some(&Row::Ref(file, reference)) = self.rows.get(ix) else {
             return;
         };
-        self.select(ix, cx);
         if self.peeked {
             return cx.emit(OpenPeeked);
         }
@@ -455,7 +484,7 @@ impl ReferencesPanel {
 
     /// Opens the selected reference, if any.
     pub(crate) fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.selected {
+        if let Some(ix) = (self.selection)() {
             self.open(self.generation, ix, window, cx);
         }
     }
@@ -470,15 +499,22 @@ impl ReferencesPanel {
         }
         context
     }
+}
 
-    fn render_rows(
+impl RowsOwner for ReferencesPanel {
+    fn render_list_row(
         &mut self,
-        range: Range<usize>,
-        window: &Window,
+        ix: usize,
+        state: RowState,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> AnyElement {
+        // The list builds its rows a range at a time.
         #[cfg(test)]
-        self.test.built.push(range.clone());
+        match self.test.built.last_mut() {
+            Some(range) if range.end == ix => range.end += 1,
+            _ => self.test.built.push(ix..ix + 1),
+        }
         let ui = fe_ui::ui_theme(cx);
         let generation = self.generation;
         let selected_bg = if self.focus.contains_focused(window, cx) {
@@ -486,84 +522,80 @@ impl ReferencesPanel {
         } else {
             ui.row_selected_inactive
         };
-        // A row's identity is its generation's too, so one pressed before a
-        // rerun isn't clicked as the row that replaced it.
         let name = SharedString::from(format!("reference-{generation}"));
-        range
-            .map(|ix| {
-                let row = div()
-                    .id(ElementId::NamedInteger(name.clone(), ix as u64))
-                    .h(ROW_HEIGHT)
-                    .w_full()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .overflow_hidden()
-                    .whitespace_nowrap();
-                match self.rows[ix] {
-                    Row::File(file) => {
-                        let file = &self.files[file];
-                        row.text_color(ui.tab_active_text)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .child(file.rel.display().to_string()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_color(ui.muted_text)
-                                    .child(file.refs.len().to_string()),
-                            )
-                    }
-                    Row::Ref(file, reference) => {
-                        let reference = &self.files[file].refs[reference];
-                        let (dimmed, definition) = (!reference.verified, reference.is_definition);
-                        #[cfg(test)]
-                        self.test.drawn.push((ix, dimmed, definition));
-                        row.pl_5()
-                            .when(dimmed, |row| row.opacity(0.5))
-                            .when(self.selected == Some(ix), |row| row.bg(selected_bg))
-                            .hover(move |row| row.bg(ui.row_hover))
-                            .on_click(cx.listener(move |panel, event: &ClickEvent, window, cx| {
-                                // In a peek, a click shows the reference.
-                                if panel.peeked && event.click_count() < 2 {
-                                    if generation == panel.generation {
-                                        panel.select(ix, cx);
-                                    }
-                                    return;
-                                }
-                                panel.open(generation, ix, window, cx)
-                            }))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_color(ui.muted_text)
-                                    .child(reference.line_number.to_string()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .child(label(reference, &ui)),
-                            )
-                            .when(definition, |row| {
-                                row.child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(ui.muted_text)
-                                        .child(tr!("workbench-lsp-references-definition")),
-                                )
-                            })
-                    }
-                }
-                .into_any_element()
-            })
-            .collect()
+        let row = div()
+            .id(ElementId::NamedInteger(name, ix as u64))
+            .h(ROW_HEIGHT)
+            .w_full()
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_2()
+            .overflow_hidden()
+            .whitespace_nowrap();
+        match self.rows[ix] {
+            Row::File(file) => {
+                let file = &self.files[file];
+                row.text_color(ui.tab_active_text)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(file.rel.display().to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(ui.muted_text)
+                            .child(file.refs.len().to_string()),
+                    )
+            }
+            Row::Ref(file, reference) => {
+                let reference = &self.files[file].refs[reference];
+                let (dimmed, definition) = (!reference.verified, reference.is_definition);
+                #[cfg(test)]
+                self.test.drawn.push((ix, dimmed, definition));
+                row.pl_5()
+                    .when(dimmed, |row| row.opacity(0.5))
+                    .when(state.selected, |row| row.bg(selected_bg))
+                    .hover(move |row| row.bg(ui.row_hover))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(ui.muted_text)
+                            .child(reference.line_number.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(label(reference, &ui)),
+                    )
+                    .when(definition, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_color(ui.muted_text)
+                                .child(tr!("workbench-lsp-references-definition")),
+                        )
+                    })
+            }
+        }
+        .into_any_element()
+    }
+
+    /// Opens reference row `ix`, if the run it was confirmed in is still
+    /// the current one: a click outside a peek, or a double-click in one.
+    fn list_row_confirmed(
+        &mut self,
+        ix: usize,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open(generation, ix, window, cx)
     }
 }
 
@@ -625,26 +657,18 @@ impl Render for ReferencesPanel {
             self.test.drawn.clear();
         }
         let ui = fe_ui::ui_theme(cx);
-        let list = uniform_list(
-            "reference-rows",
-            self.rows.len(),
-            cx.processor(|panel, range, window, cx| panel.render_rows(range, window, cx)),
-        )
-        .track_scroll(&self.scroll)
-        .flex_1();
         div()
-            .track_focus(&self.focus)
             .key_context(self.key_context(cx))
             // Its commands, the workbench's typed commands, which the panel
             // does itself while focused, where their context holds.
             .on_action(cx.listener(|panel, _: &SelectPreviousReference, _, cx| {
                 if invoked_in(KEY_CONTEXT, cx) {
-                    panel.move_selection(-1, cx)
+                    panel.select_by(-1, cx)
                 }
             }))
             .on_action(cx.listener(|panel, _: &SelectNextReference, _, cx| {
                 if invoked_in(KEY_CONTEXT, cx) {
-                    panel.move_selection(1, cx)
+                    panel.select_by(1, cx)
                 }
             }))
             .on_action(cx.listener(|panel, _: &SelectFirstReference, _, cx| {
@@ -688,7 +712,7 @@ impl Render for ReferencesPanel {
                         .child(status),
                 )
             })
-            .child(list)
+            .child(div().flex_1().min_h_0().child(self.list.clone()))
     }
 }
 
@@ -870,7 +894,7 @@ impl ReferencesPanel {
     }
 
     pub(crate) fn selected(&self) -> Option<usize> {
-        self.selected
+        (self.selection)()
     }
 
     /// The current run's cancel flag.

@@ -1023,7 +1023,7 @@ impl Workbench {
     /// The References panel does it itself while focused.
     #[command(id = "references_panel.select_prev", context = "ReferencesPanel")]
     pub(crate) fn select_previous_reference(&mut self, cx: &mut Cx<Self>) {
-        self.references_command(cx, |panel, _, cx| panel.move_selection(-1, cx));
+        self.references_command(cx, |panel, _, cx| panel.select_by(-1, cx));
     }
 
     /// Select Next Reference
@@ -1031,7 +1031,7 @@ impl Workbench {
     /// The References panel does it itself while focused.
     #[command(id = "references_panel.select_next", context = "ReferencesPanel")]
     pub(crate) fn select_next_reference(&mut self, cx: &mut Cx<Self>) {
-        self.references_command(cx, |panel, _, cx| panel.move_selection(1, cx));
+        self.references_command(cx, |panel, _, cx| panel.select_by(1, cx));
     }
 
     /// Select First Reference

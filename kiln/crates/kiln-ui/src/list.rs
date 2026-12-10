@@ -10,6 +10,9 @@
 //! actions, so a list works with no keymap: `up`, `down`, `home`, `end`,
 //! `pageup` and `pagedown` move the selection and `enter` confirms it. A
 //! key with a modifier, and any other key, goes on to the app's bindings.
+//! With [`ListDelegate::vim_keys`] on, vim's keys do too: `j` and `k` move
+//! the selection, `gg` and `G` go to the first and last row, and `o`
+//! confirms, as `enter` does.
 //!
 //! To a screen reader the list is a `ListBox` named by
 //! [`ListDelegate::accessible_name`], and each row a `ListBoxOption` named
@@ -21,11 +24,11 @@
 use std::{cell::Cell, ops::Range, rc::Rc};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels,
-    Refineable as _, Render, RenderOnce, ScrollStrategy, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Styled, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _,
-    uniform_list,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, EventEmitter, FocusHandle, Focusable,
+    Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton,
+    ParentElement, Pixels, Refineable as _, Render, RenderOnce, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, StyleRefinement, Styled, Subscription, UniformListScrollHandle,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, uniform_list,
 };
 
 use crate::{
@@ -197,6 +200,185 @@ pub trait ListDelegate: Sized + 'static {
     fn row_name(&self, _ix: usize, _cx: &App) -> SharedString {
         SharedString::default()
     }
+
+    /// Whether vim's keys move the selection too (see [`List`]'s module
+    /// docs), as while the app's vim mode is on. Off by default.
+    fn vim_keys(&self, _cx: &App) -> bool {
+        false
+    }
+
+    /// Whether row `ix` takes the selection, as a file's header among its
+    /// matches doesn't: keys pass over a row that doesn't, and a click on
+    /// it does nothing. Every row does by default.
+    fn selectable(&self, _ix: usize) -> bool {
+        true
+    }
+
+    /// Row `ix`'s element id: its index by default. A delegate whose rows
+    /// are replaced puts what they are of in it, so a press on one row and
+    /// a release on the row that replaced it aren't a click.
+    fn row_id(&self, ix: usize) -> ElementId {
+        ix.into()
+    }
+
+    /// Whether one click confirms a row, as well as selecting it; by
+    /// default a double click does.
+    fn click_confirms(&self) -> bool {
+        false
+    }
+
+    /// Row `ix` is being confirmed by a click or a key, before
+    /// [`ListEvent::Confirmed`] goes out: for what the delegate reads of
+    /// its rows as they are now, where a subscriber runs once the update
+    /// is over. Nothing by default.
+    fn confirmed(&mut self, _ix: usize, _window: &mut Window, _cx: &mut Context<List<Self>>) {}
+}
+
+/// What an entity that holds a [`List`]'s rows does for [`OwnedRows`]: it
+/// draws each row, and takes a confirmed one.
+pub trait RowsOwner: Sized + 'static {
+    /// Row `ix`'s element, as [`ListDelegate::render_row`] gives it.
+    fn render_list_row(
+        &mut self,
+        ix: usize,
+        state: RowState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement;
+
+    /// Row `ix` was confirmed, by a click or a key, while the rows were the
+    /// ones `stamp` names (see [`OwnedRows::set_rows`]). It runs as the row
+    /// is confirmed, inside the list's update, so the owner mustn't update
+    /// or read the list here: the row is already selected, and
+    /// [`List::selection`] reads the selection.
+    fn list_row_confirmed(
+        &mut self,
+        ix: usize,
+        stamp: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    );
+
+    /// As [`ListDelegate::accessible_name`].
+    fn list_name(&self, _cx: &App) -> SharedString {
+        SharedString::default()
+    }
+
+    /// As [`ListDelegate::row_name`].
+    fn list_row_name(&self, _ix: usize, _cx: &App) -> SharedString {
+        SharedString::default()
+    }
+
+    /// As [`ListDelegate::vim_keys`].
+    fn list_vim_keys(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+/// A [`ListDelegate`] for rows an entity, `O`, holds and draws: a panel
+/// keeps its rows' data and elements, and the list their selection, keys
+/// and scrolling. The owner tells it how many rows there are, which can't
+/// be selected, and what they are of ([`OwnedRows::set_rows`]), then
+/// calls [`List::rows_changed`].
+pub struct OwnedRows<O> {
+    owner: WeakEntity<O>,
+    /// Each row's: whether it can be selected.
+    selectable: Vec<bool>,
+    /// What the rows are of: each row's id is it and the row's index.
+    id: SharedString,
+    /// What the rows are of, handed back with a confirmed row.
+    stamp: u64,
+    click_confirms: bool,
+}
+
+impl<O: RowsOwner> OwnedRows<O> {
+    /// No rows, drawn by `owner`.
+    pub fn new(owner: WeakEntity<O>) -> Self {
+        Self {
+            owner,
+            selectable: Vec::new(),
+            id: SharedString::default(),
+            stamp: 0,
+            click_confirms: false,
+        }
+    }
+
+    /// With one click confirming a row, as [`ListDelegate::click_confirms`].
+    pub fn confirm_on_click(mut self, on: bool) -> Self {
+        self.click_confirms = on;
+        self
+    }
+
+    /// `count` rows, each of which can be selected, in place of the rows
+    /// there were: rows of what `id` and `stamp` name. `id` goes in each
+    /// row's element id (see [`ListDelegate::row_id`]), and `stamp` back
+    /// to the owner with a confirmed row.
+    pub fn set_rows(&mut self, count: usize, id: impl Into<SharedString>, stamp: u64) {
+        self.selectable.clear();
+        self.selectable.resize(count, true);
+        self.id = id.into();
+        self.stamp = stamp;
+    }
+
+    /// Adds a row, which can be selected if `selectable`.
+    pub fn push(&mut self, selectable: bool) {
+        self.selectable.push(selectable);
+    }
+}
+
+impl<O: RowsOwner> ListDelegate for OwnedRows<O> {
+    fn count(&self) -> usize {
+        self.selectable.len()
+    }
+
+    fn render_row(
+        &mut self,
+        ix: usize,
+        state: RowState,
+        window: &mut Window,
+        cx: &mut Context<List<Self>>,
+    ) -> AnyElement {
+        let row = (self.owner).update(cx, |owner, cx| owner.render_list_row(ix, state, window, cx));
+        row.unwrap_or_else(|_| div().into_any_element())
+    }
+
+    fn accessible_name(&self, cx: &App) -> SharedString {
+        let owner = self.owner.upgrade();
+        owner.map_or_else(SharedString::default, |owner| owner.read(cx).list_name(cx))
+    }
+
+    fn row_name(&self, ix: usize, cx: &App) -> SharedString {
+        let owner = self.owner.upgrade();
+        owner.map_or_else(SharedString::default, |owner| {
+            owner.read(cx).list_row_name(ix, cx)
+        })
+    }
+
+    fn vim_keys(&self, cx: &App) -> bool {
+        let owner = self.owner.upgrade();
+        owner.is_some_and(|owner| owner.read(cx).list_vim_keys(cx))
+    }
+
+    fn selectable(&self, ix: usize) -> bool {
+        self.selectable.get(ix).copied().unwrap_or(false)
+    }
+
+    fn row_id(&self, ix: usize) -> ElementId {
+        ElementId::NamedInteger(self.id.clone(), ix as u64)
+    }
+
+    fn click_confirms(&self) -> bool {
+        self.click_confirms
+    }
+
+    fn confirmed(&mut self, ix: usize, window: &mut Window, cx: &mut Context<List<Self>>) {
+        let stamp = self.stamp;
+        (self.owner)
+            .update(cx, |owner, cx| {
+                owner.list_row_confirmed(ix, stamp, window, cx)
+            })
+            .ok();
+    }
 }
 
 /// What a [`List`] tells its subscribers.
@@ -216,12 +398,17 @@ pub enum ListEvent {
 /// `cx.subscribe_in(&list, window, ..)` for its [`ListEvent`]s.
 pub struct List<D: ListDelegate> {
     delegate: D,
-    selected: Option<usize>,
+    /// Shared with [`List::selection`]'s readers.
+    selected: Rc<Cell<Option<usize>>>,
     hovered: Option<usize>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     /// The scrollbar's thumb while it's dragged.
     grab: Rc<Cell<Option<Pixels>>>,
+    /// Vim's `g`, waiting for the second of `gg`.
+    pending_g: bool,
+    /// Drops `pending_g` when focus leaves, however it does.
+    focus_out: Option<Subscription>,
 }
 
 impl<D: ListDelegate> EventEmitter<ListEvent> for List<D> {}
@@ -230,11 +417,13 @@ impl<D: ListDelegate> List<D> {
     pub fn new(delegate: D, cx: &mut Context<Self>) -> Self {
         Self {
             delegate,
-            selected: None,
+            selected: Rc::default(),
             hovered: None,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             grab: Rc::default(),
+            pending_g: false,
+            focus_out: None,
         }
     }
 
@@ -251,16 +440,28 @@ impl<D: ListDelegate> List<D> {
     /// in range and redraws.
     pub fn rows_changed(&mut self, cx: &mut Context<Self>) {
         let count = self.delegate.count();
-        self.selected = self
-            .selected
-            .map(|ix| ix.min(count.saturating_sub(1)))
-            .filter(|_| count > 0);
+        let selected = self.selected.get();
+        let selected = selected.map(|ix| ix.min(count.saturating_sub(1)));
+        self.selected.set(selected.filter(|_| count > 0));
         self.hovered = self.hovered.filter(|&ix| ix < count);
         cx.notify();
     }
 
     pub fn selected(&self) -> Option<usize> {
-        self.selected
+        self.selected.get()
+    }
+
+    /// Reads the selection wherever the list's owner has no `App` to read
+    /// the list with, as a test's accessor of the owner's.
+    pub fn selection(&self) -> Rc<dyn Fn() -> Option<usize>> {
+        let selected = self.selected.clone();
+        Rc::new(move || selected.get())
+    }
+
+    /// The rows' scroll handle, for the owner to scroll them otherwise, or
+    /// to read where they were laid out.
+    pub fn scroll_handle(&self) -> &UniformListScrollHandle {
+        &self.scroll
     }
 
     /// Selects row `ix` (clamped to the rows; `None` clears the selection)
@@ -268,8 +469,10 @@ impl<D: ListDelegate> List<D> {
     /// owner, where a click or a key emits [`ListEvent::Selected`].
     pub fn set_selected(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
         let count = self.delegate.count();
-        self.selected = ix.filter(|_| count > 0).map(|ix| ix.min(count - 1));
-        if let Some(ix) = self.selected {
+        self.selected
+            .set(ix.filter(|_| count > 0).map(|ix| ix.min(count - 1)));
+        self.pending_g = false;
+        if let Some(ix) = self.selected.get() {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         }
         cx.notify();
@@ -281,16 +484,18 @@ impl<D: ListDelegate> List<D> {
     /// the selection stays on the same item wherever the list is scrolled.
     pub fn keep_selected(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
         let count = self.delegate.count();
-        self.selected = ix.filter(|_| count > 0).map(|ix| ix.min(count - 1));
+        self.selected
+            .set(ix.filter(|_| count > 0).map(|ix| ix.min(count - 1)));
         cx.notify();
     }
 
     /// Selects row `ix` as a click or key would, emitting
     /// [`ListEvent::Selected`] if the selection changed.
     pub fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let before = self.selected;
+        let before = self.selected.get();
         self.set_selected(Some(ix), cx);
-        if let Some(ix) = self.selected.filter(|_| self.selected != before) {
+        let selected = self.selected.get();
+        if let Some(ix) = selected.filter(|_| selected != before) {
             cx.emit(ListEvent::Selected(ix));
         }
     }
@@ -303,13 +508,123 @@ impl<D: ListDelegate> List<D> {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Confirms row `ix` as a click or key does, telling the delegate
+    /// first ([`ListDelegate::confirmed`]); nothing for a row it can't
+    /// select.
+    fn confirm_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix < self.delegate.count() && self.delegate.selectable(ix) {
+            self.select(ix, cx);
+            self.delegate.confirmed(ix, window, cx);
+            cx.emit(ListEvent::Confirmed(ix));
+        }
+    }
+
+    /// Moves the selection `by` rows it can select, as a command such as
+    /// "next match" does, past either end to the other if `wrap`, or else
+    /// stopping there; from no selection, forward to the first such row
+    /// and back to the last. Emits [`ListEvent::Selected`] as a key does.
+    pub fn select_by(&mut self, by: isize, wrap: bool, cx: &mut Context<Self>) {
         let count = self.delegate.count();
-        match nav_key(event, self.selected, count, page_rows(&self.scroll, count)) {
-            Some(NavKey::To(ix)) => self.select(ix, cx),
+        let forward = by >= 0;
+        let mut at = self.selected.get();
+        for _ in 0..by.unsigned_abs() {
+            let next = match at {
+                None => self.selectable_from(if forward { 0 } else { count }, forward),
+                Some(ix) if forward => self.selectable_from(ix + 1, true),
+                Some(ix) => self.selectable_from(ix, false),
+            };
+            let next = match next {
+                Some(next) => next,
+                None if wrap => {
+                    match self.selectable_from(if forward { 0 } else { count }, forward) {
+                        Some(next) => next,
+                        None => break,
+                    }
+                }
+                None => break,
+            };
+            at = Some(next);
+        }
+        if let Some(ix) = at {
+            self.select(ix, cx);
+        }
+    }
+
+    /// Selects the last row it can select if `last`, or else the first,
+    /// emitting [`ListEvent::Selected`] as a key does.
+    pub fn select_end(&mut self, last: bool, cx: &mut Context<Self>) {
+        let end = match last {
+            true => self.selectable_from(self.delegate.count(), false),
+            false => self.selectable_from(0, true),
+        };
+        if let Some(ix) = end {
+            self.select(ix, cx);
+        }
+    }
+
+    /// The first row the delegate can select at or after `ix` if
+    /// `forward`, or else the last before it.
+    fn selectable_from(&self, ix: usize, forward: bool) -> Option<usize> {
+        let count = self.delegate.count();
+        match forward {
+            true => (ix..count).find(|&ix| self.delegate.selectable(ix)),
+            false => (0..ix.min(count))
+                .rev()
+                .find(|&ix| self.delegate.selectable(ix)),
+        }
+    }
+
+    /// Where a key that asks for row `ix` lands: on it if it can be
+    /// selected, or else the nearest row that can past it, going the way
+    /// the key went (from the selection), then the other way.
+    fn settle(&self, ix: usize) -> Option<usize> {
+        let back = self.selected.get().map_or(ix > 0, |selected| ix < selected);
+        let (one, other) = match back {
+            true => (
+                self.selectable_from(ix + 1, false),
+                self.selectable_from(ix, true),
+            ),
+            false => (
+                self.selectable_from(ix, true),
+                self.selectable_from(ix + 1, false),
+            ),
+        };
+        one.or(other)
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.delegate.count();
+        // Anything but a second `g` drops the first.
+        let pending_g = std::mem::take(&mut self.pending_g);
+        let vim = match self.delegate.vim_keys(cx) {
+            true => vim_key(&event.keystroke, pending_g),
+            false => None,
+        };
+        let key;
+        let event = match vim {
+            Some(VimKey::PendingG) => {
+                self.pending_g = true;
+                return cx.stop_propagation();
+            }
+            Some(VimKey::Is(name)) => {
+                key = KeyDownEvent {
+                    keystroke: Keystroke::parse(name).expect("a key's name"),
+                    ..event.clone()
+                };
+                &key
+            }
+            None => event,
+        };
+        let page = page_rows(&self.scroll, count);
+        match nav_key(event, self.selected.get(), count, page) {
+            Some(NavKey::To(ix)) => {
+                if let Some(ix) = self.settle(ix) {
+                    self.select(ix, cx)
+                }
+            }
             Some(NavKey::Confirm) => {
-                if let Some(ix) = self.selected {
-                    self.confirm(ix, cx);
+                if let Some(ix) = self.selected.get() {
+                    self.confirm_row(ix, window, cx);
                 }
             }
             Some(NavKey::Left | NavKey::Right) | None => return,
@@ -317,9 +632,18 @@ impl<D: ListDelegate> List<D> {
         cx.stop_propagation();
     }
 
-    fn on_row_click(&mut self, ix: usize, event: &ClickEvent, cx: &mut Context<Self>) {
-        if event.click_count() >= 2 {
-            self.confirm(ix, cx);
+    fn on_row_click(
+        &mut self,
+        ix: usize,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.delegate.selectable(ix) {
+            return;
+        }
+        if event.click_count() >= 2 || self.delegate.click_confirms() {
+            self.confirm_row(ix, window, cx);
         } else {
             self.select(ix, cx);
         }
@@ -336,14 +660,20 @@ impl<D: ListDelegate> List<D> {
         range
             .map(|ix| {
                 let state = RowState {
-                    selected: self.selected == Some(ix),
+                    selected: self.selected.get() == Some(ix),
                     hovered: self.hovered == Some(ix),
                     focused,
                 };
                 let row = self.delegate.render_row(ix, state, window, cx);
                 let name = self.delegate.row_name(ix, cx);
                 state
-                    .option(div().id(ix), name, (ix, count), window, cx)
+                    .option(
+                        div().id(self.delegate.row_id(ix)),
+                        name,
+                        (ix, count),
+                        window,
+                        cx,
+                    )
                     .w_full()
                     .on_hover(cx.listener(move |list, hovered: &bool, _, cx| {
                         let now = if *hovered {
@@ -356,14 +686,41 @@ impl<D: ListDelegate> List<D> {
                             cx.notify();
                         }
                     }))
-                    .on_click(
-                        cx.listener(move |list, event, _, cx| list.on_row_click(ix, event, cx)),
-                    )
+                    .on_click(cx.listener(move |list, event, window, cx| {
+                        list.on_row_click(ix, event, window, cx)
+                    }))
                     .child(row)
                     .into_any_element()
             })
             .collect()
     }
+}
+
+/// What a vim key is in a list.
+enum VimKey {
+    /// The first `g` of `gg`.
+    PendingG,
+    /// The key it does what this one does.
+    Is(&'static str),
+}
+
+/// What `keystroke` is as a vim key in a list, with a `g` before it if
+/// `pending_g`: none for any other key, or one with a modifier but shift
+/// (which only `G` takes).
+fn vim_key(keystroke: &Keystroke, pending_g: bool) -> Option<VimKey> {
+    let modifiers = keystroke.modifiers;
+    if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+        return None;
+    }
+    Some(match (keystroke.key.as_str(), modifiers.shift) {
+        ("j", false) => VimKey::Is("down"),
+        ("k", false) => VimKey::Is("up"),
+        ("o", false) => VimKey::Is("enter"),
+        ("g", false) if pending_g => VimKey::Is("home"),
+        ("g", false) => VimKey::PendingG,
+        ("g", true) => VimKey::Is("end"),
+        _ => return None,
+    })
 }
 
 impl<D: ListDelegate> Focusable for List<D> {
@@ -374,6 +731,12 @@ impl<D: ListDelegate> Focusable for List<D> {
 
 impl<D: ListDelegate> Render for List<D> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_out.is_none() {
+            let focus_out = cx.on_focus_out(&self.focus, window, |list, _, _, _| {
+                list.pending_g = false;
+            });
+            self.focus_out = Some(focus_out);
+        }
         let focus = self.focus.clone();
         let handle = self.scroll.0.borrow().base_handle.clone();
         // The focused node, so the selected row can be its active

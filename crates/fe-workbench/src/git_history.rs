@@ -23,10 +23,11 @@
 //! `git_diff`'s diffs are. The sides' host commands (`:q`) are the diff
 //! view's, as `git_diff` takes them.
 //!
-//! The panel takes its keys itself, as [`commit_rows`] says: up and down
-//! move the selection and Enter opens; with vim on (its key context then
+//! The rows are a kiln-ui [`List`], which takes their keys: up and down move
+//! the selection and Enter opens; with vim on (the panel's key context then
 //! has the `vim` flag), `j` and `k` move, `g g` and `G` go to the first and
-//! last row, `o` opens and `q` hides the dock, focusing the active editor.
+//! last row and `o` opens. `q`, with vim on, hides the dock, focusing the
+//! active editor.
 
 use std::{
     collections::HashMap,
@@ -39,22 +40,17 @@ use fe_buffer::Buffer;
 use fe_editor::EditorModel;
 use fe_git::{FileCommit, Grant, Repo};
 use fe_gpui::{DiffSide, DiffView};
-use fe_ui::ROW_HEIGHT;
+use fe_ui::{List, OwnedRows, ROW_HEIGHT, RowState, RowsOwner};
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EntityId, FocusHandle, Focusable,
     Global, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
-    uniform_list,
+    ScrollStrategy, SharedString, Styled as _, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use kiln_l10n::tr;
 use kiln_shell::PaneView as _;
 
-use super::{
-    GitCommand, GitOp, Owner,
-    commit_rows::{self, Key, ListKeys},
-    git_log, git_untrusted,
-};
+use super::{GitCommand, GitOp, Owner, commit_rows, git_log, git_untrusted};
 use crate::workbench::toast::{self, Toast};
 use crate::{Pane, Workbench, dock::DockOp, git};
 
@@ -482,16 +478,24 @@ pub(crate) struct HistoryPanel {
     commits: Vec<FileCommit>,
     /// When the list landed, for how long ago each commit was.
     now: i64,
-    selected: Option<usize>,
-    keys: ListKeys,
+    /// The rows: their selection, keys and scrolling.
+    list: Entity<List<OwnedRows<Self>>>,
     /// The last read started's number: only it lands.
     read: u64,
-    scroll: UniformListScrollHandle,
+    /// The list's.
     focus: FocusHandle,
+    /// The list's selection, for the tests.
+    #[cfg(test)]
+    selection: std::rc::Rc<dyn Fn() -> Option<usize>>,
 }
 
 impl HistoryPanel {
     fn new(workbench: WeakEntity<Workbench>, cx: &mut Context<Self>) -> Self {
+        let rows = OwnedRows::new(cx.weak_entity()).confirm_on_click(true);
+        let list = cx.new(|cx| List::new(rows, cx));
+        let focus = list.focus_handle(cx);
+        #[cfg(test)]
+        let selection = list.read(cx).selection();
         Self {
             workbench,
             name: None,
@@ -500,11 +504,11 @@ impl HistoryPanel {
             repo: None,
             commits: Vec::new(),
             now: 0,
-            selected: None,
-            keys: ListKeys::default(),
+            list,
             read: 0,
-            scroll: UniformListScrollHandle::new(),
-            focus: cx.focus_handle(),
+            focus,
+            #[cfg(test)]
+            selection,
         }
     }
 
@@ -534,7 +538,7 @@ impl HistoryPanel {
         self.status = Status::Reading;
         self.repo = None;
         self.commits.clear();
-        self.selected = None;
+        self.rows_changed(None, cx);
         let found = cx.background_spawn(async move { read_log(&path, &grant) });
         cx.spawn(async move |panel, cx| {
             let found = found.await;
@@ -554,9 +558,11 @@ impl HistoryPanel {
             Ok(Some((repo, commits))) => {
                 self.status = Status::Listed;
                 self.repo = Some(repo);
-                self.selected = (!commits.is_empty()).then_some(0);
+                let selected = (!commits.is_empty()).then_some(0);
                 self.commits = commits;
-                self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                self.rows_changed(selected, cx);
+                let list = self.list.read(cx);
+                list.scroll_handle().scroll_to_item(0, ScrollStrategy::Top);
             }
             Ok(None) => {
                 self.status = Status::NotARepository;
@@ -627,18 +633,29 @@ impl HistoryPanel {
         Some(texts)
     }
 
-    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.selected = Some(ix);
-        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
-        cx.notify();
+    /// Gives the list the rows, the commits and the limit's row (which
+    /// can't be selected), with `selected` selected.
+    fn rows_changed(&mut self, selected: Option<usize>, cx: &mut Context<Self>) {
+        let (count, limited, read) = (self.commits.len(), self.limited(), self.read);
+        // Each list read has its own IDs, so a row pressed before the list
+        // changed isn't clicked as the row that replaced it.
+        let id = SharedString::from(format!("{}{read}", kiln_l10n::verbatim!("history-")));
+        self.list.update(cx, |list, cx| {
+            let rows = list.delegate_mut();
+            rows.set_rows(count, id, read);
+            if limited {
+                rows.push(false);
+            }
+            list.rows_changed(cx);
+            list.keep_selected(selected, cx);
+        });
     }
 
-    /// Selects row `ix` and opens its commit's change to the file.
+    /// Opens row `ix`'s commit's change to the file.
     fn open(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(commit), Some(repo)) = (self.commits.get(ix).cloned(), self.repo.clone()) else {
             return;
         };
-        self.select(ix, cx);
         if let Some(workbench) = self.workbench.upgrade() {
             workbench.update(cx, |workbench, cx| {
                 workbench.open_commit(repo, commit, false, window, cx)
@@ -646,43 +663,33 @@ impl HistoryPanel {
         }
     }
 
-    /// Its keys: see the module docs.
+    /// Its keys besides the list's: `q`, with vim on, leaves.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = self.keys.key(event, cx) else {
-            return;
-        };
-        match key {
-            Key::Quit => commit_rows::leave(self.workbench.clone(), window, cx),
-            Key::Open => {
-                if let Some(ix) = self.selected.filter(|ix| *ix < self.commits.len()) {
-                    self.open(ix, window, cx);
-                }
-            }
-            _ => {
-                if let Some(ix) = key.moved(self.selected, self.commits.len()) {
-                    self.select(ix, cx);
-                }
-            }
+        let keystroke = &event.keystroke;
+        if keystroke.key == "q" && !keystroke.modifiers.modified() && fe_gpui::vim_enabled(cx) {
+            commit_rows::leave(self.workbench.clone(), window, cx);
+            cx.stop_propagation();
         }
     }
+}
 
-    fn render_rows(
+impl RowsOwner for HistoryPanel {
+    fn render_list_row(
         &mut self,
-        range: Range<usize>,
-        window: &Window,
+        ix: usize,
+        state: RowState,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> AnyElement {
         let ui = fe_ui::ui_theme(cx);
         let selected_bg = if self.focus.contains_focused(window, cx) {
             ui.row_selected
         } else {
             ui.row_selected_inactive
         };
-        // Each list read has its own IDs, so a row pressed before the list
-        // changed isn't clicked as the row that replaced it.
         let name = SharedString::from(format!("{}{}", kiln_l10n::verbatim!("history-"), self.read));
-        range
-            .filter_map(|ix| {
+        Some(ix)
+            .and_then(|ix| {
                 let mut texts = self.row_texts(ix)?.into_iter();
                 let first = texts.next()?;
                 let row = div()
@@ -703,11 +710,8 @@ impl HistoryPanel {
                     );
                 }
                 Some(
-                    row.when(self.selected == Some(ix), |row| row.bg(selected_bg))
+                    row.when(state.selected, |row| row.bg(selected_bg))
                         .hover(move |row| row.bg(ui.row_hover))
-                        .on_click(
-                            cx.listener(move |panel, _, window, cx| panel.open(ix, window, cx)),
-                        )
                         .child(div().overflow_hidden().text_ellipsis().child(first))
                         .child(
                             div()
@@ -720,7 +724,25 @@ impl HistoryPanel {
                         .into_any_element(),
                 )
             })
-            .collect()
+            .unwrap_or_else(|| div().into_any_element())
+    }
+
+    /// Opens row `ix`'s commit, if the list it was confirmed in is still
+    /// the one shown.
+    fn list_row_confirmed(
+        &mut self,
+        ix: usize,
+        read: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if read == self.read {
+            self.open(ix, window, cx);
+        }
+    }
+
+    fn list_vim_keys(&self, cx: &App) -> bool {
+        fe_gpui::vim_enabled(cx)
     }
 }
 
@@ -733,17 +755,8 @@ impl Focusable for HistoryPanel {
 impl Render for HistoryPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = fe_ui::ui_theme(cx);
-        let rows = self.commits.len() + usize::from(self.limited());
-        let list = uniform_list(
-            "history-rows",
-            rows,
-            cx.processor(|panel, range, window, cx| panel.render_rows(range, window, cx)),
-        )
-        .track_scroll(&self.scroll)
-        .flex_1();
         let error = matches!(self.status, Status::Failed(_));
         div()
-            .track_focus(&self.focus)
             .key_context(commit_rows::key_context(KEY_CONTEXT, cx))
             .on_key_down(cx.listener(Self::on_key_down))
             .debug_selector(|| "sidebar-panel".into())
@@ -768,7 +781,7 @@ impl Render for HistoryPanel {
                         .child(message),
                 )
             })
-            .child(list)
+            .child(div().flex_1().min_h_0().child(self.list.clone()))
     }
 }
 
@@ -786,7 +799,7 @@ impl HistoryPanel {
     }
 
     pub(crate) fn selected(&self) -> Option<usize> {
-        self.selected
+        (self.selection)()
     }
 }
 

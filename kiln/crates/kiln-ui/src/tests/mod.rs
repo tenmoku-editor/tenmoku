@@ -19,6 +19,7 @@ mod file_icons;
 mod icon_stroke;
 mod layout;
 mod list;
+mod list_vim_keys;
 mod menu_panel;
 mod module_folder_icons;
 mod nav_step;

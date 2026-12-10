@@ -499,7 +499,10 @@ fn row_center(
     cx: &mut VisualTestContext,
 ) -> Point<Pixels> {
     let panel = panel(workbench, cx);
-    let list = panel.read_with(cx, |panel, _| panel.scroll.0.borrow().base_handle.bounds());
+    let list = panel.read_with(cx, |panel, cx| {
+        let list = panel.list.read(cx);
+        list.scroll_handle().0.borrow().base_handle.bounds()
+    });
     point(
         list.left() + px(40.),
         list.top() + ROW_HEIGHT * (ix as f32 + 0.5),
@@ -508,7 +511,9 @@ fn row_center(
 
 /// The cursor's row, and the current item of the shown quickfix list.
 fn selected(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> usize {
-    panel(workbench, cx).read_with(cx, |panel, _| panel.selected)
+    panel(workbench, cx).read_with(cx, |panel, cx| {
+        panel.list.read(cx).selected().expect("a row is selected")
+    })
 }
 
 fn current(workbench: &Entity<Workbench>, location: bool, cx: &mut VisualTestContext) -> usize {
