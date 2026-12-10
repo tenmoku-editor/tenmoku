@@ -90,6 +90,11 @@ jobs:
 
   linux:
     runs-on: ubuntu-24.04
+    env:
+      # No debug info on this job: with line tables the workspace's test build
+      # outgrew the runner's disk (target/debug/deps alone passed 110G). Panic
+      # locations don't need it. Covers the test profile, which inherits dev.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
       # The workspace's debug test build plus kiln's stand-alone build overflow
@@ -99,8 +104,9 @@ jobs:
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/powershell \
-            /usr/share/swift
+            /usr/local/.ghcup /usr/local/share/powershell \
+            /usr/share/swift /opt/hostedtoolcache /usr/lib/jvm /opt/microsoft /opt/google \
+            /usr/local/share/chromium /opt/az
           sudo docker image prune --all --force || true
           df -h /
       - name: Install GPUI's libraries, Xvfb and xdotool for the launch, and sshd for the remote e2e
@@ -119,21 +125,18 @@ jobs:
       # Formatting and the platform-independent scripts run on macOS only.
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # df after it, so the next disk shortfall shows in the log; the status is
+      # kept so it prints on failure too.
       - name: Test
-        run: cargo nextest run --workspace --profile ci
-      # The real-ssh end-to-end test (crates/fe-remote-client/tests/real_sshd.rs,
-      # docs/decisions/j8wvgszah0-remote-development.md § 13 phase 4). The run above skips it
-      # for want of a destination; scripts/ci-sshd.sh starts a throwaway sshd on 127.0.0.1,
-      # builds the server from this checkout and exports what the test needs. Here, right
-      # after Test, because the step below deletes the test executables.
-      - name: Remote development over a real sshd
         run: |
-          scripts/ci-sshd.sh cargo nextest run -p fe-remote-client \
-            -E 'binary(real_sshd)' --profile ci --no-fail-fast
+          status=0
+          cargo nextest run --workspace --profile ci || status=$?
+          df -h /
+          exit "$status"
       # Test has passed: its test executables and incremental dirs are dead
-      # weight, and kiln's stand-alone build needs the room. Rlibs, build
+      # weight, and the builds below need the room. Rlibs, build
       # scripts and proc-macros (all with extensions or under build/) stay for
-      # the launch step's `cargo build` and the rust-cache save.
+      # the sshd and launch steps' builds and the rust-cache save.
       - name: Free the workspace's test binaries
         run: |
           df -h /
@@ -142,6 +145,16 @@ jobs:
           find target/debug/deps -maxdepth 1 -type f -perm -u+x ! -name '*.*' -delete
           du -sh target/debug/deps 2>/dev/null || true
           df -h /
+      # The real-ssh end-to-end test (crates/fe-remote-client/tests/real_sshd.rs,
+      # docs/decisions/j8wvgszah0-remote-development.md § 13 phase 4). The run above skips it
+      # for want of a destination; scripts/ci-sshd.sh starts a throwaway sshd on 127.0.0.1,
+      # builds the server from this checkout and exports what the test needs. After the step
+      # above, so the server build has its room; `--test` relinks only this test binary.
+      - name: Remote development over a real sshd
+        run: |
+          df -h /
+          scripts/ci-sshd.sh cargo nextest run -p fe-remote-client --test real_sshd \
+            -E 'binary(real_sshd)' --profile ci --no-fail-fast
       # The Test step downloads only Linux's crates; `cargo metadata` in the
       # check below needs every platform's, and runs offline.
       - name: Fetch every platform's crates

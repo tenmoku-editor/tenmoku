@@ -133,7 +133,9 @@ fn a_panic_writes_a_report(cx: &mut TestAppContext) {
         &format!("os = \"{}\"", std::env::consts::OS),
         &format!("arch = \"{}\"", std::env::consts::ARCH),
         &format!("message = \"{WITHHELD}\"\n"),
-        "location = \"kiln/crates/kiln-platform/tests/crash_report.rs:",
+        // `file!()` as the build has it: `kiln/crates/…` here, `crates/…` with kiln
+        // on its own (scripts/check-framework-standalone.sh).
+        &format!("location = \"{}:", file!().replace('\\', "/")),
         "count = 2\n",
         "uptime_ms = ",
         "    \"notes.find\",\n    \"notes.ping\",\n]",
