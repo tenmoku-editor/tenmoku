@@ -4,43 +4,56 @@ use std::time::{Duration, Instant};
 
 use fe_emmet::{Error, Options, Syntax, expand, extract, wrap};
 
-/// `abbreviation` expanded, checked to fail within 50 ms.
-fn fails_fast(abbreviation: &str) -> Error {
+/// How long `quickly` allows. Quadratic work on the shortest input it takes,
+/// 512 KiB, is (2^19)^2 = 2.7e11 steps: over 4 minutes at 1 ns a step. Linear
+/// work takes under a second alone, so load can't reach the budget either.
+const BUDGET: Duration = Duration::from_secs(10);
+
+/// `run` on `input`, checked not to take quadratic time. Shorter inputs aren't
+/// timed: no budget that holds under load would catch quadratic work on them,
+/// and nextest's `slow-timeout` stops a hang.
+fn quickly<T>(input: &str, run: impl FnOnce(&str) -> T) -> T {
+    assert!(input.len() >= 1 << 19, "too short to time: {}", input.len());
     let start = Instant::now();
-    let result = expand(abbreviation, &Options::new(Syntax::Html));
+    let result = run(input);
     let took = start.elapsed();
-    let shown: String = abbreviation.chars().take(40).collect();
-    assert!(took < Duration::from_millis(50), "{shown}: took {took:?}");
-    result.expect_err(&shown)
+    assert!(took < BUDGET, "{:.40}: took {took:?}", input);
+    result
+}
+
+/// `abbreviation` expanded, checked to fail.
+fn fails(abbreviation: &str) -> Error {
+    expand(abbreviation, &Options::new(Syntax::Html))
+        .expect_err(&abbreviation.chars().take(40).collect::<String>())
 }
 
 #[test]
 fn a_huge_repeat_is_too_large() {
-    assert_eq!(fails_fast("div*100000"), Error::TooLarge);
-    assert_eq!(fails_fast("div*99999999999999999999999"), Error::TooLarge);
+    assert_eq!(fails("div*100000"), Error::TooLarge);
+    assert_eq!(fails("div*99999999999999999999999"), Error::TooLarge);
 }
 
 #[test]
 fn nested_repeats_are_too_large() {
-    assert_eq!(fails_fast("(a*100)*100"), Error::TooLarge);
-    assert_eq!(fails_fast("ul>li*1000"), Error::TooLarge);
-    assert_eq!(fails_fast("!*200"), Error::TooLarge);
+    assert_eq!(fails("(a*100)*100"), Error::TooLarge);
+    assert_eq!(fails("ul>li*1000"), Error::TooLarge);
+    assert_eq!(fails("!*200"), Error::TooLarge);
 }
 
 #[test]
 fn deep_nesting_is_too_large() {
-    assert_eq!(fails_fast(&"(".repeat(10_000)), Error::TooLarge);
-    assert_eq!(fails_fast(&"div>".repeat(100)), Error::TooLarge);
+    assert_eq!(quickly(&"(".repeat(1 << 20), fails), Error::TooLarge);
+    assert_eq!(quickly(&"div>".repeat(1 << 18), fails), Error::TooLarge);
 }
 
 #[test]
 fn a_mebibyte_of_operators_is_invalid() {
     assert!(matches!(
-        fails_fast(&">".repeat(1 << 20)),
+        quickly(&">".repeat(1 << 20), fails),
         Error::Invalid { at: 0, .. }
     ));
     assert!(matches!(
-        fails_fast(&"+".repeat(1 << 20)),
+        quickly(&"+".repeat(1 << 20), fails),
         Error::Invalid { .. }
     ));
 }
@@ -57,7 +70,7 @@ fn unbalanced_brackets_are_invalid() {
         "div)",
     ] {
         assert!(
-            matches!(fails_fast(abbreviation), Error::Invalid { .. }),
+            matches!(fails(abbreviation), Error::Invalid { .. }),
             "{abbreviation}"
         );
     }
@@ -76,7 +89,7 @@ fn dangling_operators_and_empty_groups_are_invalid() {
         "(((()*1000)*1000)*1000)*1000",
     ] {
         assert!(
-            matches!(fails_fast(abbreviation), Error::Invalid { .. }),
+            matches!(fails(abbreviation), Error::Invalid { .. }),
             "{abbreviation:?}"
         );
     }
@@ -85,51 +98,28 @@ fn dangling_operators_and_empty_groups_are_invalid() {
 #[test]
 fn repeats_of_nothing_are_bounded() {
     // Wrapping no lines, `li*` makes nothing, however often it's repeated.
-    let start = Instant::now();
     let result = wrap("((li*)*1000)*1000", &[], &Options::new(Syntax::Html));
-    assert!(
-        start.elapsed() < Duration::from_millis(50),
-        "{:?}",
-        start.elapsed()
-    );
     assert_eq!(result, Err(Error::TooLarge));
 }
 
 #[test]
 fn many_repeats_of_nothing_are_bounded() {
-    // 10,000 `li*` siblings making nothing, in groups repeated a million
+    // 131,072 `li*` siblings making nothing, in groups repeated a million
     // times: each visit costs a step.
-    let siblings = vec!["li*"; 10_000].join("+");
-    let start = Instant::now();
-    let result = wrap(
-        &format!("(({siblings})*1000)*1000"),
-        &[],
-        &Options::new(Syntax::Html),
-    );
-    assert!(
-        start.elapsed() < Duration::from_millis(50),
-        "{:?}",
-        start.elapsed()
-    );
+    let siblings = vec!["li*"; 1 << 17].join("+");
+    let result = quickly(&format!("(({siblings})*1000)*1000"), |abbreviation| {
+        wrap(abbreviation, &[], &Options::new(Syntax::Html))
+    });
     assert_eq!(result, Err(Error::TooLarge));
 }
 
 #[test]
 fn numbering_past_usize_is_too_large() {
+    assert_eq!(fails("li.i$@999999999999999999999999*1"), Error::TooLarge);
+    assert_eq!(fails("li.i$@999999999999999999999999*2"), Error::TooLarge);
+    assert_eq!(fails("li.i$@-999999999999999999999999*2"), Error::TooLarge);
     assert_eq!(
-        fails_fast("li.i$@999999999999999999999999*1"),
-        Error::TooLarge
-    );
-    assert_eq!(
-        fails_fast("li.i$@999999999999999999999999*2"),
-        Error::TooLarge
-    );
-    assert_eq!(
-        fails_fast("li.i$@-999999999999999999999999*2"),
-        Error::TooLarge
-    );
-    assert_eq!(
-        fails_fast(&format!("p{{{}}}*2", "$".repeat(300_000))),
+        quickly(&format!("p{{{}}}*2", "$".repeat(1 << 20)), fails),
         Error::TooLarge
     );
 }
@@ -137,11 +127,11 @@ fn numbering_past_usize_is_too_large() {
 #[test]
 fn too_much_text_is_too_large() {
     assert_eq!(
-        fails_fast(&format!("p{{{}}}*1000", "x".repeat(1000))),
+        fails(&format!("p{{{}}}*1000", "x".repeat(1000))),
         Error::TooLarge
     );
-    assert_eq!(fails_fast("lorem99999999999999999999"), Error::TooLarge);
-    assert_eq!(fails_fast("p*900>lorem300"), Error::TooLarge);
+    assert_eq!(fails("lorem99999999999999999999"), Error::TooLarge);
+    assert_eq!(fails("p*900>lorem300"), Error::TooLarge);
 }
 
 #[test]
@@ -164,12 +154,6 @@ fn extracting_from_a_hostile_row_is_quick() {
         "]".repeat(1 << 20),
         "<a>".repeat(1 << 18),
     ] {
-        let start = Instant::now();
-        let _ = extract(&row, Syntax::Html);
-        assert!(
-            start.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            start.elapsed()
-        );
+        let _ = quickly(&row, |row| extract(row, Syntax::Html));
     }
 }
