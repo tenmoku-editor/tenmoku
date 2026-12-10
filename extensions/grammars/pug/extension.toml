@@ -1,0 +1,16 @@
+id = "tenmoku.grammar_pug"
+name = "Pug syntax"
+version = "1.0.0"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "pug"
+wasm = "tree-sitter-pug.wasm"
+extensions = ["pug", "jade"]
+line_comment = "//-"
+highlights = "highlights.scm"
+injections = "injections.scm"
+earlier_patterns_win = false

@@ -1,0 +1,87 @@
+//- A store's layout, then a page that extends it.
+//- Unbuffered comments like these stay out of the HTML.
+doctype html
+html(lang="en")
+  head
+    meta(charset="utf-8")
+    title= pageTitle || "Store"
+    include partials/meta.pug
+    block styles
+      link(rel="stylesheet", href="/css/site.css")
+    style.
+      .card { border: 1px solid #ccc; }
+      #cart > a:hover { color: rebeccapurple; }
+  body#top.page(class=theme, data-ids=[1, 2], style={margin: 0})
+    // Buffered comments end up in the HTML
+    - var cart = { items: [], total: 0 }
+    - const greeting = user.returning && "Welcome back" || "Hello"
+    header.site-header
+      nav
+        a#home.brand(href="/x", class=cls, disabled) Home
+        a(href=url(user.id), title='Your account') Account
+      h1 #{greeting}, #{user.name}!
+    main
+      p.lead.
+        Everything here ships in two days.
+        Prices include tax: !{priceNote}.
+      p Sale ends #[em tonight] at #{closing}.
+      if cart.items.length > 5
+        p.notice You have a lot in your cart.
+      else if cart.items.length
+        p.notice= cart.items.length + " items"
+      else
+        p.notice Your cart is empty.
+      unless user.verified
+        p.warning Please verify your email.
+      case user.tier
+        when "gold"
+          span.badge Gold
+        when "silver": span.badge Silver
+        default
+          span.badge Member
+      ul.products
+        each product, index in products
+          li.product(data-index=index)
+            h2= product.name
+            p!= product.description
+            | Only #{product.stock} left
+        else
+          li.empty No products yet.
+      ol
+        - for (var i = 0; i < 3; i++)
+          li= "Step " + (i + 1)
+      - var n = 0
+      while n < 3
+        p= n++
+      :markdown-it(linkify) Read the [FAQ](/faq) first.
+      block content
+        p Page content goes here.
+    footer
+      p
+        | Copyright #{year}
+        | All rights reserved.
+    script.
+      const cart = document.getElementById("cart");
+      for (const button of document.querySelectorAll(".buy")) {
+        button.addEventListener("click", () => cart.classList.add("open"));
+      }
+    script(type="module").
+      import { track } from "/js/analytics.js";
+      track("view", { page: location.pathname });
+
+//- A mixin and its calls.
+mixin card(title, price)
+  .card
+    h3.card-title= title
+    p.price= "$" + price.toFixed(2)
++card("Teapot", 24)
++card(product.name, product.price)
+
+//- A page, in its own file, that extends the layout above.
+extends layouts/store.pug
+block append styles
+  link(rel="stylesheet", href="/css/page.css")
+prepend content
+  p.breadcrumbs Home / Teapots
+append content
+  p.more See also our cups.
