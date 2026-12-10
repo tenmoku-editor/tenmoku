@@ -71,11 +71,11 @@ use kiln_command::{
     Actor, CommandTarget, ContextPredicate, Dispatched, Effect, Registry, command_label,
 };
 use kiln_core::CommandCatalog;
-use kiln_l10n::Text;
+use kiln_l10n::{Text, tr};
 use kiln_platform::{commands::RunCommand, locale::ActiveLocale};
 use kiln_ui::{
-    PaletteFrame, Politeness, ROW_HEIGHT, RowState, TextInput, TextInputEvent, UiTheme, announce,
-    ui_theme,
+    PaletteFrame, Politeness, ROW_HEIGHT, Role, RowState, TextInput, TextInputEvent, UiTheme,
+    announce, ui_theme,
 };
 
 /// The key context a picker's element sets.
@@ -130,6 +130,39 @@ pub trait PickerDelegate: Sized + 'static {
 
     /// The status line under the input.
     fn status(&self) -> Option<SharedString> {
+        None
+    }
+
+    /// An identifier added to the picker's key context (beside `picker`),
+    /// so keymap rows such as `context = "picker && clipboard_history"`
+    /// reach it.
+    fn key_context(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// A command the picker doesn't own (not `picker.*` or `text_input.*`),
+    /// offered to the delegate first: `true` if it handled it (it doesn't
+    /// propagate), `false` to propagate. A command that changes its rows
+    /// calls [`Picker::matches_updated`], as
+    /// [`PickerDelegate::update_matches`] does. `selected` is the selected
+    /// match's [`PickerDelegate::match_id`] as the command arrived, since
+    /// the picker can't be read while it runs the command: to keep the
+    /// selection on that row after changing the rows, defer
+    /// [`Picker::select_id`] with it
+    /// ([`Picker::defer_matches_updated_then`]).
+    fn run_command(
+        &mut self,
+        _run: &RunCommand,
+        _selected: Option<SharedString>,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> bool {
+        false
+    }
+
+    /// What's drawn under the list for match `ix` (the selected one), if
+    /// anything: a preview. Read each frame.
+    fn render_preview(&self, _ix: usize, _cx: &App) -> Option<AnyElement> {
         None
     }
 }
@@ -312,7 +345,7 @@ impl<D: PickerDelegate> Picker<D> {
     ///
     /// ```
     /// use gpui::Context;
-    /// use kiln_l10n::Text;
+    /// use kiln_l10n::{Text, tr};
     /// use kiln_shell::picker::{Picker, PickerDelegate};
     ///
     /// fn open<D: PickerDelegate>(delegate: D, cx: &mut Context<Picker<D>>) -> Picker<D> {
@@ -359,6 +392,12 @@ impl<D: PickerDelegate> Picker<D> {
 
     pub fn selected(&self) -> usize {
         self.selected
+    }
+
+    /// The selected match's [`PickerDelegate::match_id`], if there is one,
+    /// so a delegate can keep the selection on a row after removing another.
+    pub fn selected_id(&self) -> Option<SharedString> {
+        (self.selected < self.delegate.match_count()).then(|| self.delegate.match_id(self.selected))
     }
 
     /// Its vim mode, insert unless the switch is on: see the module docs.
@@ -410,6 +449,16 @@ impl<D: PickerDelegate> Picker<D> {
                 then(picker, cx);
             })
         });
+    }
+
+    /// Selects the match whose id is `id`, if there is one; else leaves the
+    /// selection (clamped to the rows).
+    pub fn select_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        let count = self.delegate.match_count();
+        match (0..count).find(|&ix| self.delegate.match_id(ix) == id) {
+            Some(ix) => self.select(ix, cx),
+            None => self.select(self.selected, cx),
+        }
     }
 
     /// Selects row `ix`, clamped to the rows, and scrolls it into view.
@@ -496,7 +545,11 @@ impl<D: PickerDelegate> Picker<D> {
         let Some(op) = op(run, cx) else {
             // Not the picker's: it interrupts a pending g on its way.
             self.pending_g = false;
-            return cx.propagate();
+            let selected = self.selected_id();
+            if !self.delegate.run_command(run, selected, window, cx) {
+                cx.propagate();
+            }
+            return;
         };
         self.sync_mode(cx);
         self.pending_g = false;
@@ -640,6 +693,9 @@ impl<D: PickerDelegate> Render for Picker<D> {
         self.announce_selection(window, cx);
         let mut context = KeyContext::default();
         context.add(KEY_CONTEXT);
+        if let Some(extra) = self.delegate.key_context() {
+            context.add(extra);
+        }
         if vim_keys(cx) {
             context.set(VIM_MODE, self.mode.name());
         }
@@ -655,11 +711,23 @@ impl<D: PickerDelegate> Render for Picker<D> {
         });
         let name =
             (self.delegate.title(cx)).unwrap_or_else(|| self.input.read(cx).accessible_name());
+        let preview = (count > 0)
+            .then(|| self.delegate.render_preview(self.selected, cx))
+            .flatten()
+            .map(|preview| {
+                let label = self.delegate.match_label(self.selected, cx);
+                let name = tr!("kiln-shell-picker-preview", label = label.as_ref());
+                let group = div()
+                    .id("picker-preview")
+                    .debug_selector(|| "picker-preview".into());
+                kiln_ui::node(group, window, cx, Role::Group, name).child(preview)
+            });
         let frame = PaletteFrame::new(&ui_theme(cx))
             .name(name)
             .input(self.input.clone())
             .when_some(self.delegate.status(), PaletteFrame::status)
-            .when_some(list, PaletteFrame::list);
+            .when_some(list, PaletteFrame::list)
+            .when_some(preview, PaletteFrame::preview);
         div()
             .key_context(context)
             .on_action(cx.listener(Self::on_run_command))

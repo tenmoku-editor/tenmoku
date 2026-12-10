@@ -32,6 +32,11 @@ kiln-shell-palette-placeholder = Run a command…
 # Under the query, when no command matches it.
 kiln-shell-palette-no-matches = No matching commands
 
+## A picker's preview of the selected row, named after the row.
+
+# $label: the selected row's name.
+kiln-shell-picker-preview = { $label }, preview
+
 ## The prompt asking whether to trust a folder's code: its two buttons.
 
 kiln-shell-trust-folder = Trust Folder

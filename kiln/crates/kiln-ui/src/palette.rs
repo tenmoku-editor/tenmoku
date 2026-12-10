@@ -5,7 +5,7 @@ use gpui::{
     RenderOnce, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
-use crate::{ActiveTheme as _, Role, UiTheme, node};
+use crate::{ActiveTheme as _, ROW_HEIGHT, Role, UiTheme, node};
 
 /// The palette's width, or the window's less a margin if that's narrower.
 pub const PALETTE_WIDTH: gpui::Pixels = px(600.);
@@ -27,9 +27,13 @@ pub struct PaletteFrame {
     input: Option<AnyElement>,
     status: Option<SharedString>,
     list: Option<AnyElement>,
+    preview: Option<AnyElement>,
 }
 
 impl PaletteFrame {
+    /// The most rows of the list's height a preview takes.
+    pub const PREVIEW_ROWS: usize = 12;
+
     /// Its colours come from `cx.theme()` as it renders. `_theme` is
     /// ignored: deprecated, kept so callers that pass a [`UiTheme`] build.
     pub fn new(_theme: &UiTheme) -> Self {
@@ -39,6 +43,7 @@ impl PaletteFrame {
             input: None,
             status: None,
             list: None,
+            preview: None,
         }
     }
 
@@ -68,6 +73,15 @@ impl PaletteFrame {
 
     pub fn list(mut self, list: impl IntoElement) -> Self {
         self.list = Some(list.into_any_element());
+        self
+    }
+
+    /// A region under the list, set off by the palette's divider: a
+    /// preview of the selected row. Its height is capped at
+    /// [`PaletteFrame::PREVIEW_ROWS`] rows of the list; what doesn't fit is
+    /// clipped, not scrolled. Drawn only when set.
+    pub fn preview(mut self, preview: impl IntoElement) -> Self {
+        self.preview = Some(preview.into_any_element());
         self
     }
 }
@@ -103,7 +117,19 @@ impl RenderOnce for PaletteFrame {
             .when_some(self.status, |palette, status| {
                 palette.child(div().px_3().py_1().text_color(muted).child(status))
             })
-            .when_some(list, |palette, list| palette.child(list));
+            .when_some(list, |palette, list| palette.child(list))
+            .when_some(self.preview, |palette, preview| {
+                palette.child(
+                    div()
+                        .border_t_1()
+                        .border_color(border)
+                        .px_3()
+                        .py_1()
+                        .max_h(ROW_HEIGHT * Self::PREVIEW_ROWS as f32)
+                        .overflow_hidden()
+                        .child(preview),
+                )
+            });
         div()
             .absolute()
             .inset_0()
