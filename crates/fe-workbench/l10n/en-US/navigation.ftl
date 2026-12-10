@@ -224,6 +224,20 @@ workbench-navigation-timeline-yesterday = Yesterday
 workbench-navigation-timeline-no-history = Local history isn't kept
 workbench-navigation-timeline-change-gone = Change { $seq } is no longer kept
 
+## A file's Timeline tab (file_timeline_view.rs): a diff of the file at the
+## point chosen on a strip of its commits, saves and edits, against now.
+
+# The tab's left side, in the tab title: `a.txt (Timeline ↔ Working Tree)`.
+workbench-navigation-timeline-title = Timeline
+# The left side's header while the file's points are read.
+workbench-navigation-timeline-loading = Loading history…
+# The strip's last mark: the file's current text.
+workbench-navigation-timeline-now = Now
+# The strip's name for a screen reader.
+workbench-navigation-timeline-strip = File timeline
+workbench-navigation-timeline-empty = No earlier versions of this file: saves, edits and commits will appear here.
+workbench-navigation-timeline-no-file = E32: No file name
+
 ## The ignore assist's hover over a pattern.
 ##
 ## $count is how many paths it matches; $paths lists those shown, as a

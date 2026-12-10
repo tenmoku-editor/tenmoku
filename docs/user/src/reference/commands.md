@@ -845,6 +845,12 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 |---|---|---|---|
 | `theme.select` | Change Color Theme… | <kbd>⌘K ⌘T</kbd> | <kbd>Ctrl+K Ctrl+T</kbd> |
 
+## `timeline`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `timeline.show` | File: Show Timeline | — | — |
+
 ## `toast`
 
 | ID | Title | macOS | Linux and Windows |

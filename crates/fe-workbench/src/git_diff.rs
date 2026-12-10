@@ -164,6 +164,9 @@ struct Compared {
     /// The local history entry it compares with the working side, if it
     /// does. Its title has the entry's minute, which entries can share.
     history: Option<EntryId>,
+    /// Whether it's a file's Timeline tab (`file_timeline_view.rs`), its
+    /// left side the file at the point its strip has selected.
+    timeline: bool,
     /// The last read of its git side started: only that one lands.
     read: u64,
     /// A model over its working side's buffer that nothing shows: what
@@ -521,7 +524,7 @@ fn put(diff: &Entity<DiffView>, editor: &Entity<EditorView>, rows: Range<u32>, c
 
 /// The bytes of `old` that `new` changes, and what replaces them: all but
 /// the prefix and suffix the two share, cut at char boundaries.
-pub(super) fn changed_span(old: &str, new: &str) -> (Range<usize>, String) {
+pub(crate) fn changed_span(old: &str, new: &str) -> (Range<usize>, String) {
     let prefix = (old.char_indices().zip(new.chars()))
         .find(|((_, a), b)| a != b)
         .map_or(old.len().min(new.len()), |((at, _), _)| at);
@@ -985,6 +988,7 @@ impl Workbench {
             deleted,
             revision: None,
             history: None,
+            timeline: false,
             read: 0,
             source,
             reveal: None,
@@ -1657,6 +1661,107 @@ impl Workbench {
         (state.views.iter())
             .any(|compared| compared.view == view && compared.history.is_some())
             .then_some(diff)
+    }
+
+    /// The active tab, if it's a file's Timeline tab.
+    pub(crate) fn active_timeline_diff(&self, cx: &App) -> Option<Entity<DiffView>> {
+        let diff = active_diff_view(self.active.read(cx))?.clone();
+        let view = diff.downgrade();
+        let state = cx.try_global::<DiffState>()?;
+        (state.views.iter())
+            .any(|compared| compared.view == view && compared.timeline)
+            .then_some(diff)
+    }
+
+    /// The Timeline tab open for the file at `path` in this window, if one
+    /// is.
+    pub(crate) fn open_timeline_diff(&self, path: &Path, cx: &mut App) -> Option<Entity<DiffView>> {
+        let views: Vec<_> = (diff_views(cx).iter())
+            .filter(|compared| compared.timeline && same_file(&compared.path, path))
+            .filter_map(|compared| compared.view.upgrade())
+            .collect();
+        (views.into_iter()).find(|diff| self.diff_tab(diff, cx).is_some())
+    }
+
+    /// Opens a Timeline tab for the file at `path`: `left`, read-only,
+    /// against the file's open buffer, found as `finish_saved_diff` finds
+    /// it, else the file read from disk on the background executor, added
+    /// to the active pane, `setup` given it, and shown if it's still the
+    /// last diff asked for. Never against another diff's git side: a staged
+    /// diff's index isn't the file. A toast says if the file can't be read.
+    pub(crate) fn new_timeline_diff(
+        &mut self,
+        path: PathBuf,
+        left: DiffSide,
+        setup: impl FnOnce(&mut Self, &Entity<DiffView>, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let landing = self.landing(&self.active.clone(), true, cx);
+        if let Some(model) = self.file_model(&path, cx) {
+            return self.place_timeline_diff(path, left, model, landing, setup, window, cx);
+        }
+        let at = path.clone();
+        let read = cx.background_spawn(async move { read_file(&at) });
+        cx.spawn_in(window, async move |workbench, cx| {
+            let read = read.await;
+            (workbench.update_in(cx, |workbench, window, cx| {
+                // Opened meanwhile.
+                if let Some(diff) = workbench.open_timeline_diff(&path, cx) {
+                    if workbench.may_show(&landing, cx) {
+                        workbench.show_diff(&diff, window, cx);
+                    }
+                    return;
+                }
+                let model = match (workbench.file_model(&path, cx), read) {
+                    (Some(model), _) => model,
+                    (None, Ok(Some(disk))) => EditorModel::new(disk, Some(path.clone())),
+                    (None, Ok(None)) => {
+                        let path = path.display().to_string();
+                        let missing = tr!("workbench-workbench-compare-missing", path = path);
+                        return toast::show(cx, Toast::info(missing));
+                    }
+                    (None, Err(answer)) => return toast::show(cx, Toast::info(answer)),
+                };
+                workbench.place_timeline_diff(path, left, model, landing, setup, window, cx);
+            }))
+            .ok();
+        })
+        .detach();
+    }
+
+    /// [`Self::new_timeline_diff`]'s tab, `model` its working side.
+    #[allow(clippy::too_many_arguments)]
+    fn place_timeline_diff(
+        &mut self,
+        path: PathBuf,
+        left: DiffSide,
+        model: EditorModel,
+        landing: Landing,
+        setup: impl FnOnce(&mut Self, &Entity<DiffView>, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let right = Ok((working_tree(), model));
+        let diff = self.new_diff((path, None, false), left.read_only(), right, cx);
+        if let Some(compared) = compared(&diff.downgrade(), cx) {
+            compared.timeline = true;
+        }
+        self.place_diff(&diff, &landing.pane, cx);
+        setup(self, &diff, cx);
+        if self.may_show(&landing, cx) {
+            self.show_diff(&diff, window, cx);
+        }
+    }
+
+    /// Shows the Timeline tab `diff`, as another diff asked for again is.
+    pub(crate) fn show_timeline_diff(
+        &mut self,
+        diff: &Entity<DiffView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_diff(diff, window, cx);
     }
 
     /// Opens `ask`'s tab: `saved`, read-only and titled its label, against

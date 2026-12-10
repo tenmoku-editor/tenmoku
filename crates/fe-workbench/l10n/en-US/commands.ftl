@@ -380,6 +380,8 @@ command-text_input-submit = Submit
 
 command-theme-select = Change Color Theme…
 
+command-timeline-show = File: Show Timeline
+
 command-toast-dismiss = Dismiss Notification
 command-toast-dismiss_all = Dismiss Notifications
 command-toast-focus = Toast: Focus

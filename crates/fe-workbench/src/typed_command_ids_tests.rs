@@ -488,6 +488,7 @@ const MOVED: &[(&str, &str, &str)] = &[
         "Compare Active File with Saved",
         "editor",
     ),
+    ("timeline.show", "File: Show Timeline", "editor"),
     ("git.next_change", "Go to Next Change", "workbench"),
     ("git.previous_change", "Go to Previous Change", "workbench"),
     ("git.next_conflict", "Git: Next Conflict", "workbench"),

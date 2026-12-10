@@ -467,6 +467,7 @@ const LISTED_IN_THE_EDITOR: &[&str] = &[
     "editor.delete",
     "editor.cursor_redo",
     "diff.compare_saved",
+    "timeline.show",
     "editor.cursor_undo",
     "editor.delete_duplicate_lines",
     "editor.delete_rows",

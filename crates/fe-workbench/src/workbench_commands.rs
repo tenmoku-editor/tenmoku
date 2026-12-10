@@ -64,6 +64,13 @@ mod file_timeline;
 #[path = "file_timeline_tests.rs"]
 mod file_timeline_tests;
 
+#[path = "file_timeline_view.rs"]
+mod file_timeline_view;
+
+#[cfg(test)]
+#[path = "file_timeline_view_tests.rs"]
+mod file_timeline_view_tests;
+
 #[path = "provenance_column.rs"]
 pub(crate) mod provenance_column;
 
@@ -366,6 +373,13 @@ impl Workbench {
     fn history_show_local(&mut self, cx: &mut Cx<Self>) {
         self.ran(cx);
         self.show_local_history(cx.window, cx.cx);
+    }
+
+    /// File: Show Timeline
+    #[command(id = "timeline.show", context = "editor")]
+    fn timeline_show(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.show_timeline(cx.window, cx.cx);
     }
 
     /// Toggle Edit Provenance
