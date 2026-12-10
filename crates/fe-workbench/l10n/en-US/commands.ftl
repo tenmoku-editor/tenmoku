@@ -380,6 +380,7 @@ command-text_input-submit = Submit
 
 command-theme-select = Change Color Theme…
 
+command-timeline-restore = File: Restore Timeline Version
 command-timeline-show = File: Show Timeline
 
 command-toast-dismiss = Dismiss Notification

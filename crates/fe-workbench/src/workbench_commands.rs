@@ -71,6 +71,10 @@ mod file_timeline_view;
 #[path = "file_timeline_view_tests.rs"]
 mod file_timeline_view_tests;
 
+#[cfg(test)]
+#[path = "file_timeline_restore_tests.rs"]
+mod file_timeline_restore_tests;
+
 #[path = "provenance_column.rs"]
 pub(crate) mod provenance_column;
 
@@ -394,6 +398,13 @@ impl Workbench {
     fn history_restore_local(&mut self, cx: &mut Cx<Self>) {
         self.ran(cx);
         self.restore_local_history(cx.window, cx.cx);
+    }
+
+    /// File: Restore Timeline Version
+    #[command(id = "timeline.restore", context = "DiffView")]
+    fn timeline_restore(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.restore_timeline(cx.window, cx.cx);
     }
 
     /// Go to Next Change

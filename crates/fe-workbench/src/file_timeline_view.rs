@@ -12,6 +12,9 @@
 //! read. The text lands as one edit of the span that changed, so the diff
 //! view re-diffs as on any edit. The list is a snapshot of when the tab
 //! opened; running `timeline.show` again reads it again.
+//!
+//! Restore This Version, the strip's button and `timeline.restore`, makes
+//! the buffer the chosen point's text, as local history's restore does.
 
 use std::{
     path::{Path, PathBuf},
@@ -19,15 +22,16 @@ use std::{
 };
 
 use fe_buffer::{Buffer, Origin, Version};
+use fe_command::Invocation;
 use fe_editor::{EditorModel, text_diff::Side};
-use fe_gpui::{DiffSide, DiffView};
-use fe_ui::{ActiveTheme as _, Icon, Scrubber, ScrubberMark, ScrubberStyle, UI_SMALL};
+use fe_gpui::{DiffSide, DiffView, commands::RunCommand};
+use fe_ui::{ActiveTheme as _, Button, Icon, Scrubber, ScrubberMark, ScrubberStyle, UI_SMALL};
 use gpui::{
-    AppContext as _, Context, Entity, FocusHandle, FontWeight, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
-use kiln_l10n::tr;
+use kiln_l10n::{text, tr, verbatim};
 
 use super::Workbench;
 use super::file_timeline::{Point, Source, TextOf, Timeline, day, label};
@@ -46,6 +50,9 @@ const FOLLOW: Duration = Duration::from_millis(250);
 
 /// A mark's tallest tick: a commit's. The scrubber cuts it to fit.
 const FULL: f32 = 18.;
+
+/// The command the strip's button runs.
+const RESTORE: &str = "timeline.restore";
 
 /// The strip's mark styles, by [`style_of`]'s index.
 const COMMIT: usize = 0;
@@ -83,6 +90,9 @@ pub(crate) struct TimelineStrip {
     reading: bool,
     /// How many texts have landed on the left side.
     landed: usize,
+    /// Whether the left side has the selected point's text: not while its
+    /// read is in flight, nor after it failed.
+    current: bool,
     /// While Now is selected and shown, the buffer's version the left side
     /// has: an edit since is copied across.
     now_shown: Option<Version>,
@@ -114,6 +124,7 @@ impl TimelineStrip {
             generation: 0,
             reading: false,
             landed: 0,
+            current: false,
             now_shown: None,
             _load: Task::ready(()),
             _read: Task::ready(()),
@@ -166,6 +177,7 @@ impl TimelineStrip {
         let title = mark.label.clone();
         self.selected = ix;
         self.generation += 1;
+        self.current = false;
         self.now_shown = None;
         self._follow = Task::ready(());
         self.set_title(title, cx);
@@ -240,10 +252,20 @@ impl TimelineStrip {
             return self.read(cx);
         }
         match text {
-            TextOf::Ready(text) => self.set_left(&text, cx),
+            TextOf::Ready(text) => {
+                self.set_left(&text, cx);
+                self.current = true;
+            }
             // The text shown stays.
             TextOf::Failed(message) => self.set_title(message.into(), cx),
         }
+        cx.notify();
+    }
+
+    /// Whether the left side shows an earlier point's text, which can be
+    /// restored: not Now's.
+    fn restorable(&self) -> bool {
+        self.current && self.selected < self.points.len()
     }
 
     fn set_title(&self, title: SharedString, cx: &mut Context<Self>) {
@@ -350,13 +372,31 @@ impl Render for TimelineStrip {
         )
         .track_focus(&self.focus)
         .on_change(cx.listener(|strip, ix: &usize, _, cx| strip.select(*ix, cx)));
+        let restore = Button::new(
+            verbatim!("timeline-restore"),
+            text!("workbench-navigation-timeline-restore"),
+        )
+        .small()
+        .disabled(!self.restorable())
+        .debug_selector(|| "timeline-restore".into())
+        .on_click(|_, window, cx| {
+            let invocation = Invocation::of(RESTORE).expect("a valid command ID");
+            window.dispatch_action(Box::new(RunCommand(invocation)), cx);
+        });
         div()
             .flex()
             .flex_col()
             .w_full()
             .px_2()
             .pt_1()
-            .child(scrubber)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(scrubber))
+                    .child(div().flex_none().child(restore)),
+            )
             .when_some(self.empty_line(), |strip, line| {
                 strip.child(
                     div()
@@ -414,6 +454,20 @@ impl Workbench {
             workbench.load_timeline(diff, &at, cx);
         };
         self.new_timeline_diff(path, left, setup, window, cx);
+    }
+
+    /// Restores the point selected on the active Timeline tab, as
+    /// [`Workbench::restore_version`] does. A toast says if there is no
+    /// earlier point shown to restore.
+    pub(super) fn restore_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let diff = self
+            .active_timeline_diff(cx)
+            .filter(|diff| strip_of(diff, cx).is_some_and(|strip| strip.read(cx).restorable()));
+        let Some(diff) = diff else {
+            let message = tr!("workbench-navigation-timeline-restore-choose");
+            return toast::show(cx, Toast::info(message));
+        };
+        self.restore_version(diff, window, cx);
     }
 
     /// Reads the points of `path` for `diff`'s strip.

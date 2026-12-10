@@ -237,6 +237,9 @@ workbench-navigation-timeline-now = Now
 workbench-navigation-timeline-strip = File timeline
 workbench-navigation-timeline-empty = No earlier versions of this file: saves, edits and commits will appear here.
 workbench-navigation-timeline-no-file = E32: No file name
+# The strip's button, which makes the file the point's text.
+workbench-navigation-timeline-restore = Restore This Version
+workbench-navigation-timeline-restore-choose = Choose an earlier version on the timeline first.
 
 ## The ignore assist's hover over a pattern.
 ##

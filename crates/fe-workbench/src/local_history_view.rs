@@ -23,7 +23,7 @@ use fe_buffer::{
     Buffer, Origin,
     local_history::{Entry, Reason},
 };
-use fe_gpui::{EditorView, pane_item::file_name};
+use fe_gpui::{DiffView, EditorView, pane_item::file_name};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, FocusHandle, Focusable as _,
     IntoElement as _, ParentElement as _, SharedString, WeakEntity, Window, div,
@@ -392,15 +392,27 @@ impl Workbench {
         .detach();
     }
 
-    /// Turns the buffer of the active entry's diff into the entry's text, as
-    /// one undoable user edit, and focuses its editor. The buffer stays
-    /// unsaved. If it changes while the rows are diffed, nothing is restored
-    /// and a toast says so.
+    /// Restores the active entry's diff's version, as
+    /// [`Workbench::restore_version`] does.
     pub(super) fn restore_local_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(diff) = self.active_history_diff(cx) else {
             let message = tr!("workbench-navigation-local-history-not-a-version");
             return toast::show(cx, Toast::info(message.to_string()));
         };
+        self.restore_version(diff, window, cx);
+    }
+
+    /// Turns the buffer on `diff`'s right into the text on its left, as one
+    /// undoable user edit of only the rows that differ, and focuses its
+    /// editor if `diff` is still the active tab. The buffer stays unsaved.
+    /// If it changes while the rows are diffed, nothing is restored and a
+    /// toast says so.
+    pub(super) fn restore_version(
+        &mut self,
+        diff: Entity<DiffView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (left, right) = {
             let view = diff.read(cx);
             (view.left().clone(), view.right().clone())
@@ -441,7 +453,9 @@ impl Workbench {
                         drop(buffer);
                         cx.notify();
                     });
-                    if workbench.active_history_diff(cx).as_ref() == Some(&diff) {
+                    let active = (workbench.active_history_diff(cx))
+                        .or_else(|| workbench.active_timeline_diff(cx));
+                    if active.as_ref() == Some(&diff) {
                         window.focus(&right.focus_handle(cx), cx);
                     }
                 })

@@ -849,6 +849,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 
 | ID | Title | macOS | Linux and Windows |
 |---|---|---|---|
+| `timeline.restore` | File: Restore Timeline Version | — | — |
 | `timeline.show` | File: Show Timeline | — | — |
 
 ## `toast`
