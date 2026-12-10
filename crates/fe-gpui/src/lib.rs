@@ -50,7 +50,7 @@ pub use completion_menu::{CompletionFuture, CompletionProvider, ResolveFuture};
 pub use diff_view::{DiffSide, DiffView};
 pub use element::{
     BreakpointGlyph, ChevronKind, DrawnAnnotations, DrawnBreakpoint, DrawnChevron, DrawnGutter,
-    DrawnPill, DrawnProposalHeader, DrawnText,
+    DrawnPeerCursors, DrawnPeerFlag, DrawnPill, DrawnProposalHeader, DrawnText,
 };
 pub use element::{Faces, SpanStyle, text_runs};
 pub use fe_config::{
@@ -112,6 +112,7 @@ pub use view::{
     EditorMenuItem, EditorMenuProvider, EditorMenuRequest, EditorMenuTicket,
     set_editor_menu_provider,
 };
+pub use view::{FLAG_SHOWS, PeerCursor};
 pub use view::{HostBlock, HostBlockKind, ReservedBlock};
 pub use view::{ProposalBadge, ProposalEvent};
 pub use vim::{

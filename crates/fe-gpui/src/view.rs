@@ -350,6 +350,8 @@ pub struct EditorView {
     pub(crate) inlay_hints_bounds: Vec<(usize, Bounds<Pixels>)>,
     /// The host's colour swatches ([`crate::color_swatches`]).
     pub(crate) color_swatches: crate::color_swatches::Swatches,
+    /// Other people's cursors ([`peer_cursors`]).
+    pub(crate) peer_cursors: peer_cursors::PeerCursors,
     /// The suggestion losing focus dropped, with the buffer's version then,
     /// for a palette pick that accepts it if the buffer hasn't changed since
     /// ([`ghost_text`]).
@@ -741,6 +743,7 @@ impl EditorView {
             inlay_hint_host: None,
             inlay_hints_bounds: Vec::new(),
             color_swatches: Default::default(),
+            peer_cursors: Default::default(),
             blurred_ghost_text: None,
             ghost_text_subscriptions: Vec::new(),
             reported_top: 0.,
@@ -2453,6 +2456,7 @@ mod host;
 mod ime;
 mod lens_targets;
 mod minimap;
+pub(crate) mod peer_cursors;
 mod proposal;
 mod proposal_commands;
 
@@ -2610,6 +2614,7 @@ pub use host::{
     EditorInputEvent, EditorViewEvent, HostBlock, HostBlockKind, PasteMode, ReservedBlock,
 };
 pub use minimap::minimap_options;
+pub use peer_cursors::{FLAG_SHOWS, PeerCursor};
 pub(crate) use proposal::ProposalButton;
 pub use proposal::{ProposalBadge, ProposalEvent};
 pub(crate) use proposal_commands::{ProposalCommands, registry as proposal_registry};

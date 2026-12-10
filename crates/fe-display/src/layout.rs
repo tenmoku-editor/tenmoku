@@ -756,6 +756,151 @@ impl<L: MeasuredLine> Frame<L> {
 
 const CURSOR_WIDTH: f32 = 2.;
 
+/// What a frame draws for a set of selections: a rect behind each visual
+/// piece of selected text, and a caret-wide bar at each head on a row in
+/// the frame (none in a fold). See [`Frame::selection_rects`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SelectionRects {
+    pub selections: Vec<Rect>,
+    pub cursors: Vec<Rect>,
+    /// The display and buffer rows of each empty selection's caret.
+    caret_rows: Vec<(u32, u32)>,
+}
+
+impl<L: MeasuredLine> Frame<L> {
+    /// The rects this frame draws for `selections` as it draws its own
+    /// ([`Frame::selections`] and [`Frame::cursors`]), following wrap,
+    /// folds, inlays, bidi and blocks as they do: for selections other
+    /// than the ones it was laid out with, such as other people's. `em` is
+    /// the font's em advance it was laid out with.
+    pub fn selection_rects(
+        &self,
+        selections: &[ResolvedSelection],
+        em: f32,
+        long_rows: &mut LongRows,
+        widths: &mut dyn CharWidth,
+    ) -> SelectionRects {
+        let placing = RectPlacing {
+            text_left: self.text_left,
+            scroll_x: f64::from(self.scroll.x),
+            width: self.width,
+            em,
+            line_height: self.line_height,
+        };
+        let row_top = |row: u32| self.row_top(row);
+        selection_pass(&self.rows, selections, placing, row_top, long_rows, widths)
+    }
+}
+
+/// Where a frame's rows are drawn, which [`selection_pass`] places rects
+/// by.
+#[derive(Copy, Clone)]
+struct RectPlacing {
+    text_left: f32,
+    scroll_x: f64,
+    width: f32,
+    em: f32,
+    line_height: f32,
+}
+
+/// The selection and caret rects of `selections` over `rows`: the one pass
+/// a frame's own selections and any others go through.
+fn selection_pass<L: MeasuredLine>(
+    rows: &[RowLayout<L>],
+    selections: &[ResolvedSelection],
+    placing: RectPlacing,
+    row_top: impl Fn(u32) -> f32,
+    long_rows: &mut LongRows,
+    widths: &mut dyn CharWidth,
+) -> SelectionRects {
+    let RectPlacing {
+        text_left,
+        scroll_x,
+        width,
+        em,
+        line_height,
+    } = placing;
+    let containing = |offset: usize| rows.iter().find(|row| row.contains(offset));
+    let screen_x = |x: f64| text_left + (x - scroll_x) as f32;
+    let x_at = |row: &RowLayout<L>,
+                offset: usize,
+                long_rows: &mut LongRows,
+                widths: &mut dyn CharWidth| {
+        screen_x(row.x_for_offset(offset, long_rows, widths))
+    };
+
+    let mut selection_rects = Vec::new();
+    let mut cursors = Vec::new();
+    let mut caret_rows = Vec::new();
+    for selection in selections {
+        let head = selection.head();
+        let head_row = containing(head);
+        if let Some(row) = head_row {
+            cursors.push(Rect {
+                x: x_at(row, head, long_rows, widths),
+                y: row_top(row.row),
+                width: CURSOR_WIDTH,
+                height: line_height,
+            });
+        }
+        if selection.range.is_empty() {
+            if let Some(row) = head_row {
+                caret_rows.push((row.row, row.buffer_row));
+            }
+            continue;
+        }
+        for row in rows {
+            let from = selection.range.start.max(row.start);
+            let to = selection.range.end.min(row.end);
+            // Show that the line break (and any rows folded after it) is
+            // selected too.
+            let line_break = row.last && selection.range.end > row.end;
+            if from > to || from == to && !line_break {
+                continue;
+            }
+            // One rect per visual piece: in right-to-left text a range
+            // crossing a change of direction is drawn in several.
+            let mut pieces: Vec<(f32, f32)> = if from < to {
+                (row.x_ranges(from..to, long_rows, widths).into_iter())
+                    .map(|piece| (screen_x(piece.start), screen_x(piece.end)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if line_break {
+                // Once, right of the row's text.
+                let right = screen_x(row.text_right_x(long_rows, widths));
+                pieces.push((right, right + em * 0.6));
+            }
+            pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut merged: Vec<(f32, f32)> = Vec::with_capacity(pieces.len());
+            for (left, right) in pieces {
+                match merged.last_mut() {
+                    Some(last) if left <= last.1 => last.1 = last.1.max(right),
+                    _ => merged.push((left, right)),
+                }
+            }
+            // Far along a long row, a selection reaches far off screen,
+            // further than an `f32` places its visible edge exactly.
+            // With no text area, both edges are at its left.
+            let clamp = |x: f32| x.clamp(text_left - em, (width + em).max(text_left - em));
+            for (left, right) in merged {
+                selection_rects.push(Rect::from_corners(
+                    clamp(left),
+                    row_top(row.row),
+                    clamp(right),
+                    row_top(row.row) + line_height,
+                ));
+            }
+        }
+    }
+    SelectionRects {
+        selections: selection_rects,
+        cursors,
+        caret_rows,
+    }
+}
+
 /// The gutter's width, which fits the line numbers of `buffer_rows` rows.
 /// Left to right: 2 em for the diagnostics' marks, the digits, the
 /// [`LINE_NUMBER_GAP_EMS`] gap, the fold column and the change lane: the
@@ -1752,7 +1897,6 @@ fn lay_out_frame<M: TextMeasure>(
             (Err(_), None) => unreachable!("long rows are shaped"),
         })
         .collect();
-    let containing = |offset: usize| rows.iter().find(|row| row.contains(offset));
     let screen_x = |x: f64| text_left + (x - scroll_x) as f32;
     let x_at = |row: &RowLayout<M::Line>,
                 offset: usize,
@@ -1761,74 +1905,27 @@ fn lay_out_frame<M: TextMeasure>(
         screen_x(row.x_for_offset(offset, long_rows, widths))
     };
 
-    let mut selection_rects = Vec::new();
-    let mut cursors = Vec::new();
+    let SelectionRects {
+        selections: selection_rects,
+        cursors,
+        caret_rows,
+    } = selection_pass(
+        &rows,
+        selections,
+        RectPlacing {
+            text_left,
+            scroll_x,
+            width,
+            em,
+            line_height,
+        },
+        row_top,
+        long_rows,
+        widths,
+    );
     // Display rows with a caret, and their buffer rows.
-    let mut active_rows = Vec::new();
-    let mut active_buffer_rows = Vec::new();
-    for selection in selections {
-        let head = selection.head();
-        let head_row = containing(head);
-        if let Some(row) = head_row {
-            cursors.push(Rect {
-                x: x_at(row, head, long_rows, widths),
-                y: row_top(row.row),
-                width: CURSOR_WIDTH,
-                height: line_height,
-            });
-        }
-        if selection.range.is_empty() {
-            if let Some(row) = head_row {
-                active_rows.push(row.row);
-                active_buffer_rows.push(row.buffer_row);
-            }
-            continue;
-        }
-        for row in &rows {
-            let from = selection.range.start.max(row.start);
-            let to = selection.range.end.min(row.end);
-            // Show that the line break (and any rows folded after it) is
-            // selected too.
-            let line_break = row.last && selection.range.end > row.end;
-            if from > to || from == to && !line_break {
-                continue;
-            }
-            // One rect per visual piece: in right-to-left text a range
-            // crossing a change of direction is drawn in several.
-            let mut pieces: Vec<(f32, f32)> = if from < to {
-                (row.x_ranges(from..to, long_rows, widths).into_iter())
-                    .map(|piece| (screen_x(piece.start), screen_x(piece.end)))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if line_break {
-                // Once, right of the row's text.
-                let right = screen_x(row.text_right_x(long_rows, widths));
-                pieces.push((right, right + em * 0.6));
-            }
-            pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut merged: Vec<(f32, f32)> = Vec::with_capacity(pieces.len());
-            for (left, right) in pieces {
-                match merged.last_mut() {
-                    Some(last) if left <= last.1 => last.1 = last.1.max(right),
-                    _ => merged.push((left, right)),
-                }
-            }
-            // Far along a long row, a selection reaches far off screen,
-            // further than an `f32` places its visible edge exactly.
-            // With no text area, both edges are at its left.
-            let clamp = |x: f32| x.clamp(text_left - em, (width + em).max(text_left - em));
-            for (left, right) in merged {
-                selection_rects.push(Rect::from_corners(
-                    clamp(left),
-                    row_top(row.row),
-                    clamp(right),
-                    row_top(row.row) + line_height,
-                ));
-            }
-        }
-    }
+    let (mut active_rows, mut active_buffer_rows): (Vec<u32>, Vec<u32>) =
+        caret_rows.into_iter().unzip();
     active_rows.sort_unstable();
     active_rows.dedup();
     active_buffer_rows.sort_unstable();

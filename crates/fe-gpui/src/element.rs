@@ -59,8 +59,10 @@ mod ghost_text;
 mod host_blocks;
 mod indent_guides;
 pub(crate) mod minimap;
+mod peer_cursors;
 #[cfg(test)]
 pub(crate) use host_blocks::PaintedBlock;
+pub use peer_cursors::{DrawnPeerCursors, DrawnPeerFlag};
 mod proposal;
 pub use proposal::DrawnProposalHeader;
 mod quick_scope;
@@ -208,6 +210,8 @@ pub(crate) struct FrameLayout {
     inlay_hints: Vec<crate::inlay_hints::Shown>,
     /// The colour swatches the frame laid out.
     color_swatches: Vec<crate::color_swatches::Shown>,
+    /// Other people's cursors ([`peer_cursors`]).
+    peer_cursors: peer_cursors::Placed,
     /// The minimap beside the text, if it shows ([`minimap`]).
     pub(crate) minimap: Option<minimap::Placed>,
     /// Sticky scroll's band of pinned headers, if it pins any
@@ -1704,6 +1708,7 @@ impl Element for EditorElement {
             view.sync_substitute_preview();
             view.sync_inlay_hints();
             view.sync_color_swatches();
+            view.sync_peer_cursors();
             // Caught up with edits made through another view of the buffer:
             // count them.
             view.sync_find(cx);
@@ -2337,6 +2342,7 @@ impl Element for EditorElement {
             ghost,
             inlay_hints,
             color_swatches,
+            peer_cursors: Default::default(),
             minimap: None,
             sticky_scroll: None,
             prepaint_started: started,
@@ -2406,6 +2412,11 @@ impl Element for EditorElement {
             &mut styled,
             em,
         );
+        let fades = self
+            .view
+            .update(cx, |view, cx| peer_cursors::fades(view, window, cx));
+        layout.peer_cursors =
+            peer_cursors::layout(&mut layout, self.view.read(cx), &fades, em, window, cx);
         // Once every highlight query of the frame, the minimap's and the
         // band's too, has run: what they lacked loads, or another frame retries them.
         self.view
@@ -2823,6 +2834,8 @@ impl Element for EditorElement {
                         window.paint_quad(fill(found, others).corner_radii(MATCH_RADIUS));
                         drawn.matches.push((found, others));
                     }
+                    // Other people's, under the view's own.
+                    peer_cursors::paint_selections(&layout.peer_cursors, &layout, window);
                     for &selection in &selections {
                         let selection = layout.bounds(selection);
                         window.paint_quad(fill(selection, theme.selection));
@@ -2932,6 +2945,9 @@ impl Element for EditorElement {
                     if let Some(underline) = composition_underline {
                         window.paint_quad(fill(underline, theme.foreground));
                     }
+                    // Other people's carets and flags, under the view's own
+                    // caret.
+                    peer_cursors::paint_carets(&layout.peer_cursors, &layout, window, cx);
                     if let Some((backdrop, labels)) = &jump {
                         paint_jump(*backdrop, labels, &theme, window, cx);
                     }
@@ -3122,6 +3138,8 @@ impl Element for EditorElement {
             });
         }
         add_hover_editor(&view, window, cx);
+        let peer_hovered = self.view.read(cx).peer_cursors.hovered.is_some();
+        peer_cursors::listen(&view, &layout.peer_cursors, peer_hovered, window, cx);
         minimap::listen(&view, &layout, window, cx);
         sticky_scroll::listen(&view, &layout, window);
         // Once this frame is the rendered one, check the column against the
@@ -4331,12 +4349,16 @@ fn breakpoint_glyphs(
         let mark = &marks[at];
         let top = frame.row_top(row.row);
         // What the lane is painted with on this row: the editor, the
-        // cursor line over it, and the hover tile over that.
+        // cursor line over it, a proposal's band of old rows across the
+        // gutter over that ([`proposal::paint_bands`], in the theme's
+        // `diff_removed_row`), and the hover tile over those.
         let mut ground = theme.background;
-        let cursor_line =
-            (frame.active_lines.iter()).any(|line| line.y <= top && top < line.y + line.height);
-        if cursor_line && view.paints_cursor_line() {
+        let on_row = |band: &Rect| band.y <= top && top < band.y + band.height;
+        if frame.active_lines.iter().any(on_row) && view.paints_cursor_line() {
             ground = ground.blend(theme.active_line);
+        }
+        if layout.proposals.removed.iter().any(on_row) {
+            ground = ground.blend(theme.diff_removed_row);
         }
         if tile_row == Some(row.buffer_row) {
             ground = ground.blend(theme.fold_hover);
@@ -6218,5 +6240,68 @@ mod current_match_limit_tests {
         cx.simulate_keystrokes("w");
         draw_frame(cx);
         assert_eq!(searches(), 1);
+    }
+}
+
+/// T1894 F1: the frame arrow's cut over a breakpoint is the ground the lane
+/// is painted with, a proposal's band of old rows across the gutter too.
+#[cfg(test)]
+mod arrow_cut_tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use fe_buffer::{Buffer, Origin, ProposedChange};
+    use fe_editor::EditorModel;
+    use fe_test_support::draw;
+    use gpui::{Focusable as _, TestAppContext};
+
+    use crate::{
+        BreakpointGlyph, BreakpointMark, BreakpointState, EditorTheme, EditorView, FrameArrow, init,
+    };
+
+    #[gpui::test]
+    fn the_cut_over_a_proposals_band_is_the_band_over_the_ground(cx: &mut TestAppContext) {
+        const TEXT: &str = "r0\nr1\nr2\nr3\n";
+        cx.update(init);
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let model = EditorModel::new(Buffer::new(TEXT), None);
+            EditorView::new(model, EditorTheme::default_dark(cx), cx)
+        });
+        cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+        // Row 2 deleted by a proposal, the caret on row 0; a breakpoint and
+        // the arrow on rows 1 and 2.
+        view.update(cx, |view, cx| {
+            let ai = Origin::Ai {
+                agent: "agent".into(),
+                session: "session".into(),
+            };
+            let snapshot = view.model().snapshot();
+            let proposed = "r0\nr1\nr3\n";
+            let proposal = ProposedChange::from_text(snapshot, 0..TEXT.len(), proposed, ai);
+            view.set_proposals(vec![Rc::new(RefCell::new(proposal))], cx);
+            let marks = [1, 2].map(|row| BreakpointMark {
+                row,
+                breakpoint: Some(BreakpointState::Enabled),
+                frame: Some(FrameArrow::Current),
+                target: None,
+            });
+            let version = view.model().snapshot().version();
+            view.set_breakpoints(version, marks.to_vec(), cx);
+        });
+        draw(cx);
+        let (cuts, theme) = view.read_with(cx, |view, _| {
+            let drawn = view.drawn_gutter().expect("drawn");
+            let cuts: Vec<_> = (drawn.breakpoints.iter())
+                .filter(|drawn| drawn.glyph == BreakpointGlyph::CurrentArrow)
+                .map(|drawn| (drawn.row, drawn.cut))
+                .collect();
+            (cuts, view.theme().clone())
+        });
+        let banded = theme.background.blend(theme.diff_removed_row);
+        assert_ne!(banded, theme.background);
+        assert_eq!(
+            cuts,
+            [(1, Some(theme.background)), (2, Some(banded))],
+            "assertion: the cut on the banded row is the band over the ground"
+        );
     }
 }
