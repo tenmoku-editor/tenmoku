@@ -7,13 +7,17 @@
 //! once: the server there is another build, say a stale install. A second
 //! refusal is an error. A `remote.dev_server` is never reinstalled, as its
 //! folder is named for its contents: reinstalling uploads the same binary.
+//!
+//! A reconnect ([`Connector::connect_resuming`]) is the same connect, bootstrap
+//! and reinstall included, with `Hello.resume` naming the session to re-attach
+//! to (D § 7).
 
 use crate::bootstrap::{self, Asset, Line, Probe};
 use crate::source::{DevServer, Payload, ServerSource};
 use crate::transport::{Cut, Link, RemoteTransport};
 use fe_git::askpass::Withdrawn;
 use fe_git::{Askpass, AskpassRequest};
-use fe_remote_proto::{Config, HandshakeError, Location, Mux, OPEN_REQUESTS, Welcome};
+use fe_remote_proto::{Config, HandshakeError, Location, Mux, OPEN_REQUESTS, Resume, Welcome};
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
@@ -277,6 +281,7 @@ pub struct Connector {
 pub struct Connection {
     mux: Mux,
     welcome: Welcome,
+    resumed: bool,
     log: Log,
     /// The transport's, such as ssh's askpass session: after the mux, so
     /// it outlives the link. In a mutex only so a connection can be shared
@@ -291,6 +296,7 @@ impl Connection {
         Connection {
             mux,
             welcome,
+            resumed: false,
             log: Log::default(),
             _keep: Mutex::new(None),
         }
@@ -302,6 +308,14 @@ impl Connection {
 
     pub fn welcome(&self) -> &Welcome {
         &self.welcome
+    }
+
+    /// Whether the server re-attached to the session the connect asked to
+    /// resume. False for a connect that asked for none, and when the server
+    /// had no such session waiting and made a fresh one, whose streams and
+    /// watches know nothing of the old one's.
+    pub fn resumed(&self) -> bool {
+        self.resumed
     }
 
     /// The connection log: ssh's stderr, which keeps coming, and the
@@ -472,6 +486,22 @@ impl Connector {
         log: Log,
         on_state: impl Fn(&State) + Send + Sync + 'static,
     ) -> Result<Connection, Failed> {
+        self.connect_resuming(None, cancel, log, on_state)
+    }
+
+    /// [`Connector::connect_logged`], asking the server to resume a session:
+    /// `resume` is its token (the last connection's
+    /// [`Welcome::session`](Welcome)) and each stream channel's offset
+    /// ([`fe_remote_proto::ResumeHandle::offset`]), sent as `Hello.resume`.
+    /// [`Connection::resumed`] says whether it did. A server that is missing
+    /// or another build is reinstalled first, as on any connect.
+    pub fn connect_resuming(
+        &self,
+        resume: Option<Resume>,
+        cancel: &Cancel,
+        log: Log,
+        on_state: impl Fn(&State) + Send + Sync + 'static,
+    ) -> Result<Connection, Failed> {
         let on_state: States = Arc::new(on_state);
         let declined = Arc::new(AtomicBool::new(false));
         let askpass = {
@@ -506,6 +536,7 @@ impl Connector {
         });
         let connect = Connect {
             connector: self,
+            resume,
             log,
             on_state,
             askpass,
@@ -568,6 +599,8 @@ const CANCELLED: &str = "cancelled";
 /// One connect's state.
 struct Connect<'a> {
     connector: &'a Connector,
+    /// `Hello.resume`, for every handshake of this connect.
+    resume: Option<Resume>,
     log: Log,
     on_state: States,
     askpass: Askpass,
@@ -827,14 +860,23 @@ impl Connect<'_> {
 
         self.state(State::Starting);
         let (link, keep) = link.into_proto();
-        match Mux::client(link, client_config(&c.mux), c.location.clone(), None) {
+        let resume = self.resume.clone();
+        match Mux::client(link, client_config(&c.mux), c.location.clone(), resume) {
             Ok((mux, welcome)) => {
+                let resumed = (self.resume.as_ref()).is_some_and(|r| r.session == welcome.session);
                 self.log
                     .boot(format!("connected to build {}", welcome.build));
+                if self.resume.is_some() {
+                    self.log.boot(match resumed {
+                        true => "resumed the session",
+                        false => "the session was gone: started a fresh one",
+                    });
+                }
                 self.state(State::Connected);
                 Ok(Ok(Connection {
                     mux,
                     welcome,
+                    resumed,
                     log: self.log.clone(),
                     _keep: Mutex::new(keep),
                 }))

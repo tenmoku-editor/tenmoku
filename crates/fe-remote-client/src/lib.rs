@@ -21,13 +21,15 @@
 //! `FsHost`, `WatchHost` and `SearchHost` (D § 5), over a [`Conn`]: the
 //! connection now, which whoever reconnects the window replaces. A read
 //! whose link drops runs once more on the next connection, and a write
-//! fails with [`LinkError::Lost`] (D § 7). Its [`Forwards`] forward ports
+//! fails with [`LinkError::Lost`] (D § 7). A reconnect waits out a
+//! [`Backoff`] and connects again with [`Connector::connect_resuming`]. Its [`Forwards`] forward ports
 //! through the protocol to `127.0.0.1` here (D § 8). An [`OpenRequest`] is
 //! a remote terminal's `tenmoku file.rs` (D § 6).
 
 pub mod bootstrap;
 mod connect;
 mod fetch;
+mod reconnect;
 #[cfg(unix)]
 mod remote;
 mod source;
@@ -51,6 +53,7 @@ pub use fetch::{
     CACHE_DIR, Download, DownloadError, FetchError, Fetching, GRANTED_HOSTS, PUBLIC_KEY, RELEASES,
     VerifyError,
 };
+pub use reconnect::Backoff;
 #[cfg(unix)]
 pub use remote::{
     BadPortSpec, Conn, Forward, ForwardSource, Forwards, LinkError, OpenFile, OpenRequest,

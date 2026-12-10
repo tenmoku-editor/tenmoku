@@ -3,7 +3,7 @@
 //! (D § 7, "On resume").
 
 use crate::Connection;
-use fe_remote_proto::{Lost, Mux};
+use fe_remote_proto::{Lost, Mux, SessionToken};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -36,6 +36,11 @@ struct Current {
     /// Counts the connections put in, so a call knows whether the one it
     /// lost has been replaced.
     generation: u64,
+    /// The last connection's session, kept past a disconnect.
+    session: SessionToken,
+    /// Counts the connections put in with a session other than the one
+    /// before's.
+    sessions: u64,
     /// No next connection is coming.
     disconnected: bool,
     /// Counts the disconnects, so a watcher told late still sees one that
@@ -50,6 +55,9 @@ pub(crate) struct Epoch {
     pub(crate) generation: u64,
     pub(crate) disconnects: u64,
     pub(crate) disconnected: bool,
+    /// [`Conn::fresh_sessions`], so a watcher told late still sees a fresh
+    /// session that a resume has followed.
+    pub(crate) sessions: u64,
 }
 
 /// Why a remote call failed for the link rather than for the host: the
@@ -130,8 +138,11 @@ impl Attempt {
 
 impl Conn {
     pub fn new(connection: Connection) -> Conn {
+        let session = connection.welcome().session;
         Conn(Arc::new(Slot {
             state: Mutex::new(Current {
+                session,
+                sessions: 0,
                 connection: Some(Arc::new(connection)),
                 generation: 0,
                 disconnected: false,
@@ -152,15 +163,32 @@ impl Conn {
     }
 
     /// The link is back: `connection` replaces the one that was lost, and
-    /// the reads waiting for it run again on it.
-    pub fn reconnected(&self, connection: Connection) {
+    /// the reads waiting for it run again on it. Says whether it resumed
+    /// the session of the connection before it: if not, the session is
+    /// fresh, and what the old one held on the host (ptys, streams,
+    /// watches) is gone.
+    pub fn reconnected(&self, connection: Connection) -> bool {
+        let session = connection.welcome().session;
         let mut st = self.lock();
+        let resumed = st.session == session;
+        if !resumed {
+            st.session = session;
+            st.sessions += 1;
+        }
         st.connection = Some(Arc::new(connection));
         st.generation += 1;
         st.disconnected = false;
         self.0.changed.notify_all();
         drop(st);
         self.tell_watchers();
+        resumed
+    }
+
+    /// How many times [`Conn::reconnected`] has put in a fresh session. A
+    /// stream's owner that notes it when the stream is made knows, while it's
+    /// unchanged, that the session the stream is on is still the one.
+    pub fn fresh_sessions(&self) -> u64 {
+        self.epoch().sessions
     }
 
     /// Hangs up the connection now, if any, even while a watch, a forward
@@ -194,6 +222,7 @@ impl Conn {
             generation: st.generation,
             disconnects: st.disconnects,
             disconnected: st.disconnected,
+            sessions: st.sessions,
         }
     }
 
