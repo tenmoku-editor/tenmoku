@@ -45,3 +45,6 @@ Evidence needs a GH run: commit, then block for the lead to push a ci/* branch a
   with `--test real_sshd` so nothing else in fe-remote-client is relinked, and `df -h /` after
   Test and before the server build. `scripts/ci-sshd.sh` needed no change.
 - Reused the existing free-disk steps and the status-keeping `df` pattern of the kiln step.
+- `kiln/crates/kiln-platform/tests/crash_report.rs` (added to scope after run 48208222891): the
+  expected panic location comes from `file!()`, since kiln on its own has `crates/…`, not
+  `kiln/crates/…`. Passes in the repo and in a prepared stand-alone copy (macOS).
