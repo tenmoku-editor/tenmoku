@@ -1,0 +1,28 @@
+{{/* A page template: HTML between actions. */}}
+{{- define "title" -}}
+<title>{{ .Title }}</title>
+{{- end -}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  {{ template "title" . }}
+</head>
+<body class="{{ .Class | printf "%s" }}">
+  <!-- a comment of HTML -->
+  <h1 id="top">Orders - {{ .User.Name }}</h1>
+  {{ $total := len .Items }}
+  {{ if gt $total 0 }}
+    <ul>
+    {{ range $i, $item := .Items }}
+      <li data-index="{{ $i }}">{{ $item.Name }} &amp; {{ printf "%.2f" $item.Price }}</li>
+    {{ end }}
+    </ul>
+  {{ else }}
+    <p>No <em>items</em> yet.</p>
+  {{ end }}
+  {{ with .Note }}<blockquote>{{ . }}</blockquote>{{ end }}
+  {{ block "footer" . }}
+    <footer><a href="/help">Help</a></footer>
+  {{ end }}
+</body>
+</html>

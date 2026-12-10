@@ -221,6 +221,13 @@ const LANGUAGES: &[Language] = &[
         &[],
     ),
     ("go", Icon::BrandGolang, CODE, &["go"], &[]),
+    (
+        "gohtml",
+        Icon::Braces,
+        WEB,
+        &["gohtml", "html.tmpl", "go.html"],
+        &[],
+    ),
     ("gomod", Icon::Package, CODE, &[], &["go.mod"]),
     (
         "gosum",
@@ -700,6 +707,7 @@ const SHARED: &[(&str, Icon, &[&str])] = &[
             "liquid",
             "jinja",
             "gotmpl",
+            "gohtml",
             "razor",
             "erb",
             "blade",

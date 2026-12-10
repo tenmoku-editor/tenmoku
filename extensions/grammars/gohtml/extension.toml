@@ -1,0 +1,17 @@
+id = "tenmoku.grammar_gohtml"
+name = "Go HTML template syntax"
+version = "0.0.1"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "gohtml"
+wasm = "tree-sitter-gotmpl.wasm"
+extensions = ["gohtml", "html.tmpl", "go.html"]
+block_comment = ["{{/*", "*/}}"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+packs = ["web"]
+earlier_patterns_win = false
