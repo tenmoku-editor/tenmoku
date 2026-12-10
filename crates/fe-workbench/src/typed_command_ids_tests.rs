@@ -682,6 +682,16 @@ const MOVED: &[(&str, &str, &str)] = &[
         "Notebook: Trust Folder to Run Cells",
         "editor && notebook",
     ),
+    (
+        "github.set_token",
+        "GitHub: Set Token…",
+        "workbench && !remote",
+    ),
+    (
+        "github.clear_token",
+        "GitHub: Clear Token",
+        "workbench && !remote",
+    ),
 ];
 
 #[gpui::test]

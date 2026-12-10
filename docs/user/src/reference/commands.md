@@ -385,6 +385,13 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `git_panel.stage_row` | Git: Stage Selected Row | — | — |
 | `git_panel.unstage_row` | Git: Unstage Selected Row | — | — |
 
+## `github`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `github.clear_token` | GitHub: Clear Token | — | — |
+| `github.set_token` | GitHub: Set Token… | — | — |
+
 ## `go_to_line`
 
 | ID | Title | macOS | Linux and Windows |

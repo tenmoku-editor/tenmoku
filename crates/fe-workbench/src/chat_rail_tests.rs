@@ -1,43 +1,22 @@
 //! The Chat button on the rail from the start, under Agents, and the key
 //! not read until the chat shows.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 
 use fe_buffer::Buffer;
 use fe_ui::Icon;
 use gpui::{Modifiers, TestAppContext};
-use kiln::core::secrets::{MemoryStore, Secret, SecretError, SecretStore};
+use kiln::core::secrets::SecretStore;
 
 use super::{
     ChatPanel, KeyOrigin, KeySource, chat, composer_focused, dispatch, draw, opened, rail,
     scripted, shown,
 };
-use crate::{DockPanel, Launch, Workbench, tests::open_trusted};
+use crate::{
+    DockPanel, Launch, Workbench,
+    tests::{CountingStore, open_trusted},
+};
 use gpui::{Entity, Focusable as _, VisualTestContext};
-
-/// A store counting its reads.
-struct Counting {
-    reads: Arc<AtomicUsize>,
-    inner: MemoryStore,
-}
-
-impl SecretStore for Counting {
-    fn get(&self, service: &str, account: &str) -> Result<Option<Secret>, SecretError> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.get(service, account)
-    }
-
-    fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), SecretError> {
-        self.inner.set(service, account, secret)
-    }
-
-    fn delete(&self, service: &str, account: &str) -> Result<(), SecretError> {
-        self.inner.delete(service, account)
-    }
-}
 
 fn click_chat(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) {
     let button = workbench.read_with(cx, |workbench, cx| {
@@ -132,11 +111,7 @@ fn clicking_chat_on_the_rail_shows_it_focused(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_key_is_not_read_until_the_chat_shows(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let reads = Arc::new(AtomicUsize::new(0));
-    let store = Arc::new(Counting {
-        reads: reads.clone(),
-        inner: MemoryStore::new(),
-    });
+    let store = Arc::new(CountingStore::default());
     (store
         .inner
         .set("dev.tenmoku.tenmoku", "chat.anthropic", "k"))
@@ -152,11 +127,11 @@ fn the_key_is_not_read_until_the_chat_shows(cx: &mut TestAppContext) {
     for _ in 0..3 {
         draw(cx);
     }
-    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(store.reads(), 0);
 
     click_chat(&workbench, cx);
     cx.run_until_parked();
-    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(store.reads(), 1);
     let panel: Entity<ChatPanel> = chat(&workbench, cx).unwrap();
     assert_eq!(
         panel.read_with(cx, |panel, _| panel.key_origin()),

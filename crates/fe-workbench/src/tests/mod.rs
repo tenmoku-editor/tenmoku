@@ -185,6 +185,7 @@ mod git_commit_box_size;
 mod git_log_b3;
 mod git_log_graph_width;
 mod git_sync_ui;
+mod github_auth;
 mod gradle_custom_task;
 mod grammar_file_icons;
 mod grammar_prompt_pp_file;
@@ -609,6 +610,53 @@ pub(crate) fn rail(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) ->
     workbench.read_with(cx, |workbench, cx| {
         workbench.dock().read(cx).state().drawn().rail_ids()
     })
+}
+
+/// A keychain in memory that counts its reads and logs its writes, in the
+/// order they're made: `set <secret>` or `delete`.
+#[derive(Default)]
+pub(crate) struct CountingStore {
+    pub(crate) inner: kiln::core::secrets::MemoryStore,
+    reads: std::sync::atomic::AtomicUsize,
+    writes: std::sync::Mutex<Vec<String>>,
+}
+
+impl CountingStore {
+    /// How many times it's been read.
+    pub(crate) fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Its writes so far, first first.
+    pub(crate) fn writes(&self) -> Vec<String> {
+        self.writes.lock().unwrap().clone()
+    }
+}
+
+impl kiln::core::secrets::SecretStore for CountingStore {
+    fn get(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<kiln::core::secrets::Secret>, kiln::core::secrets::SecretError> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get(service, account)
+    }
+
+    fn set(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), kiln::core::secrets::SecretError> {
+        self.writes.lock().unwrap().push(format!("set {secret}"));
+        self.inner.set(service, account, secret)
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), kiln::core::secrets::SecretError> {
+        self.writes.lock().unwrap().push("delete".to_owned());
+        self.inner.delete(service, account)
+    }
 }
 
 /// What the window's shown toasts say, top first.

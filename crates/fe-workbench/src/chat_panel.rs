@@ -63,7 +63,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -96,7 +96,7 @@ use gpui::{
 use kiln::{
     Cx,
     command::{Capability, Grants},
-    core::secrets::{KeychainStore, SecretError, SecretStore},
+    core::secrets::SecretStore,
     platform::command_actions::{dispatch_invocation, dispatch_window, typed_command},
     ui::{Button, TextField, TextFieldEvent, h_flex, ui_theme, v_flex},
 };
@@ -108,6 +108,7 @@ use crate::{
     acp_transcript::{AcpTranscript, Shown},
     chat_tool_loop::ToolLoop,
     dock::DockOp,
+    keychain::{keychain, service as key_service},
     workbench::toast::{self, Toast},
 };
 
@@ -122,6 +123,10 @@ pub(crate) mod chat_store_worker;
 use chat_store_worker::{SaveState, Saved, Target, Worker, WorkerError};
 
 use chat_context::MAX_FILE;
+
+// The keychain wrapper's tests are the chat's (`chat_panel_tests.rs`).
+#[cfg(test)]
+use crate::keychain::Keychain;
 
 /// The AI chat in the sidebar: always on the rail, under Agents, a speech
 /// bubble (the robot head is the Agents panel's, which lists the chat as
@@ -171,11 +176,6 @@ fn chat_grants() -> Grants {
         .collect()
 }
 
-/// The keychain service every key of the app's is under: the bare app id.
-fn key_service() -> String {
-    fe_config::paths::app_id().reverse_dns
-}
-
 /// Where the chat's key comes from: `env`, the environment's
 /// [`KEY_VARIABLE`], first, else `store`'s [`KEY_ACCOUNT`] entry.
 #[derive(Clone)]
@@ -204,59 +204,6 @@ impl KeySource {
             env: std::env::var(KEY_VARIABLE).ok(),
             store: keychain(),
         }
-    }
-}
-
-/// The platform keychain, opened on its first read: opening it connects
-/// to the Secret Service on Linux, which is the background executor's to
-/// do.
-fn keychain() -> Arc<dyn SecretStore> {
-    static KEYCHAIN: OnceLock<Arc<Keychain<KeychainStore>>> = OnceLock::new();
-    KEYCHAIN
-        .get_or_init(|| Arc::new(Keychain::new(KeychainStore::new)))
-        .clone()
-}
-
-/// A store opened by `open` on its first use. One that fails to open is
-/// opened again on the next use, as the Secret Service may be back.
-struct Keychain<S> {
-    store: OnceLock<S>,
-    open: fn() -> Result<S, SecretError>,
-}
-
-impl<S> Keychain<S> {
-    fn new(open: fn() -> Result<S, SecretError>) -> Self {
-        Self {
-            store: OnceLock::new(),
-            open,
-        }
-    }
-
-    fn store(&self) -> Result<&S, SecretError> {
-        if let Some(store) = self.store.get() {
-            return Ok(store);
-        }
-        let store = (self.open)()?;
-        // Another thread may have opened it meanwhile: either will do.
-        Ok(self.store.get_or_init(|| store))
-    }
-}
-
-impl<S: SecretStore> SecretStore for Keychain<S> {
-    fn get(
-        &self,
-        service: &str,
-        account: &str,
-    ) -> Result<Option<kiln::core::secrets::Secret>, SecretError> {
-        self.store()?.get(service, account)
-    }
-
-    fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), SecretError> {
-        self.store()?.set(service, account, secret)
-    }
-
-    fn delete(&self, service: &str, account: &str) -> Result<(), SecretError> {
-        self.store()?.delete(service, account)
     }
 }
 

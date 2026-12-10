@@ -319,6 +319,8 @@ const LISTED_ANYWHERE: &[&str] = &[
     "git.toggle_line_blame",
     "git.unstage_file",
     "git.unstage_hunk",
+    "github.clear_token",
+    "github.set_token",
     "go_to_line.toggle",
     "hierarchy.toggle_direction",
     "language.select",
