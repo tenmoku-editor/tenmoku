@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<head>
+  <title th:text="#{page.title}">Orders</title>
+  <style>
+    .total { color: red; }
+  </style>
+</head>
+<body>
+  <div class="orders" th:fragment="list" th:object="${customer}">
+    <p th:utext="*{greeting}">Hello</p>
+    <p data-th-text="#{msg.key}">Message</p>
+    <ul>
+      <li th:each="item : ${items}" th:if="${item.visible}">
+        <a href="/orders" th:href="@{/orders/{id}(id=${o.id})}">View</a>
+      </li>
+    </ul>
+    <th:block th:unless="${items.empty}">
+      <span>Total: [[${x}]]</span>
+    </th:block>
+    <div th:replace="~{fragments/footer :: footer}"></div>
+  </div>
+  <script>
+    const answer = 42;
+  </script>
+</body>
+</html>

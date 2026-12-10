@@ -851,7 +851,12 @@ const DEFS: &[Def] = &[
         extensions: &["html", "htm"],
         file_names: &[],
         grammar: || tree_sitter_html::LANGUAGE.into(),
-        highlights: || &[tree_sitter_html::HIGHLIGHTS_QUERY],
+        highlights: || {
+            &[
+                tree_sitter_html::HIGHLIGHTS_QUERY,
+                include_str!("../queries/html.scm"),
+            ]
+        },
         earlier_patterns_win: false,
         injections: Some(tree_sitter_html::INJECTIONS_QUERY),
         hidden: false,
