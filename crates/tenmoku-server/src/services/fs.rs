@@ -5,39 +5,12 @@
 //! runs as the user, who may open a file outside the project (D § 9). The
 //! tree operations keep fe-project's rules, every path beneath its root.
 
-use super::{absolute, io_failure, pump::mux_failure, send_batched};
+use super::{Failed, absolute, end_with, go_on, send_batched, upload};
 use crate::convert;
 use fe_host::{FsHost, WriteError};
-use fe_remote_proto::{
-    CHUNK, Event, FsData, FsOp, Incoming, IoError, IoKind, MuxError, Status, Stream,
-};
+use fe_remote_proto::{CHUNK, FsData, FsOp, Incoming, IoError, IoKind, Status, Stream};
 use std::io;
 use std::path::PathBuf;
-
-/// How many bytes of an upload are set aside before they arrive: past
-/// this, the buffer grows as they come, so a `len` alone can't make the
-/// server allocate.
-const UPLOAD_RESERVE: u64 = 16 << 20;
-
-/// Why a request ended early.
-enum Failed {
-    /// The host's call failed.
-    Io(io::Error),
-    /// The reply couldn't go on: the client cancelled, or the link went.
-    Mux(MuxError),
-}
-
-impl From<io::Error> for Failed {
-    fn from(e: io::Error) -> Failed {
-        Failed::Io(e)
-    }
-}
-
-impl From<MuxError> for Failed {
-    fn from(e: MuxError) -> Failed {
-        Failed::Mux(e)
-    }
-}
 
 /// Whether `incoming` uploads bytes after it: those are read as they
 /// come, never queued behind the workers, since bytes waiting unread hold
@@ -62,49 +35,23 @@ pub(super) fn serve(host: &dyn FsHost, incoming: Incoming) {
         }
     };
     let mut stream = incoming.stream;
-    let status = match run(host, op, &mut stream) {
-        // A cancel that lands while the host's call runs doesn't undo it,
-        // but the request still ends as the client asked.
-        Ok(()) if stream.cancelled() => Status::Cancelled,
-        Ok(()) => Status::Ok,
-        Err(Failed::Io(e)) => io_failure(&e),
-        Err(Failed::Mux(MuxError::Cancelled)) => Status::Cancelled,
-        // No one is there to answer.
-        Err(Failed::Mux(MuxError::LinkLost(_))) => return,
-        Err(Failed::Mux(e)) => mux_failure(&e),
-    };
-    let _ = stream.end(status);
-}
-
-/// Refuses to call the host for a request the client has cancelled: one
-/// that waited for a worker, or whose upload just ended.
-fn go_on(stream: &Stream) -> Result<(), Failed> {
-    if stream.cancelled() {
-        return Err(Failed::Mux(MuxError::Cancelled));
-    }
-    Ok(())
+    let result = run(host, op, &mut stream);
+    end_with(&stream, result);
 }
 
 /// [`FsOp::Identity`]: fe-editor's `save_target` with its folder resolved,
 /// as fe-workbench's `file_identity` has it of a local file.
-fn identity(host: &dyn FsHost, mut path: PathBuf) -> io::Result<PathBuf> {
-    // As many symlinks as the system follows.
-    for _ in 0..40 {
-        match host.canonicalize(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            found => return found,
-        }
-        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(io::ErrorKind::NotFound.into());
-        };
-        let folder = host.canonicalize(folder)?;
-        let there = folder.join(name);
-        match std::fs::read_link(&there) {
-            Ok(target) => path = folder.join(target),
-            Err(_) => return Ok(there),
-        }
+fn identity(host: &dyn FsHost, path: PathBuf) -> io::Result<PathBuf> {
+    let target = fe_host::LocalFs::save_target(&path)?;
+    match host.canonicalize(&target) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        found => return found,
     }
-    Err(io::Error::other("too many symlinks"))
+    // A dangling link's target: its folder canonical, as a file's is.
+    let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(io::ErrorKind::NotFound.into());
+    };
+    Ok(host.canonicalize(folder)?.join(name))
 }
 
 fn run(host: &dyn FsHost, op: FsOp, stream: &mut Stream) -> Result<(), Failed> {
@@ -123,7 +70,7 @@ fn run(host: &dyn FsHost, op: FsOp, stream: &mut Stream) -> Result<(), Failed> {
         FsOp::WriteAtomic { path, len, expect } => {
             let path = absolute(&path)?;
             let expect = convert::expect(&expect)?;
-            let bytes = upload(stream, len)?;
+            let bytes = upload(stream, len, bytes_of)?;
             go_on(stream)?;
             let reply = match host.write_atomic(&path, &bytes, expect) {
                 Ok(stamp) => FsData::Written(convert::stamp(&stamp)),
@@ -176,7 +123,7 @@ fn run(host: &dyn FsHost, op: FsOp, stream: &mut Stream) -> Result<(), Failed> {
             folder,
         } => {
             let root = absolute(&root)?;
-            let contents = upload(stream, len)?;
+            let contents = upload(stream, len, bytes_of)?;
             go_on(stream)?;
             let created =
                 host.create_recorded(&root, &convert::path(&dir), &name, &contents, folder)?;
@@ -263,31 +210,10 @@ fn run(host: &dyn FsHost, op: FsOp, stream: &mut Stream) -> Result<(), Failed> {
     Ok(())
 }
 
-/// The `len` bytes a `WriteAtomic` or a `CreateRecorded` uploads after it. A cancel, or the
-/// link's loss, before the last of them is in writes nothing.
-fn upload(stream: &mut Stream, len: u64) -> Result<Vec<u8>, Failed> {
-    let reserve = usize::try_from(len.min(UPLOAD_RESERVE)).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(reserve);
-    while (bytes.len() as u64) < len {
-        let data = match stream.recv() {
-            Some(Event::Data(data)) => data,
-            // A reply's inbox closes on a cancel or a lost link; the peer
-            // never ends its own request.
-            Some(Event::End(_)) | None => return Err(Failed::Mux(MuxError::Cancelled)),
-        };
-        let chunk = match stream.decode::<FsData>(&data) {
-            Ok(FsData::Bytes(chunk)) => chunk,
-            Ok(_) => return Err(invalid("an upload sent something other than bytes".into()).into()),
-            Err(e) => return Err(invalid(e.to_string()).into()),
-        };
-        if bytes.len() as u64 + chunk.len() as u64 > len {
-            return Err(invalid(format!("an upload sent more than its {len} bytes")).into());
-        }
-        bytes.extend_from_slice(&chunk);
+/// An upload's chunk: a `WriteAtomic`'s or a `CreateRecorded`'s bytes.
+fn bytes_of(data: FsData) -> Option<Vec<u8>> {
+    match data {
+        FsData::Bytes(chunk) => Some(chunk),
+        _ => None,
     }
-    Ok(bytes)
-}
-
-fn invalid(message: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
 }

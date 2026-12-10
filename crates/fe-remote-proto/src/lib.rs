@@ -11,6 +11,7 @@
 //! [`OpenFiles`] is a remote terminal's `tenmoku file.rs` (§ 6).
 
 pub mod clock;
+mod collab;
 mod control;
 mod frame;
 mod fs;
@@ -28,6 +29,10 @@ pub mod testing;
 mod watch;
 pub mod window;
 
+pub use collab::{
+    CollabEvent, CollabOp, DropReason, EndReason, MAX_NAME, MAX_PATH, MAX_SELECTIONS, WireChange,
+    WirePeer, WirePresence,
+};
 pub use control::{
     Chunk, ControlOp, Credit, Hello, IoError, IoKind, Location, OpenTarget, Opened, Refused,
     Resume, SessionToken, Status, StreamOffset, StreamResume, Welcome,
@@ -77,6 +82,10 @@ pub mod chan {
     pub const GIT: u16 = 4;
     /// Process control (phase 6).
     pub const PROCESS: u16 = 5;
+    /// [`crate::CollabOp`] requests: live pairing's rooms, one per folder
+    /// among a daemon's sessions, each joined participant's
+    /// [`crate::CollabEvent`]s streamed on its `Join`.
+    pub const COLLAB: u16 = 6;
     /// The first channel `Open` hands out. Each language server, adapter,
     /// pty, process and forwarded connection gets its own.
     pub const FIRST_DYNAMIC: u16 = 64;

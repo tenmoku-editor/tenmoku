@@ -25,10 +25,14 @@ fe-remote-proto.workspace = true
 # (D § 3). The pty is opened with rustix-openpty, as fe-terminal opens its
 # own, to keep its user end; the loop waits on alacritty's `Poller` type.
 alacritty_terminal.workspace = true
+# The collab service's rooms: one `LocalRooms` per daemon (live pairing
+# § 2.4). GPUI-free: fe-buffer, fe-text and fe-host.
+fe-collab.workspace = true
 # The host side of the fs, watch and search services: fe-host's traits,
 # and fe-project's local impls of them (D § 3, § 5).
 fe-host.workspace = true
 fe-project.workspace = true
+fe-text.workspace = true
 libc.workspace = true
 polling.workspace = true
 rustix-openpty.workspace = true

@@ -233,3 +233,135 @@ pub(crate) fn summary(summary: &fe_host::SearchSummary) -> wire::SearchSummary {
         cancelled: summary.cancelled,
     }
 }
+
+/// A wire offset as one here; `InvalidInput` past this machine's `usize`.
+fn narrow(n: u64) -> io::Result<usize> {
+    usize::try_from(n).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("an offset {n} is out of this host's range"),
+        )
+    })
+}
+
+pub(crate) fn change(change: &fe_collab::ChangeSet) -> wire::WireChange {
+    wire::WireChange {
+        edits: (change.edits().iter())
+            .map(|(range, text)| (wide(range.start), wide(range.end), text.to_string()))
+            .collect(),
+    }
+}
+
+/// The room's changeset for a wire one, sorted and merged as
+/// `ChangeSet::new` has it. The room checks its ranges against the text.
+pub(crate) fn host_change(change: &wire::WireChange) -> io::Result<fe_collab::ChangeSet> {
+    let edits = (change.edits.iter())
+        .map(|(start, end, text)| Ok((narrow(*start)?..narrow(*end)?, text.as_str().into())))
+        .collect::<io::Result<_>>()?;
+    Ok(fe_collab::ChangeSet::new(edits))
+}
+
+pub(crate) fn presence(presence: &fe_collab::Presence) -> wire::WirePresence {
+    wire::WirePresence {
+        path: bytes(&presence.path),
+        rev: presence.rev,
+        selections: (presence.selections.iter())
+            .map(|&(anchor, head)| (wide(anchor), wide(head)))
+            .collect(),
+        line: presence.line,
+        top_line: presence.top_line,
+        active: presence.active,
+    }
+}
+
+pub(crate) fn host_presence(presence: &wire::WirePresence) -> io::Result<fe_collab::Presence> {
+    Ok(fe_collab::Presence {
+        path: path(&presence.path),
+        rev: presence.rev,
+        selections: (presence.selections.iter())
+            .map(|&(anchor, head)| Ok((narrow(anchor)?, narrow(head)?)))
+            .collect::<io::Result<_>>()?,
+        line: presence.line,
+        top_line: presence.top_line,
+        active: presence.active,
+    })
+}
+
+pub(crate) fn peer(peer: &fe_collab::Peer) -> wire::WirePeer {
+    wire::WirePeer {
+        id: peer.id,
+        name: peer.name.clone(),
+        color: peer.color,
+        presence: peer.presence.as_ref().map(presence),
+    }
+}
+
+/// `event` for participant `me`, as its join stream sends it. An
+/// `Opened`'s text isn't in it: only its length, which the caller sends
+/// after it as `OpenedText` chunks. A `Joined`'s peers and a `Changed`'s
+/// edits are all in it, `more` 0, for the caller to split to fit frames.
+pub(crate) fn collab_event(event: &fe_collab::RoomEvent, me: u64) -> wire::CollabEvent {
+    use fe_collab::RoomEvent as E;
+    use wire::CollabEvent as W;
+    match event {
+        E::Joined { peers } => W::Joined {
+            me,
+            peers: peers.iter().map(peer).collect(),
+            more: 0,
+        },
+        E::PeerJoined(joined) => W::PeerJoined(peer(joined)),
+        E::PeerLeft(id) => W::PeerLeft(*id),
+        E::Opened { path, rev, text } => W::Opened {
+            path: bytes(path),
+            rev: *rev,
+            len: text.as_ref().map(|text| wide(text.len())),
+        },
+        E::Changed {
+            path,
+            rev,
+            by,
+            changes,
+            check,
+        } => W::Changed {
+            path: bytes(path),
+            rev: *rev,
+            by: *by,
+            changes: change(changes),
+            check: *check,
+            more: 0,
+        },
+        E::Acked { path, rev, check } => W::Acked {
+            path: bytes(path),
+            rev: *rev,
+            check: *check,
+        },
+        E::Presence { peer, presence: p } => W::Presence {
+            peer: *peer,
+            presence: presence(p),
+        },
+        E::Saved {
+            path,
+            rev,
+            by,
+            stamp: s,
+        } => W::Saved {
+            path: bytes(path),
+            rev: *rev,
+            by: *by,
+            stamp: stamp(s),
+        },
+        E::Dropped { path, reason } => W::Dropped {
+            path: bytes(path),
+            reason: match reason {
+                fe_collab::DropReason::Stale => wire::DropReason::Stale,
+                fe_collab::DropReason::Invalid => wire::DropReason::Invalid,
+                fe_collab::DropReason::TooLarge => wire::DropReason::TooLarge,
+                fe_collab::DropReason::NotUnderRoot => wire::DropReason::NotUnderRoot,
+            },
+        },
+        E::Ended(reason) => W::Ended(match reason {
+            fe_collab::EndReason::FellBehind => wire::EndReason::FellBehind,
+            fe_collab::EndReason::Closed => wire::EndReason::Closed,
+        }),
+    }
+}

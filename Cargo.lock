@@ -9145,9 +9145,11 @@ name = "tenmoku-server"
 version = "0.4.0-preview.5"
 dependencies = [
  "alacritty_terminal",
+ "fe-collab",
  "fe-host",
  "fe-project",
  "fe-remote-proto",
+ "fe-text",
  "libc",
  "polling",
  "rustix-openpty",

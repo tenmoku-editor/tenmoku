@@ -1,24 +1,30 @@
-//! The services on the fixed channels (D § 2.2): 1 fs, 2 watch and 3
-//! search. The server is the host side of fe-host's `FsHost`, `WatchHost`
-//! and `SearchHost` (D § 5): each request is one call of the session's
-//! [`Hosts`], fe-project's local impls unless a test gives its own, and
-//! its reply is what that call returned.
+//! The services on the fixed channels (D § 2.2): 1 fs, 2 watch, 3
+//! search and 6 collab. The server is the host side of fe-host's `FsHost`,
+//! `WatchHost` and `SearchHost` (D § 5): each request is one call of the
+//! session's [`Hosts`], fe-project's local impls unless a test gives its
+//! own, and its reply is what that call returned. Channel 6 is the host
+//! side of fe-collab's `RoomHost`, the daemon's one set of rooms.
 //!
 //! An fs request runs on one of the session's few fs workers, but for one
 //! that uploads its bytes, which takes them on a thread of its own. A watch or a
 //! search runs on a thread of its own for as long as it streams, and stops
-//! when the client cancels it or the link goes.
+//! when the client cancels it or the link goes, as does a collab join.
 
+mod collab;
 mod fs;
 mod pool;
 mod pump;
 mod search;
 mod watch;
 
+use fe_collab::RoomHost;
 use fe_host::{FsHost, SearchHost, WatchHost};
-use fe_remote_proto::{CHUNK, Incoming, IoError, IoKind, MuxError, Status, Stream, encoded_len};
+use fe_remote_proto::{
+    CHUNK, Event, Incoming, IoError, IoKind, MuxError, Status, Stream, encoded_len,
+};
 use pool::Pool;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -51,13 +57,15 @@ impl Hosts {
 pub(crate) struct Services {
     hosts: Hosts,
     fs_workers: Pool,
+    collab: collab::Service,
 }
 
 impl Services {
-    pub(crate) fn new(hosts: Hosts) -> Services {
+    pub(crate) fn new(hosts: Hosts, rooms: Arc<dyn RoomHost>) -> Services {
         Services {
             hosts,
             fs_workers: Pool::new("fs-service", FS_WORKERS),
+            collab: collab::Service::new(rooms),
         }
     }
 
@@ -92,6 +100,7 @@ impl Services {
                     search::serve(&*host, incoming);
                 });
             }
+            chan::COLLAB => self.collab.serve(incoming),
             c => {
                 let _ = incoming.stream.end(Status::Error(IoError {
                     kind: IoKind::Unsupported,
@@ -123,6 +132,94 @@ fn on_a_thread(name: &str, incoming: Incoming, serve: impl FnOnce(Incoming) + Se
             let _ = incoming.stream.end(io_failure(&e));
         }
     }
+}
+
+/// How many bytes of an upload are set aside before they arrive: past
+/// this, the buffer grows as they come, so a `len` alone can't make the
+/// server allocate.
+const UPLOAD_RESERVE: u64 = 16 << 20;
+
+/// Why a request ended early.
+pub(crate) enum Failed {
+    /// The host's call failed, or the request was malformed.
+    Io(io::Error),
+    /// The reply couldn't go on: the client cancelled, or the link went.
+    Mux(MuxError),
+}
+
+impl From<io::Error> for Failed {
+    fn from(e: io::Error) -> Failed {
+        Failed::Io(e)
+    }
+}
+
+impl From<MuxError> for Failed {
+    fn from(e: MuxError) -> Failed {
+        Failed::Mux(e)
+    }
+}
+
+/// The `len` bytes a request uploads after it, as `Data` bodies of type `B`
+/// on its stream, each of which `bytes_of` takes a chunk from: `None` for a
+/// body that isn't one. A cancel, or the link's loss, before the last of
+/// them is in, ends it with [`MuxError::Cancelled`].
+pub(crate) fn upload<B: DeserializeOwned>(
+    stream: &mut Stream,
+    len: u64,
+    bytes_of: impl Fn(B) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, Failed> {
+    let reserve = usize::try_from(len.min(UPLOAD_RESERVE)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(reserve);
+    while (bytes.len() as u64) < len {
+        let data = match stream.recv() {
+            Some(Event::Data(data)) => data,
+            // A reply's inbox closes on a cancel or a lost link; the peer
+            // never ends its own request.
+            Some(Event::End(_)) | None => return Err(Failed::Mux(MuxError::Cancelled)),
+        };
+        let chunk = match stream.decode::<B>(&data).map(&bytes_of) {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => {
+                return Err(invalid("an upload sent something other than bytes".into()).into());
+            }
+            Err(e) => return Err(invalid(e.to_string()).into()),
+        };
+        if bytes.len() as u64 + chunk.len() as u64 > len {
+            return Err(invalid(format!("an upload sent more than its {len} bytes")).into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// Ends `stream` as `result` says: `Cancelled` when the client cancelled,
+/// even if the work it asked for got done, and not at all once the link is
+/// gone, for no one is there to answer.
+pub(crate) fn end_with(stream: &Stream, result: Result<(), Failed>) {
+    let status = match result {
+        // A cancel that lands while the host's call runs doesn't undo it,
+        // but the request still ends as the client asked.
+        Ok(()) if stream.cancelled() => Status::Cancelled,
+        Ok(()) => Status::Ok,
+        Err(Failed::Io(e)) => io_failure(&e),
+        Err(Failed::Mux(MuxError::Cancelled)) => Status::Cancelled,
+        Err(Failed::Mux(MuxError::LinkLost(_))) => return,
+        Err(Failed::Mux(e)) => pump::mux_failure(&e),
+    };
+    let _ = stream.end(status);
+}
+
+/// Refuses to call the host for a request the client has cancelled: one
+/// that waited for a worker or its turn, or whose upload just ended.
+pub(crate) fn go_on(stream: &Stream) -> Result<(), Failed> {
+    if stream.cancelled() {
+        return Err(Failed::Mux(MuxError::Cancelled));
+    }
+    Ok(())
+}
+
+pub(crate) fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 /// A host's error as the reply's status.
@@ -157,21 +254,34 @@ pub(crate) fn send_batched<X: Serialize, B: Serialize>(
     most: usize,
     wrap: impl Fn(Vec<X>) -> B,
 ) -> Result<(), MuxError> {
-    // The body's tag, and room for the batch's length to grow.
-    let base = encoded_len(&wrap(Vec::new()))? + 4;
+    let base = encoded_len(&wrap(Vec::new()))?;
+    batched(items, base, most, |batch| stream.send(&wrap(batch)))
+}
+
+/// Hands `items` to `each` in batches, each as many as keep a body of
+/// `base` bytes with none of them, plus theirs, under [`CHUNK`], and at
+/// most `most`. An item over that on its own goes alone.
+pub(crate) fn batched<X: Serialize>(
+    items: impl IntoIterator<Item = X>,
+    base: usize,
+    most: usize,
+    mut each: impl FnMut(Vec<X>) -> Result<(), MuxError>,
+) -> Result<(), MuxError> {
+    // Room for the batch's length to grow.
+    let base = base + 4;
     let mut batch = Vec::new();
     let mut size = base;
     for item in items {
         let len = encoded_len(&item)?;
         if !batch.is_empty() && (size + len > CHUNK || batch.len() == most) {
-            stream.send(&wrap(std::mem::take(&mut batch)))?;
+            each(std::mem::take(&mut batch))?;
             size = base;
         }
         size += len;
         batch.push(item);
     }
     if !batch.is_empty() {
-        stream.send(&wrap(batch))?;
+        each(batch)?;
     }
     Ok(())
 }

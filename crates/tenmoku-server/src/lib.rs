@@ -19,7 +19,8 @@
 //! client's terminals and tasks (D § 5), with a `tenmoku` command on its
 //! `PATH` that opens files in the client's window ([`shim`], D § 6). The
 //! fixed service channels serve fe-host's `FsHost`, `WatchHost` and `SearchHost` from the
-//! session's [`Hosts`] (D § 2.2, § 5).
+//! session's [`Hosts`] (D § 2.2, § 5), and channel 6 the daemon's pairing
+//! rooms, [`Config::rooms`], to every session on it.
 
 #![cfg(unix)]
 
@@ -73,6 +74,10 @@ pub struct Config {
     pub hosts: Arc<dyn Fn() -> Hosts + Send + Sync>,
     /// The `tenmoku` command ptys get; `None` for none.
     pub shim: Option<ShimConfig>,
+    /// The pairing rooms channel 6 serves (live pairing § 2.4). One per
+    /// daemon, as the daemon has one `Config`: its sessions that join the
+    /// same folder meet in one room.
+    pub rooms: Arc<dyn fe_collab::RoomHost>,
 }
 
 impl Default for Config {
@@ -87,6 +92,7 @@ impl Default for Config {
             clock: Clock::System,
             hosts: Arc::new(Hosts::local),
             shim: None,
+            rooms: Arc::new(fe_collab::LocalRooms::new()),
         }
     }
 }

@@ -196,7 +196,7 @@ impl Shared {
             }
         };
         let token = made.expect("an accepted handshake made a session");
-        let services = Services::new((self.config.hosts)());
+        let services = Services::new((self.config.hosts)(), self.config.rooms.clone());
         // Shared with the threads that answer `Open`.
         let mux = Arc::new(mux);
         let channels = Arc::new(forward::Channels::new());
