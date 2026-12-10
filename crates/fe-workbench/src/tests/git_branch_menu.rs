@@ -1178,3 +1178,6 @@ mod look;
 
 #[path = "git_branch_menu_tags.rs"]
 mod tags;
+
+#[path = "git_branch_menu_many.rs"]
+mod many;

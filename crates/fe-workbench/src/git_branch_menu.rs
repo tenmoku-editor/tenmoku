@@ -59,9 +59,10 @@ use fe_ui::{
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Pixels, Point, PromptButton, PromptLevel, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
-    anchored, canvas, deferred, div, point, prelude::FluentBuilder as _, px, svg,
+    ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Point, PromptButton,
+    PromptLevel, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, WeakEntity, Window, anchored, canvas, deferred, div, list, point,
+    prelude::FluentBuilder as _, px, svg,
 };
 use kiln_l10n::{text, tr, verbatim};
 use kiln_shell::{KeyHints, ModalView};
@@ -87,6 +88,17 @@ const WIDTH: Pixels = px(460.);
 
 /// How tall its rows get before they scroll.
 const MAX_ROWS_HEIGHT: Pixels = px(480.);
+
+/// How tall an item's row is, and a group's title.
+const ITEM_HEIGHT: Pixels = px(24.);
+const TITLE_HEIGHT: Pixels = px(22.);
+
+/// With more rows than this, only those in view are built. So many overflow
+/// [`MAX_ROWS_HEIGHT`] at any height they're drawn at.
+const VIRTUAL_ROWS: usize = 40;
+
+/// How far past the rows in view they're measured.
+const OVERDRAW: Pixels = px(120.);
 
 /// How many recent branches it lists.
 const RECENT: usize = 5;
@@ -319,7 +331,13 @@ pub(crate) struct BranchMenu {
     /// and their keys and presses outside: the rows are drawn here.
     list: PopupMenu,
     submenu: Option<Submenu>,
+    /// The rows' scrolling, up to [`VIRTUAL_ROWS`] of them.
     scroll: ScrollHandle,
+    /// Past that, the rows' list, which builds those in view.
+    long: ListState,
+    /// Whether to scroll to the highlighted row once the rows are laid out,
+    /// when it's known where they are.
+    reveal: bool,
     /// Where focus goes back to once an action it runs is done with.
     back: Option<FocusHandle>,
     _root: Subscription,
@@ -394,11 +412,14 @@ impl Workbench {
                 list: PopupMenu::new(Vec::new()).modifiers(MenuModifiers::Shift),
                 submenu: None,
                 scroll: ScrollHandle::new(),
+                long: ListState::new(0, ListAlignment::Top, OVERDRAW),
+                reveal: false,
                 back,
                 _root: root,
                 _input: typed,
             };
             menu.rows = menu.matching_rows();
+            menu.long.reset(menu.rows.len());
             menu.list.set_entries(menu.row_entries(cx));
             menu
         });
@@ -878,12 +899,28 @@ impl BranchMenu {
             return;
         }
         Folded::remember(&self.workbench, self.folded.clone(), cx);
+        let (old, was_long) = (self.rows.len(), self.is_long());
         self.rows = self.matching_rows();
+        // The rows up to the title are as they were, and so is the scrolling.
+        let after = row + 1;
+        self.long.splice(after..old, self.rows.len() - after);
+        if !was_long && self.is_long() {
+            // It takes over where the short list was scrolled to.
+            self.long.scroll_to(ListOffset {
+                item_ix: self.scroll.top_item(),
+                offset_in_item: px(0.),
+            });
+        }
         self.list.set_entries(self.row_entries(cx));
         self.list.set_highlighted(Some(row));
         self.submenu = None;
-        self.scroll_to_highlighted();
+        self.reveal_highlighted();
         cx.notify();
+    }
+
+    /// Whether there are so many rows that only those in view are built.
+    fn is_long(&self) -> bool {
+        self.rows.len() > VIRTUAL_ROWS
     }
 
     /// Shows the rows for the query, the first branch or tag highlighted,
@@ -896,13 +933,58 @@ impl BranchMenu {
             (self.rows.iter()).position(|row| matches!(row, Row::Branch(..) | Row::Tag(_)));
         let first = first_branch.or_else(|| self.rows.iter().position(Row::is_item));
         self.list.set_highlighted(first);
-        self.scroll_to_highlighted();
+        self.long.reset(self.rows.len());
+        self.reveal_highlighted();
         cx.notify();
+    }
+
+    /// Scrolls to the highlighted row after the rows changed.
+    fn reveal_highlighted(&mut self) {
+        // The long list can't tell where its rows are until it's laid out,
+        // nor the short one until it has been drawn once.
+        self.reveal = true;
+        if !self.is_long() {
+            self.scroll_to_highlighted();
+        }
+    }
+
+    /// What's done once the rows are laid out.
+    fn after_layout(&mut self, cx: &mut Context<Self>) {
+        // The long list's first layout forgets any height it was told: rows
+        // it hasn't built are taken to be an item high, so that it can scroll
+        // over and to them.
+        if self.is_long() && self.long.is_scrolled_to_end().is_none() {
+            // It changes the state it shares with `long`.
+            let _ = self.long.clone().with_uniform_item_height(ITEM_HEIGHT);
+        }
+        if std::mem::take(&mut self.reveal) {
+            self.scroll_to_highlighted();
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                this.update(cx, |_, cx| cx.notify()).ok();
+            });
+        }
+        // A branch's actions close once the long list no longer draws its
+        // row, and them with it.
+        if let Some(row) = self.submenu.as_ref().map(|submenu| submenu.row)
+            && self.is_long()
+        {
+            let view = self.long.viewport_bounds();
+            let shown = (self.long.bounds_for_item(row))
+                .is_some_and(|row| row.bottom() > view.top() && row.top() < view.bottom());
+            if !shown {
+                self.submenu = None;
+            }
+        }
     }
 
     fn scroll_to_highlighted(&self) {
         if let Some(ix) = self.list.highlighted() {
-            self.scroll.scroll_to_item(ix);
+            if self.is_long() {
+                self.long.scroll_to_reveal_item(ix);
+            } else {
+                self.scroll.scroll_to_item(ix);
+            }
         }
     }
 
@@ -1219,7 +1301,9 @@ impl BranchMenu {
             .flex()
             .items_center()
             .gap_2()
-            .h(px(24.))
+            // In the long list a row is as high as its text, as rows
+            // squeezed into the box are.
+            .when(!self.is_long(), |row| row.h(ITEM_HEIGHT))
             .px_2()
             .rounded_sm()
             .when(self.list.highlighted() == Some(ix), |row| {
@@ -1258,7 +1342,7 @@ impl BranchMenu {
             .flex()
             .items_center()
             .gap_1()
-            .h(px(22.))
+            .when(!self.is_long(), |row| row.h(TITLE_HEIGHT))
             .px_2()
             .rounded_sm()
             .text_xs()
@@ -1307,7 +1391,7 @@ impl BranchMenu {
             }
             Row::NoMatch => div()
                 .px_3()
-                .h(px(24.))
+                .h(ITEM_HEIGHT)
                 .text_color(muted)
                 .child(tr!("workbench-git-branches-no-match"))
                 .into_any_element(),
@@ -1535,9 +1619,42 @@ impl Render for BranchMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_keys(cx);
         let colors = cx.theme().colors;
-        let rows: Vec<AnyElement> = (0..self.rows.len())
-            .map(|ix| self.render_row(ix, window, cx))
-            .collect();
+        let rows = if self.is_long() {
+            // Each in a box the list's width, which holds a separator's
+            // margins.
+            let row = cx.processor(|menu, ix, window, cx| {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(menu.render_row(ix, window, cx))
+                    .into_any_element()
+            });
+            div()
+                .id("git-branches-rows")
+                .child(list(self.long.clone(), row).w_full().h(MAX_ROWS_HEIGHT))
+        } else {
+            let rows: Vec<AnyElement> = (0..self.rows.len())
+                .map(|ix| self.render_row(ix, window, cx))
+                .collect();
+            div()
+                .id("git-branches-rows")
+                .flex()
+                .flex_col()
+                .max_h(MAX_ROWS_HEIGHT)
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .children(rows)
+        };
+        let this = cx.weak_entity();
+        let after = canvas(
+            move |_, _, cx| {
+                this.update(cx, |menu, cx| menu.after_layout(cx)).ok();
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0();
         let panel = div()
             .id("git-branches-menu")
             .debug_selector(|| "git-branches-menu".into())
@@ -1556,16 +1673,8 @@ impl Render for BranchMenu {
             .shadow_lg()
             .text_color(colors.text.primary)
             .child(self.render_search(cx))
-            .child(
-                div()
-                    .id("git-branches-rows")
-                    .flex()
-                    .flex_col()
-                    .max_h(MAX_ROWS_HEIGHT)
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(rows),
-            );
+            .child(rows)
+            .child(after);
         let panel = (self.list).wire(panel, cx, |menu| Some(&mut menu.list), Self::on_rows_input);
         let panel = fe_ui::node(
             panel,
