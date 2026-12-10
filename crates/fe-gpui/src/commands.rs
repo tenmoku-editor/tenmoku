@@ -25,7 +25,8 @@ use fe_editor::{
 };
 use fe_keymap::{CatalogError, CommandCatalog};
 use fe_syntax::{Syntax, SyntaxDriver};
-use gpui::{App, ClipboardItem, Context, Task, Window};
+use fe_ui::clipboard::{self, Origin, OriginKind};
+use gpui::{App, Context, Task, Window};
 
 use crate::{
     EditorView, completion_menu, signature_help,
@@ -284,6 +285,34 @@ thread_local! {
     /// Whether a command asked for the viewport, as every scroll does,
     /// even one that leaves the top row alone.
     static VIEWPORT_ASKED: Cell<bool> = const { Cell::new(false) };
+    // While `editor.copy` or `editor.cut` dispatches: which, and whether
+    // it copies whole rows (`EditorModel::copy_text`'s flag), for the
+    // clipboard history (`ViewHost::write_clipboard`). A plain comment: the
+    // literal lint reads doc comments in a macro as text.
+    static COPYING: Cell<Option<(OriginKind, bool)>> = const { Cell::new(None) };
+}
+
+/// Sets [`COPYING`] for `command` until dropped.
+struct Copying;
+
+impl Copying {
+    fn of(command: &str, model: &fe_editor::EditorModel) -> Self {
+        let kind = match command {
+            "editor.copy" => Some(OriginKind::Copy),
+            "editor.cut" => Some(OriginKind::Cut),
+            _ => None,
+        };
+        // As `copy_text` decides: with only carets, the caret rows.
+        let rows = || (model.selections().iter()).all(|selection| selection.range.is_empty());
+        COPYING.set(kind.map(|kind| (kind, rows())));
+        Self
+    }
+}
+
+impl Drop for Copying {
+    fn drop(&mut self) {
+        COPYING.set(None);
+    }
 }
 
 /// The editor's side of a dispatch: the view's clipboard, viewport, syntax
@@ -363,8 +392,19 @@ impl EditorHost for ViewHost<'_> {
         self.cx.read_from_clipboard().and_then(|item| item.text())
     }
 
+    /// Writes the system clipboard and records `text` in the clipboard
+    /// history: as `editor.cut`'s or `editor.copy`'s while one dispatches,
+    /// else (a vim `"+` or `"*` write) as a copy, whole lines if it ends in
+    /// a line break. A vim write's register record follows and replaces it.
     fn write_clipboard(&mut self, text: String) {
-        self.cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let (kind, linewise) = COPYING
+            .get()
+            .unwrap_or_else(|| (OriginKind::Copy, text.ends_with('\n')));
+        let origin = Origin {
+            linewise,
+            ..Origin::new(kind)
+        };
+        clipboard::write_text(self.cx, text, origin);
     }
 
     fn fold_range_at(&self, row: u32) -> Option<RangeInclusive<u32>> {
@@ -677,6 +717,7 @@ impl EditorView {
         let page_rows = self.page_rows();
         let syntax = synced_syntax(&self.syntax, &self.model);
         let language = loaded_language(&self.syntax);
+        let copying = Copying::of(invocation.command.as_str(), &self.model);
         let mut host = ViewHost {
             cx,
             page_rows,
@@ -767,6 +808,7 @@ impl EditorView {
             }
             _ => dispatch(&mut self.model),
         };
+        drop(copying);
         if split {
             // Ending the session may have dropped indentation, whatever the
             // command did.

@@ -29,6 +29,7 @@ config-project-icon-theme-ignored = workbench.icon_theme in project files is ign
 config-project-remote-ignored = remote settings in project files are ignored: a folder can't choose the server a connect uploads, the ports it forwards or how long a host holds your session
 config-project-update-channel-ignored = update.channel in project files is ignored: the release channel is the same in every window
 config-project-update-ignored = update settings in project files are ignored: a folder can't switch off your update checks
+config-project-clipboard-ignored = clipboard settings in project files are ignored: a folder can't choose what your clipboard history keeps
 
 ## A `[formatters.<language>]` entry that is dropped. $language is the
 ## table's name, such as `rust`.

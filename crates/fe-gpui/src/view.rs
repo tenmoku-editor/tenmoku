@@ -2704,6 +2704,9 @@ mod ghost_text_tests;
 #[cfg(test)]
 mod ghost_text_key_tests;
 
+#[cfg(test)]
+mod clipboard_history_tests;
+
 /// Soft wrap leaving room for text after a line.
 #[cfg(test)]
 mod wrap_reserve_tests {

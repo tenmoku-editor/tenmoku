@@ -1,5 +1,11 @@
 //! Vim's registers, by `:help registers`. One [`Registers`] is shared by
 //! every editor in a host, and non-vim commands may reach it too.
+//!
+//! Each write a yank, delete or change stores is also queued, as a
+//! [`RegisterWrite`], for the host to drain ([`Registers::take_writes`]):
+//! what it records in its clipboard history. The queue is left out of
+//! `Registers`' equality, which compares what the registers hold; a clone
+//! copies it.
 
 use std::{borrow::Cow, collections::VecDeque};
 
@@ -56,6 +62,37 @@ pub enum Write {
         numbered: bool,
     },
 }
+
+/// One write [`Registers::write`] stored, as [`Registers::take_writes`]
+/// hands it to the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterWrite {
+    /// The register it went to: the one named (`0` for `"`, `a-z` for
+    /// `A-Z`, `+` for `*`), else `0` for a yank, `1` for a delete that
+    /// shifts the numbered registers, `-` for a small one; `None` for one
+    /// only `"` holds.
+    pub name: Option<char>,
+    pub kind: Write,
+    /// The text written: for an append to `A-Z`, the part appended.
+    pub value: Register,
+}
+
+/// How many writes [`Registers`] queues for a host that doesn't drain them:
+/// past it the oldest go.
+pub const WRITES_MAX: usize = 64;
+
+/// The writes queued for the host, ignored by equality: two [`Registers`]
+/// holding the same are equal whatever either has queued.
+#[derive(Clone, Debug, Default)]
+struct WriteQueue(VecDeque<RegisterWrite>);
+
+impl PartialEq for WriteQueue {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for WriteQueue {}
 
 /// A name that isn't a register.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +169,8 @@ pub struct Registers {
     pending_pattern: Option<(String, char)>,
     /// How many ex lines are running (`:normal` nests them).
     ex_depth: u32,
+    /// The writes stored since the host last took them.
+    written: WriteQueue,
 }
 
 /// The clipboard's name in [`Registers::unnamed`].
@@ -296,6 +335,17 @@ impl Registers {
             Some(name) => Some(self.store(name, value.clone())),
             None => None,
         };
+        let stored = unnamed.or(match write {
+            Write::Yank => Some('0'),
+            Write::Delete { numbered: true, .. } => Some('1'),
+            Write::Delete { small: true, .. } => Some('-'),
+            Write::Delete { .. } => None,
+        });
+        self.queue_write(RegisterWrite {
+            name: stored,
+            kind: write,
+            value: value.clone(),
+        });
         if name.is_none() && self.clipboard_unnamed {
             self.write_clipboard(&value, host);
         }
@@ -323,6 +373,21 @@ impl Registers {
             }
         };
         Ok(())
+    }
+
+    /// Takes the writes [`Registers::write`] stored since the last call,
+    /// oldest first: at most [`WRITES_MAX`], the newest. A write to `_`
+    /// stores nothing, so isn't among them.
+    pub fn take_writes(&mut self) -> Vec<RegisterWrite> {
+        self.written.0.drain(..).collect()
+    }
+
+    fn queue_write(&mut self, write: RegisterWrite) {
+        let queue = &mut self.written.0;
+        if queue.len() == WRITES_MAX {
+            queue.pop_front();
+        }
+        queue.push_back(write);
     }
 
     /// The last search: its pattern (the `/` register) and whether it went

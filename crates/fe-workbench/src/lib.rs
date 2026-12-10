@@ -356,6 +356,9 @@ pub fn init(cx: &mut App) {
     chat_setup_command::init(cx);
     // The chooser in chats that can't send yet.
     chat_onboarding::init(cx);
+    // The clipboard history the editor's copies, cuts and vim's register
+    // writes go to, at the user's `[clipboard]` limits.
+    Workbench::install_clipboard_log(cx);
     // Each window's claim on its root's lanes, and their record.
     lane_record::init(cx);
     // One buffer per file for every lane, and the editors taking it.

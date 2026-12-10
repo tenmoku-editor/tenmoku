@@ -563,6 +563,25 @@ settings-template-update-channel =
     stable release that is newer than what is installed, never downgrading. A
     project file can't set it.
 
+settings-template-clipboard-history =
+    Keep a history of the text you copy, cut, yank and delete, in memory only:
+    it's gone when Tenmoku quits. Off clears it and records nothing. A project
+    file can't set any [clipboard] key.
+
+settings-template-clipboard-history_max_entries =
+    How many entries the history keeps, pins aside: past it the oldest goes. 1
+    to 1000.
+
+settings-template-clipboard-history_max_entry_kb =
+    The longest text, in KiB, the history records: a longer one is still copied,
+    but not kept. 1 to 8192.
+
+settings-template-clipboard-history_terminal = Record what terminals copy too. Not in effect yet: a coming release reads it.
+
+settings-template-clipboard-history_persist =
+    Keep the history between launches, on disk. Not in effect yet: a coming
+    release reads it.
+
 settings-template-extensions-disabled =
     The IDs of installed extensions to turn off, as in ["acme.solarized"]: they
     stay installed but contribute nothing. An ID no extension has is ignored. A

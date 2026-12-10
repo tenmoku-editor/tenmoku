@@ -10,11 +10,16 @@ use std::{
     time::Duration,
 };
 
-use fe_config::{FilesSettings, recent::ProjectLocation, settings::IconTheme};
+use fe_config::{
+    FilesSettings,
+    recent::ProjectLocation,
+    settings::{ClipboardSettings, IconTheme},
+};
 use fe_gpui::{DiffView, EditorView, SettingsEvent};
 use fe_host::HostSet;
 use fe_syntax::FileAssociations;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Focusable, Subscription, Window};
+use kiln::ui::clipboard;
 
 use super::workbench_chrome::terminal_dir;
 use super::{
@@ -399,6 +404,58 @@ impl Workbench {
             .detach();
         }
         Self::set_icon_theme(theme, cx);
+    }
+
+    /// Installs the app's clipboard history ([`clipboard::ClipboardLog`])
+    /// unless one is, at `[clipboard]`'s limits, and follows the settings
+    /// service's from then on: `history = false` empties it, pins too, and
+    /// stops its recording; a lower limit evicts at once. Called from
+    /// [`crate::init`].
+    ///
+    /// The history is the app's, so as with [`Self::install_icon_theme`]
+    /// only the app's settings set it, never a window's settings event,
+    /// which may carry defaults while the user's file doesn't parse.
+    pub(crate) fn install_clipboard_log(cx: &mut App) {
+        if clipboard::history(cx).is_none() {
+            clipboard::ClipboardLog::install(cx, clipboard::Limits::default());
+        }
+        fn given(cx: &App) -> Option<ClipboardSettings> {
+            let global = cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>()?;
+            Some(global.settings().clipboard.clone())
+        }
+        if let Some(settings) = given(cx) {
+            Self::apply_clipboard_settings(&settings, cx);
+        }
+        cx.observe_global::<kiln::GlobalSettings<fe_config::Settings>>(|cx| {
+            if let Some(settings) = given(cx) {
+                Self::apply_clipboard_settings(&settings, cx);
+            }
+        })
+        .detach();
+    }
+
+    /// Applies `[clipboard]` to the installed history, telling its observers
+    /// only of a change.
+    fn apply_clipboard_settings(settings: &ClipboardSettings, cx: &mut App) {
+        let Some(history) = clipboard::history(cx) else {
+            return;
+        };
+        let (current, empty) = {
+            let history = history.borrow();
+            (history.limits(), history.is_empty())
+        };
+        let limits = clipboard::Limits {
+            max_entries: settings.history_max_entries as usize,
+            max_entry_bytes: settings.history_max_entry_kb as usize * 1024,
+            ..current
+        };
+        if limits != current {
+            clipboard::update(cx, |history| history.set_limits(limits));
+        }
+        if !settings.history && !empty {
+            clipboard::update(cx, |history| history.clear(false));
+        }
+        clipboard::set_recording(cx, settings.history);
     }
 
     /// Installs `theme`'s set, redrawing every window.

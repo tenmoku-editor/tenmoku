@@ -8,6 +8,7 @@ settings-group-agents = Agents
 settings-group-claude_code = Claude Code
 settings-group-permissions = Permissions
 settings-group-chat = Chat
+settings-group-clipboard = Clipboard
 settings-group-debug = Debug
 settings-group-timeouts = Timeouts
 settings-group-editor = Editor
@@ -125,6 +126,31 @@ settings-chat-model = The Claude model new chats start with.
 settings-chat-show_thinking =
     Show a summary of Claude's reasoning above each reply. Applies to new
     chats.
+
+settings-clipboard =
+    The clipboard history: what you copy, cut, yank and delete. A
+    project file can't set it.
+
+settings-clipboard-history =
+    Keep a history of the text you copy, cut, yank and delete, in memory
+    only: it's gone when Tenmoku quits. Off clears it and records nothing.
+    A project file can't set it.
+
+settings-clipboard-history_max_entries =
+    How many entries the history keeps, pins aside: past it the oldest
+    goes. A project file can't set it.
+
+settings-clipboard-history_max_entry_kb =
+    The longest text, in KiB, the history records: a longer one is still
+    copied, but not kept. A project file can't set it.
+
+settings-clipboard-history_persist =
+    Keep the history between launches, on disk. Not in effect yet: a
+    coming release reads it. A project file can't set it.
+
+settings-clipboard-history_terminal =
+    Record what terminals copy too. Not in effect yet: a coming release
+    reads it. A project file can't set it.
 
 settings-debug = The debugger. A project file can only set its timeouts.
 

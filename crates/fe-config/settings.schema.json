@@ -327,6 +327,43 @@
       },
       "type": "object"
     },
+    "ClipboardSettings": {
+      "description": "`[clipboard]`: the history of what you copy, cut, yank and delete. A\nproject file can't set any of it.",
+      "properties": {
+        "history": {
+          "default": true,
+          "description": "Keep a history of the text you copy, cut, yank and delete, in memory\nonly: it's gone when Tenmoku quits. Off clears it and records nothing.\nA project file can't set it.",
+          "type": "boolean"
+        },
+        "history_max_entries": {
+          "default": 100,
+          "description": "How many entries the history keeps, pins aside: past it the oldest\ngoes. A project file can't set it.",
+          "format": "uint32",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "history_max_entry_kb": {
+          "default": 512,
+          "description": "The longest text, in KiB, the history records: a longer one is still\ncopied, but not kept. A project file can't set it.",
+          "format": "uint32",
+          "maximum": 8192,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "history_persist": {
+          "default": false,
+          "description": "Keep the history between launches, on disk. Not in effect yet: a\ncoming release reads it. A project file can't set it.",
+          "type": "boolean"
+        },
+        "history_terminal": {
+          "default": false,
+          "description": "Record what terminals copy too. Not in effect yet: a coming release\nreads it. A project file can't set it.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "CompletionSettings": {
       "description": "`[editor.completion]`: the completion menu opening by itself as a word\nis typed, VS Code's `editor.quickSuggestions`, and the words of open\nfiles it offers, `editor.wordBasedSuggestions`.",
       "properties": {
@@ -2472,6 +2509,17 @@
         "show_thinking": false
       },
       "description": "The AI chat."
+    },
+    "clipboard": {
+      "$ref": "#/$defs/ClipboardSettings",
+      "default": {
+        "history": true,
+        "history_max_entries": 100,
+        "history_max_entry_kb": 512,
+        "history_persist": false,
+        "history_terminal": false
+      },
+      "description": "The clipboard history: what you copy, cut, yank and delete. A\nproject file can't set it."
     },
     "debug": {
       "$ref": "#/$defs/DebugSettings",

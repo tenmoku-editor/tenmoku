@@ -555,6 +555,27 @@
 # project file can't set it.
 # channel = "stable"
 
+[clipboard]
+# Keep a history of the text you copy, cut, yank and delete, in memory only:
+# it's gone when Tenmoku quits. Off clears it and records nothing. A project
+# file can't set any [clipboard] key.
+# history = true
+#
+# How many entries the history keeps, pins aside: past it the oldest goes. 1
+# to 1000.
+# history_max_entries = 100
+#
+# The longest text, in KiB, the history records: a longer one is still copied,
+# but not kept. 1 to 8192.
+# history_max_entry_kb = 512
+#
+# Record what terminals copy too. Not in effect yet: a coming release reads it.
+# history_terminal = false
+#
+# Keep the history between launches, on disk. Not in effect yet: a coming
+# release reads it.
+# history_persist = false
+
 [extensions]
 # The IDs of installed extensions to turn off, as in ["acme.solarized"]: they
 # stay installed but contribute nothing. An ID no extension has is ignored. A

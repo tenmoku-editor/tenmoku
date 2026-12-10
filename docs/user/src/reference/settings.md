@@ -218,6 +218,45 @@ Show a summary of Claude's reasoning above each reply. Applies to new chats.
 - Type: boolean
 - Default: `false`
 
+## `clipboard`
+
+The clipboard history: what you copy, cut, yank and delete. A project file can't set it.
+
+### `clipboard.history`
+
+Keep a history of the text you copy, cut, yank and delete, in memory only: it's gone when Tenmoku quits. Off clears it and records nothing. A project file can't set it.
+
+- Type: boolean
+- Default: `true`
+
+### `clipboard.history_max_entries`
+
+How many entries the history keeps, pins aside: past it the oldest goes. A project file can't set it.
+
+- Type: integer, 1 to 1000
+- Default: `100`
+
+### `clipboard.history_max_entry_kb`
+
+The longest text, in KiB, the history records: a longer one is still copied, but not kept. A project file can't set it.
+
+- Type: integer, 1 to 8192
+- Default: `512`
+
+### `clipboard.history_persist`
+
+Keep the history between launches, on disk. Not in effect yet: a coming release reads it. A project file can't set it.
+
+- Type: boolean
+- Default: `false`
+
+### `clipboard.history_terminal`
+
+Record what terminals copy too. Not in effect yet: a coming release reads it. A project file can't set it.
+
+- Type: boolean
+- Default: `false`
+
 ## `debug`
 
 The debugger. A project file can only set its timeouts.

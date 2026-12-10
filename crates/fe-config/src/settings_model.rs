@@ -255,9 +255,9 @@ impl SettingsModel {
 
     /// Whether a project's file may set `entry`: not [`PROJECT_CHAT`],
     /// [`PROJECT_TERMINAL_SHELL`] or [`PROJECT_VIM_USER_ONLY`]'s keys, not
-    /// the theme's, and of `lsp` only `enabled` and `servers`, from which
-    /// only `enabled = false` applies (outside a trusted folder), and of
-    /// `debug` only `timeouts`.
+    /// the theme's or the clipboard's, and of `lsp` only `enabled` and
+    /// `servers`, from which only `enabled = false` applies (outside a
+    /// trusted folder), and of `debug` only `timeouts`.
     ///
     /// [`PROJECT_CHAT`]: crate::PROJECT_CHAT
     /// [`PROJECT_TERMINAL_SHELL`]: crate::PROJECT_TERMINAL_SHELL
@@ -267,6 +267,7 @@ impl SettingsModel {
         !matches!(
             key.as_slice(),
             ["chat", ..]
+                | ["clipboard", ..]
                 | ["theme", ..]
                 | [
                     "terminal",
@@ -430,6 +431,7 @@ fn applied_project(project: &Table) -> Table {
         table.insert("agents".into(), agents);
     }
     table.remove("chat");
+    table.remove("clipboard");
     table.remove("theme");
     // Of `debug`, only what `narrow_debug` keeps.
     if let Some(toml::Value::Table(debug)) = table.remove("debug")

@@ -77,6 +77,10 @@ pub struct Settings {
     /// Updates to Tenmoku itself.
     #[serde(default)]
     pub update: UpdateSettings,
+    /// The clipboard history: what you copy, cut, yank and delete. A
+    /// project file can't set it.
+    #[serde(default)]
+    pub clipboard: ClipboardSettings,
     /// Working on a remote host over ssh. All four are the user's own: a
     /// project file can't set them.
     #[serde(default)]
@@ -885,6 +889,43 @@ impl Default for UpdateSettings {
         Self {
             automatic_checks: true,
             channel: ReleaseChannel::default(),
+        }
+    }
+}
+
+/// `[clipboard]`: the history of what you copy, cut, yank and delete. A
+/// project file can't set any of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ClipboardSettings {
+    /// Keep a history of the text you copy, cut, yank and delete, in memory
+    /// only: it's gone when Tenmoku quits. Off clears it and records nothing.
+    /// A project file can't set it.
+    pub history: bool,
+    /// How many entries the history keeps, pins aside: past it the oldest
+    /// goes. A project file can't set it.
+    #[schemars(range(min = 1, max = 1000))]
+    pub history_max_entries: u32,
+    /// The longest text, in KiB, the history records: a longer one is still
+    /// copied, but not kept. A project file can't set it.
+    #[schemars(range(min = 1, max = 8192))]
+    pub history_max_entry_kb: u32,
+    /// Record what terminals copy too. Not in effect yet: a coming release
+    /// reads it. A project file can't set it.
+    pub history_terminal: bool,
+    /// Keep the history between launches, on disk. Not in effect yet: a
+    /// coming release reads it. A project file can't set it.
+    pub history_persist: bool,
+}
+
+impl Default for ClipboardSettings {
+    fn default() -> Self {
+        Self {
+            history: true,
+            history_max_entries: 100,
+            history_max_entry_kb: 512,
+            history_terminal: false,
+            history_persist: false,
         }
     }
 }
@@ -2384,6 +2425,7 @@ fn options_for(schemas: Schemas) -> SettingsOptions {
         .project_filter(ProjectFilter::new("workbench", drop_workbench_user_only))
         .project_filter(ProjectFilter::new("remote", drop_remote))
         .project_filter(ProjectFilter::new("update", drop_update))
+        .project_filter(ProjectFilter::new("clipboard", drop_clipboard))
 }
 
 /// [`SCHEMA`], with each server `table` names under `lsp.servers` listed
@@ -2646,6 +2688,7 @@ pub(crate) fn project_warning(en_us: &str) -> String {
         PROJECT_REMOTE => tr!("config-project-remote-ignored"),
         PROJECT_UPDATE_CHANNEL => tr!("config-project-update-channel-ignored"),
         PROJECT_UPDATE => tr!("config-project-update-ignored"),
+        PROJECT_CLIPBOARD => tr!("config-project-clipboard-ignored"),
         _ => return en_us.to_owned(),
     }
     .to_string()
@@ -3361,6 +3404,15 @@ fn drop_update(layer: &mut Layer) {
         layer.diagnostics.push(warning);
     }
     drop_table(layer, "update", PROJECT_UPDATE);
+}
+
+/// The warning for each `clipboard` key a project file sets, in en-US.
+pub const PROJECT_CLIPBOARD: &str = "clipboard settings in project files are ignored: a folder can't choose what your clipboard history keeps";
+
+/// Drops a project layer's `clipboard` table, with a [`PROJECT_CLIPBOARD`]
+/// warning at each key it set (at `clipboard` itself if it isn't a table).
+fn drop_clipboard(layer: &mut Layer) {
+    drop_table(layer, "clipboard", PROJECT_CLIPBOARD);
 }
 
 /// The warning for a `workbench.locale` a project file sets.

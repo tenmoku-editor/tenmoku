@@ -866,7 +866,10 @@ pub use marks::Mark;
 #[doc(hidden)]
 pub use motion::take_row_bytes;
 pub use reducer::{Pending, PendingKind, Step, step};
-pub use register::{HISTORY_MAX, HistoryRecall, Register, RegisterError, Registers, Write};
+pub use register::{
+    HISTORY_MAX, HistoryRecall, Register, RegisterError, RegisterWrite, Registers, WRITES_MAX,
+    Write,
+};
 pub use remap::{
     Continuation, ExLineArgs, Lookup, Remap, RemapCommand, RemapInsert, RemapIssue, RemapMode,
     RemapSet, WhichKeyGroupName,

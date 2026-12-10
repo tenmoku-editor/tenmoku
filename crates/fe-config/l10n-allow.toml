@@ -89,3 +89,8 @@ reason = "PROJECT_UPDATE_CHANNEL, the en-US text of config-project-update-channe
 file = "src/settings.rs"
 text = "update settings in project files are ignored: a folder can't switch off your update checks"
 reason = "PROJECT_UPDATE, the en-US text of config-project-update-ignored"
+
+[[literal]]
+file = "src/settings.rs"
+text = "clipboard settings in project files are ignored: a folder can't choose what your clipboard history keeps"
+reason = "PROJECT_CLIPBOARD, the en-US text of config-project-clipboard-ignored"

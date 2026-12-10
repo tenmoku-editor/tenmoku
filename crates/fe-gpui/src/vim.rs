@@ -137,6 +137,7 @@ use fe_config::settings::VimQuickScope;
 use fe_editor::decorations::{Decoration, DecorationKind, DecorationSet, ProviderId, Tint};
 use fe_editor::{EditorModel, commands::EditorHost};
 use fe_keymap::{CatalogError, CommandCatalog};
+use fe_ui::clipboard::{self, Origin, OriginKind};
 use fe_vim::{
     CommandLineKind, Registers, Remap, RemapCommand, RemapInsert, RemapIssue, RemapSet, Step,
     VimCommands, VimKey, VimState, VimTarget, WhichKeyGroupName, jump::JumpStyle, search::Pattern,
@@ -728,6 +729,27 @@ pub fn apply_vim_reload(cx: &mut App, enabled: (bool, bool), unnamedplus: (bool,
     }
     if unnamedplus.0 != unnamedplus.1 {
         set_vim_clipboard(cx, unnamedplus.0);
+    }
+}
+
+/// Records in the clipboard history each write a dispatch stored in
+/// `registers` ([`Registers::take_writes`]), with its register (`"` for one
+/// only it holds): a yank as a yank, a delete or change as a delete. A
+/// block's text is its rows joined by line breaks. A `"+` write also went
+/// through [`ViewHost::write_clipboard`]; recorded after it, the register's
+/// origin replaces its copy's in the one entry.
+fn record_register_writes(registers: &mut Registers, cx: &mut App) {
+    for write in registers.take_writes() {
+        let kind = match write.kind {
+            fe_vim::Write::Yank => OriginKind::Yank,
+            fe_vim::Write::Delete { .. } => OriginKind::Delete,
+        };
+        let origin = Origin {
+            register: Some(write.name.unwrap_or('"')),
+            linewise: write.value.linewise,
+            ..Origin::new(kind)
+        };
+        clipboard::record(cx, &write.value.text, origin);
     }
 }
 
@@ -2747,6 +2769,7 @@ impl EditorView {
             }
             _ => state.insert_last_inserted(model, &mut host, &mut registers),
         });
+        record_register_writes(&mut registers, cx);
         cx.default_global::<Vim>().registers = registers;
         let result: Result<_, DispatchError> =
             Ok(Dispatched::new(Effect::Changed).with_transactions(transactions));
@@ -3738,6 +3761,7 @@ impl EditorView {
             registers: &mut registers,
         };
         let result = fe_vim::dispatch(registry, &mut target, invocation);
+        record_register_writes(&mut registers, cx);
         cx.default_global::<Vim>().registers = registers;
         Some(result)
     }
