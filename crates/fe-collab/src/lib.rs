@@ -11,6 +11,9 @@
 //! - [`Replica`] is one participant's state for a document: ot.js's client
 //!   state machine, which keeps at most one batch in flight and transforms
 //!   others' changes past its own.
+//! - [`RoomHost`] is a pairing session on a folder: who is in it, the
+//!   documents they share, and one ordered stream of [`RoomEvent`]s for each
+//!   participant. [`LocalRooms`] holds rooms in this process, on the host.
 //!
 //! One authority orders all changes, so only TP1 has to hold, not TP2 as a
 //! peer-to-peer scheme or a CRDT would need
@@ -23,10 +26,16 @@
 
 mod authority;
 mod change;
+mod local;
 mod replica;
+mod room;
 mod transform;
 
 pub use authority::{Applied, Authority, CHECK_EVERY, MAX_BYTES, MAX_REVISIONS, Refused};
 pub use change::ChangeSet;
+pub use local::{LocalRooms, MAX_CHUNK, MAX_TEXT, QUEUE_LIMIT};
 pub use replica::{Replica, Send};
+pub use room::{
+    DropReason, EndReason, Peer, PeerId, Presence, RoomEvent, RoomHost, RoomOps, RoomSession,
+};
 pub use transform::{transform, transform_seq};

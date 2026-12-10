@@ -1,6 +1,6 @@
 [package]
 name = "fe-collab"
-description = "Live pairing's merge engine: changesets, their OT transform, the host's authority and each client's replica. Must not depend on GPUI."
+description = "Live pairing's merge engine: changesets, their OT transform, the host's authority and each client's replica, and the rooms participants share them in. Must not depend on GPUI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 fe-buffer.workspace = true
+fe-host.workspace = true
 fe-text.workspace = true
 
 [dev-dependencies]
