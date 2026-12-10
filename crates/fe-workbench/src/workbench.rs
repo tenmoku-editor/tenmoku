@@ -36,6 +36,7 @@ use crate::{
     ChatPanel, Dock, GitLogPanel, GitPanel, KEY_CONTEXT, MenuBarView, OutlinePanel, Pane, Picker,
     ProjectPanel, QuickOpen, ReferencesPanel, SearchPanel, StatusBar,
     auto_save::AutoSave,
+    code_search::CodeSearch,
     config_problems::ConfigProblemsPicker,
     disk_sync::DiskSync,
     dock::{DockEvent, ProblemsPanel},
@@ -250,6 +251,8 @@ pub struct Workbench {
     pub(crate) palette: Option<Palette>,
     /// Go to definition, workspace symbols, back and forward.
     pub(crate) nav_state: Nav,
+    /// Ask the Codebase's index, built when first asked for.
+    pub(crate) code_search: CodeSearch,
     status_bar: Entity<StatusBar>,
     status_bar_visible: bool,
     /// The menu bar drawn in the window, where the platform has no native
@@ -769,6 +772,7 @@ impl Workbench {
             recent_picker::record(root, true, cx);
         }
         let nav_state = Nav::new(launch_root.clone(), cx);
+        let code_search = CodeSearch::new(launch_root.clone());
         let status_bar = cx.new(|_| StatusBar::new());
         let toasts = cx.new(|cx| toast::ToastLayer::new(window, cx));
         let inbox = cx.new(|cx| {
@@ -919,6 +923,7 @@ impl Workbench {
             modals,
             palette: None,
             nav_state,
+            code_search,
             status_bar,
             status_bar_visible: true,
             menu_bar: None,

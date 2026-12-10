@@ -8,7 +8,8 @@
 //! background, and until it's done go-to-definition answers by search, with
 //! a capped text search. The index is kept current with the project panel's
 //! watcher batches, held while it builds, then planned, extracted and
-//! updated in the background one batch at a time.
+//! updated in the background one batch at a time: a [`LiveIndex`], as Ask's
+//! code index is.
 //!
 //! Requests read the active editor: its file relative to the root, its
 //! language, its text and its primary selection's head (the one scrolling
@@ -23,27 +24,27 @@
 //! buffer, mapped onto it as it is ([`Workbench::target_of`]).
 
 use std::{
-    mem,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 use fe_buffer::Bias;
 use fe_nav::{
-    Answer, BuildOptions, Definitions, Location, MAX_BATCH_FILES, NavError, NavRequest, Navigation,
-    Precision, Related, SearchNavigation, SymbolIndex,
+    Answer, Definitions, Location, NavError, NavRequest, Navigation, Precision, Related,
+    SearchNavigation, SymbolIndex,
 };
 use fe_project::FsChange;
-use gpui::{App, AppContext as _, Context, Entity, Focusable as _, Task, Window};
+use gpui::{App, AppContext as _, Context, Entity, Focusable as _, Window};
 use kiln_l10n::{Text, text, tr, verbatim};
 
 use crate::{
     Picker, StatusBar, StatusItem, StatusSide, Workbench,
+    live_index::LiveIndex,
     nav_picker::{DefinitionsPicker, SymbolsPicker},
     pane::Reveal,
     pane_toolbar::NavButtons,
@@ -139,31 +140,11 @@ impl Requests {
     }
 }
 
-enum Build {
-    /// No nav command has run with this root yet. Dropping the sender
-    /// closes [`Nav::ready`].
-    NotStarted(Sender<()>),
-    Running {
-        _build: Task<()>,
-    },
-    Done,
-}
-
 /// The workbench's navigation state, for one root.
 pub(crate) struct Nav {
-    root: Option<PathBuf>,
     navigation: Arc<Navigation>,
-    /// Closed once the search provider for `root` is in.
-    ready: Receiver<()>,
-    build: Build,
-    /// Set once the build has created it.
-    index: Option<Arc<RwLock<SymbolIndex>>>,
-    /// Stops the build and the reindexing when the root goes.
-    cancel: Arc<AtomicBool>,
-    /// Watcher batches to apply: held while the build runs, then applied
-    /// one batch at a time, in order.
-    held: Vec<FsChange>,
-    applying: Option<Task<()>>,
+    /// The symbol index, whose search provider goes in once it exists.
+    live: LiveIndex<SymbolIndex>,
     pub(crate) history: NavHistory,
     pub(crate) goto: Requests,
     /// While a peek is asked for, intercepts Esc in its editor, which cancels it
@@ -200,16 +181,18 @@ impl Nav {
             let placeholder = text!("workbench-navigation-symbols-placeholder");
             Picker::new(delegate, placeholder, fe_ui::ui_theme(cx), cx)
         });
-        let (ready_tx, ready) = async_channel::bounded(1);
+        let live = LiveIndex::new(root, |workbench| &mut workbench.nav_state.live)
+            .on_created(|workbench, root, index, _| {
+                let provider = Arc::new(search_provider(root, index));
+                workbench.nav_state.navigation.add(provider, 0);
+            })
+            .on_progress(|workbench, indexed, cx| {
+                let shows = workbench.palette == Some(Palette::Symbols);
+                workbench.nav_state.progress(indexed, shows, cx);
+            });
         Self {
-            root,
             navigation,
-            ready,
-            build: Build::NotStarted(ready_tx),
-            index: None,
-            cancel: Arc::default(),
-            held: Vec::new(),
-            applying: None,
+            live,
             history: NavHistory::default(),
             goto: Requests::default(),
             peek_escape: None,
@@ -230,11 +213,15 @@ impl Nav {
         &self.navigation
     }
 
+    pub(crate) fn root(&self) -> Option<&PathBuf> {
+        self.live.root()
+    }
+
     /// The index's size, for the memory report: nothing before the first
     /// nav command builds it; `None` while files are being written to it,
     /// rather than wait.
     pub(crate) fn index_stats(&self) -> Option<fe_nav::IndexStats> {
-        let Some(index) = &self.index else {
+        let Some(index) = self.live.index() else {
             return Some(fe_nav::IndexStats::default());
         };
         Some(index.try_read().ok()?.stats())
@@ -243,7 +230,7 @@ impl Nav {
     /// The index's files and whether it's complete, once it exists.
     #[cfg(test)]
     pub(crate) fn index_progress(&self) -> Option<(usize, bool)> {
-        self.index.as_ref().map(|index| read(index).progress())
+        self.live.progress()
     }
 
     /// Navigates in `root` from now on, or in none: the old root's build
@@ -251,17 +238,9 @@ impl Nav {
     /// nav command if there's a root. Requests in flight are cancelled; the
     /// history stays.
     pub(crate) fn set_root(&mut self, root: Option<PathBuf>, cx: &mut Context<Workbench>) {
-        self.cancel.store(true, Ordering::Relaxed);
-        self.cancel = Arc::default();
+        self.live.set_root(root);
         self.navigation.remove(SearchNavigation::NAME);
-        let (ready_tx, ready) = async_channel::bounded(1);
-        self.ready = ready;
-        self.build = Build::NotStarted(ready_tx);
-        self.index = None;
-        self.held.clear();
-        self.applying = None;
         self.goto.next();
-        self.root = root;
         self.symbols.update(cx, |picker, cx| {
             picker.delegate.reset();
             cx.notify();
@@ -271,85 +250,22 @@ impl Nav {
     /// Starts building the index the first time, and gives what closes once
     /// its provider is in; `None` without a root.
     pub(crate) fn start(&mut self, cx: &mut Context<Workbench>) -> Option<Receiver<()>> {
-        let root = self.root.clone()?;
-        if let Build::NotStarted(_) = self.build {
-            let Build::NotStarted(ready) = mem::replace(&mut self.build, Build::Done) else {
-                unreachable!("matched above")
-            };
-            self.build = Build::Running {
-                _build: self.spawn_build(root, ready, cx),
-            };
+        let fresh = !self.live.started();
+        #[cfg(test)]
+        if let Some(gate) = self.build_gate.take() {
+            self.live.build_gate = Some(gate);
+        }
+        let ready = self.live.start(cx);
+        #[cfg(test)]
+        {
+            self.builds = self.live.builds;
+        }
+        let ready = ready?;
+        if fresh {
             self.symbols
                 .update(cx, |picker, _| picker.delegate.indexing(Some(0)));
         }
-        Some(self.ready.clone())
-    }
-
-    fn spawn_build(
-        &mut self,
-        root: PathBuf,
-        ready: Sender<()>,
-        cx: &mut Context<Workbench>,
-    ) -> Task<()> {
-        #[cfg(test)]
-        let gate = {
-            self.builds += 1;
-            self.build_gate.take()
-        };
-        let navigation = self.navigation.clone();
-        let cancel = self.cancel.clone();
-        cx.spawn(async move |workbench, cx| {
-            // `SymbolIndex::new` resolves the root on disk.
-            let index = cx
-                .background_spawn({
-                    let root = root.clone();
-                    async move { Arc::new(RwLock::new(SymbolIndex::new(root))) }
-                })
-                .await;
-            navigation.add(Arc::new(search_provider(&root, &index)), 0);
-            drop(ready);
-            let index_ = index.clone();
-            let stored = workbench.update(cx, |workbench, _| {
-                workbench.nav_state.index = Some(index_);
-            });
-            if stored.is_err() {
-                return;
-            }
-            #[cfg(test)]
-            if let Some(gate) = gate {
-                gate.recv().await.ok();
-            }
-            let (sender, batches) = async_channel::unbounded();
-            let build = cx.background_spawn(async move {
-                fe_nav::build(&root, &BuildOptions::default(), cancel.clone(), |batch| {
-                    let mut index = write(&index);
-                    index.extend(batch);
-                    sender.send_blocking(index.progress().0).ok();
-                });
-                let reindex = write(&index).finish();
-                reextract(&index, &reindex.extract, &cancel);
-            });
-            // The channel closes once the build is done.
-            while let Ok(indexed) = batches.recv().await {
-                let updated = workbench.update(cx, |workbench, cx| {
-                    let shows = workbench.palette == Some(Palette::Symbols);
-                    workbench.nav_state.progress(Some(indexed), shows, cx)
-                });
-                if updated.is_err() {
-                    return;
-                }
-            }
-            build.await;
-            workbench
-                .update(cx, |workbench, cx| {
-                    let shows = workbench.palette == Some(Palette::Symbols);
-                    let nav = &mut workbench.nav_state;
-                    nav.build = Build::Done;
-                    nav.apply_held(cx);
-                    nav.progress(None, shows, cx);
-                })
-                .ok();
-        })
+        Some(ready)
     }
 
     /// Tells the symbols picker how many files are indexed, `None` once the
@@ -363,54 +279,15 @@ impl Nav {
         });
     }
 
-    /// A watcher batch, as the project panel got it: held while the index
-    /// builds. Before the index exists it's dropped, since the build will
-    /// see the disk as it is.
+    /// A watcher batch, as the project panel got it, for the index.
     pub(crate) fn fs_changed(&mut self, changes: &[FsChange], cx: &mut Context<Workbench>) {
         crate::ignore_diagnostics::tree_changed(changes, cx);
-        if self.index.is_none() {
-            return;
-        }
-        self.held.extend_from_slice(changes);
-        if let Build::Done = self.build {
-            self.apply_held(cx);
-        }
-    }
-
-    /// Plans the held batches in the background, then extracts the files
-    /// the plan names without the lock and updates the index with them,
-    /// unless an apply is running: they wait for it, so they apply in order.
-    fn apply_held(&mut self, cx: &mut Context<Workbench>) {
-        if self.applying.is_some() || self.held.is_empty() {
-            return;
-        }
-        let Some(index) = self.index.clone() else {
-            return self.held.clear();
-        };
-        let changes = mem::take(&mut self.held);
-        let cancel = self.cancel.clone();
-        let apply = cx.background_spawn(async move {
-            let reindex = write(&index).plan(&changes);
-            reextract(&index, &reindex.extract, &cancel);
-        });
-        self.applying = Some(cx.spawn(async move |workbench, cx| {
-            apply.await;
-            workbench
-                .update(cx, |workbench, cx| {
-                    let shows = workbench.palette == Some(Palette::Symbols);
-                    let nav = &mut workbench.nav_state;
-                    nav.applying = None;
-                    nav.apply_held(cx);
-                    nav.progress(None, shows, cx);
-                })
-                .ok();
-        }));
+        self.live.fs_changed(changes, cx);
     }
 }
 
 impl Drop for Nav {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
         self.goto.cancel.store(true, Ordering::Relaxed);
     }
 }
@@ -422,27 +299,6 @@ fn search_provider(root: &std::path::Path, index: &Arc<RwLock<SymbolIndex>>) -> 
     #[cfg(test)]
     let provider = provider.with_budget(std::time::Duration::from_secs(20));
     provider
-}
-
-/// Extracts `paths` from the index's root, without its lock, and updates
-/// the index with them, a chunk at a time.
-fn reextract(index: &RwLock<SymbolIndex>, paths: &[PathBuf], cancel: &AtomicBool) {
-    if paths.is_empty() {
-        return;
-    }
-    let root = read(index).canonical_root().to_owned();
-    for chunk in paths.chunks(MAX_BATCH_FILES) {
-        let extracted = fe_nav::extract_all(&root, chunk, 0, cancel);
-        write(index).update(extracted);
-    }
-}
-
-fn read(index: &RwLock<SymbolIndex>) -> RwLockReadGuard<'_, SymbolIndex> {
-    index.read().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn write(index: &RwLock<SymbolIndex>) -> RwLockWriteGuard<'_, SymbolIndex> {
-    index.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Shows on the status bar which provider gave the last answer.
@@ -480,7 +336,7 @@ impl Workbench {
     /// A request for the active editor's caret, if its file is under the
     /// root.
     pub(crate) fn nav_request(&self, cx: &App) -> Option<NavRequest> {
-        let root = self.nav_state.root.as_ref()?;
+        let root = self.nav_state.root()?;
         let editor = self.active_editor(cx)?.read(cx);
         let model = editor.model();
         let rel = model.path()?.strip_prefix(root).ok()?.to_owned();
@@ -663,7 +519,7 @@ impl Workbench {
     /// may not have been saved. Any other location is the file's, relative
     /// to the root, as loaded from disk. `None` without a root.
     pub(crate) fn target_of(&self, location: &Location, cx: &App) -> Option<(PathBuf, Reveal)> {
-        let path = self.nav_state.root.as_ref()?.join(&location.rel);
+        let path = self.nav_state.root()?.join(&location.rel);
         let Some((buffer, version)) = location.snapshot else {
             return Some((path, Reveal::bytes(location.range.clone())));
         };
@@ -733,7 +589,7 @@ impl Workbench {
         // Not in a diff's side, which the pane doesn't show a peek over: as
         // go to definition there.
         let peek = peek && self.can_peek(cx);
-        if self.nav_state.root.is_none() {
+        if self.nav_state.root().is_none() {
             let editor = self.active_editor(cx).cloned().filter(|_| peek);
             let status = text!("workbench-navigation-no-folder");
             return self.no_definitions(editor.as_ref(), status, window, cx);

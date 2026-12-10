@@ -135,6 +135,7 @@ mod chat_edit_root_spelling;
 mod clipboard_settings;
 mod close_folder;
 mod closing_brace_hints;
+mod code_search;
 mod coloured_icon_surfaces;
 mod commit_diff_b3;
 mod completion_as_you_type;

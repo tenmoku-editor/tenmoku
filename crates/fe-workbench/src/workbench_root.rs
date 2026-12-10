@@ -144,6 +144,7 @@ impl Workbench {
                         .quick_open
                         .update(cx, |picker, cx| picker.delegate.fs_changed(changes, cx));
                     workbench.nav_state.fs_changed(changes, cx);
+                    workbench.code_search.fs_changed(changes, cx);
                     workbench
                         .git
                         .update(cx, |git, cx| git.fs_changed(changes, cx));
@@ -326,6 +327,7 @@ impl Workbench {
         let references = self.dock.read(cx).references().clone();
         references.update(cx, |references, cx| references.clear(cx));
         self.nav_state.set_root(root.clone(), cx);
+        self.code_search.set_root(root.clone());
         self.panel = panel;
         self.quick_open = quick_open;
         if panel_focused {
