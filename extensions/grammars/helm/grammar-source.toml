@@ -1,0 +1,10 @@
+# Where this extension's WebAssembly grammar comes from: that commit of the
+# repository (gotmpl's pin), fetched whole by scripts/build-grammar-wasm.sh.
+git = "https://github.com/ngalaiko/tree-sitter-go-template"
+rev = "06b2fd2ac32a7be71cdcf925eeeb868a68e2acde"
+# The directory holding parser.c: the helm dialect, the same parser exported
+# under its own name.
+src = "dialects/helm/src"
+# The export tree_sitter_<grammar>, which fixes the file name
+# tree-sitter-<grammar>.wasm.
+grammar = "helm"

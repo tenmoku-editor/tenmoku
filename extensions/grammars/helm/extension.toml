@@ -1,0 +1,16 @@
+id = "tenmoku.grammar_helm"
+name = "Helm template syntax"
+version = "0.19.5"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "helm"
+wasm = "tree-sitter-helm.wasm"
+file_names = ["_helpers.tpl"]
+block_comment = ["{{/*", "*/}}"]
+highlights = "highlights.scm"
+injections = "injections.scm"
+earlier_patterns_win = false
