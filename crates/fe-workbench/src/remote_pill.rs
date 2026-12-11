@@ -56,8 +56,8 @@ pub enum PillState {
     /// Connected: the heartbeat's last round trip, once a pong has come
     /// back (D § 2.5), and the ports forwarded.
     Connected { rtt: Option<Duration>, ports: usize },
-    /// The link dropped and is being tried again (T1991 drives this): the
-    /// attempt, and how long until the next.
+    /// The link dropped and is being tried again (D § 7): the attempt,
+    /// and how long until the next (zero while it runs).
     Reconnecting { attempt: u32, next_in: Duration },
     /// No link, and none being tried: a failed connect, a lost link, or a
     /// disconnect. Edits are kept.

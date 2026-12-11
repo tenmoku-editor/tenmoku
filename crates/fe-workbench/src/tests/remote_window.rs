@@ -16,7 +16,7 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     thread,
 };
 
@@ -24,7 +24,9 @@ use fe_config::recent::ProjectLocation;
 use fe_gpui::{EditorSettings, EditorTheme};
 use fe_host::{DirEntry, DiskStamp, FsHost, ListReply, ListRequest, Stat, WriteError, WriteExpect};
 use fe_remote_client::{ConnectError, Connection, Failed};
-use fe_remote_proto::{Config as MuxConfig, Location, Mux, PathBytes, window::INITIAL_WINDOW};
+use fe_remote_proto::{
+    BUILD, Config as MuxConfig, Location, Mux, PathBytes, SessionToken, window::INITIAL_WINDOW,
+};
 use gpui::{App, AppContext as _, Entity, TestAppContext, VisualTestContext, WindowHandle};
 
 use super::{panel, rows};
@@ -32,6 +34,10 @@ use crate::{
     Dial, Launch, PillAction, Workbench,
     remote_window::{RemoteLink, connect_remote, link_of, pill_entity},
 };
+
+/// A dropped link reconnecting (D § 7): over [`Served::dial_daemon`].
+#[path = "remote_reconnect.rs"]
+mod remote_reconnect;
 
 /// The served folder, as the host has it: not on this machine.
 pub(super) const HOST_ROOT: &str = "/tenmoku-remote-test/app";
@@ -144,22 +150,100 @@ impl Served {
 
     /// Has remote windows connect to a session of these files.
     pub(super) fn dial(&self, cx: &mut App) {
-        let real = dunce::canonicalize(self.real.path()).unwrap();
-        let (calls, dials) = (self.calls.clone(), self.dials.clone());
-        let sign_ins = self.sign_ins.clone();
+        let fs = self.mapped();
+        let (dials, sign_ins) = (self.dials.clone(), self.sign_ins.clone());
         crate::set_dialer(
             cx,
             Arc::new(move |dial: Dial| {
                 dials.lock().unwrap().push(dial.dev_server.clone());
                 (sign_ins.lock().unwrap()).push(dial.sign_in.map(|sign_in| sign_in.helper));
-                let fs = Mapped {
-                    real: real.clone(),
-                    local: fe_project::LocalTreeFs::new(),
-                    calls: calls.clone(),
-                };
-                Ok(session(Arc::new(fs)))
+                Ok(session(Arc::new(fs())))
             }),
         );
+    }
+
+    /// Has remote windows connect to a daemon serving these files, which
+    /// keeps a session whose link drops for its grace, so a reconnect can
+    /// resume it (D § 7).
+    pub(super) fn dial_daemon(&self, cx: &mut App) -> Daemon {
+        // Short, for the socket's path.
+        let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let paths = tenmoku_server::Paths::new(BUILD, Some(dir.path()), Some(dir.path())).unwrap();
+        let clock = tenmoku_server::clock::ManualClock::new();
+        let fs = self.mapped();
+        let config = tenmoku_server::Config {
+            clock: tenmoku_server::clock::Clock::Manual(clock.clone()),
+            grace: tenmoku_server::GRACE,
+            hosts: Arc::new(move || tenmoku_server::Hosts {
+                fs: Arc::new(fs()),
+                ..tenmoku_server::Hosts::local()
+            }),
+            ..Default::default()
+        };
+        let daemon = tenmoku_server::Daemon::claim(paths, config)
+            .unwrap()
+            .expect("no other daemon in the test's folder");
+        let served = Daemon {
+            clock,
+            links: Arc::default(),
+            down: Arc::default(),
+            resumes: Arc::default(),
+            steps: Arc::default(),
+            _dir: dir,
+        };
+        let (links, down, resumes, steps) = (
+            served.links.clone(),
+            served.down.clone(),
+            served.resumes.clone(),
+            served.steps.clone(),
+        );
+        let (dials, sign_ins) = (self.dials.clone(), self.sign_ins.clone());
+        crate::set_dialer(
+            cx,
+            Arc::new(move |dial: Dial| {
+                dials.lock().unwrap().push(dial.dev_server.clone());
+                (sign_ins.lock().unwrap()).push(dial.sign_in.map(|sign_in| sign_in.helper));
+                resumes
+                    .lock()
+                    .unwrap()
+                    .push(dial.resume.as_ref().map(|r| r.session));
+                if down.load(Ordering::SeqCst) {
+                    return Err(Failed {
+                        error: ConnectError::Ssh {
+                            host: "neon".into(),
+                            line: "ssh: connect to host neon port 22: Connection refused".into(),
+                        },
+                        log: String::new(),
+                    });
+                }
+                for step in std::mem::take(&mut *steps.lock().unwrap()) {
+                    (dial.on_state)(step);
+                }
+                let (client, server) = UnixStream::pair().unwrap();
+                links.lock().unwrap().push(client.try_clone().unwrap());
+                let daemon = daemon.clone();
+                thread::spawn(move || {
+                    let _ = daemon.serve(tenmoku_server::socket_link(server).unwrap());
+                });
+                let link = tenmoku_server::socket_link(client).unwrap();
+                let (mux, welcome) =
+                    Mux::client(link, client_mux(), location(), dial.resume).unwrap();
+                Ok(Connection::over(mux, welcome))
+            }),
+        );
+        served
+    }
+
+    /// Makes the server's files: this machine's under the served folder,
+    /// as [`HOST_ROOT`], each call recorded.
+    fn mapped(&self) -> impl Fn() -> Mapped + Send + Sync + 'static {
+        let real = dunce::canonicalize(self.real.path()).unwrap();
+        let calls = self.calls.clone();
+        move || Mapped {
+            real: real.clone(),
+            local: fe_project::LocalTreeFs::new(),
+            calls: calls.clone(),
+        }
     }
 
     /// Whether the host was asked `call` at `path`.
@@ -170,6 +254,55 @@ impl Served {
     /// A file of the served folder, as this machine has it.
     pub(super) fn real(&self, rel: &str) -> PathBuf {
         self.real.path().join(rel)
+    }
+}
+
+/// [`Served::dial_daemon`]'s daemon: its clock, its links, and what each
+/// dial asked.
+pub(super) struct Daemon {
+    /// What the daemon's grace reads.
+    pub(super) clock: tenmoku_server::clock::ManualClock,
+    /// Each link's client end, to cut.
+    links: Arc<Mutex<Vec<UnixStream>>>,
+    /// The host doesn't answer: a dial fails as ssh's does.
+    pub(super) down: Arc<std::sync::atomic::AtomicBool>,
+    /// The session each dial asked to resume.
+    pub(super) resumes: Arc<Mutex<Vec<Option<SessionToken>>>>,
+    /// The steps the next dial reports before it connects, as an install
+    /// on the way does.
+    pub(super) steps: Arc<Mutex<Vec<crate::PillState>>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Daemon {
+    /// Cuts the newest link, as a network that drops does: both ends see
+    /// it end.
+    pub(super) fn cut(&self) {
+        let link = self.links.lock().unwrap().pop().expect("a link");
+        link.shutdown(std::net::Shutdown::Both).ok();
+    }
+
+    /// Makes the host answer, or not.
+    pub(super) fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+}
+
+/// The handshake's mux settings: no heartbeat, which would run on real
+/// time.
+fn client_mux() -> MuxConfig {
+    MuxConfig {
+        heartbeat: None,
+        window: INITIAL_WINDOW,
+        ..MuxConfig::default()
+    }
+}
+
+/// The location the handshake names.
+fn location() -> Location {
+    Location {
+        destination: "neon".into(),
+        path: PathBytes(HOST_ROOT.as_bytes().to_vec()),
     }
 }
 
@@ -185,16 +318,7 @@ fn session(fs: Arc<dyn FsHost>) -> Connection {
     let server = tenmoku_server::socket_link(server).unwrap();
     thread::spawn(move || tenmoku_server::serve(server, config));
     let link = tenmoku_server::socket_link(client).unwrap();
-    let mux = MuxConfig {
-        heartbeat: None,
-        window: INITIAL_WINDOW,
-        ..MuxConfig::default()
-    };
-    let location = Location {
-        destination: "neon".into(),
-        path: PathBytes(HOST_ROOT.as_bytes().to_vec()),
-    };
-    let (mux, welcome) = Mux::client(link, mux, location, None).unwrap();
+    let (mux, welcome) = Mux::client(link, client_mux(), location(), None).unwrap();
     Connection::over(mux, welcome)
 }
 

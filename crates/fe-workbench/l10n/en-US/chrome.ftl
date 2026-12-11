@@ -86,6 +86,13 @@ workbench-remote-menu-sign-in = Sign In
 
 # The notice when a connect fails; its detail says why. $host as typed.
 workbench-remote-cant-connect = Couldn't connect to { $host }
+# The notice when a remote window's link drops and is tried again; it stays
+# in the notification inbox until the link is back. $host as typed.
+workbench-remote-lost = Lost connection to { $host }. Reconnecting…
+workbench-remote-lost-detail = Your edits are kept.
+# The notice when a dropped link can't be resumed: the host's session ended
+# (its grace ran out, or the host restarted). $host as typed.
+workbench-remote-gone = Disconnected from { $host }. Terminals and language servers there were stopped. Your edits are kept: Reconnect from the remote pill to start again.
 # Why a remote folder can't be opened on this platform.
 workbench-remote-unsupported = Remote folders need macOS or Linux.
 # Why a remote folder can't be opened: nothing opens windows (tests).

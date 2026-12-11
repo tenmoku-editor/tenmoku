@@ -17,9 +17,20 @@
 //!   ([`crate::git_askpass`]), installing the server from
 //!   `remote.dev_server`, read from user settings, or the release download.
 //!   The steps are the pill's Connecting and Installing. A failure is
-//!   Disconnected, with a notice of why; the link dropping is Disconnected
-//!   too, and its window's calls fail until Reconnect (reconnecting with
-//!   resume is T1991, which drives Reconnecting).
+//!   Disconnected, with a notice of why, and its window's calls fail until
+//!   Reconnect, which starts a fresh session.
+//! - **A dropped link** (D § 7): EOF, or the heartbeat's missed pongs, puts
+//!   every window on the host in Reconnecting, with one toast, kept in the
+//!   inbox, and the link is dialed again on [`fe_remote_client::Backoff`]'s
+//!   schedule, each attempt asking to resume the session (Reconnect Now
+//!   dials at once; a sign-in prompt waiting pauses it; an install on the
+//!   way shows Installing). Calls wait for the next connection meanwhile,
+//!   typing never does. Resumed, the connection goes into the window's
+//!   [`fe_remote_client::Conn`], where the reads waiting run again, the
+//!   toast is resolved, and each window re-stats its open files as on
+//!   focus. The grace (`remote.reconnect_grace`) ending, or the host
+//!   answering with a fresh session, is Disconnected; a Reconnect after
+//!   that starts a fresh session, and each window's tree lists again.
 //! - **Ways in** ([`open_remote`]): the CLI's and the IPC handoff's
 //!   `ssh://` targets, a remote recent, and a window remote at the last
 //!   quit. A location some window is on already brings that window up.
@@ -48,6 +59,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use fe_host::{HostId, HostSet, ProjectLocation, RemotePath};
@@ -80,6 +92,9 @@ pub struct Dial {
     /// then stops what it's doing (ssh, a sign-in prompt, the server's
     /// download or upload) and fails soon after.
     pub cancel: fe_remote_client::Cancel,
+    /// The session to resume, sent as `Hello.resume`, for a reconnect
+    /// after the link dropped (D § 7); `None` for a fresh session.
+    pub resume: Option<fe_remote_proto::Resume>,
     /// The connect's log, read live by Show Log while it runs: a dialer
     /// writes it, or hands it to the connector.
     pub log: fe_remote_client::Log,
@@ -159,6 +174,24 @@ pub fn root_path(path: &RemotePath) -> PathBuf {
 /// What runs once a link connects.
 type Then = Box<dyn FnOnce(&mut App)>;
 
+/// A dropped link being tried again (D § 7, "Backoff"): each attempt a
+/// fresh connect asking to resume the session, after 1, 2, 4, 8 and 15 s,
+/// then every 30 s, until the grace (`remote.reconnect_grace`) ends.
+struct Reconnecting {
+    backoff: fe_remote_client::Backoff,
+    /// The attempts made, and the one due.
+    attempts: u32,
+    /// The wait before the attempt due, as the pill shows it: zero while
+    /// it runs.
+    next_in: Duration,
+    /// Waits out the backoff, then dials.
+    _timer: Task<()>,
+    /// Ends the reconnecting once the grace is over, whatever is under way
+    /// then: a wait, or an attempt stuck on its handshake, an install or a
+    /// sign-in prompt, which it cancels.
+    _grace: Task<()>,
+}
+
 /// A host's connection, shared by every window on it.
 pub(crate) struct RemoteLink {
     host: HostId,
@@ -208,6 +241,16 @@ pub(crate) struct RemoteLink {
     /// What runs once it's connected: the checks of roots that may be
     /// files.
     on_connected: Vec<Then>,
+    /// The session of the last connection, which a reconnect asks to
+    /// resume.
+    session: Option<fe_remote_proto::SessionToken>,
+    /// While the dropped link is tried again ([`PillState::Reconnecting`]).
+    reconnecting: Option<Reconnecting>,
+    /// The toast saying the link was lost, until it's back or given up.
+    lost_toast: Option<(
+        WeakEntity<crate::workbench::toast::ToastLayer>,
+        crate::workbench::toast::ToastId,
+    )>,
     _dial: Option<Task<()>>,
     /// Waits for the link to drop. Dropped, it lets the connection go.
     _lost: Option<Task<()>>,
@@ -242,6 +285,9 @@ impl RemoteLink {
             windows: Vec::new(),
             prompting: None,
             on_connected: Vec::new(),
+            session: None,
+            reconnecting: None,
+            lost_toast: None,
             _dial: None,
             _lost: None,
             _opens: None,
@@ -270,8 +316,8 @@ impl RemoteLink {
         }
     }
 
-    /// Puts the pill in `state`: what reconnecting (T1991) and the port
-    /// forwards (phase 10) report.
+    /// Puts the pill in `state`, as the screenshots and the port forwards
+    /// (phase 10) do.
     pub(crate) fn set_state(&mut self, state: PillState, cx: &mut Context<Self>) {
         self.state = state;
         cx.notify();
@@ -282,7 +328,9 @@ impl RemoteLink {
     /// stderr and the bootstrap's transcript), else the connect's.
     pub(crate) fn log(&self) -> String {
         #[cfg(unix)]
-        if let Some(connection) = self.conn.as_ref().and_then(|conn| conn.current()) {
+        if self.is_connected()
+            && let Some(connection) = self.conn.as_ref().and_then(|conn| conn.current())
+        {
             let log = connection.log();
             if !log.is_empty() {
                 return log;
@@ -303,6 +351,26 @@ impl RemoteLink {
         self._dial = None;
         // The window's reads fail at once instead of waiting on it.
         self.pending.failed();
+    }
+
+    /// Reports `state` for the dial in progress, as its connect does: a
+    /// test's stalled dial ([`Self::stall_dial`]) waiting on a sign-in
+    /// prompt, which a test's thread can't leave waiting.
+    #[cfg(all(test, unix))]
+    pub(crate) fn dial_reports(&mut self, state: PillState, cx: &mut Context<Self>) {
+        self.step(self.attempt, state, cx);
+    }
+
+    /// The window Sign In brings forward.
+    #[cfg(all(test, unix))]
+    pub(crate) fn prompting(&self) -> Option<AnyWindowHandle> {
+        self.prompting
+    }
+
+    /// The connection its windows call over, once there's been one.
+    #[cfg(all(test, unix))]
+    pub(crate) fn conn(&self) -> Option<fe_remote_client::Conn> {
+        self.conn.clone()
     }
 
     /// Wakes the tabs following the log.
@@ -355,15 +423,28 @@ impl RemoteLink {
         if self.dialing || self.is_connected() {
             return;
         }
+        // A fresh session, whatever a drop was trying to resume.
+        self.reconnecting = None;
         self.fresh = false;
-        self.attempt += 1;
-        self.dialing = true;
-        self.cancelled = None;
         self.prompting = prompting;
         self.state = PillState::Connecting;
         self.log.clear();
         #[cfg(unix)]
         self.pending.wait();
+        self.dial(None, prompting, cx);
+    }
+
+    /// Starts a connect, asking to resume `resume` if given, with ssh's
+    /// prompts in `prompting`.
+    fn dial(
+        &mut self,
+        resume: Option<fe_remote_proto::Resume>,
+        prompting: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        self.attempt += 1;
+        self.dialing = true;
+        self.cancelled = None;
         cx.notify();
         cx.refresh_windows();
         let (states, stepped) = async_channel::unbounded();
@@ -388,6 +469,7 @@ impl RemoteLink {
             dev_server,
             on_state,
             cancel,
+            resume,
         };
         let dialer = dialer(cx);
         let connecting = cx.background_spawn(async move { dialer(dial) });
@@ -446,6 +528,25 @@ impl RemoteLink {
         if attempt != self.attempt || !self.dialing {
             return;
         }
+        let state = match (&mut self.reconnecting, state) {
+            // A reconnect's connecting is still Reconnecting, its attempt
+            // running; an install on the way shows (D § 4).
+            (Some(reconnecting), PillState::Connecting) => {
+                reconnecting.backoff.resume();
+                reconnecting.next_in = Duration::ZERO;
+                PillState::Reconnecting {
+                    attempt: reconnecting.attempts,
+                    next_in: Duration::ZERO,
+                }
+            }
+            // A sign-in prompt waits for the user: the schedule waits with
+            // it (D § 7).
+            (Some(reconnecting), PillState::NeedsSignIn) => {
+                reconnecting.backoff.pause();
+                PillState::NeedsSignIn
+            }
+            (_, state) => state,
+        };
         if self.state != state {
             self.note(format!("{state:?}"));
             self.wake();
@@ -479,6 +580,14 @@ impl RemoteLink {
         self.wake();
         match ended {
             Ok(connection) => self.connected(connection, cx),
+            // An attempt to resume that failed: the next is scheduled.
+            Err(failed) if self.reconnecting.is_some() => {
+                let error = failed.error.to_string();
+                self.log.push_str(&failed.log);
+                self.note(&error);
+                log::info!("can't reconnect to {} yet: {error}", self.host);
+                self.schedule(cx);
+            }
             Err(failed) => {
                 let error = failed.error.to_string();
                 self.log = failed.log;
@@ -496,12 +605,29 @@ impl RemoteLink {
     #[cfg(unix)]
     fn connected(&mut self, connection: Connection, cx: &mut Context<Self>) {
         use fe_remote_client::{Conn, RemoteHost};
-        let conn = match self.conn.take() {
+        let session = connection.welcome().session;
+        if self.reconnecting.is_some() && self.session != Some(session) {
+            // The daemon has no such session: what it held there is gone,
+            // and the window is disconnected until Reconnect starts afresh
+            // (D § 7).
+            cx.background_spawn(async move { connection.close() })
+                .detach();
+            self.note(verbatim!(
+                "the session was gone: the host started a fresh one"
+            ));
+            self.gave_up(cx);
+            return;
+        }
+        let reconnected = self.conn.is_some();
+        self.reconnecting = None;
+        self.session = Some(session);
+        let (conn, fresh) = match self.conn.take() {
+            // The reads waiting for the link run again on it.
             Some(conn) => {
-                conn.reconnected(connection);
-                conn
+                let resumed = conn.reconnected(connection);
+                (conn, !resumed)
             }
-            None => Conn::new(connection),
+            None => (Conn::new(connection), false),
         };
         self.pending.ready(RemoteHost::new(conn.clone()));
         // The connection's log has the connect's transcript from here.
@@ -512,8 +638,7 @@ impl RemoteLink {
             rtt: None,
             ports: 0,
         };
-        // The link dropping: until T1991 resumes the session, the window
-        // is disconnected.
+        // The link dropping: tried again, resuming the session.
         let attempt = self.attempt;
         self._lost = current.map(|connection| {
             cx.spawn(async move |link, cx| {
@@ -522,7 +647,7 @@ impl RemoteLink {
                 (link.update(cx, |link, cx| {
                     if link.attempt == attempt && link.is_connected() {
                         link.note(format!(verbatim!("the link was lost: {:?}"), lost));
-                        link.disconnected(cx);
+                        link.lost(cx);
                     }
                 }))
                 .ok();
@@ -546,6 +671,10 @@ impl RemoteLink {
         for then in std::mem::take(&mut self.on_connected) {
             cx.defer(then);
         }
+        if reconnected {
+            self.resolve_lost_toast(cx);
+            self.back(fresh, cx);
+        }
     }
 
     #[cfg(not(unix))]
@@ -553,9 +682,184 @@ impl RemoteLink {
         connection.close();
     }
 
+    /// The link is back after a drop or a disconnect: each window checks
+    /// its open files against the host, as on focus (D § 7, "On resume"),
+    /// and, on a fresh session, whose watches the old one's were, lists
+    /// its tree again.
+    fn back(&self, fresh: bool, cx: &mut Context<Self>) {
+        for (window, workbench) in self.windows.clone() {
+            cx.defer(move |cx| {
+                let Some(workbench) = workbench.upgrade() else {
+                    return;
+                };
+                (window.update(cx, |_, window, cx| {
+                    workbench.update(cx, |workbench, cx| {
+                        if fresh {
+                            (workbench.panel().clone()).update(cx, |panel, cx| panel.relist(cx));
+                        }
+                        workbench.check_open_files(window, cx);
+                    })
+                }))
+                .ok();
+            });
+        }
+    }
+
+    /// The link dropped (EOF, or the heartbeat's missed pongs): every
+    /// window on the host shows Reconnecting, and the link is tried again
+    /// on the backoff's schedule, resuming the session, until its grace
+    /// ends (D § 7). Calls wait for the next connection meanwhile, and
+    /// typing never does.
+    fn lost(&mut self, cx: &mut Context<Self>) {
+        self._lost = None;
+        self._opens = None;
+        #[cfg(unix)]
+        if let Some(connection) = self.conn.as_ref().and_then(|conn| conn.current()) {
+            // Its log is what's wanted now: kept past the connection.
+            let notes = std::mem::replace(&mut self.log, connection.log());
+            self.log.push_str(&notes);
+        }
+        let minutes = (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
+            .map_or(10, |settings| settings.settings().remote.reconnect_grace);
+        let grace = Duration::from_secs(u64::from(minutes) * 60);
+        let now = cx.background_executor().now();
+        let grace_over = cx.spawn(async move |link, cx| {
+            cx.background_executor().timer(grace).await;
+            (link.update(cx, |link, cx| {
+                link.note(verbatim!("the session's grace ended"));
+                link.gave_up(cx);
+            }))
+            .ok();
+        });
+        self.reconnecting = Some(Reconnecting {
+            backoff: fe_remote_client::Backoff::new(now, grace),
+            attempts: 0,
+            next_in: Duration::ZERO,
+            _timer: Task::ready(()),
+            _grace: grace_over,
+        });
+        self.show_lost_toast(cx);
+        self.schedule(cx);
+    }
+
+    /// Waits for the next attempt the backoff gives, Reconnecting showing
+    /// it; with none left inside the grace, for the grace to end, which
+    /// its own timer sees to.
+    fn schedule(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let Some(reconnecting) = &mut self.reconnecting else {
+            return;
+        };
+        reconnecting.backoff.resume();
+        let wait = match reconnecting.backoff.next_wait(now) {
+            Some(wait) => {
+                reconnecting.attempts += 1;
+                reconnecting._timer = cx.spawn(async move |link, cx| {
+                    cx.background_executor().timer(wait).await;
+                    (link.update(cx, |link, cx| link.redial(cx))).ok();
+                });
+                wait
+            }
+            None => {
+                reconnecting._timer = Task::ready(());
+                reconnecting.backoff.left(now)
+            }
+        };
+        reconnecting.next_in = wait;
+        self.state = PillState::Reconnecting {
+            attempt: reconnecting.attempts.max(1),
+            next_in: wait,
+        };
+        cx.notify();
+        cx.refresh_windows();
+    }
+
+    /// Makes the attempt due, resuming the session, with any sign-in
+    /// prompt in a window on the host.
+    fn redial(&mut self, cx: &mut Context<Self>) {
+        if self.dialing {
+            return;
+        }
+        let Some(reconnecting) = &mut self.reconnecting else {
+            return;
+        };
+        reconnecting._timer = Task::ready(());
+        reconnecting.next_in = Duration::ZERO;
+        self.state = PillState::Reconnecting {
+            attempt: reconnecting.attempts.max(1),
+            next_in: Duration::ZERO,
+        };
+        let resume = self.session.map(|session| fe_remote_proto::Resume {
+            session,
+            // No stream resumes yet: the ptys' is parts 9 and 10.
+            streams: Vec::new(),
+        });
+        // Sign In brings forward the window the prompt is in.
+        self.prompting = (self.prompting)
+            .filter(|window| self.windows.iter().any(|(w, _)| w == window))
+            .or_else(|| self.windows.first().map(|(window, _)| *window));
+        self.dial(resume, self.prompting, cx);
+    }
+
+    /// Reconnect Now: the attempt due runs at once, unless one is running.
+    pub(crate) fn reconnect_now(&mut self, cx: &mut Context<Self>) {
+        if let Some(reconnecting) = &mut self.reconnecting
+            && !self.dialing
+        {
+            // Counted as the attempt it stands in for, if none was due.
+            if reconnecting.next_in.is_zero() {
+                reconnecting.attempts += 1;
+            }
+            self.redial(cx);
+        }
+    }
+
+    /// The grace ended, or the daemon had no such session: Disconnected,
+    /// with Reconnect to start a fresh session.
+    fn gave_up(&mut self, cx: &mut Context<Self>) {
+        self.attempt += 1;
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+        self.disconnected(cx);
+        let title = tr!("workbench-remote-gone", host = self.host_label());
+        Workbench::notify(cx, log::Level::Warn, title.to_string(), None);
+    }
+
+    /// Shows that the link was lost, in the active window if it's one on
+    /// the host, else in the host's first: one toast for every window,
+    /// kept in the inbox until the link is back or given up.
+    fn show_lost_toast(&mut self, cx: &mut Context<Self>) {
+        self.resolve_lost_toast(cx);
+        let active = cx.active_window();
+        let workbench = (self.windows.iter())
+            .find(|(window, _)| Some(*window) == active)
+            .or_else(|| self.windows.first())
+            .and_then(|(_, workbench)| workbench.upgrade());
+        let Some(workbench) = workbench else {
+            return;
+        };
+        let layer = workbench.read(cx).toasts.clone();
+        let message = tr!("workbench-remote-lost", host = self.host_label());
+        let toast = crate::workbench::toast::Toast::warning(message.to_string())
+            .detail(tr!("workbench-remote-lost-detail").to_string());
+        let id = layer.update(cx, |layer, cx| layer.push(toast, cx));
+        self.lost_toast = Some((layer.downgrade(), id));
+    }
+
+    /// The link is back, or given up: the lost toast is dealt with.
+    fn resolve_lost_toast(&mut self, cx: &mut Context<Self>) {
+        if let Some((layer, id)) = self.lost_toast.take() {
+            (layer.update(cx, |layer, cx| layer.dismiss(id, cx))).ok();
+        }
+    }
+
     /// No connection, and none being made: its windows' calls fail.
     fn disconnected(&mut self, cx: &mut Context<Self>) {
+        let was_connected = self.is_connected();
         self.dialing = false;
+        self.reconnecting = None;
+        self.resolve_lost_toast(cx);
         self.wake();
         self.state = PillState::Disconnected;
         self._lost = None;
@@ -565,8 +869,9 @@ impl RemoteLink {
         {
             if let Some(conn) = &self.conn {
                 // Its log, ssh's stderr and the bootstrap's, is what's
-                // wanted now: keep it past the connection.
-                if let Some(connection) = conn.current() {
+                // wanted now: keep it past the connection. A dropped
+                // link's was kept as it dropped.
+                if was_connected && let Some(connection) = conn.current() {
                     let kept = connection.log();
                     let notes = std::mem::replace(&mut self.log, kept);
                     self.log.push_str(&notes);
@@ -578,6 +883,8 @@ impl RemoteLink {
             }
             self.pending.failed();
         }
+        #[cfg(not(unix))]
+        let _ = was_connected;
         cx.notify();
         cx.refresh_windows();
     }
@@ -1045,7 +1352,8 @@ pub(crate) fn run_action(
         PillAction::Cancel | PillAction::Disconnect => {
             link.update(cx, |link, cx| link.disconnect(cx));
         }
-        PillAction::Reconnect | PillAction::ReconnectNow => {
+        PillAction::ReconnectNow => link.update(cx, |link, cx| link.reconnect_now(cx)),
+        PillAction::Reconnect => {
             let handle = window.window_handle();
             link.update(cx, |link, cx| link.connect(Some(handle), cx));
             if let Some(workbench) = workbench.upgrade()
@@ -1251,7 +1559,7 @@ fn ssh_dial(dial: Dial) -> Result<Connection, Failed> {
             answer: Arc::new(|_, _| None),
         }),
     };
-    connector.connect_logged(&dial.cancel, dial.log.clone(), move |state| {
+    connector.connect_resuming(dial.resume, &dial.cancel, dial.log.clone(), move |state| {
         if let Some(state) = pill_state_of(state) {
             on_state(state);
         }

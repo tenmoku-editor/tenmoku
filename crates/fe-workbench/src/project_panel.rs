@@ -596,52 +596,22 @@ impl ProjectPanel {
     /// entries too if `show_ignored`; the tree it replaces, if any, goes.
     fn start(&mut self, show_ignored: bool, cx: &mut Context<Self>) {
         let options = TreeOptions { show_ignored };
-        // `cx.is_test()` also covers other crates' tests, where `cfg!(test)` is off.
-        let in_tests = cfg!(test) || cx.is_test();
-        let host = self.hosts.watch.clone();
         let fs = self.hosts.fs.clone();
         // The answer comes with the tree.
         let asked = self.ask_repository();
         let watch = self.root.clone().map(|root| {
-            let (sender, batches) = async_channel::unbounded::<Vec<FsChange>>();
-            let opened = cx.background_spawn(async move {
-                // Watching first, so changes made while the root lists still
-                // arrive. Not in tests, which hand batches to
-                // `apply_fs_changes`: GPUI's test scheduler rejects wakeups
-                // from the watcher's thread.
-                let watcher = if in_tests {
-                    drop(sender);
-                    None
-                } else {
-                    (host.watch(&root))
-                        .inspect_err(|error| {
-                            log::warn!("{} won't update on changes: {error}", root.display())
-                        })
-                        .ok()
-                        .and_then(|watch| forward(watch, sender))
-                };
-                let repo = in_git_repository(&root, &*fs);
-                (FileTree::open_on(&root, options, &*fs), repo, watcher)
-            });
-            cx.spawn(async move |this, cx| {
-                let (tree, repo, _watcher) = opened.await;
-                let opened = this.update(cx, |panel, cx| {
+            self.follow_root(
+                root.clone(),
+                move || {
+                    let repo = in_git_repository(&root, &*fs);
+                    (FileTree::open_on(&root, options, &*fs), repo)
+                },
+                move |panel, (tree, repo), cx| {
                     panel.repository_found(asked, repo, cx);
-                    panel.opened(tree, cx)
-                });
-                if opened.is_err() {
-                    return;
-                }
-                while let Ok(mut changes) = batches.recv().await {
-                    while let Ok(more) = batches.try_recv() {
-                        changes.extend(more);
-                    }
-                    let applied = this.update(cx, |panel, cx| panel.apply_fs_changes(&changes, cx));
-                    if applied.is_err() {
-                        break;
-                    }
-                }
-            })
+                    panel.opened(tree, cx);
+                },
+                cx,
+            )
         });
         self.state = if self.root.is_some() {
             State::Opening
@@ -650,6 +620,86 @@ impl ProjectPanel {
         };
         self._watch = watch;
         self._repo_poll = self.poll_repository(cx);
+    }
+
+    /// Stops asking whether the root is in a repository
+    /// ([`Self::poll_repository`]): a remote window's test whose link is
+    /// down runs background work on its own thread, where the poll's stat,
+    /// waiting for the link to come back, would hold it.
+    #[cfg(all(test, unix))]
+    pub(crate) fn stop_polling_repository(&mut self) {
+        self._repo_poll = Task::ready(());
+    }
+
+    /// The host's session started afresh (a remote window's Reconnect once
+    /// its grace was over, D § 7): the old session's watch went with it,
+    /// and what changed meanwhile isn't known. Watches the root again and
+    /// lists the folders shown again, keeping what's expanded and
+    /// selected; a tree that never opened opens again.
+    pub(crate) fn relist(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        if !matches!(self.state, State::Open(_)) {
+            self.reopen(cx);
+            return;
+        }
+        let watch = self.follow_root(
+            root,
+            || (),
+            |panel, (), cx| panel.apply_fs_changes(&[FsChange::Rescan], cx),
+            cx,
+        );
+        self._watch = Some(watch);
+    }
+
+    /// Watches `root` through the window's hosts, then, in the background,
+    /// runs `then`, whose answer `landed` takes here: watching first, so
+    /// a change made meanwhile still arrives. Each batch of changes is
+    /// applied after it, until the task returned is dropped.
+    fn follow_root<T: Send + 'static>(
+        &self,
+        root: PathBuf,
+        then: impl FnOnce() -> T + Send + 'static,
+        landed: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        // `cx.is_test()` also covers other crates' tests, where `cfg!(test)` is off.
+        let in_tests = cfg!(test) || cx.is_test();
+        let host = self.hosts.watch.clone();
+        let (sender, batches) = async_channel::unbounded::<Vec<FsChange>>();
+        let watched = cx.background_spawn(async move {
+            // Not in tests, which hand batches to `apply_fs_changes`:
+            // GPUI's test scheduler rejects wakeups from the watcher's
+            // thread.
+            let watcher = if in_tests {
+                drop(sender);
+                None
+            } else {
+                (host.watch(&root))
+                    .inspect_err(|error| {
+                        log::warn!("{} won't update on changes: {error}", root.display())
+                    })
+                    .ok()
+                    .and_then(|watch| forward(watch, sender))
+            };
+            (then(), watcher)
+        });
+        cx.spawn(async move |this, cx| {
+            let (answer, _watcher) = watched.await;
+            if (this.update(cx, |panel, cx| landed(panel, answer, cx))).is_err() {
+                return;
+            }
+            while let Ok(mut changes) = batches.recv().await {
+                while let Ok(more) = batches.try_recv() {
+                    changes.extend(more);
+                }
+                let applied = this.update(cx, |panel, cx| panel.apply_fs_changes(&changes, cx));
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
     }
 
     /// Asks every [`REPOSITORY_POLL`], while no statuses show, whether the
