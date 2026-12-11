@@ -24,7 +24,7 @@ use std::{cell::Cell, collections::HashMap, io, path::PathBuf, rc::Rc};
 use fe_command::{Invocation, Source};
 use fe_config::first_run::{self, Outcome};
 use fe_gpui::commands::RunCommand;
-use fe_ui::{ActiveTheme as _, Button, Switch, Tooltip};
+use fe_ui::{ActiveTheme as _, Button, Switch};
 use gpui::{
     AnyElement, App, AppContext as _, Context, FocusHandle, Global, InteractiveElement as _,
     IntoElement, KeyContext, KeyDownEvent, ParentElement as _, Pixels, Render, Role, ScrollHandle,
@@ -1157,16 +1157,12 @@ impl SetupWizard {
 
     fn render_footer(&self, cx: &mut Context<Self>) -> gpui::Div {
         let colors = cx.theme().colors;
-        let ui = fe_ui::ui_theme(cx);
         let stop = self.stop;
         let skip = Button::new(verbatim!("setup-skip"), text!("workbench-setup-skip"))
             .ghost()
             .debug_selector(|| "setup-skip".into())
             .when(stop == Stop::Skip, |button| button.aria_active_descendant())
-            .tooltip(move |_, cx| {
-                let tooltip = tr!("workbench-setup-skip-tooltip");
-                cx.new(|_| Tooltip::new(tooltip, None::<&str>, &ui)).into()
-            })
+            .tooltip(fe_ui::tooltip_text(tr!("workbench-setup-skip-tooltip")))
             .on_click(cx.listener(|this, _, window, cx| this.close(Outcome::Skipped, window, cx)));
         let skip = self.node(skip, Role::Button, tr!("workbench-setup-skip"));
         let dots = (0..steps().len()).map(|page| {

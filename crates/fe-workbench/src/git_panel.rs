@@ -118,7 +118,7 @@ use fe_git::{ChangeKind, FileStatus, GitError, Grant, Repo, SplitStatus};
 use fe_gpui::{EditorView, commands::RunCommand};
 use fe_ui::{
     ActiveTheme as _, Button, Checkbox, FamilySlot, FontFamilies, Icon, IconButton, ROW_HEIGHT,
-    TextInput, Tooltip, file_icon_ref,
+    TextInput, file_icon_ref,
 };
 use fe_vim::{CommandLineKind, Mode};
 use gpui::{
@@ -1486,10 +1486,7 @@ impl GitPanel {
                     tooltip.clone(),
                     &ui,
                 )
-                .tooltip(move |_, cx| {
-                    cx.new(|_| Tooltip::new(tooltip.clone(), None::<&str>, &ui))
-                        .into()
-                })
+                .tooltip(fe_ui::tooltip_text(tooltip))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     (panel.update(cx, |panel, cx| panel.run(target, action, window, cx))).ok();
@@ -1501,7 +1498,6 @@ impl GitPanel {
     /// checked if its files are staged, and toggling stages or unstages
     /// them.
     fn checkbox(&self, at: usize, target: Row, group: Group, cx: &mut Context<Self>) -> Checkbox {
-        let ui = fe_ui::ui_theme(cx);
         let panel = cx.weak_entity();
         let action = Action::toggle(group);
         let tooltip = action.tooltip(target);
@@ -1512,10 +1508,7 @@ impl GitPanel {
             .name(tooltip.clone())
             .debug_selector(move || selector)
             .flex_none()
-            .tooltip(move |_, cx| {
-                cx.new(|_| Tooltip::new(tooltip.clone(), None::<&str>, &ui))
-                    .into()
-            })
+            .tooltip(fe_ui::tooltip_text(tooltip))
             .on_change(move |_, window, cx| {
                 // Not a click on the row, which opens its diff.
                 cx.stop_propagation();
@@ -1711,7 +1704,6 @@ impl GitPanel {
             .extend([(title.clone(), agent), (review.clone(), agent)]);
         let target = Row::Header(Group::Lane(id));
         let tooltip = Action::ReviewLane.tooltip(target);
-        let ui = fe_ui::ui_theme(cx);
         let link = div()
             .id(SharedString::from(self.button_id(at, Action::ReviewLane)))
             .debug_selector(move || review_selector(id))
@@ -1719,10 +1711,7 @@ impl GitPanel {
             .cursor(CursorStyle::PointingHand)
             .text_color(agent)
             .hover(|link| link.underline())
-            .tooltip(move |_, cx| {
-                cx.new(|_| Tooltip::new(tooltip.clone(), None::<&str>, &ui))
-                    .into()
-            })
+            .tooltip(fe_ui::tooltip_text(tooltip))
             .on_click(cx.listener(move |panel, _, window, cx| {
                 cx.stop_propagation();
                 panel.run(target, Action::ReviewLane, window, cx);
@@ -2711,7 +2700,6 @@ impl GitPanel {
     /// can't run, its tooltip saying so, or while a commit runs; and
     /// "Drafting…" while it's asked for.
     fn render_draft_button(&self, commit: &CommitBox, cx: &mut Context<Self>) -> Button {
-        let ui = fe_ui::ui_theme(cx);
         let staged = self.staged_in_repository();
         let reason = (self.workbench(cx))
             .and_then(|workbench| workbench.read(cx).draft_unavailable(staged, cx));
@@ -2735,10 +2723,7 @@ impl GitPanel {
             .small()
             .disabled(!enabled)
             .when_some(reason, |button, reason| {
-                button.tooltip(move |_, cx| {
-                    cx.new(|_| Tooltip::new(reason.clone(), None::<&str>, &ui))
-                        .into()
-                })
+                button.tooltip(fe_ui::tooltip_text(reason))
             })
             .on_click(move |_, window, cx| {
                 (panel.update(cx, |panel, cx| panel.draft(window, cx))).ok();

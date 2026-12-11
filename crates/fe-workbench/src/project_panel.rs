@@ -2054,11 +2054,7 @@ fn restricted_shield(root: &Restricted, window: &mut Window, cx: &mut App) -> gp
                 log::warn!("{error}");
             }
         })
-        .tooltip(move |_, cx| {
-            let tooltip =
-                fe_ui::Tooltip::new(tooltip.clone(), None::<SharedString>, &fe_ui::ui_theme(cx));
-            cx.new(|_| tooltip).into()
-        });
+        .tooltip(fe_ui::tooltip_text(tooltip));
     let states = fe_ui::States {
         description: Some(detail),
         ..fe_ui::States::default()

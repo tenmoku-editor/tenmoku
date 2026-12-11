@@ -24,11 +24,11 @@
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-use fe_ui::{ActiveTheme as _, Button, Icon, MenuEntry, MenuInput, PopupMenu, Role, Tooltip, node};
+use fe_ui::{ActiveTheme as _, Button, Icon, MenuEntry, MenuInput, PopupMenu, Role, node};
 use gpui::{
-    AnyElement, AppContext as _, Bounds, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, anchored, canvas, deferred, div, point, px,
+    AnyElement, Bounds, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    WeakEntity, Window, anchored, canvas, deferred, div, point, px,
 };
 use kiln_l10n::{Text, tr, verbatim};
 
@@ -539,7 +539,7 @@ impl Render for RemotePill {
             .min_w_0()
             .h(px(20.))
             .debug_selector(|| PILL_ID.into())
-            .tooltip(move |_, cx| {
+            .tooltip(move |window, cx| {
                 // Read as it shows: the round trip moves on its own.
                 let link = tip_link.read(cx);
                 let (host, state) = (link.host_label(), link.pill_state().clone());
@@ -548,10 +548,10 @@ impl Render for RemotePill {
                     state: &state,
                 }
                 .tooltip();
-                let tooltip = Tooltip::new(text, None::<SharedString>, &fe_ui::ui_theme(cx));
                 #[cfg(test)]
-                crate::title_bar::LAST_TOOLTIP.with_borrow_mut(|last| *last = Some(tooltip.text()));
-                cx.new(|_| tooltip).into()
+                crate::title_bar::LAST_TOOLTIP
+                    .with_borrow_mut(|last| *last = Some(text.to_string()));
+                fe_ui::tooltip_text(text)(window, cx)
             })
             .on_click(move |_, window, cx| {
                 (entity.update(cx, |pill, cx| pill.toggle_menu(window, cx))).ok();

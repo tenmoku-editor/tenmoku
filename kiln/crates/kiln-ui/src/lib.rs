@@ -119,7 +119,7 @@ pub use theme::{
     set_theme, set_theme_mode, set_themes, set_ui_theme, system_appearance_changed, ui_theme,
 };
 pub use toggle_button::ToggleButton;
-pub use tooltip::Tooltip;
+pub use tooltip::{Tooltip, tooltip_text, tooltip_with_shortcut};
 pub use tree::{Tree, TreeEvent, TreeModel};
 pub use tree_row::{CHEVRON_WIDTH, ICON_SIZE, TREE_INDENT, TreeRow};
 // A tree row's badge column, and the dot a folder's mark is.

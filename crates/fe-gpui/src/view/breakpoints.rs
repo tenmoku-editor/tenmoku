@@ -35,10 +35,10 @@ use std::{path::Path, rc::Rc};
 use fe_buffer::{Anchor, Bias, Version};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AccessibleAction, AnyElement, App, AppContext as _, AvailableSpace, Bounds, Context,
-    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
-    Point, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
-    anchored, deferred, div, px, size,
+    AccessibleAction, AnyElement, App, AvailableSpace, Bounds, Context, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, anchored, deferred, div, px,
+    size,
 };
 use kiln_l10n::tr;
 
@@ -643,7 +643,6 @@ impl EditorView {
         for (_, bounds, _) in targets {
             column = column.union(bounds);
         }
-        let ui = fe_ui::ui_theme(cx);
         // Named only for a screen reader: a frame's labels aren't free.
         let named = window.is_a11y_active();
         let mut children = Vec::with_capacity(targets.len());
@@ -657,10 +656,8 @@ impl EditorView {
                 .top(bounds.top() - column.top())
                 .w(bounds.size.width)
                 .h(bounds.size.height)
-                .tooltip(move |_, cx| {
-                    let tip = row_label(row, mark.as_ref());
-                    cx.new(move |_| fe_ui::Tooltip::new(tip, None::<SharedString>, &ui))
-                        .into()
+                .tooltip(move |window, cx| {
+                    fe_ui::tooltip_text(row_label(row, mark.as_ref()))(window, cx)
                 })
                 // A screen reader's Click toggles, as a click does; the
                 // pointer's own go through the editor.

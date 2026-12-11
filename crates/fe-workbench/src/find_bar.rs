@@ -66,7 +66,7 @@ use fe_editor::Movement;
 use fe_gpui::{EditorView, commands::RunCommand};
 use fe_ui::{
     ActiveTheme as _, Button, FamilySlot, FontFamilies, Icon, IconButton, TextInput,
-    TextInputEvent, ToggleButton, Tooltip, UiTheme, focus_ring, node, radius,
+    TextInputEvent, ToggleButton, UiTheme, focus_ring, node, radius,
 };
 use fe_vim::search::{
     Deadline, FindQuery, Interrupted, Pattern, PatternError, matches_reaching_until,
@@ -1347,11 +1347,7 @@ impl RenderOnce for VimCommand {
             .flex_shrink(1.)
             .min_w_0()
             .cursor_pointer()
-            .tooltip(move |_, cx| {
-                let tooltip =
-                    Tooltip::new(tooltip.clone(), None::<SharedString>, &fe_ui::ui_theme(cx));
-                cx.new(|_| tooltip).into()
-            })
+            .tooltip(fe_ui::tooltip_text(tooltip))
             // Copying leaves focus where it was: this runs before GPUI's
             // own focus on a mouse down, which a prevented default skips.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())

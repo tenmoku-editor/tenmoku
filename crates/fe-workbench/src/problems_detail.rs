@@ -45,7 +45,7 @@ use fe_editor::diagnostics::Problem;
 use fe_gpui::EditorView;
 use fe_lsp::{CodeAction, EditTarget, FileEdits, code_action::CodeActionQuery};
 use fe_text::Text;
-use fe_ui::{ActiveTheme as _, Button, CODE_SMALL, FamilySlot, FontFamilies, Tooltip, UI_SMALL};
+use fe_ui::{ActiveTheme as _, Button, CODE_SMALL, FamilySlot, FontFamilies, UI_SMALL};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, InteractiveElement as _,
     IntoElement as _, ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _,
@@ -701,10 +701,7 @@ impl ProblemsPanel {
                 .child(button);
             match blocked.clone() {
                 Some(reason) => wrapper
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| Tooltip::new(reason.clone(), None::<&str>, &ui))
-                            .into()
-                    })
+                    .tooltip(fe_ui::tooltip_text(reason))
                     .into_any_element(),
                 None => wrapper.into_any_element(),
             }

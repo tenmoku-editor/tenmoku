@@ -62,7 +62,7 @@ use std::{
 
 use fe_git::{ChangeKind, LogCommit, Repo};
 use fe_gpui::{EditorTheme, commands::RunCommand};
-use fe_ui::{Icon, IconButton, IconRef, ROW_HEIGHT, Tooltip, file_icon_ref};
+use fe_ui::{Icon, IconButton, IconRef, ROW_HEIGHT, file_icon_ref};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, FocusHandle, Focusable,
     FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyContext,
@@ -796,10 +796,7 @@ impl CommitDiffView {
         let commit = self.diff.read(cx).commit().commit.clone();
         let none = self.stops.is_empty();
         let button = |id: &'static str, icon, key: &'static str| {
-            IconButton::new(id, icon, tr!(key), &ui).tooltip(move |_, cx| {
-                let tooltip = Tooltip::new(tr!(key), None::<String>, &fe_ui::ui_theme(cx));
-                cx.new(|_| tooltip).into()
-            })
+            IconButton::new(id, icon, tr!(key), &ui).tooltip(fe_ui::tooltip_text(tr!(key)))
         };
         let previous = button(
             "commit-diff-previous",

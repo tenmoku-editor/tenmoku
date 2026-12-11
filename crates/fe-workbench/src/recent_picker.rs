@@ -30,9 +30,7 @@ use std::path::{Path, PathBuf};
 
 use fe_config::recent::{self, Entry, ProjectLocation, RecentList};
 use fe_gpui::EditorView;
-use fe_ui::{
-    HighlightedLabel, Icon, IconButton, Tooltip, char_ranges, file_icon_ref, folder_icon_ref,
-};
+use fe_ui::{HighlightedLabel, Icon, IconButton, char_ranges, file_icon_ref, folder_icon_ref};
 use gpui::{
     AnyElement, App, AppContext as _, Context, DismissEvent, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement as _, Keystroke, ParentElement as _, SharedString,
@@ -422,14 +420,9 @@ impl PickerDelegate for RecentPicker {
                 tr!("workbench-navigation-recent-open-in-new-window"),
                 &ui,
             )
-            .tooltip(move |_, cx| {
-                let tooltip = Tooltip::new(
-                    tr!("workbench-navigation-recent-open-in-new-window"),
-                    None::<SharedString>,
-                    &fe_ui::ui_theme(cx),
-                );
-                cx.new(|_| tooltip).into()
-            })
+            .tooltip(fe_ui::tooltip_text(tr!(
+                "workbench-navigation-recent-open-in-new-window"
+            )))
             .on_click(move |_, window, cx| {
                 // Not the row's click, which would re-root this window.
                 cx.stop_propagation();

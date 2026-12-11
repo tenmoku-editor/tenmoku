@@ -981,10 +981,7 @@ impl SettingsEditor {
             .cursor_pointer()
             .hover(|style| style.underline())
             .child(tr!("workbench-settings-open-file"))
-            .tooltip(move |_, cx| {
-                cx.new(|_| fe_ui::Tooltip::new(tip.clone(), None::<&str>, &ui))
-                    .into()
-            })
+            .tooltip(fe_ui::tooltip_text(tip))
             .on_click(cx.listener(|this, _, window, cx| this.edit_in_file(&[], window, cx)));
         let role = TITLE_ROLE;
         let family = (cx.try_global::<FontFamilies>().cloned().unwrap_or_default())

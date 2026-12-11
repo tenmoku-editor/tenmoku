@@ -3,15 +3,15 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, FontWeight, Hsla,
+    AnyElement, AnyView, App, ClickEvent, Context, ElementId, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, RenderOnce, SharedString,
     StatefulInteractiveElement, Styled as _, Window, div, prelude::FluentBuilder as _, px, svg,
 };
 use kiln_l10n::tr;
 
 use crate::{
-    ActiveTheme as _, ClickHandler, Icon, Role, Tokens, Tooltip, UI_LABEL, UiTheme, height, node,
-    radius, space, ui_theme,
+    ActiveTheme as _, ClickHandler, Icon, Role, Tokens, UI_LABEL, UiTheme, height, node, radius,
+    space, tooltip_text,
 };
 
 /// What a status bar entry's icon says, which picks its colour: the
@@ -240,9 +240,10 @@ impl RenderOnce for StatusEntry {
         let tooltip = self.tooltip.map(|text| {
             let key =
                 ElementId::NamedChild(Arc::new(ElementId::Name(id.clone())), "tooltip".into());
-            let tooltip =
-                window.use_keyed_state(key, cx, |_, cx| StatusTooltip::new(&id, &text, cx));
-            tooltip.update(cx, |tooltip, cx| tooltip.set_text(&text, cx));
+            let tooltip = window.use_keyed_state(key, cx, |window, cx| {
+                StatusTooltip::new(&id, &text, window, cx)
+            });
+            tooltip.update(cx, |tooltip, cx| tooltip.set_text(&text, window, cx));
             tooltip
         });
         let icon = self.icon.map(|icon| {
@@ -298,33 +299,33 @@ impl RenderOnce for StatusEntry {
     }
 }
 
-/// A [`Tooltip`] under a debug selector naming its entry and text, so
+/// A [`Tooltip`](crate::Tooltip) under a debug selector naming its entry and text, so
 /// tests can see it shown.
 struct StatusTooltip {
     id: SharedString,
     text: SharedString,
-    tooltip: Entity<Tooltip>,
+    tooltip: AnyView,
 }
 
 impl StatusTooltip {
-    fn new(id: &SharedString, text: &SharedString, cx: &mut Context<Self>) -> Self {
+    fn new(
+        id: &SharedString,
+        text: &SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             id: id.clone(),
             text: text.clone(),
-            tooltip: Self::tooltip(text, cx),
+            tooltip: tooltip_text(text.clone())(window, cx),
         }
     }
 
-    fn tooltip(text: &SharedString, cx: &mut Context<Self>) -> Entity<Tooltip> {
-        let text = text.clone();
-        cx.new(|cx| Tooltip::new(text, None::<SharedString>, &ui_theme(cx)))
-    }
-
     /// Shows `text`; an unchanged text notifies nothing.
-    fn set_text(&mut self, text: &SharedString, cx: &mut Context<Self>) {
+    fn set_text(&mut self, text: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
         if self.text != *text {
             self.text = text.clone();
-            self.tooltip = Self::tooltip(text, cx);
+            self.tooltip = tooltip_text(text.clone())(window, cx);
             cx.notify();
         }
     }

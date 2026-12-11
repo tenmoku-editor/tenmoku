@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use gpui::{
-    Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyView, App, AppContext as _, Context, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use kiln_l10n::tr;
@@ -42,6 +42,31 @@ impl Tooltip {
             .to_string(),
             None => self.label.to_string(),
         }
+    }
+}
+
+/// Builds a [`Tooltip`] showing `text`, for GPUI's `.tooltip(…)` or a
+/// kiln-ui button's: `.tooltip(tooltip_text(text))`.
+pub fn tooltip_text(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_with_shortcut(text, None::<SharedString>)
+}
+
+/// Builds a [`Tooltip`] showing `text`, then `shortcut` muted after it if
+/// there is one, for GPUI's `.tooltip(…)` or a kiln-ui button's.
+pub fn tooltip_with_shortcut(
+    text: impl Into<SharedString>,
+    shortcut: Option<impl Into<SharedString>>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label = text.into();
+    let shortcut: Option<SharedString> = shortcut.map(Into::into);
+    move |_, cx| {
+        let tooltip = Tooltip {
+            label: label.clone(),
+            shortcut: shortcut.clone(),
+        };
+        cx.new(|_| tooltip).into()
     }
 }
 

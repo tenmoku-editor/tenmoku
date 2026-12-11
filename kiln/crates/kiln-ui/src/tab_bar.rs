@@ -3,7 +3,7 @@
 use std::{rc::Rc, sync::Arc};
 
 use gpui::{
-    App, AppContext as _, ClickEvent, Div, ElementId, Entity, FocusHandle, Hsla,
+    AnyView, App, AppContext as _, ClickEvent, Div, ElementId, Entity, FocusHandle, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, RenderOnce,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement,
     Styled as _, Window, accesskit::Orientation, div, prelude::FluentBuilder as _, px,
@@ -12,7 +12,7 @@ use gpui::{
 use kiln_l10n::tr;
 
 use crate::{
-    ActiveTheme as _, ClickHandler, Icon, IconRef, Role, States, Tooltip, UiTheme, node, node_with,
+    ActiveTheme as _, ClickHandler, Icon, IconRef, Role, States, UiTheme, node, node_with,
 };
 
 /// A click handler shared by a tab's mouse and screen reader paths.
@@ -668,14 +668,10 @@ impl Tab {
                     .child(icon.element(TAB_ICON_SIZE, colors.list.icon)),
             )
             .children(corner)
-            .tooltip(move |_, cx| {
+            .tooltip(move |window, cx| {
                 let text = tip.clone();
-                cx.new(|cx| PinnedTip {
-                    tip: cx
-                        .new(|cx| Tooltip::new(text.clone(), None::<&str>, &crate::ui_theme(cx))),
-                    text,
-                })
-                .into()
+                let tip = crate::tooltip_text(text.clone())(window, cx);
+                cx.new(|_| PinnedTip { tip, text }).into()
             })
             .when_some(self.on_click, |tab, on_click| {
                 let tab = tab.on_click({
@@ -698,7 +694,7 @@ impl Tab {
 /// A pinned tab's tooltip: its label, and its description if any, which
 /// the tab no longer shows. Found in tests as `tab-tooltip:<text>`.
 struct PinnedTip {
-    tip: Entity<Tooltip>,
+    tip: AnyView,
     text: SharedString,
 }
 

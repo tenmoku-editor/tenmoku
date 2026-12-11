@@ -37,6 +37,7 @@ mod tinted_grammar_icons;
 mod tinted_icon_set;
 mod tinted_language_icons;
 mod tinted_project_icons;
+mod tooltip_text;
 mod tree;
 mod tree_row;
 mod tree_row_icon_color;

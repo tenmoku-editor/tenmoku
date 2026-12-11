@@ -59,7 +59,7 @@ use fe_keymap::{
     KEYMAP_HEADER, Keymap, KeymapEdit, KeymapIssue, KeymapLayer, ShortcutBinding, ShortcutIssue,
     ShortcutRow, ShortcutSource, ShortcutsModel,
 };
-use fe_ui::{ActiveTheme as _, Icon, TextInput, TextInputEvent, Tooltip, step_wrapping};
+use fe_ui::{ActiveTheme as _, Icon, TextInput, TextInputEvent, step_wrapping};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -922,14 +922,7 @@ impl ShortcutsEditor {
                                 .size(px(14.))
                                 .text_color(warning),
                         )
-                        .tooltip(move |_, cx| {
-                            let tooltip = Tooltip::new(
-                                note.clone(),
-                                None::<SharedString>,
-                                &fe_ui::ui_theme(cx),
-                            );
-                            cx.new(|_| tooltip).into()
-                        }),
+                        .tooltip(fe_ui::tooltip_text(note)),
                 )
             });
         let line = div()
@@ -942,11 +935,7 @@ impl ShortcutsEditor {
             .items_center()
             .gap_4()
             .when_some(hidden, |line, note| {
-                line.opacity(0.5).tooltip(move |_, cx| {
-                    let tooltip =
-                        Tooltip::new(note.clone(), None::<SharedString>, &fe_ui::ui_theme(cx));
-                    cx.new(|_| tooltip).into()
-                })
+                line.opacity(0.5).tooltip(fe_ui::tooltip_text(note))
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() == 2 {

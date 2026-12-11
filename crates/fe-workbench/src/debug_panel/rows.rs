@@ -857,7 +857,7 @@ impl DebugPanel {
                             .when_some(value.r#type.clone(), |row, kind| {
                                 row.child(small(kind, c.text.faint).flex_none())
                             })
-                            .tooltip(tooltip(value.text.clone()))
+                            .tooltip(fe_ui::tooltip_text(value.text.clone()))
                     };
                 element = match &row {
                     ValueRow::Watch {
@@ -982,13 +982,5 @@ pub(super) fn property_color(panel: &DebugPanel, cx: &App) -> Option<Hsla> {
     theme.syntax.get(property.index()).copied().flatten()
 }
 
-/// A tooltip of `text` alone.
-pub(super) fn tooltip(
-    text: impl Into<SharedString>,
-) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
-    let text = text.into();
-    move |_, cx| {
-        let ui = fe_ui::ui_theme(cx);
-        gpui::AppContext::new(cx, |_| fe_ui::Tooltip::new(text.clone(), None::<&str>, &ui)).into()
-    }
-}
+/// A tooltip of `text` alone, under the name the panel's other parts use.
+pub(super) use fe_ui::tooltip_text as tooltip;
