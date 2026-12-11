@@ -1865,6 +1865,8 @@ probably wants to own this anyway (Q1).
 
 **Decided (user, 2026-10-06): (a).**
 
+**Reversed (user, 2026-12-10): (b), pins in the signed index;** see `w1q8a2bzc0-ecosystem-setup.md`.
+
 **Q3. May a core crate depend on tokio?**
 
 - **(a) No.** `fe-lsp` uses async-io and async-process on its own threads
