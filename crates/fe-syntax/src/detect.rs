@@ -11,7 +11,8 @@
 //!    user's, then the most specific);
 //! 4. the built-in mapping of extensions and file names
 //!    ([`language_name_for_path`]), but for a `.m` or `.pp` file, which two
-//!    languages share, the one of the two its start looks like
+//!    languages share, the one of the two its start looks like, and a
+//!    `.html` file whose start looks like a Go template, which is `gohtml`
 //!    ([`is_sniffed_path`]);
 //! 5. a shebang ([`language_name_for_shebang`]);
 //! 6. another first-line marker (`<?xml`, `<?php`, `<!DOCTYPE html`, ...);
@@ -22,7 +23,10 @@ use std::path::Path;
 
 use crate::language::{built_in_name, language_name_for_path, language_names};
 use crate::modeline::language_name_for_modeline;
-use crate::sniff::{language_name_by_content, language_name_for_m_file, language_name_for_pp_file};
+use crate::sniff::{
+    language_name_by_content, language_name_for_html_file, language_name_for_m_file,
+    language_name_for_pp_file,
+};
 
 /// Interpreter names and the language each one runs.
 const INTERPRETERS: &[(&str, &str)] = &[
@@ -220,12 +224,15 @@ pub fn detect_language_name(path: Option<&Path>, text_start: &str) -> Option<&'s
 /// `text_start` looks like, `objc` when unsure, if that one is loaded; and
 /// for a `.pp` file the path gives `pascal` or `puppet`, whichever of the two
 /// it looks like, `pascal` when unsure, if that one is loaded, else none from
-/// the path, so Puppet takes one only on a Puppet signal), else the shebang
+/// the path, so Puppet takes one only on a Puppet signal; and for a `.html`
+/// file `gohtml` if it looks like a Go template and that one is loaded, else
+/// the path's), else the shebang
 /// or other first-line marker in `text_start`, else XML or JSON by how the
 /// text starts. A path with an extension no language claims, or none, leaves
 /// it to the content, as no path does. A `.m` or `.pp` file whose start
 /// surely says a language that isn't loaded ([`sniffed_missing_language`])
-/// has none: it's plain until that one is installed. Pass the first few
+/// has none: it's plain until that one is installed. A `.html` file keeps
+/// `html` meanwhile. Pass the first few
 /// hundred bytes and the last kilobyte or so, from a line start, not the
 /// whole buffer.
 pub fn detect_language(
@@ -249,7 +256,12 @@ pub fn detect_language_associated(
     if let Some(language) = language_name_for_modeline(text_start, text_end).or(associated) {
         return Some(language);
     }
-    if path.is_some_and(|path| sniffed_missing_language(path, text_start).is_some()) {
+    let plain = |path| {
+        sniffed(path).is_some_and(|sniffed| {
+            sniffed.plain_when_missing && missing_language(sniffed, path, text_start).is_some()
+        })
+    };
+    if path.is_some_and(plain) {
         return None;
     }
     path.and_then(|path| {
@@ -271,7 +283,7 @@ enum Unsure {
     FirstElseNone,
 }
 
-/// An extension two languages claim, which a file's content tells apart.
+/// An extension a file's content picks one of two languages for.
 struct Sniffed {
     /// Matched in any ASCII case.
     extension: &'static str,
@@ -280,24 +292,37 @@ struct Sniffed {
     /// One of `languages` from the text's start, or `None` when unsure.
     sniff: fn(&str) -> Option<&'static str>,
     unsure: Unsure,
+    /// Whether a file whose start surely says a language that isn't loaded
+    /// is plain until it is, rather than taking the other.
+    plain_when_missing: bool,
 }
 
 /// The extensions a file's content decides between two languages for:
 /// `.m` between Objective-C and MATLAB, Objective-C when unsure (it wins the
 /// tie, user decision 11-26), and `.pp` between Pascal and Puppet, Pascal
-/// when unsure (user decision 12-01).
-const SNIFFED: [Sniffed; 2] = [
+/// when unsure (user decision 12-01); and `.html` between HTML and Go's
+/// `html/template` (`gohtml`), HTML unless it surely is one.
+const SNIFFED: [Sniffed; 3] = [
     Sniffed {
         extension: "m",
         languages: ["objc", "matlab"],
         sniff: language_name_for_m_file,
         unsure: Unsure::FirstElsePath,
+        plain_when_missing: true,
     },
     Sniffed {
         extension: "pp",
         languages: ["pascal", "puppet"],
         sniff: language_name_for_pp_file,
         unsure: Unsure::FirstElseNone,
+        plain_when_missing: true,
+    },
+    Sniffed {
+        extension: "html",
+        languages: ["html", "gohtml"],
+        sniff: language_name_for_html_file,
+        unsure: Unsure::FirstElsePath,
+        plain_when_missing: false,
     },
 ];
 
@@ -343,9 +368,10 @@ pub fn m_file_missing_language(path: &Path, text_start: &str) -> Option<&'static
 
 /// The language a [sniffed](is_sniffed_path) file's start surely says it is
 /// when that one isn't loaded: for `.m`, as [`m_file_missing_language`]; for
-/// `.pp`, `puppet` or `pascal` by [its sniff](language_name_for_pp_file). It's
-/// the grammar to offer for the file, and why [`detect_language`] leaves it
-/// plain.
+/// `.pp`, `puppet` or `pascal` by [its sniff](language_name_for_pp_file); for
+/// `.html`, `gohtml` by [its sniff](language_name_for_html_file). It's the
+/// grammar to offer for the file, and why [`detect_language`] leaves a `.m`
+/// or `.pp` file plain (a `.html` one stays `html`).
 ///
 /// None for a file that isn't sniffed, one whose path a language other than
 /// the two claims, content that could be either, or a language that's
@@ -363,8 +389,8 @@ fn missing_language(sniffed: &Sniffed, path: &Path, text_start: &str) -> Option<
 }
 
 /// Whether a file at `path` has its language picked by its content: its
-/// extension, in any ASCII case, is `m` or `pp`, and no compound extension
-/// ending in it is claimed for it.
+/// extension, in any ASCII case, is `m`, `pp` or `html`, and no compound
+/// extension ending in it is claimed for it.
 pub fn is_sniffed_path(path: &Path) -> bool {
     sniffed(path).is_some()
 }

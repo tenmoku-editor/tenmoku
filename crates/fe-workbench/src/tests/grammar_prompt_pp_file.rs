@@ -28,7 +28,7 @@ fn draw(cx: &mut VisualTestContext) {
 }
 
 /// Opens `path` in the active pane: its editor.
-fn open(
+pub(super) fn open(
     workbench: &Entity<Workbench>,
     path: &Path,
     cx: &mut VisualTestContext,
@@ -42,7 +42,7 @@ fn open(
 }
 
 /// The editor's language, `""` for plain text.
-fn language(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> &'static str {
+pub(super) fn language(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> &'static str {
     editor.read_with(cx, |editor, _| {
         editor
             .syntax()
@@ -50,7 +50,7 @@ fn language(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> &'static
     })
 }
 
-fn offer(language: &str, name: &str) -> GrammarOffer {
+pub(super) fn offer(language: &str, name: &str) -> GrammarOffer {
     GrammarOffer {
         language: language.into(),
         name: name.into(),
@@ -119,19 +119,22 @@ fn offers(state: &Path, catalog: Vec<GrammarOffer>, cx: &mut VisualTestContext) 
 }
 
 /// The open notifications' titles and buttons.
-fn toasts(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<(String, Vec<String>)> {
+pub(super) fn toasts(
+    workbench: &Entity<Workbench>,
+    cx: &mut VisualTestContext,
+) -> Vec<(String, Vec<String>)> {
     workbench.read_with(cx, |workbench, cx| workbench.grammar_prompt_toasts(cx))
 }
 
 /// The one offer's first button: Install.
-fn install_button(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> String {
+pub(super) fn install_button(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> String {
     let toasts = toasts(workbench, cx);
     assert_eq!(toasts.len(), 1, "{toasts:?}");
     toasts[0].1.first().cloned().expect("an offer has buttons")
 }
 
 /// A workbench on a folder, offering `catalog`, and the folder.
-fn window(
+pub(super) fn window(
     catalog: Vec<GrammarOffer>,
     cx: &mut gpui::TestAppContext,
 ) -> (Entity<Workbench>, &mut VisualTestContext, tempfile::TempDir) {
@@ -147,14 +150,14 @@ fn both() -> Vec<GrammarOffer> {
     vec![offer("puppet", "Puppet"), offer("pascal", "Pascal")]
 }
 
-fn file(dir: &tempfile::TempDir, name: &str, text: &str) -> std::path::PathBuf {
+pub(super) fn file(dir: &tempfile::TempDir, name: &str, text: &str) -> std::path::PathBuf {
     let path = dir.path().join(name);
     fs::write(&path, text).unwrap();
     path
 }
 
 /// Far enough for an installed language to be seen to have registered.
-fn settle(cx: &mut VisualTestContext) {
+pub(super) fn settle(cx: &mut VisualTestContext) {
     for _ in 0..12 {
         cx.executor().advance_clock(Duration::from_millis(250));
         draw(cx);
@@ -207,7 +210,7 @@ fn with_only_puppet_in_the_catalog_other_content_is_offered_nothing(cx: &mut gpu
 }
 
 /// Clicks the one offer's Install.
-fn click_install(cx: &mut VisualTestContext) {
+pub(super) fn click_install(cx: &mut VisualTestContext) {
     let install = cx.debug_bounds("toast-choice-0-0").expect("Install");
     cx.simulate_click(install.center(), gpui::Modifiers::none());
     draw(cx);

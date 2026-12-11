@@ -190,6 +190,7 @@ mod git_sync_ui;
 mod github_auth;
 mod gradle_custom_task;
 mod grammar_file_icons;
+mod grammar_prompt_html_file;
 mod grammar_prompt_pp_file;
 mod hex_viewer;
 mod host_set;

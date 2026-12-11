@@ -1,6 +1,6 @@
 //! Telling XML and JSON by how a file starts, for files nothing else names,
-//! Objective-C from MATLAB in a `.m` file, and Puppet from Pascal in a `.pp`
-//! one.
+//! Objective-C from MATLAB in a `.m` file, Puppet from Pascal in a `.pp`
+//! one, and a Go template from HTML in a `.html` one.
 
 use crate::language::built_in_name;
 
@@ -445,12 +445,12 @@ fn double_quoted(string: &str) -> String {
 /// side only do (see [`PpLexer`]). Puppet's words are matched exactly,
 /// Pascal's in any ASCII case.
 ///
-/// The text is read with Puppet's `\` escapes in `'` strings, unless that
-/// leaves a `'` string open at the end of what's read while Pascal's literal
-/// `\` doesn't: then it's read again with the literal `\`, as in
-/// `WriteLn('C:\'); x := 1;`. A Puppet string that runs on to a later line,
-/// as in `notice('it\'` then `begin` then `')`, closes, so it keeps Puppet's
-/// escapes.
+/// A text with `\'` is read with Pascal's literal `\`, as in
+/// `WriteLn('C:\'); x := 1;`, if that reading is plausible: each `'` it
+/// closes that Puppet's escapes wouldn't is followed on its line by `)`,
+/// `]`, `;`, `,` or `+`, and no string is left open at the end of what's
+/// read. Else with Puppet's `\` escapes, so the contents of a string like
+/// `notice('it\'` then `begin`, closed or past what's read, aren't signals.
 ///
 /// Known limits:
 /// - a `{` after `(`, `,` or `[` is a comment that says neither language,
@@ -461,11 +461,10 @@ fn double_quoted(string: &str) -> String {
 ///   `include foo` then `}` is Puppet;
 /// - a `{` that starts a line is a Pascal comment, so a Puppet `class foo`
 ///   with its `{` on the next line, the body in that comment, is Pascal;
-/// - a `#` then a digit with no code before it on its line is a comment
-///   that says neither language, so a Pascal line of character codes says
-///   nothing, and one after code that's followed by `)`, `;`, `,`, `+`, `]`,
-///   `'` or the line's end is Pascal code, so Puppet's `foo() #1, x := 1`
-///   is Pascal.
+/// - a `#` then a digit with no code before it on its line, or spaced from
+///   code that doesn't expect a value (see [`PpLexer`]), is a comment that
+///   says neither language, so a Pascal line of character codes says
+///   nothing.
 pub(crate) fn language_name_for_pp_file(text_start: &str) -> Option<&'static str> {
     let head = head(text_start).trim_start_matches('\u{feff}');
     let lines: Vec<Vec<char>> = head.lines().map(|line| line.chars().collect()).collect();
@@ -477,12 +476,10 @@ pub(crate) fn language_name_for_pp_file(text_start: &str) -> Option<&'static str
         let classes: Vec<Vec<Lexed>> = lines.iter().map(|line| lexer.line(line)).collect();
         (lexer, classes)
     };
-    // Puppet's escapes, unless they leave a `'` string open at the end and
-    // Pascal's literal `\` doesn't.
     let (mut lexer, mut classes) = read(false);
-    if lexer.open == PpOpen::String('\'') && head.contains('\\') {
+    if head.contains("\\'") {
         let (literal, literal_classes) = read(true);
-        if !matches!(literal.open, PpOpen::String(_)) {
+        if !literal.implausible && !matches!(literal.open, PpOpen::String(_)) {
             (lexer, classes) = (literal, literal_classes);
         }
     }
@@ -548,9 +545,10 @@ const PASCAL_BRACE_WORDS: &[&str] = &[
 /// The one reading of a `.pp` file's text for both Puppet and Pascal, line by
 /// line, carrying comments and Puppet's strings from line to line:
 ///
-/// - Puppet's `#` comment to the line's end, unless the `#` is after code
-///   on its line and starts Pascal character codes ([`is_char_code`]), as in
-///   `WriteLn(#13);` or `'a' + #$0D;`, which are code;
+/// - Puppet's `#` comment to the line's end, unless the `#` starts Pascal
+///   character codes ([`is_char_code`]) after code on its line, either
+///   touching it or after one of `([,+-=<>:`, as in `WriteLn(#13);` or
+///   `'a' + #$0D;`, which are code;
 /// - Pascal's `//` comment to the line's end;
 /// - Puppet's `/* */` and Pascal's `(* *)` comments;
 /// - a `{` (not a `{$` directive) opens a Pascal `{ }` comment, unless what
@@ -577,6 +575,8 @@ struct PpLexer {
     /// Whether `\` is literal in `'` strings opened on their line, as in
     /// Pascal, rather than escaping, as in Puppet.
     literal: bool,
+    /// Set when [`Self::literal`] closed a string where Pascal wouldn't.
+    implausible: bool,
     weak_puppet: bool,
     weak_pascal: bool,
 }
@@ -620,6 +620,11 @@ impl PpLexer {
                     if c == '\\' && next.is_some() && escapes {
                         width = 2;
                     } else if c == close {
+                        let backslashes = chars[..at].iter().rev().take_while(|&&c| c == '\\');
+                        if !escapes && backslashes.count() % 2 == 1 {
+                            let after = chars[at + 1..].iter().find(|c| !c.is_whitespace());
+                            self.implausible |= !after.is_some_and(|&c| ")];,+".contains(c));
+                        }
                         self.open = PpOpen::Code;
                         carried = false;
                         last = Some('\'');
@@ -627,7 +632,10 @@ impl PpLexer {
                 }
                 PpOpen::Code => {
                     let code_before = last.is_some();
-                    if c == '#' && !(code_before && is_char_code(&chars[at..])) {
+                    let value_may_start = last.is_some_and(|last| {
+                        !chars[at - 1].is_whitespace() || "([,+-=<>:".contains(last)
+                    });
+                    if c == '#' && !(value_may_start && is_char_code(&chars[at..])) {
                         self.weak_puppet |= !code_before && is_hash_comment(next);
                         width = chars.len() - at;
                     } else if c == '/' && next == Some('/') {
@@ -960,6 +968,107 @@ fn is_word_char(c: char) -> bool {
 fn leading_word(text: &str) -> &str {
     let end = text.find(|c: char| !is_word_char(c)).unwrap_or(text.len());
     &text[..end]
+}
+
+/// `gohtml` when a `.html` file's start surely is Go's `html/template`, by
+/// the first [`SNIFF_BYTES`] of `text_start`, else `None`: it stays HTML.
+/// Angular, Vue, Handlebars, Mustache and Jinja pages use `{{ }}` too, so a
+/// bare `{{ name }}` never counts.
+///
+/// `None` when any of those others' own syntax is there: `{%` or `{#`
+/// (Jinja, Django), `{{#`, `{{>`, `{{^`, `{{!` or `{{{` (Handlebars,
+/// Mustache). Else `gohtml` on one `{{` action, past any `-` trim marker and
+/// spaces, that is
+///
+/// - a comment, `/*`;
+/// - a field, `.Name` or `$.Name`;
+/// - a variable declared, `$x :=` or `$i, $x :=`;
+/// - `define`, `template` or `block` with a quoted name;
+/// - `end` after an `if`, `range` or `with` action on a Go value
+///   ([`is_go_operand`]), as in `{{ range .Items }}` or `{{ if eq $a 1 }}`.
+///   `{{ range }}`, `{{ range (3) }}` and `{{ range or x }}` are expressions
+///   elsewhere.
+///
+/// A trim marker says nothing, as Jinja's is the same, so a lone
+/// `{{- end -}}` doesn't count.
+pub(crate) fn language_name_for_html_file(text_start: &str) -> Option<&'static str> {
+    let head = head(text_start);
+    if head.contains("{%") || head.contains("{#") {
+        return None;
+    }
+    let mut opened = false;
+    let mut go = false;
+    for (at, _) in head.match_indices("{{") {
+        let action = &head[at + 2..];
+        if action.starts_with(['#', '>', '^', '!', '{']) {
+            return None;
+        }
+        let trimmed = action
+            .strip_prefix('-')
+            .filter(|rest| rest.starts_with(char::is_whitespace));
+        let text = trimmed.unwrap_or(action).trim_start();
+        let word = leading_word(text);
+        let rest = text[word.len()..].trim_start();
+        go |= match word {
+            "define" | "template" | "block" => rest.starts_with(['"', '`']),
+            "end" => opened && (rest.starts_with("}}") || rest.starts_with("-}}")),
+            _ => text.starts_with("/*") || is_go_value(text),
+        };
+        // `define` and `block` have said it already.
+        opened |= matches!(word, "if" | "range" | "with")
+            && text[word.len()..].starts_with(char::is_whitespace)
+            && is_go_operand(rest);
+    }
+    go.then_some("gohtml")
+}
+
+/// Go template functions that take their operands after a space.
+const GO_BUILTINS: &[&str] = &[
+    "and", "eq", "ge", "gt", "index", "le", "len", "lt", "ne", "not", "or",
+];
+
+/// Whether `text`, what follows `if`, `range` or `with`, is something only
+/// Go writes there: `.`, a `.Name` or a `$` variable, alone or as the first
+/// operand of one of the [`GO_BUILTINS`].
+fn is_go_operand(text: &str) -> bool {
+    let is_value = |text: &str| {
+        text.starts_with('$')
+            || text.strip_prefix('.').is_some_and(|rest| {
+                !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '/')
+            })
+    };
+    let word = leading_word(text);
+    let rest = &text[word.len()..];
+    is_value(text)
+        || GO_BUILTINS.contains(&word)
+            && rest.starts_with(char::is_whitespace)
+            && is_value(rest.trim_start())
+}
+
+/// Whether a Go template action's `text` starts with a field (`.Name`,
+/// `$.Name`) or declares a variable (`$x :=`, `$i, $x :=`).
+fn is_go_value(text: &str) -> bool {
+    let is_field = |text: &str| {
+        text.strip_prefix('.')
+            .is_some_and(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+    };
+    let Some(variable) = text.strip_prefix('$') else {
+        return is_field(text);
+    };
+    // `$.Name`, not Vue's `$store.state`.
+    if is_field(variable) {
+        return true;
+    }
+    let rest = variable[leading_word(variable).len()..].trim_start();
+    // `$i, $x :=`, not a JavaScript comma expression.
+    let rest = match rest.strip_prefix(',') {
+        Some(next) => match next.trim_start().strip_prefix('$') {
+            Some(second) => second[leading_word(second).len()..].trim_start(),
+            None => return false,
+        },
+        None => rest,
+    };
+    rest.starts_with(":=")
 }
 
 /// The first [`SNIFF_BYTES`] of `text`, cut back to a character boundary.
