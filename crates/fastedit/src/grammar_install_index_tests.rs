@@ -27,7 +27,7 @@ use crate::grammar_registry::{Catalog, EngineSupport};
 /// The tiny JSON grammar fe-syntax's runtime grammar tests load.
 const WASM: &[u8] = include_bytes!("../../fe-syntax/tests/fixtures/tree-sitter-json.wasm");
 
-const TEMPLATE: &str = "https://github.com/acme/registry/releases/download/{tag}/{file}";
+pub(super) const TEMPLATE: &str = "https://github.com/acme/registry/releases/download/{tag}/{file}";
 
 /// The fixture's manifest under `language`: its id, its grammar's language
 /// and wasm, and the extension `language` itself.
@@ -42,7 +42,7 @@ fn manifest(id: &str, language: &str, wasm: &str) -> String {
 
 /// The files of the fixture grammar as `language`, with `injections` as its
 /// injections query: sorted by name, as an entry lists them.
-fn fixture_files(language: &str, injections: &str) -> Vec<(String, Vec<u8>)> {
+pub(super) fn fixture_files(language: &str, injections: &str) -> Vec<(String, Vec<u8>)> {
     let mut files: Vec<(String, Vec<u8>)> = vec![
         ("LICENSE".into(), b"MIT\n".to_vec()),
         (
@@ -99,7 +99,7 @@ pub(crate) fn entry(
 }
 
 /// A catalog of `languages`, each pack listing the languages that list it.
-fn catalog(languages: Vec<(&str, Language)>) -> Catalog {
+pub(super) fn catalog(languages: Vec<(&str, Language)>) -> Catalog {
     let languages: BTreeMap<String, Language> = (languages.into_iter())
         .map(|(key, language)| (key.to_owned(), language))
         .collect();
@@ -127,7 +127,7 @@ fn catalog(languages: Vec<(&str, Language)>) -> Catalog {
 }
 
 /// A fetch serving `served`, by URL, recording each URL asked for.
-fn fetcher(served: HashMap<String, Vec<u8>>) -> (FetchFile, Arc<Mutex<Vec<String>>>) {
+pub(super) fn fetcher(served: HashMap<String, Vec<u8>>) -> (FetchFile, Arc<Mutex<Vec<String>>>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let fetch: FetchFile = {
         let asked = asked.clone();
@@ -144,7 +144,7 @@ fn fetcher(served: HashMap<String, Vec<u8>>) -> (FetchFile, Arc<Mutex<Vec<String
 }
 
 /// What `language`'s entry in `catalog` serves: each of `files` at its URL.
-fn served(
+pub(super) fn served(
     catalog: &Catalog,
     language: &str,
     files: &[(String, Vec<u8>)],
@@ -156,7 +156,7 @@ fn served(
 }
 
 /// `dir`'s entries, by name; none if it's missing.
-fn entries(dir: &Path) -> Vec<String> {
+pub(super) fn entries(dir: &Path) -> Vec<String> {
     let Ok(read) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -168,7 +168,10 @@ fn entries(dir: &Path) -> Vec<String> {
 }
 
 /// The real extension loader, watching `extensions` for the batches `send`s.
-fn loader(state: &Path, cx: &mut TestAppContext) -> (PathBuf, kiln::platform::config::BatchSender) {
+pub(super) fn loader(
+    state: &Path,
+    cx: &mut TestAppContext,
+) -> (PathBuf, kiln::platform::config::BatchSender) {
     let extensions = state.join("extensions");
     let user = state.join("settings.toml");
     fs::write(&user, "").unwrap();
@@ -184,7 +187,7 @@ fn loader(state: &Path, cx: &mut TestAppContext) -> (PathBuf, kiln::platform::co
 }
 
 /// Waits for the loader to register `language`.
-fn registers(language: &str, cx: &mut TestAppContext) -> &'static fe_syntax::Language {
+pub(super) fn registers(language: &str, cx: &mut TestAppContext) -> &'static fe_syntax::Language {
     (0..600)
         .find_map(|_| {
             cx.run_until_parked();

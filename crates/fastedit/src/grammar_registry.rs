@@ -74,7 +74,7 @@ const KEPT_SIG_FILE: &str = "index.json.sig.kept";
 /// install ([`Cache::persisted_serial`]).
 const SERIAL_EXTENSION: &str = "serial";
 
-const LOG: &str = "fastedit::grammar_registry";
+pub(crate) const LOG: &str = "fastedit::grammar_registry";
 
 /// What the app compiled in from `registry.toml`.
 #[derive(Debug)]
@@ -643,7 +643,7 @@ impl Policy {
 }
 
 /// Hands `publish` the cached catalog, read and verified off the main
-/// thread (none without one), then, if [`Policy::decide`] says so and the
+/// thread (none without one), with the launch's [`Policy`], then, if [`Policy::decide`] says so and the
 /// cache is missing or older than [`MAX_AGE`], refreshes it in the background
 /// and hands `publish` the new one. Never blocks the launch; a failed refresh
 /// is logged and the cache kept.
@@ -652,19 +652,19 @@ pub(crate) fn start(
     wait_launch: bool,
     under_test: bool,
     automatic_checks: bool,
-    publish: impl Fn(Option<Catalog>, &mut App) + 'static,
+    publish: impl Fn(Option<Catalog>, Policy, &mut App) + 'static,
     cx: &mut App,
 ) {
     let policy = Policy::decide(perf, wait_launch, under_test, automatic_checks);
     let Some(cache) = Cache::in_state_dir() else {
-        publish(None, cx);
+        publish(None, policy, cx);
         return;
     };
     let baked = match baked() {
         Ok(baked) => baked,
         Err(error) => {
             log::error!(target: LOG, "the compiled-in registry.toml: {error}");
-            publish(None, cx);
+            publish(None, policy, cx);
             return;
         }
     };
@@ -679,7 +679,8 @@ pub(crate) fn start(
             })
             .await;
         let engine = EngineSupport::running();
-        cx.update(|cx| publish(cached.map(|index| Catalog::new(index, &engine)), cx));
+        let cached = cached.map(|index| Catalog::new(index, &engine));
+        cx.update(|cx| publish(cached, policy, cx));
         if !due {
             return;
         }
@@ -709,7 +710,7 @@ pub(crate) fn start(
                     catalog.index().serial,
                     catalog.index().languages.len()
                 );
-                cx.update(|cx| publish(Some(catalog), cx));
+                cx.update(|cx| publish(Some(catalog), policy, cx));
             }
             Err(error) => {
                 log::warn!(target: LOG, "kept the cached grammar index: {error}");

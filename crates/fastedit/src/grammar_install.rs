@@ -5,9 +5,10 @@
 //!
 //! The result is `<extensions>/tenmoku.grammar_<language>/`, which the
 //! extension loader ([`crate::config::with_extensions`]) registers as it would
-//! any other. Nothing here runs on its own: a caller asks for one language,
-//! after the user's consent. Every file is checked against the index's entry
-//! before anything is written.
+//! any other. A language is installed when a caller asks for it, after the
+//! user's consent; one already installed is brought up to date with the index
+//! when the app may reach the network on its own ([`Updater`]). Every file is
+//! checked against the index's entry before anything is written.
 //!
 //! A language claiming no extension or file name is injection-only: another
 //! language's `injections.scm` names it (Blade's PHP expressions are
@@ -22,7 +23,7 @@ use std::{
     io::{self, Write as _},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -35,7 +36,7 @@ use kiln::command::{Capability, Grants};
 use kiln_l10n::tr;
 use serde::Deserialize;
 
-use crate::grammar_registry::{Catalog, Entry};
+use crate::grammar_registry::{Catalog, Entry, LOG, Policy};
 
 /// The hosts a download may reach: the releases, and where GitHub's redirects
 /// send them. `release-assets` is the host it uses now, and `objects` the one
@@ -408,7 +409,13 @@ fn rename(from: &Path, to: &Path) -> io::Result<()> {
 /// Held while an install writes: one at a time, so that what one finds
 /// installed stays so until it's done. The app is one process per user (a
 /// second launch hands over to the first).
-static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static WRITING: Mutex<()> = Mutex::new(());
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// One extension to write: its language's, with its files by name, and how
 /// to check them before anything is written.
@@ -447,9 +454,7 @@ pub(crate) fn write_staged(
     extensions: &Path,
     rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
 ) -> Result<PathBuf, InstallError> {
-    let _writing = WRITING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _writing = lock(&WRITING);
     let installed = |language: &str| on_disk(language, extensions);
     for language in needed {
         let brought = (injected.iter()).any(|staged| staged.language == *language);
@@ -968,10 +973,6 @@ pub(crate) fn write_entry_bundle(
 /// Installs `language` from `catalog` under `extensions`, with the
 /// injection-only languages it brings, downloading with `fetch`: the two steps
 /// the offers take, run together. The directory it wrote.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the app runs its two steps apart")
-)]
 pub(crate) async fn install_entry(
     catalog: &Catalog,
     url_template: &str,
@@ -982,6 +983,141 @@ pub(crate) async fn install_entry(
     let set = fetch_entry_set(catalog, url_template, language, extensions, fetch).await?;
     let bundled = bundle_files(&set);
     write_entry_bundle(catalog, url_template, language, &bundled, extensions).map(|(dir, _)| dir)
+}
+
+/// Whether `language`'s extension is a directory under `extensions` whose
+/// files aren't `files`, an entry's, by name, size and SHA-256: one missing or
+/// one more counts, a hidden one too. A link isn't compared: it's the user's
+/// own, and an update would replace it.
+fn is_outdated(language: &str, files: &[FileEntry], extensions: &Path) -> bool {
+    let dir = extensions.join(extension_id(language));
+    if !fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
+        return false;
+    }
+    let Ok(installed) = fs::read_dir(&dir) else {
+        return false;
+    };
+    let unlisted = installed
+        .flatten()
+        .any(|found| !(files.iter()).any(|file| found.file_name() == file.name.as_str()));
+    // A name that isn't plain is never read: the install refuses the entry.
+    unlisted
+        || files.iter().any(|file| {
+            !is_plain_name(&file.name) || {
+                let path = dir.join(&file.name);
+                !fs::metadata(&path).is_ok_and(|found| found.len() == file.size)
+                    || !fs::read(&path).is_ok_and(|bytes| sha256_hex(&bytes) == file.sha256)
+            }
+        })
+}
+
+/// The languages an update has failed on.
+type FailedUpdates = BTreeSet<String>;
+
+/// Installs again, from `catalog`'s entry, each installed grammar extension
+/// that [`is_outdated`], one at a time. A failure is logged and its language
+/// added to `failed`, which isn't tried again.
+async fn update_installed(
+    catalog: &Catalog,
+    url_template: &str,
+    extensions: &Path,
+    fetch: &FetchFile,
+    failed: &mut FailedUpdates,
+) {
+    for language in catalog.index().languages.keys() {
+        let Some(Entry { entry, .. }) = catalog.get(language) else {
+            continue;
+        };
+        if failed.contains(language) || !is_outdated(language, &entry.files, extensions) {
+            continue;
+        }
+        match install_entry(catalog, url_template, language, extensions, fetch).await {
+            Ok(_) => log::info!(target: LOG, "updated the installed {language} grammar"),
+            Err(error) => {
+                log::warn!(target: LOG, "couldn't update the installed {language} grammar: {error}");
+                failed.insert(language.clone());
+            }
+        }
+    }
+}
+
+/// Keeps the installed grammar extensions up to date with each catalog the
+/// launch has: one for the launch, as it remembers what failed.
+pub(crate) struct Updater {
+    extensions: PathBuf,
+    url_template: String,
+    fetch: FetchFile,
+    queue: Arc<Mutex<UpdateQueue>>,
+}
+
+/// What an [`Updater`]'s task works through: one task at a time, so that a
+/// later catalog's update never runs beside an earlier one's.
+#[derive(Default)]
+struct UpdateQueue {
+    /// The latest catalog not yet gone through.
+    next: Option<Catalog>,
+    /// Whether the task is there to take it.
+    running: bool,
+    failed: FailedUpdates,
+}
+
+impl Updater {
+    pub(crate) fn new(extensions: PathBuf, url_template: String, fetch: FetchFile) -> Updater {
+        Updater {
+            extensions,
+            url_template,
+            fetch,
+            queue: Arc::default(),
+        }
+    }
+
+    /// The app's: [`Updater::new`] with the compiled-in releases.
+    pub(crate) fn of_app(extensions: PathBuf) -> Updater {
+        Updater::new(extensions, baked_url_template(), Arc::new(fetch_file))
+    }
+
+    /// Updates in the background what's installed and differs from `catalog`
+    /// ([`update_installed`]), if `policy` lets the app fetch on its own.
+    pub(crate) fn update(&self, catalog: Catalog, policy: Policy, cx: &mut gpui::App) {
+        if policy != Policy::Refresh {
+            return;
+        }
+        {
+            let mut queue = lock(&self.queue);
+            queue.next = Some(catalog);
+            if std::mem::replace(&mut queue.running, true) {
+                return;
+            }
+        }
+        let (extensions, url_template) = (self.extensions.clone(), self.url_template.clone());
+        let (fetch, queue) = (self.fetch.clone(), self.queue.clone());
+        cx.background_spawn(async move {
+            loop {
+                let (catalog, mut failed) = {
+                    let mut queue = lock(&queue);
+                    let Some(catalog) = queue.next.take() else {
+                        queue.running = false;
+                        break;
+                    };
+                    (catalog, std::mem::take(&mut queue.failed))
+                };
+                update_installed(&catalog, &url_template, &extensions, &fetch, &mut failed).await;
+                lock(&queue).failed = failed;
+            }
+        })
+        .detach();
+    }
+}
+
+/// Where the compiled-in `registry.toml` has the releases' files.
+fn baked_url_template() -> String {
+    match crate::grammar_registry::baked() {
+        Ok(baked) => baked.url_template,
+        Err(error) => {
+            log::error!("the compiled-in registry.toml: {error}");
+            String::new()
+        }
+    }
 }
 
 /// How [`index_offers_with`]'s offers download a file, and tell that a
@@ -1012,13 +1148,7 @@ pub(crate) fn offers(
     extensions: PathBuf,
     never_file: Option<PathBuf>,
 ) -> GrammarOffers {
-    let url_template = match crate::grammar_registry::baked() {
-        Ok(baked) => baked.url_template,
-        Err(error) => {
-            log::error!("the compiled-in registry.toml: {error}");
-            String::new()
-        }
-    };
+    let url_template = baked_url_template();
     let catalog = catalog.unwrap_or_else(|| {
         let empty = fe_registry::grammars::Index {
             schema: fe_registry::grammars::SCHEMA,

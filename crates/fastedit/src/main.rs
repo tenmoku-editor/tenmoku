@@ -14,6 +14,8 @@ mod grammar_install;
 mod grammar_install_index_tests;
 #[cfg(test)]
 mod grammar_install_tests;
+#[cfg(test)]
+mod grammar_install_update_tests;
 mod grammar_registry;
 #[cfg(test)]
 mod grammar_registry_tests;
@@ -1277,11 +1279,18 @@ fn main() {
         // grammar index: the cached one, read in the background, then a
         // fresher one once the index is refreshed, which happens in the
         // background under the same consent as the update check. Installs go
-        // where the extensions the loader reads are.
+        // where the extensions the loader reads are, and those installed
+        // are brought up to date with each catalog under that consent too.
         let extensions = fe_config::paths::app_paths().extensions_dir();
         let never_file =
             fe_config::paths::state_dir().map(|dir| dir.join(fe_workbench::PROMPT_FILE));
-        let publish = move |catalog: Option<grammar_registry::Catalog>, cx: &mut gpui::App| {
+        let updater = extensions.clone().map(grammar_install::Updater::of_app);
+        let publish = move |catalog: Option<grammar_registry::Catalog>,
+                            policy: grammar_registry::Policy,
+                            cx: &mut gpui::App| {
+            if let (Some(updater), Some(catalog)) = (&updater, &catalog) {
+                updater.update(catalog.clone(), policy, cx);
+            }
             if let Some(extensions) = extensions.clone() {
                 let offers = grammar_install::offers(catalog, extensions, never_file.clone());
                 fe_workbench::set_grammar_offers(cx, offers);
