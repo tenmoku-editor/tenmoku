@@ -13,11 +13,11 @@
 use std::rc::Rc;
 
 use gpui::{
-    Action, AnyElement, App, AppContext as _, Bounds, ClickEvent, CursorStyle, Div, Element,
-    ElementId, FocusHandle, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
-    Interactivity, IntoElement, LayoutId, MouseButton, ParentElement as _, Pixels, Refineable as _,
-    RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled,
-    Window, accesskit, div, prelude::FluentBuilder as _, px, svg,
+    Action, AnyElement, App, Bounds, ClickEvent, CursorStyle, Div, Element, ElementId, FocusHandle,
+    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, Interactivity, IntoElement,
+    LayoutId, MouseButton, ParentElement as _, Pixels, Refineable as _, RenderOnce, Role,
+    SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window, accesskit,
+    div, prelude::FluentBuilder as _, px, svg,
 };
 
 use kiln_command::Source;
@@ -25,8 +25,7 @@ use kiln_l10n::Text;
 use kiln_platform::action_dispatch::dispatch_action;
 
 use crate::{
-    ActiveTheme as _, FOCUS_RING, Icon, Spinner, States, Tokens, Tooltip, height, node_with,
-    radius, ui_theme,
+    ActiveTheme as _, FOCUS_RING, Icon, Spinner, States, Tokens, height, node_with, radius,
 };
 
 type ChangeHandler<T> = Rc<dyn Fn(&T, &mut Window, &mut App)>;
@@ -70,17 +69,6 @@ pub fn focus_ring(radius: Pixels, border: Pixels, c: &Tokens<Hsla>) -> Div {
 /// The focus ring's colour: the accent.
 pub(crate) fn focus_ring_color(c: &Tokens<Hsla>) -> Hsla {
     c.accent.base
-}
-
-/// A tooltip naming a control, with its key after the name if it has one.
-pub(crate) fn name_tooltip(
-    name: SharedString,
-    shortcut: Option<SharedString>,
-) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
-    move |_, cx| {
-        let tooltip = Tooltip::new(name.clone(), shortcut.clone(), &ui_theme(cx));
-        cx.new(|_| tooltip).into()
-    }
 }
 
 /// A control's element: its `div`, and whether the control is disabled,
@@ -639,7 +627,7 @@ impl Button {
         let tooltip = name
             .clone()
             .filter(|_| !inert && (icon_only || self.shortcut.is_some()))
-            .map(|name| name_tooltip(name, self.shortcut.clone()));
+            .map(|name| crate::tooltip_with_shortcut(name, self.shortcut.clone()));
         let id = self.base.interactivity().element_id.clone();
         // Test-visible bounds of the label and the icon, from the button's id.
         let part_id = id.clone();

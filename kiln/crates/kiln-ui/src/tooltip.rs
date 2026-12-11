@@ -70,6 +70,25 @@ pub fn tooltip_with_shortcut(
     }
 }
 
+/// Like [`tooltip_with_shortcut`], but looks the shortcut up each time the
+/// tooltip shows, so a rebound key shows at once, and hands the shown text
+/// (`Search ⇧⌘F`) to `shown`. Pass `|_| {}` to record nothing.
+pub fn tooltip_with_live_shortcut<S: Into<SharedString>>(
+    text: impl Into<SharedString>,
+    shortcut: impl Fn(&App) -> Option<S> + 'static,
+    shown: impl Fn(String) + 'static,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label = text.into();
+    move |_, cx| {
+        let tooltip = Tooltip {
+            label: label.clone(),
+            shortcut: shortcut(cx).map(Into::into),
+        };
+        shown(tooltip.text());
+        cx.new(|_| tooltip).into()
+    }
+}
+
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = &cx.theme().colors;

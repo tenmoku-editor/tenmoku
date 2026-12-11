@@ -8,7 +8,7 @@ use gpui::{
 
 use crate::{
     ActiveTheme as _, ClickHandler, Icon, Role, States, UiTheme,
-    controls::{Control, DISABLED_OPACITY, assert_named, key_focus, name_tooltip, with_key_focus},
+    controls::{Control, DISABLED_OPACITY, assert_named, key_focus, with_key_focus},
     node_with, radius,
 };
 
@@ -145,9 +145,12 @@ impl IconButton {
             window,
             cx,
         );
-        let tooltip = self
-            .tooltip
-            .unwrap_or_else(|| Box::new(name_tooltip(self.name.clone(), self.shortcut.clone())));
+        let tooltip = self.tooltip.unwrap_or_else(|| {
+            Box::new(crate::tooltip_with_shortcut(
+                self.name.clone(),
+                self.shortcut.clone(),
+            ))
+        });
         let button = div()
             .id(element_id)
             .debug_selector(|| format!("icon-button:{id}"))

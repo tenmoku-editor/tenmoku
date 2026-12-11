@@ -77,8 +77,7 @@ use kiln_l10n::tr;
 use kiln_platform::{command_actions::dispatch_invocation, keys};
 use kiln_ui::{
     ActiveTheme as _, ActivityRail, Badge, BadgeTone, Icon, IconButton, MOTION_BASE, MenuEntry,
-    MenuPanel, RAIL_WIDTH, RailButton, Role, TAB_HEIGHT, Tab, TabBar, Tooltip, Tween, UI_HEADING,
-    ui_theme,
+    MenuPanel, RAIL_WIDTH, RailButton, Role, TAB_HEIGHT, Tab, TabBar, Tween, UI_HEADING, ui_theme,
 };
 
 use crate::KeyHints;
@@ -1550,12 +1549,13 @@ impl DockState {
         let last_tooltip = self.drawn.tooltip.clone();
         let title = name.clone();
         IconButton::new(SharedString::from(id.to_owned()), icon, name, &ui_theme(cx)).tooltip(
-            move |_, cx| {
-                let shortcut = command.and_then(|command| Self::shortcut(&contexts, command, cx));
-                let tooltip = Tooltip::new(title.clone(), shortcut, &ui_theme(cx));
-                last_tooltip.replace(Some(tooltip.text()));
-                cx.new(|_| tooltip).into()
-            },
+            kiln_ui::tooltip_with_live_shortcut(
+                title.clone(),
+                move |cx| command.and_then(|command| Self::shortcut(&contexts, command, cx)),
+                move |text| {
+                    last_tooltip.replace(Some(text));
+                },
+            ),
         )
     }
 
@@ -1839,12 +1839,13 @@ impl DockState {
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.action_clicked(id.0, command, window, cx)
             }))
-            .tooltip(move |_, cx| {
-                let shortcut = Self::shortcut(&contexts, command, cx);
-                let tooltip = Tooltip::new(title.clone(), shortcut, &ui_theme(cx));
-                last_tooltip.replace(Some(tooltip.text()));
-                cx.new(|_| tooltip).into()
-            })
+            .tooltip(kiln_ui::tooltip_with_live_shortcut(
+                title.clone(),
+                move |cx| Self::shortcut(&contexts, command, cx),
+                move |text| {
+                    last_tooltip.replace(Some(text));
+                },
+            ))
     }
 
     fn rail_button<V: DockView>(&self, ix: usize, cx: &mut Context<V>) -> RailButton {
@@ -1877,12 +1878,13 @@ impl DockState {
                     Self::tab_ghost(ghost.clone(), cx)
                 })
             })
-            .tooltip(move |_, cx| {
-                let shortcut = command.and_then(|command| Self::shortcut(&contexts, command, cx));
-                let tooltip = Tooltip::new(title.clone(), shortcut, &ui_theme(cx));
-                last_tooltip.replace(Some(tooltip.text()));
-                cx.new(|_| tooltip).into()
-            })
+            .tooltip(kiln_ui::tooltip_with_live_shortcut(
+                title.clone(),
+                move |cx| command.and_then(|command| Self::shortcut(&contexts, command, cx)),
+                move |text| {
+                    last_tooltip.replace(Some(text));
+                },
+            ))
     }
 
     /// Draws the dock for `V`, whose [`DockView::rail_clicked`] a rail

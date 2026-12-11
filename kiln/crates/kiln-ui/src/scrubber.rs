@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::{
     ActiveTheme as _, Icon, NavKey, States, Tokens, UI_SMALL,
-    controls::{Control, key_focus, name_tooltip, with_key_focus},
+    controls::{Control, key_focus, with_key_focus},
     nav_key, node_with, on_action, radius,
 };
 
@@ -351,7 +351,7 @@ fn hover_column(ix: usize, count: usize, label: SharedString) -> gpui::Stateful<
         .bottom_0()
         .left(relative(from))
         .w(relative(to - from))
-        .tooltip(name_tooltip(label, None))
+        .tooltip(crate::tooltip_with_shortcut(label, None::<SharedString>))
 }
 
 /// The selected mark's handle: a bar the strip's height with a knob atop.

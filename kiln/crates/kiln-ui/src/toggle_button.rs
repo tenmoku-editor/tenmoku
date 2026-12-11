@@ -9,8 +9,8 @@ use gpui::{
 use crate::{
     ActiveTheme as _, ClickHandler, Icon, Role, States, Tokens, UiTheme,
     controls::{
-        Control, DISABLED_OPACITY, TOGGLE_ON_ALPHA, assert_named, key_focus, name_tooltip,
-        with_alpha, with_key_focus,
+        Control, DISABLED_OPACITY, TOGGLE_ON_ALPHA, assert_named, key_focus, with_alpha,
+        with_key_focus,
     },
     node_with, radius,
 };
@@ -155,7 +155,7 @@ impl ToggleButton {
         let (background, text) = toggle_colors(self.on, &colors);
         // A caption that says its name needs no tooltip to repeat it.
         let tooltip = (self.name != self.label || self.shortcut.is_some())
-            .then(|| name_tooltip(self.name.clone(), self.shortcut.clone()));
+            .then(|| crate::tooltip_with_shortcut(self.name.clone(), self.shortcut.clone()));
         let disabled = self.disabled;
         let focus = key_focus(Some(self.id.clone()), None, disabled, window, cx);
         let name = self.name;
