@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fe_lsp::{LoginPath, ServerSpec};
+use fe_lsp::{LoginPath, PythonEnv, ServerSpec};
 
 use crate::lsp_consent::{
     PACKAGE_INCOMPLETE, PACKAGE_MAX_FILE_BYTES, ProjectInvocation, RunFiles, hash_file,
@@ -74,6 +74,17 @@ pub(super) fn incomplete(content: &str) -> bool {
     content
         .split_once(' ')
         .is_some_and(|(hash, _)| hash == UNREADABLE || hash == PACKAGE_INCOMPLETE)
+}
+
+/// Whether a launch of `spec` at `root` runs a program of an environment
+/// found in the workspace: one under the `.venv` or `venv` of `root` or of
+/// one of `roots`. Blocking: may run the login shell.
+pub(super) fn runs_from_project_env(spec: &ServerSpec, root: &Path, roots: &[PathBuf]) -> bool {
+    login().program(spec, root).is_some_and(|program| {
+        std::iter::once(root)
+            .chain(roots.iter().map(PathBuf::as_path))
+            .any(|root| PythonEnv::project_holds(root, &program))
+    })
 }
 
 /// The files under one of `roots` that a launch of `spec` at `root` runs,

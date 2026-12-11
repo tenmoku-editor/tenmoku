@@ -210,6 +210,7 @@ mod lsp_aliases_language;
 mod lsp_aliases_reroute;
 mod lsp_colors_add_ons;
 mod lsp_completion;
+mod lsp_detected_venv_consent;
 mod lsp_diagnostics;
 mod lsp_folds_single_request;
 mod lsp_fragments_locale;

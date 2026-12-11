@@ -144,7 +144,7 @@ workbench-extensions-lsp-consent-project-environment-header =
 workbench-extensions-lsp-consent-python-environment = Python environment: { $environment }
 workbench-extensions-lsp-consent-project-files-header =
     Language server: { $server }
-    The file it runs changed since you allowed it.
+    A file it runs changed since you allowed it, or is new.
 workbench-extensions-lsp-consent-changed-file = Changed file: { $path }
 workbench-extensions-lsp-consent-project-footer = It runs with your permissions, outside any sandbox. Don't Allow keeps it from running and isn't asked again until it changes.
 

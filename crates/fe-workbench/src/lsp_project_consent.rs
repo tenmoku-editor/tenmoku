@@ -41,6 +41,11 @@
 //!   differs from what was consented to keeps the server from starting until
 //!   it's allowed. A record made before files were kept holds none, so its
 //!   servers ask once for any file they run.
+//! - **So does a program from a detected environment.** A Python server
+//!   whose program resolves under the root's `.venv` or `venv`, found with
+//!   no setting, is the project's too: its files are recorded at trust and
+//!   checked as above, so one written or changed since waits. An
+//!   environment elsewhere (`VIRTUAL_ENV`, say) isn't checked.
 //! - Settings that don't change what runs (`enabled`, `languages`,
 //!   initialization options, root markers…) apply as they are.
 //!
@@ -208,6 +213,9 @@ pub(crate) struct Loaded {
     record: Result<Option<ProjectRecord>, String>,
     /// By server, for every server the settings may run.
     files: BTreeMap<String, RunFiles>,
+    /// Python's servers whose program is of a `.venv` or `venv` in the
+    /// workspace ([`run_files::runs_from_project_env`]).
+    detected: BTreeSet<String>,
 }
 
 /// What a trusted read needs of the app to find a [`Loaded`] off the main
@@ -238,9 +246,8 @@ impl Scan {
             None => Ok(None),
         };
         let mut names: BTreeSet<String> = merged.servers.keys().cloned().collect();
-        if merged.python_environment.is_some() {
-            names.extend(python_servers(merged, &self.extensions));
-        }
+        let python = python_servers(merged, &self.extensions);
+        names.extend(python.iter().cloned());
         let folder = folder_of(project);
         let (mut roots, found, checked) = {
             let consented = lock(&self.consented);
@@ -254,6 +261,7 @@ impl Scan {
         // The folders the gates count a launch's files under.
         roots.extend(folder.map(Path::to_owned));
         roots.extend(found.values().flatten().cloned());
+        let mut detected = BTreeSet::new();
         let files = names
             .into_iter()
             .filter_map(|name| {
@@ -271,11 +279,20 @@ impl Scan {
                 let elsewhere = found.get(&name).into_iter().flatten();
                 for root in folder.into_iter().chain(elsewhere.map(PathBuf::as_path)) {
                     files.extend(run_files::run_files(&spec, root, &roots, &tracked));
+                    if python.contains(&name)
+                        && run_files::runs_from_project_env(&spec, root, &roots)
+                    {
+                        detected.insert(name.clone());
+                    }
                 }
                 Some((name, files))
             })
             .collect();
-        Loaded { record, files }
+        Loaded {
+            record,
+            files,
+            detected,
+        }
     }
 }
 
@@ -335,6 +352,9 @@ pub(crate) struct Consented {
     /// The servers whose launches' workspace files are checked, with the
     /// last decision on them.
     files: HashMap<PathBuf, BTreeMap<String, FilesEntry>>,
+    /// The record's decisions on servers' files, checked for a Python
+    /// server not in `files` that runs from a detected environment.
+    recorded: HashMap<PathBuf, BTreeMap<String, FilesEntry>>,
     /// The roots a launch was refused at for its files, by server, for the
     /// next read to look at.
     refused: HashMap<PathBuf, BTreeMap<String, BTreeSet<PathBuf>>>,
@@ -403,7 +423,8 @@ pub(crate) fn approves(
 
 /// Whether a launch of `spec` at `root`, by a manager reading the project
 /// settings file `file`, runs only workspace files as consented to: always,
-/// for a server whose files aren't checked. If not, the app is to be woken,
+/// for a server whose files aren't checked, as a Python server's are
+/// whenever it runs from a detected environment. If not, the app is to be woken,
 /// for [`read_refused`]. Blocking: reads those files.
 pub(crate) fn runs_consented_files(
     approved: &Approved,
@@ -411,25 +432,40 @@ pub(crate) fn runs_consented_files(
     spec: &ServerSpec,
     root: &Path,
 ) -> bool {
-    let (entry, mut roots) = {
+    let (entry, recorded, mut roots) = {
         let consented = lock(approved);
-        let entry = consented
-            .files
-            .get(file)
-            .and_then(|servers| servers.get(&spec.name));
-        let Some(entry) = entry else {
+        let Some(servers) = consented.files.get(file) else {
             return true;
         };
+        let entry = servers.get(&spec.name).cloned();
+        let recorded = consented
+            .recorded
+            .get(file)
+            .and_then(|servers| servers.get(&spec.name))
+            .cloned();
         let mut roots = consented.folders();
         // The roots the settings reads count too, so both read the same.
         let refused = consented.refused.get(file).into_iter();
         roots.extend(refused.flat_map(BTreeMap::values).flatten().cloned());
-        (entry.clone(), roots)
+        (entry, recorded, roots)
+    };
+    // The environment may have been written since the settings were read.
+    let entry = match entry {
+        Some(entry) => Some(entry),
+        None if fe_lsp::serves_python(spec)
+            && run_files::runs_from_project_env(spec, root, &roots) =>
+        {
+            recorded
+        }
+        None => return true,
     };
     roots.push(root.to_owned());
-    let tracked = entry.files.keys().cloned().collect();
+    let tracked = entry
+        .iter()
+        .flat_map(|entry| entry.files.keys().cloned())
+        .collect();
     let now = run_files::run_files(spec, root, &roots, &tracked);
-    if changed(&granted(Some(&entry)), &now).is_empty() {
+    if changed(&granted(entry.as_ref()), &now).is_empty() {
         return true;
     }
     let mut consented = lock(approved);
@@ -524,6 +560,7 @@ pub(crate) fn withhold(
     let Loaded {
         record: on_disk,
         mut files,
+        detected,
     } = loaded;
     let on_disk = on_disk.unwrap_or_else(|error| {
         log::warn!("{error}; asking about the project's language servers again");
@@ -590,6 +627,7 @@ pub(crate) fn withhold(
         if environment.is_some() {
             checked.extend(python);
         }
+        checked.extend(detected);
         let first = ProjectRecord {
             file: file.to_owned(),
             python_environment: environment.map(|environment| EnvironmentEntry {
@@ -614,11 +652,12 @@ pub(crate) fn withhold(
                 .map(|entry| (entry.name.clone(), entry.invocation.clone()))
                 .collect();
             consented.invocations.insert(file.to_owned(), invocations);
-            let run = first
+            let run: BTreeMap<String, FilesEntry> = first
                 .run
                 .iter()
                 .map(|entry| (entry.name.clone(), entry.clone()))
                 .collect();
+            consented.recorded.insert(file.to_owned(), run.clone());
             consented.files.insert(file.to_owned(), run);
         }
         state.session.insert(file.to_owned(), first.clone());
@@ -750,6 +789,7 @@ pub(crate) fn withhold(
     if environment_consented {
         checked.extend(python.iter().cloned());
     }
+    checked.extend(detected);
     let mut run: BTreeMap<String, FilesEntry> = BTreeMap::new();
     for name in checked {
         let entry = record.run.iter().find(|entry| entry.name == name);
@@ -802,6 +842,12 @@ pub(crate) fn withhold(
         let mut consented = lock(&consented);
         consented.invocations.insert(file.to_owned(), invocations);
         consented.files.insert(file.to_owned(), run);
+        let recorded = record
+            .run
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.clone()))
+            .collect();
+        consented.recorded.insert(file.to_owned(), recorded);
     }
     let state = cx.global_mut::<ProjectConsent>();
     let mut all: Vec<PendingProjectConsent> = state
@@ -847,6 +893,7 @@ pub(crate) fn forget_untrusted(cx: &mut App) {
         let mut consented = lock(&state.consented);
         consented.invocations.retain(|file, _| !untrusted(file));
         consented.files.retain(|file, _| !untrusted(file));
+        consented.recorded.retain(|file, _| !untrusted(file));
         consented.refused.retain(|file, _| !untrusted(file));
     }
     let waiting = state.pending.len();

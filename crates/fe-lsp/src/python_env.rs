@@ -88,6 +88,23 @@ impl PythonEnv {
         )
     }
 
+    /// Whether `file` is of an environment found at `root` with no setting:
+    /// under `<root>/.venv` or `<root>/venv`, as named or as its links
+    /// resolve. A host that asks before running what a project holds asks
+    /// this. Blocking.
+    pub fn project_holds(root: &Path, file: &Path) -> bool {
+        let under = |root: &Path, file: &Path| {
+            let file: PathBuf = file.components().collect();
+            PROJECT_ENVS
+                .iter()
+                .any(|name| file.starts_with(root.join(name)))
+        };
+        under(root, file)
+            || std::fs::canonicalize(root)
+                .and_then(|root| Ok(under(&root, &std::fs::canonicalize(file)?)))
+                .unwrap_or(false)
+    }
+
     /// Whether it has an interpreter: a file at [`python`](Self::python),
     /// through any symlink (a virtualenv's usually is one).
     fn has_python(&self) -> bool {
