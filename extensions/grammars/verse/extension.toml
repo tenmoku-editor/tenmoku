@@ -12,6 +12,7 @@ wasm = "tree-sitter-verse.wasm"
 extensions = ["verse"]
 highlights = "highlights.scm"
 injections = "injections.scm"
+indents = "indents.scm"
 earlier_patterns_win = false
 license = "MIT"
 line_comment = "#"

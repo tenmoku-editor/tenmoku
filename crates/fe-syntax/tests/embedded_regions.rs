@@ -16,10 +16,13 @@
     feature = "json"
 ))]
 
-use std::path::{Path, PathBuf};
-
 use fe_buffer::Buffer;
-use fe_syntax::{GrammarSpec, Language, Syntax, language_by_name, register_language};
+use fe_syntax::{Language, Syntax, language_by_name};
+
+#[path = "support/extension_module.rs"]
+mod extension_module;
+
+use extension_module::load;
 
 /// `text` as `language`, parsed, and highlighted whole until every layer is
 /// compiled, so the layers are kept.
@@ -97,34 +100,6 @@ fn embedded_regions_skip_decorative_layers() {
     assert_eq!(near[0].language, "css");
     assert_eq!(near[0].ranges, vec![at..at + 5]);
     assert_eq!(syntax.embedded_regions(0..8), []);
-}
-
-/// Read at run time: the shared target can keep a compile-time path to a
-/// deleted snapshot.
-fn repository() -> PathBuf {
-    Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..")
-}
-
-/// The extension `language`'s module, from `target/grammar-wasm`, registered
-/// under its own name.
-fn load(language: &str, wasm: &str) -> &'static Language {
-    let dir = repository().join("extensions/grammars").join(language);
-    let wasm = repository().join("target/grammar-wasm").join(wasm);
-    assert!(
-        wasm.is_file(),
-        "{} doesn't exist: build it with scripts/build-grammar-wasm.sh {language}",
-        wasm.display()
-    );
-    let manifest = std::fs::read_to_string(dir.join("extension.toml")).unwrap();
-    register_language(&GrammarSpec {
-        language: language.to_owned(),
-        wasm,
-        highlights: Some(dir.join("highlights.scm")),
-        injections: Some(dir.join("injections.scm")),
-        earlier_patterns_win: manifest.contains("earlier_patterns_win = true"),
-        ..GrammarSpec::default()
-    })
-    .unwrap_or_else(|error| panic!("{language}: {error}"))
 }
 
 #[test]
