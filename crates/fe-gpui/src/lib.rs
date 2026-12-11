@@ -50,7 +50,7 @@ pub use completion_menu::{CompletionFuture, CompletionProvider, ResolveFuture};
 pub use diff_view::{DiffSide, DiffView};
 pub use element::{
     BreakpointGlyph, ChevronKind, DrawnAnnotations, DrawnBreakpoint, DrawnChevron, DrawnGutter,
-    DrawnPeerCursors, DrawnPeerFlag, DrawnPill, DrawnProposalHeader, DrawnText,
+    DrawnLaneGlyph, DrawnPeerCursors, DrawnPeerFlag, DrawnPill, DrawnProposalHeader, DrawnText,
 };
 pub use element::{Faces, SpanStyle, text_runs};
 pub use fe_config::{
@@ -106,7 +106,7 @@ pub use view::line_numbers;
 pub use view::minimap_options;
 pub use view::{
     BreakpointHandlers, BreakpointMark, BreakpointMenuItem, BreakpointState, FrameArrow, GlyphKind,
-    GutterGlyph,
+    GutterGlyph, LaneGlyph, LaneGlyphClick, LaneGlyphKind,
 };
 pub use view::{
     EditorMenuItem, EditorMenuProvider, EditorMenuRequest, EditorMenuTicket,

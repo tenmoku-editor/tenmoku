@@ -125,14 +125,25 @@ struct OpenMenu {
     focus: MenuFocus,
 }
 
+/// What a press on the column waiting for its release is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pressed {
+    /// A buffer row's lane or number: its release toggles a breakpoint.
+    Row(u32),
+    /// A host's clickable glyph in the lane, its index and row
+    /// ([`crate::view::lane_glyphs`]): its release calls the host.
+    Glyph(usize, u32),
+}
+
 /// The view's marks and what's under way with the pointer.
 #[derive(Default)]
 pub(crate) struct Breakpoints {
     /// Each mark, anchored at its row's start, and its target's row.
     marks: Vec<(Anchor, BreakpointMark, Option<Anchor>)>,
     handlers: Option<BreakpointHandlers>,
-    /// A press on the column waiting for its release: its row and event.
-    pending: Option<(u32, MouseDownEvent)>,
+    /// A press on the column waiting for its release: what it's on and
+    /// the event.
+    pending: Option<(Pressed, MouseDownEvent)>,
     /// While a press that became a drag is handed on.
     handing_on: bool,
     menu: Option<OpenMenu>,
@@ -197,7 +208,7 @@ impl EditorView {
     ) {
         let off = handlers.is_none();
         self.breakpoints.handlers = handlers;
-        if off {
+        if off && matches!(self.breakpoints.pending, Some((Pressed::Row(_), _))) {
             self.breakpoints.pending = None;
         }
         // The open menu's items belong to the handlers that offered them.
@@ -302,9 +313,11 @@ impl EditorView {
             .map(|row| row.buffer_row)
     }
 
-    /// A left press, before anything else in the gutter takes it: on the
-    /// line-number column, a plain one waits for its release to toggle a
-    /// breakpoint ([`Self::release_breakpoint`]). Whether it took it.
+    /// A left press, before anything else in the gutter takes it: on a
+    /// host's clickable glyph in the lane, a plain one waits for its
+    /// release to call the host; elsewhere on the line-number column, to
+    /// toggle a breakpoint ([`Self::release_breakpoint`]). Whether it took
+    /// it.
     pub(crate) fn press_breakpoint(&mut self, event: &MouseDownEvent) -> bool {
         if self.breakpoints.handing_on
             || event.button != MouseButton::Left
@@ -312,11 +325,23 @@ impl EditorView {
         {
             return false;
         }
-        let Some(row) = self.breakpoint_row_at(event.position) else {
-            return false;
+        let pressed = match self.lane_glyph_at(event.position) {
+            Some((index, row)) => Pressed::Glyph(index, row),
+            None => match self.breakpoint_row_at(event.position) {
+                Some(row) => Pressed::Row(row),
+                None => return false,
+            },
         };
-        self.breakpoints.pending = Some((row, event.clone()));
+        self.breakpoints.pending = Some((pressed, event.clone()));
         true
+    }
+
+    /// Forgets a press on a host's glyph waiting for its release: the
+    /// glyphs changed under it.
+    pub(crate) fn drop_lane_glyph_press(&mut self) {
+        if matches!(self.breakpoints.pending, Some((Pressed::Glyph(..), _))) {
+            self.breakpoints.pending = None;
+        }
     }
 
     /// The pointer moved with a press on the column waiting: past
@@ -351,15 +376,25 @@ impl EditorView {
     }
 
     /// A left release: a press on the column waiting, released on its row,
-    /// toggles that row's breakpoint. Whether one was waiting.
+    /// toggles that row's breakpoint; one on a host's glyph, released on
+    /// it, calls the host. Whether one was waiting.
     pub(crate) fn release_breakpoint(
         &mut self,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((row, _)) = self.breakpoints.pending.take() else {
+        let Some((pressed, _)) = self.breakpoints.pending.take() else {
             return false;
+        };
+        let row = match pressed {
+            Pressed::Row(row) => row,
+            Pressed::Glyph(index, row) => {
+                if self.lane_glyph_at(position) == Some((index, row)) {
+                    self.click_lane_glyph(index, row, window, cx);
+                }
+                return true;
+            }
         };
         let on_row = self.breakpoint_row_at(position) == Some(row);
         if let Some(handlers) = self.breakpoints.handlers.clone().filter(|_| on_row) {

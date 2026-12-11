@@ -113,6 +113,9 @@ pub struct EditorView {
     /// A debugger's marks over the line numbers, and the column's clicks
     /// ([`EditorView::set_breakpoints`]).
     pub(crate) breakpoints: breakpoints::Breakpoints,
+    /// The host's glyphs in the breakpoint lane
+    /// ([`EditorView::set_lane_glyphs`]).
+    pub(crate) lane_glyphs: lane_glyphs::LaneGlyphs,
     /// The right-click menu in the text ([`context_menu`]).
     pub(crate) editor_menu: context_menu::EditorMenu,
     /// The host's links ([`EditorView::set_link_ranges`]).
@@ -653,6 +656,7 @@ impl EditorView {
             sticky_scopes: None,
             annotations: None,
             breakpoints: Default::default(),
+            lane_glyphs: Default::default(),
             editor_menu: Default::default(),
             links: Default::default(),
             scroll: Point::default(),
@@ -2360,6 +2364,7 @@ impl Render for EditorView {
             .child(crate::signature_help::popover_layer(cx))
             .child(overlay_layer(cx))
             .child(breakpoint_targets_layer(cx))
+            .child(lane_glyph_targets_layer(cx))
             .child(lens_targets_layer(cx))
             .children(self.breakpoint_menu_layer(window, cx))
             .children(self.editor_menu_layer(window, cx))
@@ -2454,6 +2459,7 @@ mod find;
 pub(crate) mod ghost_text;
 mod host;
 mod ime;
+pub(crate) mod lane_glyphs;
 mod lens_targets;
 mod minimap;
 pub(crate) mod peer_cursors;
@@ -2613,6 +2619,7 @@ pub use ghost_text::GhostTextEvent;
 pub use host::{
     EditorInputEvent, EditorViewEvent, HostBlock, HostBlockKind, PasteMode, ReservedBlock,
 };
+pub use lane_glyphs::{LaneGlyph, LaneGlyphClick, LaneGlyphKind};
 pub use minimap::minimap_options;
 pub use peer_cursors::{FLAG_SHOWS, PeerCursor};
 pub(crate) use proposal::ProposalButton;
@@ -2851,6 +2858,27 @@ fn breakpoint_targets_layer(cx: &mut Context<EditorView>) -> impl IntoElement {
         move |_, window, cx| {
             view.update(cx, |view, cx| {
                 view.layout_breakpoint_targets(cx.entity().downgrade(), window, cx)
+            })
+            .ok()?
+        },
+        |_, targets, window, cx| {
+            if let Some(mut targets) = targets {
+                targets.paint(window, cx);
+            }
+        },
+    );
+    layer.absolute()
+}
+
+/// The host's lane glyphs the frame drew, as nodes for assistive
+/// technology with their tooltips ([`lane_glyphs`]). After the line
+/// numbers' targets, so a glyph's tooltip is shown over its row's.
+fn lane_glyph_targets_layer(cx: &mut Context<EditorView>) -> impl IntoElement {
+    let view = cx.entity().downgrade();
+    let layer = canvas(
+        move |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.layout_lane_glyph_targets(cx.entity().downgrade(), window, cx)
             })
             .ok()?
         },

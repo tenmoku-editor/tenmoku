@@ -2461,6 +2461,7 @@ impl Element for EditorElement {
             .then(|| build_a11y_text(&mut layout, view, window.scale_factor()));
         view.a11y_text.borrow_mut().text = a11y;
         let targets = breakpoint_targets(&layout, view);
+        let lane_glyphs = crate::view::lane_glyphs::lane_glyph_targets(&layout, view);
         // The lens items, for the view's accessibility layer after this
         // element.
         let mut lens_targets = host_blocks::lens_targets(&layout.lens_rows);
@@ -2474,6 +2475,7 @@ impl Element for EditorElement {
         });
         self.view.update(cx, |view, _| {
             view.breakpoints.targets = targets;
+            view.lane_glyphs.targets = lane_glyphs;
             view.lens_targets = lens_targets;
         });
         layout.prepaint_took = started.elapsed();
@@ -2721,6 +2723,7 @@ impl Element for EditorElement {
         let number_tile = number_tile(&layout, view, column_hovered, window);
         let tile_row = number_tile.as_ref().map(|(row, _, _)| *row);
         let drawn_breakpoints = breakpoint_glyphs(&layout, view, tile_row);
+        let drawn_lane_glyphs = lane_glyphs(view);
         // The debugger's glyphs are in their own lane: every number draws.
         let drawn_numbers: Vec<u32> = (layout.frame.line_numbers.iter())
             .filter_map(|(origin, _)| number_row(&layout.frame, view.model.text(), origin.y))
@@ -2994,6 +2997,10 @@ impl Element for EditorElement {
             for drawn in &drawn_breakpoints {
                 paint_breakpoint(drawn, theme.font_size, window);
             }
+            // And the host's glyphs, on rows with neither.
+            for drawn in &drawn_lane_glyphs {
+                paint_lane_glyph(drawn, window);
+            }
             for &(_, mark, color) in &marks {
                 window.paint_quad(fill(mark, color).corner_radii(mark.size.width / 2.));
             }
@@ -3055,6 +3062,7 @@ impl Element for EditorElement {
         });
         layout.drawn_gutter = drawn_gutter(&layout, &theme, &marks, agent_dots, drawn_chevrons);
         layout.drawn_gutter.breakpoints = drawn_breakpoints;
+        layout.drawn_gutter.lane_glyphs = drawn_lane_glyphs;
         layout.drawn_gutter.numbers = drawn_numbers;
         layout.drawn_gutter.number_tile = number_tile;
         layout.drawn_gutter.band_edges = band_edges;
@@ -3876,6 +3884,9 @@ pub struct DrawnGutter {
     /// The debugger's glyphs in the lane ([`EditorView::set_breakpoints`]),
     /// each row's breakpoint before its frame arrow.
     pub breakpoints: Vec<DrawnBreakpoint>,
+    /// The host's glyphs in the lane ([`EditorView::set_lane_glyphs`]), by
+    /// row.
+    pub lane_glyphs: Vec<DrawnLaneGlyph>,
     /// The buffer rows whose line numbers were drawn.
     pub numbers: Vec<u32>,
     /// The hover tile behind the line number under the pointer, with the
@@ -3900,6 +3911,17 @@ pub struct DrawnBreakpoint {
     /// A frame arrow over its row's breakpoint: the row's ground, which
     /// outlines the arrow [`GUTTER_ARROW_CUT`] wide, cut out of the dot.
     pub cut: Option<Hsla>,
+}
+
+/// A host's glyph drawn in the breakpoint lane.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnLaneGlyph {
+    /// The buffer row it's on.
+    pub row: u32,
+    pub kind: crate::LaneGlyphKind,
+    pub bounds: Bounds<Pixels>,
+    pub color: Hsla,
 }
 
 /// Which glyph: a breakpoint's state's or a frame arrow.
@@ -4403,6 +4425,26 @@ fn breakpoint_glyphs(
     drawn
 }
 
+/// The host's glyphs to draw in the breakpoint lane, as the frame laid
+/// them out ([`crate::view::lane_glyphs::lane_glyph_targets`]): Run and
+/// Stop in the frame arrow's colour, a Bookmark in the editor's accent,
+/// the caret's.
+fn lane_glyphs(view: &EditorView) -> Vec<DrawnLaneGlyph> {
+    use crate::LaneGlyphKind;
+    let theme = &view.theme;
+    (view.lane_glyphs.targets.iter())
+        .map(|target| DrawnLaneGlyph {
+            row: target.glyph.row,
+            kind: target.glyph.kind,
+            bounds: target.slot,
+            color: match target.glyph.kind {
+                LaneGlyphKind::Run | LaneGlyphKind::Stop => theme.debug_frame_arrow,
+                LaneGlyphKind::Bookmark => theme.cursor,
+            },
+        })
+        .collect()
+}
+
 /// With the debugger's handlers and the pointer over the breakpoint lane or
 /// the line numbers, the hover tile behind its row's lane and number: from
 /// the lane's left to the numbers' right, 16 px tall at 13 px code, centred
@@ -4506,6 +4548,67 @@ fn paint_breakpoint(drawn: &DrawnBreakpoint, font_size: Pixels, window: &mut Win
                 window.paint_path(path, drawn.color);
             }
         }
+    }
+}
+
+/// How far a Bookmark's notch reaches up its foot, of the glyph's height.
+const BOOKMARK_NOTCH: f32 = 0.3;
+
+/// Paints a host's glyph in its slot, filled: Run a triangle pointing into
+/// the code, Stop a square inset to a dot's weight, Bookmark a ribbon two
+/// thirds as wide with a notch cut from its foot.
+fn paint_lane_glyph(drawn: &DrawnLaneGlyph, window: &mut Window) {
+    use crate::LaneGlyphKind;
+    let bounds = drawn.bounds;
+    let side = bounds.size.width;
+    let path = |points: &[Point<Pixels>]| {
+        let mut path = PathBuilder::fill();
+        path.move_to(points[0]);
+        for &at in &points[1..] {
+            path.line_to(at);
+        }
+        path.close();
+        path.build().ok()
+    };
+    let points: Vec<Point<Pixels>> = match drawn.kind {
+        LaneGlyphKind::Run => {
+            // As tall as the slot, its width the height of an equilateral
+            // triangle's, centred.
+            let width = (side * 0.87).round();
+            let left = bounds.left() + ((side - width) / 2.).round();
+            vec![
+                point(left, bounds.top()),
+                point(left + width, bounds.center().y),
+                point(left, bounds.bottom()),
+            ]
+        }
+        LaneGlyphKind::Stop => {
+            // A square as wide as a dot reads as heavier: a twelfth in
+            // from each side.
+            let inset = (side / 12.).round();
+            let square = Bounds::new(
+                bounds.origin + point(inset, inset),
+                size(side - inset * 2., side - inset * 2.),
+            );
+            window.paint_quad(fill(square, drawn.color).corner_radii(px(1.)));
+            return;
+        }
+        LaneGlyphKind::Bookmark => {
+            let width = (side * 2. / 3.).round();
+            let left = bounds.left() + ((side - width) / 2.).round();
+            let right = left + width;
+            let notch = bounds.bottom() - bounds.size.height * BOOKMARK_NOTCH;
+            vec![
+                point(left, bounds.top()),
+                point(right, bounds.top()),
+                point(right, bounds.bottom()),
+                point((left + right) / 2., notch),
+                point(left, bounds.bottom()),
+            ]
+        }
+    };
+    if let Some(path) = path(&points) {
+        window.paint_path(path, drawn.color);
     }
 }
 
