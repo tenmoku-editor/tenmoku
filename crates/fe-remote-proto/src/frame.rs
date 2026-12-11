@@ -15,8 +15,8 @@
 //! before anything is allocated for the body.
 
 use crate::{
-    CollabEvent, CollabOp, ControlOp, Credit, FsChange, FsData, FsOp, Hello, Opened, Refused,
-    Result, SearchData, SearchOp, Status, WatchOp, Welcome, chan,
+    CollabEvent, CollabOp, ControlOp, Credit, FsChange, FsData, FsOp, Hello, Opened, ProcessData,
+    ProcessOp, Refused, Result, SearchData, SearchOp, Status, WatchOp, Welcome, chan,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
@@ -274,12 +274,14 @@ pub(crate) fn check_body(header: &Header, bytes: &[u8]) -> Result<()> {
         (Kind::Request, chan::WATCH) => drop(body::<WatchOp>(header, bytes)?),
         (Kind::Request, chan::SEARCH) => drop(body::<SearchOp>(header, bytes)?),
         (Kind::Request, chan::COLLAB) => drop(body::<CollabOp>(header, bytes)?),
+        (Kind::Request, chan::PROCESS) => drop(body::<ProcessOp>(header, bytes)?),
         (Kind::Request, _) => return Err(bad_channel()),
         (Kind::Data, chan::CONTROL) => drop(body::<Opened>(header, bytes)?),
         (Kind::Data, chan::FS) => drop(body::<FsData>(header, bytes)?),
         (Kind::Data, chan::WATCH) => drop(body::<Vec<FsChange>>(header, bytes)?),
         (Kind::Data, chan::SEARCH) => drop(body::<SearchData>(header, bytes)?),
         (Kind::Data, chan::COLLAB) => drop(body::<CollabEvent>(header, bytes)?),
+        (Kind::Data, chan::PROCESS) => drop(body::<ProcessData>(header, bytes)?),
         (Kind::Data, c) if c >= chan::FIRST_DYNAMIC => {}
         (Kind::Data, _) => return Err(bad_channel()),
         (Kind::End, _) => drop(body::<Status>(header, bytes)?),

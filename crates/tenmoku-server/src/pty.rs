@@ -58,7 +58,7 @@ const INPUT_HELD: usize = 64 * 1024;
 const FINAL_READS: usize = 64;
 
 /// The stop watcher's stack: it only waits.
-const WATCH_STACK: usize = 64 * 1024;
+pub(crate) const WATCH_STACK: usize = 64 * 1024;
 
 /// Answers `Open{Pty}` on a thread of its own, which then runs the pty
 /// until it ends, so starting the shell holds up no other request.

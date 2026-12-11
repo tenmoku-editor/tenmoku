@@ -65,6 +65,33 @@ fn a_null_stream_is_handed_back_as_none() {
     assert!(io.output().unwrap().status.success());
 }
 
+/// What the pipe `fd` holds to its end, read through a copy of it.
+fn read_through(fd: Option<std::os::fd::RawFd>) -> String {
+    // SAFETY: the reader holding `fd` open is held by the caller.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd.unwrap()) };
+    let mut pipe = std::fs::File::from(fd.try_clone_to_owned().unwrap());
+    let mut text = String::new();
+    pipe.read_to_string(&mut text).unwrap();
+    text
+}
+
+#[test]
+fn the_fds_are_the_pipes_stdout_and_stderr_read() {
+    let io = start(sh("echo out; echo err >&2", piped(ErrPipe::Piped)));
+    assert_eq!(read_through(io.stdout_fd), "out\n");
+    assert_eq!(read_through(io.stderr_fd), "err\n");
+    assert!(io.output().unwrap().status.success());
+}
+
+#[test]
+fn a_stream_with_no_pipe_of_its_own_has_no_fd() {
+    let io = start(sh("exit 0", ProcStdio::default()));
+    assert_eq!((io.stdout_fd, io.stderr_fd), (None, None));
+    let merged = start(sh("echo 1; echo 2 >&2", piped(ErrPipe::Stdout)));
+    assert_eq!(merged.stderr_fd, None);
+    assert_eq!(read_through(merged.stdout_fd), "1\n2\n");
+}
+
 #[test]
 fn stdin_is_written_through() {
     let stdio = ProcStdio {

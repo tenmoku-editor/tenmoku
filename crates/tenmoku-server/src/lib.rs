@@ -17,10 +17,13 @@
 //! its own, for the client's port forwards (D § 8). `Open{Pty}` starts a
 //! shell on a new pty and speaks to it on a channel of its own, for the
 //! client's terminals and tasks (D § 5), with a `tenmoku` command on its
-//! `PATH` that opens files in the client's window ([`shim`], D § 6). The
-//! fixed service channels serve fe-host's `FsHost`, `WatchHost` and `SearchHost` from the
-//! session's [`Hosts`] (D § 2.2, § 5), and channel 6 the daemon's pairing
-//! rooms, [`Config::rooms`], to every session on it.
+//! `PATH` that opens files in the client's window ([`shim`], D § 6).
+//! `Open{Process}` starts a program in the session, on a channel of its
+//! own, and channel 5 is its control: the session owns its programs, and
+//! tears them down with it (D § 3, § 5). The fixed service channels serve
+//! fe-host's `FsHost`, `WatchHost` and `SearchHost` from the session's
+//! [`Hosts`] (D § 2.2, § 5), and channel 6 the daemon's pairing rooms,
+//! [`Config::rooms`], to every session on it.
 
 #![cfg(unix)]
 
@@ -35,6 +38,7 @@ mod convert;
 mod daemon;
 mod forward;
 mod paths;
+mod process;
 mod pty;
 mod server;
 mod services;
@@ -46,7 +50,7 @@ pub mod testing;
 pub use daemon::{Daemon, socket_link};
 pub use paths::Paths;
 pub use server::{SessionInfo, Snapshot, TERM_WAIT, TornDown};
-pub use services::{FS_WORKERS, Hosts};
+pub use services::{FS_WORKERS, HostShell, Hosts};
 pub use shim::ShimConfig;
 
 use clock::Clock;

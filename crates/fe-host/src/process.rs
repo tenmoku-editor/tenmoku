@@ -24,6 +24,8 @@ use std::{
 };
 
 use kiln_core::platform::{ProcessTree, TreeHandle};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, RawFd};
 
 /// What becomes of a program's stdin or stdout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,7 +116,8 @@ pub trait ProcessKill: Send + Sync {
     /// for a program with no console, so there the tree is killed.
     fn terminate(&self) -> bool;
 
-    /// Kills the whole tree.
+    /// Kills the whole tree, and the program itself should it have left
+    /// its group, as [`ProcessExit::kill`] does.
     fn kill(&self) -> bool;
 
     /// Interrupts the tree, as Ctrl-C at a terminal does: `SIGINT` on Unix.
@@ -128,6 +131,16 @@ pub struct ProcessIo {
     pub stdin: Option<Box<dyn Write + Send>>,
     pub stdout: Option<Box<dyn Read + Send>>,
     pub stderr: Option<Box<dyn Read + Send>>,
+    /// The pipe `stdout` reads, on Unix, for a reader that waits for it
+    /// beside something else (`poll`), so its wait can be cut short and the
+    /// pipe let go. It's open while `stdout` is held, and is only waited
+    /// on: reading it is `stdout`'s. `None` for a stream that isn't a pipe
+    /// of this process's, as a remote host's aren't.
+    #[cfg(unix)]
+    pub stdout_fd: Option<RawFd>,
+    /// `stderr`'s pipe, as `stdout_fd` is `stdout`'s.
+    #[cfg(unix)]
+    pub stderr_fd: Option<RawFd>,
     pub exited: Box<dyn ProcessExit>,
     pub kill: Arc<dyn ProcessKill>,
     /// Its process id on the host, which is its group's on Unix.
@@ -258,14 +271,18 @@ impl ProcessHost for LocalProcess {
             .take_stdin()
             .map(|pipe| Box::new(pipe) as Box<dyn Write + Send>);
         let stdout = match merged {
-            Some(reader) => Some(Box::new(reader) as Box<dyn Read + Send>),
-            None => (tree.take_stdout()).map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+            Some(reader) => Some(PipeOut::new(reader)),
+            None => tree.take_stdout().map(PipeOut::new),
         };
-        let stderr = (tree.take_stderr()).map(|pipe| Box::new(pipe) as Box<dyn Read + Send>);
+        let stderr = tree.take_stderr().map(PipeOut::new);
         Ok(ProcessIo {
             stdin,
-            stdout,
-            stderr,
+            #[cfg(unix)]
+            stdout_fd: stdout.as_ref().map(|pipe| pipe.fd),
+            #[cfg(unix)]
+            stderr_fd: stderr.as_ref().map(|pipe| pipe.fd),
+            stdout: stdout.map(|pipe| pipe.reader),
+            stderr: stderr.map(|pipe| pipe.reader),
             kill: Arc::new(LocalKill(tree.handle())),
             pid: tree.id(),
             exited: Box::new(LocalExit(tree)),
@@ -282,6 +299,30 @@ impl ProcessHost for LocalProcess {
 
     fn login_path(&self) -> Option<OsString> {
         self.login.as_ref()?.path()
+    }
+}
+
+/// A pipe's reader, and on Unix its fd.
+struct PipeOut {
+    reader: Box<dyn Read + Send>,
+    #[cfg(unix)]
+    fd: RawFd,
+}
+
+impl PipeOut {
+    #[cfg(unix)]
+    fn new(pipe: impl Read + Send + AsRawFd + 'static) -> Self {
+        Self {
+            fd: pipe.as_raw_fd(),
+            reader: Box::new(pipe),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn new(pipe: impl Read + Send + 'static) -> Self {
+        Self {
+            reader: Box::new(pipe),
+        }
     }
 }
 

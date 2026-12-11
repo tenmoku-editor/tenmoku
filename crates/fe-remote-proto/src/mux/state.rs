@@ -141,13 +141,7 @@ impl Outq {
         if let Some(f) = self.urgent.pop_front() {
             return Some(f);
         }
-        let after = self.last;
-        let chan = *self
-            .chans
-            .range(after.wrapping_add(1)..)
-            .chain(self.chans.range(..=after))
-            .next()?
-            .0;
+        let chan = self.next_chan()?;
         self.last = chan;
         let q = self.chans.get_mut(&chan)?;
         let f = q.pop_front();
@@ -155,6 +149,24 @@ impl Outq {
             self.chans.remove(&chan);
         }
         f.map(|o| o.bytes)
+    }
+
+    /// The length of the frame [`Self::pop`] would give.
+    pub(super) fn next_len(&self) -> Option<usize> {
+        if let Some(f) = self.urgent.front() {
+            return Some(f.len());
+        }
+        let q = self.chans.get(&self.next_chan()?)?;
+        q.front().map(|o| o.bytes.len())
+    }
+
+    /// The channel whose turn is next.
+    fn next_chan(&self) -> Option<u16> {
+        let after = self.last;
+        let (chan, _) = (self.chans.range(after.wrapping_add(1)..))
+            .chain(self.chans.range(..=after))
+            .next()?;
+        Some(*chan)
     }
 
     /// Drops the queued `Data` frames of `(chan, id)` and returns the

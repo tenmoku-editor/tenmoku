@@ -1,8 +1,9 @@
 //! [`RemoteHost`]: fe-host's `FsHost`, `WatchHost` and `SearchHost` over
 //! a connection to the host's tenmoku-server (D § 5: a remote window's
-//! `HostSet` is `RemoteHost(conn)`), on channels 1, 2 and 3, and its
-//! `PtyHost` over `Open{Pty}` channels: a remote window's terminals and
-//! tasks run on the host.
+//! `HostSet` is `RemoteHost(conn)`), on channels 1, 2 and 3, its `PtyHost`
+//! over `Open{Pty}` channels, so a remote window's terminals and tasks run
+//! on the host, and its `ProcessHost` over `Open{Process}` channels and
+//! channel 5, so its runs, tests, formatters and kernels do too.
 //!
 //! Each call blocks, as the traits' do, so callers run it off the UI
 //! thread (D § 11: nothing on it awaits the network). A call is one
@@ -11,9 +12,9 @@
 //! [`LinkError::Lost`], as its outcome isn't known (D § 7). A watch
 //! watches again on each next connection, and a search or file list that
 //! has delivered nothing yet runs again once. Dropping a watch's
-//! subscription or a search's stream cancels its request. Its
-//! `ProcessHost` starts nothing yet: remote processes are phase 6
-//! (D § 13).
+//! subscription or a search's stream cancels its request. A program, like
+//! a shell, isn't started again on a lost link, and belongs to the session
+//! that started it.
 //!
 //! [`Forwards`] are the window's forwarded ports over the same [`Conn`]
 //! (D § 8): a loopback listener each, relayed over `Open{Tcp}` channels.
@@ -23,6 +24,7 @@ mod conn;
 mod forward;
 mod fs;
 mod open;
+mod process;
 mod pty;
 mod search;
 mod watch;
@@ -32,11 +34,10 @@ pub use conn::{Conn, LinkError};
 pub use forward::{BadPortSpec, Forward, ForwardSource, Forwards, PortSpec, Unbound};
 pub use open::{OpenFile, OpenRequest, Refusal};
 
-use fe_host::{HostSet, ProcSpec, ProcessHost, ProcessIo};
-use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use fe_host::HostSet;
+use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::Wake;
 use std::time::Duration;
 
@@ -45,11 +46,16 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub struct RemoteHost {
     conn: Conn,
+    /// The host's login-shell `PATH`, once it has said.
+    login_path: Arc<OnceLock<Option<OsString>>>,
 }
 
 impl RemoteHost {
     pub fn new(conn: Conn) -> RemoteHost {
-        RemoteHost { conn }
+        RemoteHost {
+            conn,
+            login_path: Arc::default(),
+        }
     }
 
     pub fn conn(&self) -> &Conn {
@@ -65,21 +71,6 @@ impl RemoteHost {
             process: Arc::new(self.clone()),
             pty: Arc::new(self.clone()),
         }
-    }
-}
-
-/// No program runs on the host yet (D § 13, phase 6).
-impl ProcessHost for RemoteHost {
-    fn spawn(&self, _: ProcSpec) -> std::io::Result<ProcessIo> {
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-
-    fn which(&self, _: &OsStr) -> Option<PathBuf> {
-        None
-    }
-
-    fn login_path(&self) -> Option<OsString> {
-        None
     }
 }
 

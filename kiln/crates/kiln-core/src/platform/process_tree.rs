@@ -68,12 +68,18 @@ impl Signals {
 
     /// SIGTERM, or SIGKILL if `kill`, to the group on Unix; on Windows the job is terminated
     /// either way. False, and nothing sent, once the program is reaped.
+    ///
+    /// A SIGKILL goes to the program too, as [`ProcessTree::kill`] sends it: one that left its
+    /// group isn't reached by the group's, and would outlive the kill.
     fn send(&self, kill: bool) -> bool {
         self.unreaped(|signals| {
             #[cfg(unix)]
-            signals
-                .group
-                .signal(if kill { unix::KILL } else { unix::TERM });
+            if kill {
+                signals.group.signal(unix::KILL);
+                signals.group.signal_program(unix::KILL);
+            } else {
+                signals.group.signal(unix::TERM);
+            }
             #[cfg(windows)]
             {
                 let _ = kill;
@@ -130,8 +136,9 @@ impl TreeHandle {
         self.signals.send(false)
     }
 
-    /// Kills the whole tree: SIGKILL to the group on Unix, `TerminateJobObject` on Windows.
-    /// False, and nothing sent, once the tree's program is reaped.
+    /// Kills the whole tree: SIGKILL to the group on Unix, and to the program itself, which
+    /// may have left the group; `TerminateJobObject` on Windows. False, and nothing sent, once
+    /// the tree's program is reaped.
     pub fn kill(&self) -> bool {
         self.signals.send(true)
     }
@@ -575,6 +582,20 @@ mod unix {
                 if error.raw_os_error() != Some(libc::ESRCH) {
                     log::warn!("signalling process group {}: {error}", self.id);
                 }
+            }
+        }
+
+        /// Sends `signal` to the program alone, wherever it is now, while it is unreaped, so
+        /// its pid is still its own.
+        pub(super) fn signal_program(&self, signal: libc::c_int) {
+            // SAFETY: `kill` takes no pointers; the unreaped program holds its pid, so it is
+            // ours, an exited one as a zombie that the signal doesn't disturb.
+            if unsafe { libc::kill(self.id, signal) } == -1 {
+                log::warn!(
+                    "signalling process {}: {}",
+                    self.id,
+                    io::Error::last_os_error()
+                );
             }
         }
 

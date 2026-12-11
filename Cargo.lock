@@ -9224,6 +9224,7 @@ dependencies = [
  "alacritty_terminal",
  "fe-collab",
  "fe-host",
+ "fe-lsp",
  "fe-project",
  "fe-remote-proto",
  "fe-text",

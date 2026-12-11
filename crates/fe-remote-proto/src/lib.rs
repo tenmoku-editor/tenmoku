@@ -7,7 +7,8 @@
 //! multiplexes requests and streams over a [`Link`] with per-channel
 //! credit, cancel, a heartbeat and the strict handshake. A [`Relay`]
 //! splices a dynamic channel's stream to a TCP connection, for forwarded
-//! ports (§ 8), [`PtyIn`] and [`PtyOut`] are a remote pty's (§ 5), and
+//! ports (§ 8), [`PtyIn`] and [`PtyOut`] are a remote pty's (§ 5),
+//! [`ProcOpen`] and [`ProcessOp`] a remote program's (§ 5), and
 //! [`OpenFiles`] is a remote terminal's `tenmoku file.rs` (§ 6).
 
 pub mod clock;
@@ -20,6 +21,7 @@ mod link;
 mod mux;
 mod open;
 mod path;
+mod process;
 mod pty;
 pub mod relay;
 mod resume;
@@ -48,12 +50,16 @@ pub use fs::{
 pub use link::Link;
 pub use mux::{
     Accept, Config, Event, HandshakeError, Incoming, Lost, Mux, MuxError, ResumableStream,
-    ResumeHandle, StopSignal, Stream,
+    ResumeHandle, StopSignal, Stream, WRITE_BUFFER,
 };
 pub use open::{OPEN_BYTES, OPEN_FILES, OPEN_REQUESTS, OpenFile, OpenFiles, WINDOW_ENV};
 pub use path::PathBytes;
+pub use process::{
+    ProcId, ProcOpen, ProcSignal, ProcStarted, ProcStatus, ProcStderr, ProcStdio, ProcessData,
+    ProcessOp,
+};
 pub use pty::{PTY_BYTES, PtyIn, PtyOpen, PtyOut, PtySize};
-pub use relay::{Relay, relay};
+pub use relay::{Relay, Wakeup, relay};
 pub use resume::StreamEvent;
 pub use search::{
     FILES_BATCH, FileMatches, LineMatch, PathFilter, SearchData, SearchFailure, SearchOp,
@@ -80,7 +86,7 @@ pub mod chan {
     pub const SEARCH: u16 = 3;
     /// Git (phase 8).
     pub const GIT: u16 = 4;
-    /// Process control (phase 6).
+    /// [`crate::ProcessOp`] requests: process control (§ 2.2).
     pub const PROCESS: u16 = 5;
     /// [`crate::CollabOp`] requests: live pairing's rooms, one per folder
     /// among a daemon's sessions, each joined participant's

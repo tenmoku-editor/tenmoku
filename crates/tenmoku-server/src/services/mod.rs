@@ -2,8 +2,10 @@
 //! search and 6 collab. The server is the host side of fe-host's `FsHost`,
 //! `WatchHost` and `SearchHost` (D § 5): each request is one call of the
 //! session's [`Hosts`], fe-project's local impls unless a test gives its
-//! own, and its reply is what that call returned. Channel 6 is the host
-//! side of fe-collab's `RoomHost`, the daemon's one set of rooms.
+//! own, and its reply is what that call returned. Channel 5, process
+//! control, is [`crate::process`]'s, over the [`Hosts`]' `ProcessHost`.
+//! Channel 6 is the host side of fe-collab's `RoomHost`, the daemon's one
+//! set of rooms.
 //!
 //! An fs request runs on one of the session's few fs workers, but for one
 //! that uploads its bytes, which takes them on a thread of its own. A watch or a
@@ -18,13 +20,16 @@ mod search;
 mod watch;
 
 use fe_collab::RoomHost;
-use fe_host::{FsHost, SearchHost, WatchHost};
+use fe_host::LoginShell;
+use fe_host::{FsHost, LocalProcess, ProcessHost, SearchHost, WatchHost};
+use fe_lsp::LoginPath;
 use fe_remote_proto::{
     CHUNK, Event, Incoming, IoError, IoKind, MuxError, Status, Stream, encoded_len,
 };
 use pool::Pool;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -39,17 +44,58 @@ pub struct Hosts {
     pub fs: Arc<dyn FsHost>,
     pub watch: Arc<dyn WatchHost>,
     pub search: Arc<dyn SearchHost>,
+    /// What `Open{Process}` starts programs with, and channel 5's `which`
+    /// and `login_path` ask.
+    pub process: Arc<dyn ProcessHost>,
 }
 
 impl Hosts {
     /// This machine's: fe-project's `LocalTreeFs`, `LocalWatch` and
-    /// `LocalSearch`, as a local window has them.
+    /// `LocalSearch`, as a local window has them, and fe-host's
+    /// `LocalProcess` looking programs up on the login shell's `PATH`
+    /// ([`HostShell::system`]).
     pub fn local() -> Hosts {
         Hosts {
             fs: Arc::new(fe_project::LocalTreeFs::new()),
             watch: Arc::new(fe_project::LocalWatch),
             search: Arc::new(fe_project::LocalSearch),
+            process: Arc::new(LocalProcess::with_login_shell(
+                Arc::new(HostShell::system()),
+            )),
         }
+    }
+}
+
+/// The host user's login shell, as fe-lsp's [`LoginPath`] finds its `PATH`
+/// (D § 3): what `LocalProcess` looks bare programs up on, here as in a
+/// local window (fe-workbench's `SystemLoginShell`).
+pub struct HostShell(Option<Arc<LoginPath>>);
+
+impl HostShell {
+    /// `$SHELL`'s, as [`LoginPath::system`] has it: run once per daemon.
+    pub fn system() -> HostShell {
+        HostShell(None)
+    }
+
+    /// The login shell `shell`'s.
+    pub fn new(shell: impl Into<PathBuf>) -> HostShell {
+        HostShell(Some(Arc::new(LoginPath::new(shell))))
+    }
+
+    fn login(&self) -> &LoginPath {
+        self.0.as_deref().unwrap_or_else(|| LoginPath::system())
+    }
+}
+
+impl LoginShell for HostShell {
+    fn path(&self) -> Option<OsString> {
+        self.login().path().map(OsStr::to_owned)
+    }
+
+    fn which(&self, program: &OsStr) -> Option<PathBuf> {
+        // A bare name is looked up on a `PATH`, whatever the folder.
+        self.login()
+            .resolve(Path::new(program), None, Path::new(""))
     }
 }
 
@@ -113,7 +159,11 @@ impl Services {
 
 /// Runs `serve` on a thread named `name`, or ends the request with why
 /// there is none.
-fn on_a_thread(name: &str, incoming: Incoming, serve: impl FnOnce(Incoming) + Send + 'static) {
+pub(crate) fn on_a_thread(
+    name: &str,
+    incoming: Incoming,
+    serve: impl FnOnce(Incoming) + Send + 'static,
+) {
     // The request comes back if the thread doesn't start.
     let slot = Arc::new(Mutex::new(Some(incoming)));
     let taken = slot.clone();

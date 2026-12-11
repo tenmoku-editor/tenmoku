@@ -304,14 +304,17 @@ impl Shared {
 }
 
 /// A flag and a condvar, as a waker: a wake before the wait isn't lost.
+/// For a thread that polls a [`Stream`] and blocks between polls, as each
+/// direction of a relay does.
 #[derive(Default)]
-struct Wakeup {
+pub struct Wakeup {
     woken: Mutex<bool>,
     changed: Condvar,
 }
 
 impl Wakeup {
-    fn wait(&self) {
+    /// Waits for a wake since the last wait.
+    pub fn wait(&self) {
         let mut woken = self.woken.lock().unwrap_or_else(|e| e.into_inner());
         while !*woken {
             woken = (self.changed.wait(woken)).unwrap_or_else(|e| e.into_inner());
@@ -319,7 +322,7 @@ impl Wakeup {
         *woken = false;
     }
 
-    fn wake_up(&self) {
+    pub fn wake_up(&self) {
         *self.woken.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.changed.notify_all();
     }

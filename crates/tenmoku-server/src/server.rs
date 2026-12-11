@@ -1,6 +1,8 @@
 //! The sessions (D § 3): one per client window, made at the handshake. A
 //! session whose link drops stays for the grace, then is torn down: its
-//! process groups get TERM, and KILL [`TERM_WAIT`] later.
+//! process groups get TERM, and KILL [`TERM_WAIT`] later. Its programs
+//! (`Open{Process}`, [`crate::process`]) are among them, and outlive a
+//! lost link until then.
 //!
 //! One mutex guards everything, and one condvar says it changed: the reaper
 //! waits on it for the next deadline, and [`Snapshot`] readers for what they
@@ -9,6 +11,7 @@
 use crate::Config;
 use crate::clock::Clock;
 use crate::forward;
+use crate::process::{self, Processes, Table};
 use crate::pty;
 use crate::services::Services;
 use crate::shim::Shim;
@@ -64,7 +67,7 @@ pub struct SessionInfo {
     /// Whether a link is serving it now. A detached session waits out its
     /// grace for a client to come back.
     pub attached: bool,
-    /// The leaders' pids of its process groups.
+    /// The leaders' pids of its process groups, its programs' among them.
     pub groups: Vec<u32>,
 }
 
@@ -112,6 +115,8 @@ struct Session {
     /// id, can't be given to another process, so the signals can't land on
     /// a stranger.
     groups: Vec<Child>,
+    /// Its programs, which link after link serves.
+    processes: Arc<Table>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,6 +131,7 @@ enum Attachment {
 struct Ending {
     session: SessionToken,
     groups: Vec<Child>,
+    processes: Arc<Table>,
     kill_at: Instant,
 }
 
@@ -196,14 +202,26 @@ impl Shared {
             }
         };
         let token = made.expect("an accepted handshake made a session");
-        let services = Services::new((self.config.hosts)(), self.config.rooms.clone());
+        let hosts = (self.config.hosts)();
+        let Some(table) = self.processes(token) else {
+            // Its grace ran out between the handshake and here.
+            log!("session {} ended before it was served", hex(token));
+            return Ok(token);
+        };
+        let procs = Arc::new(Processes {
+            table,
+            host: hosts.process.clone(),
+        });
+        let services = Services::new(hosts, self.config.rooms.clone());
         // Shared with the threads that answer `Open`.
         let mux = Arc::new(mux);
         let channels = Arc::new(forward::Channels::new());
         let shim = Arc::new(Shim::new(self.config.shim.clone()));
         while let Some(incoming) = mux.accept() {
             if incoming.header.chan == chan::CONTROL {
-                answer(&mux, &channels, &shim, incoming);
+                answer(&mux, &channels, &shim, &procs, incoming);
+            } else if incoming.header.chan == chan::PROCESS {
+                process::serve(&procs, incoming);
             } else {
                 services.serve(incoming);
             }
@@ -262,6 +280,7 @@ impl Shared {
                 path: hello.location.path.clone(),
                 link: Attachment::Attached(conn),
                 groups: Vec::new(),
+                processes: Table::new(),
             });
             token
         };
@@ -305,6 +324,13 @@ impl Shared {
         session.groups.push(child);
         self.changed.notify_all();
         Ok(pid)
+    }
+
+    /// `session`'s programs, if it's live.
+    fn processes(&self, token: SessionToken) -> Option<Arc<Table>> {
+        let st = self.lock();
+        let session = st.sessions.iter().find(|s| s.token == token)?;
+        Some(session.processes.clone())
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
@@ -381,6 +407,7 @@ impl Shared {
                 for leader in &ending.groups {
                     signal_group(leader, libc::SIGKILL);
                 }
+                ending.processes.kill();
                 self.reap_on_a_thread(&mut st, ending);
             }
             let quiet = st.sessions.is_empty() && st.ending.is_empty();
@@ -416,17 +443,18 @@ impl Shared {
     /// caller's guard: the thread takes the lock only once it's released.
     fn reap_on_a_thread(self: &Arc<Self>, st: &mut State, ending: Ending) {
         let session = ending.session;
-        let groups: Vec<u32> = ending.groups.iter().map(Child::id).collect();
+        let groups: Vec<u32> = (ending.groups.iter().map(Child::id))
+            .chain(ending.processes.pids())
+            .collect();
+        let processes = ending.processes.clone();
         let shared = self.clone();
         st.reaping.push(session);
         let builder = std::thread::Builder::new().name("session-reaper".into());
         #[cfg(feature = "test-support")]
-        let start = crate::testing::injected_reaper_failure();
+        let start = crate::testing::injected_reaper_failure(session);
         #[cfg(not(feature = "test-support"))]
         let start: io::Result<()> = Ok(());
-        // `ending` moves in only once the thread has started. If it can't,
-        // the leaders are dropped unreaped, and stay zombies until the
-        // daemon exits: their groups have had their KILL all the same.
+        // `ending` moves in only once the thread has started.
         let spawned = start.and_then(|()| {
             builder.spawn(move || {
                 let done = reaped(ending);
@@ -436,19 +464,28 @@ impl Shared {
                 shared.changed.notify_all();
             })
         });
-        if let Err(e) = spawned {
-            log!(
-                "can't reap session {}'s process groups {groups:?}: {e}",
-                hex(session)
-            );
+        let Err(e) = spawned else {
+            return;
+        };
+        log!(
+            "can't reap session {}'s process groups {groups:?}: {e}",
+            hex(session)
+        );
+        // The leaders are dropped unreaped, and stay zombies until the
+        // daemon exits: their groups have had their KILL all the same. The
+        // session's programs need no thread of this: their keepers reap
+        // them, those still starting included, and the teardown is
+        // recorded once the last is reaped.
+        let shared = self.clone();
+        let account = processes.release(Box::new(move |exits| {
+            let mut st = shared.lock();
             st.reaping.retain(|t| *t != session);
-            record(
-                st,
-                TornDown {
-                    session,
-                    exits: Vec::new(),
-                },
-            );
+            record(&mut st, TornDown { session, exits });
+            shared.changed.notify_all();
+        }));
+        if let Some(exits) = account {
+            st.reaping.retain(|t| *t != session);
+            record(st, TornDown { session, exits });
         }
     }
 
@@ -477,7 +514,9 @@ impl Shared {
             for group in &session.groups {
                 signal_group(group, libc::SIGTERM);
             }
-            if session.groups.is_empty() {
+            // Nothing starts in it from here on.
+            session.processes.terminate();
+            if session.groups.is_empty() && session.processes.is_empty() {
                 record(
                     st,
                     TornDown {
@@ -489,6 +528,7 @@ impl Shared {
                 st.ending.push(Ending {
                     session: session.token,
                     groups: session.groups,
+                    processes: session.processes,
                     kill_at: now + TERM_WAIT,
                 });
             }
@@ -526,7 +566,9 @@ fn snapshot(st: &State) -> Snapshot {
                 destination: s.destination.clone(),
                 path: s.path.clone(),
                 attached: matches!(s.link, Attachment::Attached(_)),
-                groups: s.groups.iter().map(Child::id).collect(),
+                groups: (s.groups.iter().map(Child::id))
+                    .chain(s.processes.pids())
+                    .collect(),
             })
             .collect(),
         ending: st.ending.iter().map(|e| e.session).collect(),
@@ -543,9 +585,10 @@ fn record(st: &mut State, done: TornDown) {
     st.torn_down.push_back(done);
 }
 
-/// Reaps the leaders of `ending`'s groups, which have had their KILL.
+/// Reaps the leaders of `ending`'s groups, which have had their KILL, and
+/// its programs.
 fn reaped(ending: Ending) -> TornDown {
-    let exits = (ending.groups.into_iter())
+    let mut exits: Vec<(u32, ExitStatus)> = (ending.groups.into_iter())
         .filter_map(|mut leader| {
             let pid = leader.id();
             match leader.wait() {
@@ -557,6 +600,7 @@ fn reaped(ending: Ending) -> TornDown {
             }
         })
         .collect();
+    exits.extend(ending.processes.release_all());
     log!("session {} torn down", hex(ending.session));
     TornDown {
         session: ending.session,
@@ -578,14 +622,24 @@ fn signal_group(leader: &Child, signal: libc::c_int) {
 }
 
 /// Answers a request on the control channel. Only `Open` is one: of a
-/// TCP connection to a loopback port (D § 8), or of a pty (D § 5).
-fn answer(mux: &Arc<Mux>, channels: &Arc<forward::Channels>, shim: &Arc<Shim>, incoming: Incoming) {
+/// TCP connection to a loopback port (D § 8), or of a pty or a program
+/// (D § 5).
+fn answer(
+    mux: &Arc<Mux>,
+    channels: &Arc<forward::Channels>,
+    shim: &Arc<Shim>,
+    procs: &Arc<Processes>,
+    incoming: Incoming,
+) {
     let status = match incoming.op::<ControlOp>() {
         Ok(ControlOp::Open(OpenTarget::Tcp { host, port })) => {
             return forward::open(mux, channels, incoming, host, port);
         }
         Ok(ControlOp::Open(OpenTarget::Pty(open))) => {
             return pty::open(mux, channels, shim, incoming, open);
+        }
+        Ok(ControlOp::Open(OpenTarget::Process(open))) => {
+            return process::open(mux, channels, procs, incoming, open);
         }
         Ok(ControlOp::OpenFiles(_)) => Status::Error(IoError {
             kind: IoKind::Unsupported,

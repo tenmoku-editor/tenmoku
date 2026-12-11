@@ -28,9 +28,12 @@ alacritty_terminal.workspace = true
 # The collab service's rooms: one `LocalRooms` per daemon (live pairing
 # § 2.4). GPUI-free: fe-buffer, fe-text and fe-host.
 fe-collab.workspace = true
-# The host side of the fs, watch and search services: fe-host's traits,
-# and fe-project's local impls of them (D § 3, § 5).
+# The host side of the fs, watch, search and process services: fe-host's
+# traits, and fe-project's and fe-host's local impls of them (D § 3, § 5).
 fe-host.workspace = true
+# The spawning half of fe-lsp: `LoginPath`, so programs are looked up on the
+# host's login-shell `PATH` (D § 3).
+fe-lsp.workspace = true
 fe-project.workspace = true
 fe-text.workspace = true
 libc.workspace = true

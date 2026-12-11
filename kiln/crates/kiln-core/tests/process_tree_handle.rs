@@ -107,3 +107,48 @@ fn terminate_then_kill_through_the_handle_ends_a_term_ignoring_child() {
     );
     assert!(!status.success(), "{status:?}");
 }
+
+/// A program that leaves its own group for one its child leads, says `left`, and sleeps; the
+/// child holds stdout until the program's end closes the pipe it waits on.
+#[cfg(unix)]
+const LEAVES_ITS_GROUP: &str = r#"
+$| = 1;
+pipe(my $r, my $w) or die "pipe: $!";
+my $kid = fork() // die "fork: $!";
+if (!$kid) { close $w; setpgrp(0, 0); <$r>; exit 0 }
+close $r;
+setpgrp($kid, $kid);
+setpgrp(0, $kid) or die "setpgrp: $!";
+print "left\n";
+sleep 1000;
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_handles_kill_reaches_a_program_that_left_its_group() {
+    let mut command = Command::new("perl");
+    command
+        .args(["-e", LEAVES_ITS_GROUP])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped());
+    let mut tree = ProcessTree::spawn(&mut command).unwrap();
+    let mut stdout = BufReader::new(tree.take_stdout().unwrap());
+    line_with(&mut stdout, "left");
+    let pid = libc::pid_t::try_from(tree.id()).unwrap();
+    // SAFETY: `getpgid` takes no pointers.
+    assert_ne!(
+        unsafe { libc::getpgid(pid) },
+        pid,
+        "the program is in its own group still"
+    );
+
+    let handle = tree.handle();
+    let signalled = thread::spawn(move || handle.kill());
+    assert!(signalled.join().unwrap(), "the handle signalled nothing");
+    // Only the handle has signalled: the program's end lets its child go.
+    assert!(ends(stdout), "the program outlived the handle's kill");
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&tree.try_wait().unwrap().unwrap()),
+        Some(libc::SIGKILL)
+    );
+}

@@ -18,7 +18,8 @@
 //! sums file signed with the update key, and caches it per build.
 //!
 //! Once connected, a [`RemoteHost`] is a remote window's fe-host
-//! `FsHost`, `WatchHost` and `SearchHost` (D § 5), over a [`Conn`]: the
+//! `FsHost`, `WatchHost`, `SearchHost`, `PtyHost` and `ProcessHost`
+//! (D § 5), over a [`Conn`]: the
 //! connection now, which whoever reconnects the window replaces. A read
 //! whose link drops runs once more on the next connection, and a write
 //! fails with [`LinkError::Lost`] (D § 7). A reconnect waits out a

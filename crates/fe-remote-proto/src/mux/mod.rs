@@ -8,6 +8,8 @@
 //! `Waker`, so a thread pool and an async executor can both drive them
 //! without either side needing a particular runtime.
 
+#[cfg(test)]
+mod notify_tests;
 mod state;
 mod stream;
 
@@ -34,9 +36,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 /// Small frames (credits, pongs, short replies) are coalesced up to this.
-/// A chunk is larger, so it goes straight to the link and the writer never
-/// holds more than the frame it's writing ahead of an urgent one.
-const WRITE_BUFFER: usize = 16 * 1024;
+/// A frame that wouldn't fit goes once what's held has: the writer takes
+/// it from the queue only then, so another channel's frame queued
+/// meanwhile can still have its turn first. A chunk is larger, so it goes
+/// straight to the link, and the writer never holds more ahead of a frame
+/// whose turn is next than this much of small frames, or one chunk.
+pub const WRITE_BUFFER: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct Config {
@@ -467,6 +472,26 @@ impl Mux {
     /// type (§ 2.2); the peer drops the link over one that isn't, so it's
     /// refused here first.
     pub fn request<T: Serialize + ?Sized>(&self, chan: u16, op: &T) -> Result<Stream, MuxError> {
+        self.call(chan, op, Holder::Live)
+            .map(|stream| stream.expect("a live call has a stream"))
+    }
+
+    /// Sends a request on a fixed channel, as [`Mux::request`] does, whose
+    /// answer nobody waits for: what comes back is credited back and let go.
+    /// Unlike a request whose [`Stream`] is dropped before it's sent, it
+    /// isn't taken back, so it reaches the peer unless the link is lost.
+    pub fn notify<T: Serialize + ?Sized>(&self, chan: u16, op: &T) -> Result<(), MuxError> {
+        self.call(chan, op, Holder::Dropped).map(drop)
+    }
+
+    /// Queues the request `op` on `chan`, with its stream unless `holder`
+    /// is [`Holder::Dropped`].
+    fn call<T: Serialize + ?Sized>(
+        &self,
+        chan: u16,
+        op: &T,
+        holder: Holder,
+    ) -> Result<Option<Stream>, MuxError> {
         let mut bytes = frame::encode(Kind::Request, chan, 0, op)?;
         let header = Header {
             kind: Kind::Request,
@@ -488,8 +513,9 @@ impl Mux {
         };
         bytes[8..12].copy_from_slice(&id.to_le_bytes());
         self.shared
-            .open_route(st, (chan, id), RouteKind::Call, Holder::Live);
-        let stream = Stream::new(self.shared.clone(), (chan, id), &st.routes[&(chan, id)]);
+            .open_route(st, (chan, id), RouteKind::Call, holder);
+        let stream = (holder != Holder::Dropped)
+            .then(|| Stream::new(self.shared.clone(), (chan, id), &st.routes[&(chan, id)]));
         self.shared.push(
             st,
             chan,
@@ -712,6 +738,19 @@ fn write_loop(shared: &Shared, writer: Box<dyn Write + Send>) {
         let frame = loop {
             if st.lost.is_some() {
                 break None;
+            }
+            let held = w.buffer().len();
+            if held > 0 && st.out.next_len().is_some_and(|n| held + n > w.capacity()) {
+                // It wouldn't fit: what's held goes first, and then the
+                // queue is looked at again.
+                drop(st);
+                if let Err(e) = w.flush() {
+                    let mut st = shared.lock();
+                    shared.lose(&mut st, Lost::Io(e.to_string()));
+                    return;
+                }
+                st = shared.lock();
+                continue;
             }
             if let Some(f) = st.out.pop() {
                 break Some(f);
