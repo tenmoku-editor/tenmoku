@@ -1302,6 +1302,38 @@ files, as project search is. The 6-char symbol query
 is four times the shorter ones because fuzzy matching a longer needle
 scores more candidates.
 
+### Code search (Ask the Codebase)
+
+`cargo bench -p fe-nav --bench nav -- "code search"`: `CodeIndex` over the
+same corpus. Two runs on the M3 Max, measured 2026-12-10 at a load average
+of 48 to 60 with 15 of 16 GB of swap in use, so every time here is inflated
+and only the order of magnitude holds. Medians of the second run, with the
+fastest sample of either run in brackets.
+
+**Over target.** `approx_bytes` is 157.5 MB against 80 MB, and a 3-word
+query's fastest is 570 ms against 20 ms. The times were taken under load; the
+size doesn't depend on it. T2482 (search) and T2483 (postings and size) tune
+the index, and the cases get budgets in `perf-budgets.toml` once it is
+measured again (T2484).
+
+**Index after the build:** 10,000 files, 300,001 chunks, 270,479 terms,
+6,578,859 postings, `approx_bytes` 157.5 MB (not capped). The first build
+grew the peak RSS from 14 MB to 160 to 187 MB (+146 to +173 MB), measured in
+a process that builds nothing else.
+
+| Case | Time | Target |
+|---|---|---|
+| build, default threads | 7.52 s (5.90 s) | none |
+| query, 3 words (`where do we update the frame`) | 1.72 s (570 ms), **over** | 20 ms, fastest |
+| query, rare identifier (`rare_needle_fn`) | 1.62 s (710 ms) | none |
+| query, 8 words | 0.96 s (560 ms) | none |
+
+The symbol index on this corpus builds in 2.08 s and takes 63.5 MB; the code
+index's fastest build is nearly three times that time (the two were measured
+under different loads), and it takes two and a half times the memory. The
+rare identifier is no cheaper than the 3-word query because it is also
+searched by its parts, and `fn` is in nearly every chunk.
+
 ### Language server answers: locations in unopened files
 
 `cargo test --release -p fe-lsp decode_cost -- --ignored --nocapture`. The

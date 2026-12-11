@@ -3,7 +3,8 @@
 //! `.gitignore`d directory: the index build (default threads and one),
 //! go-to-def with a complete index and through the ripgrep fallback,
 //! references to the first batch and to completion, and workspace symbols
-//! for 1-, 3- and 6-char queries. Nothing is asserted; the plan's target
+//! for 1-, 3- and 6-char queries; then the code search index (Ask the
+//! Codebase): its build, size, memory and queries. Nothing is asserted; the plan's target
 //! is go-to-def in 100 ms before the language server is ready. See PERF.md
 //! for numbers.
 //!
@@ -30,12 +31,15 @@ use std::{
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use fe_buffer::Text;
 use fe_nav::{
-    BuildOptions, NavRequest, NavigationProvider, ReferencesSummary, SearchNavigation, SymbolIndex,
-    build,
+    BuildOptions, CodeIndex, NavRequest, NavigationProvider, ReferencesSummary, SearchNavigation,
+    SearchOptions, SymbolIndex, build, build_chunks,
 };
 
 const FILES: usize = 10_000;
 const SHARED: usize = 200;
+/// Set to the corpus's root in the child process that measures the code
+/// index's memory.
+const CODE_RSS_ROOT: &str = "FE_NAV_CODE_RSS_ROOT";
 
 const WORDS: [&str; 20] = [
     "buffer", "cursor", "display", "editor", "finder", "gutter", "history", "input", "layout",
@@ -178,6 +182,77 @@ fn peak_rss() -> u64 {
     }
 }
 
+fn build_code_index(root: &Path) -> CodeIndex {
+    let mut index = CodeIndex::new(root);
+    let summary = build_chunks(root, &BuildOptions { threads: 0 }, no_cancel(), |batch| {
+        index.extend(batch)
+    });
+    index.finish();
+    assert_eq!(summary.files_indexed, FILES);
+    index
+}
+
+/// Prints the code index's size and what its first build adds to the peak
+/// RSS.
+fn report_code_index(root: &Path) {
+    let before = peak_rss();
+    let index = build_code_index(root);
+    let after = peak_rss();
+    let stats = index.stats();
+    println!(
+        "code index: {} files, {} chunks, {} terms, {} postings, approx_bytes {} ({:.1} MB), capped {}; peak RSS {:.0} MB -> {:.0} MB (+{:.0} MB)",
+        stats.files,
+        stats.chunks,
+        stats.terms,
+        stats.postings,
+        stats.approx_bytes,
+        stats.approx_bytes as f64 / 1e6,
+        stats.capped,
+        before as f64 / 1e6,
+        after as f64 / 1e6,
+        (after - before) as f64 / 1e6,
+    );
+}
+
+fn code_search(c: &mut Criterion, root: &Path) {
+    // The peak never falls, so after the symbol index's build it would hide
+    // the code index's: measured in a process that builds nothing else.
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(CODE_RSS_ROOT, root)
+        .arg("--bench")
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let index = build_code_index(root);
+    let mut group = c.benchmark_group("code search 10k files");
+    group.sample_size(10);
+    group.bench_function("build default threads", |b| {
+        b.iter(|| build_code_index(root))
+    });
+    group.sample_size(20);
+    for (name, question) in [
+        ("query 3 words", "where do we update the frame"),
+        ("query rare identifier", "rare_needle_fn"),
+        (
+            "query 8 words",
+            "where does the buffer update the display cursor",
+        ),
+    ] {
+        let hits = index.search(question, &SearchOptions::default());
+        println!(
+            "code search {name}: {} hits, first {:?}",
+            hits.len(),
+            hits.first().map(|hit| (hit.name, &hit.matched))
+        );
+        assert!(!hits.is_empty());
+        group.bench_function(name, |b| {
+            b.iter(|| index.search(question, &SearchOptions::default()).len())
+        });
+    }
+    group.finish();
+}
+
 /// A request from file `ix`, with the caret on the first `at` in its text.
 fn request(root: &Path, ix: usize, at: &str) -> NavRequest {
     let rel = PathBuf::from(rel(ix));
@@ -227,6 +302,10 @@ fn references(
 }
 
 fn benches(c: &mut Criterion) {
+    if let Some(root) = std::env::var_os(CODE_RSS_ROOT) {
+        report_code_index(Path::new(&root));
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(dir.path()).unwrap();
     generate(&root);
@@ -345,6 +424,7 @@ fn benches(c: &mut Criterion) {
         });
     }
     group.finish();
+    code_search(c, &root);
 }
 
 criterion_group!(nav_benches, benches);
