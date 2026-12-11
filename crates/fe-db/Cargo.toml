@@ -1,6 +1,6 @@
 [package]
 name = "fe-db"
-description = "Database support's text logic: SQL split into statements, the statement at a caret, and what a statement does (read, write, schema, destructive). Must not depend on GPUI."
+description = "Database support, headless: SQL split into statements and classified (read, write, schema, destructive), and SQLite connections on a worker thread, read-only by default and hardened, with paged results, cancel and the schema. Must not depend on GPUI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-channel.workspace = true
+kiln-l10n.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

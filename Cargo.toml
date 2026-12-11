@@ -126,6 +126,14 @@ async-process = "2"
 # launcher, over kiln-core's ProcessTree; already in the lock).
 blocking = "1"
 futures = "0.3"
+# SQLite for the Databases feature (fe-db): rusqlite and libsqlite3-sys are MIT,
+# SQLite itself public domain. `bundled` compiles one pinned SQLite on every OS,
+# so defensive config (DEFENSIVE, TRUSTED_SCHEMA off) and behaviour are the same
+# everywhere rather than whatever the system ships. `column_decltype` gives
+# result columns their declared types, and `hooks` the progress handler a run's
+# cancel is checked in. No `load_extension`: a hostile file must never load
+# code.
+rusqlite = { version = "0.44", features = ["bundled", "column_decltype", "hooks"] }
 # The Agent Client Protocol client (fe-acp; docs/decisions/50t8wt9we2-ai-agents.md
 # § 4), Apache-2.0. Pinned with `=`: the record read 5.2.0 and its schema
 # 1.17.0. No features: neither `process` nor `stdio`, since fe-acp spawns the

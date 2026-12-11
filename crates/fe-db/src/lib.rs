@@ -1,5 +1,5 @@
-//! Database support's headless parts. For now, two pieces of text logic that
-//! running SQL from an editor needs.
+//! Database support's headless parts: the text logic that running SQL from
+//! an editor needs, and connections that run it.
 //!
 //! [`statements`] splits SQL text into statements, [`statement_at`] finds the
 //! one at a caret and [`statements_in`] the ones a selection runs. They scan
@@ -11,10 +11,24 @@
 //! change, destructive), for read-only connections and confirming risky
 //! statements.
 //!
-//! Nothing here connects to a database or draws anything.
+//! [`Database`] is an open connection, so far to SQLite files only: runs of
+//! statements with their rows paged out ([`Run`], [`RunEvent`]), cancel, and
+//! the [`Schema`]. Its work happens on a worker thread of its own, never the
+//! caller's. Connections are read-only by default and hardened against a
+//! hostile file (`src/sqlite.rs` says how, and why).
+//!
+//! Nothing here draws anything.
 
+mod connection;
 mod effect;
+mod schema;
+mod sqlite;
 mod statements;
+mod value;
 
+pub use connection::{Database, DbError, OpenOptions, PAGE, Run, RunEvent};
 pub use effect::{Destructive, Effect, effect};
+pub use schema::{ColumnInfo, Index, Schema, SchemaDb, Table};
+pub use sqlite::BUSY_TIMEOUT;
 pub use statements::{Dialect, Statement, statement_at, statements, statements_in};
+pub use value::{Column, Row, Value};
