@@ -420,12 +420,12 @@ mod engine {
     ///   font GPUI draws it in, so class, state and entity labels would lose
     ///   their first and last letters. The viewports no longer clip.
     /// - Mermaid gives deep mind map branches a negative stroke width, which
-    ///   a browser ignores and GPUI draws as no line. Those rules are
-    ///   emptied, leaving the width every branch has.
+    ///   a browser ignores and GPUI draws as no line. Those declarations are
+    ///   dropped, leaving the width every branch has.
     /// - A Gantt chart's grid lines ask for the current colour, which is
     ///   black. Without that they take the grid's.
     ///
-    /// Each repair reaches only where it belongs: the stroke width rule the
+    /// Each repair reaches only where it belongs: the stroke width one the
     /// contents of a `<style>` element, the other two the attributes of the
     /// element they name. Text is left as merman wrote it, because a label
     /// may read `{stroke-width:-1}` because a diagram asked for it, and
@@ -491,19 +491,20 @@ mod engine {
         tag
     }
 
-    /// `css` with every rule that asks for a negative stroke width emptied,
-    /// leaving the width every line otherwise has.
+    /// `css` without its declarations of a negative stroke width, leaving
+    /// the width every line otherwise has. The rest of each rule stays.
     fn empty_negative_widths(css: &str) -> String {
-        const NEGATIVE: &str = "{stroke-width:-";
-        let mut rules = css.split(NEGATIVE);
-        let mut emptied = rules.next().unwrap_or_default().to_owned();
-        for rest in rules {
-            match rest.split_once('}') {
-                Some((_, after)) => emptied.extend(["{}", after]),
-                None => emptied.extend([NEGATIVE, rest]),
-            }
-        }
-        emptied
+        css.split_inclusive(['{', ';', '}'])
+            .map(|piece| {
+                let negative = piece.trim_start().starts_with("stroke-width:-");
+                match piece.chars().last() {
+                    Some(';') if negative => "",
+                    // The brace still ends its rule.
+                    Some('}') if negative => "}",
+                    _ => piece,
+                }
+            })
+            .collect()
     }
 
     /// What a merman error means for the note.

@@ -89,3 +89,24 @@ fn each_enabled_type_draws_a_diagram(cx: &mut TestAppContext) {
         );
     }
 }
+
+/// Of a rule that asks for a negative stroke width, only that declaration is
+/// dropped (review of T2182, F1): the rest of the rule stays.
+#[gpui::test]
+fn a_negative_stroke_width_leaves_its_rules_other_declarations(cx: &mut TestAppContext) {
+    let style = cx.update(|cx| {
+        let palette = EditorPalette::fastedit_dark();
+        let editor = EditorTheme::from_palette(palette, &EditorSettings::default(), cx);
+        MarkdownStyle::new(&editor, &UiTheme::default_dark())
+    });
+    let source = "flowchart TD\n  A --> B\n  classDef first stroke-width:-1,fill:#123456\n  \
+                  classDef last fill:#654321,stroke-width:-2\n  class A first\n  class B last\n";
+    let svg = mermaid_svg(source, &style).expect("a flowchart draws");
+    let (_, styled) = svg.split_once("<style>").expect("a style block");
+    let (styled, _) = styled.split_once("</style>").expect("it ends");
+    assert!(!styled.contains("stroke-width:-"), "in:\n{styled}");
+    // #123456 and #654321, as merman writes them.
+    for fill in ["rgb(18, 52, 86)", "rgb(101, 67, 33)"] {
+        assert!(styled.contains(fill), "{fill} is kept, in:\n{styled}");
+    }
+}
