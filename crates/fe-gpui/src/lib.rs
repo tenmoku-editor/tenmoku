@@ -44,13 +44,15 @@ mod theme;
 mod timing;
 mod view;
 mod vim;
+pub mod virtual_padding;
 
 pub use color_swatches::ColorSwatch;
 pub use completion_menu::{CompletionFuture, CompletionProvider, ResolveFuture};
 pub use diff_view::{DiffSide, DiffView};
 pub use element::{
     BreakpointGlyph, ChevronKind, DrawnAnnotations, DrawnBreakpoint, DrawnChevron, DrawnGutter,
-    DrawnLaneGlyph, DrawnPeerCursors, DrawnPeerFlag, DrawnPill, DrawnProposalHeader, DrawnText,
+    DrawnLaneGlyph, DrawnPeerCursors, DrawnPeerFlag, DrawnPill, DrawnProposalHeader,
+    DrawnStickyRow, DrawnText,
 };
 pub use element::{Faces, SpanStyle, text_runs};
 pub use fe_config::{

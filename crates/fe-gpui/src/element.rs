@@ -65,6 +65,7 @@ pub(crate) use host_blocks::PaintedBlock;
 pub use peer_cursors::{DrawnPeerCursors, DrawnPeerFlag};
 mod proposal;
 pub use proposal::DrawnProposalHeader;
+pub use sticky_scroll::DrawnStickyRow;
 mod quick_scope;
 mod rulers;
 pub(crate) mod sticky_scroll;
@@ -350,6 +351,63 @@ impl FrameLayout {
             return 0;
         }
         ((at.x - end) / space).round() as usize
+    }
+
+    /// The left and right edges, in window x, of the `columns` spaces of
+    /// padding drawn at `offset`, after its hints and swatches and just
+    /// before its character, with its row, if the row is on screen.
+    fn padding_span(&mut self, offset: usize, columns: u32) -> Option<(u32, Pixels, Pixels)> {
+        let Self {
+            frame,
+            long_rows,
+            glyph_widths,
+            origin,
+            ..
+        } = self;
+        let row = frame.row_containing(offset)?;
+        let right = frame.view_x(row.x_after_hints(offset, long_rows, glyph_widths));
+        let left = right - glyph_widths.char_width(' ') * columns as f32;
+        Some((row.row, origin.x + px(left), origin.x + px(right)))
+    }
+
+    /// Which edge of the `columns` spaces of padding at `offset` a press at
+    /// a window position on its row is nearer: none if the press is left
+    /// of the padding, on the hints or swatches there.
+    pub(crate) fn padding_edge_at(
+        &mut self,
+        offset: usize,
+        columns: u32,
+        position: Point<Pixels>,
+    ) -> Option<crate::virtual_padding::Edge> {
+        use crate::virtual_padding::Edge;
+        let (row, left, right) = self.padding_span(offset, columns)?;
+        let at = self.to_frame(position);
+        if host_blocks::row_at(&self.frame, at.y).map(|under| under.row) != Some(row) {
+            return None;
+        }
+        let x = position.x;
+        match x < left {
+            true => None,
+            false if x - left <= right - x => Some(Edge::Left),
+            false => Some(Edge::Right),
+        }
+    }
+
+    /// The window bounds of a caret at `offset` drawn at `edge` of the
+    /// `columns` spaces of padding there, if its row is on screen.
+    pub(crate) fn padding_caret(
+        &mut self,
+        offset: usize,
+        columns: u32,
+        edge: crate::virtual_padding::Edge,
+    ) -> Option<Bounds<Pixels>> {
+        let (_, left, right) = self.padding_span(offset, columns)?;
+        let caret = self.caret_bounds(offset)?;
+        let x = match edge {
+            crate::virtual_padding::Edge::Left => left,
+            crate::virtual_padding::Edge::Right => right,
+        };
+        Some(Bounds::new(point(x, caret.origin.y), caret.size))
     }
 
     /// The window bounds of a caret at `offset`, if its row is on screen.
@@ -1708,6 +1766,7 @@ impl Element for EditorElement {
             view.sync_substitute_preview();
             view.sync_inlay_hints();
             view.sync_color_swatches();
+            view.sync_virtual_padding();
             view.sync_peer_cursors();
             // Caught up with edits made through another view of the buffer:
             // count them.
@@ -1896,7 +1955,8 @@ impl Element for EditorElement {
         };
         let gutter = view.gutter;
         // The swatches' gaps after the hints, so a hint at a swatch's
-        // offset comes first; the hints' indexes are the view's.
+        // offset comes first, and the padding after both; the hints'
+        // indexes are the view's.
         // The design's UI small, which hints and lens rows are set in.
         let mut small = Shaper::ui_small(theme, shaper.text_system.clone(), cx);
         let space = glyph_widths.char_width(' ');
@@ -1905,6 +1965,8 @@ impl Element for EditorElement {
             .collect();
         let first_swatch = hints.len();
         hints.extend(crate::color_swatches::inlays(view).map(plain_inlay));
+        // Then the padding, after the swatches at its offset.
+        hints.extend(crate::virtual_padding::inlays(view).map(plain_inlay));
         let unnecessary = unnecessary_ranges(&model.diagnostics());
         // Deprecated code is struck as a `Strikethrough` decoration's is:
         // one line, however many say so.
@@ -2569,6 +2631,19 @@ impl Element for EditorElement {
                 let mut carets: Vec<_> = (layout.frame.cursors.iter())
                     .map(|&cursor| layout.bounds(cursor))
                     .collect();
+                // Carets a press left at an edge of padding, drawn there
+                // (none while composing, whose caret is its own).
+                for (offset, columns, edge) in view.padding_edges() {
+                    if let Some(before) = layout.caret_bounds(offset)
+                        && let Some(at) = layout.padding_caret(offset, columns, edge)
+                        && let Some(caret) = carets.iter_mut().find(|caret| {
+                            caret.origin.y == before.origin.y
+                                && (caret.origin.x - before.origin.x).abs() < px(0.5)
+                        })
+                    {
+                        *caret = at;
+                    }
+                }
                 // Composing, the primary caret is the composition's.
                 if let Some((at, composition)) = view.composition()
                     && let Some(primary) = layout.caret_bounds(at)
@@ -2689,6 +2764,7 @@ impl Element for EditorElement {
         JUMP_PAINTS.with(|paints| paints.borrow_mut().clear());
         let frame = &layout.frame;
         let line_height = px(frame.line_height);
+        let mut drawn_bar_carets = Vec::new();
         #[cfg(test)]
         let mut painted = Vec::new();
         #[cfg(test)]
@@ -2970,6 +3046,7 @@ impl Element for EditorElement {
                     if !block {
                         for &caret in &carets {
                             window.paint_quad(fill(caret, theme.cursor));
+                            drawn_bar_carets.push(caret);
                             #[cfg(test)]
                             painted.push(caret);
                         }
@@ -3188,6 +3265,8 @@ impl Element for EditorElement {
             view.inlay_hints_bounds = inlay_hints_bounds;
             view.glyph_hit = glyph.map(|(_, bounds, _)| bounds);
             view.caret_glide = caret_glide;
+            view.forget_moved_padding_edges();
+            view.virtual_padding.drawn = drawn_bar_carets;
             #[cfg(test)]
             {
                 view.painted_carets = painted;

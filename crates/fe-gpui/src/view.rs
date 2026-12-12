@@ -353,6 +353,11 @@ pub struct EditorView {
     pub(crate) inlay_hints_bounds: Vec<(usize, Bounds<Pixels>)>,
     /// The host's colour swatches ([`crate::color_swatches`]).
     pub(crate) color_swatches: crate::color_swatches::Swatches,
+    /// The host's virtual padding ([`crate::virtual_padding`]).
+    pub(crate) virtual_padding: crate::virtual_padding::Padding,
+    /// The buffer rows pinned at the top once scrolled off, whatever sticky
+    /// scroll says ([`EditorView::set_sticky_header`]).
+    pub(crate) sticky_header: Option<Range<u32>>,
     /// Other people's cursors ([`peer_cursors`]).
     pub(crate) peer_cursors: peer_cursors::PeerCursors,
     /// The suggestion losing focus dropped, with the buffer's version then,
@@ -747,6 +752,8 @@ impl EditorView {
             inlay_hint_host: None,
             inlay_hints_bounds: Vec::new(),
             color_swatches: Default::default(),
+            virtual_padding: Default::default(),
+            sticky_header: None,
             peer_cursors: Default::default(),
             blurred_ghost_text: None,
             ghost_text_subscriptions: Vec::new(),
@@ -1371,6 +1378,7 @@ impl EditorView {
             return;
         }
         self.press_proceeds(event, window, cx);
+        self.note_padding_edge(event.position);
     }
 
     /// Resolves keys held for a longer map before a press acts, whatever it
@@ -1942,6 +1950,7 @@ impl EditorView {
             },
             cx,
         );
+        self.note_padding_edge(event.position);
         self.changed(cx);
     }
 
@@ -2344,7 +2353,11 @@ impl Render for EditorView {
                 view.stop_glide();
                 view.caret_glide.pressed = true;
             }))
-            .capture_key_down(cx.listener(|view, _, _, _| view.key_stops_glide()))
+            .capture_key_down(cx.listener(|view, _, _, _| {
+                view.key_stops_glide();
+                // A key may move the carets, or start a composition.
+                view.forget_padding_edges();
+            }))
             .on_modifiers_changed(crate::element::modifiers_changed)
             .on_action(cx.listener(|view, run: &RunCommand, window, cx| {
                 // A key ends vim's message (a palette's command doesn't).
@@ -2352,6 +2365,7 @@ impl Render for EditorView {
                     view.announced.key();
                 }
                 view.end_composition_for(&run.0, cx);
+                view.forget_padding_edges();
                 view.on_run_command(run, window, cx)
             }))
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {

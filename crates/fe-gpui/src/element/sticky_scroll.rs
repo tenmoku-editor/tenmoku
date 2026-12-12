@@ -14,6 +14,12 @@
 //! ([`crate::EditorView::reveal_sticky_header`]). Autoscroll keeps the
 //! caret's row a row below the band ([`clear_of_caret`]); after a vim scroll
 //! the band leaves the caret's row out instead ([`keep_above`]).
+//!
+//! A host can pin rows of its own, such as a table's header row
+//! ([`EditorView::set_sticky_header`]): they're pinned once scrolled off,
+//! whatever `editor.sticky_scroll` says and whatever the language, kept to
+//! the text's end rather than pushed up, and the band's scopes stack under
+//! them, all within `max_line_count`.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -282,8 +288,10 @@ fn continue_scope(
     (Some(rows.end), true)
 }
 
-/// The rows the band pins from `scopes` over a view scrolled to `scroll_y`,
-/// none whose bottom passes `keep_above`: none while it's off.
+/// The rows the band pins over a view scrolled to `scroll_y`, none whose
+/// bottom passes `keep_above`, at most [`max_rows`]: the host's header rows
+/// ([`EditorView::set_sticky_header`]) that have scrolled off, then, unless
+/// sticky scroll is off, those of `scopes` stacked under them.
 pub(crate) fn pinned(
     view: &EditorView,
     scopes: &[RangeInclusive<u32>],
@@ -292,12 +300,142 @@ pub(crate) fn pinned(
     line_height: f32,
     keep_above: Option<f32>,
 ) -> Vec<StickyRow> {
-    if !view.theme.sticky_scroll.enabled || scopes.is_empty() {
-        return Vec::new();
+    let scopes = match view.theme.sticky_scroll.enabled {
+        true => scopes,
+        false => &[],
+    };
+    let display = view.model.display();
+    let rows = max_rows(view);
+    let mut pinned = header_rows(view, blocks, scroll_y, line_height, rows, keep_above);
+    if scopes.is_empty() || pinned.len() == rows {
+        return pinned;
+    }
+    // Under the header rows, as though the view's top were below them; a
+    // scope headed on a header row pinned is pinned once, as the header.
+    let scopes: Vec<_> = (scopes.iter())
+        .filter(|scope| !pinned.iter().any(|row| row.buffer_row == *scope.start()))
+        .cloned()
+        .collect();
+    let below = pinned.len() as f32 * line_height;
+    let stacked = fe_display::sticky_rows(
+        &scopes,
+        display,
+        blocks,
+        scroll_y + below,
+        line_height,
+        rows - pinned.len(),
+        keep_above.map(|keep_above| keep_above - below),
+    );
+    pinned.extend(stacked.into_iter().map(|row| StickyRow {
+        y: row.y + below,
+        ..row
+    }));
+    pinned
+}
+
+/// The host's header rows ([`EditorView::set_sticky_header`]) pinned over a
+/// view scrolled to `scroll_y`: each, in order, once it has scrolled under
+/// its slot, and there to the end of the text, never pushed up. At most
+/// `max_rows`, none whose bottom passes `keep_above`; one hidden in a fold
+/// is left out, and a wrapped one takes a slot.
+fn header_rows(
+    view: &EditorView,
+    blocks: &BlockMap,
+    scroll_y: f32,
+    line_height: f32,
+    max_rows: usize,
+    keep_above: Option<f32>,
+) -> Vec<StickyRow> {
+    let mut rows = Vec::new();
+    let Some(header) = view.sticky_header.clone() else {
+        return rows;
+    };
+    if line_height <= 0. {
+        return rows;
     }
     let display = view.model.display();
-    let (lines, rows) = (line_height, max_rows(view));
-    fe_display::sticky_rows(scopes, display, blocks, scroll_y, lines, rows, keep_above)
+    let count = view.model.text().row_count();
+    for buffer_row in header.start..header.end.min(count) {
+        if rows.len() == max_rows {
+            break;
+        }
+        if display.hidden_rows(buffer_row).is_some() {
+            continue;
+        }
+        let y = rows.len() as f32 * line_height;
+        let top = blocks.screen_row(display.row_for_buffer_row(buffer_row)) as f32 * line_height;
+        if top >= scroll_y + y || keep_above.is_some_and(|keep| y + line_height > keep) {
+            break;
+        }
+        rows.push(StickyRow { buffer_row, y });
+    }
+    rows
+}
+
+impl EditorView {
+    /// Pins buffer rows `rows` at the top of the view once they've scrolled
+    /// off, as sticky scroll pins a scope's header: in their colours, with
+    /// their virtual padding and line numbers, a click on one revealing it.
+    /// `None` pins none. They're pinned whatever `editor.sticky_scroll` says
+    /// and for any language, to the text's end, and sticky scroll's own rows
+    /// stack under them, all within `editor.sticky_scroll.max_line_count`. Shown from the next
+    /// frame.
+    pub fn set_sticky_header(&mut self, rows: Option<std::ops::Range<u32>>) {
+        self.sticky_header = rows.filter(|rows| !rows.is_empty());
+    }
+
+    /// The rows the last frame pinned at the top, top first, in window
+    /// coordinates: none before a frame. For tests outside the crate.
+    #[doc(hidden)]
+    pub fn drawn_sticky_rows(&self) -> Vec<DrawnStickyRow> {
+        let Some(layout) = self.layout.as_ref() else {
+            return Vec::new();
+        };
+        let Some(placed) = layout.sticky_scroll.as_ref() else {
+            return Vec::new();
+        };
+        let line_height = layout.frame.line_height;
+        (placed.rows.iter())
+            .map(|row| {
+                let number = (row.number.as_ref()).zip(row.number_text.clone());
+                let number = number.map(|((x, line), text)| {
+                    let rect = Rect {
+                        x: *x,
+                        y: row.y,
+                        width: line.layout.width.into(),
+                        height: line_height,
+                    };
+                    (text, layout.bounds(rect))
+                });
+                DrawnStickyRow {
+                    buffer_row: row.buffer_row,
+                    bounds: layout.bounds(row_rect(placed, row.y, line_height)),
+                    number,
+                    text_origin: layout.to_window(Vec2 { x: row.x, y: row.y }),
+                    text_start: row.text_start,
+                    text_width: row.line.layout.width,
+                }
+            })
+            .collect()
+    }
+}
+
+/// A row a frame pinned at the top ([`EditorView::drawn_sticky_rows`]).
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnStickyRow {
+    /// The header's buffer row.
+    pub buffer_row: u32,
+    /// The row, across the gutter and the text.
+    pub bounds: gpui::Bounds<Pixels>,
+    /// Its line number as drawn, and where.
+    pub number: Option<(gpui::SharedString, gpui::Bounds<Pixels>)>,
+    /// Where its text is painted from: from byte `text_start` of the row,
+    /// the start of the slice a long row is shaped from.
+    pub text_origin: Point<Pixels>,
+    pub text_start: usize,
+    /// How wide its text is shaped, virtual padding and all.
+    pub text_width: Pixels,
 }
 
 /// The bottom of the band of `rows`, from the view's top: 0 with none.
@@ -426,11 +564,15 @@ pub(crate) struct Row {
     /// The shaped text and the x it's painted at.
     pub(crate) line: Line,
     pub(crate) x: f32,
+    /// The byte of the row its text is shaped from.
+    text_start: usize,
     /// What's shaped: the row's text from where it starts, tabs expanded.
     #[cfg(test)]
     pub(crate) text: String,
     /// The line number and its x, with a gutter.
     pub(crate) number: Option<(f32, Line)>,
+    /// The line number's text.
+    number_text: Option<gpui::SharedString>,
     /// Where the pointer is over the row, once inserted
     /// ([`insert_hitboxes`]).
     hitbox: Option<Hitbox>,
@@ -505,7 +647,20 @@ pub(crate) fn layout(
         let struck = merged_ranges(struck_ranges(&decorations), &deprecated);
         let spans = strike_spans(spans, &struck, &shown, text_style);
         let first = spans.partition_point(|span| span.range.end <= shown.start);
-        let runs = row_runs(&expanded, shown.start, &spans[first..], &text_style);
+        let mut runs = row_runs(&expanded, shown.start, &spans[first..], &text_style);
+        // Its virtual padding, blank, as in the text area.
+        let padding = crate::virtual_padding::in_range(view, shown.clone());
+        let mut expanded = expanded;
+        if !padding.is_empty() {
+            let inserted: Vec<(usize, &str)> = (padding.iter())
+                .map(|(at, text)| (*at, text.as_str()))
+                .collect();
+            expanded.insert_hints(&inserted);
+            let blank = SpanStyle::plain(Hsla::transparent_black());
+            for range in expanded.hint_ranges() {
+                insert_run(&mut runs, range.start, range.len(), &blank);
+            }
+        }
         (shaper.shape(expanded.text(), &runs), expanded)
     };
     let mut rows = Vec::with_capacity(pinned.len());
@@ -530,14 +685,22 @@ pub(crate) fn layout(
                 glyph_widths,
             );
             let margin = f64::from(em * SLICE_MARGIN_EMS);
+            // Its padding, which the index doesn't know: `(offset, x in the
+            // index, width)`, as the text area's long rows take their hints.
+            let space = f64::from(glyph_widths.char_width(' '));
+            let padding: Vec<(usize, f64, f64)> =
+                (crate::virtual_padding::within(view, range.clone()).iter())
+                    .map(|&(offset, columns)| {
+                        let at = index.x_for_offset(offset, glyph_widths);
+                        (offset, at, space * f64::from(columns))
+                    })
+                    .collect();
             let view = scroll_x..scroll_x + view_width;
-            let shape = |slice: &RowSlice| {
+            padded_slice(index, glyph_widths, &padding, view, margin, |slice| {
                 let shaped = shape(shaper, slice);
                 let width = f64::from(shaped.0.width());
                 (shaped, width)
-            };
-            let (slice, shaped) = widened_slice(index, glyph_widths, view, margin, shape);
-            (slice, shaped)
+            })
         } else {
             let len = range.len().min(MAX_SHAPED_ROW_BYTES);
             let end = text.clip_offset(range.start + len, Bias::Left);
@@ -566,16 +729,22 @@ pub(crate) fn layout(
             };
             let line = shaper.plain().shape(&number, &[run]);
             let x = number_right - f32::from(line.layout.width);
-            Some((x, line))
+            Some((x, line, number))
         });
+        let (number, number_text) = match number.flatten() {
+            Some((x, line, text)) => (Some((x, line)), Some(text.into())),
+            None => (None, None),
+        };
         rows.push(Row {
             buffer_row: row.buffer_row,
             y: row.y,
             line,
             x: layout.frame.text_left + (slice.start_x - scroll_x) as f32,
+            text_start: slice.range.start - range.start,
             #[cfg(test)]
             text: expanded.text().to_owned(),
-            number: number.flatten(),
+            number,
+            number_text,
             hitbox: None,
         });
     }
@@ -637,6 +806,81 @@ pub(crate) fn widened_slice<S>(
         }
     }
     (slice, shaped)
+}
+
+/// [`widened_slice`] for a long row with `padding` in it (`(offset, x in
+/// the row's index, width)`, in order), which the index leaves out: the
+/// view `view` is x in the row as drawn, padding in, and `shape` gives the
+/// width a slice is drawn, its padding in. The slice is chosen and widened
+/// in the index's x, without the padding, its width drawn measured without
+/// the padding in it, and its `start_x` is where it's drawn, past the
+/// padding before it.
+pub(crate) fn padded_slice<S>(
+    index: &mut RowIndex,
+    widths: &mut dyn CharWidth,
+    padding: &[(usize, f64, f64)],
+    view: Range<f64>,
+    margin: f64,
+    mut shape: impl FnMut(&RowSlice) -> (S, f64),
+) -> (RowSlice, S) {
+    let shown = unpad(padding, view.start)..unpad(padding, view.end);
+    let (mut slice, shaped) = widened_slice(index, widths, shown, margin, |slice| {
+        let (shaped, drawn) = shape(slice);
+        // A slice is drawn with the padding at its ends, too.
+        let inside = (padding.iter())
+            .filter(|(offset, ..)| slice.range.contains(offset) || *offset == slice.range.end)
+            .map(|(.., width)| width)
+            .sum::<f64>();
+        (shaped, drawn - inside)
+    });
+    slice.start_x += (padding.iter())
+        .filter(|(offset, ..)| *offset < slice.range.start)
+        .map(|(.., width)| width)
+        .sum::<f64>();
+    (slice, shaped)
+}
+
+/// An x in a long row as drawn, with `padding` (`(offset, x in the row's
+/// index, width)`, in order) in it, as an x in its index, which leaves the
+/// padding out: one inside a padding is at its offset.
+fn unpad(padding: &[(usize, f64, f64)], x: f64) -> f64 {
+    let mut shift = 0.;
+    for &(_, at, width) in padding {
+        if x <= at + shift {
+            break;
+        }
+        if x < at + shift + width {
+            return at;
+        }
+        shift += width;
+    }
+    x - shift
+}
+
+/// `runs` with a run `len` long in `style` inserted at `at`, splitting
+/// the run there: text inserted into a row its runs were found for, as
+/// fe-display's layout inserts a hint's.
+fn insert_run<S: Clone>(runs: &mut Vec<StyleRun<S>>, at: usize, len: usize, style: &S) {
+    let mut start = 0;
+    let mut ix = 0;
+    while ix < runs.len() && start + runs[ix].len <= at {
+        start += runs[ix].len;
+        ix += 1;
+    }
+    let new = StyleRun {
+        len,
+        style: style.clone(),
+    };
+    if ix < runs.len() && start < at {
+        let tail = StyleRun {
+            len: start + runs[ix].len - at,
+            style: runs[ix].style.clone(),
+        };
+        runs[ix].len = at - start;
+        runs.splice(ix + 1..ix + 1, [new, tail]);
+    } else {
+        runs.insert(ix, new);
+    }
 }
 
 /// The band's row rect at `y`.

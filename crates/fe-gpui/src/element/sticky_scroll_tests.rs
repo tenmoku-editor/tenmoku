@@ -5,7 +5,7 @@
 //! are found once per top row; the setting turns the band off live; with
 //! the minimap on, the band stops at its left edge; and a long header's
 //! slice is widened where it's drawn narrower than indexed, as the text
-//! area's is.
+//! area's is, its virtual padding left out of the measure.
 
 use fe_buffer::{Buffer, ResolvedSelection};
 use fe_config::{EditorSettings, Settings, USER_SETTINGS_TEMPLATE, settings_schema};
@@ -19,7 +19,7 @@ use gpui::{
 
 use fe_display::{RowIndex, RowSlice, layout::MAX_SHAPED_ROW_BYTES};
 
-use super::{Painted, queries, runs, widened_slice};
+use super::{Painted, padded_slice, queries, runs, widened_slice};
 use crate::{EditorTheme, EditorView, init};
 
 /// The impl's header row, 0-based.
@@ -457,5 +457,48 @@ fn a_long_row_drawn_narrower_than_indexed_is_widened_to_reach_the_view() {
         assert!(slice.start_x + drawn >= view.end, "{narrowing}: {slice:?}");
         assert!(shapes <= 3, "{narrowing}");
         assert!(slice.range.len() <= MAX_SHAPED_ROW_BYTES, "{narrowing}");
+    }
+}
+
+#[test]
+fn a_long_row_with_padding_drawn_narrower_than_indexed_is_widened_to_reach_the_view() {
+    let row = "\u{644}\u{627}".repeat(20_000);
+    let text = fe_buffer::Text::new(&row);
+    let measure = &mut fe_display::Monospace;
+    let mut index = RowIndex::new(&text, 0..row.len(), 4, measure);
+    // Padding 300 wide before the view and 500 wide at its right edge,
+    // `(offset, x in the index, width)`: a char is two bytes and a unit.
+    let padding = [(1000, 500., 300.), (1580, 790., 500.)];
+    let (view, margin) = (1000.0..1100., 32.);
+    // The view in the index: 700..790, as drawn its right edge padding.
+    let text_end = 790.;
+    let chars = |slice: &RowSlice| row[slice.range.clone()].chars().count() as f64;
+    let padded = |slice: &RowSlice| {
+        (padding.iter())
+            .filter(|(offset, ..)| slice.range.contains(offset) || *offset == slice.range.end)
+            .map(|(.., width)| width)
+            .sum::<f64>()
+    };
+    for narrowing in [1., 3., 10.] {
+        let mut shapes = 0;
+        // Drawn with the padding in it; the text alone is the shaped value.
+        let (slice, drawn_text) = padded_slice(
+            &mut index,
+            measure,
+            &padding,
+            view.clone(),
+            margin,
+            |slice| {
+                shapes += 1;
+                let text = chars(slice) / narrowing;
+                (text, text + padded(slice))
+            },
+        );
+        // Drawn past the padding before it; its text reaches the view's
+        // right edge, the padding there aside.
+        let in_index = slice.start_x - 300.;
+        assert!(in_index <= 700., "{narrowing}: {slice:?}");
+        assert!(in_index + drawn_text >= text_end, "{narrowing}: {slice:?}");
+        assert!(shapes <= 3, "{narrowing}");
     }
 }
