@@ -257,13 +257,13 @@ fn else_lines_up_with_its_if() {
         let text = format!("if (A):\n    {inner}\n        1\n    else:");
         assert_eq!(at(&text, 3).1, None, "{text}");
     }
-    // Nested, the flat error starts above the `if`: indent.rs has no row of
-    // the `if`'s to answer with, so it's left alone rather than moved wrong.
-    for text in [
-        "F():void =\n    if (A):\n        1\n        else:",
-        "if (O):\n    if (A):\n        1\n        else:",
+    // Nested, the flat error starts above the `if`: the `else` lines up with
+    // the nearest `if` before it (tests/indent_branch_in_error.rs has more).
+    for (text, if_row) in [
+        ("F():void =\n    if (A):\n        1\n        else:", 1),
+        ("if (O):\n    if (A):\n        1\n        else:", 1),
     ] {
-        assert_eq!(at(text, 3), (rel(2, 0), None), "{text}");
+        assert_eq!(at(text, 3), (rel(2, 0), Some(if_row)), "{text}");
     }
     // The body of an `else` is a level in.
     assert_eq!(column_after("if (A):\n    1\nelse:", 2), 4);

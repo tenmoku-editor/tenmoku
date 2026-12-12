@@ -281,6 +281,12 @@ predicates tree-sitter's own (`#eq?`, `#match?`, …) and `#kind-eq?`,
 `#not-kind-eq?`, `#has-parent?` and `#not-has-parent?`. A query that doesn't
 compile against the grammar, or has another capture or predicate, leaves the
 installed language without indents (logged with its extension ID).
+Two `_` captures name the `if` a branch lines up with when the tree doesn't,
+as for an `else` with no body yet inside an error: `@_indent.opener` on the
+`if` and `@_indent.follows_opener` on the branch. The row of the branch lines
+up with the last opener before it that's indented no more than it, and Enter
+after a branch with no body goes a level in from it. An app from before they
+existed ignores them, as it does any `_` capture.
 `every_extension_is_well_formed` checks the file by its text: named as
 `indents = "indents.scm"` exactly when the directory has it, with only those
 captures. The module check the script runs, `every_extension_highlights_its_sample`,

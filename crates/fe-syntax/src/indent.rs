@@ -35,6 +35,20 @@
 //! - `@indent.zero`: a row starting with the node has no indentation, as a
 //!   C `#define`.
 //!
+//! Two more mark the rows of a branch, such as an `else`, whose `if` the tree
+//! may not name: in an error, as before the branch has a body, no node around
+//! it need start at the `if`'s row.
+//!
+//! - `@_indent.follows_opener`: a row starting with the node lines up with
+//!   the row of the last `@_indent.opener` before it that's indented no more
+//!   than it is. Enter after the row, when the row ends in the node or in a
+//!   `:`, goes one level in from that row.
+//! - `@_indent.opener`: a node such as an `if` for the above to line up with.
+//!   Comments and strings hold no such nodes.
+//!
+//! They start with `_` so that an app that doesn't know them ignores them,
+//! rather than the whole query of an extension's grammar.
+//!
 //! Brackets need no captures: a node with an opening `(`, `[` or `{` among
 //! its children begins at the opener's row, up to its closer, and the closer
 //! is a branch, in every language. A begin capture on such a node begins
@@ -104,6 +118,12 @@ pub enum IndentSuggestion {
 pub fn suggest_indent(syntax: &Syntax, text: &Text, row: u32) -> Option<IndentSuggestion> {
     let indents = Indents::new(syntax, text, row)?;
     let row = row as usize;
+    if let Some(basis_row) = indents.branch_header_opener(row) {
+        return Some(IndentSuggestion::Relative {
+            basis_row: basis_row as u32,
+            delta: 1,
+        });
+    }
     let (level, anchor) = indents.level(row)?;
     let level = match level {
         Level::Zero => return Some(IndentSuggestion::Zero),
@@ -157,6 +177,12 @@ pub fn closer_outdents(syntax: &Syntax, text: &Text, row: u32) -> Option<u32> {
     if let Some(open) = closes_brackets(first) {
         return Some(open.start_position().row as u32);
     }
+    if let Some(branch) = indents.following_branch(&marks, first)
+        && let Some(open) = indents.opener(branch)
+    {
+        // Already beside it, as it's meant to be.
+        return (indents.indent_cols(open) != indents.indent_cols(row)).then_some(open as u32);
+    }
     let mut node = Some(first);
     let mut closes = false;
     while let Some(n) = node.filter(|n| n.start_byte() == first.start_byte()) {
@@ -204,6 +230,7 @@ struct Mark {
     begin_at_line: bool,
     /// `indent.immediate` was set by a match capturing it as a dedent.
     dedent_after: bool,
+    follows_opener: bool,
 }
 
 /// The captures of a byte range, by node id.
@@ -414,6 +441,76 @@ impl<'a> Indents<'a> {
         Some((self.walk(&marks, row, anchor), anchor))
     }
 
+    /// The node starting where `first` does that's captured
+    /// `@_indent.follows_opener`.
+    fn following_branch(&self, marks: &Marks, first: Node<'a>) -> Option<Node<'a>> {
+        std::iter::successors(Some(first), |node| node.parent())
+            .take_while(|node| node.start_byte() == first.start_byte())
+            .find(|&node| marks.of(node).follows_opener)
+    }
+
+    /// For a blank `row` after a branch header with no body yet, the row of
+    /// the opener it follows.
+    fn branch_header_opener(&self, row: usize) -> Option<usize> {
+        self.rules.compiled.opener?;
+        if !self.is_blank(row) {
+            return None;
+        }
+        let prev = self.prev_nonblank(row)?;
+        let first = self.first_node(prev)?;
+        let branch = self.following_branch(&self.marks_around(first), first)?;
+        if self.last_node(prev)? != branch && !self.code(prev).ends_with(':') {
+            return None;
+        }
+        self.opener(branch)
+    }
+
+    /// The row of the last node captured `@_indent.opener` that starts on a
+    /// row before `branch`'s, indented no more than it. Looks in the child of
+    /// the root around `branch`, then in those before it, up to the first
+    /// that starts a row at column 0.
+    fn opener(&self, branch: Node<'a>) -> Option<usize> {
+        let capture = self.rules.compiled.opener?;
+        let row = branch.start_position().row;
+        let column = self.indent_cols(row);
+        // Not the query with patterns over an error's children: openers
+        // don't need them, and a wide error may be anywhere inside.
+        let compiled = &self.rules.compiled;
+        let text = self.text;
+        let mut cursor = QueryCursor::new();
+        cursor.set_byte_range(0..branch.start_byte());
+        let mut node = std::iter::successors(Some(branch), |node| node.parent())
+            .take_while(|node| node.parent().is_some())
+            .last();
+        while let Some(n) = node {
+            let source = |node: Node| chunks(text, node.byte_range());
+            let mut matches = cursor.matches(&compiled.wide_error, n, source);
+            let mut found: Option<Node> = None;
+            while let Some(matched) = matches.next() {
+                let pattern = &compiled.patterns[matched.pattern_index];
+                let captures = matched.captures();
+                if !pattern.predicates.iter().all(|p| p.holds(captures)) {
+                    continue;
+                }
+                for opener in captures.iter().filter(|c| c.index == capture) {
+                    let start = opener.node.start_position().row;
+                    let later = found.is_none_or(|f| f.start_byte() < opener.node.start_byte());
+                    if later && start < row && self.indent_cols(start) <= column {
+                        found = Some(opener.node);
+                    }
+                }
+            }
+            if let Some(found) = found {
+                return Some(found.start_position().row);
+            }
+            if n.start_position().column == 0 && !n.kind().contains("comment") {
+                break;
+            }
+            node = n.prev_sibling();
+        }
+        None
+    }
+
     /// nvim-treesitter's walk from `node` to the root, counting the levels
     /// `row` is in by, with the differences in the module docs.
     fn walk(&self, marks: &Marks, row: usize, node: Node) -> Level {
@@ -545,6 +642,9 @@ impl<'a> Indents<'a> {
                     Capture::Auto => mark.auto = true,
                     Capture::Ignore => mark.ignore = true,
                     Capture::Zero => mark.zero = true,
+                    Capture::FollowsOpener => mark.follows_opener = true,
+                    // [`Indents::opener`] looks for these.
+                    Capture::Opener => {}
                 }
             }
         }
@@ -609,6 +709,20 @@ impl<'a> Indents<'a> {
             Some(column) => self.node_at(row, column),
             None => Some(node),
         }
+    }
+
+    /// `row`'s text without trailing blanks or a trailing comment.
+    fn code(&self, row: usize) -> String {
+        let mut line = self.text.row_to_string(row as u32);
+        line.truncate(line.trim_end().len());
+        let last = (line.len().checked_sub(1)).and_then(|column| self.node_at(row, column));
+        if let Some(comment) = last.filter(|node| node.kind().contains("comment"))
+            && comment.start_position().row == row
+        {
+            line.truncate(comment.start_position().column);
+            line.truncate(line.trim_end().len());
+        }
+        line
     }
 
     fn node_at(&self, row: usize, column: usize) -> Option<Node<'a>> {
@@ -686,8 +800,11 @@ struct Compiled {
     /// The same query without the patterns rooted at an error, for an
     /// error with more than [`WIDE_ERROR`] children.
     wide_error: Query,
-    /// What each capture marks, by capture index; None for `@_<anything>`.
+    /// What each capture marks, by capture index; None for any other
+    /// `@_<anything>`.
     captures: Vec<Option<Capture>>,
+    /// The index of `@_indent.opener`.
+    opener: Option<u32>,
     /// By pattern index.
     patterns: Vec<Pattern>,
 }
@@ -701,6 +818,8 @@ enum Capture {
     Auto,
     Ignore,
     Zero,
+    FollowsOpener,
+    Opener,
 }
 
 struct Pattern {
@@ -815,6 +934,8 @@ impl Compiled {
                 "indent.auto" => Ok(Some(Capture::Auto)),
                 "indent.ignore" => Ok(Some(Capture::Ignore)),
                 "indent.zero" => Ok(Some(Capture::Zero)),
+                "_indent.follows_opener" => Ok(Some(Capture::FollowsOpener)),
+                "_indent.opener" => Ok(Some(Capture::Opener)),
                 _ if capture.starts_with('_') => Ok(None),
                 _ => Err(unknown(source, 0, '@', capture, QueryErrorKind::Capture)),
             })
@@ -861,9 +982,11 @@ impl Compiled {
                 wide_error.disable_pattern(ix);
             }
         }
+        let opener = query.capture_index_for_name("_indent.opener");
         Ok(Self {
             query,
             wide_error,
+            opener,
             captures,
             patterns,
         })

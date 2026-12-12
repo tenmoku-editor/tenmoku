@@ -144,9 +144,19 @@
   (#match? @_if "^ *if$")
   (#eq? @_return "return"))
 
-; The same before the `else` has a body, when the whole `if` is one flat
-; error. Only for an error that starts at the `if` and opens no other `if`:
-; indent.rs lines the `else` up with the error's first row.
+; indent.rs lines an `else` up with the nearest `if` before it that's
+; indented no more than it, and Enter after one with no body goes a level in
+; from that `if`'s row. Before the `else` has a body the `if` is often part of
+; one flat error, as when it's nested, with no node around the `else` starting
+; at its row.
+(else_keyword) @_indent.follows_opener
+
+((identifier) @_indent.opener
+  (#match? @_indent.opener "^ *if$"))
+
+; For a flat error that starts at the `if` and opens no other `if`, the
+; `else` row's own suggestion is a branch too: indent.rs lines it up with the
+; error's first row.
 ((ERROR
   .
   (identifier) @_if
