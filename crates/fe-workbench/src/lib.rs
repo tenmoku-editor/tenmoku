@@ -146,6 +146,11 @@ mod rainbow_variables;
 mod reassigned_underline;
 mod references_panel;
 mod remote_pill;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "a remote window's link makes one in T2490")
+)]
+mod remote_ports;
 mod remote_window;
 mod run_consent;
 pub mod run_process;

@@ -103,6 +103,17 @@ workbench-remote-wait = --wait can't wait on a remote location yet: { $target }.
 # Show Log's tab title. $host as typed.
 workbench-remote-log-title = Connection Log: { $host }
 
+## Detected ports in a remote window (remote_ports.rs)
+
+# A program on the host started listening. $port is a number (5173), $host
+# the host as typed.
+workbench-remote-port-listening = Port { $port } is listening on { $host }
+# Forwards the port, then opens http://localhost:<port> in the browser.
+workbench-remote-port-open-in-browser = Open in Browser
+workbench-remote-port-forward = Forward
+# The notice when a port can't be forwarded; its detail says why.
+workbench-remote-port-cant-forward = Couldn't forward port { $port }
+
 ## The terminal (workbench_chrome.rs)
 
 workbench-chrome-terminal-name-placeholder = Terminal name…

@@ -20,13 +20,17 @@
 //!
 //! [`Forwards`] are the window's forwarded ports over the same [`Conn`]
 //! (D § 8): a loopback listener each, relayed over `Open{Tcp}` channels.
+//! [`RemoteHost::listening_ports`] follows the ports the session's programs
+//! listen on, on channel 7, for the window to offer to forward.
 //! An [`OpenRequest`] is the host's, to open files here (D § 6).
 
 mod collab;
 mod conn;
+mod follow;
 mod forward;
 mod fs;
 mod open;
+mod ports;
 mod process;
 mod pty;
 mod search;
@@ -126,4 +130,25 @@ impl Wake for Wakeup {
     fn wake_by_ref(self: &Arc<Self>) {
         self.wake_up();
     }
+}
+
+/// A session of this machine served in this process, for the tests of
+/// what calls over it.
+#[cfg(test)]
+pub(crate) fn served() -> crate::Connection {
+    use fe_remote_proto::{Config, Location, Mux, PathBytes};
+    let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+    let server = tenmoku_server::socket_link(server).unwrap();
+    std::thread::spawn(move || tenmoku_server::serve(server, tenmoku_server::Config::default()));
+    let config = Config {
+        heartbeat: None,
+        ..Config::default()
+    };
+    let location = Location {
+        destination: "test".into(),
+        path: PathBytes(b"/".to_vec()),
+    };
+    let link = tenmoku_server::socket_link(client).unwrap();
+    let (mux, welcome) = Mux::client(link, config, location, None).unwrap();
+    crate::Connection::over(mux, welcome)
 }

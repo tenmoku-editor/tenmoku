@@ -531,6 +531,7 @@ fn request_fs(mux: &Mux, op: &FsOp) -> Result<Stream, Failed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::served;
     use crate::{Conn, Connection};
     use fe_remote_proto::testing::{self, accept_any};
     use fe_remote_proto::{Config, DirEntry as WireDirEntry, DiskStamp as WireStamp, Entry, Link};
@@ -602,25 +603,6 @@ mod tests {
         assert!(crate::LinkError::of(&error).is_some(), "{error}");
         assert!(held.mux().lost().is_some(), "hung up despite the clone");
         drop(release);
-    }
-
-    /// A session of this machine's files, served in this process.
-    fn served() -> Connection {
-        use fe_remote_proto::{Location, Mux as ClientMux};
-        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
-        let server = tenmoku_server::socket_link(server).unwrap();
-        thread::spawn(move || tenmoku_server::serve(server, tenmoku_server::Config::default()));
-        let config = Config {
-            heartbeat: None,
-            ..Config::default()
-        };
-        let location = Location {
-            destination: "test".into(),
-            path: PathBytes(b"/".to_vec()),
-        };
-        let link = tenmoku_server::socket_link(client).unwrap();
-        let (mux, welcome) = ClientMux::client(link, config, location, None).unwrap();
-        Connection::over(mux, welcome)
     }
 
     /// `Conn::shutdown` with a watch and a forward live and another clone of

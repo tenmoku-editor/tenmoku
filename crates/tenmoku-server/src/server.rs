@@ -18,6 +18,7 @@
 use crate::Config;
 use crate::clock::Clock;
 use crate::forward;
+use crate::ports::{self, Roots};
 use crate::process::{self, Processes, Table};
 use crate::pty::{self, Kept};
 use crate::services::Services;
@@ -274,6 +275,19 @@ impl Shared {
             table,
             host: hosts.process.clone(),
         });
+        // Its programs and the shells of the ptys it keeps, whichever link
+        // opened them; a pty of this link's alone is held by its thread.
+        let roots = Arc::new(Roots::new({
+            let table = procs.table.clone();
+            let shared = self.me.clone();
+            move || {
+                let mut pids = table.pids();
+                if let Some(shared) = shared.upgrade() {
+                    pids.extend(shared.kept_shells(token));
+                }
+                pids
+            }
+        }));
         let services = Services::new(hosts, self.config.rooms.clone());
         // Shared with the threads that answer `Open`.
         let mux = Arc::new(mux);
@@ -286,9 +300,11 @@ impl Shared {
         };
         while let Some(incoming) = mux.accept() {
             if incoming.header.chan == chan::CONTROL {
-                answer(&mux, &channels, &shim, &owner, &procs, incoming);
+                answer(&mux, &channels, &shim, &owner, &procs, &roots, incoming);
             } else if incoming.header.chan == chan::PROCESS {
                 process::serve(&procs, incoming);
+            } else if incoming.header.chan == chan::PORTS {
+                ports::serve(&roots, incoming);
             } else {
                 services.serve(incoming);
             }
@@ -440,6 +456,15 @@ impl Shared {
         session.ptys.push(kept);
         self.changed.notify_all();
         true
+    }
+
+    /// The shells of the ptys `token`'s session keeps, while each runs.
+    fn kept_shells(&self, token: SessionToken) -> Vec<u32> {
+        let st = self.lock();
+        (st.sessions.iter())
+            .filter(|s| s.token == token)
+            .flat_map(|s| s.ptys.iter().filter_map(|kept| kept.control.pid()))
+            .collect()
     }
 
     /// The pty `control` runs has ended for good: its session lets go of
@@ -793,6 +818,7 @@ fn answer(
     shim: &Arc<Shim>,
     owner: &pty::Owner,
     procs: &Arc<Processes>,
+    roots: &Arc<Roots>,
     incoming: Incoming,
 ) {
     let status = match incoming.op::<ControlOp>() {
@@ -800,7 +826,7 @@ fn answer(
             return forward::open(mux, channels, incoming, host, port);
         }
         Ok(ControlOp::Open(OpenTarget::Pty(open))) => {
-            return pty::open(mux, channels, shim, owner, incoming, open);
+            return pty::open(mux, channels, shim, owner, roots, incoming, open);
         }
         Ok(ControlOp::Open(OpenTarget::Process(open))) => {
             return process::open(mux, channels, procs, incoming, open);

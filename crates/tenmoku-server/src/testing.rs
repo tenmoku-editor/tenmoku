@@ -100,3 +100,193 @@ pub(crate) fn kept_pty_pause() {
         pausing = (KEPT_RESUMED.wait(pausing)).unwrap_or_else(PoisonError::into_inner);
     }
 }
+
+/// A session served in this process, watching its ports on channel 7
+/// (tests/port_detect_linux.rs, tests/port_detect_macos.rs).
+pub struct PortsSession {
+    pub client: fe_remote_proto::Mux,
+    reports: fe_remote_proto::Stream,
+}
+
+/// A program of a [`PortsSession`] listening: `perl`, a child of the
+/// session's `sh`, so the tree is followed below the program it started.
+pub struct Listener {
+    pub port: u16,
+    pub id: fe_remote_proto::ProcId,
+    /// The `sh` the session started.
+    pub pid: u32,
+    _stdout: fe_remote_proto::Stream,
+}
+
+/// Binds `$ARGV[0]` at a port the system picks, says which, and stays.
+const LISTEN: &str = "use IO::Socket::IP; $| = 1; \
+    my $s = IO::Socket::IP->new(Listen => 5, LocalHost => $ARGV[0], LocalPort => 0) \
+    or die \"can't listen: $@\"; print $s->sockport, qq(\\n); sleep 1 while 1";
+
+impl PortsSession {
+    /// A session, its watch started: the first report, of a session with
+    /// no programs, is empty.
+    pub fn start() -> PortsSession {
+        use fe_remote_proto::{Config as MuxConfig, Mux, PortsOp, chan};
+        let (client, server) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        let server = crate::socket_link(server).expect("the server's link");
+        std::thread::spawn(move || crate::serve(server, crate::Config::default()));
+        let config = MuxConfig {
+            heartbeat: None,
+            ..MuxConfig::default()
+        };
+        let link = crate::socket_link(client).expect("the client's link");
+        let (client, _) = Mux::client(link, config, fe_remote_proto::testing::location(), None)
+            .expect("the handshake");
+        let reports = (client.request(chan::PORTS, &PortsOp::Watch)).expect("the watch");
+        let mut session = PortsSession { client, reports };
+        assert_eq!(
+            session.next_report(),
+            [],
+            "assertion: a session with no programs listens on nothing"
+        );
+        session
+    }
+
+    /// The next report: the whole set, as it changed.
+    pub fn next_report(&mut self) -> Vec<fe_remote_proto::Listening> {
+        match self.reports.recv() {
+            Some(fe_remote_proto::Event::Data(body)) => {
+                self.reports.decode(&body).expect("a report")
+            }
+            other => panic!("the watch got {other:?}"),
+        }
+    }
+
+    /// Reports until one holds `port`: that one.
+    pub fn until_listed(&mut self, port: u16) -> Vec<fe_remote_proto::Listening> {
+        loop {
+            let report = self.next_report();
+            if report.iter().any(|l| l.port == port) {
+                return report;
+            }
+        }
+    }
+
+    /// Starts `perl` listening on `addr` under `sh` in the session.
+    pub fn listen(&self, addr: &str) -> Listener {
+        use fe_remote_proto::{
+            ControlOp, Event, OpenTarget, Opened, ProcOpen, ProcStarted, ProcStderr, ProcStdio,
+            Status, chan,
+        };
+        let open = ProcOpen {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "perl -e \"$1\" \"$2\" & wait".into(),
+                "sh".into(),
+                LISTEN.into(),
+                addr.into(),
+            ],
+            env: Vec::new(),
+            cwd: "/".into(),
+            stdio: ProcStdio {
+                stdin: false,
+                stdout: true,
+                stderr: ProcStderr::Stdout,
+            },
+        };
+        let mut reply = (self.client)
+            .request(chan::CONTROL, &ControlOp::Open(OpenTarget::Process(open)))
+            .expect("the Open");
+        let opened: Opened = match reply.recv() {
+            Some(Event::Data(body)) => reply.decode(&body).expect("Opened"),
+            other => panic!("the Open got {other:?}"),
+        };
+        assert_eq!(reply.recv(), Some(Event::End(Status::Ok)));
+        let mut stdout = self
+            .client
+            .stream(opened.chan)
+            .expect("the program's channel");
+        let started: ProcStarted = match stdout.recv() {
+            Some(Event::Data(body)) => stdout.decode(&body).expect("ProcStarted"),
+            other => panic!("the program's channel began with {other:?}"),
+        };
+        let mut said = Vec::new();
+        while !said.contains(&b'\n') {
+            match stdout.recv() {
+                Some(Event::Data(bytes)) => said.extend(bytes),
+                other => panic!("perl said {said:?}, then {other:?}"),
+            }
+        }
+        let said = String::from_utf8_lossy(&said);
+        let port = said
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("perl said {said:?}"));
+        Listener {
+            port,
+            id: started.id,
+            pid: started.pid,
+            _stdout: stdout,
+        }
+    }
+
+    /// Kills `listener`'s group, and reaps it.
+    pub fn stop(&self, listener: &Listener) {
+        use fe_remote_proto::{Event, ProcessOp, chan};
+        let mut reply = (self.client)
+            .request(chan::PROCESS, &ProcessOp::Kill(listener.id))
+            .expect("the Kill");
+        while let Some(Event::Data(_)) = reply.recv() {}
+    }
+}
+
+/// What tests/port_detect_linux.rs and tests/port_detect_macos.rs each
+/// check of their host's way of finding listeners: the same behaviours, so
+/// written once.
+pub mod port_checks {
+    use super::PortsSession;
+    use fe_remote_proto::Bind;
+    use std::net::TcpListener;
+
+    pub fn a_loopback_listener_in_a_child_is_reported() {
+        let mut session = PortsSession::start();
+        let listener = session.listen("127.0.0.1");
+        let report = session.until_listed(listener.port);
+        let found = report.iter().find(|l| l.port == listener.port).unwrap();
+        assert_eq!(found.bind, Bind::Loopback);
+        assert_ne!(
+            found.pid, listener.pid,
+            "assertion: perl, below the sh, holds it"
+        );
+        assert_eq!(found.process.as_deref(), Some("perl"));
+    }
+
+    pub fn an_ipv6_loopback_listener_is_reported() {
+        let mut session = PortsSession::start();
+        let listener = session.listen("::1");
+        let report = session.until_listed(listener.port);
+        let found = report.iter().find(|l| l.port == listener.port).unwrap();
+        assert_eq!(found.bind, Bind::Loopback);
+    }
+
+    pub fn a_wildcard_listener_is_reported() {
+        let mut session = PortsSession::start();
+        let listener = session.listen("0.0.0.0");
+        let report = session.until_listed(listener.port);
+        let found = report.iter().find(|l| l.port == listener.port).unwrap();
+        assert_eq!(found.bind, Bind::Wildcard);
+    }
+
+    pub fn a_listener_outside_the_sessions_tree_isnt_reported_and_a_closed_one_goes() {
+        let mut session = PortsSession::start();
+        // This process serves the session, but isn't one of its programs.
+        let outside = TcpListener::bind("127.0.0.1:0").unwrap();
+        let outside = outside.local_addr().unwrap().port();
+        let listener = session.listen("127.0.0.1");
+        let report = session.until_listed(listener.port);
+        assert!(
+            report.iter().all(|l| l.port != outside),
+            "assertion: {report:?}"
+        );
+        session.stop(&listener);
+        // The next look finds it gone.
+        assert_eq!(session.next_report(), []);
+    }
+}

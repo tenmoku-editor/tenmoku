@@ -288,6 +288,7 @@ mod remote_live_log;
 mod remote_no_ai;
 mod remote_open_shim;
 mod remote_pill;
+mod remote_port_toast;
 mod remote_pty_window;
 mod remote_trust_not_local;
 mod remote_window;

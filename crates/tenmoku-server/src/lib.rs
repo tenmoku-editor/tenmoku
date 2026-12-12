@@ -25,8 +25,9 @@
 //! own, and channel 5 is its control: the session owns its programs, and
 //! tears them down with it (D § 3, § 5). The fixed service channels serve
 //! fe-host's `FsHost`, `WatchHost` and `SearchHost` from the session's
-//! [`Hosts`] (D § 2.2, § 5), and channel 6 the daemon's pairing rooms,
-//! [`Config::rooms`], to every session on it.
+//! [`Hosts`] (D § 2.2, § 5), channel 6 the daemon's pairing rooms,
+//! [`Config::rooms`], to every session on it, and channel 7 the ports the
+//! session's programs and ptys listen on, every 2 s (D § 8, "Detected").
 
 #![cfg(unix)]
 
@@ -41,6 +42,7 @@ mod convert;
 mod daemon;
 mod forward;
 mod paths;
+mod ports;
 mod process;
 mod pty;
 mod server;

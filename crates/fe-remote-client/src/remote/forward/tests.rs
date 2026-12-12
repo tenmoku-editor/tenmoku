@@ -3,28 +3,8 @@
 //! held, so both can come late and read the same, connected, state.
 
 use super::*;
-use crate::Connection;
-use fe_remote_proto::{Config as MuxConfig, Location, Mux, PathBytes};
-use std::os::unix::net::UnixStream;
+use crate::remote::served;
 use std::time::Instant;
-
-/// A session served in this process.
-fn served() -> Connection {
-    let (client, server) = UnixStream::pair().unwrap();
-    let server = tenmoku_server::socket_link(server).unwrap();
-    thread::spawn(move || tenmoku_server::serve(server, tenmoku_server::Config::default()));
-    let config = MuxConfig {
-        heartbeat: None,
-        ..MuxConfig::default()
-    };
-    let location = Location {
-        destination: "test".into(),
-        path: PathBytes(b"/".to_vec()),
-    };
-    let link = tenmoku_server::socket_link(client).unwrap();
-    let (mux, welcome) = Mux::client(link, config, location, None).unwrap();
-    Connection::over(mux, welcome)
-}
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")

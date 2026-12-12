@@ -37,6 +37,7 @@
 //!   redraws.
 
 use crate::forward::Channels;
+use crate::ports::Roots;
 use crate::server::Shared;
 use crate::shim::Shim;
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty as _, EventedReadWrite as _};
@@ -107,13 +108,15 @@ pub(crate) fn open(
     channels: &Arc<Channels>,
     shim: &Arc<Shim>,
     owner: &Owner,
+    roots: &Arc<Roots>,
     incoming: Incoming,
     mut open: PtyOpen,
 ) {
     let (mux, channels, shim, owner) = (mux.clone(), channels.clone(), shim.clone(), owner.clone());
+    let roots = roots.clone();
     let spawned = thread::Builder::new().name("pty".into()).spawn(move || {
         shim.provide(&mux, &mut open);
-        serve(&mux, &channels, &owner, incoming, &open)
+        serve(&mux, &channels, &owner, &roots, incoming, &open)
     });
     if let Err(e) = spawned {
         // The request went with the thread, and a request dropped
@@ -122,7 +125,14 @@ pub(crate) fn open(
     }
 }
 
-fn serve(mux: &Mux, channels: &Channels, owner: &Owner, incoming: Incoming, open: &PtyOpen) {
+fn serve(
+    mux: &Mux,
+    channels: &Channels,
+    owner: &Owner,
+    roots: &Arc<Roots>,
+    incoming: Incoming,
+    open: &PtyOpen,
+) {
     let (pty, user) = match start(open) {
         Ok(started) => started,
         Err(e) => {
@@ -131,6 +141,9 @@ fn serve(mux: &Mux, channels: &Channels, owner: &Owner, incoming: Incoming, open
         }
     };
     let pid = pty.child().id();
+    // The shell, and what it starts, are the session's while it runs: the
+    // ports they listen on are offered (D § 8).
+    let _root = roots.hold(pid);
     // From here on, every way out drops the pty, which hangs the shell up.
     if incoming.stream.cancelled() {
         let _ = incoming.stream.end(Status::Cancelled);
@@ -431,6 +444,11 @@ struct Shell {
 }
 
 impl Control {
+    /// The shell's pid, until it's reaped.
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.shell().pid.and_then(|pid| u32::try_from(pid).ok())
+    }
+
     fn new(poll: Arc<Poller>, pid: u32) -> Control {
         Control {
             poll,
