@@ -19,7 +19,7 @@ use fe_gpui::set_vim_enabled;
 use fe_host::{ErrPipe, Pipe, ProcSpec, ProcStdio, ProcessHost as _};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
-use super::{draw, git, open_with_hosts, posix_sh, process_host::Spawns, run_command};
+use super::{draw, git, no_servers, open_with_hosts, posix_sh, process_host::Spawns, run_command};
 #[cfg(unix)]
 use crate::external_format::{Capped, Stop, run_capped};
 use crate::{
@@ -29,7 +29,8 @@ use crate::{
 
 /// A trusted window on a repository whose `a.rs` is `a\nb\n` in HEAD and
 /// `a\nc\n` on disk, open and focused, its programs started through
-/// `spawns`: the window, and the file's editor.
+/// `spawns`, and no language server started ([`no_servers`]), which would
+/// outlive the test: the window, and the file's editor.
 fn window<'a>(
     cx: &'a mut TestAppContext,
     spawns: &Spawns,
@@ -51,6 +52,7 @@ fn window<'a>(
     };
     let mut hosts = crate::local_hosts();
     hosts.process = std::sync::Arc::new(spawns.clone());
+    cx.update(no_servers);
     let (workbench, cx, _) = open_with_hosts(cx, launch, hosts);
     workbench.update(cx, |workbench, cx| workbench.set_root_trust(true, cx));
     let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
