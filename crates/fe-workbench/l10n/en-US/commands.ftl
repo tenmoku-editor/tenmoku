@@ -41,6 +41,8 @@ command-commit_diff-next_change = Commit Diff: Next Change
 command-commit_diff-previous_change = Commit Diff: Previous Change
 command-commit_diff-toggle_section = Commit Diff: Toggle Section
 
+command-csv-toggle_table_mode = CSV: Toggle Table Mode
+
 command-diagnostics-next = Go to Next Problem
 command-diagnostics-previous = Go to Previous Problem
 command-diagnostics-search_document = Search Diagnostics in File

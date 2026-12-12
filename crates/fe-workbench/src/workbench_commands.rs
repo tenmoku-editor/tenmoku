@@ -1409,6 +1409,15 @@ impl Workbench {
         self.in_editor(cx, Self::peek_references);
     }
 
+    /// CSV: Toggle Table Mode
+    ///
+    /// Turns the active csv or tsv editor's aligned columns and pinned
+    /// header off, or back on (`csv_table.rs`).
+    #[command(id = "csv.toggle_table_mode", context = "editor && csv")]
+    fn csv_toggle_table_mode(&mut self, cx: &mut Cx<Self>) {
+        self.in_editor(cx, |this, _, cx| this.toggle_csv_table_mode(cx));
+    }
+
     /// Notebook: Run Cell
     ///
     /// The cell holding the caret, or with args `row`, as its header's Run

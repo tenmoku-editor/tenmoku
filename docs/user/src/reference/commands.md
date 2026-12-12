@@ -98,6 +98,12 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `completion.select_next` | Select Next Completion | <kbd>↓</kbd> | <kbd>Down</kbd> |
 | `completion.select_prev` | Select Previous Completion | <kbd>↑</kbd> | <kbd>Up</kbd> |
 
+## `csv`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `csv.toggle_table_mode` | CSV: Toggle Table Mode | — | — |
+
 ## `debug`
 
 | ID | Title | macOS | Linux and Windows |

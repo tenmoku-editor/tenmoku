@@ -895,6 +895,27 @@ fn the_panel_reach_commands_are_cataloged_for_their_panels(cx: &mut TestAppConte
     }
 }
 
+/// `csv.toggle_table_mode` (`csv_table.rs`) is cataloged, and the palette
+/// lists it with a csv editor focused, never a plain text one.
+#[gpui::test]
+fn the_csv_command_is_cataloged_and_listed_in_csv_editors(cx: &mut TestAppContext) {
+    let id = "csv.toggle_table_mode";
+    let command = CommandId::parse(id).unwrap();
+    assert_eq!(
+        crate::command_catalog().check(&command, &Value::Null),
+        Ok(())
+    );
+    let (dir, workbench, cx) = opened(cx);
+    assert!(!listed(&workbench, cx).iter().any(|listed| listed == id));
+
+    let path = dir.path().join("a.csv");
+    std::fs::write(&path, "id,name\n1,a\n").unwrap();
+    let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
+    cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(path, window, cx)));
+    draw(cx);
+    assert!(listed(&workbench, cx).iter().any(|listed| listed == id));
+}
+
 /// The notebook commands (`notebook.rs`), whose titles and contexts
 /// `typed_command_ids_tests`' `MOVED` pins.
 const NOTEBOOK_COMMANDS: &[&str] = &[
