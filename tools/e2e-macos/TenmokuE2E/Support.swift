@@ -15,6 +15,8 @@
 // from the fixtures, each test claims its next one with a counter in the runner's own
 // defaults, and everything recorded (AX dumps, launch, disk and pasteboard records, the
 // app's log) is an attachment, which the script exports and copies to its results folder.
+// A test that launched the app and left no log fails, and so does a run whose export
+// lacks the log of a launch it has a record of.
 //
 // The app is launched by URL, never by bundle id: the installed copies in /Applications
 // and ~/Applications share the shipped id. The app's HOME, config and state dirs are the
@@ -49,6 +51,8 @@ class E2ETestCase: XCTestCase {
     static let treeMarker = "Split Right"
 
     var app: XCUIApplication!
+    /// Whether this test has launched the app, and so must leave its log.
+    var launched = false
     var appURL: URL!
     /// The claimed scratch set's iteration, "001" and so on.
     var slot = ""
@@ -103,7 +107,6 @@ class E2ETestCase: XCTestCase {
             "TENMOKU_CONFIG_DIR": config.path,
             "TENMOKU_STATE_DIR": state.path,
             "TENMOKU_NO_IPC": "1",
-            // The macOS log goes to $HOME/Library/Logs/Tenmoku/tenmoku.log.
             "HOME": home.path,
         ]
     }
@@ -116,16 +119,22 @@ class E2ETestCase: XCTestCase {
             add(shot)
             record("ax-tree-failure", app.debugDescription)
         }
-        if let home {
-            let log = home.appendingPathComponent("Library/Logs/Tenmoku/tenmoku.log")
+        var missingLog: String?
+        if launched {
+            // With TENMOKU_STATE_DIR set, the app logs there (fastedit log_file.rs).
+            let log = state.appendingPathComponent("tenmoku.log")
             if FileManager.default.fileExists(atPath: log.path) {
                 let attachment = XCTAttachment(contentsOfFile: log)
                 attachment.name = "tenmoku-log-\(shortName)-\(slot)"
                 attachment.lifetime = .keepAlways
                 add(attachment)
+            } else {
+                missingLog = log.path
             }
         }
         app?.terminate()
+        // Last: with continueAfterFailure false, a failure ends the teardown here.
+        if let missingLog { XCTFail("the launched app left no log at \(missingLog)") }
     }
 
     /// Fails unless the set is as the script made it from the fixture: the project a
@@ -194,6 +203,7 @@ class E2ETestCase: XCTestCase {
         // The first folder is the project root, the last path the active tab.
         app.launchArguments = [project.path] + files.map { file($0).path }
         app.launch()
+        launched = true
         recordLaunch()
         XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: Self.uiTimeout * 2), "no window appeared")
     }

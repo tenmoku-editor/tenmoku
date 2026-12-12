@@ -196,6 +196,10 @@ displays 1`. The parent was launchd, so ipc.rs treats the launch as a LaunchServ
 launch, and `TENMOKU_NO_IPC=1` keeps it alone either way. No folder-trust prompt
 appeared for a project holding only `notes.txt`, so **`trust.toml` was not pre-seeded**.
 
+Since the suite card (T1682), the app logs to `TENMOKU_STATE_DIR/tenmoku.log` when that is
+set, so the log to attach is the scratch set's `state/tenmoku.log`, not the one under
+`home/` (T2492).
+
 The installed copies were never touched. `/Applications/Tenmoku.app/Contents/Info.plist`
 is from Nov 9 08:00 and `~/Applications/Tenmoku.app/Contents/Info.plist` is from Nov 7
 12:52, both before the spike. The user's own Tenmoku (`~/Applications/Tenmoku.app`,

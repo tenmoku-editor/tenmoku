@@ -625,7 +625,8 @@ run "$root/scripts/bundle-macos.sh" --sign-only "$app"
 # folder (with the declared settings.toml, if any), a state folder (holding a setup.toml
 # that keeps the setup wizard away and a whats_new.toml, the bundle's version seen, that
 # keeps the What's New tab away, unless the test declares a fresh state: a new install,
-# which records What's New as seen itself) and a home for the app's log.
+# which records What's New as seen itself) and a home of its own. The app's log goes to
+# the state folder.
 # The bundle's version: bundle-macos.sh's default, the [workspace.package] one.
 version=$(awk '
 	/^\[/ { in_pkg = ($0 == "[workspace.package]") }
@@ -776,9 +777,17 @@ if [ -z "$dry" ]; then
 	# under test.
 	records=0
 	others=0
+	unlogged=0
 	for record in "$results"/launched-*.txt; do
 		[ -f "$record" ] || continue
 		records=$((records + 1))
+		# launched-<test>-<iteration>-<n> goes with tenmoku-log-<test>-<iteration>.
+		test_run=${record##*/launched-}
+		test_run=${test_run%-*}
+		if [ ! -s "$results/tenmoku-log-$test_run.txt" ]; then
+			unlogged=$((unlogged + 1))
+			echo "e2e-macos: $(basename "$record") has no app log, tenmoku-log-$test_run.txt" >&2
+		fi
 		if ! grep -q '^pid ' "$record" ||
 			grep '^pid ' "$record" | grep -Fqv " executable $app/Contents/MacOS/tenmoku "; then
 			others=$((others + 1))
@@ -788,6 +797,10 @@ if [ -z "$dry" ]; then
 	echo "launch records: $records, of which $others name a $e2e_id process other than $(quote "$app"), or none"
 	if [ "$others" != 0 ] && [ -z "$count_problem" ]; then
 		count_problem="$others of $records launch records name no process or another one than the bundle under test"
+	fi
+	echo "app logs: $unlogged of $records launch records have none exported"
+	if [ "$unlogged" != 0 ] && [ -z "$count_problem" ]; then
+		count_problem="$unlogged of $records launch records have no exported app log"
 	fi
 fi
 echo "result bundle: $xcresult"

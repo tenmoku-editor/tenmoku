@@ -2,8 +2,9 @@
 # Stand-in xcodebuild for review F5 (T1682): writes two launch records, as the tests'
 # recordLaunch() does, into the run's results folder, naming the bundle under test
 # (<target>/e2e-macos/bundle/Tenmoku.app, from -derivedDataPath), and with MODE=other a
-# third naming another executable; runs no test and exits 0. Run it with a
-# CARGO_TARGET_DIR holding regex characters, such as <tmp>/build[1].
+# third naming another executable; runs no test and exits 0. It also writes the app log
+# that goes with them, as the teardown's attachment would be copied, unless MODE=no-log.
+# Run it with a CARGO_TARGET_DIR holding regex characters, such as <tmp>/build[1].
 while [ $# -gt 0 ]; do
 	case "$1" in
 	-derivedDataPath) derived=$2; shift ;;
@@ -17,6 +18,9 @@ for n in 1 2; do
 	printf 'pid %s executable %s bundle %s' "$((4000 + n))" "$app/Contents/MacOS/tenmoku" "$app" \
 		>"$results/launched-testFake-001-$n.txt"
 done
+if [ "$MODE" != no-log ]; then
+	echo '[INFO tenmoku] launch: stand-in' >"$results/tenmoku-log-testFake-001.txt"
+fi
 if [ "$MODE" = other ]; then
 	printf 'pid 4009 executable %s bundle %s' /Applications/Tenmoku.app/Contents/MacOS/tenmoku \
 		/Applications/Tenmoku.app >"$results/launched-testFake-001-3.txt"

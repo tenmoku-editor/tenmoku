@@ -28,7 +28,9 @@ stand-in run that makes them, and are inert.
 - `fake-launch`: review F5 (T1682): writes launch records naming the bundle under test
   (and, with `MODE=other`, one naming another executable) and exits 0. Run it with a
   `CARGO_TARGET_DIR` holding regex characters, such as `<tmp>/build[1]`: the audit must
-  count 0 (or, with `MODE=other`, 1) other processes.
+  count 0 (or, with `MODE=other`, 1) other processes. It writes the matching app log too:
+  the run must report 0 launch records without one (or, with `MODE=no-log`, name both and
+  report 2 of 2).
 - `quick-exit`: review r3 F6 (T1682): a command that leaves a TERM-resistant child
   (`quick-child`) and exits at once. `MODE=exit`, or `MODE=hang` (a sub-command does it
   while the stand-in waits, for `--timeout`).
