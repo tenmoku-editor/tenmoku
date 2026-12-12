@@ -45,6 +45,9 @@ use fe_syntax::{
     GrammarSpec, Language, Syntax, language_by_name, register_language, unregister_language,
 };
 
+#[allow(dead_code, reason = "the memory report isn't printed here")]
+mod support;
+
 const SCRIPT: &str = "scripts/build-grammar-wasm.sh";
 const NATIVE_ROOT: &str = "crates/fe-syntax/benches/native-as-wasm";
 const LARGE_LINES: usize = 5_000;
@@ -311,29 +314,10 @@ fn native_as_wasm_spec(language: &str, queries: &Path) -> Result<GrammarSpec, St
     })
 }
 
-/// `tests/golden/<language>.*`, the sample its golden file is of.
-fn golden_sample(language: &str) -> Result<String, String> {
-    let dir = repository().join("crates/fe-syntax/tests/golden");
-    let entries = fs::read_dir(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    let path = entries
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .find(|path| {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-            !name.ends_with(".golden")
-                && (name == language
-                    || name.split_once('.').map(|(stem, _)| stem) == Some(language))
-        })
-        .ok_or_else(|| format!("no golden sample for {language} in {}", dir.display()))?;
-    fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))
-}
-
 /// The text of each `inline` node of the Markdown sample, joined by blank
 /// lines: what `markdown_inline` is given in the editor, one node at a time.
 fn inline_text(markdown: &'static Language) -> Result<String, String> {
-    let sample = golden_sample("markdown")?;
+    let sample = support::golden_sample("markdown")?;
     let buffer = Buffer::new(&sample);
     let mut syntax = Syntax::new(markdown, buffer.current());
     syntax.finish(syntax.parse_job().run());
@@ -509,7 +493,7 @@ fn bench_language(c: &mut Criterion, language: &'static str, queries: &Path) {
     let sample = if language == "markdown_inline" {
         inline_text(language_by_name("markdown").expect("markdown is compiled in"))
     } else {
-        golden_sample(language)
+        support::golden_sample(language)
     };
     let sample = match sample {
         Ok(sample) => sample,

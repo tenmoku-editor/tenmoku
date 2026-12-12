@@ -15,8 +15,6 @@
 //!
 //! Run with `cargo bench -p fe-syntax --bench tree_ratio`.
 
-use std::{fs, path::PathBuf};
-
 use fe_buffer::Buffer;
 use fe_syntax::{Syntax, language_by_name, language_names};
 
@@ -24,20 +22,6 @@ mod support;
 
 const SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MEASURED_ELSEWHERE: [&str; 3] = ["rust", "json", "markdown"];
-
-/// The golden sample for `name`: `<name>.<ext>`, not its `.golden` output.
-/// `None` for a language with none.
-fn sample(name: &str) -> Option<String> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
-    let path = fs::read_dir(&dir)
-        .expect("tests/golden is readable")
-        .map(|entry| entry.expect("tests/golden is readable").path())
-        .find(|path| {
-            path.extension().is_some_and(|ext| ext != "golden")
-                && path.file_stem().is_some_and(|stem| stem == name)
-        })?;
-    Some(fs::read_to_string(path).expect("the sample is UTF-8"))
-}
 
 /// Whole copies of `sample` within [`SOURCE_BYTES`], as one file that parses
 /// without errors.
@@ -79,9 +63,12 @@ fn main() {
     let mut per_node = Vec::new();
     for name in language_names() {
         let language = language_by_name(name).expect("every listed language loads");
-        let Some(sample) = sample(name) else {
-            eprintln!("{name}: no sample in tests/golden");
-            continue;
+        let sample = match support::golden_sample(name) {
+            Ok(sample) => sample,
+            Err(error) => {
+                eprintln!("{name}: {error}");
+                continue;
+            }
         };
         let text = corpus(name, &sample);
         let buffer = Buffer::new(&text);

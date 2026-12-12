@@ -1,5 +1,27 @@
 //! Shared by the benches.
 
+use std::{fs, path::Path};
+
+/// The golden sample for `language`, `tests/golden/<language>.<ext>` or one
+/// with no extension (`gitcommit`), never its `.golden` output.
+#[allow(dead_code, reason = "not every bench reads the samples")]
+pub(crate) fn golden_sample(language: &str) -> Result<String, String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    let entries = fs::read_dir(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let path = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .find(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            !name.ends_with(".golden")
+                && name.split_once('.').map_or(name, |(stem, _)| stem) == language
+        })
+        .ok_or_else(|| format!("no golden sample for {language} in {}", dir.display()))?;
+    fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
 /// Bytes allocated from malloc and not yet freed, across the process. Rust's
 /// allocator and tree-sitter's both use malloc, so a tree's size is the
 /// difference across parsing it. Zero except on macOS and on Linux with glibc.
