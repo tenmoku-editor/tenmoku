@@ -48,7 +48,7 @@ use fe_editor::{
     text_diff::{HunkKind, Side, TextDiff},
 };
 
-use fe_ui::{Icon, IconButton, Tooltip};
+use fe_ui::{Icon, IconButton};
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, KeyContext, ParentElement as _, PromptLevel, Render,
@@ -728,15 +728,37 @@ impl DiffView {
         let view = &self.views[if self.inline { 1 } else { ix }];
         (view.read(cx).reserved_blocks().iter())
             .filter_map(|reserved| {
-                let n = reserved.id.checked_sub(HOST_IDS)?;
-                (n >> HOST_SIDE_SHIFT == ix as u64).then_some(())?;
-                let block = self.side_blocks[ix].get((n & HOST_N_MASK) as usize)?;
-                Some(crate::ReservedBlock {
-                    id: block.id,
-                    ..*reserved
-                })
+                let (side_ix, id) = self.host_id(reserved.id)?;
+                (side_ix == ix).then_some(crate::ReservedBlock { id, ..*reserved })
             })
             .collect()
+    }
+
+    /// The text block ([`HostBlockKind::Lines`]) set with
+    /// [`DiffView::set_side_blocks`] that the last frame drew under window
+    /// position `position`: the side it was set on, the id the host gave it
+    /// and which of its lines. [`EditorView::host_line_at`] of a side's view
+    /// gives the diff view's own id instead. `None` off a host's text block
+    /// and before a frame.
+    pub fn host_line_at(
+        &self,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &App,
+    ) -> Option<(Side, u64, u32)> {
+        // Inline the left view isn't drawn, and keeps its last frame.
+        let views = &self.views[usize::from(self.inline)..];
+        let (id, line) = (views.iter()).find_map(|view| view.read(cx).host_line_at(position))?;
+        let (ix, id) = self.host_id(id)?;
+        Some(([Side::Left, Side::Right][ix], id, line))
+    }
+
+    /// The side and the host's id of the block shown under `id`, if it's one
+    /// of the host's.
+    fn host_id(&self, id: u64) -> Option<(usize, u64)> {
+        let n = id.checked_sub(HOST_IDS)?;
+        let ix = (n >> HOST_SIDE_SHIFT) as usize;
+        let block = self.side_blocks.get(ix)?.get((n & HOST_N_MASK) as usize)?;
+        Some((ix, block.id))
     }
 
     /// Removes the blocks [`DiffView::set_side_blocks`] set on `side`.
@@ -746,8 +768,8 @@ impl DiffView {
 
     /// Side `ix`'s host blocks under ids of the view's own, in
     /// [`HOST_IDS`]'s range, which no block of the diff's is in: a host's id
-    /// could be taken for one's ([`DiffView::reserved_side_blocks`] gives
-    /// the host's back).
+    /// could be taken for one's ([`DiffView::reserved_side_blocks`] and
+    /// [`DiffView::host_line_at`] give the host's back).
     fn own_host_blocks(&self, ix: usize) -> Vec<HostBlock> {
         (self.side_blocks[ix].iter().enumerate())
             .map(|(n, block)| HostBlock {
@@ -889,11 +911,11 @@ impl DiffView {
         let button = |id: &'static str, icon, title: SharedString, command: &'static str| {
             IconButton::new(id, icon, title.clone(), &ui)
                 .disabled(count == 0)
-                .tooltip(move |_, cx| {
-                    let shortcut = key_label(command, cx);
-                    let tooltip = Tooltip::new(title.clone(), shortcut, &fe_ui::ui_theme(cx));
-                    cx.new(|_| tooltip).into()
-                })
+                .tooltip(fe_ui::tooltip_with_live_shortcut(
+                    title,
+                    move |cx| key_label(command, cx),
+                    |_| {},
+                ))
         };
         let previous = button(
             "previous-change",
@@ -946,8 +968,6 @@ impl DiffView {
     }
 }
 
-/// The single-key shortcut that runs `command` in a diff view, as the
-/// keymap has it now.
 /// The first id of the fillers across from a host's side blocks.
 const SIDE_FILLER_IDS: u64 = 1 << 34;
 
@@ -985,6 +1005,8 @@ fn other_row(diff: &TextDiff, side: Side, above: u32) -> u32 {
     (i64::from(above) + shift).max(0) as u32
 }
 
+/// The single-key shortcut that runs `command` in a diff view, as the
+/// keymap has it now.
 fn key_label(command: &str, cx: &App) -> Option<String> {
     kiln_shell::KeyHints::in_contexts(&[KEY_CONTEXT]).single(command, cx)
 }
@@ -1441,3 +1463,68 @@ mod diff_view_toolbar_tests;
 #[cfg(test)]
 #[path = "diff_fold_tests.rs"]
 mod diff_fold_tests;
+
+#[cfg(test)]
+mod host_line_tests {
+    //! [`DiffView::host_line_at`] gives a host's side and id back.
+
+    use fe_buffer::Buffer;
+    use fe_editor::decorations::Tint;
+    use fe_test_support::draw_then_park;
+    use gpui::TestAppContext;
+
+    use super::*;
+
+    #[gpui::test]
+    fn a_click_on_a_host_line_gives_the_hosts_side_and_id(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        // One removed row, so inline there's a text block of the diff's own.
+        let (diff, cx) = cx.add_window_view(|_, cx| {
+            let left = EditorModel::new(Buffer::new("a\ngone\nb\nc\n"), None);
+            let right = EditorModel::new(Buffer::new("a\nb\nc\n"), None);
+            let left = DiffSide::new("HEAD", left).read_only();
+            DiffView::new("a.txt", left, DiffSide::new("Work", right), cx)
+        });
+        // Each side's id is in the range of the diff's own, and the same.
+        let block = |above| HostBlock {
+            above,
+            rows: 1,
+            kind: HostBlockKind::Lines {
+                lines: vec!["host".into()],
+                tint: Tint::Muted,
+                words: Vec::new(),
+            },
+            id: 0,
+        };
+        diff.update(cx, |diff, cx| {
+            diff.set_side_blocks(Side::Left, vec![block(3)], cx);
+            diff.set_side_blocks(Side::Right, vec![block(1)], cx);
+        });
+        for inline in [false, true] {
+            diff.update_in(cx, |diff, window, cx| {
+                if diff.inline != inline {
+                    diff.toggle_inline(window, cx);
+                }
+            });
+            for _ in 0..3 {
+                draw_then_park(cx);
+            }
+            let found = diff.read_with(cx, |diff, cx| {
+                let size = 0..200u8;
+                let points = size.clone().flat_map(|x| {
+                    size.clone().map(move |y| {
+                        gpui::point(gpui::px(f32::from(x) * 10.), gpui::px(f32::from(y) * 4.))
+                    })
+                });
+                let mut found: Vec<_> = points
+                    .filter_map(|at| diff.host_line_at(at, cx))
+                    .map(|(side, id, line)| (side_ix(side), id, line))
+                    .collect();
+                found.sort_unstable();
+                found.dedup();
+                found
+            });
+            assert_eq!(found, [(0, 0, 0), (1, 0, 0)], "inline: {inline}");
+        }
+    }
+}

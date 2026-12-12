@@ -32,7 +32,7 @@ use std::{
 
 use fe_config::debug_settings::DebugSettings;
 use fe_project::FsChange;
-use fe_ui::{Button, Icon, IconButton, Tooltip};
+use fe_ui::{Button, Icon, IconButton};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Empty, Entity, InteractiveElement as _,
     IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
@@ -792,13 +792,14 @@ fn tooltip(
     title: SharedString,
     command: Option<&'static str>,
 ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
-    move |_, cx| {
-        let shortcut = command.and_then(|command| pane_toolbar::shortcut(command, cx));
-        let tooltip = Tooltip::new(title.clone(), shortcut, &fe_ui::ui_theme(cx));
-        #[cfg(test)]
-        crate::title_bar::LAST_TOOLTIP.with_borrow_mut(|last| *last = Some(tooltip.text()));
-        cx.new(|_| tooltip).into()
-    }
+    fe_ui::tooltip_with_live_shortcut(
+        title,
+        move |cx| command.and_then(|command| pane_toolbar::shortcut(command, cx)),
+        |_text| {
+            #[cfg(test)]
+            crate::title_bar::LAST_TOOLTIP.set(Some(_text));
+        },
+    )
 }
 
 #[cfg(test)]

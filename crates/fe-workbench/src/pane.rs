@@ -27,7 +27,7 @@ use fe_gpui::{
 use fe_keymap::{KeyOutcome, Keymap, Matcher};
 use fe_ui::{
     ActiveTheme as _, Breadcrumbs, Crumb, CrumbKind, Icon, IconButton, TAB_HEIGHT, TOOLBAR_HEIGHT,
-    TabBar, Tooltip, UiTheme, file_icon_ref,
+    TabBar, UiTheme, file_icon_ref,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, DragMoveEvent, Entity, EntityId,
@@ -3306,13 +3306,15 @@ impl Pane {
     ) -> IconButton {
         #[cfg(test)]
         let last_tooltip = self.last_tooltip.clone();
-        IconButton::new(id, icon, tr!(title), ui).tooltip(move |_, cx| {
-            let shortcut = command.and_then(|command| pane_toolbar::shortcut(command, cx));
-            let tooltip = Tooltip::new(tr!(title), shortcut, &fe_ui::ui_theme(cx));
-            #[cfg(test)]
-            last_tooltip.replace(Some(tooltip.text()));
-            cx.new(|_| tooltip).into()
-        })
+        let title = tr!(title);
+        IconButton::new(id, icon, title.clone(), ui).tooltip(fe_ui::tooltip_with_live_shortcut(
+            title,
+            move |cx| command.and_then(|command| pane_toolbar::shortcut(command, cx)),
+            move |_text| {
+                #[cfg(test)]
+                last_tooltip.replace(Some(_text));
+            },
+        ))
     }
 
     /// The path crumbs of the file being read or that failed to be read,

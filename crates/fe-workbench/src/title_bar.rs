@@ -37,11 +37,11 @@ use std::{cell::OnceCell, collections::HashMap, path::Path, rc::Rc};
 
 use fe_command::Source;
 use fe_host::ProjectLocation;
-use fe_ui::{Button, Icon, IconButton, Tooltip};
+use fe_ui::{Button, Icon, IconButton};
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Empty, Entity, FocusHandle, Global,
-    InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, SharedString,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, WindowId, canvas, div, px,
+    AnyElement, App, Bounds, Empty, Entity, FocusHandle, Global, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, WindowId, canvas, div, px,
 };
 use kiln_l10n::{Text, tr};
 use kiln_shell::{TitleBarGround, TitleBarGroundFn, TitleBarItems, TitleBarSlot};
@@ -617,13 +617,14 @@ fn tooltip(
     title: SharedString,
     command: &'static str,
 ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
-    move |_, cx| {
-        let shortcut = pane_toolbar::shortcut(command, cx);
-        let tooltip = Tooltip::new(title.clone(), shortcut, &fe_ui::ui_theme(cx));
-        #[cfg(test)]
-        LAST_TOOLTIP.with_borrow_mut(|last| *last = Some(tooltip.text()));
-        cx.new(|_| tooltip).into()
-    }
+    fe_ui::tooltip_with_live_shortcut(
+        title,
+        move |cx| pane_toolbar::shortcut(command, cx),
+        |_text| {
+            #[cfg(test)]
+            LAST_TOOLTIP.set(Some(_text));
+        },
+    )
 }
 
 /// Runs `command` from the mouse, as a key would.

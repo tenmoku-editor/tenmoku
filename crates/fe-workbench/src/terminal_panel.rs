@@ -65,7 +65,7 @@ use fe_terminal_view::{
     TerminalOptions, TerminalStyle, TerminalView, TerminalViewEvent,
     profiles::{self, Profile, ProfileKind},
 };
-use fe_ui::{ActiveTheme as _, Icon, IconButton, IconRef, TAB_HEIGHT, Tab, TabBar, Tooltip};
+use fe_ui::{ActiveTheme as _, Icon, IconButton, IconRef, TAB_HEIGHT, Tab, TabBar};
 use gpui::{
     App, AppContext as _, ClickEvent, Context, ElementId, Entity, EntityId, EventEmitter,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyContext, ParentElement as _,
@@ -2040,14 +2040,15 @@ impl TerminalPanel {
             .track_scroll(&self.tabs)
             .focus_within(&self.focus)
             .children(tabs);
-        let tip = move |title: SharedString, command: &'static str| {
-            move |_: &mut Window, cx: &mut App| {
-                let key = header_shortcut(command, cx);
-                let tooltip = Tooltip::new(title.clone(), key, &ui);
-                #[cfg(test)]
-                LAST_TOOLTIP.replace(Some(tooltip.text()));
-                cx.new(|_| tooltip).into()
-            }
+        let tip = |title: SharedString, command: &'static str| {
+            fe_ui::tooltip_with_live_shortcut(
+                title,
+                move |cx| header_shortcut(command, cx),
+                |_text| {
+                    #[cfg(test)]
+                    LAST_TOOLTIP.replace(Some(_text));
+                },
+            )
         };
         let (new, kill, profiles) = (
             tr!("workbench-terminal-new"),
