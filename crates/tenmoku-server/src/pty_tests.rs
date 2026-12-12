@@ -28,6 +28,7 @@ fn ending_the_channel_hangs_up_a_shell_whose_input_is_full() {
             cell_width: 8,
             cell_height: 16,
         },
+        resumable: false,
     };
     let (client, server) = UnixStream::pair().unwrap();
     let server = socket_link(server).unwrap();

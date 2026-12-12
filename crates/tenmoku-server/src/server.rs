@@ -1,8 +1,15 @@
 //! The sessions (D § 3): one per client window, made at the handshake. A
 //! session whose link drops stays for the grace, then is torn down: its
-//! process groups get TERM, and KILL [`TERM_WAIT`] later. Its programs
-//! (`Open{Process}`, [`crate::process`]) are among them, and outlive a
-//! lost link until then.
+//! process groups and its resumable ptys' shells get TERM, and KILL
+//! [`TERM_WAIT`] later. Its programs (`Open{Process}`, [`crate::process`])
+//! are among them, and outlive a lost link until then.
+//!
+//! A session keeps its resumable ptys (D § 7, [`crate::pty`]) through the
+//! grace. A `Hello.resume` of it lists the client's `recv_next` on each of
+//! their channels: the `Welcome` answers each with the server's own, or
+//! with the bytes lost past the cap, and the new link takes the channels
+//! up before it serves any request, so each side resends from the other's
+//! `recv_next`. A pty the client no longer lists is hung up.
 //!
 //! One mutex guards everything, and one condvar says it changed: the reaper
 //! waits on it for the next deadline, and [`Snapshot`] readers for what they
@@ -12,12 +19,12 @@ use crate::Config;
 use crate::clock::Clock;
 use crate::forward;
 use crate::process::{self, Processes, Table};
-use crate::pty;
+use crate::pty::{self, Kept};
 use crate::services::Services;
 use crate::shim::Shim;
 use fe_remote_proto::{
     Accept, ControlOp, HandshakeError, Hello, Incoming, IoError, IoKind, Link, Mux, OpenTarget,
-    PathBytes, SessionToken, Status, chan,
+    PathBytes, ResumeHandle, SessionToken, Status, StreamOffset, StreamResume, chan,
 };
 use std::collections::VecDeque;
 use std::fs::File;
@@ -69,6 +76,12 @@ pub struct SessionInfo {
     pub attached: bool,
     /// The leaders' pids of its process groups, its programs' among them.
     pub groups: Vec<u32>,
+    /// The channels of the resumable ptys it keeps for a resume.
+    pub ptys: Vec<u16>,
+    /// How many ptys on their way out it holds until their shells have
+    /// gone, for its TERM and KILL: no resume answers them, and a pty in
+    /// `ptys` may have one's channel.
+    pub leaving: usize,
 }
 
 /// A session that has ended, and how each of its process groups' leaders
@@ -85,6 +98,8 @@ pub(crate) struct Shared {
     changed: Condvar,
     /// Moves of a manual clock wake the reaper through this.
     _wake: Arc<dyn Fn() + Send + Sync>,
+    /// Itself, for the ptys a link opens, which its session keeps.
+    me: std::sync::Weak<Shared>,
 }
 
 #[derive(Default)]
@@ -117,6 +132,8 @@ struct Session {
     groups: Vec<Child>,
     /// Its programs, which link after link serves.
     processes: Arc<Table>,
+    /// Its resumable ptys, kept through the grace.
+    ptys: Vec<Kept>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,14 +149,34 @@ struct Ending {
     session: SessionToken,
     groups: Vec<Child>,
     processes: Arc<Table>,
+    ptys: Vec<Kept>,
     kill_at: Instant,
+}
+
+/// What a resume does with the session's ptys once its handshake is done.
+#[derive(Default)]
+struct Resumed {
+    /// The channels the new link takes up.
+    taken: Vec<Taken>,
+    /// The ptys the client no longer lists, or whose resume it can't
+    /// have: hung up.
+    unwanted: Vec<Arc<pty::Control>>,
+}
+
+/// A pty channel a resume takes up on the new link: the session's handle,
+/// the client's side of it, and whether the server's answer lost output.
+struct Taken {
+    handle: ResumeHandle,
+    client: StreamOffset,
+    control: Arc<pty::Control>,
+    gap: bool,
 }
 
 impl Shared {
     pub(crate) fn new(config: Config) -> Arc<Shared> {
         let now = config.clock.now();
-        Arc::new_cyclic(|weak: &std::sync::Weak<Shared>| {
-            let weak = weak.clone();
+        Arc::new_cyclic(|me: &std::sync::Weak<Shared>| {
+            let weak = me.clone();
             let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 if let Some(shared) = weak.upgrade() {
                     // Taking the lock orders this after a waiter's look at
@@ -157,6 +194,7 @@ impl Shared {
                 }),
                 changed: Condvar::new(),
                 _wake: wake,
+                me: me.clone(),
             }
         })
     }
@@ -183,9 +221,12 @@ impl Shared {
             st.next_conn
         };
         let mut made = None;
+        let mut taken = Vec::new();
+        let mut unwanted = Vec::new();
         let handshake = Mux::server(link, self.config.mux.clone(), |hello| {
-            let accept = self.accept(hello, conn)?;
+            let (accept, resumed) = self.accept(hello, conn)?;
             made = Some(accept.session);
+            (taken, unwanted) = (resumed.taken, resumed.unwanted);
             on_accept();
             Ok(accept)
         });
@@ -193,7 +234,12 @@ impl Shared {
             Ok((mux, _)) => mux,
             Err(e) => {
                 // A session made for a link that then failed to start
-                // waits for its client like any other.
+                // waits for its client like any other, with every pty it
+                // kept, and those keep to their caps again.
+                for t in &taken {
+                    t.handle.withdraw_answer();
+                    t.control.poke();
+                }
                 if let Some(token) = made {
                     self.detach(token, conn);
                 }
@@ -202,6 +248,22 @@ impl Shared {
             }
         };
         let token = made.expect("an accepted handshake made a session");
+        // The client that has the session now has let these go.
+        self.let_go(token, &unwanted);
+        // Before any request, so no new stream takes a resumed one's
+        // channel, and before the pty sees the client's first resize.
+        for t in taken {
+            if t.gap {
+                t.control.owe_redraw();
+            }
+            if let Err(e) = mux.resume(&t.handle, StreamResume::From(t.client)) {
+                // The link is lost already: the next one resumes it.
+                log!("can't resume pty channel {}: {e}", t.client.chan);
+                t.handle.withdraw_answer();
+            }
+            // A send held while the answer stood may go now.
+            t.control.poke();
+        }
         let hosts = (self.config.hosts)();
         let Some(table) = self.processes(token) else {
             // Its grace ran out between the handshake and here.
@@ -217,9 +279,14 @@ impl Shared {
         let mux = Arc::new(mux);
         let channels = Arc::new(forward::Channels::new());
         let shim = Arc::new(Shim::new(self.config.shim.clone()));
+        let owner = pty::Owner {
+            shared: self.me.upgrade().expect("a link is served through the Arc"),
+            session: token,
+            conn,
+        };
         while let Some(incoming) = mux.accept() {
             if incoming.header.chan == chan::CONTROL {
-                answer(&mux, &channels, &shim, &procs, incoming);
+                answer(&mux, &channels, &shim, &owner, &procs, incoming);
             } else if incoming.header.chan == chan::PROCESS {
                 process::serve(&procs, incoming);
             } else {
@@ -235,9 +302,10 @@ impl Shared {
     }
 
     /// The session for `hello`: the one it resumes, if that one is waiting
-    /// for its client, else a new one. Resuming the streams themselves is
-    /// phase 9's (T1991): there are none yet.
-    fn accept(&self, hello: &Hello, conn: u64) -> Result<Accept, String> {
+    /// for its client, else a new one. A resumed session's ptys that the
+    /// client lists are answered in `Welcome.streams`, and come back to be
+    /// taken up on the new link; the rest are hung up.
+    fn accept(&self, hello: &Hello, conn: u64) -> Result<(Accept, Resumed), String> {
         let mut st = self.lock();
         // A session whose grace is over is over, whether or not the reaper
         // has got to it yet.
@@ -251,9 +319,40 @@ impl Shared {
                 .iter_mut()
                 .find(|s| s.token == r.session && matches!(s.link, Attachment::Detached(_)))
         });
+        let mut streams = Vec::new();
+        let mut resumes = Resumed::default();
         let token = if let Some(session) = resumed {
             session.link = Attachment::Attached(conn);
             log!("session {} re-attached", hex(session.token));
+            let wanted = hello.resume.as_ref().map_or(&[][..], |r| &r.streams[..]);
+            // Nothing is let go of yet: a handshake that fails from here
+            // leaves the session as it was, for the client's next try.
+            // One on its way out isn't answered: a pty opened since may
+            // have its channel.
+            for kept in session.ptys.iter().filter(|k| !k.control.leaving()) {
+                let chan = kept.handle.chan();
+                let Some(client) = wanted.iter().find(|o| o.chan == chan) else {
+                    // The client has let it go.
+                    resumes.unwanted.push(kept.control.clone());
+                    continue;
+                };
+                match kept.handle.answer(client.recv_next) {
+                    Ok(answer) => {
+                        let gap = matches!(answer, StreamResume::Gap { .. });
+                        streams.push(answer);
+                        resumes.taken.push(Taken {
+                            handle: kept.handle.clone(),
+                            client: *client,
+                            control: kept.control.clone(),
+                            gap,
+                        });
+                    }
+                    Err(e) => {
+                        log!("can't resume pty channel {chan}: {e}");
+                        resumes.unwanted.push(kept.control.clone());
+                    }
+                }
+            }
             session.token
         } else {
             let token = loop {
@@ -281,15 +380,38 @@ impl Shared {
                 link: Attachment::Attached(conn),
                 groups: Vec::new(),
                 processes: Table::new(),
+                ptys: Vec::new(),
             });
             token
         };
         st.idle_since = None;
         self.changed.notify_all();
-        Ok(Accept {
-            session: token,
-            streams: Vec::new(),
-        })
+        Ok((
+            Accept {
+                session: token,
+                streams,
+            },
+            resumes,
+        ))
+    }
+
+    /// Hangs up `token`'s ptys that `controls` run. Each goes from the
+    /// session once its shell has.
+    fn let_go(&self, token: SessionToken, controls: &[Arc<pty::Control>]) {
+        if controls.is_empty() {
+            return;
+        }
+        // Each stays the session's until its shell has gone, which its
+        // loop sees to (`pty::serve`), so one that ignores the hang-up still
+        // gets the session's TERM and KILL.
+        let st = self.lock();
+        if let Some(session) = st.sessions.iter().find(|s| s.token == token) {
+            for kept in &session.ptys {
+                if controls.iter().any(|c| Arc::ptr_eq(c, &kept.control)) {
+                    kept.control.hang_up();
+                }
+            }
+        }
     }
 
     /// Starts `session`'s grace, unless another link has taken it since.
@@ -300,6 +422,34 @@ impl Shared {
             && s.link == Attachment::Attached(conn)
         {
             s.link = Attachment::Detached(now);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Keeps a resumable pty in `token`'s session, opened on the link
+    /// numbered `conn`: false if that link no longer serves the session,
+    /// whose client then can't know of it.
+    pub(crate) fn keep_pty(&self, token: SessionToken, conn: u64, kept: Kept) -> bool {
+        let mut st = self.lock();
+        let Some(session) = st.sessions.iter_mut().find(|s| s.token == token) else {
+            return false;
+        };
+        if session.link != Attachment::Attached(conn) {
+            return false;
+        }
+        session.ptys.push(kept);
+        self.changed.notify_all();
+        true
+    }
+
+    /// The pty `control` runs has ended for good: its session lets go of
+    /// it.
+    pub(crate) fn forget_pty(&self, token: SessionToken, control: &Arc<pty::Control>) {
+        let mut st = self.lock();
+        if let Some(session) = st.sessions.iter_mut().find(|s| s.token == token) {
+            session
+                .ptys
+                .retain(|kept| !Arc::ptr_eq(&kept.control, control));
             self.changed.notify_all();
         }
     }
@@ -403,11 +553,15 @@ impl Shared {
             // Every due group has its KILL before any leader is waited for,
             // and the waits are off this loop: a leader stuck in the kernel
             // holds up only its own reaping.
-            for ending in due {
+            for mut ending in due {
                 for leader in &ending.groups {
                     signal_group(leader, libc::SIGKILL);
                 }
                 ending.processes.kill();
+                // Each pty's loop reaps its own shell as it ends.
+                for kept in std::mem::take(&mut ending.ptys) {
+                    kept.control.kill();
+                }
                 self.reap_on_a_thread(&mut st, ending);
             }
             let quiet = st.sessions.is_empty() && st.ending.is_empty();
@@ -516,7 +670,11 @@ impl Shared {
             }
             // Nothing starts in it from here on.
             session.processes.terminate();
-            if session.groups.is_empty() && session.processes.is_empty() {
+            for kept in &session.ptys {
+                kept.control.terminate();
+            }
+            if session.groups.is_empty() && session.processes.is_empty() && session.ptys.is_empty()
+            {
                 record(
                     st,
                     TornDown {
@@ -529,6 +687,7 @@ impl Shared {
                     session: session.token,
                     groups: session.groups,
                     processes: session.processes,
+                    ptys: session.ptys,
                     kill_at: now + TERM_WAIT,
                 });
             }
@@ -569,6 +728,11 @@ fn snapshot(st: &State) -> Snapshot {
                 groups: (s.groups.iter().map(Child::id))
                     .chain(s.processes.pids())
                     .collect(),
+                ptys: (s.ptys.iter())
+                    .filter(|kept| !kept.control.leaving())
+                    .map(|kept| kept.handle.chan())
+                    .collect(),
+                leaving: s.ptys.iter().filter(|kept| kept.control.leaving()).count(),
             })
             .collect(),
         ending: st.ending.iter().map(|e| e.session).collect(),
@@ -622,12 +786,12 @@ fn signal_group(leader: &Child, signal: libc::c_int) {
 }
 
 /// Answers a request on the control channel. Only `Open` is one: of a
-/// TCP connection to a loopback port (D § 8), or of a pty or a program
-/// (D § 5).
+/// TCP connection to a loopback port (D § 8), or of a pty (D § 5).
 fn answer(
     mux: &Arc<Mux>,
     channels: &Arc<forward::Channels>,
     shim: &Arc<Shim>,
+    owner: &pty::Owner,
     procs: &Arc<Processes>,
     incoming: Incoming,
 ) {
@@ -636,7 +800,7 @@ fn answer(
             return forward::open(mux, channels, incoming, host, port);
         }
         Ok(ControlOp::Open(OpenTarget::Pty(open))) => {
-            return pty::open(mux, channels, shim, incoming, open);
+            return pty::open(mux, channels, shim, owner, incoming, open);
         }
         Ok(ControlOp::Open(OpenTarget::Process(open))) => {
             return process::open(mux, channels, procs, incoming, open);

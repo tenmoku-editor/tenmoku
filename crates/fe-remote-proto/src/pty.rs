@@ -13,8 +13,17 @@
 //! them on the same channel, so the exit can never overtake the output
 //! before it: the host sends [`PtyOut::Exited`] after the shell's last
 //! output, then ends its direction. The client ending its own direction,
-//! or dropping the channel, hangs the shell up; so does a lost link, until
-//! sessions resume their ptys (phase 9, T1991).
+//! or dropping the channel, hangs the shell up.
+//!
+//! A lost link hangs it up too, unless the open asked for a resumable
+//! channel ([`PtyOpen::resumable`]): both ends then make the channel a
+//! [`crate::ResumableStream`], and the shell keeps running for the
+//! session's grace. The host keeps the output the client hasn't
+//! acknowledged, up to 1 MiB (§ 3), and the next link of the session
+//! resumes the channel from the client's `recv_next` (§ 7). Past the cap
+//! the oldest output goes and the resume answers with a `Gap`; the client
+//! then sends a resize to the terminal's current size, and the host
+//! toggles the pty's size so the program gets `SIGWINCH` and redraws.
 
 use crate::{CHUNK, PathBytes};
 use serde::{Deserialize, Serialize};
@@ -36,6 +45,11 @@ pub struct PtyOpen {
     /// Set over the environment the shell inherits on the host.
     pub env: Vec<(String, String)>,
     pub size: PtySize,
+    /// The client makes the channel a [`crate::ResumableStream`], so the
+    /// shell outlives a lost link for the session's grace and its output
+    /// resumes on the next link. Otherwise the channel is a plain stream,
+    /// and the shell belongs to the link.
+    pub resumable: bool,
 }
 
 /// fe-host's `PtySize`: the grid in cells, and a cell in pixels.

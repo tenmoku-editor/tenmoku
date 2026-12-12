@@ -69,6 +69,7 @@ fn pty_open(shell: Option<(String, Vec<String>)>, cwd: &Path) -> PtyOpen {
         cwd: PathBytes::from(cwd),
         env: Vec::new(),
         size: SIZE,
+        resumable: false,
     }
 }
 

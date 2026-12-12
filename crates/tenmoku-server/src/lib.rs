@@ -5,9 +5,11 @@
 //! ([`Daemon`]). `tenmoku-server --stdio`, which ssh runs, connects to it,
 //! starting it if need be, and splices its stdio to the daemon's socket
 //! ([`stdio::attach`]). Each link is one client window's session. A session
-//! whose link drops waits [`Config::grace`] for its client, then its process
-//! groups are torn down, and the daemon exits [`Config::linger`] after its
-//! last session.
+//! whose link drops waits [`Config::grace`] for its client, keeping its
+//! resumable ptys running, then its process groups and ptys are torn down,
+//! and the daemon exits [`Config::linger`] after its last session. A client
+//! that comes back within the grace resumes the session, and its ptys'
+//! output from the byte it last read (D § 7).
 //!
 //! [`serve`] runs one session over any link, so a client's tests can run a
 //! server in-process without the binary.
@@ -16,7 +18,8 @@
 //! one of the host's loopback ports and relays it over a bulk channel of
 //! its own, for the client's port forwards (D § 8). `Open{Pty}` starts a
 //! shell on a new pty and speaks to it on a channel of its own, for the
-//! client's terminals and tasks (D § 5), with a `tenmoku` command on its
+//! client's terminals and tasks (D § 5), which outlives the link when the
+//! client asks for a resumable one, with a `tenmoku` command on its
 //! `PATH` that opens files in the client's window ([`shim`], D § 6).
 //! `Open{Process}` starts a program in the session, on a channel of its
 //! own, and channel 5 is its control: the session owns its programs, and
@@ -59,7 +62,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// How long a session waits for its client after the link drops (D § 3).
+/// How long a session waits for its client after the link drops, its
+/// resumable ptys running meanwhile (D § 3).
 pub const GRACE: Duration = Duration::from_secs(10 * 60);
 /// How long the daemon stays after its last session ends (D § 3).
 pub const LINGER: Duration = Duration::from_secs(60);

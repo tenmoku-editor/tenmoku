@@ -73,6 +73,7 @@ fn sh(client: &Mux, script: &str, cwd: &Path, env: &[(&str, &str)]) -> Stream {
             cell_width: 8,
             cell_height: 16,
         },
+        resumable: false,
     };
     let mut reply = client
         .request(chan::CONTROL, &ControlOp::Open(OpenTarget::Pty(open)))

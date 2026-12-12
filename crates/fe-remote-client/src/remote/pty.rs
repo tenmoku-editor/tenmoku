@@ -63,6 +63,9 @@ impl PtyHost for RemoteHost {
             cwd: wire::bytes(cwd),
             env,
             size: wire::pty_size(size),
+            // The channel belongs to the link until this side resumes it
+            // (T902).
+            resumable: false,
         }));
         let (stream, pid) = self.conn.run(Retry::Never, |mux| started(mux, &open))?;
         let chan = stream.chan();

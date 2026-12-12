@@ -11,7 +11,9 @@
 //! The connections belong to the link: one that is lost drops them, and a
 //! client that comes back opens new ones.
 
-use fe_remote_proto::{Incoming, IoError, IoKind, Mux, MuxError, Opened, Status, chan, relay};
+use fe_remote_proto::{
+    Incoming, IoError, IoKind, Mux, MuxError, Opened, ResumableStream, Status, chan, relay,
+};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,7 +27,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The dynamic channels one link hands out, in turn, to forwarded
 /// connections and ptys alike. A channel carries one
 /// stream for the life of the link, so they aren't reused: a link runs out
-/// after 65,472 connections, and a reconnect starts again.
+/// after 65,472 connections, and a reconnect starts again, passing over
+/// the channels of the resumable ptys it resumed.
 pub(crate) struct Channels {
     next: AtomicU32,
 }
@@ -40,6 +43,21 @@ impl Channels {
     /// Claims the next free channel's stream, sized as bulk if `bulk`
     /// (D § 2.4).
     pub(crate) fn claim(&self, mux: &Mux, bulk: bool) -> Result<fe_remote_proto::Stream, Status> {
+        self.claim_with(mux, bulk, |chan| mux.stream(chan))
+    }
+
+    /// Claims the next free channel as a resumable stream that keeps up to
+    /// `cap` bytes to send while the link is down (D § 7).
+    pub(crate) fn claim_resumable(&self, mux: &Mux, cap: usize) -> Result<ResumableStream, Status> {
+        self.claim_with(mux, false, |chan| mux.resumable(chan, cap))
+    }
+
+    fn claim_with<T>(
+        &self,
+        mux: &Mux,
+        bulk: bool,
+        make: impl Fn(u16) -> Result<T, MuxError>,
+    ) -> Result<T, Status> {
         loop {
             let next = self.next.fetch_add(1, Ordering::Relaxed);
             let Ok(chan) = u16::try_from(next) else {
@@ -48,12 +66,13 @@ impl Channels {
                     "this link has used all its channels; reconnect to open more".into(),
                 ));
             };
-            match mux.stream(chan) {
+            match make(chan) {
                 Ok(stream) => {
                     mux.set_bulk(chan, bulk);
                     return Ok(stream);
                 }
-                // The client sent on it first: it's no use to a new stream.
+                // The client sent on it first, or a resumed stream holds
+                // it: it's no use to a new stream.
                 Err(MuxError::Taken(_) | MuxError::Spent(_)) => continue,
                 Err(e) => return Err(error(IoKind::Other, e.to_string())),
             }
