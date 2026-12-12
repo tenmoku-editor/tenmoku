@@ -59,20 +59,12 @@ pub fn query_words(question: &str) -> Vec<String> {
 /// [`words`], leaving out each part that `skip` matches in lowercase before
 /// it's folded. An identifier of more than one part is still given whole.
 fn words_except(text: &str, skip: impl Fn(&str) -> bool, out: &mut Vec<String>) {
-    let mut parts = Vec::new();
-    for token in text
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|token| !token.is_empty())
-    {
-        parts.clear();
-        split_identifier(token, &mut parts);
-        if parts.len() > 1 {
-            push(out, token.to_lowercase());
-        }
-        for part in &parts {
+    pieces(text, |piece| match piece {
+        Piece::Whole(token) => push(out, token.to_lowercase()),
+        Piece::Part(part) => {
             let lower = part.to_lowercase();
             if skip(&lower) {
-                continue;
+                return;
             }
             let word = match fold(&lower) {
                 Cow::Borrowed(_) => lower,
@@ -80,30 +72,78 @@ fn words_except(text: &str, skip: impl Fn(&str) -> bool, out: &mut Vec<String>) 
             };
             push(out, word);
         }
+    });
+}
+
+/// One piece of `text` that [`words`] turns into a search word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Piece<'a> {
+    /// An identifier of more than one part, whole, as written: its word is
+    /// it lowercased.
+    Whole(&'a str),
+    /// A part of an identifier, as written: its word is it lowercased, then
+    /// [folded](fold).
+    Part(&'a str),
+}
+
+/// Calls `f` with each piece of `text` that [`words`] makes a word of, in
+/// [`words`]' order, without collecting them. A piece's word may still be
+/// dropped as a single character or a long number ([`kept`]).
+pub(crate) fn pieces<'a>(text: &'a str, mut f: impl FnMut(Piece<'a>)) {
+    for token in text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|token| !token.is_empty())
+    {
+        // The whole identifier comes first, so its first part waits until
+        // a second shows there's more than one.
+        let mut first = None;
+        let mut count = 0usize;
+        split_identifier(token, |part| {
+            match count {
+                0 => first = Some(part),
+                1 => {
+                    f(Piece::Whole(token));
+                    f(Piece::Part(first.take().expect("the first part")));
+                    f(Piece::Part(part));
+                }
+                _ => f(Piece::Part(part)),
+            }
+            count += 1;
+        });
+        if let Some(part) = first {
+            f(Piece::Part(part));
+        }
     }
 }
 
 /// Pushes `word` unless it's a single character or a long number.
 fn push(out: &mut Vec<String>, word: String) {
-    let mut chars = word.chars();
-    if chars.next().is_none() || chars.next().is_none() {
-        return;
+    if kept(&word) {
+        out.push(word);
     }
-    if word.len() > MAX_NUMBER_DIGITS && word.bytes().all(|b| b.is_ascii_digit()) {
-        return;
-    }
-    out.push(word);
 }
 
-/// The parts of one identifier, as [`words`] splits it, not lowercased.
-fn split_identifier<'a>(token: &'a str, parts: &mut Vec<&'a str>) {
+/// Whether [`words`] keeps `word`, a lowercased and folded piece: it isn't
+/// a single character or a pure number of more than 4 digits.
+pub(crate) fn kept(word: &str) -> bool {
+    let mut chars = word.chars();
+    if chars.next().is_none() || chars.next().is_none() {
+        return false;
+    }
+    !(word.len() > MAX_NUMBER_DIGITS && word.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Calls `part` with each part of one identifier, as [`words`] splits it,
+/// not lowercased.
+fn split_identifier<'a>(token: &'a str, mut part: impl FnMut(&'a str)) {
     for piece in token.split('_').filter(|piece| !piece.is_empty()) {
-        let chars: Vec<(usize, char)> = piece.char_indices().collect();
+        let mut chars = piece.char_indices().peekable();
+        let Some((_, mut prev)) = chars.next() else {
+            continue;
+        };
         let mut start = 0;
-        for i in 1..chars.len() {
-            let (at, cur) = chars[i];
-            let prev = chars[i - 1].1;
-            let next = chars.get(i + 1).map(|&(_, c)| c);
+        while let Some((at, cur)) = chars.next() {
+            let next = chars.peek().map(|&(_, c)| c);
             let boundary = (prev.is_lowercase() && cur.is_uppercase())
                 || (prev.is_uppercase()
                     && cur.is_uppercase()
@@ -111,11 +151,12 @@ fn split_identifier<'a>(token: &'a str, parts: &mut Vec<&'a str>) {
                 || (prev.is_alphabetic() && cur.is_numeric())
                 || (prev.is_numeric() && cur.is_alphabetic());
             if boundary {
-                parts.push(&piece[start..at]);
+                part(&piece[start..at]);
                 start = at;
             }
+            prev = cur;
         }
-        parts.push(&piece[start..]);
+        part(&piece[start..]);
     }
 }
 
@@ -138,38 +179,45 @@ fn split_identifier<'a>(token: &'a str, parts: &mut Vec<&'a str>) {
 /// only need to agree, as code and questions are folded alike. Forms it
 /// doesn't fold, such as *parse* beside *parsing*, don't meet.
 pub fn fold(word: &str) -> Cow<'_, str> {
-    let mut folded = Cow::Borrowed(word);
-    if let Some(plural) = fold_plural(&folded) {
-        folded = Cow::Owned(plural);
+    match fold_split(word) {
+        (stem, "") if stem.len() == word.len() => Cow::Borrowed(word),
+        (stem, tail) => Cow::Owned(format!("{stem}{tail}")),
     }
-    if let Some(verb) = fold_verb(&folded) {
-        folded = Cow::Owned(verb);
+}
+
+/// [`fold`] without allocating: the folded word is always a prefix of
+/// `word` followed by nothing or *y*, given as that prefix and that tail.
+pub(crate) fn fold_split(word: &str) -> (&str, &'static str) {
+    let (stem, tail) = fold_plural(word).unwrap_or((word, ""));
+    // A plural folded to *-y* has no verb ending left to fold.
+    if !tail.is_empty() {
+        return (stem, tail);
     }
-    folded
+    fold_verb(stem).unwrap_or((stem, ""))
 }
 
 fn letters(word: &str) -> usize {
     word.chars().count()
 }
 
-fn fold_plural(word: &str) -> Option<String> {
+fn fold_plural(word: &str) -> Option<(&str, &'static str)> {
     if let Some(stem) = word.strip_suffix("ies").filter(|stem| letters(stem) >= 2) {
-        return Some(format!("{stem}y"));
+        return Some((stem, "y"));
     }
     if let Some(stem) = word.strip_suffix("es").filter(|stem| letters(stem) >= 3)
         && ["s", "x", "z", "ch", "sh"]
             .iter()
             .any(|end| stem.ends_with(end))
     {
-        return Some(stem.to_owned());
+        return Some((stem, ""));
     }
     let stem = word.strip_suffix('s').filter(|stem| letters(stem) >= 3)?;
-    (!stem.ends_with(['s', 'u', 'i'])).then(|| stem.to_owned())
+    (!stem.ends_with(['s', 'u', 'i'])).then_some((stem, ""))
 }
 
-fn fold_verb(word: &str) -> Option<String> {
+fn fold_verb(word: &str) -> Option<(&str, &'static str)> {
     if let Some(stem) = word.strip_suffix("ied").filter(|stem| letters(stem) >= 2) {
-        return Some(format!("{stem}y"));
+        return Some((stem, "y"));
     }
     let stem = (word.strip_suffix("ing"))
         .or_else(|| word.strip_suffix("ed"))
@@ -180,8 +228,8 @@ fn fold_verb(word: &str) -> Option<String> {
         && last.is_some_and(|c| c.is_ascii_alphabetic() && !"aeioulsz".contains(c))
         && letters(stem) >= 4;
     Some(if doubled {
-        stem[..stem.len() - 1].to_owned()
+        (&stem[..stem.len() - 1], "")
     } else {
-        stem.to_owned()
+        (stem, "")
     })
 }

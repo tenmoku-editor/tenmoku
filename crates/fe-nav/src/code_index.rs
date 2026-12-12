@@ -56,6 +56,11 @@ const CANCEL_EVERY: usize = 4096;
 /// they're at least a quarter of all ids.
 const RECLAIM_MIN: usize = 4096;
 
+/// A query word in more than half the live chunks, and in at least this
+/// many, is common: it adds to the chunks the other words find, and finds
+/// none of its own.
+const COMMON_MIN_CHUNKS: usize = 4096;
+
 /// Every chunk of the files added to it, by its search words, for
 /// [`CodeIndex::search`].
 ///
@@ -374,6 +379,12 @@ impl CodeIndex {
     /// more; underscores are ignored there, so `retryRequest` (giving
     /// *retryrequest*) names `retry_request`. Ties go by path, then row.
     ///
+    /// A word in more than half the live chunks, and in at least 4,096, is
+    /// common, such as *fn* in a big Rust project: it adds its score to the
+    /// chunks the question's other words find, but finds none of its own.
+    /// When the other words find nothing, or there are none, it finds
+    /// chunks as any word does.
+    ///
     /// `options.filter` drops chunks first; then at most `options.per_file`
     /// are kept from each file, and the best `options.limit` of those are
     /// returned.
@@ -397,78 +408,148 @@ impl CodeIndex {
 
         let chunks = self.live_chunks as f32;
         let average = (self.total_length as f32 / chunks / WEIGHT_SCALE).max(f32::MIN_POSITIVE);
-        // By chunk id: its score so far, and the query words it matched as
-        // bits.
-        let mut scores: HashMap<u32, (f32, u64)> = HashMap::new();
-        for (ix, word) in words.iter().enumerate() {
+        // With no free chunk, every posting is live.
+        let all_live = self.free_chunks == 0;
+        // By query word: its list, and how many live chunks have it.
+        let mut lists: Vec<(&[Posting], usize)> = Vec::with_capacity(words.len());
+        for word in &words {
             if cancelled() {
                 return Vec::new();
             }
-            let Some(&term) = self.terms.get(word.as_str()) else {
-                continue;
+            let list = (self.terms.get(word.as_str()))
+                .map_or(&[][..], |&term| &self.postings[term as usize]);
+            let with = if all_live {
+                list.len()
+            } else {
+                (list.iter())
+                    .filter(|&&(chunk, _)| self.is_live(chunk))
+                    .count()
             };
-            let list = &self.postings[term as usize];
-            let with = list
-                .iter()
-                .filter(|&&(chunk, _)| self.is_live(chunk))
-                .count();
+            lists.push((list, with));
+        }
+        let common = (lists.iter().enumerate())
+            .filter(|&(_, &(_, with))| with * 2 > self.live_chunks && with >= COMMON_MIN_CHUNKS)
+            .fold(0u64, |bits, (ix, _)| bits | 1 << ix);
+
+        // By chunk id: its score so far, and the query words it matched as
+        // bits; a chunk with none wasn't found.
+        let mut scores = vec![0f32; self.chunks.len()];
+        let mut matched = vec![0u64; self.chunks.len()];
+        // The other words find chunks first, so the common ones only add to
+        // those.
+        let mut found = false;
+        if common != 0 {
+            for (ix, &(list, _)) in lists.iter().enumerate() {
+                if common & 1 << ix != 0 {
+                    continue;
+                }
+                if cancelled() {
+                    return Vec::new();
+                }
+                for &(chunk, _) in list {
+                    if step() {
+                        return Vec::new();
+                    }
+                    if all_live || self.is_live(chunk) {
+                        matched[chunk as usize] |= 1 << ix;
+                        found = true;
+                    }
+                }
+            }
+        }
+        // Scored in the query's order, so each chunk's sum is added up as
+        // it always was.
+        for (ix, &(list, with)) in lists.iter().enumerate() {
+            if cancelled() {
+                return Vec::new();
+            }
             if with == 0 {
                 continue;
             }
+            let adds_only = found && common & 1 << ix != 0;
             let with = with as f32;
             let idf = (1.0 + (chunks - with + 0.5) / (with + 0.5)).ln();
             for &(chunk, frequency) in list {
                 if step() {
                     return Vec::new();
                 }
-                if !self.is_live(chunk) {
+                let at = chunk as usize;
+                if !(all_live || self.is_live(chunk)) || (adds_only && matched[at] == 0) {
                     continue;
                 }
                 let tf = f32::from(frequency) / WEIGHT_SCALE;
-                let length = self.lengths[chunk as usize] as f32 / WEIGHT_SCALE;
-                let score = idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * length / average));
-                let entry = scores.entry(chunk).or_default();
-                entry.0 += score;
-                entry.1 |= 1 << ix;
+                let length = self.lengths[at] as f32 / WEIGHT_SCALE;
+                scores[at] += idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * length / average));
+                matched[at] |= 1 << ix;
             }
         }
 
-        let keys: Vec<String> = words.iter().map(|word| word.replace('_', "")).collect();
-        let mut passes: HashMap<u32, bool> = HashMap::new();
-        let mut boosted: HashMap<u32, bool> = HashMap::new();
-        // By file id: its best `per_file` chunks, worst on top.
-        let mut by_file: HashMap<u32, BinaryHeap<Candidate<'_>>> = HashMap::new();
-        for (chunk, (score, matched)) in scores {
+        let keys = BoostKeys::new(&words);
+        // By name id: whether it gets the boost, once decided.
+        let mut boosted: Vec<Boost> = Vec::new();
+        let mut scratch = String::new();
+        let mut best = BinaryHeap::with_capacity(options.limit.min(1024));
+        // The current file's best `per_file` chunks, worst on top.
+        let mut in_file = BinaryHeap::with_capacity(options.per_file.min(1024));
+        // A file's chunks are consecutive, so in chunk order each file's
+        // found chunks come together.
+        let mut file_id = NONE;
+        let mut rel: &Path = Path::new("");
+        let mut passes = false;
+        for (chunk, &bits) in matched.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
             if step() {
                 return Vec::new();
             }
-            let record = self.chunks[chunk as usize];
-            let file = self.file(record.file);
-            if let Some(filter) = options.filter
-                && !*passes
-                    .entry(record.file)
-                    .or_insert_with(|| filter(&file.rel))
-            {
+            let record = self.chunks[chunk];
+            if record.file != file_id {
+                for candidate in in_file.drain() {
+                    keep(&mut best, candidate, options.limit);
+                }
+                file_id = record.file;
+                rel = &self.file(file_id).rel;
+                passes = options.filter.is_none_or(|filter| filter(rel));
+            }
+            if !passes {
                 continue;
             }
-            let boost = record.name != NONE
-                && *(boosted.entry(record.name))
-                    .or_insert_with(|| name_matches(self.names.get(record.name), &keys));
-            let candidate = Candidate {
-                score: if boost { score * NAME_BOOST } else { score },
-                rel: &file.rel,
+            let mut candidate = Candidate {
+                score: scores[chunk],
+                rel,
                 row: record.row,
-                chunk,
-                matched,
+                chunk: to_u32(chunk),
+                matched: bits,
             };
-            keep(
-                by_file.entry(record.file).or_default(),
-                candidate,
-                options.per_file,
-            );
+            if record.name != NONE {
+                let score = candidate.score;
+                candidate.score = score * NAME_BOOST;
+                // The boost is only decided where it could matter.
+                let could_matter = could_enter(&in_file, &candidate, options.per_file)
+                    && could_enter(&best, &candidate, options.limit);
+                let boost = could_matter && {
+                    let at = record.name as usize;
+                    if at >= boosted.len() {
+                        boosted.resize(at + 1, Boost::Undecided);
+                    }
+                    if boosted[at] == Boost::Undecided {
+                        let name = self.names.get(record.name);
+                        boosted[at] = if name_matches(name, &keys, &mut scratch) {
+                            Boost::Yes
+                        } else {
+                            Boost::No
+                        };
+                    }
+                    boosted[at] == Boost::Yes
+                };
+                if !boost {
+                    candidate.score = score;
+                }
+            }
+            keep(&mut in_file, candidate, options.per_file);
         }
-        let mut best = BinaryHeap::with_capacity(options.limit.min(1024));
-        for candidate in by_file.into_values().flatten() {
+        for candidate in in_file {
             keep(&mut best, candidate, options.limit);
         }
         (best.into_sorted_vec().into_iter())
@@ -738,21 +819,113 @@ fn file_state(files: &[Option<File>], id: u32) -> FileState {
     (file.len, file.modified)
 }
 
+/// Whether a name gets the boost, as [`CodeIndex::search`] decides it once
+/// per name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boost {
+    Undecided,
+    Yes,
+    No,
+}
+
+/// A query's words without underscores, the keys of [`name_matches`].
+struct BoostKeys {
+    keys: Vec<String>,
+    /// By key: the ASCII bytes a name must have, lowercased and as bits,
+    /// for the key to be one of its words: the key's own, but for a final
+    /// *y*, which [`terms::fold`] may have added.
+    needs: Vec<u128>,
+}
+
+impl BoostKeys {
+    fn new(words: &[String]) -> Self {
+        let keys: Vec<String> = words.iter().map(|word| word.replace('_', "")).collect();
+        let needs = (keys.iter())
+            .map(|key| {
+                let stem = key.strip_suffix('y').unwrap_or(key);
+                (stem.bytes())
+                    .filter(u8::is_ascii)
+                    .fold(0u128, |bits, b| bits | 1 << b)
+            })
+            .collect();
+        Self { keys, needs }
+    }
+}
+
 /// Whether a chunk named `name` gets the name boost for a query whose
 /// words, without underscores, are `keys`: its name's words, without
 /// underscores, hold every key, or one key is its whole name, lowercased
 /// and without underscores.
-fn name_matches(name: &str, keys: &[String]) -> bool {
-    let whole = name.to_lowercase().replace('_', "");
-    if keys.contains(&whole) {
+///
+/// An ASCII name is ruled out first from its bytes alone: a key can only be
+/// one of its words if the name has the key's bytes (a word is a part of
+/// it, lowercased, perhaps folded to a prefix and a *y*), and only its
+/// whole name if it's as long. Otherwise it walks the name's words in
+/// place, lowercasing each into `scratch`, so it allocates nothing once
+/// `scratch` has grown to the name, unless the name isn't ASCII.
+fn name_matches(name: &str, keys: &BoostKeys, scratch: &mut String) -> bool {
+    if name.is_ascii() {
+        let (mut has, mut len) = (0u128, 0);
+        for b in name.bytes().filter(|&b| b != b'_') {
+            has |= 1 << b.to_ascii_lowercase();
+            len += 1;
+        }
+        let whole = keys.keys.iter().any(|key| key.len() == len);
+        if !whole && keys.needs.iter().any(|&needs| needs & !has != 0) {
+            return false;
+        }
+    }
+    let keys = &keys.keys;
+    lowercase_into(name, scratch);
+    if keys.iter().any(|key| is_key(scratch, key)) {
         return true;
     }
-    let mut words = Vec::new();
-    terms::words(name, &mut words);
-    let words: HashSet<String> = (words.into_iter())
-        .map(|word| word.replace('_', ""))
-        .collect();
-    keys.iter().all(|key| words.contains(key))
+    let all = u64::MAX >> (64 - keys.len());
+    let mut held = 0u64;
+    terms::pieces(name, |piece| {
+        if held == all {
+            return;
+        }
+        match piece {
+            terms::Piece::Whole(token) => lowercase_into(token, scratch),
+            terms::Piece::Part(part) => {
+                lowercase_into(part, scratch);
+                let (stem, tail) = terms::fold_split(scratch);
+                let stem = stem.len();
+                scratch.truncate(stem);
+                scratch.push_str(tail);
+            }
+        }
+        if terms::kept(scratch) {
+            for (ix, key) in keys.iter().enumerate() {
+                if is_key(scratch, key) {
+                    held |= 1 << ix;
+                }
+            }
+        }
+    });
+    held == all
+}
+
+/// Puts `text` lowercased, as [`str::to_lowercase`] gives it, in `out`.
+fn lowercase_into(text: &str, out: &mut String) {
+    out.clear();
+    if text.is_ascii() {
+        out.extend(text.chars().map(|c| c.to_ascii_lowercase()));
+    } else {
+        out.push_str(&text.to_lowercase());
+    }
+}
+
+/// Whether `word`, without underscores, is `key`.
+fn is_key(word: &str, key: &str) -> bool {
+    word.bytes().filter(|&b| b != b'_').eq(key.bytes())
+}
+
+/// Whether `candidate` would get into `best`, a heap of at most `limit`
+/// with the worst on top, as [`keep`] keeps it.
+fn could_enter(best: &BinaryHeap<Candidate<'_>>, candidate: &Candidate<'_>, limit: usize) -> bool {
+    best.len() < limit || best.peek().is_some_and(|worst| candidate < worst)
 }
 
 /// Pushes `candidate` onto `best`, a heap of at most `limit` with the worst
