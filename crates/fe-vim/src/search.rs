@@ -19,6 +19,7 @@ use regex::{CaptureLocations, Regex, RegexBuilder};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod backtrack;
+pub mod explain;
 pub mod replace;
 
 use crate::args::SearchPattern;
@@ -76,6 +77,19 @@ pub fn set_work_limit(limit: Option<u64>) {
 #[doc(hidden)]
 pub fn regex_calls() -> u64 {
     REGEX_CALLS.with(|calls| calls.get())
+}
+
+/// Runs `f` with the regex calls and work units it spends left out of
+/// [`regex_calls`] and [`work_done`] afterwards, so they spend nothing of a
+/// search's [`set_call_limit`] or [`set_work_limit`] budget: for a look at a
+/// match already found, such as the find bar drawing a preview of it, that
+/// isn't part of any search a test counts.
+pub fn uncounted<R>(f: impl FnOnce() -> R) -> R {
+    let (calls, work) = (regex_calls(), work_done());
+    let result = f();
+    REGEX_CALLS.with(|cell| cell.set(calls));
+    WORK_DONE.with(|cell| cell.set(work));
+    result
 }
 
 /// Gives each [`Deadline`] made from now on, on this thread, a budget of

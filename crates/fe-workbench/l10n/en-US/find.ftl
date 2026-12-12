@@ -68,3 +68,26 @@ workbench-find-too-long = Search took too long
 # `/dirty` or `:%s/dirty/needs_paint/gI`: not translated.
 workbench-find-vim-command = Copy the Vim command { $command }
 workbench-find-vim-command-tooltip = The same in Vim: click to copy
+
+## Regex help (find_regex_help.rs), with Regex on
+
+# The toggle in the query field after Regex, and the list of the pattern's
+# parts it shows.
+workbench-find-explain = Explain Pattern
+# A part of the pattern in that list, to a screen reader: `$source` is the
+# part as typed and `$sentence` what it matches.
+workbench-find-explain-part = { $source }: { $sentence }
+# The current match and what Replace makes of it.
+workbench-find-preview = { $matched } → { $replaced }
+# In its place while the current match is looked up, as the selection, the
+# query or the text changes.
+workbench-find-preview-pending = Finding the match…
+# A capture group of the current match: `$group` is how a replacement names
+# it, such as `$1` or `${year}`, and `$text` what it matched.
+workbench-find-preview-group = { $group } = "{ $text }"
+# A group that took no part in the match.
+workbench-find-preview-no-match = { $group } = (no match)
+# A reference in the replacement to a group the pattern hasn't got, which
+# expands to nothing.
+workbench-find-preview-missing = { $group }: the pattern has no group { $number }
+workbench-find-preview-missing-named = { $group }: the pattern has no group named { $name }

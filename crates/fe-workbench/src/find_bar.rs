@@ -50,6 +50,10 @@
 //! and Previous still step with the last query, and the count of the match
 //! they reach is counted for the announcement alone.
 //!
+//! With Regex on, the regex help ([`regex_help`]) explains the pattern
+//! under the rows, points at its error and previews the current match's
+//! replacement with its capture groups.
+//!
 //! The commands are the pane's typed commands ([`crate::find_commands`]),
 //! which its root runs ([`crate::Pane::run_find`]). The bar's element sets
 //! [`KEY_CONTEXT`] and its inputs `text_input`, the replace input
@@ -180,6 +184,8 @@ pub(crate) struct FindBar {
     /// Whether a replacement takes the case of the match it replaces. It
     /// changes no match, so toggling it doesn't search again.
     preserve_case: bool,
+    /// The regex help's Explain toggle, which changes no match either.
+    help: regex_help::RegexHelp,
     /// The selections Find in Selection captured, in the buffer of
     /// [`FindBar::editor`]; `None` while it's off.
     scope: Option<Vec<Range<Anchor>>>,
@@ -255,6 +261,7 @@ impl FindBar {
             whole_word: false,
             regex: false,
             preserve_case: false,
+            help: Default::default(),
             scope: None,
             selected: None,
             pattern: None,
@@ -1035,6 +1042,8 @@ impl FindBar {
         let label = self.label(editor.map(|editor| editor.read(cx)));
         let rename = self.rename_shown(editor, cx);
         self.announce_label(label.as_ref(), cx);
+        let explain = self.explain_toggle(cx);
+        let [preview, help] = self.render_regex_help(editor, cx);
         let toggles =
             (self.field_toggles().into_iter().enumerate()).map(|(ix, (op, icon, name, on))| {
                 div()
@@ -1128,12 +1137,17 @@ impl FindBar {
             .gap_1()
             .py_1()
             .child(chevron)
-            .child(field_slot().child(field(
-                "find-field",
-                &self.input,
-                toggles.map(IntoElement::into_any_element).collect(),
-                cx,
-            )))
+            .child(
+                field_slot().child(field(
+                    "find-field",
+                    &self.input,
+                    toggles
+                        .map(IntoElement::into_any_element)
+                        .chain(explain)
+                        .collect(),
+                    cx,
+                )),
+            )
             .children(label)
             .child(
                 div()
@@ -1232,7 +1246,9 @@ impl FindBar {
             .text_size(px(12.))
             .debug_selector(|| "pane-find-bar".into())
             .child(find_row)
-            .children(replace_row);
+            .children(replace_row)
+            .children(preview)
+            .children(help);
         Some(SearchLandmark(bar))
     }
 }
@@ -1388,15 +1404,44 @@ fn current_match(
     deadline: &mut Deadline,
 ) -> Result<Option<Edit>, Interrupted> {
     let text = editor.model().text();
+    let selection = editor.model().primary_selection().range;
+    let vim = editor.vim_mode().is_some();
+    let Some(range) = current_range(text, selection, vim, pattern, scope, deadline)? else {
+        return Ok(None);
+    };
+    let replacement = pattern.replacement_at(text, range.clone(), with);
+    // Its own search has its own deadline, which can't pass before this one.
+    if deadline.expired() {
+        return Err(Interrupted);
+    }
+    Ok(replacement.map(|replacement| {
+        let matched = text.slice_to_string(range.clone());
+        let replacement = as_replaced(&matched, replacement, preserve_case);
+        (range, replacement)
+    }))
+}
+
+/// Where [`current_match`] looks for the current match in `text`: the
+/// primary `selection`, or with `vim` on the match starting at the caret;
+/// none outside `scope`. Whether the selection is a match is still to be
+/// checked. It needs no view, so the find bar's preview runs it in the
+/// background.
+fn current_range(
+    text: &Text,
+    selection: Range<usize>,
+    vim: bool,
+    pattern: &Pattern,
+    scope: Option<&[Range<usize>]>,
+    deadline: &mut Deadline,
+) -> Result<Option<Range<usize>>, Interrupted> {
     let inside = |range: &Range<usize>| {
         scope.is_none_or(|scope| EditorView::in_find_scope(text, scope, range))
     };
-    let selection = editor.model().primary_selection().range;
     if !inside(&selection) {
         return Ok(None);
     }
-    let range = match editor.vim_mode() {
-        Some(_) if selection.is_empty() => {
+    let range = match vim {
+        true if selection.is_empty() => {
             // Only a match starting at the caret is wanted, so the search
             // stops past it: rejecting candidates later on the row (not
             // whole words, say) could take the rest of a long row.
@@ -1410,19 +1455,17 @@ fn current_match(
         _ => selection,
     };
     // With vim on it's the match at the caret, which may run out of the scope.
-    if !inside(&range) {
-        return Ok(None);
-    }
-    let replacement = pattern.replacement_at(text, range.clone(), with);
-    // Its own search has its own deadline, which can't pass before this one.
-    if deadline.expired() {
-        return Err(Interrupted);
-    }
-    let replacement = replacement.map(|replacement| match preserve_case {
-        true => preserve_case::apply(&text.slice_to_string(range.clone()), &replacement),
+    Ok(inside(&range).then_some(range))
+}
+
+/// `replacement`, the expansion for the match `matched`, as it goes in: in
+/// the match's case with `preserve_case`, its line breaks made `\n`.
+fn as_replaced(matched: &str, replacement: String, preserve_case: bool) -> String {
+    let replacement = match preserve_case {
+        true => preserve_case::apply(matched, &replacement),
         false => replacement,
-    });
-    Ok(replacement.map(|replacement| (range, normalize_newlines(replacement))))
+    };
+    normalize_newlines(replacement)
 }
 
 /// `text` with its line breaks made `\n`, as [`fe_buffer::Buffer::edit`]
@@ -1684,6 +1727,9 @@ fn on_input_command(
         cx,
     );
 }
+
+#[path = "find_regex_help.rs"]
+pub(crate) mod regex_help;
 
 #[cfg(test)]
 #[path = "find_replace_tests.rs"]

@@ -159,6 +159,98 @@ vim-pattern-repeated-alternatives = pattern too large: a repeat of alternatives 
 vim-pattern-multi-after-varying-atom = pattern not supported: a multi after an atom that ends differently each time
 vim-pattern-nested-too-deeply = pattern too large: groups nested too deeply
 
+## A find bar's regex explained part by part (`search::explain`): each
+## message is one part's plain sentence. `{ $text }`, `{ $char }` and
+## `{ $class }` are from the pattern, as typed.
+
+vim-regex-text = the text `{ $text }`
+vim-regex-any = any character but a line break
+vim-regex-nothing = nothing (an empty match)
+vim-regex-digit = a digit
+vim-regex-not-digit = a character that isn't a digit
+vim-regex-space = a whitespace character
+vim-regex-not-space = a character that isn't whitespace
+vim-regex-word = a word character (a letter, digit or _)
+vim-regex-not-word = a character that isn't a word character
+# `{ $class }` is a Unicode class or property's name, such as `Greek` or
+# `L`.
+vim-regex-unicode = a character in Unicode's { $class }
+vim-regex-not-unicode = a character not in Unicode's { $class }
+# `{ $class }` is a POSIX class's name, such as `alpha`.
+vim-regex-ascii = an ASCII { $class } character
+vim-regex-not-ascii = a character that isn't an ASCII { $class } character
+# `[…]`: `{ $items }` is what's listed inside it, such as "`a` to `z`, a
+# digit".
+vim-regex-set = one character of: { $items }
+vim-regex-not-set = one character not of: { $items }
+vim-regex-char = `{ $char }`
+vim-regex-char-range = { $from } to { $to }
+# `&&`, `--` and `~~` between two sets inside `[…]`.
+vim-regex-set-and = both { $left } and { $right }
+vim-regex-set-minus = { $left } but not { $right }
+vim-regex-set-either = { $left } or { $right } but not both
+vim-regex-start-line = the start of the line
+vim-regex-end-line = the end of the line
+vim-regex-start-text = the start of the text
+vim-regex-end-text = the end of the text
+vim-regex-word-boundary = a word boundary
+vim-regex-not-word-boundary = not a word boundary
+vim-regex-word-start = the start of a word
+vim-regex-word-end = the end of a word
+vim-regex-word-start-half = not after a word character
+vim-regex-word-end-half = not before a word character
+# `a|b`: the header over the alternatives, and the `|` between two.
+vim-regex-either = one of these alternatives:
+vim-regex-or = or
+# A capturing group's header, over what it matches.
+vim-regex-group = group { $number }:
+vim-regex-group-named = group { $number }, { $name }:
+vim-regex-group-plain = a group, not captured:
+# `(?i:…)`: `{ $flags }` is a list of vim-regex-flag-* messages.
+vim-regex-group-flags = a group, not captured, { $flags }:
+# `(?i)`, which sets its flags for the rest of the group or pattern.
+vim-regex-flags = from here on, { $flags }
+vim-regex-flag-i = ignoring case
+vim-regex-flag-not-i = matching case
+vim-regex-flag-m = with ^ and $ at each line's start and end
+vim-regex-flag-not-m = with ^ and $ at the text's start and end
+vim-regex-flag-s = with . matching line breaks too
+vim-regex-flag-not-s = with . not matching line breaks
+vim-regex-flag-swap-greed = with greedy and lazy repeats swapped
+vim-regex-flag-not-swap-greed = with greedy and lazy repeats as written
+vim-regex-flag-unicode = Unicode-aware
+vim-regex-flag-not-unicode = not Unicode-aware
+vim-regex-flag-crlf = with \r\n line ends
+vim-regex-flag-not-crlf = with \n line ends
+vim-regex-flag-x = ignoring spaces and # comments in the pattern
+vim-regex-flag-not-x = with spaces in the pattern matched
+# A repeat: `{ $what }` is the part repeated, `{ $times }` one of the
+# vim-regex-times-* messages.
+vim-regex-repeated = { $what }, { $times }
+vim-regex-repeated-lazy = { $what }, { $times }, as few as possible
+# The header over a repeated group or sequence.
+vim-regex-repeated-header = { $times }:
+vim-regex-repeated-header-lazy = { $times }, as few as possible:
+vim-regex-times-optional = optional
+vim-regex-times-zero-or-more = zero or more times
+vim-regex-times-one-or-more = one or more times
+vim-regex-times-exactly =
+    { $n ->
+        [one] exactly once
+       *[other] exactly { $n } times
+    }
+vim-regex-times-at-least =
+    { $n ->
+        [one] once or more
+       *[other] { $n } or more times
+    }
+vim-regex-times-between = between { $min } and { $max } times
+# The rules the find bar matches by, said once after the parts.
+vim-regex-rule-rows = Matched one line at a time, so \n never matches.
+vim-regex-rule-ignore-case = Case is ignored.
+vim-regex-rule-match-case = Case must match.
+vim-regex-rule-whole-word = Only whole words match.
+
 ## A vimrc's issues (`VimrcIssue`).
 
 vim-vimrc-select-mode = Select mode isn't in Tenmoku

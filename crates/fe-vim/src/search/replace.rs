@@ -160,27 +160,47 @@ impl Replacement {
 
     /// The text for the match `matches` has just found in `hay`.
     fn expand(&self, pattern: &Pattern, matches: &RowMatches<'_>, hay: &str) -> String {
+        self.expand_groups(pattern, |number| matches.group(number).map(|at| &hay[at]))
+    }
+
+    /// The text for a match whose groups `group` gives by number (0 the
+    /// whole match), `None` for one that took no part or the pattern lacks:
+    /// for a match already found, such as one the find bar previews, without
+    /// searching again.
+    pub fn expand_groups<'a>(
+        &self,
+        pattern: &Pattern,
+        group: impl Fn(usize) -> Option<&'a str>,
+    ) -> String {
         let mut out = String::new();
         for part in &self.parts {
-            let group = match part {
+            let text = match part {
                 Part::Literal(text) => {
                     out.push_str(text);
                     continue;
                 }
-                Part::Group(number) => matches.group(*number),
+                Part::Group(number) => group(*number),
                 Part::Named(name) => match &pattern.engine {
                     Engine::Regex { regex, .. } => regex
                         .capture_names()
                         .position(|candidate| candidate == Some(name.as_str()))
-                        .and_then(|number| matches.group(number)),
+                        .and_then(&group),
                     Engine::Backtrack(_) => None,
                 },
             };
-            if let Some(group) = group {
-                out.push_str(&hay[group]);
-            }
+            out.push_str(text.unwrap_or_default());
         }
         out
+    }
+
+    /// The groups it refers to, in order, as [`super::explain::missing_groups`]
+    /// checks them against a pattern.
+    pub(super) fn references(&self) -> impl Iterator<Item = super::explain::Reference> + '_ {
+        self.parts.iter().filter_map(|part| match part {
+            Part::Literal(_) => None,
+            Part::Group(number) => Some(super::explain::Reference::Number(*number)),
+            Part::Named(name) => Some(super::explain::Reference::Name(name.clone())),
+        })
     }
 }
 
@@ -194,19 +214,35 @@ impl Pattern {
     }
 
     /// The expansion of `with` if `range` is exactly a match this pattern
-    /// finds ([`super::matches_in`] on its row, whole-word filter included),
-    /// else `None`.
+    /// finds ([`Pattern::exactly_at`]), else `None`.
     pub fn replacement_at(
         &self,
         text: &Text,
         range: Range<usize>,
         with: &Replacement,
     ) -> Option<String> {
+        self.exactly_at(text, range, &Deadline::new(), |matches, _, hay| {
+            with.expand(self, matches, hay)
+        })
+    }
+
+    /// `found` of the row's matches, with their groups, stopped at the one
+    /// exactly at `range`, if it's one this pattern finds: one of
+    /// [`super::matches_in`]'s on its row, the Whole Word filter included,
+    /// so a match a search steps over or rejects isn't. `found` is given
+    /// the row's start and text too. `None` if it isn't one, or `deadline`
+    /// passed first.
+    pub(super) fn exactly_at<R>(
+        &self,
+        text: &Text,
+        range: Range<usize>,
+        deadline: &Deadline,
+        found: impl FnOnce(&RowMatches<'_>, usize, &str) -> R,
+    ) -> Option<R> {
         if range.start > range.end || range.end > text.len() {
             return None;
         }
         let row = text.offset_to_point(range.start).row;
-        let deadline = Deadline::new();
         let mut buf = String::new();
         let (start, hay) = row_text(text, row, &mut buf);
         if range.end > start + hay.len() {
@@ -215,13 +251,13 @@ impl Pattern {
         // No match past `range.start` is wanted, so none past it is looked
         // for: rejecting candidates there (not whole words, say) could
         // take the rest of a long row.
-        let mut matches = self.grouped(hay, &deadline).up_to(range.start - start);
-        while let Some(found) = matches.next() {
-            if start + found.start > range.start {
+        let mut matches = self.grouped(hay, deadline).up_to(range.start - start);
+        while let Some(at) = matches.next() {
+            if start + at.start > range.start {
                 break;
             }
-            if start + found.start == range.start && start + found.end == range.end {
-                return Some(with.expand(self, &matches, hay));
+            if start + at.start == range.start && start + at.end == range.end {
+                return Some(found(&matches, start, hay));
             }
         }
         None
