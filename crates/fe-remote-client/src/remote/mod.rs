@@ -3,7 +3,8 @@
 //! `HostSet` is `RemoteHost(conn)`), on channels 1, 2 and 3, its `PtyHost`
 //! over `Open{Pty}` channels, so a remote window's terminals and tasks run
 //! on the host, and its `ProcessHost` over `Open{Process}` channels and
-//! channel 5, so its runs, tests, formatters and kernels do too.
+//! channel 5, so its runs, tests, formatters and kernels do too. It is
+//! fe-collab's `RoomHost` too, on channel 6: pairing sessions on the host.
 //!
 //! Each call blocks, as the traits' do, so callers run it off the UI
 //! thread (D § 11: nothing on it awaits the network). A call is one
@@ -11,15 +12,17 @@
 //! ([`Conn::reconnected`]) and runs once more on it; a write fails with
 //! [`LinkError::Lost`], as its outcome isn't known (D § 7). A watch
 //! watches again on each next connection, and a search or file list that
-//! has delivered nothing yet runs again once. Dropping a watch's
-//! subscription or a search's stream cancels its request. A program, like
-//! a shell, isn't started again on a lost link, and belongs to the session
-//! that started it.
+//! has delivered nothing yet runs again once. A pairing session joins
+//! again on each next connection. Dropping a watch's or a pairing
+//! session's subscription, or a search's stream, cancels its request. A
+//! program, like a shell, isn't started again on a lost link, and belongs
+//! to the session that started it.
 //!
 //! [`Forwards`] are the window's forwarded ports over the same [`Conn`]
 //! (D § 8): a loopback listener each, relayed over `Open{Tcp}` channels.
 //! An [`OpenRequest`] is the host's, to open files here (D § 6).
 
+mod collab;
 mod conn;
 mod forward;
 mod fs;

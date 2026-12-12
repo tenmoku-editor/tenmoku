@@ -27,6 +27,10 @@ doc = false
 # (T1427), which src/lib.rs includes by #[path].
 base64.workspace = true
 ring.workspace = true
+# Pairing sessions: the `RoomHost` that `RemoteHost` implements, and the
+# text its documents are in.
+fe-collab.workspace = true
+fe-text.workspace = true
 fe-git.workspace = true
 # The traits `RemoteHost` implements, and their types.
 fe-host.workspace = true

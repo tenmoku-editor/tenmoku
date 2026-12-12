@@ -19,7 +19,8 @@
 //!
 //! Once connected, a [`RemoteHost`] is a remote window's fe-host
 //! `FsHost`, `WatchHost`, `SearchHost`, `PtyHost` and `ProcessHost`
-//! (D § 5), over a [`Conn`]: the
+//! (D § 5), and fe-collab's `RoomHost` for pairing sessions, over a
+//! [`Conn`]: the
 //! connection now, which whoever reconnects the window replaces. A read
 //! whose link drops runs once more on the next connection, and a write
 //! fails with [`LinkError::Lost`] (D § 7). A reconnect waits out a

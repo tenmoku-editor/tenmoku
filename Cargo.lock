@@ -2808,6 +2808,7 @@ name = "fe-remote-client"
 version = "0.4.0-preview.6"
 dependencies = [
  "base64 0.22.1",
+ "fe-collab",
  "fe-git",
  "fe-host",
  "fe-net",
@@ -2815,6 +2816,7 @@ dependencies = [
  "fe-remote-client",
  "fe-remote-proto",
  "fe-terminal",
+ "fe-text",
  "flate2",
  "futures",
  "kiln-command",

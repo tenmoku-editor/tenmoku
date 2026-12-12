@@ -155,8 +155,16 @@ pub enum RoomEvent {
         path: PathBuf,
         reason: DropReason,
     },
-    /// This participant is out of the room; nothing follows.
+    /// This participant is out of the room; nothing follows, but for
+    /// [`RoomEvent::Rejoined`] after [`EndReason::Lost`].
     Ended(EndReason),
+    /// A remote participant whose link was lost is back in the room, as
+    /// `me`, a new id: `peers` are the others. No document is open for it
+    /// until it opens one again.
+    Rejoined {
+        me: PeerId,
+        peers: Vec<Peer>,
+    },
 }
 
 /// Why a room stopped sharing a document with a participant.
@@ -182,4 +190,7 @@ pub enum EndReason {
     FellBehind,
     /// The room's host closed it.
     Closed,
+    /// The link to the room's host was lost. Ops fail until
+    /// [`RoomEvent::Rejoined`].
+    Lost,
 }

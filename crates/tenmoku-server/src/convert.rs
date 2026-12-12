@@ -361,7 +361,14 @@ pub(crate) fn collab_event(event: &fe_collab::RoomEvent, me: u64) -> wire::Colla
         },
         E::Ended(reason) => W::Ended(match reason {
             fe_collab::EndReason::FellBehind => wire::EndReason::FellBehind,
-            fe_collab::EndReason::Closed => wire::EndReason::Closed,
+            // `Lost` is a client's own: this side's rooms never send it.
+            fe_collab::EndReason::Closed | fe_collab::EndReason::Lost => wire::EndReason::Closed,
         }),
+        // A client's own too: on the wire it is a join like any other.
+        E::Rejoined { me, peers } => W::Joined {
+            me: *me,
+            peers: peers.iter().map(peer).collect(),
+            more: 0,
+        },
     }
 }

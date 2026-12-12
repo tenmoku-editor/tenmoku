@@ -68,12 +68,17 @@ fn reply(mut stream: Stream, mut take: impl FnMut(FsData) -> io::Result<()>) -> 
     }
 }
 
-/// Sends the `bytes` an upload's request announced. A send the mux
+/// Sends the `bytes` an upload's request announced, each chunk as the
+/// body `body` makes of it. A send the mux
 /// refuses for anything but the link means the host has ended the reply
 /// already: its end says why.
-fn upload(stream: &Stream, bytes: &[u8]) -> Result<(), Failed> {
+pub(super) fn upload<T: serde::Serialize>(
+    stream: &Stream,
+    bytes: &[u8],
+    body: impl Fn(Vec<u8>) -> T,
+) -> Result<(), Failed> {
     for chunk in bytes.chunks(CHUNK) {
-        match stream.send(&FsData::Bytes(chunk.to_vec())) {
+        match stream.send(&body(chunk.to_vec())) {
             Ok(()) => {}
             Err(MuxError::LinkLost(_)) => return Err(Failed::Lost),
             Err(_) => break,
@@ -100,7 +105,7 @@ impl RemoteHost {
         self.conn.run(retry, |mux| {
             let stream = request(mux, chan::FS, op)?;
             if let Some(bytes) = upload_bytes {
-                upload(&stream, bytes)?;
+                upload(&stream, bytes, FsData::Bytes)?;
             }
             let mut state = start();
             reply(stream, |data| take(&mut state, data))?;
