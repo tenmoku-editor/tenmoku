@@ -41,3 +41,14 @@ kiln-ui-tab-close = Close { $label }
 kiln-ui-activity-bar = Activity bar
 # The status bar along the window's bottom edge.
 kiln-ui-status-bar = Status bar
+
+## A data table (DataTable), as a screen reader names its parts.
+
+# A column header's name, with how the column sorts.
+kiln-ui-data-table-sorted-ascending = { $name }, sorted ascending
+kiln-ui-data-table-sorted-descending = { $name }, sorted descending
+kiln-ui-data-table-unsorted = { $name }, not sorted
+# A row's name: its label, such as a CSV file's line, or its number.
+kiln-ui-data-table-row = Row { $row }
+# A cell's name: its column's name, its text and its row's label.
+kiln-ui-data-table-cell = { $header }: { $text }, row { $row }

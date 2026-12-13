@@ -10,7 +10,8 @@
 //! them with [`nav_key`] (by [`NavKey`], [`page_rows`] to a screen) or, in a
 //! menu that wraps around, [`step_wrapping`]. A popup menu's highlight,
 //! keys, hover and dismissal are a [`PopupMenu`]'s, drawn as a
-//! [`MenuPanel`]. A [`Scrubber`] is a strip of marks with a handle
+//! [`MenuPanel`]. A [`DataTable`] is a [`TableModel`]'s rows and columns
+//! as a virtualised, keyboard- and screen-reader-ready grid. A [`Scrubber`] is a strip of marks with a handle
 //! dragged between them. Anything that moves does it with a [`Tween`]. Text
 //! goes to the system clipboard through [`clipboard::write_text`], which
 //! records it in the app's clipboard history.
@@ -27,6 +28,7 @@ mod badge;
 mod breadcrumbs;
 pub mod clipboard;
 mod controls;
+mod data_table;
 mod empty_state;
 mod file_icons;
 mod file_icons_coloured;
@@ -70,6 +72,9 @@ pub use badge::{BADGE_OVERHANG, BADGE_RING, Badge, BadgeTone};
 pub use breadcrumbs::{Breadcrumbs, Crumb, CrumbKind, TOOLBAR_HEIGHT};
 pub use controls::{Button, ButtonSize, ButtonVariant, Checkbox, Switch};
 pub use controls::{ButtonLook, DISABLED_OPACITY, TOGGLE_ON_ALPHA, focus_ring};
+pub use data_table::{
+    CellStyle, DataTable, DataTableEvent, SortState, TableCell, TableLook, TableModel,
+};
 pub use empty_state::EmptyState;
 pub use file_icons::{
     BuildFiles, FolderContext, Icon, IconRef, IconSet, LucideIcons, file_icon, file_icon_path,

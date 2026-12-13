@@ -10,32 +10,29 @@
 //!   source closes. It has no path and isn't kept in saved layouts.
 //! - **Reading.** The records are read with [`csv_records::records`] on
 //!   the background executor, at once, and again once the source's edits
-//!   have been quiet for [`DELAY`]. A leading column gives each record's
-//!   line in the file; then a column a field, as wide as its widest cell up
-//!   to [`MAX_WIDTH`] display columns, a wider cell ending in an ellipsis
-//!   with its full text as its tooltip. Columns take the editor's rainbow
-//!   column colours ([`RAINBOW`]). The rows are a `uniform_list`. Over
-//!   [`MAX_RECORDS`] records, the first [`MAX_RECORDS`] show, with a note.
+//!   have been quiet for [`DELAY`], or at once when the source turns from
+//!   csv to tsv or back. Over [`MAX_RECORDS`] records, the first
+//!   [`MAX_RECORDS`] show, with a note.
+//! - **The grid** is a [`DataTable`] of [`CsvRows`]: a leading column
+//!   gives each record's line in the file; then a column a field, as wide
+//!   as its widest cell (measured with [`csv_records::display_width`]), a
+//!   wider cell ending in an ellipsis with its full text as its tooltip.
+//!   Columns take the editor's rainbow column colours ([`RAINBOW`]). Its
+//!   keys and its names to assistive technology are the table's.
 //! - **Header.** The first record names the columns, pinned over the grid,
 //!   unless First Row Is Header is unchecked: then they're 1, 2, 3.
 //! - **Sorting.** A click on a column's header sorts by it ascending, then
-//!   descending, then not ([`Order`]): stably, numerically when every
-//!   non-empty cell is a number, else case-insensitively in natural order
-//!   ([`natural`]), empty cells last either way.
+//!   descending, then not: stably, numerically ([`Number`], exactly) when
+//!   every non-empty cell is a number, else case-insensitively in natural
+//!   order ([`natural`]), empty cells last either way.
 //! - **Filtering.** The toolbar's field keeps the rows with a cell holding
 //!   its text, ignoring case; the toolbar counts them. Sorting and the
-//!   filter outlast the source's edits.
+//!   filter outlast the source's edits. secondary-f focuses it.
 //! - **Back to the text.** A double click on a cell, or Enter on the
 //!   focused one, selects its field in the source editor, scrolled to and
-//!   focused.
-//! - **Keys.** The arrows move the focused cell, Home and End to its row's
-//!   ends, Page Up and Down a page; secondary-f focuses the filter and
-//!   secondary-c copies the focused cell's text.
-//! - **Assistive technology.** The grid is a table of rows of cells, each
-//!   named `<header>: <text>, row <line>`; a column header's name says how
-//!   it sorts.
+//!   focused: where the field is now, if the text has changed since the
+//!   table was read.
 //!
-//! [`MAX_WIDTH`]: crate::csv_table::MAX_WIDTH
 //! [`MAX_RECORDS`]: crate::csv_table::MAX_RECORDS
 
 use std::{
@@ -46,26 +43,25 @@ use std::{
     time::Duration,
 };
 
-use fe_buffer::Version;
+use fe_buffer::{Bias, Version};
 use fe_gpui::{ActivePalette, EditorTheme, EditorView};
 use fe_syntax::Highlight;
-use fe_ui::{Checkbox, NavKey, Role, States, TextField, TextFieldEvent, nav_key, page_rows};
+use fe_ui::{
+    Checkbox, DataTable, DataTableEvent, SortState, TableCell, TableLook, TableModel, TextField,
+    TextFieldEvent,
+};
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ListHorizontalSizingBehavior, ParentElement as _, Pixels, Point, Render, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
-    uniform_list,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString, Styled as _, Subscription,
+    Task, WeakEntity, Window, div, px,
 };
 use kiln::Cx;
 use kiln_l10n::{text, tr, verbatim};
 use kiln_shell::{PaneItem, PaneView as _};
-use unicode_width::UnicodeWidthChar as _;
 
 use crate::{
     Direction, Pane, Workbench, csv_records,
-    csv_table::{Kind, MAX_RECORDS, MAX_WIDTH},
+    csv_table::{Kind, MAX_RECORDS},
     pane::file_name,
     pane_group::Destination,
     test_commands::on_workbench,
@@ -128,8 +124,6 @@ pub(crate) struct Sheet {
     total: usize,
     /// The most fields a record has.
     columns: usize,
-    /// Each column's width in display columns, at most [`MAX_WIDTH`].
-    widths: Vec<usize>,
 }
 
 /// One record, read.
@@ -152,7 +146,6 @@ impl Sheet {
         let found = csv_records::records(text, separator);
         let total = found.len();
         let mut columns = 0;
-        let mut widths: Vec<usize> = Vec::new();
         let records = (found.into_iter().take(MAX_RECORDS + 1))
             .map(|record| {
                 let cells: Vec<SharedString> = (record.fields.iter())
@@ -163,12 +156,8 @@ impl Sheet {
                     })
                     .collect();
                 columns = columns.max(cells.len());
-                if widths.len() < cells.len() {
-                    widths.resize(cells.len(), 0);
-                }
                 let mut haystack = String::new();
-                for (column, cell) in cells.iter().enumerate() {
-                    widths[column] = widths[column].max(width(cell).min(MAX_WIDTH));
+                for cell in &cells {
                     haystack.push('\0');
                     haystack.push_str(&cell.to_lowercase());
                 }
@@ -184,16 +173,81 @@ impl Sheet {
             records,
             total,
             columns,
-            widths,
         }
+    }
+
+    /// Column `column`'s name: the header's cell (with `header`), or its
+    /// number.
+    fn column_name(&self, header: bool, column: usize) -> SharedString {
+        let named = header
+            .then(|| self.records.first()?.cells.get(column).cloned())
+            .flatten()
+            .filter(|name| !name.is_empty());
+        named.unwrap_or_else(|| (column + 1).to_string().into())
     }
 }
 
-/// How a column sorts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Order {
-    Ascending,
-    Descending,
+/// A text the sheet was read from: the source buffer's version and the
+/// separator it was split on.
+type Read = (Version, u8);
+
+/// The grid's rows: the records shown, as the view's [`DataTable`] draws
+/// them.
+pub(crate) struct CsvRows {
+    sheet: Arc<Sheet>,
+    /// The records shown, by index in the sheet, in order.
+    rows: Arc<[usize]>,
+    /// Whether the first record names the columns.
+    header: bool,
+    /// The first [`RAINBOW_COLUMNS`] columns' colours.
+    colors: Arc<[Hsla]>,
+    /// The table's name: the tab's title.
+    title: SharedString,
+}
+
+impl TableModel for CsvRows {
+    fn column_count(&self) -> usize {
+        self.sheet.columns
+    }
+
+    fn header(&self, column: usize) -> SharedString {
+        self.sheet.column_name(self.header, column)
+    }
+
+    fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn cell(&self, row: usize, column: usize) -> TableCell {
+        let text = (self.rows.get(row))
+            .and_then(|&record| self.sheet.records.get(record)?.cells.get(column).cloned())
+            .unwrap_or_default();
+        TableCell::new(text)
+    }
+
+    /// Its rainbow colour, or the text's from column 16 on.
+    fn column_color(&self, column: usize, _: &App) -> Option<Hsla> {
+        self.colors.get(column).copied()
+    }
+
+    /// The record's line in the file.
+    fn row_label(&self, row: usize) -> Option<SharedString> {
+        let record = self.sheet.records.get(*self.rows.get(row)?)?;
+        Some(record.line.to_string().into())
+    }
+
+    fn row_labels_heading(&self) -> Option<SharedString> {
+        Some(tr!("workbench-csv-table-line"))
+    }
+
+    /// Wide characters take two columns, a composed emoji two in all.
+    fn text_width(&self, text: &str) -> usize {
+        csv_records::display_width(text)
+    }
+
+    fn accessible_name(&self, _: &App) -> SharedString {
+        self.title.clone()
+    }
 }
 
 /// The table view of a csv or tsv editor, as a pane item. See the module's
@@ -212,24 +266,19 @@ pub(crate) struct CsvTableView {
     /// ([`themed`]): what the grid is drawn in.
     theme: EditorTheme,
     sheet: Arc<Sheet>,
-    /// The source buffer's version being read, or shown once read.
-    version: Option<Version>,
-    /// The source buffer's version the sheet is of.
-    shown: Option<Version>,
+    /// The text being read, or shown once read.
+    version: Option<Read>,
+    /// The text the sheet is of.
+    shown: Option<Read>,
     /// The wait for edits to settle and the read after it.
     read: Task<()>,
     /// Whether the first record names the columns.
     header: bool,
-    sort: Option<(usize, Order)>,
+    sort: Option<(usize, SortState)>,
     /// The records shown, by index in the sheet, in order.
-    rows: Vec<usize>,
-    /// The focused cell: its record, by index in the sheet, and column.
-    cell: Option<(usize, usize)>,
+    rows: Arc<[usize]>,
+    table: Entity<DataTable<CsvRows>>,
     filter: Entity<TextField>,
-    focus: FocusHandle,
-    scroll: UniformListScrollHandle,
-    /// The grid font's advance, as of the last frame.
-    advance: Pixels,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -240,8 +289,8 @@ struct Start {
     separator: u8,
     theme: EditorTheme,
     sheet: Arc<Sheet>,
-    /// The source buffer's version `sheet` is of; `None` to read it.
-    shown: Option<Version>,
+    /// The text `sheet` is of; `None` to read it.
+    shown: Option<Read>,
     header: bool,
 }
 
@@ -266,15 +315,29 @@ impl CsvTableView {
                 .placeholder(text!("workbench-csv-table-filter"))
                 .name(tr!("workbench-csv-table-filter"))
         });
+        let shown_theme = themed(&theme, cx);
+        let model = CsvRows {
+            sheet: sheet.clone(),
+            rows: Arc::from([]),
+            header,
+            colors: rainbow(&shown_theme),
+            title: SharedString::default(),
+        };
+        let table = cx.new(|cx| {
+            let mut table = DataTable::new(verbatim!("csv-table"), model, cx);
+            table.set_look(look(&shown_theme), cx);
+            table
+        });
         let mut subscriptions = vec![
             cx.subscribe_in(&filter, window, |this, _, event, window, cx| match event {
-                TextFieldEvent::Changed => this.refresh(cx),
-                TextFieldEvent::Submitted => window.focus(&this.focus, cx),
+                TextFieldEvent::Changed => this.refresh(false, cx),
+                TextFieldEvent::Submitted => window.focus(&this.table.focus_handle(cx), cx),
                 TextFieldEvent::Focused | TextFieldEvent::Blurred => {}
             }),
+            cx.subscribe_in(&table, window, Self::table_event),
             cx.observe_global::<ActivePalette>(|this, cx| {
                 this.theme = themed(&this.source_theme, cx);
-                cx.notify();
+                this.restyle(cx);
             }),
         ];
         let open = source.upgrade();
@@ -286,7 +349,7 @@ impl CsvTableView {
             workbench: workbench.downgrade(),
             path,
             separator,
-            theme: themed(&theme, cx),
+            theme: shown_theme,
             source_theme: theme,
             sheet,
             version: shown,
@@ -294,15 +357,12 @@ impl CsvTableView {
             read: Task::ready(()),
             header,
             sort: None,
-            rows: Vec::new(),
-            cell: None,
+            rows: Arc::from([]),
+            table,
             filter,
-            focus: cx.focus_handle(),
-            scroll: UniformListScrollHandle::new(),
-            advance: px(8.),
             _subscriptions: subscriptions,
         };
-        this.refresh(cx);
+        this.refresh(true, cx);
         if let Some(open) = open {
             this.source_changed(open, cx);
         }
@@ -311,7 +371,7 @@ impl CsvTableView {
 
     /// Follows the source's file, theme and kind, and reads its records
     /// again [`DELAY`] after its buffer last changed, at once the first
-    /// time.
+    /// time or when its separator changed.
     fn source_changed(&mut self, source: Entity<EditorView>, cx: &mut Context<Self>) {
         let editor = source.read(cx);
         let path = editor.model().path().map(Path::to_owned);
@@ -327,33 +387,35 @@ impl CsvTableView {
         if let Some(theme) = theme {
             self.theme = themed(&theme, cx);
             self.source_theme = theme;
-            cx.notify();
+            self.restyle(cx);
         }
         if path != self.path {
             self.path = path;
-            cx.notify();
+            self.refresh(false, cx);
         }
-        if self.version == Some(version) {
+        let read = (version, self.separator);
+        if self.version == Some(read) {
             return;
         }
+        // Waits for edits to settle; a new separator alone is read at once.
         let delay = match self.version {
-            Some(_) => DELAY,
-            None => Duration::ZERO,
+            Some((was, _)) if was != version => DELAY,
+            _ => Duration::ZERO,
         };
-        self.version = Some(version);
+        self.version = Some(read);
         let separator = self.separator;
         self.read = cx.spawn(async move |this, cx| {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
-            let read =
+            let sheet =
                 cx.background_spawn(async move { Sheet::read(&text.to_string(), separator) });
-            let sheet = Arc::new(read.await);
+            let sheet = Arc::new(sheet.await);
             this.update(cx, |this, cx| {
-                if this.version == Some(version) {
-                    this.shown = Some(version);
+                if this.version == Some(read) {
+                    this.shown = Some(read);
                     this.sheet = sheet;
-                    this.refresh(cx);
+                    this.refresh(true, cx);
                 }
             })
             .ok();
@@ -367,8 +429,10 @@ impl CsvTableView {
         start..self.sheet.records.len().min(start + MAX_RECORDS)
     }
 
-    /// Works out the rows shown, filtered and sorted, from the sheet.
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    /// Works out the rows shown, filtered and sorted, from the sheet, and
+    /// gives them to the grid: its widths measured afresh if `remeasure`
+    /// (for a new sheet or header). The focused cell stays on its record.
+    fn refresh(&mut self, remeasure: bool, cx: &mut Context<Self>) {
         let needle = self.filter.read(cx).value().to_lowercase();
         let records = &self.sheet.records;
         let mut rows: Vec<usize> = (self.body())
@@ -379,10 +443,11 @@ impl CsvTableView {
                 (records[ix].cells.get(column)).map_or("", |cell| cell.as_ref())
             };
             // Each record's number, if every cell of the column is one.
-            let numbers: Option<Vec<f64>> =
-                (self.body()).all(|ix| number(cell(ix)).is_some()).then(|| {
+            let numbers: Option<Vec<Option<Number>>> = (self.body())
+                .all(|ix| Number::cell(cell(ix)).is_some())
+                .then(|| {
                     (0..records.len())
-                        .map(|ix| number(cell(ix)).flatten().unwrap_or(0.))
+                        .map(|ix| Number::cell(cell(ix)).flatten())
                         .collect()
                 });
             rows.sort_by(|&a, &b| {
@@ -392,120 +457,98 @@ impl CsvTableView {
                     return empty;
                 }
                 let ordering = match &numbers {
-                    Some(numbers) => numbers[a].total_cmp(&numbers[b]),
+                    Some(numbers) => numbers[a].cmp(&numbers[b]),
                     None => natural(x, y),
                 };
                 match order {
-                    Order::Ascending => ordering,
-                    Order::Descending => ordering.reverse(),
+                    SortState::Ascending => ordering,
+                    SortState::Descending => ordering.reverse(),
                 }
             });
         }
-        self.rows = rows;
-        if let Some((record, _)) = self.cell
-            && !self.rows.contains(&record)
-        {
-            self.cell = None;
-        }
+        self.rows = rows.into();
+        let model = self.model(cx);
+        self.table.update(cx, |table, cx| {
+            let was = table.model().rows.clone();
+            let focused = (table.focused_cell()).and_then(|(row, column)| {
+                let record = was.get(row)?;
+                let row = model.rows.iter().position(|ix| ix == record)?;
+                Some((row, column))
+            });
+            if remeasure {
+                table.set_model(model, cx);
+            } else {
+                *table.model_mut() = model;
+                table.model_changed(cx);
+            }
+            table.set_focused_cell(focused, cx);
+        });
         cx.notify();
+    }
+
+    /// The grid's rows, as of the view's sheet, rows and theme.
+    fn model(&self, cx: &App) -> CsvRows {
+        CsvRows {
+            sheet: self.sheet.clone(),
+            rows: self.rows.clone(),
+            header: self.header,
+            colors: rainbow(&self.theme),
+            title: self.tab_title(cx),
+        }
+    }
+
+    /// Draws the grid in the theme's font and colours.
+    fn restyle(&mut self, cx: &mut Context<Self>) {
+        let look = look(&self.theme);
+        let colors = rainbow(&self.theme);
+        self.table.update(cx, |table, cx| {
+            table.set_look(look, cx);
+            table.model_mut().colors = colors;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn table_event(
+        &mut self,
+        _: &Entity<DataTable<CsvRows>>,
+        event: &DataTableEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match *event {
+            DataTableEvent::HeaderClicked(column) => self.cycle_sort(column, cx),
+            DataTableEvent::CellActivated { row, column } => {
+                if let Some(&record) = self.rows.get(row) {
+                    self.go_to_text(record, column, window, cx);
+                }
+            }
+            DataTableEvent::FocusMoved { .. } | DataTableEvent::NearEnd => {}
+        }
     }
 
     /// Sorts by `column` ascending, then descending, then not.
     fn cycle_sort(&mut self, column: usize, cx: &mut Context<Self>) {
         self.sort = match self.sort {
-            Some((sorted, Order::Ascending)) if sorted == column => {
-                Some((column, Order::Descending))
+            Some((sorted, SortState::Ascending)) if sorted == column => {
+                Some((column, SortState::Descending))
             }
-            Some((sorted, Order::Descending)) if sorted == column => None,
-            _ => Some((column, Order::Ascending)),
+            Some((sorted, SortState::Descending)) if sorted == column => None,
+            _ => Some((column, SortState::Ascending)),
         };
-        self.refresh(cx);
+        let sort = self.sort;
+        self.table.update(cx, |table, cx| table.set_sort(sort, cx));
+        self.refresh(false, cx);
     }
 
     fn set_header(&mut self, header: bool, cx: &mut Context<Self>) {
         self.header = header;
-        self.refresh(cx);
-    }
-
-    /// Column `column`'s name: the header's cell, or its number.
-    fn column_name(&self, column: usize) -> SharedString {
-        let named = (self.header)
-            .then(|| self.sheet.records.first()?.cells.get(column).cloned())
-            .flatten()
-            .filter(|name| !name.is_empty());
-        named.unwrap_or_else(|| (column + 1).to_string().into())
-    }
-
-    /// The focused cell's position among the rows and its column.
-    fn focused(&self) -> Option<(usize, usize)> {
-        let (record, column) = self.cell?;
-        let row = self.rows.iter().position(|&ix| ix == record)?;
-        Some((row, column))
-    }
-
-    /// Focuses the cell at `row` among the rows, column `column`, scrolled
-    /// into view.
-    fn focus_cell(&mut self, row: usize, column: usize, cx: &mut Context<Self>) {
-        let Some(&record) = self.rows.get(row) else {
-            return;
-        };
-        let column = column.min(self.sheet.columns.saturating_sub(1));
-        self.cell = Some((record, column));
-        self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
-        self.reveal_column(column);
-        cx.notify();
-    }
-
-    /// Scrolls the grid sideways to show column `column`, as of the last
-    /// frame's layout.
-    fn reveal_column(&self, column: usize) {
-        let state = self.scroll.0.borrow();
-        let handle = &state.base_handle;
-        let shown = handle.bounds().size.width;
-        if shown <= Pixels::ZERO {
-            return;
-        }
-        let advance = self.advance;
-        let left = self.line_width(advance)
-            + (0..column)
-                .map(|k| self.column_width(k, advance))
-                .sum::<Pixels>();
-        let right = left + self.column_width(column, advance);
-        let offset = handle.offset();
-        let mut x = -offset.x;
-        if right > x + shown {
-            x = right - shown;
-        }
-        if left < x {
-            x = left;
-        }
-        handle.set_offset(Point::new(-x, offset.y));
-    }
-
-    /// The line column's width.
-    fn line_width(&self, advance: Pixels) -> Pixels {
-        let last = self.sheet.records.last().map_or(1, |record| record.line);
-        let digits = last.to_string().len().max(2);
-        advance * (digits + 2) as f32
-    }
-
-    /// Column `column`'s width: its widest cell's, or its name's, room for
-    /// the sort arrow, and a margin.
-    fn column_width(&self, column: usize, advance: Pixels) -> Pixels {
-        let cells = self.sheet.widths.get(column).copied().unwrap_or(0);
-        let name = width(&self.column_name(column)).min(MAX_WIDTH);
-        advance * (cells.max(name).max(1) + 4) as f32
-    }
-
-    /// The text of the cell at `record`, column `column`.
-    fn cell_text(&self, record: usize, column: usize) -> SharedString {
-        (self.sheet.records.get(record))
-            .and_then(|record| record.cells.get(column).cloned())
-            .unwrap_or_default()
+        self.refresh(true, cx);
     }
 
     /// Selects the field of `record`, column `column`, in the source
-    /// editor, scrolled to and focused.
+    /// editor, scrolled to and focused: carried over the edits made since
+    /// the sheet was read, or nothing if they took it.
     fn go_to_text(
         &mut self,
         record: usize,
@@ -515,6 +558,9 @@ impl CsvTableView {
     ) {
         let Some(source) = self.source.upgrade() else {
             log::info!("the table's source is closed");
+            return;
+        };
+        let Some((read, _)) = self.shown else {
             return;
         };
         let range = (self.sheet.records.get(record))
@@ -529,6 +575,10 @@ impl CsvTableView {
         };
         let workbench = self.workbench.clone();
         window.defer(cx, move |window, cx| {
+            let Some(range) = carried(&source, range, read, cx) else {
+                log::info!("the field has since been edited away");
+                return;
+            };
             workbench
                 .update(cx, |workbench, cx| {
                     workbench.reveal_csv_field(&source, range, window, cx)
@@ -537,58 +587,14 @@ impl CsvTableView {
         });
     }
 
-    /// The grid's keys: see the module's docs.
+    /// secondary-f focuses the filter; the grid's keys are its own.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let m = keystroke.modifiers;
         if m.secondary() && !m.alt && !m.shift && keystroke.key == "f" {
             window.focus(&self.filter.focus_handle(cx), cx);
             cx.stop_propagation();
-            return;
         }
-        if !self.focus.is_focused(window) {
-            return;
-        }
-        if m.secondary() && !m.alt && !m.shift && keystroke.key == "c" {
-            if let Some((record, column)) = self.cell {
-                let text = self.cell_text(record, column);
-                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-            }
-            cx.stop_propagation();
-            return;
-        }
-        let focused = self.focused();
-        let last_column = self.sheet.columns.saturating_sub(1);
-        let column = focused.map_or(0, |(_, column)| column);
-        let row = focused.map_or(0, |(row, _)| row);
-        if !m.modified() {
-            match keystroke.key.as_str() {
-                "home" => {
-                    self.focus_cell(row, 0, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "end" => {
-                    self.focus_cell(row, last_column, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
-        }
-        let page = page_rows(&self.scroll, self.rows.len());
-        match nav_key(event, focused.map(|(row, _)| row), self.rows.len(), page) {
-            Some(NavKey::To(row)) => self.focus_cell(row, column, cx),
-            Some(NavKey::Left) => self.focus_cell(row, column.saturating_sub(1), cx),
-            Some(NavKey::Right) => self.focus_cell(row, (column + 1).min(last_column), cx),
-            Some(NavKey::Confirm) => {
-                if let Some((record, column)) = self.cell {
-                    self.go_to_text(record, column, window, cx);
-                }
-            }
-            None => return,
-        }
-        cx.stop_propagation();
     }
 
     /// The toolbar's count: `2 of 5 rows`.
@@ -649,187 +655,6 @@ impl CsvTableView {
             }))
     }
 
-    /// The pinned header: the line column's, then each column's name and
-    /// sort arrow.
-    fn header_row(
-        &self,
-        advance: Pixels,
-        height: Pixels,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let ui = fe_ui::ui_theme(cx);
-        let offset = self.scroll.0.borrow().base_handle.offset().x;
-        let mut row = div()
-            .relative()
-            .left(offset)
-            .flex()
-            .flex_none()
-            .h(height)
-            .items_center()
-            .child(
-                div()
-                    .flex_none()
-                    .w(self.line_width(advance))
-                    .px_1()
-                    .text_color(ui.muted_text)
-                    .child(tr!("workbench-csv-table-line")),
-            );
-        for column in 0..self.sheet.columns {
-            let name = self.column_name(column);
-            let sorted = self
-                .sort
-                .filter(|(sorted, _)| *sorted == column)
-                .map(|(_, order)| order);
-            let (arrow, label) = match sorted {
-                Some(Order::Ascending) => (
-                    " ↑",
-                    tr!("workbench-csv-table-sorted-ascending", name = name.clone()),
-                ),
-                Some(Order::Descending) => (
-                    " ↓",
-                    tr!("workbench-csv-table-sorted-descending", name = name.clone()),
-                ),
-                None => ("", tr!("workbench-csv-table-unsorted", name = name.clone())),
-            };
-            let (shown, _) = clipped(&name);
-            let cell = div()
-                .id(("csv-table-header", column))
-                .debug_selector(move || format!("{}-{column}", verbatim!("csv-table-header")))
-                .flex_none()
-                .w(self.column_width(column, advance))
-                .px_1()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(self.column_color(column))
-                .hover(|style| style.bg(ui.row_hover))
-                .cursor_pointer()
-                .child(format!("{shown}{arrow}"))
-                .on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| this.cycle_sort(column, cx)),
-                );
-            row = row.child(fe_ui::node(cell, window, cx, Role::ColumnHeader, label));
-        }
-        div()
-            .flex_none()
-            .overflow_hidden()
-            .border_b_1()
-            .border_color(ui.border)
-            .bg(ui.panel_background)
-            .child(row)
-    }
-
-    /// Column `column`'s colour: its rainbow colour, or the text's.
-    fn column_color(&self, column: usize) -> Hsla {
-        (column < RAINBOW_COLUMNS)
-            .then(|| Highlight::from_capture(RAINBOW[column % RAINBOW.len()]))
-            .flatten()
-            .and_then(|highlight| self.theme.syntax_color(highlight))
-            .unwrap_or(self.theme.foreground)
-    }
-
-    /// Rows `range` of the grid.
-    fn render_rows(
-        &mut self,
-        range: Range<usize>,
-        advance: Pixels,
-        height: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let focused_grid = self.focus.is_focused(window);
-        let selected = match focused_grid {
-            true => fe_ui::ui_theme(cx).row_selected,
-            false => fe_ui::ui_theme(cx).row_selected_inactive,
-        };
-        let names: Vec<SharedString> = (0..self.sheet.columns)
-            .map(|k| self.column_name(k))
-            .collect();
-        let size = self.rows.len();
-        range
-            .filter_map(|pos| {
-                let ix = *self.rows.get(pos)?;
-                let record = self.sheet.records.get(ix)?;
-                let line = record.line;
-                let mut row = div()
-                    .id(("csv-table-row", ix))
-                    .flex()
-                    .h(height)
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(self.line_width(advance))
-                            .px_1()
-                            .text_color(self.theme.gutter_foreground)
-                            .child(line.to_string()),
-                    );
-                for (column, name) in names.iter().enumerate() {
-                    let value = record.cells.get(column).cloned().unwrap_or_default();
-                    let (shown, clipped) = clipped(&value);
-                    let label = tr!(
-                        "workbench-csv-table-cell",
-                        header = name.clone(),
-                        text = value.clone(),
-                        line = line
-                    );
-                    let cell = div()
-                        .id(("csv-table-cell", column))
-                        .debug_selector(move || {
-                            format!("{}-{pos}-{column}", verbatim!("csv-table-cell"))
-                        })
-                        .flex_none()
-                        .w(self.column_width(column, advance))
-                        .h_full()
-                        .px_1()
-                        .flex()
-                        .items_center()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_color(self.column_color(column))
-                        .when(self.cell == Some((ix, column)), |cell| cell.bg(selected))
-                        .when(clipped, |cell| {
-                            cell.tooltip(fe_ui::tooltip_text(value.clone()))
-                        })
-                        .child(shown)
-                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            this.cell = Some((ix, column));
-                            window.focus(&this.focus, cx);
-                            if event.click_count() == 2 {
-                                this.go_to_text(ix, column, window, cx);
-                            }
-                            cx.notify();
-                        }));
-                    row = row.child(fe_ui::node_with(
-                        cell,
-                        window,
-                        cx,
-                        Role::Cell,
-                        label,
-                        States {
-                            selected: Some(self.cell == Some((ix, column))),
-                            ..States::default()
-                        },
-                    ));
-                }
-                let row = fe_ui::node_with(
-                    row,
-                    window,
-                    cx,
-                    Role::Row,
-                    tr!("workbench-csv-table-row", line = line),
-                    States {
-                        position_in_set: Some(pos + 1),
-                        size_of_set: Some(size),
-                        ..States::default()
-                    },
-                );
-                Some(row.into_any_element())
-            })
-            .collect()
-    }
-
     #[cfg(test)]
     pub(crate) fn source(&self) -> &WeakEntity<EditorView> {
         &self.source
@@ -840,11 +665,16 @@ impl CsvTableView {
         &self.filter
     }
 
+    #[cfg(test)]
+    pub(crate) fn table(&self) -> &Entity<DataTable<CsvRows>> {
+        &self.table
+    }
+
     /// The columns' names, as the header shows them.
     #[cfg(test)]
     pub(crate) fn column_names(&self) -> Vec<String> {
         (0..self.sheet.columns)
-            .map(|k| self.column_name(k).to_string())
+            .map(|k| self.sheet.column_name(self.header, k).to_string())
             .collect()
     }
 
@@ -863,8 +693,33 @@ impl CsvTableView {
     /// The source buffer's version the table shows.
     #[cfg(test)]
     pub(crate) fn shown_version(&self) -> Option<Version> {
-        self.shown
+        self.shown.map(|(version, _)| version)
     }
+}
+
+/// `range`, bytes of `source`'s text at `from`, in its text now: `None` if
+/// edits since replaced or deleted all of it, or went too far back to
+/// follow.
+fn carried(
+    source: &Entity<EditorView>,
+    range: Range<usize>,
+    from: Version,
+    cx: &App,
+) -> Option<Range<usize>> {
+    let snapshot = source.read(cx).model().buffer().snapshot();
+    if snapshot.version() == from {
+        return Some(range);
+    }
+    if from < snapshot.oldest_version() || from > snapshot.version() {
+        return None;
+    }
+    if !range.is_empty() && !snapshot.survives(range.clone(), from) {
+        return None;
+    }
+    // Text typed at either end of the field stays outside it.
+    let start = snapshot.map_offset(range.start, Bias::Right, from);
+    let end = snapshot.map_offset(range.end, Bias::Left, from).max(start);
+    Some(start..end)
 }
 
 /// `theme` in the active palette's colours, where the host has set one
@@ -877,47 +732,122 @@ fn themed(theme: &EditorTheme, cx: &App) -> EditorTheme {
     theme
 }
 
-/// How wide `text` shows on one line, in display columns.
-fn width(text: &str) -> usize {
-    flat(text).map(|ch| ch.width().unwrap_or(0)).sum()
-}
-
-/// `text`'s chars with each line break shown as a space.
-fn flat(text: &str) -> impl Iterator<Item = char> + '_ {
-    text.chars()
-        .filter(|&ch| ch != '\r')
-        .map(|ch| if ch == '\n' { ' ' } else { ch })
-}
-
-/// `text` on one line, cut to [`MAX_WIDTH`] display columns with an
-/// ellipsis if it's wider; and whether it was.
-fn clipped(text: &str) -> (SharedString, bool) {
-    if width(text) <= MAX_WIDTH {
-        return (flat(text).collect::<String>().into(), false);
+/// The grid's font and colours in `theme`: the editor's font, its line
+/// height and some room, its background, and its gutter's colour for the
+/// lines.
+fn look(theme: &EditorTheme) -> TableLook {
+    TableLook {
+        font: theme.font(),
+        font_size: theme.font_size,
+        row_height: (theme.font_size * theme.line_height).round() + px(4.),
+        background: theme.background,
+        text: theme.foreground,
+        muted: theme.gutter_foreground,
     }
-    let mut shown = String::new();
-    let mut taken = 0;
-    for ch in flat(text) {
-        let wide = ch.width().unwrap_or(0);
-        if taken + wide > MAX_WIDTH - 1 {
-            break;
+}
+
+/// The first [`RAINBOW_COLUMNS`] columns' colours in `theme`: each one's
+/// [`RAINBOW`] colour, or the text's.
+fn rainbow(theme: &EditorTheme) -> Arc<[Hsla]> {
+    (0..RAINBOW_COLUMNS)
+        .map(|column| {
+            Highlight::from_capture(RAINBOW[column % RAINBOW.len()])
+                .and_then(|highlight| theme.syntax_color(highlight))
+                .unwrap_or(theme.foreground)
+        })
+        .collect()
+}
+
+/// A cell's number, exactly: its digits, without leading or trailing
+/// zeros, and the power of ten its first digit is at, so 2^53 + 1 and
+/// 2^53 differ where an `f64` takes them for one. Zero has no digits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Number {
+    negative: bool,
+    /// Where the first digit is: 1 for `1`, 0 for `0.5`, 2 for `1e1`.
+    magnitude: i64,
+    digits: Vec<u8>,
+}
+
+impl Number {
+    /// `cell`'s number: `Some(None)` for an empty cell, `None` for one that
+    /// isn't a number, as a finite `f64` reads one: `1`, `-2.5`, `.5`,
+    /// `1e-3`.
+    fn cell(cell: &str) -> Option<Option<Number>> {
+        let cell = cell.trim();
+        if cell.is_empty() {
+            return Some(None);
         }
-        shown.push(ch);
-        taken += wide;
+        let value: f64 = cell.parse().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        Number::parse(cell).map(Some)
     }
-    shown.push('…');
-    (shown.into(), true)
+
+    /// `text` in the `f64` syntax, read exactly.
+    fn parse(text: &str) -> Option<Number> {
+        let (negative, text) = match text.as_bytes().first()? {
+            b'-' => (true, &text[1..]),
+            b'+' => (false, &text[1..]),
+            _ => (false, text),
+        };
+        let (mantissa, exponent) = match text.find(['e', 'E']) {
+            Some(at) => (&text[..at], text[at + 1..].parse::<i64>().ok()?),
+            None => (text, 0),
+        };
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let all = || whole.bytes().chain(fraction.bytes());
+        if !all().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let mut digits: Vec<u8> = all().map(|byte| byte - b'0').collect();
+        let leading = digits.iter().take_while(|&&digit| digit == 0).count();
+        digits.drain(..leading);
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        let magnitude = (whole.len() as i64 - leading as i64).saturating_add(exponent);
+        Some(match digits.is_empty() {
+            true => Number {
+                negative: false,
+                magnitude: 0,
+                digits,
+            },
+            false => Number {
+                negative,
+                magnitude,
+                digits,
+            },
+        })
+    }
 }
 
-/// `cell`'s value as a number: `Some(None)` for an empty cell, `None` for
-/// one that isn't a number.
-fn number(cell: &str) -> Option<Option<f64>> {
-    let cell = cell.trim();
-    if cell.is_empty() {
-        return Some(None);
+impl Ord for Number {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Negative, zero, positive.
+        let sign = |n: &Number| match (n.negative, n.digits.is_empty()) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+        };
+        fn size(n: &Number) -> (i64, &[u8]) {
+            (n.magnitude, &n.digits)
+        }
+        match sign(self).cmp(&sign(other)) {
+            Ordering::Equal => match sign(self) {
+                0 => size(other).cmp(&size(self)),
+                _ => size(self).cmp(&size(other)),
+            },
+            ordering => ordering,
+        }
     }
-    let value: f64 = cell.parse().ok()?;
-    value.is_finite().then_some(Some(value))
+}
+
+impl PartialOrd for Number {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Natural order, ignoring case: runs of digits compare by their value, so
@@ -967,50 +897,14 @@ fn grouped(n: usize) -> String {
 
 impl Focusable for CsvTableView {
     /// The grid's, so showing the tab focuses it.
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.table.focus_handle(cx)
     }
 }
 
 impl Render for CsvTableView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let font = self.theme.font();
-        let font_size = self.theme.font_size;
-        let text_system = window.text_system();
-        let font_id = text_system.resolve_font(&font);
-        let advance = (text_system.advance(font_id, font_size, 'm'))
-            .map(|advance| advance.width)
-            .or_else(|_| text_system.em_advance(font_id, font_size))
-            .unwrap_or(font_size * 0.6);
-        self.advance = advance;
-        let height = (font_size * self.theme.line_height).round() + px(4.);
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let toolbar = self.toolbar(cx);
-        let header = self.header_row(advance, height, window, cx);
-        let list = uniform_list(
-            "csv-table-rows",
-            self.rows.len(),
-            cx.processor(move |this, range, window, cx| {
-                this.render_rows(range, advance, height, window, cx)
-            }),
-        )
-        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-        .track_scroll(&self.scroll)
-        .flex_1();
-        let title = self.tab_title(cx);
-        let grid = div()
-            .id("csv-table-grid")
-            .debug_selector(|| "csv-table-grid".into())
-            .track_focus(&self.focus)
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(self.theme.background)
-            .font(font)
-            .text_size(font_size)
-            .child(header)
-            .child(list);
-        let grid = fe_ui::node(grid, window, cx, Role::Table, title);
         let ui = fe_ui::ui_theme(cx);
         div()
             .on_key_down(cx.listener(Self::on_key_down))
@@ -1021,10 +915,15 @@ impl Render for CsvTableView {
             .text_color(ui.text)
             .text_size(px(13.))
             .child(toolbar)
-            .child(grid)
+            .child(
+                div()
+                    .debug_selector(|| "csv-table-grid".into())
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.table.clone()),
+            )
     }
 }
-
 impl PaneItem for CsvTableView {
     const KIND: &'static str = "fastedit.csv_table";
 
@@ -1179,7 +1078,12 @@ fn table_of(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use gpui::{TestAppContext, VisualTestContext};
+
     use super::*;
+    use crate::{Launch, reassigned_underline::REST};
 
     #[test]
     fn natural_order_compares_digit_runs_by_value_and_ignores_case() {
@@ -1195,5 +1099,177 @@ mod tests {
         assert_eq!(grouped(5), "5");
         assert_eq!(grouped(3400), "3,400");
         assert_eq!(grouped(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn numbers_compare_exactly() {
+        let n = |text: &str| Number::parse(text).unwrap();
+        // 2^53 + 1 and 2^53, one f64 apart from neither.
+        assert!(n("9007199254740993") > n("9007199254740992"));
+        assert!(n("-9007199254740993") < n("-9007199254740992"));
+        assert_eq!(n("1.0"), n("1"));
+        assert_eq!(n("1e3"), n("1000.000"));
+        assert_eq!(n("-0"), n("0.0"));
+        assert!(n("0.05") < n(".5"));
+        assert!(n("-2") < n("-1.5"));
+        assert!(n("-1") < n("0") && n("0") < n("1e-9"));
+        assert!(n("120") < n("123") && n("12") < n("12.3"));
+        assert_eq!(Number::cell(" "), Some(None));
+        assert_eq!(Number::cell("x1"), None);
+        assert_eq!(Number::cell("1e400"), None, "not a finite number");
+    }
+
+    #[test]
+    fn composed_emoji_are_measured_as_shown() {
+        let rows = CsvRows {
+            sheet: Arc::default(),
+            rows: Arc::from([]),
+            header: true,
+            colors: Arc::from([]),
+            title: SharedString::default(),
+        };
+        // Eleven 👩‍💻, two columns each.
+        assert_eq!(rows.text_width(&"👩\u{200d}💻".repeat(11)), 22);
+        assert_eq!(rows.text_width("a, b"), 4);
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    }
+
+    /// Long enough for the language to load and the table to be read.
+    fn settle(cx: &mut VisualTestContext) {
+        draw(cx);
+        for _ in 0..6 {
+            cx.executor().advance_clock(REST.max(DELAY));
+            cx.run_until_parked();
+            draw(cx);
+        }
+    }
+
+    /// Opens `name` holding `text`, then its table to the side: the
+    /// editor and the view.
+    fn opened<'a>(
+        name: &str,
+        text: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<EditorView>,
+        Entity<CsvTableView>,
+        &'a mut VisualTestContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        fs::write(&path, text).unwrap();
+        let launch = Launch {
+            root: None,
+            file: None,
+        };
+        let (workbench, cx, _) = crate::tests::open(cx, launch);
+        let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
+        cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(path, window, cx)));
+        settle(cx);
+        let editor = workbench.read_with(cx, |workbench, cx| workbench.active_editor(cx).cloned());
+        let editor = editor.expect("the file is shown");
+        cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+        cx.update(|window, cx| workbench.update(cx, |w, cx| w.open_csv_table(window, cx)));
+        settle(cx);
+        let view = workbench.read_with(cx, |workbench, cx| {
+            (workbench.panes(cx).iter()).find_map(|pane| {
+                (pane.read(cx).tabs().iter())
+                    .find_map(|tab| tab.item().downcast_ref::<CsvTableView>().cloned())
+            })
+        });
+        (dir, editor, view.expect("a table view"), cx)
+    }
+
+    /// Types `text` at `offset` in the focused `editor`.
+    fn type_at(editor: &Entity<EditorView>, offset: usize, text: &str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+        editor.update(cx, |view, _| view.model_mut().set_cursor(offset));
+        cx.simulate_input(text);
+        draw(cx);
+    }
+
+    fn column(
+        view: &Entity<CsvTableView>,
+        column: usize,
+        cx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        let rows = view.read_with(cx, |view, _| view.shown_rows());
+        (rows.into_iter())
+            .map(|(_, cells)| cells[column].clone())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn big_integers_sort_exactly_and_equal_numbers_keep_their_order(cx: &mut TestAppContext) {
+        let text = "n,tag\n9007199254740993,a\n9007199254740992,b\n1.0,c\n1,d\n1e0,e\n";
+        let (_dir, _editor, view, cx) = opened("ids.csv", text, cx);
+        view.update(cx, |view, cx| view.cycle_sort(0, cx));
+        assert_eq!(column(&view, 1, cx), ["c", "d", "e", "b", "a"]);
+        view.update(cx, |view, cx| view.cycle_sort(0, cx));
+        assert_eq!(column(&view, 1, cx), ["a", "b", "c", "d", "e"]);
+    }
+
+    #[gpui::test]
+    fn turning_csv_to_tsv_reads_the_table_again(cx: &mut TestAppContext) {
+        let (_dir, editor, view, cx) = opened("data.csv", "a\tb,c\n1\t2,3\n", cx);
+        let names = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.column_names());
+        assert_eq!(names(cx), ["a\tb", "c"]);
+
+        // No edit: the separator alone.
+        editor.update(cx, |editor, cx| editor.set_language(Some("tsv"), cx));
+        settle(cx);
+        assert_eq!(names(cx), ["a", "b,c"]);
+
+        // While a read of an edit is waiting.
+        type_at(&editor, "a\tb,c\n1\t2,3\n".len(), "4\t5,6\n", cx);
+        editor.update(cx, |editor, cx| editor.set_language(Some("csv"), cx));
+        settle(cx);
+        assert_eq!(names(cx), ["a\tb", "c"]);
+        assert_eq!(column(&view, 0, cx), ["1\t2", "4\t5"]);
+        let version = editor.read_with(cx, |editor, _| editor.model().buffer().version());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.shown_version()),
+            Some(version)
+        );
+    }
+
+    #[gpui::test]
+    fn enter_finds_the_field_where_it_is_now_before_a_reread(cx: &mut TestAppContext) {
+        let text = "name,age\nAlice,30\nBob,10\n";
+        let (_dir, editor, view, cx) = opened("people.csv", text, cx);
+        let table = view.read_with(cx, |view, _| view.table().clone());
+        // Within the delay after an edit before Bob's record.
+        type_at(&editor, text.find("Alice").unwrap(), "Zoe,1\n", cx);
+        assert_eq!(column(&view, 0, cx), ["Alice", "Bob"], "not read again yet");
+
+        cx.update(|window, cx| window.focus(&table.focus_handle(cx), cx));
+        table.update(cx, |table, cx| table.set_focused_cell(Some((1, 0)), cx));
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        let now = editor.read_with(cx, |editor, _| editor.model().text().to_string());
+        let start = now.find("Bob").unwrap();
+        let selected = editor.read_with(cx, |editor, _| editor.model().primary_selection().range);
+        assert_eq!(selected, start..start + "Bob".len());
+
+        // A field edited away goes nowhere.
+        let alice = now.find("Alice").unwrap();
+        editor.update(cx, |editor, cx| {
+            editor.select_and_reveal(alice..alice + "Alice,30\n".len(), cx)
+        });
+        cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+        cx.simulate_keystrokes("backspace");
+        draw(cx);
+        let before = editor.read_with(cx, |editor, _| editor.model().primary_selection().range);
+        cx.update(|window, cx| window.focus(&table.focus_handle(cx), cx));
+        table.update(cx, |table, cx| table.set_focused_cell(Some((0, 0)), cx));
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        let after = editor.read_with(cx, |editor, _| editor.model().primary_selection().range);
+        assert_eq!(after, before);
     }
 }

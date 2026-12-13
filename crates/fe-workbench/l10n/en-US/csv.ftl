@@ -25,11 +25,3 @@ workbench-csv-table-rows =
 workbench-csv-table-capped = Showing the first { $shown } of { $total } records
 # The heading of the column of line numbers.
 workbench-csv-table-line = Line
-# A column header's accessible name, with how the column sorts.
-workbench-csv-table-sorted-ascending = { $name }, sorted ascending
-workbench-csv-table-sorted-descending = { $name }, sorted descending
-workbench-csv-table-unsorted = { $name }, not sorted
-# A row's accessible name: its line in the file.
-workbench-csv-table-row = Row { $line }
-# A cell's accessible name: its column's name, its text and its row's line.
-workbench-csv-table-cell = { $header }: { $text }, row { $line }
