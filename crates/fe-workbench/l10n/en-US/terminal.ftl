@@ -14,6 +14,13 @@ workbench-terminal-task-numbered = { $label } ({ $ordinal })
 # A task's tab once it passed. $label is the tab's name.
 workbench-terminal-task-passed = { $label } ✓
 
+# Over a remote window's terminal while the connection to the host is down:
+# it takes no typing until it is back.
+workbench-terminal-reconnecting = Reconnecting…
+# The dim line a remote terminal prints where output made while the connection
+# was down couldn't be kept.
+workbench-terminal-output-lost = Output was lost while disconnected
+
 # The status line, for a few seconds after a program in a terminal replaced
 # the clipboard (OSC 52). $count is how many characters it copied.
 workbench-terminal-copied = Terminal copied { $count ->

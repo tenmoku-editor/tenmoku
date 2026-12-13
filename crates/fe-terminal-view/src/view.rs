@@ -102,6 +102,10 @@ pub struct HistorySuggestions {
     pub color: Hsla,
 }
 
+/// The text over the grid while the link is down, and the line a gap in the
+/// output leaves in it ([`TerminalView::set_link_labels`]).
+type LinkLabels = [Rc<dyn Fn() -> SharedString>; 2];
+
 /// A terminal session drawn in a window. The session starts on the view's
 /// first layout, once its size in cells is known, and is resized whenever
 /// that changes.
@@ -182,6 +186,8 @@ pub struct TerminalView {
     pub(crate) blocks: Option<CommandBlockLook>,
     /// The history suggestion at the live prompt: none while `None`.
     pub(crate) suggest: Option<HistorySuggestions>,
+    /// What is said of a remote pty's link: nothing while `None`.
+    link: Option<LinkLabels>,
     /// The newest command block whose line went into the history.
     recorded: Option<u64>,
     _focus_reports: [Subscription; 2],
@@ -265,6 +271,7 @@ impl TerminalView {
             read_only: false,
             blocks: None,
             suggest: None,
+            link: None,
             recorded: None,
             _focus_reports: focus_reports,
             _activation: activation,
@@ -320,6 +327,34 @@ impl TerminalView {
         self.read_only
     }
 
+    /// Shows `reconnecting`'s text over a remote session while its link is
+    /// down, and has output lost with a link leave `output_lost`'s line. The
+    /// host gives the text, so this crate holds no UI text; it's asked each
+    /// time it's shown, so it follows the locale. While the link is down no
+    /// typing reaches the pty, whether or not anything is said.
+    pub fn set_link_labels(
+        &mut self,
+        reconnecting: Rc<dyn Fn() -> SharedString>,
+        output_lost: Rc<dyn Fn() -> SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.link = Some([reconnecting, output_lost]);
+        self.sync_lost_line();
+        cx.notify();
+    }
+
+    /// Whether the session's link is down ([`Terminal::is_reconnecting`]).
+    pub fn is_reconnecting(&self) -> bool {
+        (self.terminal.as_ref()).is_some_and(Terminal::is_reconnecting)
+    }
+
+    /// Gives the session the line a gap in its output is to leave.
+    fn sync_lost_line(&self) {
+        if let (Some(terminal), Some([_, output_lost])) = (&self.terminal, &self.link) {
+            terminal.set_lost_output_line(&output_lost());
+        }
+    }
+
     /// Marks the session's command blocks as `look` says, or, with `None`
     /// (the default), not at all. Neither moves the grid or changes its size:
     /// the edges are painted under the first column's text, and a label
@@ -355,7 +390,7 @@ impl TerminalView {
     /// line, or nothing matches.
     pub(crate) fn suggestion(&self) -> Option<String> {
         let suggest = self.suggest.as_ref()?;
-        if self.read_only || self.marked.is_some() {
+        if self.read_only || self.marked.is_some() || self.is_reconnecting() {
             return None;
         }
         let typed = self.terminal.as_ref()?.typed_command()?;
@@ -469,8 +504,11 @@ impl TerminalView {
             return;
         };
         let (pty, tap) = (self.pty.clone(), self.tap.take());
+        let lost_line = (self.link.as_ref())
+            .map(|[_, output_lost]| output_lost())
+            .unwrap_or_default();
         if !self.remote {
-            let started = Terminal::spawn_on(&*pty, options, size, tap);
+            let started = Terminal::spawn_on_saying(&*pty, options, size, tap, &lost_line);
             if let Some(events) = self.started(started, size, cx) {
                 self.events = Some(cx.spawn(async move |this, cx| {
                     Self::hear(this, events, cx).await;
@@ -484,7 +522,7 @@ impl TerminalView {
         self.opening = Some(Vec::new());
         let opening = cx
             .background_executor()
-            .spawn(async move { Terminal::spawn_on(&*pty, options, size, tap) });
+            .spawn(async move { Terminal::spawn_on_saying(&*pty, options, size, tap, &lost_line) });
         self.events = Some(cx.spawn(async move |this, cx| {
             let started = opening.await;
             let events = this.update(cx, |view, cx| {
@@ -516,6 +554,9 @@ impl TerminalView {
                 if !queued.is_empty() {
                     terminal.input(queued);
                 }
+                // Not if the link was lost as the session opened: some of it
+                // may have been typed while it was down.
+                let held = held.filter(|_| !terminal.link_was_lost());
                 if let Some(held) = held.filter(|held| !held.is_empty()) {
                     terminal.input(held);
                 }
@@ -587,6 +628,15 @@ impl TerminalView {
                     cx.emit(TerminalViewEvent::ClipboardWritten(chars));
                 }
             }
+            TerminalEvent::Reconnecting => {
+                // In the locale of now, for a gap that may follow.
+                self.sync_lost_line();
+                self.marked = None;
+                cx.notify();
+            }
+            TerminalEvent::Resumed | TerminalEvent::Gap { .. } | TerminalEvent::LinkEnded => {
+                cx.notify();
+            }
             // Bells wait for the card that handles them.
             TerminalEvent::Bell => {}
         }
@@ -604,6 +654,29 @@ impl TerminalView {
         if terminal.snapshot().modes.focus_reporting {
             terminal.input_in_place(if focused { &b"\x1b[I"[..] } else { b"\x1b[O" });
         }
+    }
+
+    /// `text` in a box at the top of the view, over the grid.
+    fn reconnecting_banner(&self, text: SharedString) -> impl IntoElement {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .debug_selector(|| "terminal-reconnecting".into())
+                    .px_2()
+                    .border_1()
+                    .border_color(self.style.cursor)
+                    .bg(self.style.background)
+                    .text_color(self.style.foreground)
+                    .font(self.style.font())
+                    .text_size(self.style.font_size)
+                    .child(text),
+            )
     }
 
     /// The vi search prompt, a row across the bottom of the view drawn over
@@ -645,6 +718,9 @@ impl Render for TerminalView {
         if prompt.is_none() {
             self.vi_prompt_bounds.set(None);
         }
+        let reconnecting = (self.link.as_ref())
+            .filter(|_| self.is_reconnecting())
+            .map(|[reconnecting, _]| reconnecting());
         let mut context = KeyContext::default();
         context.add(KEY_CONTEXT);
         if self.is_vi_mode() {
@@ -660,6 +736,9 @@ impl Render for TerminalView {
             .child(TerminalElement::new(cx.entity()))
             .when_some(prompt, |view, prompt| {
                 view.child(self.vi_prompt_row(prompt))
+            })
+            .when_some(reconnecting, |view, text| {
+                view.child(self.reconnecting_banner(text))
             })
     }
 }

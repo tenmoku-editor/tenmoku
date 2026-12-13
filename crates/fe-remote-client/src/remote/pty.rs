@@ -50,7 +50,7 @@ use std::pin::pin;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
@@ -264,6 +264,18 @@ struct Shared {
     status: Mutex<Option<ExitStatus>>,
     /// Who hears of the link.
     watch: Mutex<Option<LinkWatch>>,
+    /// Signalled as `watch` is registered, or the pty hung up.
+    watched: Condvar,
+    /// Who hears of the link at once, from the channel's thread.
+    now: Mutex<Now>,
+}
+
+/// What [`PtyControl::watch_link_now`]'s watcher is told.
+#[derive(Default)]
+struct Now {
+    watch: Option<LinkWatch>,
+    /// The latest notice, for a watch registered after it.
+    latest: Option<LinkNotice>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -289,10 +301,27 @@ impl PtyControl for Control {
         // cancels the host's: the host hangs the shell up, unless it has
         // exited already and the channel is done.
         self.0.wake.stop();
+        // Under the lock, so a writer about to wait sees the stop.
+        let _watch = lock(&self.0.watch);
+        self.0.watched.notify_all();
     }
 
     fn watch_link(&mut self, watch: LinkWatch) {
         *lock(&self.0.watch) = Some(watch);
+        self.0.watched.notify_all();
+    }
+
+    fn watch_link_now(&mut self, mut watch: LinkWatch) {
+        let mut now = lock(&self.0.now);
+        // What it missed: that the link was lost, even if it's back, and
+        // where it got to.
+        if let Some(latest) = now.latest {
+            watch(LinkNotice::Reconnecting);
+            if latest != LinkNotice::Reconnecting {
+                watch(latest);
+            }
+        }
+        now.watch = Some(watch);
     }
 }
 
@@ -354,6 +383,7 @@ impl Channel {
             wake.wait((!self.up).then_some(STOP_POLL));
         };
         if matches!(stop, Stop::Ended) {
+            self.tell_now(LinkNotice::Ended);
             self.held.push_back(Out::Notice(LinkNotice::Ended));
         }
         // A terminal that hung the pty up may not be reading, and waits
@@ -391,8 +421,17 @@ impl Channel {
         }
     }
 
+    fn tell_now(&self, notice: LinkNotice) {
+        let mut now = lock(&self.shared.now);
+        now.latest = Some(notice);
+        if let Some(watch) = now.watch.as_mut() {
+            watch(notice);
+        }
+    }
+
     fn went_down(&mut self) {
         self.up = false;
+        self.tell_now(LinkNotice::Reconnecting);
         self.held.push_back(Out::Notice(LinkNotice::Reconnecting));
     }
 
@@ -411,6 +450,7 @@ impl Channel {
         match next.mux().resume(&self.stream.handle(), answer) {
             Ok(()) => {
                 self.up = true;
+                self.tell_now(LinkNotice::Resumed);
                 self.held.push_back(Out::Notice(LinkNotice::Resumed));
             }
             Err(MuxError::Resume { .. }) => return Some(Stop::Ended),
@@ -549,8 +589,17 @@ impl Writer {
     }
 
     fn tell(&self, notice: LinkNotice) {
+        // A watch is registered just after the open, which the link may not
+        // wait for: the notice does, and the output after it.
+        let shared = &self.shared;
+        let mut registered = (shared.watched)
+            .wait_while(lock(&shared.watch), |watch| {
+                watch.is_none() && !shared.wake.stopped()
+            })
+            .unwrap_or_else(|e| e.into_inner());
         // Called with no lock held, so it may wait on the terminal.
-        let watch = lock(&self.shared.watch).take();
+        let watch = registered.take();
+        drop(registered);
         if let Some(mut watch) = watch {
             watch(notice);
             lock(&self.shared.watch).get_or_insert(watch);

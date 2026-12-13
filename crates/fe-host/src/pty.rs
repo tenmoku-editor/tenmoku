@@ -113,10 +113,24 @@ pub trait PtyControl: Send {
     /// called, the output that came before the notice has all been written
     /// there, and none after it is until `watch` returns. So one that waits
     /// for its terminal to read `io` dry knows where a
-    /// [`LinkNotice::Gap`] falls. Register it right after the open: a
-    /// notice with nobody to tell is dropped. A host with no link to lose
+    /// [`LinkNotice::Gap`] falls. Register it right after the open: until
+    /// there's a watch, a notice waits for it, and the output after the
+    /// notice does too, so none is missed. A host with no link to lose
     /// keeps this default, which tells nothing.
     fn watch_link(&mut self, watch: LinkWatch) {
+        drop(watch);
+    }
+
+    /// Has `watch` told of the link as soon as the host knows of it, not in
+    /// step with the output: [`LinkNotice::Reconnecting`],
+    /// [`LinkNotice::Resumed`] and [`LinkNotice::Ended`], never a gap. For a
+    /// terminal to stop taking input at once, however much output still
+    /// waits ahead of [`PtyControl::watch_link`]'s notice. Called from a
+    /// thread of the host's, which `watch` must not hold up. A link lost
+    /// before it's registered is told as it is, on the caller's thread: its
+    /// [`LinkNotice::Reconnecting`], and what came of it since. The default
+    /// tells nothing.
+    fn watch_link_now(&mut self, watch: LinkWatch) {
         drop(watch);
     }
 }

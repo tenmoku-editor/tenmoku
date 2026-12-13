@@ -83,11 +83,13 @@ fn open(
     let PtyEnds::Stream(PtyStream {
         io,
         exited,
-        control,
+        mut control,
     }) = opened.ends
     else {
         panic!("a remote pty that isn't a stream");
     };
+    // As fe-terminal does: a notice, and the output after it, wait for this.
+    control.watch_link(Box::new(|_| {}));
     io.set_read_timeout(Some(WAIT_LIMIT)).unwrap();
     exited.set_read_timeout(Some(WAIT_LIMIT)).unwrap();
     Ok(Pty {

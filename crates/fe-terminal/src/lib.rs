@@ -17,6 +17,10 @@ mod vi;
 
 /// What [`Terminal::spawn_on`] opens its pty through (D § 5): fe-host's.
 pub use fe_host::PtyHost;
+/// What a [`PtyHost`] that reaches its pty through a stream gives back.
+#[cfg(unix)]
+pub use fe_host::{LinkNotice, LinkWatch, PtyControl, PtyStream};
+pub use fe_host::{PtyEnds, PtyIo, PtySize};
 pub use links::{Link, LinkTarget, link_at};
 pub use search::{GridPoint, QueryError, TerminalMatch, TerminalQuery};
 pub use session::{

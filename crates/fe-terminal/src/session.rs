@@ -22,7 +22,7 @@ use alacritty_terminal::tty;
 use std::os::unix::net::UnixStream;
 
 #[cfg(unix)]
-use fe_host::PtyStream;
+use fe_host::{LinkNotice, LinkWatch, PtyStream};
 use fe_host::{PtyEnds, PtyHost, PtyIo, PtySize};
 #[cfg(unix)]
 use rustix_openpty::rustix::termios::Winsize;
@@ -147,6 +147,19 @@ pub enum TerminalEvent {
     Exited(Option<i32>),
     /// The program asked to copy this text to the clipboard (OSC 52).
     ClipboardStore(String),
+    /// A remote pty's link is lost ([`Terminal::is_reconnecting`]).
+    Reconnecting,
+    /// A new link took the pty up: its output goes on where it stopped,
+    /// unless [`TerminalEvent::Gap`] follows.
+    Resumed,
+    /// `lost` bytes of the output are gone: the emulator was reset, its
+    /// scrollback kept, the loss said ([`Terminal::set_lost_output_line`])
+    /// and the pty resized so the program redraws.
+    Gap {
+        lost: u64,
+    },
+    /// The pty was lost with its link; no exit status follows.
+    LinkEnded,
 }
 
 /// How a selection grows from where it starts.
@@ -567,6 +580,77 @@ impl OnResize for StreamPty {
     }
 }
 
+/// What a session's link notices are heard with.
+#[derive(Clone, Default)]
+struct Link {
+    /// Set from [`LinkNotice::Reconnecting`] until the link is back or gone.
+    down: Arc<AtomicBool>,
+    /// Set once the host says anything at once
+    /// ([`PtyControl::watch_link_now`]): that then says whether the link is
+    /// down, and the notices in step with the output, which may be long
+    /// behind, only where a gap falls and that the pty ended. A host that
+    /// says nothing at once has them say both.
+    told_at_once: Arc<AtomicBool>,
+    /// Set once the link has been lost, for good.
+    was_down: Arc<AtomicBool>,
+    /// What a gap in the output says.
+    lost_line: Arc<Mutex<String>>,
+}
+
+#[cfg(unix)]
+impl Link {
+    /// The watch for [`PtyControl::watch_link_now`].
+    fn watch_now(self, listener: Listener) -> LinkWatch {
+        Box::new(move |notice| {
+            self.told_at_once.store(true, Ordering::SeqCst);
+            self.say(&listener, notice);
+        })
+    }
+
+    /// Takes up what `notice` says of the link being down.
+    fn say(&self, listener: &Listener, notice: LinkNotice) {
+        let down = matches!(notice, LinkNotice::Reconnecting);
+        let event = match notice {
+            LinkNotice::Reconnecting => Some(TerminalEvent::Reconnecting),
+            LinkNotice::Resumed => Some(TerminalEvent::Resumed),
+            // Said in step with the output.
+            LinkNotice::Gap { .. } => return,
+            LinkNotice::Ended => None,
+        };
+        self.down.store(down, Ordering::SeqCst);
+        self.was_down.fetch_or(down, Ordering::SeqCst);
+        if let Some(event) = event {
+            listener.send(event);
+        }
+    }
+
+    /// The [`LinkWatch`] that turns notices into the session's events.
+    fn watch(self, listener: Listener, pty: LoopSender) -> LinkWatch {
+        Box::new(move |notice| match notice {
+            LinkNotice::Gap { lost } => {
+                // The loop resets in step with the output: no more is
+                // written until this returns, once the loop has dropped
+                // `done` (or has stopped, dropping the message).
+                let (done, waited) = std::sync::mpsc::channel();
+                let line = lock(&self.lost_line).clone();
+                let size = listener.size.clone();
+                let _ = pty.send(Msg::Gap { line, size, done });
+                let _ = waited.recv();
+                listener.send(TerminalEvent::Gap { lost });
+            }
+            LinkNotice::Ended => {
+                self.down.store(false, Ordering::SeqCst);
+                listener.send(TerminalEvent::LinkEnded);
+            }
+            LinkNotice::Reconnecting | LinkNotice::Resumed => {
+                if !self.told_at_once.load(Ordering::SeqCst) {
+                    self.say(&listener, notice);
+                }
+            }
+        })
+    }
+}
+
 /// A session's parts before its pty's loop starts.
 struct Parts {
     term: Arc<FairMutex<Term<Listener>>>,
@@ -576,11 +660,18 @@ struct Parts {
     tap: Option<OutputTap>,
     grid: bool,
     pid: u32,
+    link: Link,
 }
 
 impl Parts {
-    /// Starts the loop on `pty`, holding `hold` until it stops.
-    fn start<P, H>(self, pty: P, hold: H) -> io::Result<Terminal>
+    /// Starts the loop on `pty`, holding `hold` until it stops. `watch` sets
+    /// the pty's link up to be heard, before the loop runs.
+    fn start<P, H>(
+        self,
+        pty: P,
+        hold: H,
+        watch: impl FnOnce(&mut P, Listener, LoopSender, Link),
+    ) -> io::Result<Terminal>
     where
         P: tty::EventedPty + OnResize + Send + 'static,
         H: Send + 'static,
@@ -593,6 +684,7 @@ impl Parts {
             tap,
             grid,
             pid,
+            link,
         } = self;
         let (event_loop, sender) =
             PtyLoop::new(term.clone(), shell.clone(), listener.clone(), pty)?;
@@ -600,8 +692,17 @@ impl Parts {
             Some(tap) if grid => (None, Some(Arc::new(Mutex::new(GridTap::new(tap))))),
             tap => (tap, None),
         };
-        let event_loop = event_loop.with_tap(tap).with_grid_tap(grid_tap.clone());
+        let mut event_loop = event_loop.with_tap(tap).with_grid_tap(grid_tap.clone());
         let _ = listener.pty.set(sender.clone());
+        #[cfg(unix)]
+        watch(
+            event_loop.pty_mut(),
+            listener.clone(),
+            sender.clone(),
+            link.clone(),
+        );
+        #[cfg(windows)]
+        let _ = (&mut event_loop, watch);
         let handle = event_loop.spawn()?;
         // `PtyLoop::spawn` hands the pty back through the join handle, so the
         // pty is dropped (hanging up and waiting for the child) by whichever
@@ -629,6 +730,7 @@ impl Parts {
             pid,
             event_loop: Some(event_loop),
             grid_tap,
+            link,
         };
         Ok(terminal)
     }
@@ -650,6 +752,7 @@ pub struct Terminal {
     /// The output tap, where it hears the grid ([`GRID_TAP`]). Locked after
     /// `shell`.
     grid_tap: Option<Arc<Mutex<GridTap>>>,
+    link: Link,
 }
 
 impl Terminal {
@@ -683,6 +786,21 @@ impl Terminal {
         Self::spawn_hearing(host, options, size, tap, GRID_TAP)
     }
 
+    /// [`Terminal::spawn_on`], with what a gap in the output is to say set
+    /// before the link is heard, so one as the session starts says it too
+    /// ([`Terminal::set_lost_output_line`]).
+    pub fn spawn_on_saying(
+        host: &dyn PtyHost,
+        options: TerminalOptions,
+        size: GridSize,
+        tap: Option<OutputTap>,
+        lost_line: &str,
+    ) -> io::Result<(Terminal, async_channel::Receiver<TerminalEvent>)> {
+        let link = Link::default();
+        lost_line.clone_into(&mut lock(&link.lost_line));
+        Self::spawn_linked(host, options, size, tap, GRID_TAP, link)
+    }
+
     /// [`Terminal::spawn_on`], with `tap` hearing the grid's lines if
     /// `grid` ([`GridTap`]), else the pty's bytes.
     pub(crate) fn spawn_hearing(
@@ -691,6 +809,17 @@ impl Terminal {
         size: GridSize,
         tap: Option<OutputTap>,
         grid: bool,
+    ) -> io::Result<(Terminal, async_channel::Receiver<TerminalEvent>)> {
+        Self::spawn_linked(host, options, size, tap, grid, Link::default())
+    }
+
+    fn spawn_linked(
+        host: &dyn PtyHost,
+        options: TerminalOptions,
+        size: GridSize,
+        tap: Option<OutputTap>,
+        grid: bool,
+        link: Link,
     ) -> io::Result<(Terminal, async_channel::Receiver<TerminalEvent>)> {
         let (events, receiver) = async_channel::unbounded();
         let window_size = size.window_size();
@@ -745,6 +874,7 @@ impl Terminal {
             tap,
             grid,
             pid,
+            link,
         };
         let terminal = match ends {
             PtyEnds::Native(native) => {
@@ -752,10 +882,18 @@ impl Terminal {
                     *native.downcast::<LocalOpened>().map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidInput, "a pty another terminal opened")
                     })?;
-                parts.start(pty, user)?
+                parts.start(pty, user, |_, _, _, _| {})?
             }
             #[cfg(unix)]
-            PtyEnds::Stream(stream) => parts.start(StreamPty::new(stream)?, ())?,
+            PtyEnds::Stream(stream) => parts.start(
+                StreamPty::new(stream)?,
+                (),
+                |pty, listener, sender, link| {
+                    let now = link.clone().watch_now(listener.clone());
+                    pty.0.control.watch_link_now(now);
+                    pty.0.control.watch_link(link.watch(listener, sender));
+                },
+            )?,
         };
         Ok((terminal, receiver))
     }
@@ -763,6 +901,24 @@ impl Terminal {
     /// The child's process id.
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Whether the pty's link is down: a remote pty between
+    /// [`TerminalEvent::Reconnecting`] and its return. Known as soon as the
+    /// host says, before the event is read.
+    pub fn is_reconnecting(&self) -> bool {
+        self.link.down.load(Ordering::SeqCst)
+    }
+
+    /// Whether the pty's link has been lost at any time since it opened.
+    pub fn link_was_lost(&self) -> bool {
+        self.link.was_down.load(Ordering::SeqCst)
+    }
+
+    /// What a gap in a remote pty's output says, on a dim line of its own
+    /// ([`TerminalEvent::Gap`]): nothing while empty.
+    pub fn set_lost_output_line(&self, line: &str) {
+        line.clone_into(&mut lock(&self.link.lost_line));
     }
 
     /// Writes `bytes` to the pty, as typed or pasted, and scrolls to the
@@ -779,11 +935,12 @@ impl Terminal {
 
     /// Writes `bytes` to the pty without moving the view: for what the
     /// program asked for rather than what the user typed, such as mouse
-    /// reports. Empty input does nothing.
+    /// reports. Empty input does nothing, and all of it while the link is
+    /// down ([`Terminal::is_reconnecting`]): a report would be stale.
     pub fn input_in_place(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         let bytes = bytes.into();
         // An empty write would stall alacritty's writer for good.
-        if bytes.is_empty() {
+        if bytes.is_empty() || self.is_reconnecting() {
             return;
         }
         let _ = self.pty.send(Msg::Input(bytes));

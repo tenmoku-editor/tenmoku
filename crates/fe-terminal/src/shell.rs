@@ -539,6 +539,10 @@ pub(crate) struct ShellState {
     /// The rows of history the session keeps; the `Term` keeps
     /// [`HEADROOM`] more until trimmed.
     scrollback: usize,
+    /// Rows kept past `scrollback`, at most a screen's: those a full history
+    /// took in without output
+    /// ([`ShellState::keeping_history`]), until output scrolls more in.
+    spare: usize,
     /// The directory OSC 7 last reported.
     cwd: Option<PathBuf>,
     /// The foreground command's, as OSC 133;C and D last said.
@@ -594,6 +598,7 @@ impl ShellState {
     pub(crate) fn new(scrollback: usize) -> ShellState {
         ShellState {
             scrollback,
+            spare: 0,
             cwd: None,
             command: CommandStatus::Idle,
             marks: VecDeque::new(),
@@ -1086,6 +1091,12 @@ impl ShellState {
             self.dropped += self.history as u64;
             self.remembered = None;
         }
+        // The spare goes back as output scrolls, a row for each, and all
+        // at once with a history cleared.
+        match history.checked_sub(self.history) {
+            Some(scrolled) => self.spare = self.spare.saturating_sub(scrolled),
+            None => self.spare = 0,
+        }
         self.trim(term);
         self.reach(term);
     }
@@ -1123,11 +1134,12 @@ impl ShellState {
     fn trim<T>(&mut self, term: &mut Term<T>) {
         let grid = term.grid_mut();
         let history = grid.history_size();
-        if history > self.scrollback {
-            grid.update_history(self.scrollback);
-            self.dropped += (history - self.scrollback) as u64;
+        let limit = self.scrollback.saturating_add(self.spare);
+        if history > limit {
+            grid.update_history(limit);
+            self.dropped += (history - limit) as u64;
         }
-        grid.update_history(Self::term_history(self.scrollback));
+        grid.update_history(Self::term_history(limit));
         self.history = grid.history_size();
         self.scrolled = self.dropped + self.history as u64;
         let dropped = self.dropped;
@@ -1140,6 +1152,29 @@ impl ShellState {
         {
             self.blocks.pop_front();
         }
+    }
+
+    /// Runs `scroll`, which moves the primary grid's screen into history
+    /// (`ED 2`), evicting none of what's there: a full history holds up to a
+    /// screen past its limit, which goes back a row for each that output
+    /// scrolls into it. Where even that has no room for the whole screen (gaps one
+    /// after another), its last rows are blanked first, and so left out.
+    pub(crate) fn keeping_history<T>(
+        &mut self,
+        term: &mut Term<T>,
+        scroll: impl FnOnce(&mut Term<T>),
+    ) {
+        let screen = term.screen_lines();
+        let most = self.scrollback.saturating_add(screen.max(self.spare));
+        let room = most.saturating_sub(term.grid().history_size());
+        if room < screen {
+            term.grid_mut().reset_region(Line(room as i32)..);
+        }
+        term.grid_mut().update_history(Self::term_history(most));
+        scroll(term);
+        let history = term.grid().history_size();
+        self.spare = history.saturating_sub(self.scrollback);
+        self.trim(term);
     }
 
     /// The marks' grid lines (negative in history), oldest first: none on

@@ -28,6 +28,8 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::{Cell, Flags, LineLength as _};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::tty::{self, EventedPty, EventedReadWrite};
+#[cfg(unix)]
+use alacritty_terminal::vte::ansi::{ClearMode, Handler as _};
 use alacritty_terminal::vte::ansi::{Processor, Timeout};
 
 use crate::session::OutputTap;
@@ -78,6 +80,16 @@ pub(crate) enum Msg {
     /// Bytes for the child.
     Input(Cow<'static, [u8]>),
     Resize(WindowSize),
+    /// Output was lost ([`PtyLoop::lose_output`]): everything before it is
+    /// on the pty to be read, and none after it until `done` is dropped.
+    /// `line` is what to say of it, and `size` holds the pty's, read as the
+    /// message is taken so a resize sent before it isn't undone.
+    #[cfg(unix)]
+    Gap {
+        line: String,
+        size: Arc<Mutex<WindowSize>>,
+        done: Sender<()>,
+    },
     Shutdown,
 }
 
@@ -220,6 +232,15 @@ where
                 match msg {
                     Msg::Input(bytes) => writes.queue.push_back(bytes),
                     Msg::Resize(size) => self.pty.on_resize(size),
+                    #[cfg(unix)]
+                    Msg::Gap { line, size, done } => {
+                        self.lose_output(&mut feeder, &mut buf, &line);
+                        // The same size still asks the host for a redraw.
+                        let size = *lock(&size);
+                        self.pty.on_resize(size);
+                        self.events.send_event(Event::Wakeup);
+                        drop(done);
+                    }
                     Msg::Shutdown => break 'event_loop,
                 }
             }
@@ -309,6 +330,58 @@ where
 
         let _ = self.pty.deregister(&self.poll);
         self.pty
+    }
+
+    /// The pty, to set up before the loop runs.
+    #[cfg(unix)]
+    pub(crate) fn pty_mut(&mut self) -> &mut P {
+        &mut self.pty
+    }
+
+    /// Takes a gap in the output (a remote pty's host couldn't keep it all):
+    /// reads what came before it, then resets the emulator, as `RIS` would
+    /// but with the scrollback kept and what was on the screen moved into
+    /// it, and says `line`, dim, unless it's empty. What the program had
+    /// set (modes, the alternate screen, colours) may have changed in the
+    /// lost output, and an escape sequence may be cut in two, so the parser
+    /// starts over too.
+    #[cfg(unix)]
+    fn lose_output(&mut self, feeder: &mut Feeder, buf: &mut [u8], line: &str) {
+        // Nothing more arrives until this returns, so it runs dry; the cap
+        // only guards a host that breaks that.
+        for _ in 0..MAX_FINAL_DRAIN_READS {
+            if !matches!(self.read(feeder, buf), Ok(read) if read > 0) {
+                break;
+            }
+        }
+        self.end_sync(feeder);
+        *feeder = Feeder {
+            grid_tap: self.grid_tap.clone(),
+            ..Feeder::default()
+        };
+        let mut terminal = self.terminal.lock();
+        let mut shell = lock(&self.shell);
+        let now = Instant::now();
+        // Out of the alternate screen, no colour set.
+        feeder.feed(&mut shell, &mut terminal, b"\x1b[?1049l\x1b[0m", now);
+        // The primary's screen scrolls into history (`ED 2`), blank.
+        shell.keeping_history(&mut terminal, |terminal| {
+            terminal.clear_screen(ClearMode::All);
+        });
+        // alacritty's reset clears the history too: it resets a grid of the
+        // screen's size alone, and the history's goes back after.
+        let (rows, columns) = (terminal.screen_lines(), terminal.columns());
+        let kept = std::mem::replace(terminal.grid_mut(), Grid::new(rows, columns, 0));
+        terminal.reset_state();
+        let grid = terminal.grid_mut();
+        *grid = kept;
+        grid.cursor = Default::default();
+        grid.saved_cursor = Default::default();
+        if !line.is_empty() {
+            let line = format!("\x1b[2m{line}\x1b[0m\r\n");
+            feeder.feed(&mut shell, &mut terminal, line.as_bytes(), now);
+        }
+        vi::keep_in_view(&mut terminal);
     }
 
     /// ConPTY passes on a child's last output on its own time, which can be

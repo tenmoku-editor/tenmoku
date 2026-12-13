@@ -308,7 +308,8 @@ impl TerminalView {
     /// bottom, and clears the selection. While a remote session opens they
     /// are held, to be written in order once it lands.
     pub(crate) fn write(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        if self.read_only || bytes.is_empty() {
+        // Typing while the link is down is dropped, not held for later.
+        if self.read_only || bytes.is_empty() || self.is_reconnecting() {
             return;
         }
         let Some(terminal) = &self.terminal else {
@@ -410,7 +411,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_vi_mode() || self.read_only {
+        if self.is_vi_mode() || self.read_only || self.is_reconnecting() {
             return;
         }
         let (text, selection) = compose(

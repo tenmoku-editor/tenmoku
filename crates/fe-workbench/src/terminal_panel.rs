@@ -1495,7 +1495,15 @@ impl TerminalPanel {
                     .expect("/ is a directory")
             })
         });
-        view.update(cx, |view, _| view.set_clipboard_write(policy));
+        view.update(cx, |view, cx| {
+            view.set_clipboard_write(policy);
+            // What a remote terminal says of its link (D § 11).
+            view.set_link_labels(
+                Rc::new(|| tr!("workbench-terminal-reconnecting")),
+                Rc::new(|| tr!("workbench-terminal-output-lost")),
+                cx,
+            );
+        });
         view
     }
 

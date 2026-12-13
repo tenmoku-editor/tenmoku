@@ -14,15 +14,16 @@ use fe_host::{LinkNotice, PtyControl, PtyEnds, PtyHost, PtySize, PtyStream};
 use fe_remote_client::{Conn, Connection, RemoteHost};
 use fe_remote_proto::testing::{Cut, Direction, Latency, cut, location};
 use fe_remote_proto::{BUILD, Config as MuxConfig, Link, Mux, Resume};
+use fe_terminal::{GridSize, OutputTap, Terminal, TerminalEvent, TerminalOptions};
 use std::collections::HashMap;
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tenmoku_server::{Daemon, Paths};
 
@@ -133,6 +134,14 @@ struct Pty {
 }
 
 fn open(client: &Client, cwd: &Path, script: &str) -> Pty {
+    let mut pty = open_unwatched(client, cwd, script);
+    pty.watch();
+    pty
+}
+
+/// [`open`], its link not yet watched: its notices never come until
+/// [`Pty::watch`].
+fn open_unwatched(client: &Client, cwd: &Path, script: &str) -> Pty {
     let shell = ("/bin/sh".into(), vec!["-c".into(), script.into()]);
     let opened = client
         .remote
@@ -141,17 +150,14 @@ fn open(client: &Client, cwd: &Path, script: &str) -> Pty {
     let PtyEnds::Stream(PtyStream {
         io,
         exited,
-        mut control,
+        control,
     }) = opened.ends
     else {
         panic!("a remote pty that isn't a stream");
     };
     io.set_read_timeout(Some(WAIT_LIMIT)).unwrap();
     exited.set_read_timeout(Some(WAIT_LIMIT)).unwrap();
-    let (told, notices) = mpsc::channel();
-    control.watch_link(Box::new(move |notice| {
-        let _ = told.send(notice);
-    }));
+    let (_, notices) = mpsc::channel();
     Pty {
         io,
         exited,
@@ -162,6 +168,14 @@ fn open(client: &Client, cwd: &Path, script: &str) -> Pty {
 }
 
 impl Pty {
+    fn watch(&mut self) {
+        let (told, notices) = mpsc::channel();
+        self.control.watch_link(Box::new(move |notice| {
+            let _ = told.send(notice);
+        }));
+        self.notices = notices;
+    }
+
     fn type_in(&mut self, text: &str) {
         self.io.write_all(text.as_bytes()).unwrap();
     }
@@ -288,6 +302,156 @@ fn keystrokes_typed_while_the_link_is_down_reach_the_shell_once() {
     pty.read_until("done\n");
     let got = std::fs::read_to_string(out).unwrap();
     assert!(got == typed, "{} of {} bytes", got.len(), typed.len());
+}
+
+#[test]
+fn the_link_is_told_at_once_while_the_writer_is_held_up() {
+    let server = Server::new();
+    let (client, served) = server.client(pipe());
+    let mut pty = open(&client, &server.cwd, "echo up; while :; do read x; done");
+    pty.read_until("up");
+    // The writer's thread stays in the first notice told in step with the
+    // output, as it would writing output the terminal hasn't read.
+    let (release, held) = mpsc::channel::<()>();
+    pty.control.watch_link(Box::new(move |_| {
+        let _ = held.recv();
+    }));
+    let (told, now) = mpsc::channel();
+    pty.control.watch_link_now(Box::new(move |notice| {
+        let _ = told.send(notice);
+    }));
+    let next = || now.recv_timeout(WAIT_LIMIT).expect("a notice at once");
+
+    client.conn.current().unwrap().shutdown();
+    assert_eq!(next(), LinkNotice::Reconnecting);
+    let _served = server.reconnect(&client, served);
+    assert_eq!(next(), LinkNotice::Resumed);
+    client.conn.current().unwrap().shutdown();
+    assert_eq!(next(), LinkNotice::Reconnecting);
+    drop(release);
+    pty.control.kill();
+}
+
+#[test]
+fn notices_from_before_the_watches_are_registered_are_still_told() {
+    let server = Server::new();
+    let (client, served) = server.client(pipe());
+    let go = fifo(&server.cwd, "go");
+    let written = fifo(&server.cwd, "written");
+    let script = format!(
+        "stty -onlcr -echo; echo ready; read x < {}; seq 1 400000; echo > {}; \
+         while :; do sleep 0.05; done",
+        go.display(),
+        written.display()
+    );
+    let mut pty = open_unwatched(&client, &server.cwd, &script);
+    pty.read_until("ready\n");
+    client.conn.current().unwrap().shutdown();
+    // Registered once the link is lost, or before the loss is seen: told
+    // either way.
+    let (told, now) = mpsc::channel();
+    pty.control.watch_link_now(Box::new(move |notice| {
+        let _ = told.send(notice);
+    }));
+    assert_eq!(now.recv_timeout(WAIT_LIMIT), Ok(LinkNotice::Reconnecting));
+    served.join().unwrap();
+    std::fs::write(go, "go\n").unwrap();
+    let (said, heard) = mpsc::channel();
+    thread::spawn(move || said.send(std::fs::read(written).unwrap()));
+    heard.recv_timeout(WAIT_LIMIT).unwrap();
+    let _served = server.reconnect(&client, thread::spawn(|| {}));
+    assert_eq!(now.recv_timeout(WAIT_LIMIT), Ok(LinkNotice::Resumed));
+
+    pty.watch();
+    assert_eq!(pty.notice(), LinkNotice::Reconnecting);
+    assert_eq!(pty.notice(), LinkNotice::Resumed);
+    // The terminal reads on, so the writer gets to the gap.
+    let mut reading = pty.io.try_clone().unwrap();
+    thread::spawn(move || io::copy(&mut reading, &mut io::sink()));
+    assert!(matches!(pty.notice(), LinkNotice::Gap { lost } if lost > 0));
+    pty.control.kill();
+}
+
+#[test]
+fn a_loss_and_return_before_the_immediate_watch_are_still_told() {
+    let server = Server::new();
+    let (client, served) = server.client(pipe());
+    let mut pty = open(&client, &server.cwd, "echo up; while :; do read x; done");
+    pty.read_until("up");
+    client.conn.current().unwrap().shutdown();
+    assert_eq!(pty.notice(), LinkNotice::Reconnecting);
+    let _served = server.reconnect(&client, served);
+    assert_eq!(pty.notice(), LinkNotice::Resumed);
+
+    // Told on this thread, before the call returns.
+    let (told, now) = mpsc::channel();
+    pty.control.watch_link_now(Box::new(move |notice| {
+        let _ = told.send(notice);
+    }));
+    let heard: Vec<LinkNotice> = now.try_iter().collect();
+    assert_eq!(heard, [LinkNotice::Reconnecting, LinkNotice::Resumed]);
+    pty.control.kill();
+}
+
+#[test]
+fn a_terminal_whose_output_is_held_back_takes_the_link_as_it_is() {
+    let server = Server::new();
+    let (client, served) = server.client(pipe());
+    // The terminal's loop stays in its tap, so output backs up behind it and
+    // the notices in step with the output wait there.
+    let (release, held) = mpsc::channel::<()>();
+    let (tapped, first) = mpsc::channel();
+    let held = Mutex::new(Some(held));
+    let tap: OutputTap = Arc::new(move |_| {
+        if let Some(held) = held.lock().unwrap().take() {
+            let _ = tapped.send(());
+            let _ = held.recv();
+        }
+    });
+    let options = TerminalOptions {
+        shell: Some((
+            "/bin/sh".into(),
+            vec!["-c".into(), "seq 1 100000; while :; do read x; done".into()],
+        )),
+        ..TerminalOptions::new(&server.cwd)
+    };
+    let size = GridSize {
+        cols: 80,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    let (terminal, events) = Terminal::spawn_on(&client.remote, options, size, Some(tap)).unwrap();
+    first.recv_timeout(WAIT_LIMIT).unwrap();
+    let (send, said) = mpsc::channel();
+    thread::spawn(move || {
+        while let Ok(event) = events.recv_blocking() {
+            if !matches!(event, TerminalEvent::Wakeup) && send.send(event).is_err() {
+                break;
+            }
+        }
+    });
+    let next = || said.recv_timeout(WAIT_LIMIT).expect("an event");
+
+    client.conn.current().unwrap().shutdown();
+    assert_eq!(next(), TerminalEvent::Reconnecting);
+    assert!(terminal.is_reconnecting());
+    let _served = server.reconnect(&client, served);
+    assert_eq!(next(), TerminalEvent::Resumed);
+    assert!(!terminal.is_reconnecting());
+
+    drop(release);
+    let start = Instant::now();
+    while !terminal.output_text().trim_end().ends_with("100000") {
+        assert!(start.elapsed() < WAIT_LIMIT, "the output never ended");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!terminal.is_reconnecting());
+    let late: Vec<TerminalEvent> = said
+        .try_iter()
+        .filter(|event| matches!(event, TerminalEvent::Reconnecting | TerminalEvent::Resumed))
+        .collect();
+    assert_eq!(late, []);
 }
 
 #[test]
