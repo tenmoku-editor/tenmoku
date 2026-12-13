@@ -367,9 +367,11 @@ impl Stream {
     /// reaches a socket whose reads and writes are blocked.
     pub fn stop_signal(&self) -> StopSignal {
         StopSignal {
-            shared: self.shared.clone(),
-            key: self.key,
-            cv: self.cv.clone(),
+            on: Watched::Route {
+                shared: self.shared.clone(),
+                key: self.key,
+                cv: self.cv.clone(),
+            },
             released: Arc::new(AtomicBool::new(false)),
             at_end: false,
         }
@@ -390,51 +392,99 @@ impl Stream {
 /// See [`Stream::stop_signal`]. Clones share one release.
 #[derive(Clone)]
 pub struct StopSignal {
-    shared: Arc<Shared>,
-    key: Key,
-    cv: Arc<Condvar>,
+    on: Watched,
     released: Arc<AtomicBool>,
     /// The peer's `End` stops it too.
     at_end: bool,
 }
 
+/// What a [`StopSignal`] watches.
+#[derive(Clone)]
+enum Watched {
+    /// A stream's route on one mux.
+    Route {
+        shared: Arc<Shared>,
+        key: Key,
+        cv: Arc<Condvar>,
+    },
+    /// A resumable stream's seat, which follows it across links: a lost
+    /// link stops nothing.
+    Seat(Arc<Seat>),
+}
+
 impl StopSignal {
     /// Waits until the stream's sender must stop: the peer cancelled, or
-    /// the link is lost, or the [`Stream`] has been dropped, or, for
-    /// [`Stream::hang_up_signal`], the peer ended its direction. True then;
-    /// false if [`StopSignal::release`] came first.
+    /// the link is lost (not for a [`ResumableStream`], which outlives it),
+    /// or the stream has been dropped, or, for a hang-up signal, the peer
+    /// ended its direction. True then; false if [`StopSignal::release`]
+    /// came first.
     pub fn wait(&self) -> bool {
-        let mut st = self.shared.lock();
-        loop {
-            if self.released.load(Ordering::SeqCst) {
-                return false;
+        match &self.on {
+            Watched::Route { shared, cv, .. } => {
+                let mut st = shared.lock();
+                loop {
+                    if self.released.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    if self.route_stopped(&st) {
+                        return true;
+                    }
+                    st.wait(cv);
+                }
             }
-            if self.stopped(&st) {
-                return true;
+            Watched::Seat(seat) => {
+                let mut s = seat.lock();
+                loop {
+                    if self.released.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    if self.seat_stopped(&s) {
+                        return true;
+                    }
+                    s = seat.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+                }
             }
-            st.wait(&self.cv);
         }
     }
 
     /// Whether the stream's sender must stop now.
     pub fn is_stopped(&self) -> bool {
-        self.stopped(&self.shared.lock())
+        match &self.on {
+            Watched::Route { shared, .. } => self.route_stopped(&shared.lock()),
+            Watched::Seat(seat) => self.seat_stopped(&seat.lock()),
+        }
     }
 
-    fn stopped(&self, st: &State) -> bool {
+    fn route_stopped(&self, st: &State) -> bool {
+        let Watched::Route { key, .. } = &self.on else {
+            unreachable!("a route's signal");
+        };
         st.lost.is_some()
-            || (st.routes.get(&self.key)).is_none_or(|r| {
+            || (st.routes.get(key)).is_none_or(|r| {
                 r.stopped || r.holder == Holder::Dropped || (self.at_end && r.closed_in)
             })
+    }
+
+    fn seat_stopped(&self, s: &SeatState) -> bool {
+        s.stream.stopped || s.dropped || (self.at_end && s.peer_ended)
     }
 
     /// Ends every [`StopSignal::wait`], now and later, with false.
     pub fn release(&self) {
         // Under the lock, so a waiter between its look and its wait sees
         // the notify.
-        let _st = self.shared.lock();
-        self.released.store(true, Ordering::SeqCst);
-        self.cv.notify_all();
+        match &self.on {
+            Watched::Route { shared, cv, .. } => {
+                let _st = shared.lock();
+                self.released.store(true, Ordering::SeqCst);
+                cv.notify_all();
+            }
+            Watched::Seat(seat) => {
+                let _s = seat.lock();
+                self.released.store(true, Ordering::SeqCst);
+                seat.cv.notify_all();
+            }
+        }
     }
 }
 
@@ -444,8 +494,12 @@ mod stop_signal_tests;
 
 impl std::fmt::Debug for StopSignal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let chan = match &self.on {
+            Watched::Route { key, .. } => key.0,
+            Watched::Seat(seat) => seat.chan,
+        };
         f.debug_struct("StopSignal")
-            .field("chan", &self.key.0)
+            .field("chan", &chan)
             .finish_non_exhaustive()
     }
 }
@@ -480,6 +534,9 @@ pub(super) struct SeatState {
     cancel_sent: bool,
     /// The `recv_next` this side last acknowledged.
     pub(super) acked: u64,
+    /// The peer's `End` has arrived, on some link. Unlike `closed_in`, a
+    /// resume doesn't clear it, so a hang-up signal keeps it.
+    pub(super) peer_ended: bool,
 }
 
 impl Seat {
@@ -493,6 +550,7 @@ impl Seat {
                 dropped: false,
                 cancel_sent: false,
                 acked: 0,
+                peer_ended: false,
             }),
             cv: Condvar::new(),
         }
@@ -1086,6 +1144,22 @@ impl Drop for ResumableStream {
             },
         );
         self.seat.cv.notify_all();
+    }
+}
+
+impl ResumableStream {
+    /// A handle another thread can wait on until the peer hangs up
+    /// ([`StopSignal::wait`]), without holding or reading the stream: the
+    /// peer ended its direction or cancelled, which a stream nobody reads
+    /// would otherwise miss, or this stream was dropped. A lost link isn't
+    /// a hang-up: it follows the stream across links, so an `End` or
+    /// `Cancel` that arrives on the one a resume took up stops it.
+    pub fn hang_up_signal(&self) -> StopSignal {
+        StopSignal {
+            on: Watched::Seat(self.seat.clone()),
+            released: Arc::new(AtomicBool::new(false)),
+            at_end: true,
+        }
     }
 }
 

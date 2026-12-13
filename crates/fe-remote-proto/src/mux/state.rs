@@ -632,6 +632,7 @@ impl Shared {
                     credit = Some((0, true));
                 } else {
                     s.stream.closed_in = true;
+                    s.peer_ended = true;
                     if s.dropped {
                         credit = Some((0, true));
                     } else {
@@ -642,6 +643,7 @@ impl Shared {
             }
             Kind::Cancel => {
                 s.stream.stopped = true;
+                s.wake(&seat.cv, &mut st.wakes);
                 drop(s);
                 self.purge(st, (chan, 0));
                 // An End already given waits no more for the resend it
@@ -678,6 +680,7 @@ impl Shared {
         // the peer's own came first.
         if !s.stream.closed_in {
             s.stream.closed_in = true;
+            s.peer_ended = true;
             s.stream.deliver(
                 StreamEvent::End(Status::Error(IoError {
                     kind: IoKind::InvalidData,
