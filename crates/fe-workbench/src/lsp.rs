@@ -1,8 +1,12 @@
 //! Language servers for the workbench (docs/decisions/lsp-client.md §8,
 //! card 5): one fe-lsp [`LspManager`] per window, for its root or for none.
 //!
-//! - **Starting.** The manager is made with the host's launcher
-//!   ([`set_server_launcher`], else [`LocalLauncher`]) and the effective
+//! - **Starting.** The manager is made with the window's launcher, chosen
+//!   per workbench: in a remote window a [`RemoteLauncher`] over its
+//!   process host, whose servers run on the host, in its paths and on its
+//!   login `PATH` (D § 5, docs/decisions/j8wvgszah0-remote-development.md),
+//!   and in a local one the host's ([`set_server_launcher`], else
+//!   [`LocalLauncher`]); and with the effective
 //!   `[lsp]` settings ([`set_lsp_settings`], then each reload), and the
 //!   servers extensions contribute that the user consented to
 //!   ([`crate::lsp_consent`]), its launcher wrapped in a [`ConsentGate`]
@@ -12,9 +16,8 @@
 //!   ([`Workbench::root_trusted`]); for one outside it, or in a window with
 //!   no root, at its marker root, only if that's inside a folder the user
 //!   trusted, in any window, on the window's machine
-//!   ([`Workbench::trust_keys`]), followed as decisions change; in a
-//!   remote window, none yet (no launcher runs one on its host). An
-//!   untrusted one gets no prompt: its file is
+//!   ([`Workbench::trust_keys`]: a remote window's host's), followed as
+//!   decisions change. An untrusted one gets no prompt: its file is
 //!   highlighted alone, and the status item says why. A new root gets a
 //!   new manager; the old one's servers shut down.
 //! - **Trusted settings.** While the root is trusted, its manager gets the
@@ -34,7 +37,9 @@
 //!   then are opened again, under the trusted size limit. A read that lands
 //!   after the root, its trust or a newer read came is dropped. Untrusting
 //!   goes back to the filtered settings, which are also the ones
-//!   workbenches opened later start with.
+//!   workbenches opened later start with. A remote root's project file is
+//!   on its host, which isn't read yet: the user's file alone applies, and
+//!   the file at the root's path on this machine, if any, is never read.
 //! - **Paths.** The root and each file go to the manager resolved
 //!   ([`dunce::canonicalize`], off the main thread: a file fully, so its own
 //!   symlink is followed; only a file that doesn't exist yet is resolved
@@ -42,7 +47,9 @@
 //!   which fe-lsp refuses, or a symlink still syncs, and a file is under
 //!   the root only if it really is. A path that fails to resolve is tried
 //!   again at that buffer's next save, and every path at a root change
-//!   (a root that fails, at the next save of any shown buffer).
+//!   (a root that fails, at the next save of any shown buffer). A remote
+//!   window's resolve on its host ([`fe_host::FsHost::canonicalize`]), and
+//!   the paths its servers give diagnostics for are kept as they are.
 //! - **Buffers.** Once a frame, after the draw, every buffer an editor
 //!   shows, with a file and a language, is opened on the manager once,
 //!   its language fe-syntax's name for it or, for a file fe-syntax has no
@@ -120,6 +127,8 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
+    future::Future,
+    io,
     path::{Path, PathBuf},
     pin::Pin,
     rc::Rc,
@@ -129,17 +138,20 @@ use std::{
 
 use fe_buffer::{Buffer, BufferEvent, BufferId, Text, Version};
 use fe_command::Invocation;
+use fe_config::recent::ProjectLocation;
 use fe_config::settings::{LspLayer, LspSettings};
 use fe_editor::completion::{CompletionItem, CompletionList, CompletionTrigger};
 use fe_editor::{
     EditorModel,
     diagnostics::{Diagnostic, DiagnosticTag, RelatedInfo, Severity},
 };
+use fe_host::FsHost;
 use fe_lsp::{
     FileDiagnostic, KillSwitch, LOGIN_SHELL_TIMEOUT, LocalLauncher, LspEvent, LspManager,
     LspNavigation, PositionEncoding, PythonEnv, RouteServer, ServerHealth, ServerId,
     ServerLauncher, ServerSpec, ServerStatus,
 };
+use fe_remote_client::RemoteLauncher;
 use gpui::{App, AppContext as _, Context, Global, Subscription, Task, WeakEntity, Window};
 
 use crate::diagnostic_owner::{DiagnosticIdentity, DiagnosticOwner};
@@ -274,9 +286,10 @@ impl Layers {
     }
 }
 
-/// Has workbenches opened from now on start their language servers with
-/// `launcher`, to sandbox, proxy or refuse them, rather than spawning them
-/// with fe-lsp's [`LocalLauncher`]. Call it before the workbench opens.
+/// Has local workbenches opened from now on start their language servers
+/// with `launcher`, to sandbox, proxy or refuse them, rather than spawning
+/// them with fe-lsp's [`LocalLauncher`]. A remote window's run on its host
+/// whatever this is. Call it before the workbench opens.
 ///
 /// The launcher must honour its [`fe_lsp::LaunchCancel`] or bound its own launch
 /// time. Stopping a server, or quitting, fires the cancel of a launch in
@@ -310,7 +323,11 @@ pub(crate) fn hand_extension_servers(cx: &mut App, specs: Vec<ServerSpec>) {
     };
     for workbench in workbenches {
         workbench
-            .update(cx, |workbench, _| {
+            .update(cx, |workbench, cx| {
+                // A remote window's run none ([`Workbench::start_lsp_manager`]).
+                if workbench.is_remote(cx) {
+                    return;
+                }
                 let lsp = &workbench.lsp;
                 if let Some(manager) = &lsp.manager {
                     let mut manager = lock(manager);
@@ -572,6 +589,11 @@ pub(crate) struct Lsp {
     /// The manager was made with fe-lsp's own launcher.
     #[cfg(test)]
     local: bool,
+    /// The manager was made with a [`RemoteLauncher`] on the window's host.
+    remote: bool,
+    /// The jdtls bundles last handed to the manager.
+    #[cfg(test)]
+    java_bundles: Option<Vec<PathBuf>>,
     /// The settings last handed to a manager.
     #[cfg(test)]
     handed: Option<LspSettings>,
@@ -842,6 +864,9 @@ impl Lsp {
             shown: None,
             #[cfg(test)]
             local: false,
+            remote: false,
+            #[cfg(test)]
+            java_bundles: None,
             #[cfg(test)]
             handed: None,
             #[cfg(test)]
@@ -1195,10 +1220,28 @@ pub(crate) fn lsp_status_item(text: String, tone: StatusTone) -> kiln_shell::Sta
 enum ItemTooltip {
     /// The log's: a click shows it.
     Log,
-    /// The Python environment the server runs in; a click shows the log.
+    /// The Python environment the server runs in, or the other servers of
+    /// the file, or the host they run on: a tooltip of its own, and a
+    /// click shows the log.
     PythonEnv(String),
     /// Why the server doesn't start; a click does nothing.
     Untrusted(String),
+}
+
+impl ItemTooltip {
+    /// This, after a line saying the servers run on the remote `host`.
+    fn on_host(self, host: &str) -> Self {
+        let on: String = tr!("workbench-lsp-status-on-host", host = host).into();
+        let after = |tip: String| [on.clone(), tip].join(verbatim!("\n"));
+        match self {
+            // A tooltip of its own, which a click still shows the log of.
+            ItemTooltip::Log => {
+                ItemTooltip::PythonEnv(after(tr!("workbench-lsp-status-tooltip").into()))
+            }
+            ItemTooltip::PythonEnv(tip) => ItemTooltip::PythonEnv(after(tip)),
+            ItemTooltip::Untrusted(tip) => ItemTooltip::Untrusted(after(tip)),
+        }
+    }
 }
 
 /// The status item for a file whose server `name` doesn't start because
@@ -1256,9 +1299,30 @@ impl Workbench {
             .flatten()
     }
 
+    /// `buffer`'s file, resolved as its servers have it (on the window's
+    /// host in a remote window), while its path is still `path`, the one
+    /// it was resolved from: `None` if it isn't resolved, or it was saved
+    /// under another name since.
+    pub(crate) fn lsp_resolved(&self, buffer: BufferId, path: &Path) -> Option<PathBuf> {
+        let lsp = &self.lsp;
+        if lsp.resolved_from.get(&buffer).map(PathBuf::as_path) != Some(path) {
+            return None;
+        }
+        lsp.resolved.get(&buffer).cloned().flatten()
+    }
+
     /// Gives the manager's jdtls `bundles` from its next start at a root
     /// (D21b's java-debug jar).
+    /// None reach a remote window's: the jar is a path on this machine,
+    /// found here.
     pub(crate) fn set_java_bundles(&mut self, bundles: Vec<PathBuf>) {
+        if self.lsp.remote {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.lsp.java_bundles = Some(bundles.clone());
+        }
         if let Some(manager) = &self.lsp.manager {
             let reach = lock(manager).set_jdtls_bundles(bundles);
             if !reach.stale.is_empty() || reach.refused.is_some() {
@@ -1423,18 +1487,20 @@ impl Workbench {
         }
         // Their progress went with them.
         (self.operations).update(cx, |operations, cx| operations.clear_servers(cx));
+        let resolver = self.lsp_resolver(cx);
         let lsp = &mut self.lsp;
         let Some(root) = self.root.clone() else {
             return self.start_lsp_manager(None, cx);
         };
         // Resolved first, off this thread: the buffers wait for it.
         let generation = lsp.generation;
-        let resolved = cx.background_spawn(async move {
-            let resolved = dunce::canonicalize(&root);
-            (root, resolved)
+        let resolved = resolver.spawn(cx, {
+            let root = root.clone();
+            move |resolver| resolver.root(&root)
         });
         lsp._root = Some(cx.spawn(async move |workbench, cx| {
-            let (root, resolved) = resolved.await;
+            let resolved =
+                (resolved.await).unwrap_or_else(|| Err(io::ErrorKind::Interrupted.into()));
             workbench
                 .update(cx, |workbench, cx| {
                     if workbench.lsp.generation != generation {
@@ -1453,10 +1519,42 @@ impl Workbench {
         }));
     }
 
+    /// What the window's language servers launch with, which a
+    /// [`ConsentGate`] wraps: in a remote window, a [`RemoteLauncher`]
+    /// starting them on its host (D § 5), and in a local one the host's
+    /// launcher ([`set_server_launcher`]), else [`LocalLauncher`].
+    fn server_launcher(&self, cx: &App) -> Arc<dyn ServerLauncher> {
+        if self.is_remote(cx) {
+            let hosts = &self.hosts;
+            return Arc::new(RemoteLauncher::new(hosts.process.clone(), hosts.fs.clone()));
+        }
+        match cx.try_global::<Launcher>() {
+            Some(host) => host.0.clone(),
+            None => Arc::new(LocalLauncher),
+        }
+    }
+
+    /// How the window's root and files resolve for its servers: on its
+    /// host in a remote window, here otherwise.
+    fn lsp_resolver(&self, cx: &App) -> Resolver {
+        if self.is_remote(cx) {
+            Resolver::Host(self.hosts.fs.clone())
+        } else {
+            Resolver::Local
+        }
+    }
+
     /// Makes the manager for `root`, resolved, or for a window with none.
     fn start_lsp_manager(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
-        // java-debug for jdtls, as the debugger last found it (D21b).
-        let java_bundles = self.java_bundles(cx);
+        let remote = self.is_remote(cx);
+        // java-debug for jdtls, as the debugger last found it (D21b): a jar
+        // on this machine, so none for a remote window's, whose jdtls runs
+        // on its host.
+        let java_bundles = if remote {
+            Vec::new()
+        } else {
+            self.java_bundles(cx)
+        };
         let lsp = &mut self.lsp;
         lsp.root.clone_from(&root);
         lsp.watched_at = Some(std::time::SystemTime::now());
@@ -1468,15 +1566,22 @@ impl Workbench {
             // window had it, or in another session.
             project_consent::forget_untrusted_soon(cx);
         }
+        let host = self.server_launcher(cx);
         let lsp = &mut self.lsp;
-        lsp.user = settings_path(cx).map(|path| user_layer(cx, path));
-        let host = cx.try_global::<Launcher>().map(|host| host.0.clone());
+        lsp.remote = remote;
         #[cfg(test)]
         {
-            lsp.local = host.is_none();
+            lsp.local = !remote && cx.try_global::<Launcher>().is_none();
+            lsp.java_bundles = None;
         }
-        let host = host.unwrap_or_else(|| Arc::new(LocalLauncher));
-        let gate = Arc::new(ConsentGate::new(cx, host).for_project(lsp.project_path.clone()));
+        lsp.user = settings_path(cx).map(|path| user_layer(cx, path));
+        // A remote root's project file isn't read, so its consents, kept by
+        // this machine's paths, cover nothing there.
+        let project_file = (!remote).then(|| lsp.project_path.clone()).flatten();
+        let gate = ConsentGate::new(cx, host).for_project(project_file);
+        // A remote window's servers run on its host, where no extension's
+        // package granted here is.
+        let gate = Arc::new(if remote { gate.on_host() } else { gate });
         lsp.gate = Some(gate.clone());
         let launcher: Arc<dyn ServerLauncher> = gate;
         let (sender, generation) = (lsp.sender.clone(), lsp.generation);
@@ -1509,10 +1614,14 @@ impl Workbench {
                 cleanup.stop.send(()).ok();
             }
             // Here, on the server's thread, in the order sent: the main
-            // thread doesn't touch the disk for it.
+            // thread doesn't touch the disk for it. A remote server's are
+            // the host's paths, which this disk can't resolve, and a round
+            // trip each would hold the server's events up: they're kept
+            // as the server gives them.
             if let LspEvent::FileDiagnostics {
                 path: Some(path), ..
             } = &mut event
+                && !remote
                 && let Some(resolved) = resolve(path)
             {
                 *path = resolved;
@@ -1536,9 +1645,17 @@ impl Workbench {
                 LspManager::new(launcher, sink)
             }
         };
-        manager.set_extension_specs(extension_servers(cx));
+        // Extensions' servers are packages on this machine, granted and
+        // checked here: none runs on a host.
+        if !remote {
+            manager.set_extension_specs(extension_servers(cx));
+        }
         manager.update_settings(&lsp.settings);
         if !java_bundles.is_empty() {
+            #[cfg(test)]
+            {
+                lsp.java_bundles = Some(java_bundles.clone());
+            }
             manager.set_jdtls_bundles(java_bundles);
         }
         #[cfg(test)]
@@ -1571,20 +1688,14 @@ impl Workbench {
     /// user trusted, in any window ([`kiln_shell::trust::decided`]), but
     /// for none while a trusted root's settings are read, so none launches
     /// with the filtered settings first. Again at each decision. A folder's
-    /// trust is asked with the window's location ([`Workbench::trust_keys`]).
-    /// In a remote window none starts, trusted or not: its servers would
-    /// run on this machine, in the host's paths, and they're the host's to
-    /// run (D § 9, docs/decisions/j8wvgszah0-remote-development.md), which
-    /// no launcher does yet.
+    /// trust is asked with the window's location ([`Workbench::trust_keys`]):
+    /// a remote window's servers start under its host's folders' trust, and
+    /// run there (D § 9, docs/decisions/j8wvgszah0-remote-development.md).
     fn set_lsp_trust(&mut self, cx: &mut Context<Self>) {
         let lsp = &self.lsp;
         let Some(manager) = lsp.manager.clone() else {
             return;
         };
-        if self.is_remote(cx) {
-            lock(&manager).set_trust(|_| false);
-            return;
-        }
         let (root, open) = (lsp.root.clone(), lsp.gate_open);
         let hold = !open && self.root_trusted();
         let decided = self.trust_keys().decisions(cx);
@@ -1635,6 +1746,10 @@ impl Workbench {
     /// to [`Workbench::lsp_project_changed`]: GPUI's test scheduler rejects
     /// wakeups from the watcher's thread.
     fn watch_project(&mut self, cx: &mut Context<Self>) {
+        // A remote root's file is the host's, which isn't read yet.
+        if self.is_remote(cx) {
+            return;
+        }
         let lsp = &mut self.lsp;
         let Some(path) = lsp.project_path.clone() else {
             return;
@@ -1688,6 +1803,10 @@ impl Workbench {
     /// them to the manager and lets servers start, unless the root, its
     /// trust or a newer read came first.
     fn read_trusted_settings(&mut self, cx: &mut Context<Self>) {
+        // A remote root's project file is on the host, and the file at its
+        // path here, if any, is another: its layer stays empty, the user's
+        // alone applying.
+        let remote = self.is_remote(cx);
         let lsp = &mut self.lsp;
         let (Some(_), Some(project)) = (&lsp.manager, lsp.project.clone()) else {
             return;
@@ -1703,26 +1822,23 @@ impl Workbench {
                 user.clone()
             });
             let mut project = lock(&project);
-            project.read();
+            if !remote {
+                project.read();
+            }
             let layers = Layers {
                 user,
                 project: project.clone(),
             };
-            // The files the servers would run are read here too.
-            let loaded = scan.load(project.path(), &layers.apply());
+            // The files the servers would run are read here too; a remote
+            // window's run nothing of the project's to consent to.
+            let loaded = (!remote).then(|| scan.load(project.path(), &layers.apply()));
             (layers, loaded)
         });
         lsp._trusted = Some(cx.spawn(async move |workbench, cx| {
             let (layers, loaded) = layers.await;
             workbench
                 .update(cx, |workbench, cx| {
-                    workbench.apply_trusted_settings_with(
-                        read,
-                        generation,
-                        &layers,
-                        Some(loaded),
-                        cx,
-                    )
+                    workbench.apply_trusted_settings_with(read, generation, &layers, loaded, cx)
                 })
                 .ok();
         }));
@@ -1767,16 +1883,23 @@ impl Workbench {
             return;
         };
         let file = layers.project.path().to_owned();
-        let loaded =
-            loaded.unwrap_or_else(|| project_consent::scan(cx).load(&file, &layers.apply()));
-        let settings = project_consent::withhold(
-            cx,
-            &file,
-            &layers.user_settings(),
-            &layers.project_settings(),
-            layers.apply(),
-            loaded,
-        );
+        // A remote window's project layer is empty: the user's settings
+        // alone, which are theirs, have nothing to withhold, and the consent
+        // records and files here are this machine's, not the host's.
+        let settings = if self.is_remote(cx) {
+            layers.apply()
+        } else {
+            let loaded =
+                loaded.unwrap_or_else(|| project_consent::scan(cx).load(&file, &layers.apply()));
+            project_consent::withhold(
+                cx,
+                &file,
+                &layers.user_settings(),
+                &layers.project_settings(),
+                layers.apply(),
+                loaded,
+            )
+        };
         let lsp = &mut self.lsp;
         lsp.project_decisions = project_consent::decisions(cx);
         let mut manager = lock(&manager);
@@ -1904,6 +2027,7 @@ impl Workbench {
         if self.lsp.manager.is_none() && self.lsp.root_failed.is_some() {
             self.retry_lsp_root(&editors, cx);
         }
+        let resolver = self.lsp_resolver(cx);
         let lsp = &mut self.lsp;
         let (Some(manager), root) = (lsp.manager.clone(), lsp.root.as_deref()) else {
             return;
@@ -2130,12 +2254,12 @@ impl Workbench {
         }
         let generation = lsp.generation;
         for (buffer, path) in to_resolve {
-            let resolved = cx.background_spawn({
+            let resolved = resolver.clone().spawn(cx, {
                 let path = path.clone();
-                async move { resolve(&path) }
+                move |resolver| resolver.file(&path)
             });
             cx.spawn(async move |workbench, cx| {
-                let resolved = resolved.await;
+                let resolved = resolved.await.flatten();
                 workbench
                     .update(cx, |workbench, cx| {
                         let lsp = &mut workbench.lsp;
@@ -2212,14 +2336,16 @@ impl Workbench {
     /// Resolves the failed root again; if that fails and a save arrived
     /// meanwhile, once more.
     fn resolve_lsp_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let resolver = self.lsp_resolver(cx);
         let lsp = &mut self.lsp;
         lsp.root_retrying = true;
         lsp.root_save_pending = false;
         let generation = lsp.generation;
         let path = root.clone();
-        let resolved = cx.background_spawn(async move { dunce::canonicalize(&path) });
+        let resolved = resolver.spawn(cx, move |resolver| resolver.root(&path));
         lsp._root = Some(cx.spawn(async move |workbench, cx| {
-            let resolved = resolved.await;
+            let resolved =
+                (resolved.await).unwrap_or_else(|| Err(io::ErrorKind::Interrupted.into()));
             workbench
                 .update(cx, |workbench, cx| {
                     if workbench.lsp.generation != generation {
@@ -2640,6 +2766,14 @@ impl Workbench {
                 });
                 lsp.with_add_ons(buffer, lead)
             }
+        };
+        // A remote window's servers run on its host, which the tooltip
+        // names (design § 5).
+        let shown = match (&self.location, shown) {
+            (Some(ProjectLocation::Remote { host, .. }), Some((text, tone, tooltip))) => {
+                Some((text, tone, tooltip.on_host(&host.to_string())))
+            }
+            (_, shown) => shown,
         };
         if shown == self.lsp.shown {
             return;
@@ -3521,6 +3655,73 @@ fn diagnostic(item: fe_lsp::Diagnostic) -> (std::ops::Range<usize>, Diagnostic) 
     (item.range, diagnostic)
 }
 
+/// Where a window's root and files resolve for its servers.
+#[derive(Clone)]
+pub(crate) enum Resolver {
+    /// On this machine's disk.
+    Local,
+    /// On a remote window's host, off the main thread as its calls block.
+    Host(Arc<dyn FsHost>),
+}
+
+impl Resolver {
+    /// Runs `call` with this off the main thread: on the background
+    /// executor here, and on a thread of its own for a host, whose calls
+    /// wait on its link, for as long as that takes, holding no executor
+    /// thread. `None` if that thread couldn't start.
+    fn spawn<T: Send + 'static>(
+        self,
+        cx: &App,
+        call: impl FnOnce(&Resolver) -> T + Send + 'static,
+    ) -> Pin<Box<dyn Future<Output = Option<T>>>> {
+        if let Resolver::Local = self {
+            let task = cx.background_spawn(async move { call(&self) });
+            return Box::pin(async move { Some(task.await) });
+        }
+        let (sender, answer) = async_channel::bounded(1);
+        let started = std::thread::Builder::new()
+            .name(verbatim!("lsp host paths").into())
+            .spawn(move || {
+                sender.send_blocking(call(&self)).ok();
+            });
+        if let Err(error) = started {
+            log::warn!("couldn't resolve a path on the host: {error}");
+        }
+        Box::pin(async move { answer.recv().await.ok() })
+    }
+
+    /// The root, resolved.
+    fn root(&self, root: &Path) -> std::io::Result<PathBuf> {
+        match self {
+            Resolver::Local => dunce::canonicalize(root),
+            Resolver::Host(fs) => fs.canonicalize(root),
+        }
+    }
+
+    /// A file, resolved as [`resolve`] has it.
+    pub(crate) fn file(&self, path: &Path) -> Option<PathBuf> {
+        let Resolver::Host(fs) = self else {
+            return resolve(path);
+        };
+        match fs.canonicalize(path) {
+            Ok(resolved) => Some(resolved),
+            // A new file, by its folder: if its folder lists nothing by its
+            // name. Something there that doesn't resolve is a dangling
+            // symlink, which resolves to nothing, as here; so does a name
+            // whose folder can't be listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (name, folder) = (path.file_name()?, path.parent()?);
+                let entries = fs.list_dir(folder).ok()?;
+                if entries.iter().any(|entry| entry.name == name) {
+                    return None;
+                }
+                Some(fs.canonicalize(folder).ok()?.join(name))
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 /// `path` fully resolved, so through no `..` or symlink, its own
 /// included; `None` if it can't be (a dangling symlink too). A file that
 /// doesn't exist yet is resolved by its folder.
@@ -3580,6 +3781,11 @@ impl Workbench {
         self.lsp.user.clone()
     }
 
+    /// The jdtls bundles last handed to the manager, if any were.
+    pub(crate) fn lsp_java_bundles(&self) -> Option<Vec<PathBuf>> {
+        self.lsp.java_bundles.clone()
+    }
+
     /// Starts a manager for `root` as a root change does.
     pub(crate) fn lsp_start_manager(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         self.start_lsp_manager(Some(root), cx);
@@ -3594,6 +3800,14 @@ impl Workbench {
     /// launcher.
     pub(crate) fn lsp_manager(&self) -> Option<bool> {
         self.lsp.manager.as_ref().map(|_| self.lsp.local)
+    }
+
+    /// Whether there's a manager, and it was made with a [`RemoteLauncher`]
+    /// on the window's host, under the [`ConsentGate`].
+    pub(crate) fn lsp_remote_launcher(&self) -> Option<bool> {
+        let lsp = &self.lsp;
+        let on_host = (lsp.gate.as_ref()).is_some_and(|gate| gate.is_on_host());
+        (lsp.manager.as_ref()).map(|_| lsp.remote && on_host)
     }
 
     /// The instance the active editor's buffer's lead went to, if it was

@@ -152,6 +152,9 @@ workbench-lsp-log-empty =
     Root: { $root }
     Status: { $status }
 workbench-lsp-status-tooltip = Show Language Server Log
+# The first line of the status item's tooltip in a remote window: $host is
+# the ssh host its language servers run on, such as neon.
+workbench-lsp-status-on-host = Running on { $host }
 # Follows the lead's status text when an add-on that started has stopped
 # with an error. $name is the add-on's.
 workbench-lsp-status-add-on-stopped = { $name } stopped

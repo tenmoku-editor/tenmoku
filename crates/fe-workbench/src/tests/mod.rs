@@ -298,6 +298,9 @@ mod remote_no_ai;
 mod remote_open_shim;
 mod remote_pill;
 mod remote_port_toast;
+// A remote window on this machine's temporary folder, as an ssh:// URI.
+#[cfg(unix)]
+mod remote_lsp;
 mod remote_pty_window;
 mod remote_trust_not_local;
 mod remote_window;

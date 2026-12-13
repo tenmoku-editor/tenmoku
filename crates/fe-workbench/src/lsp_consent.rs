@@ -1333,6 +1333,8 @@ pub(crate) struct ConsentGate {
     /// The project settings file of the root its manager's settings are
     /// read from, if any: the only one whose consents it looks up.
     project_file: Option<PathBuf>,
+    /// Whether `inner` starts servers on another host, a remote window's.
+    on_host: bool,
 }
 
 /// The last launch checked of each server at each root.
@@ -1378,6 +1380,7 @@ impl ConsentGate {
                 .clone(),
             project: project::approved(cx),
             project_file: None,
+            on_host: false,
         }
     }
 
@@ -1389,6 +1392,25 @@ impl ConsentGate {
             project_file: file,
             ..self
         }
+    }
+
+    /// This gate, for a manager whose launcher starts its servers on
+    /// another host (D § 5): a launch matching an extension's grant is
+    /// refused before anything is bound to the grant's snapshot, since that
+    /// snapshot, and the package it was taken of, are on this machine, and
+    /// whatever the host has at those paths isn't what the user allowed.
+    /// Nothing else changes: any other launch passes to the host's.
+    pub(crate) fn on_host(self) -> Self {
+        Self {
+            on_host: true,
+            ..self
+        }
+    }
+
+    /// Whether it gates launches on another host ([`ConsentGate::on_host`]).
+    #[cfg(test)]
+    pub(crate) fn is_on_host(&self) -> bool {
+        self.on_host
     }
 
     /// Refuses a launch of `spec` at `root` that would run a workspace file
@@ -1488,6 +1510,18 @@ impl ServerLauncher for ConsentGate {
             .get(&spec.name)
             .filter(|grant| grant.spec.command == spec.command && grant.spec.args == spec.args)
             .cloned();
+        if self.on_host && grant.is_some() {
+            // Refused as it is, not worked out again: no change the user
+            // could grant would let this machine's package run there.
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                tr!(
+                    "workbench-extensions-lsp-consent-on-host",
+                    server = spec.name.as_str()
+                )
+                .to_string(),
+            ));
+        }
         let Some(grant) = grant else {
             self.check_files(spec, root)?;
             return self.inner.launch(spec, root, cancel);
@@ -1624,6 +1658,12 @@ impl ServerLauncher for ConsentGate {
             _running: Running::new(held.hold, self.snapshots.clone()),
         });
         Ok(io)
+    }
+
+    /// Whether `spec`'s command is there is the launcher's to say, so a
+    /// remote window's looks on its host.
+    fn finds(&self, spec: &ServerSpec, root: &Path) -> bool {
+        self.inner.finds(spec, root)
     }
 }
 

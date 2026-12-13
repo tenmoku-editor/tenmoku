@@ -389,6 +389,7 @@ workbench-extensions-lsp-consent-changed-since = { $server } isn't started: what
 workbench-extensions-lsp-consent-files-changed = { $server } isn't started: a file it runs changed since you allowed it
 workbench-extensions-lsp-consent-snapshot-missing = { $server } isn't started: the copy of the package you allowed is missing or changed
 workbench-extensions-lsp-consent-not-found = { $command } not found
+workbench-extensions-lsp-consent-on-host = { $server } isn't started on the remote host: it's an extension's server you allowed, which runs only from this computer's copy of the extension
 
 ## Snippets: extensions' and the user's (extension_snippets.rs,
 ## user_snippets.rs). `$at` is a byte offset in the snippet's body.

@@ -66,6 +66,12 @@
 //!     refused unless `ignoreIfNotExists`, and a folder unless
 //!     `recursive`. Editors of it stay open with their buffers, as the
 //!     tree's leave them.
+//! - **In a remote window**, only open files take edits: a closed file's
+//!   edits, or a file operation, anywhere in the edit refuse it whole
+//!   before anything changes ([`on_host_refused`]), as those read, write
+//!   and check files on this machine, not the host. An open buffer is
+//!   matched by its file as its servers have it, resolved on the host
+//!   ([`Workbench::lsp_resolved`]).
 //! - **applyEdit.** [`LspEvent::ApplyEdit`](fe_lsp::LspEvent::ApplyEdit),
 //!   handled with the other events, is applied on the main thread and
 //!   answered applied, or failed with the error. Its reply is claimed
@@ -192,6 +198,33 @@ fn refused_edit<'a>(edits: &'a [FileEdits], root: Option<&Path>) -> Option<&'a P
     })
 }
 
+/// The first file of `edits` that a remote window refuses the whole edit
+/// for: one it edits closed, or creates, renames or deletes, whichever way
+/// an operation it depends on went.
+fn on_host_refused(edits: &[FileEdits]) -> Option<&Path> {
+    let mut visited = HashSet::new();
+    edits.iter().find_map(|file| {
+        let mut pending = vec![&file.target];
+        while let Some(target) = pending.pop() {
+            match target {
+                EditTarget::Open { .. } => {}
+                EditTarget::Depends { made, skipped, .. } => {
+                    for branch in [made, skipped] {
+                        if let Ok(target) = &**branch
+                            && visited.insert((Arc::as_ptr(branch) as usize, file.path.as_path()))
+                        {
+                            pending.push(target);
+                        }
+                    }
+                }
+                // Closed, an operation, or what this doesn't know of.
+                _ => return Some(file.path.as_path()),
+            }
+        }
+        None
+    })
+}
+
 fn outside_message(path: &Path) -> String {
     String::from(tr!(
         "workbench-workbench-edit-outside",
@@ -229,7 +262,15 @@ impl Workbench {
         by_user: bool,
         cx: &mut Context<Self>,
     ) -> Result<AppliedEdits, String> {
-        if !by_user {
+        if self.is_remote(cx) {
+            // Nothing left to check against the root: every target is open.
+            if let Some(path) = on_host_refused(&edits) {
+                return Err(String::from(tr!(
+                    "workbench-workbench-edit-on-host",
+                    path = path.display().to_string()
+                )));
+            }
+        } else if !by_user {
             self.refuse_outside_root(&edits)?;
         }
         let mut applied = AppliedEdits { files: 0, edits: 0 };
@@ -306,17 +347,30 @@ impl Workbench {
         applied: &mut AppliedEdits,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        // Any window's: a closed file's edits are written under them.
-        let opened: HashSet<PathBuf> = (self.and_others(others, cx))
-            .flat_map(|workbench| workbench.opened_files(cx))
-            .collect();
+        // Any window's: a closed file's edits are written under them. Only
+        // a closed file's are checked against them, and they're resolved
+        // here, so they're looked for only then.
+        let closed_files =
+            (run.iter()).any(|(_, target)| matches!(target, EditTarget::Closed { .. }));
+        let opened: HashSet<PathBuf> = match closed_files {
+            true => (self.and_others(others, cx))
+                .flat_map(|workbench| workbench.opened_files(cx))
+                .collect(),
+            false => HashSet::new(),
+        };
         let mut targets = HashSet::new();
         let (mut open, mut closed) = (Vec::new(), Vec::new());
-        let root = self.canonical_root();
+        // Asked for only if a closed file is edited, which a remote
+        // window's edits never get this far with: the host's answer is
+        // over its link.
+        let mut root = None;
         for (path, target) in run {
             if !by_user
                 && matches!(target, EditTarget::Closed { .. })
-                && outside_root(&path, root.as_deref())
+                && outside_root(
+                    &path,
+                    root.get_or_insert_with(|| self.canonical_root()).as_deref(),
+                )
             {
                 return Err(outside_message(&path));
             }
@@ -771,8 +825,18 @@ impl Workbench {
                         )));
                     }
                 };
-                let now = model.path().and_then(lsp::resolve);
-                if now.is_none() || now != lsp::resolve(path) {
+                // As resolved for its servers: in a remote window, on its
+                // host, as `path`, the server's, was.
+                let (now, then) = if self.is_remote(cx) {
+                    let now = model.path().and_then(|now| {
+                        (self.and_others(others, cx))
+                            .find_map(|workbench| workbench.lsp_resolved(buffer, now))
+                    });
+                    (now, Some(path.to_owned()))
+                } else {
+                    (model.path().and_then(lsp::resolve), lsp::resolve(path))
+                };
+                if now.is_none() || now != then {
                     return Err(String::from(tr!(
                         "workbench-workbench-edit-renamed",
                         path = display.to_string()

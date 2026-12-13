@@ -16,6 +16,8 @@ use gpui::TestAppContext;
 #[cfg(unix)]
 mod alias_unresolved;
 #[cfg(unix)]
+mod on_host;
+#[cfg(unix)]
 mod symlink_entry;
 
 use crate::lsp_consent::{ConsentGate, ConsentStore, Decision, Entry};

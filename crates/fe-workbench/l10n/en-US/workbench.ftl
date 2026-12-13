@@ -198,6 +198,7 @@ workbench-workbench-edit-cant-write = can't write { $path }: { $error }
 # The same, after earlier files were written. $written lists them.
 workbench-workbench-edit-cant-write-after = can't write { $path }: { $error } ({ $written } already written)
 workbench-workbench-edit-outside = { $path } isn't in the project
+workbench-workbench-edit-on-host = { $path } isn't open: in a remote window, a language server's edits apply only to open files, and it doesn't create, rename or delete files
 workbench-workbench-edit-cant-create = can't create { $path }: { $error }
 workbench-workbench-edit-exists = { $path } already exists
 workbench-workbench-edit-is-folder = { $path } is a folder

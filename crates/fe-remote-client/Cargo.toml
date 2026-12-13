@@ -40,6 +40,14 @@ fe-remote-proto.workspace = true
 fe-net.workspace = true
 futures.workspace = true
 kiln-command.workspace = true
+# RemoteLauncher (src/lsp_launcher.rs): fe-lsp's launch seam, the
+# not-found message fe-lsp's own launcher gives, the log its wait writes
+# to, and the threads its blocking pipes are read and written on, as
+# fe-lsp's are on Windows.
+fe-lsp.workspace = true
+kiln-l10n.workspace = true
+log.workspace = true
+blocking.workspace = true
 # Packing a remote.dev_server binary as the archive the bootstrap unpacks.
 flate2.workspace = true
 tar.workspace = true
@@ -48,6 +56,9 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The fake language server RemoteLauncher's tests run on the host.
+fe-lsp = { workspace = true, features = ["test-support"] }
+async-io.workspace = true
 # What a local window's hosts answer, to hold the remote's replies to; with
 # `test-support`, the in-process server's trashes go to a test trash of the
 # process's own, never the user's.

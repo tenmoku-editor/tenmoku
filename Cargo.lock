@@ -2809,10 +2809,13 @@ dependencies = [
 name = "fe-remote-client"
 version = "0.4.0-preview.6"
 dependencies = [
+ "async-io",
  "base64 0.22.1",
+ "blocking",
  "fe-collab",
  "fe-git",
  "fe-host",
+ "fe-lsp",
  "fe-net",
  "fe-project",
  "fe-remote-client",
@@ -2822,6 +2825,8 @@ dependencies = [
  "flate2",
  "futures",
  "kiln-command",
+ "kiln-l10n",
+ "log",
  "ring",
  "serde",
  "sha2 0.10.9",

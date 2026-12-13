@@ -25,12 +25,15 @@
 //! whose link drops runs once more on the next connection, and a write
 //! fails with [`LinkError::Lost`] (D § 7). A reconnect waits out a
 //! [`Backoff`] and connects again with [`Connector::connect_resuming`]. Its [`Forwards`] forward ports
-//! through the protocol to `127.0.0.1` here (D § 8). An [`OpenRequest`] is
+//! through the protocol to `127.0.0.1` here (D § 8). A [`RemoteLauncher`]
+//! is fe-lsp's launcher over a window's `ProcessHost`: its language
+//! servers run on the host (D § 5). An [`OpenRequest`] is
 //! a remote terminal's `tenmoku file.rs` (D § 6).
 
 pub mod bootstrap;
 mod connect;
 mod fetch;
+mod lsp_launcher;
 mod reconnect;
 #[cfg(unix)]
 mod remote;
@@ -55,6 +58,7 @@ pub use fetch::{
     CACHE_DIR, Download, DownloadError, FetchError, Fetching, GRANTED_HOSTS, PUBLIC_KEY, RELEASES,
     VerifyError,
 };
+pub use lsp_launcher::{RemoteLauncher, SERVER_FIND_WITHIN};
 pub use reconnect::Backoff;
 #[cfg(unix)]
 pub use remote::{
