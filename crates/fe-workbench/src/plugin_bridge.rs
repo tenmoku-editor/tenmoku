@@ -983,10 +983,12 @@ pub(crate) fn open_editors(cx: &mut App) -> Vec<(u64, u64, Entity<EditorView>)> 
     let before = ids.open.len();
     ids.open.retain(|buffer, _| open.contains(buffer));
     let dropped = ids.open.len() < before;
+    let mut given = false;
     let listed = (editors.into_iter())
         .map(|(buffer, version, editor)| {
             let tracked = ids.open.entry(buffer).or_insert_with(|| {
                 ids.last += 1;
+                given = true;
                 Tracked {
                     id: ids.last,
                     seen: version,
@@ -1001,8 +1003,11 @@ pub(crate) fn open_editors(cx: &mut App) -> Vec<(u64, u64, Entity<EditorView>)> 
         })
         .collect();
     // Plugins hear of each id gone, and what's painted for them follows,
-    // before a buffer back in their reach is known by its new one.
-    if dropped {
+    // before a buffer back in their reach is known by its new one. A new id
+    // is followed and painted too: once it has one, [`reach_moved`] finds
+    // nothing to tell, and a bridge call may be what gave it, a link to its
+    // file retargeted into a root with nothing else saying so.
+    if dropped || given {
         crate::plugin_events::reach_changed(cx);
     }
     listed

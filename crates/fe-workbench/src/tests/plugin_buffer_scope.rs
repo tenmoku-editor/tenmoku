@@ -393,6 +393,38 @@ fn a_link_outside_the_root_retargeted_closes_its_buffer(cx: &mut TestAppContext)
     inbox.close();
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn a_link_retargeted_into_the_root_listed_before_the_poll_is_followed(cx: &mut TestAppContext) {
+    // `ext/link`, outside the root and its watcher, leads outside it too.
+    let root = folder("a.txt");
+    let elsewhere = folder("out.txt");
+    let ext = tempfile::tempdir().unwrap();
+    let link = ext.path().join("link");
+    std::os::unix::fs::symlink(elsewhere.path().join("out.txt"), &link).unwrap();
+    let (workbench, cx) = open_trusted_root(cx, root.path());
+    open(&workbench, link.clone(), cx);
+    let editor = cx.update(|_, cx| workbench.read(cx).file_editors(cx)[0].clone());
+    let inbox = Inbox::new(&Limits::default());
+    cx.cx.update(|cx| plugin_events::add(inbox.clone(), cx));
+    draw(cx);
+    assert_eq!(listed(cx), []);
+
+    // Retargeted into the root, and listed by a plugin before the recheck.
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(root.path().join("a.txt"), &link).unwrap();
+    let [(id, _)] = <[_; 1]>::try_from(listed(cx)).unwrap();
+    draw(cx);
+    let opened =
+        |event: &HostEvent| matches!(event, HostEvent::BufferOpened(opened) if opened.buffer == id);
+    assert!(inbox.pushed().iter().any(opened), "{:?}", inbox.pushed());
+
+    cx.cx.update(|cx| type_in(&editor, "x", cx));
+    draw(cx);
+    assert!(told_of_a_change(&inbox, id), "{:?}", inbox.pushed());
+    inbox.close();
+}
+
 #[gpui::test]
 fn a_trusted_remote_root_reaches_no_local_buffer(cx: &mut TestAppContext) {
     // A remote window on `remote`'s path at the ssh host `neon`, trusted;
