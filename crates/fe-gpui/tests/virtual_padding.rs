@@ -244,7 +244,7 @@ fn a_copy_across_padding_copies_only_the_text(cx: &mut TestAppContext) {
     let row = TEXT.find('\n').unwrap();
     view.update(cx, |view, cx| view.select_and_reveal(0..row, cx));
     park_then_draw(cx);
-    press("secondary-c", cx);
+    press("cmd-c", cx);
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some(&TEXT[..row]));
     let text = view.read_with(cx, |view, _| view.model().text().to_string());
