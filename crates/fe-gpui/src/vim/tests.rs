@@ -469,8 +469,8 @@ fn vim_layer_of_the_default_keymap(_: &mut TestAppContext) {
                             | "inline_edit && text_input"
                             | "editor"
                             | "editor && (!vim.enabled || vim.mode == insert || vim.mode == replace)"
-                            | "(project_panel || outline_panel || ReferencesPanel || problems_panel || runs_panel || debug_panel || quickfix_panel || search_results || git_panel) && vim && !editor && !text_input"
-                            | "(project_panel || outline_panel || ReferencesPanel || problems_panel || runs_panel || debug_panel || quickfix_panel || search_results || git_panel || git_log_panel || terminal_panel) && vim && !editor && !text_input"
+                            | "(project_panel || outline_panel || ReferencesPanel || problems_panel || runs_panel || ports_panel || debug_panel || quickfix_panel || search_results || git_panel) && vim && !editor && !text_input"
+                            | "(project_panel || outline_panel || ReferencesPanel || problems_panel || runs_panel || ports_panel || debug_panel || quickfix_panel || search_results || git_panel || git_log_panel || terminal_panel) && vim && !editor && !text_input"
                     )
                 ),
             "{diagnostic:?}"

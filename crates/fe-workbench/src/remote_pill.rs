@@ -15,9 +15,9 @@
 //! | Needs sign-in | key + `neon`, warning | Sign In, Disconnect |
 //!
 //! kiln-ui has no broken-link glyph, so Disconnected shows `CircleX`.
-//! Forwarded Ports opens the Ports tab, which phase 10 adds: until then
-//! it's disabled. A change of state is announced once, by its accessible
-//! name ([`RemotePill::announce`]).
+//! Forwarded Ports shows the window's Ports tab ([`crate::ports_panel`]);
+//! the count is the link's forwards'. A change of state is announced once,
+//! by its accessible name ([`RemotePill::announce`]).
 //!
 //! The pill's connection is the window's [`RemoteLink`]
 //! ([`crate::remote_window`]), which runs what the menu chooses.
@@ -103,9 +103,9 @@ impl PillAction {
         }
     }
 
-    /// Whether it can run yet: the Ports tab is phase 10's.
+    /// Whether it can run: each can.
     pub fn enabled(self) -> bool {
-        !matches!(self, PillAction::ForwardedPorts(_))
+        true
     }
 }
 

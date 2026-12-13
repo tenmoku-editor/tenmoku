@@ -114,6 +114,45 @@ workbench-remote-port-forward = Forward
 # The notice when a port can't be forwarded; its detail says why.
 workbench-remote-port-cant-forward = Couldn't forward port { $port }
 
+## The Ports tab (ports_panel.rs), in a remote window's bottom panel
+
+workbench-ports-title = Ports
+workbench-ports-column-port = Port
+workbench-ports-column-local = Local address
+workbench-ports-column-process = Process
+workbench-ports-column-source = Source
+# Beside a forward's local address when the local port it asked for was
+# taken, so it listens on the next free one. $port is the one asked for.
+workbench-ports-in-use = { $port } was in use
+# The Process column: the command name on the host, and its process id.
+workbench-ports-process = { $process } ({ $pid })
+workbench-ports-pid = pid { $pid }
+# The Source column: where the row's port came from.
+workbench-ports-source-detected = Detected
+workbench-ports-source-task = Task "{ $name }"
+workbench-ports-source-settings = Settings
+workbench-ports-source-added = Added
+# A row's buttons. Open in Browser forwards a detected port first.
+workbench-ports-open = Open in Browser
+workbench-ports-copy = Copy Address
+workbench-ports-stop = Stop Forwarding
+workbench-ports-forward = Forward
+# The header's button, which opens a field for a port to forward.
+workbench-ports-forward-a-port = Forward a Port…
+# The field takes the host's port, or the host's port and a local one.
+workbench-ports-field-placeholder = 3000 or 3000:13000
+workbench-ports-field-name = Port to forward
+workbench-ports-bad-port = Type a port, such as 3000, or the host's port and a local one, such as 3000:13000
+# Forward a Port… or a row's Forward while the window has no connection.
+workbench-ports-not-connected = Not connected to { $host }: reconnect, then forward the port
+workbench-ports-empty = No ports yet.
+workbench-ports-empty-hint = Ports your programs listen on appear here.
+# A row's name to a screen reader: "Port 5173, localhost:5174", then each
+# further part after a comma.
+workbench-ports-row = Port { $port }, { $local }
+workbench-ports-row-detected = Port { $port }, not forwarded
+workbench-ports-row-part = { $text }, { $part }
+
 ## The terminal (workbench_chrome.rs)
 
 workbench-chrome-terminal-name-placeholder = Terminal name…

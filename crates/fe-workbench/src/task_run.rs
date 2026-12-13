@@ -455,7 +455,7 @@ impl Workbench {
         let before: Vec<EntityId> = (terminal.read(cx).views()).map(Entity::entity_id).collect();
         let started = terminal.update(cx, |terminal, cx| terminal.add_task(&task, window, cx));
         if started {
-            let ports = self.declare_ports(&task.ports, cx);
+            let ports = self.declare_ports(&task.label, &task.ports, cx);
             // Before its first layout, when its session starts.
             let reading = reading.map(|(keep, reading)| {
                 let captured: Captured = Arc::new(Mutex::new(Capture::new(keep)));
@@ -478,10 +478,11 @@ impl Workbench {
 
     /// The ports a task or launch configuration says it listens on, as it
     /// starts: a remote window's detected ports are told of them, to forward
-    /// each as it appears, until the run drops what this returns. `None` in
-    /// a local window.
+    /// each as it appears, until the run drops what this returns. The Ports
+    /// tab names `name` as their source. `None` in a local window.
     pub(crate) fn declare_ports(
         &self,
+        name: &str,
         ports: &[PortForward],
         cx: &mut Context<Self>,
     ) -> Option<Subscription> {
@@ -491,10 +492,10 @@ impl Workbench {
             && let Some(link) = crate::remote_window::link_of(host, cx)
         {
             let ports = ports.iter().filter_map(PortForward::resolve).collect();
-            return link.update(cx, |link, cx| link.declare_ports(ports, cx));
+            return link.update(cx, |link, cx| link.declare_ports(name, ports, cx));
         }
         #[cfg(not(unix))]
-        let _ = (ports, cx);
+        let _ = (name, ports, cx);
         None
     }
 

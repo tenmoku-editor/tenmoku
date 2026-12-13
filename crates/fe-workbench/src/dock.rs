@@ -67,6 +67,7 @@ use crate::{
     lean_goals_panel::LeanGoalsPanel,
     outline_panel::CaretSymbol,
     plugin_panel::PluginPanel,
+    ports_panel::{self, PortsPanel},
     runs_panel::{self, RunsPanel},
     search_panel::{self, SearchPanel},
 };
@@ -290,6 +291,10 @@ pub(crate) const PROBLEMS_BUTTON: &str = DockPanel::Problems.0.0;
 /// The Runs tool window's id in the bottom dock, and its rail button's.
 pub(crate) const RUNS_BUTTON: &str = runs_panel::PANEL;
 
+/// The Ports tool window's id in the bottom dock, a remote window's only
+/// ([`crate::ports_panel`]). It has no rail button and doesn't move.
+pub(crate) const PORTS_BUTTON: &str = ports_panel::PANEL;
+
 /// The Debug tool window's id in the bottom dock, and its rail button's.
 pub(crate) const DEBUG_BUTTON: &str = debug_panel::PANEL;
 
@@ -366,9 +371,9 @@ impl Place {
         }
     }
 
-    /// Where `panel` is by default.
+    /// Where `panel` is by default: the Ports tab's is the bottom panel.
     pub(crate) fn default_of(panel: PanelId) -> Self {
-        match BOTTOM_TOOLS.contains(&panel.0) {
+        match BOTTOM_TOOLS.contains(&panel.0) || panel.0 == PORTS_BUTTON {
             true => Place::Bottom,
             false => Place::Sidebar,
         }
@@ -576,6 +581,26 @@ impl DockItem for RunsPanel {
     }
 }
 
+/// The bottom panel's Ports tool window, in remote windows, titled from the
+/// catalogue. Shown, it takes focus.
+impl DockItem for PortsPanel {
+    fn id(&self) -> PanelId {
+        PanelId(PORTS_BUTTON)
+    }
+
+    fn title(&self, _: &App) -> SharedString {
+        tr!("workbench-ports-title")
+    }
+
+    fn icon(&self, _: &App) -> Icon {
+        ports_panel::ICON
+    }
+
+    fn focus_on_show(&self) -> bool {
+        true
+    }
+}
+
 /// The bottom panel's Debug tool window, titled from the catalogue. A
 /// session shows it without taking focus; `debug.show_panels` focuses it.
 impl DockItem for DebugPanel {
@@ -721,6 +746,8 @@ pub struct Dock {
     /// the bottom panel's, and where each is: where its manifest says.
     plugin_panels: Vec<Entity<PluginPanel>>,
     plugin_places: HashMap<PanelId, Place>,
+    /// The Ports tab's focus, in a remote window's bottom panel.
+    ports_focus: Option<FocusHandle>,
     /// What Changes' and Problems' badges count: the changed files and the
     /// errors.
     changed_files: usize,
@@ -917,6 +944,7 @@ impl Dock {
             remote,
             plugin_panels: Vec::new(),
             plugin_places: HashMap::new(),
+            ports_focus: None,
             changed_files: 0,
             errors: 0,
             debug_joined: false,
@@ -1404,8 +1432,18 @@ impl Dock {
         self.plugin_places.get(&id).copied()
     }
 
-    /// The focus of plugin panel `id`, in either dock.
+    /// The Ports tab is in the bottom panel, with `focus`: the workbench
+    /// finds it as it finds a plugin's panel ([`Dock::plugin_panel_focus`]).
+    pub(crate) fn set_ports_focus(&mut self, focus: FocusHandle) {
+        self.ports_focus = Some(focus);
+    }
+
+    /// The focus of plugin panel `id`, in either dock, or of the Ports
+    /// tab, the other bottom tool window that only some windows have.
     pub(crate) fn plugin_panel_focus(&self, id: PanelId, cx: &App) -> Option<FocusHandle> {
+        if id.0 == PORTS_BUTTON {
+            return self.ports_focus.clone();
+        }
         (self.plugin_panels.iter())
             .find(|panel| panel.read(cx).dock_id() == id)
             .map(|panel| panel.focus_handle(cx))

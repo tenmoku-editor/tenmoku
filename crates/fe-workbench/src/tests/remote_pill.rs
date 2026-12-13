@@ -174,8 +174,8 @@ fn each_state_has_its_menu() {
         };
         assert_eq!(pill.menu(), menu, "{state:?}");
     }
-    // The Ports tab is phase 10's.
-    assert!(!PillAction::ForwardedPorts(2).enabled());
+    // It opens the Ports tab.
+    assert!(PillAction::ForwardedPorts(2).enabled());
     assert_eq!(
         plain(PillAction::ForwardedPorts(2).title()),
         "Forwarded Ports (2)"

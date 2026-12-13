@@ -328,6 +328,10 @@ pub struct Workbench {
     pub(crate) runs_panel: Entity<crate::runs_panel::RunsPanel>,
     /// The bottom panel's Debug tool window ([`crate::debug_panel`]).
     pub(crate) debug_panel: Entity<crate::debug_panel::DebugPanel>,
+    /// A remote window's Ports tab in the bottom panel
+    /// ([`crate::ports_panel`]), once it has joined its host's link, and
+    /// what clears `bottom_from_sidebar` as focus leaves it.
+    pub(crate) ports_panel: Option<(Entity<crate::ports_panel::PortsPanel>, Subscription)>,
     /// What's going on in the background, the runs' among it
     /// ([`crate::operations`]).
     pub(crate) operations: Entity<crate::operations::Operations>,
@@ -957,6 +961,7 @@ impl Workbench {
             runs,
             runs_panel,
             debug_panel,
+            ports_panel: None,
             operations,
             toolbar_picker,
             breadcrumbs: true,

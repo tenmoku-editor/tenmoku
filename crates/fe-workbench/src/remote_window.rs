@@ -23,7 +23,9 @@
 //!   and offers the ports the session's programs listen on
 //!   ([`crate::remote_ports`]), with the toasts in the link's first window.
 //!   A resumed link keeps both; a disconnect drops them, and the next
-//!   connection makes them again.
+//!   connection makes them again. The pill counts the forwards, and each
+//!   window's Ports tab ([`crate::ports_panel`]) lists them with the ports
+//!   heard of ([`RemoteLink::port_rows`]).
 //! - **A dropped link** (D § 7): EOF, or the heartbeat's missed pongs, puts
 //!   every window on the host in Reconnecting, with one toast, kept in the
 //!   inbox, and the link is dialed again on [`fe_remote_client::Backoff`]'s
@@ -79,6 +81,7 @@ use kiln_l10n::{tr, verbatim};
 use crate::remote_ports::{self, RemotePorts};
 use crate::{
     Workbench,
+    ports_panel::PortRow,
     remote_pill::{PillAction, PillState, RemotePill},
 };
 
@@ -208,8 +211,9 @@ struct Reconnecting {
 struct Ports {
     /// Offers the ports the host reports, and holds the forwards.
     detected: Entity<RemotePorts>,
-    #[cfg(test)]
     forwards: Arc<fe_remote_client::Forwards>,
+    /// Tells the link's observers (the pill, the Ports tabs) of a change.
+    _changed: gpui::Subscription,
 }
 
 /// A host's connection, shared by every window on it.
@@ -227,6 +231,9 @@ pub(crate) struct RemoteLink {
     /// disconnects.
     #[cfg(unix)]
     ports: Option<Ports>,
+    /// The Ports tab's rows, in place of the connection's: the
+    /// screenshots' ([`show_remote_ports`]).
+    shown_ports: Option<Vec<PortRow>>,
     /// The connect's steps and how it ended, until there's a connection,
     /// whose own log Show Log shows then; once that connection has gone,
     /// its log, kept, and how it went.
@@ -294,6 +301,7 @@ impl RemoteLink {
             conn: None,
             #[cfg(unix)]
             ports: None,
+            shown_ports: None,
             log: String::new(),
             attempt: 0,
             dialing: false,
@@ -673,6 +681,7 @@ impl RemoteLink {
             rtt: None,
             ports: 0,
         };
+        self.count_forwards();
         // The link dropping: tried again, resuming the session.
         let attempt = self.attempt;
         self._lost = current.map(|connection| {
@@ -757,11 +766,86 @@ impl RemoteLink {
             detected.already_forwarded(forwards.list().iter().map(|forward| forward.host_port));
             detected
         });
+        let changed = cx.observe(&detected, |link, _, cx| {
+            link.count_forwards();
+            cx.notify();
+        });
         Some(Ports {
             detected,
-            #[cfg(test)]
             forwards,
+            _changed: changed,
         })
+    }
+
+    /// The pill counts the forwards while connected (`neon · 2`).
+    #[cfg(unix)]
+    fn count_forwards(&mut self) {
+        let count = (self.ports.as_ref()).map_or(0, |open| open.forwards.list().len());
+        if let PillState::Connected { ports, .. } = &mut self.state {
+            *ports = count;
+        }
+    }
+
+    /// The Ports tab's rows (design § 6): each forward, with the process
+    /// the host heard on its port and where it came from, and the ports
+    /// heard of that aren't forwarded; none with no connection.
+    pub(crate) fn port_rows(&self, cx: &App) -> Vec<PortRow> {
+        if let Some(rows) = &self.shown_ports {
+            return rows.clone();
+        }
+        #[cfg(unix)]
+        if let Some(open) = &self.ports {
+            use crate::ports_panel::PortSource;
+            use fe_remote_client::ForwardSource;
+            let forwarded = (open.forwards.list().into_iter())
+                .map(|forward| PortRow {
+                    port: forward.host_port,
+                    local: Some(forward.local.port()),
+                    requested: forward.requested,
+                    process: None,
+                    pid: None,
+                    source: match forward.source {
+                        ForwardSource::Settings => PortSource::Settings,
+                        ForwardSource::Added => PortSource::Added,
+                    },
+                })
+                .collect();
+            return open.detected.read(cx).rows(forwarded);
+        }
+        #[cfg(not(unix))]
+        let _ = cx;
+        Vec::new()
+    }
+
+    /// Forwards host `port` at `local` as the user asks (Forward a Port…,
+    /// a row's Forward or Open in Browser), opening it in the browser
+    /// once forwarded if `open`. False with no connection to forward it
+    /// over.
+    pub(crate) fn forward_port(
+        &self,
+        port: u16,
+        local: u16,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        #[cfg(unix)]
+        if let Some(ports) = &self.ports {
+            (ports.detected).update(cx, |detected, cx| detected.add(port, local, open, cx));
+            return true;
+        }
+        #[cfg(not(unix))]
+        let _ = (port, local, open, cx);
+        false
+    }
+
+    /// Stops forwarding host `port` (a row's Stop Forwarding).
+    pub(crate) fn stop_port(&self, port: u16, cx: &mut Context<Self>) {
+        #[cfg(unix)]
+        if let Some(ports) = &self.ports {
+            (ports.detected).update(cx, |detected, cx| detected.stop_forwarding(port, cx));
+        }
+        #[cfg(not(unix))]
+        let _ = (port, cx);
     }
 
     /// Declares the ports, each the host's and the local one it asks for,
@@ -771,11 +855,12 @@ impl RemoteLink {
     #[cfg(unix)]
     pub(crate) fn declare_ports(
         &self,
+        name: &str,
         ports: Vec<(u16, u16)>,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Subscription> {
         let open = self.ports.as_ref()?;
-        Some((open.detected).update(cx, |detected, cx| detected.declare(ports, cx)))
+        Some((open.detected).update(cx, |detected, cx| detected.declare(name, ports, cx)))
     }
 
     /// The window the detected ports' toasts show in.
@@ -1145,7 +1230,10 @@ pub fn attach_remote(workbench: &Entity<Workbench>, window: &mut Window, cx: &mu
         })),
         cx,
     );
-    workbench.update(cx, |workbench, cx| workbench.record_remote_root(cx));
+    workbench.update(cx, |workbench, cx| {
+        workbench.record_remote_root(cx);
+        workbench.add_ports_tab(link.clone(), window, cx);
+    });
     crate::workbench::recent_picker::record_location(location.clone(), cx);
     let released = link.downgrade();
     cx.observe_release(workbench, move |_, cx| {
@@ -1228,6 +1316,20 @@ pub fn show_remote_state(location: &ProjectLocation, state: PillState, cx: &mut 
         #[cfg(unix)]
         link.pending.failed();
         link.set_state(state, cx);
+    });
+}
+
+/// Gives the Ports tab of each window on the remote `location`'s host
+/// `rows` in place of its connection's: the screenshots'.
+#[doc(hidden)]
+pub fn show_remote_ports(location: &ProjectLocation, rows: Vec<PortRow>, cx: &mut App) {
+    let ProjectLocation::Remote { host, path } = location else {
+        return;
+    };
+    let link = link_for(host, path, cx);
+    link.update(cx, |link, cx| {
+        link.shown_ports = Some(rows);
+        cx.notify();
     });
 }
 
@@ -1512,8 +1614,11 @@ pub(crate) fn run_action(
                     .ok();
             }
         }
-        // The Ports tab is phase 10's.
-        PillAction::ForwardedPorts(_) => {}
+        PillAction::ForwardedPorts(_) => {
+            if let Some(workbench) = workbench.upgrade() {
+                workbench.update(cx, |workbench, cx| workbench.show_ports(window, cx));
+            }
+        }
     }
 }
 

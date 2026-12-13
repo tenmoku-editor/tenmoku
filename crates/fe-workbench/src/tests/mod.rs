@@ -259,6 +259,7 @@ mod plugin_buffer_scope;
 mod plugin_edit_origin;
 mod plugin_log_budget;
 mod plugin_main_thread_wait;
+mod ports_panel;
 mod pre_commit_checks;
 mod problems_ask_agent;
 mod problems_b3;

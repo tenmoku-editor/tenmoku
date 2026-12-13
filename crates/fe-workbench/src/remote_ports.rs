@@ -18,6 +18,11 @@
 //! alone stops, unless the setting is `forward`. A port is offered once: one that closes and listens again isn't offered again,
 //! nor is one the window forwarded. A port is forwarded once, unless the
 //! forward fails, which says why in an error toast.
+//!
+//! The Ports tab ([`crate::ports_panel`]) lists the forwards and the ports
+//! heard of ([`RemotePorts::rows`]), forwards a port the user names
+//! ([`RemotePorts::add`]) and stops one ([`RemotePorts::stop_forwarding`]).
+//! A change to either is told to observers.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -30,6 +35,7 @@ use gpui::{App, AppContext as _, Context, Subscription, Task, WeakEntity};
 use kiln_l10n::{tr, verbatim};
 
 use crate::Workbench;
+use crate::ports_panel::{PortRow, PortSource};
 use crate::workbench::toast::Toast;
 
 /// Forwards a host port, the first, here, from a background thread, asking
@@ -141,6 +147,13 @@ impl Ledger {
         }
     }
 
+    /// `port` is no longer wanted, whoever asked (Stop Forwarding). Whether
+    /// a forward of it is in flight: that one is stopped as it lands.
+    pub(crate) fn unwant(&mut self, port: u16) -> bool {
+        self.wanted.remove(&port);
+        self.busy.contains(&port)
+    }
+
     /// No run declares `port` any more. Whether to stop its forward now:
     /// one in flight is stopped as it lands.
     pub(crate) fn give_up(&mut self, port: u16) -> bool {
@@ -188,6 +201,11 @@ pub(crate) struct RemotePorts {
     stop: Stopper,
     /// The ports the host's last report named.
     listening: HashSet<u16>,
+    /// That report, for the Ports tab's processes.
+    heard: Vec<Listening>,
+    /// The ports the user forwarded (Forward a Port…, a row's Forward):
+    /// the Ports tab's "Added".
+    added: HashSet<u16>,
     /// The ports offered, or left to `remote.auto_forward`: each is, on
     /// its first appearance only.
     offered: HashSet<u16>,
@@ -199,6 +217,8 @@ pub(crate) struct RemotePorts {
     /// The ports the runs under way declare, each with every run declaring
     /// it, by its number, and the local port that run asks for.
     declared: HashMap<u16, Vec<(u64, u16)>>,
+    /// The name of each run under way that declares ports, by its number.
+    runs: HashMap<u64, String>,
     /// The number the next declaration gets.
     next_run: u64,
     /// Where a declaration says it's over.
@@ -243,10 +263,13 @@ impl RemotePorts {
             forward,
             stop,
             listening: HashSet::new(),
+            heard: Vec::new(),
+            added: HashSet::new(),
             offered: HashSet::new(),
             ledger: Ledger::default(),
             configured: HashMap::new(),
             declared: HashMap::new(),
+            runs: HashMap::new(),
             next_run: 0,
             over,
             _over: ended,
@@ -257,20 +280,25 @@ impl RemotePorts {
     /// `ports`, which a run or task configuration declares, each the host's
     /// port and the local one it asks for, are forwarded without asking:
     /// now, those listening already, and the others when they appear. The
-    /// run holds what this returns, and drops it as it ends.
+    /// run holds what this returns, and drops it as it ends. The Ports tab
+    /// names the run, `name`, as their source.
     pub(crate) fn declare(
         &mut self,
+        name: &str,
         ports: impl IntoIterator<Item = (u16, u16)>,
         cx: &mut Context<Self>,
     ) -> Subscription {
         self.next_run += 1;
         let run = self.next_run;
+        self.runs.insert(run, name.to_owned());
         for (port, local) in ports {
             self.declared.entry(port).or_default().push((run, local));
             if self.listening.contains(&port) {
                 self.forward_declared(port, cx);
             }
         }
+        // A forward's source may be the run's now.
+        cx.notify();
         let over = self.over.clone();
         Subscription::new(move || {
             over.try_send(run).ok();
@@ -281,6 +309,7 @@ impl RemotePorts {
     /// forwards made for them stop.
     fn release(&mut self, run: u64, cx: &mut Context<Self>) {
         let mut given_up = Vec::new();
+        self.runs.remove(&run);
         self.declared.retain(|&port, runs| {
             runs.retain(|&(declaring, _)| declaring != run);
             if runs.is_empty() {
@@ -293,6 +322,14 @@ impl RemotePorts {
                 (self.stop)(port);
             }
         }
+        // A forward stopped, or its source is no longer the run's.
+        cx.notify();
+    }
+
+    /// The name of the latest run under way that declares `port`.
+    fn declarer(&self, port: u16) -> Option<String> {
+        let &(run, _) = self.declared.get(&port)?.last()?;
+        self.runs.get(&run).cloned()
     }
 
     /// Forwards a port a run declares, at the local port `remote.ports`
@@ -326,7 +363,73 @@ impl RemotePorts {
         self.workbench = workbench;
     }
 
+    /// Forwards host `port` at `local`, as the user asked (Forward a Port…,
+    /// a row's Forward), then opens it in the browser if `open`. It outlasts
+    /// any run that declares it.
+    pub(crate) fn add(&mut self, port: u16, local: u16, open: bool, cx: &mut Context<Self>) {
+        self.added.insert(port);
+        self.offered.insert(port);
+        self.forward(port, local, false, open, cx);
+        self.ledger.keep(port);
+        cx.notify();
+    }
+
+    /// Stops forwarding host `port` (a row's Stop Forwarding), whoever
+    /// forwarded it. It isn't offered again while it listens.
+    pub(crate) fn stop_forwarding(&mut self, port: u16, cx: &mut Context<Self>) {
+        self.added.remove(&port);
+        self.offered.insert(port);
+        if !self.ledger.unwant(port) {
+            (self.stop)(port);
+        }
+        cx.notify();
+    }
+
+    /// The Ports tab's rows: `forwarded`, the window's forwards as they
+    /// listen (each its source Settings or Added), each with the process
+    /// the host heard on its port and where it came from, then the ports
+    /// heard of that aren't forwarded, dimmed; by port.
+    pub(crate) fn rows(&self, forwarded: Vec<PortRow>) -> Vec<PortRow> {
+        let process = |port: u16| {
+            let heard = self.heard.iter().find(|heard| heard.port == port);
+            let pid = heard.map(|heard| heard.pid).filter(|&pid| pid != 0);
+            (heard.and_then(|heard| heard.process.clone()), pid)
+        };
+        let mut rows: Vec<PortRow> = (forwarded.into_iter())
+            .map(|mut row| {
+                row.source = match row.source {
+                    PortSource::Settings => PortSource::Settings,
+                    _ if self.added.contains(&row.port) => PortSource::Added,
+                    _ if let Some(name) = self.declarer(row.port) => PortSource::Task(name),
+                    _ => PortSource::Detected,
+                };
+                (row.process, row.pid) = process(row.port);
+                row
+            })
+            .collect();
+        for heard in &self.heard {
+            if rows.iter().any(|row| row.port == heard.port) {
+                continue;
+            }
+            let (process, pid) = process(heard.port);
+            rows.push(PortRow {
+                port: heard.port,
+                local: None,
+                requested: heard.port,
+                process,
+                pid,
+                source: PortSource::Detected,
+            });
+        }
+        rows.sort_by_key(|row| row.port);
+        rows
+    }
+
     fn report(&mut self, report: &[Listening], cx: &mut Context<Self>) {
+        if self.heard != report {
+            self.heard = report.to_vec();
+            cx.notify();
+        }
         let before = std::mem::take(&mut self.listening);
         self.listening = report.iter().map(|listening| listening.port).collect();
         let appeared: Vec<u16> = (report.iter())
@@ -406,6 +509,7 @@ impl RemotePorts {
 
     fn done(&mut self, start: Start, forwarded: io::Result<SocketAddr>, cx: &mut Context<Self>) {
         let port = start.port;
+        cx.notify();
         match (self.ledger.done(start, forwarded.is_ok()), forwarded) {
             (Done::Open, Ok(local)) => {
                 cx.open_url(&format!(verbatim!("http://localhost:{}"), local.port()));
@@ -418,6 +522,7 @@ impl RemotePorts {
                 self.start(start, cx);
             }
             (Done::Failed, Err(error)) => {
+                self.added.remove(&port);
                 log::warn!("can't forward port {port}: {error}");
                 let title = tr!(
                     "workbench-remote-port-cant-forward",

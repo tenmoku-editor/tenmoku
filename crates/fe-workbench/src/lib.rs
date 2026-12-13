@@ -136,6 +136,7 @@ mod plugin_manage;
 mod plugin_paint;
 mod plugin_panel;
 mod plugin_prompt;
+mod ports_panel;
 mod pre_commit_checks;
 mod preserve_case;
 mod process_picker;
@@ -256,13 +257,15 @@ pub use plugin_panel::{PanelEvent as PluginPanelEvent, PanelEvents, PluginPanel,
 pub use plugin_prompt::{
     PendingPluginGrant, PluginAnswer, PluginAsk, plugin_prompt_text, show_plugin_prompt,
 };
+pub use ports_panel::{PortRow, PortSource};
 pub use project_panel::{PANEL_WIDTH, PanelEvent, ProjectPanel};
 pub use quick_open::QuickOpen;
 pub use references_panel::ReferencesPanel;
 pub use remote_pill::{Pill, PillAction, PillState};
 pub use remote_window::{
     Dial, Dialer, attach_remote, open_remote, pill_state_of, remote_hosts, remote_wait_refusal,
-    root_path, set_dialer, set_remote_window_opener, show_remote_state, ssh_dialer,
+    root_path, set_dialer, set_remote_window_opener, show_remote_ports, show_remote_state,
+    ssh_dialer,
 };
 pub use search_panel::SearchPanel;
 pub use setup_launch::{SetupLaunch, begin_setup, offer_setup, offer_whats_new};

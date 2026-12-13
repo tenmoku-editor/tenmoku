@@ -116,7 +116,9 @@ impl Offered<'_> {
     /// A run or task configuration declares `port`: the run's place in
     /// [`Self::runs`].
     fn declare(&mut self, port: u16) -> usize {
-        let run = (self.ports).update(self.cx, |ports, cx| ports.declare([(port, port)], cx));
+        let run = (self.ports).update(self.cx, |ports, cx| {
+            ports.declare("dev", [(port, port)], cx)
+        });
         self.runs.push(Some(run));
         draw(self.cx);
         self.runs.len() - 1

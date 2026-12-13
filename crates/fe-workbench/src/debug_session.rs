@@ -1501,7 +1501,7 @@ impl Workbench {
                 });
             }
         }
-        let ports = self.declare_ports(&config.ports, cx);
+        let ports = self.declare_ports(&config.name, &config.ports, cx);
         debugger.update(cx, |debugger, _| debugger.ports = ports);
         config.args.extend(args);
         let (task, bin) = match &config.pre_launch {
