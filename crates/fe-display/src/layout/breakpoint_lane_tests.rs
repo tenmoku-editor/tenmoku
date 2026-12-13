@@ -2,10 +2,8 @@
 //! ([`Gutter::breakpoint_lane`], [`Frame::breakpoint_lane`]), against the
 //! fake monospace measurer of [`crate::layout::tests`].
 
-use fe_buffer::Buffer;
-
 use crate::layout::{
-    tests::{CELL, LINE, Line, Mono, WIDTH, rect},
+    tests::{CELL, Line, WIDTH, lay_out_columns, rect},
     *,
 };
 
@@ -14,43 +12,7 @@ const TEXT: &str = "a {\n  x\n}\nz";
 /// Lays out [`TEXT`] in a 400 × 200 editor with `gutter`'s columns, after an
 /// annotation column `annotation` wide.
 fn lay_out(gutter: &Gutter, annotation: f32) -> Frame<Line> {
-    let buffer = Buffer::new(TEXT);
-    let display = DisplayMap::new(buffer.current(), 4);
-    let selections = [ResolvedSelection {
-        range: 0..0,
-        reversed: false,
-    }];
-    let input = FrameInput {
-        display: &display,
-        tab_size: 4,
-        selections: &selections,
-        primary_head: 0,
-        scroll: Vec2::default(),
-        autoscroll: false,
-        width: WIDTH,
-        height: 200.,
-        line_height: LINE,
-        em: CELL,
-        styles: FrameStyles {
-            text: "text",
-            line_number: "number",
-            active_line_number: "active",
-        },
-    };
-    let (blocks, mut long_rows) = (BlockMap::default(), LongRows::default());
-    layout_frame_with_gutter_and_hints(
-        &input,
-        gutter,
-        annotation,
-        &blocks,
-        None,
-        &[],
-        &mut Mono,
-        &mut long_rows,
-        &mut Mono,
-        |_| Vec::new(),
-        |rows: Range<u32>| rows.filter(|row| *row == 0).collect(),
-    )
+    lay_out_columns(TEXT, WIDTH, 0..0, Some(gutter), Some(annotation), &[0])
 }
 
 fn with_lane(lane: f32) -> Gutter {

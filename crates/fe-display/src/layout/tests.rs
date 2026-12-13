@@ -148,6 +148,83 @@ fn lay_out_display(
     (frame, buffer.current().text().clone())
 }
 
+/// Lays out `text` in a `width` × 200 editor with `selected` selected and
+/// the fold candidates among rows `folds`: with `gutter`'s columns after an
+/// annotation column `annotation` wide, or with the gutter in ems, through
+/// [`layout_frame_with_annotation_column`], or [`layout_frame_with_inlay`]
+/// for no `annotation`.
+pub(super) fn lay_out_columns(
+    text: &str,
+    width: f32,
+    selected: Range<usize>,
+    gutter: Option<&Gutter>,
+    annotation: Option<f32>,
+    folds: &[u32],
+) -> Frame<Line> {
+    let buffer = Buffer::new(text);
+    let display = DisplayMap::new(buffer.current(), 4);
+    let primary_head = selected.end;
+    let selections = [ResolvedSelection {
+        range: selected,
+        reversed: false,
+    }];
+    let input = FrameInput {
+        display: &display,
+        tab_size: 4,
+        selections: &selections,
+        primary_head,
+        scroll: Vec2::default(),
+        autoscroll: false,
+        width,
+        height: 200.,
+        line_height: LINE,
+        em: CELL,
+        styles: FrameStyles {
+            text: "text",
+            line_number: "number",
+            active_line_number: "active",
+        },
+    };
+    let (blocks, mut long_rows) = (BlockMap::default(), LongRows::default());
+    let candidates = |rows: Range<u32>| rows.filter(|row| folds.contains(row)).collect();
+    match (gutter, annotation) {
+        (Some(gutter), annotation) => layout_frame_with_gutter_and_hints(
+            &input,
+            gutter,
+            annotation.unwrap_or(0.),
+            &blocks,
+            None,
+            &[],
+            &mut Mono,
+            &mut long_rows,
+            &mut Mono,
+            |_| Vec::new(),
+            candidates,
+        ),
+        (None, Some(annotation)) => layout_frame_with_annotation_column(
+            &input,
+            annotation,
+            &blocks,
+            None,
+            &mut Mono,
+            &mut long_rows,
+            &mut Mono,
+            |_| Vec::new(),
+            candidates,
+        ),
+        (None, None) => layout_frame_with_inlay(
+            &input,
+            &blocks,
+            None,
+            &mut Mono,
+            &mut long_rows,
+            &mut Mono,
+            |_| Vec::new(),
+            candidates,
+        ),
+    }
+}
+
 pub(super) fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
     Rect {
         x,

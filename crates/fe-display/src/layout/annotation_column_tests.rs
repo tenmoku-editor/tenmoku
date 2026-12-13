@@ -1,10 +1,8 @@
 //! The annotation column left of the gutter, against the fake monospace
 //! measurer of [`crate::layout::tests`].
 
-use fe_buffer::Buffer;
-
 use crate::layout::{
-    tests::{CELL, LINE, Line, Mono, WIDTH, rect},
+    tests::{CELL, Line, WIDTH, lay_out_columns, rect},
     *,
 };
 
@@ -18,54 +16,7 @@ fn lay_out(annotation: Option<f32>) -> Frame<Line> {
 
 /// [`lay_out`] in an editor `width` wide, with `selected` selected.
 fn lay_out_selected(annotation: Option<f32>, width: f32, selected: Range<usize>) -> Frame<Line> {
-    let buffer = Buffer::new(TEXT);
-    let display = DisplayMap::new(buffer.current(), 4);
-    let selections = [ResolvedSelection {
-        range: selected.clone(),
-        reversed: false,
-    }];
-    let input = FrameInput {
-        display: &display,
-        tab_size: 4,
-        selections: &selections,
-        primary_head: selected.end,
-        scroll: Vec2::default(),
-        autoscroll: false,
-        width,
-        height: 200.,
-        line_height: LINE,
-        em: CELL,
-        styles: FrameStyles {
-            text: "text",
-            line_number: "number",
-            active_line_number: "active",
-        },
-    };
-    let (blocks, mut long_rows) = (BlockMap::default(), LongRows::default());
-    let candidates = |rows: Range<u32>| rows.filter(|row| [0, 3].contains(row)).collect();
-    match annotation {
-        Some(width) => layout_frame_with_annotation_column(
-            &input,
-            width,
-            &blocks,
-            None,
-            &mut Mono,
-            &mut long_rows,
-            &mut Mono,
-            |_| Vec::new(),
-            candidates,
-        ),
-        None => layout_frame_with_inlay(
-            &input,
-            &blocks,
-            None,
-            &mut Mono,
-            &mut long_rows,
-            &mut Mono,
-            |_| Vec::new(),
-            candidates,
-        ),
-    }
+    lay_out_columns(TEXT, width, selected, None, annotation, &[0, 3])
 }
 
 fn origins(frame: &Frame<Line>) -> Vec<Vec2> {
