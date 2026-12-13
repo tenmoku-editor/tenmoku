@@ -107,4 +107,41 @@ pub trait PtyControl: Send {
     /// already exited is left as it is. The terminal calls it when it
     /// drops the pty.
     fn kill(&mut self);
+
+    /// Has `watch` told what becomes of the pty's link, from a thread of
+    /// the host's, in order and in step with [`PtyStream::io`]: when it's
+    /// called, the output that came before the notice has all been written
+    /// there, and none after it is until `watch` returns. So one that waits
+    /// for its terminal to read `io` dry knows where a
+    /// [`LinkNotice::Gap`] falls. Register it right after the open: a
+    /// notice with nobody to tell is dropped. A host with no link to lose
+    /// keeps this default, which tells nothing.
+    fn watch_link(&mut self, watch: LinkWatch) {
+        drop(watch);
+    }
+}
+
+/// What [`PtyControl::watch_link`] calls.
+#[cfg(unix)]
+pub type LinkWatch = Box<dyn FnMut(LinkNotice) + Send>;
+
+/// What became of the link a [`PtyStream`] is reached over.
+#[cfg(unix)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LinkNotice {
+    /// The link is lost. The shell runs on, and what's typed meanwhile is
+    /// held, up to a window of it, past which writes to [`PtyStream::io`]
+    /// wait.
+    Reconnecting,
+    /// A new link took the pty up: its output goes on where it stopped,
+    /// unless a [`LinkNotice::Gap`] follows.
+    Resumed,
+    /// The host couldn't keep all the output made while the link was down:
+    /// `lost` bytes of its stream (a little more than the terminal's bytes,
+    /// for their framing) are gone from this point of the output. The
+    /// program has been asked to redraw.
+    Gap { lost: u64 },
+    /// The pty was lost with the link: its session is gone, or no
+    /// connection is coming. No exit status follows.
+    Ended,
 }

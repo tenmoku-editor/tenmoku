@@ -16,7 +16,8 @@
 //! again on each next connection. Dropping a watch's or a pairing
 //! session's subscription, or a search's stream, cancels its request. A
 //! program, like a shell, isn't started again on a lost link, and belongs
-//! to the session that started it.
+//! to the session that started it; a pty's channel resumes on the next
+//! connection of that session ([`RemoteHost::resume_streams`]).
 //!
 //! [`Forwards`] are the window's forwarded ports over the same [`Conn`]
 //! (D § 8): a loopback listener each, relayed over `Open{Tcp}` channels.

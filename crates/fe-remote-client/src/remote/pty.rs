@@ -11,25 +11,36 @@
 //!   bodies off the channel, hands their output on, and sends the input
 //!   and the resizes. It stops receiving while the output it handed on
 //!   waits to be written, which holds the host to the channel's window.
-//! - One that writes the output to the socket, in order, and closes the
-//!   exit socket once it has written the last of it (fe-host's rule: all
-//!   the output before the exit).
+//! - One that writes the output to the socket, in order, tells
+//!   [`PtyControl::watch_link`]'s closure of the link between the writes,
+//!   and closes the exit socket once it has written the last of it
+//!   (fe-host's rule: all the output before the exit).
 //! - One that reads the terminal's input from the socket.
 //!
 //! The open isn't run again on a lost link, since starting a shell isn't
-//! a read (D § 7), and the pty belongs to its link: a lost link ends it,
-//! with no exit status, until sessions resume ptys (phase 9, T1991).
+//! a read (D § 7), but the pty outlives the link: its channel is a
+//! [`ResumableStream`], so the host keeps the shell and its output for the
+//! session's grace, and this side keeps what's typed, up to a window. The
+//! channel's thread keeps the terminal's socket, waits for the [`Conn`]'s
+//! next connection, and takes the channel up on it from where it had read,
+//! so every byte arrives once, in order. That needs the reconnect's
+//! `Hello.resume` to list the channel ([`RemoteHost::resume_streams`]):
+//! the host hangs up a pty it doesn't find there. A pty whose session is
+//! gone, or that no connection is coming for, ends with no exit status.
 
 use super::RemoteHost;
-use super::conn::{Failed, Retry};
+use super::conn::{Attempt, Conn, Failed, Retry, STOP_POLL};
 use super::fs::{ended, mux_failed, request};
 use super::{Wakeup, wire};
-use fe_host::{PtyControl, PtyEnds, PtyHost, PtyIo, PtySize, PtyStream};
+use fe_host::{LinkNotice, LinkWatch, PtyControl, PtyEnds, PtyHost, PtyIo, PtySize, PtyStream};
+use fe_remote_proto::window::INITIAL_WINDOW;
 use fe_remote_proto::{
-    ControlOp, Event, Mux, OpenTarget, Opened, PTY_BYTES, PtyIn, PtyOpen, PtyOut, Status, Stream,
-    chan,
+    ControlOp, Event, Mux, MuxError, OpenTarget, Opened, PTY_BYTES, PtyIn, PtyOpen, PtyOut,
+    ResumableStream, ResumeHandle, SessionToken, Status, StreamEvent, StreamOffset, chan,
 };
-use std::collections::HashMap;
+#[cfg(feature = "test-support")]
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future as _;
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
@@ -37,6 +48,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::pin::pin;
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
@@ -47,6 +59,77 @@ use std::thread;
 const OUTPUT_HELD: usize = 8;
 /// The terminal's input reads waiting to be sent.
 const INPUT_HELD: usize = 4;
+
+/// The ptys a reconnect may resume, by their session.
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+struct Kept {
+    id: u64,
+    session: SessionToken,
+    handle: ResumeHandle,
+}
+
+/// A pty's entry in [`KEPT`], there while this is.
+struct Listed(u64);
+
+impl Listed {
+    /// Lists the pty just opened on `attempt`'s link, unless that link is
+    /// lost. A redial asks for the list only once the link is lost, and
+    /// both look under the list's lock: so a pty listed here is on every
+    /// redial's list, and one a redial may have left out, for the host to
+    /// hang up, fails its open instead.
+    fn new(attempt: &Attempt, handle: ResumeHandle) -> io::Result<Listed> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut kept = lock(&KEPT);
+        if attempt.mux().lost().is_some() {
+            return Err(attempt.lost());
+        }
+        kept.push(Kept {
+            id,
+            session: attempt.connection.welcome().session,
+            handle,
+        });
+        Ok(Listed(id))
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        lock(&KEPT).retain(|kept| kept.id != self.0);
+    }
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static BEFORE_LISTING: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+impl RemoteHost {
+    /// Has this thread's next pty open run `run` once its shell has
+    /// started, before the pty is listed for a resume.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn before_next_pty_is_listed(run: impl FnOnce() + 'static) {
+        BEFORE_LISTING.set(Some(Box::new(run)));
+    }
+
+    /// The `Hello.resume` streams for a reconnect of this host's session:
+    /// each of its ptys and where this side has read to. Ask right before
+    /// each attempt to connect; the ptys then take themselves up on the
+    /// connection [`Conn::reconnected`] puts in. A pty left out of the list
+    /// is hung up by the host.
+    pub fn resume_streams(&self) -> Vec<StreamOffset> {
+        let Some(connection) = self.conn.current() else {
+            return Vec::new();
+        };
+        let session = connection.welcome().session;
+        (lock(&KEPT).iter())
+            .filter(|kept| kept.session == session)
+            .map(|kept| kept.handle.offset())
+            .collect()
+    }
+}
 
 impl PtyHost for RemoteHost {
     fn open(
@@ -63,12 +146,18 @@ impl PtyHost for RemoteHost {
             cwd: wire::bytes(cwd),
             env,
             size: wire::pty_size(size),
-            // The channel belongs to the link until this side resumes it
-            // (T902).
-            resumable: false,
+            resumable: true,
         }));
-        let (stream, pid) = self.conn.run(Retry::Never, |mux| started(mux, &open))?;
+        let ((stream, pid), attempt) = self
+            .conn
+            .run_on(Retry::Never, |attempt| started(attempt.mux(), &open))?;
         let chan = stream.chan();
+        #[cfg(feature = "test-support")]
+        if let Some(run) = BEFORE_LISTING.take() {
+            run();
+        }
+        let listed = Listed::new(&attempt, stream.handle())?;
+        let session = attempt.connection.welcome().session;
         let (io, far_io) = UnixStream::pair()?;
         let (exited, far_exited) = UnixStream::pair()?;
         let shared = Arc::new(Shared::default());
@@ -79,7 +168,7 @@ impl PtyHost for RemoteHost {
             io: far_io.try_clone()?,
             exited: far_exited,
             output: output_rx,
-            wake: shared.wake.clone(),
+            shared: shared.clone(),
         };
         let reading = Reader {
             io: far_io,
@@ -87,16 +176,22 @@ impl PtyHost for RemoteHost {
             wake: shared.wake.clone(),
         };
         let channel = Channel {
+            conn: self.conn.clone(),
+            attempt,
+            session,
+            listed,
             stream,
             shared: shared.clone(),
-            output,
             input,
+            size,
+            up: true,
+            held: VecDeque::new(),
         };
         // The channel's thread goes last: until it starts, the stream
         // drops with this call's failure, which hangs the shell up.
         spawn(format!("remote-pty-out-{chan}"), move || writing.run())?;
         spawn(format!("remote-pty-in-{chan}"), move || reading.run())?;
-        spawn(format!("remote-pty-{chan}"), move || channel.run())?;
+        spawn(format!("remote-pty-{chan}"), move || channel.run(output))?;
         Ok(PtyIo {
             pid,
             ends: PtyEnds::Stream(PtyStream {
@@ -114,7 +209,7 @@ fn spawn(name: String, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
 
 /// Sends `open` and waits for the channel it makes and the shell's pid,
 /// its first body.
-fn started(mux: &Mux, open: &ControlOp) -> Result<(Stream, u32), Failed> {
+fn started(mux: &Mux, open: &ControlOp) -> Result<(ResumableStream, u32), Failed> {
     let mut reply = request(mux, chan::CONTROL, open)?;
     let mut opened = None;
     loop {
@@ -127,18 +222,32 @@ fn started(mux: &Mux, open: &ControlOp) -> Result<(Stream, u32), Failed> {
         }
     }
     let Opened { chan } = opened.ok_or_else(|| wire::invalid("an Open that named no channel"))?;
-    let mut stream = mux.stream(chan).map_err(mux_failed)?;
-    match stream.recv() {
-        Some(Event::Data(body)) => match stream.decode::<PtyOut>(&body) {
+    let mut stream = mux
+        .resumable(chan, INITIAL_WINDOW as usize)
+        .map_err(mux_failed)?;
+    // A lost link doesn't end a resumable stream, and a shell that hasn't
+    // said its pid fails the open with it.
+    let wake = Arc::new(Wakeup::default());
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    let first = loop {
+        match stream.poll_recv(&mut cx) {
+            Poll::Ready(event) => break event,
+            Poll::Pending if mux.poll_lost(&mut cx).is_ready() => return Err(Failed::Lost),
+            Poll::Pending => wake.wait(None),
+        }
+    };
+    match first {
+        Some(StreamEvent::Data(body)) => match stream.decode::<PtyOut>(&body) {
             Ok(PtyOut::Started { pid }) => Ok((stream, pid)),
             Ok(body) => Err(wire::invalid(format_args!("a pty that began with {body:?}")).into()),
             Err(e) => Err(wire::invalid(e).into()),
         },
-        Some(Event::End(Status::Ok)) => {
+        Some(StreamEvent::End(Status::Ok)) => {
             Err(wire::invalid("a pty that ended before it began").into())
         }
-        Some(Event::End(status)) => Err(ended(status).err().unwrap_or(Failed::Lost)),
-        None => Err(Failed::Lost),
+        Some(StreamEvent::End(status)) => Err(ended(status).err().unwrap_or(Failed::Lost)),
+        Some(StreamEvent::Gap(_)) | None => Err(Failed::Lost),
     }
 }
 
@@ -153,6 +262,8 @@ struct Shared {
     resize: Mutex<Option<PtySize>>,
     /// How the shell exited, once the host has said.
     status: Mutex<Option<ExitStatus>>,
+    /// Who hears of the link.
+    watch: Mutex<Option<LinkWatch>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -160,7 +271,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The terminal's side of the pty: resizes, the exit's status, the
-/// hang-up.
+/// hang-up, the link's notices.
 struct Control(Arc<Shared>);
 
 impl PtyControl for Control {
@@ -179,75 +290,200 @@ impl PtyControl for Control {
         // exited already and the channel is done.
         self.0.wake.stop();
     }
+
+    fn watch_link(&mut self, watch: LinkWatch) {
+        *lock(&self.0.watch) = Some(watch);
+    }
+}
+
+/// What the channel's thread hands the writer, in order.
+enum Out {
+    Bytes(Vec<u8>),
+    Notice(LinkNotice),
+}
+
+/// Why the channel's thread stops.
+enum Stop {
+    /// The shell exited, or the terminal has gone.
+    Done,
+    /// The pty is lost, its exit unknown.
+    Ended,
 }
 
 /// The channel's thread.
 struct Channel {
-    stream: Stream,
+    conn: Conn,
+    /// The connection the stream is on, or was last on.
+    attempt: Attempt,
+    session: SessionToken,
+    listed: Listed,
+    stream: ResumableStream,
     shared: Arc<Shared>,
-    output: SyncSender<Vec<u8>>,
     input: Receiver<Vec<u8>>,
+    /// The terminal's latest size, to ask for a redraw with.
+    size: PtySize,
+    /// `attempt`'s link carries the stream.
+    up: bool,
+    /// What the writer has had no room for.
+    held: VecDeque<Out>,
 }
 
 impl Channel {
-    fn run(mut self) {
+    fn run(mut self, output: SyncSender<Out>) {
         let wake = self.shared.wake.clone();
         let waker = Waker::from(wake.clone());
         let mut cx = Context::from_waker(&waker);
-        // Output taken off the channel that the writer has no room for.
-        let mut held = None;
-        // A body waiting for the credit to send.
+        // A body waiting for the credit, or the link's return, to send.
         let mut sending = None;
         let mut sendable = true;
         let mut reading = true;
-        while !wake.stopped() && self.receive(&mut cx, &mut held) {
+        let stop = loop {
+            if wake.stopped() {
+                break Stop::Done;
+            }
+            if let Some(stop) = self.follow(&mut cx) {
+                break stop;
+            }
+            if let Some(stop) = self.receive(&mut cx, &output) {
+                break stop;
+            }
             if sendable {
                 sendable = self.send(&mut cx, &mut sending, &mut reading);
             }
-            wake.wait(None);
+            // Nothing tells of the next connection while this one is down.
+            wake.wait((!self.up).then_some(STOP_POLL));
+        };
+        if matches!(stop, Stop::Ended) {
+            self.held.push_back(Out::Notice(LinkNotice::Ended));
         }
-        // Dropping the stream (and the writer's queue, which closes the
-        // exit socket once the output in it is written) ends the pty here
-        // and at the host.
+        // A terminal that hung the pty up may not be reading, and waits
+        // for nothing. Otherwise the rest goes, however long it takes.
+        for out in self.held.drain(..) {
+            if wake.stopped() || output.send(out).is_err() {
+                break;
+            }
+        }
+        // The writer closes the exit socket once it has written the rest.
+        drop(output);
+        if matches!(stop, Stop::Done) {
+            self.hang_up_later(&mut cx);
+        }
+        // Dropping the stream ends the pty here and at the host.
+        drop(self.listed);
     }
 
-    /// Takes the host's bodies while the writer has room for them. False
-    /// once the host's side is done: the shell has exited, or the channel
-    /// or the terminal has gone.
-    fn receive(&mut self, cx: &mut Context<'_>, held: &mut Option<Vec<u8>>) -> bool {
+    /// Sees the link go and the next connection come. `Some` once the pty
+    /// is lost with it.
+    fn follow(&mut self, cx: &mut Context<'_>) -> Option<Stop> {
+        if self.up && self.attempt.mux().poll_lost(cx).is_ready() {
+            self.went_down();
+        }
+        match self.conn.next_unless(&self.attempt, || true) {
+            Ok(None) => None,
+            Ok(Some(next)) => {
+                if self.up {
+                    self.went_down();
+                }
+                self.take_up(next)
+            }
+            // No next connection is coming.
+            Err(_) => Some(Stop::Ended),
+        }
+    }
+
+    fn went_down(&mut self) {
+        self.up = false;
+        self.held.push_back(Out::Notice(LinkNotice::Reconnecting));
+    }
+
+    /// Takes the channel up on `next`, as its `Welcome` says. `Some` when
+    /// it can't be: the session is fresh, or the host no longer has the
+    /// pty.
+    fn take_up(&mut self, next: Attempt) -> Option<Stop> {
+        let welcome = next.connection.welcome();
+        if welcome.session != self.session {
+            return Some(Stop::Ended);
+        }
+        let chan = self.stream.chan();
+        let Some(&answer) = welcome.streams.iter().find(|s| s.chan() == chan) else {
+            return Some(Stop::Ended);
+        };
+        match next.mux().resume(&self.stream.handle(), answer) {
+            Ok(()) => {
+                self.up = true;
+                self.held.push_back(Out::Notice(LinkNotice::Resumed));
+            }
+            Err(MuxError::Resume { .. }) => return Some(Stop::Ended),
+            // That link is lost already: the one after resumes it.
+            Err(_) => {}
+        }
+        self.attempt = next;
+        None
+    }
+
+    /// The terminal has let the pty go, or the shell has exited, while the
+    /// link is down: the host hears of it only from the resumed channel,
+    /// so this waits for one.
+    fn hang_up_later(&mut self, cx: &mut Context<'_>) {
+        if self.up && self.attempt.mux().poll_lost(cx).is_ready() {
+            self.up = false;
+        }
+        while !self.up {
+            let Ok(next) = self.conn.next(&self.attempt) else {
+                return;
+            };
+            if self.take_up(next).is_some() {
+                return;
+            }
+        }
+    }
+
+    /// Hands the writer what's held, then takes the host's bodies while it
+    /// has room for them. `Some` once the host's side is done: the shell
+    /// has exited or the pty is lost, or the terminal has gone.
+    fn receive(&mut self, cx: &mut Context<'_>, output: &SyncSender<Out>) -> Option<Stop> {
         loop {
-            if let Some(bytes) = held.take() {
-                match self.output.try_send(bytes) {
+            while let Some(out) = self.held.pop_front() {
+                match output.try_send(out) {
                     Ok(()) => {}
-                    Err(TrySendError::Full(bytes)) => {
-                        *held = Some(bytes);
-                        return true;
+                    Err(TrySendError::Full(out)) => {
+                        self.held.push_front(out);
+                        return None;
                     }
                     // The terminal has closed its end.
-                    Err(TrySendError::Disconnected(_)) => return false,
+                    Err(TrySendError::Disconnected(_)) => return Some(Stop::Done),
                 }
             }
             match self.stream.poll_recv(cx) {
-                Poll::Ready(Some(Event::Data(body))) => match self.stream.decode::<PtyOut>(&body) {
-                    Ok(PtyOut::Output(bytes)) => *held = Some(bytes),
-                    Ok(PtyOut::Exited(code)) => {
-                        let status = code.map(|code| ExitStatus::from_raw((code & 0xff) << 8));
-                        *lock(&self.shared.status) = status;
-                        return false;
+                Poll::Ready(Some(StreamEvent::Data(body))) => {
+                    match self.stream.decode::<PtyOut>(&body) {
+                        Ok(PtyOut::Output(bytes)) => self.held.push_back(Out::Bytes(bytes)),
+                        Ok(PtyOut::Exited(code)) => {
+                            let status = code.map(|code| ExitStatus::from_raw((code & 0xff) << 8));
+                            *lock(&self.shared.status) = status;
+                            return Some(Stop::Done);
+                        }
+                        // Nothing a host of this build sends.
+                        Ok(PtyOut::Started { .. }) | Err(_) => return Some(Stop::Ended),
                     }
-                    // Nothing a host of this build sends: the pty is lost.
-                    Ok(PtyOut::Started { .. }) | Err(_) => return false,
-                },
-                // Ended before the exit (a host that failed), or the link
-                // is lost: the exit isn't known.
-                Poll::Ready(Some(Event::End(_)) | None) => return false,
-                Poll::Pending => return true,
+                }
+                Poll::Ready(Some(StreamEvent::Gap(lost))) => {
+                    self.held.push_back(Out::Notice(LinkNotice::Gap { lost }));
+                    // The host answers a resize to the size the pty has
+                    // with a `SIGWINCH`, so the program redraws (D § 7).
+                    lock(&self.shared.resize).get_or_insert(self.size);
+                }
+                // Ended before the exit (a host that failed): the exit
+                // isn't known.
+                Poll::Ready(Some(StreamEvent::End(_)) | None) => return Some(Stop::Ended),
+                Poll::Pending => return None,
             }
         }
     }
 
-    /// Sends the latest resize, then the input, while the credit lasts.
-    /// False once nothing more can be sent.
+    /// Sends the latest resize, then the input, while the credit lasts, or,
+    /// with the link down, while there's room to hold them. False once
+    /// nothing more can be sent.
     fn send(
         &mut self,
         cx: &mut Context<'_>,
@@ -255,10 +491,11 @@ impl Channel {
         reading: &mut bool,
     ) -> bool {
         loop {
-            if sending.is_none() {
-                *sending = lock(&self.shared.resize)
-                    .take()
-                    .map(|size| PtyIn::Resize(wire::pty_size(size)));
+            if sending.is_none()
+                && let Some(size) = lock(&self.shared.resize).take()
+            {
+                self.size = size;
+                *sending = Some(PtyIn::Resize(wire::pty_size(size)));
             }
             if sending.is_none() && *reading {
                 match self.input.try_recv() {
@@ -273,35 +510,51 @@ impl Channel {
             let sent = pin!(self.stream.send_async(body)).poll(cx);
             match sent {
                 Poll::Ready(Ok(())) => *sending = None,
-                // The host has hung up, or the link is lost: what it sent
-                // before is still received.
+                // As much is held as may be: it goes once resumed.
+                Poll::Ready(Err(MuxError::Overflow { .. })) | Poll::Pending => return true,
+                // The host has hung up: what it sent before is still
+                // received.
                 Poll::Ready(Err(_)) => return false,
-                Poll::Pending => return true,
             }
         }
     }
 }
 
-/// Writes the host's output to the socket, in order. Once the channel's
-/// thread lets go of the queue, the last of it has been written, and the
-/// exit socket closes: the terminal then reads the exit.
+/// Writes the host's output to the socket, in order, and tells of the link
+/// between the writes. Once the channel's thread lets go of the queue, the
+/// last of it has been written, and the exit socket closes: the terminal
+/// then reads the exit.
 struct Writer {
     io: UnixStream,
     exited: UnixStream,
-    output: Receiver<Vec<u8>>,
-    wake: Arc<Wakeup>,
+    output: Receiver<Out>,
+    shared: Arc<Shared>,
 }
 
 impl Writer {
     fn run(mut self) {
-        while let Ok(bytes) = self.output.recv() {
-            self.wake.wake_up();
-            if self.io.write_all(&bytes).is_err() {
-                // The terminal has closed its end.
-                break;
+        while let Ok(out) = self.output.recv() {
+            self.shared.wake.wake_up();
+            match out {
+                Out::Bytes(bytes) => {
+                    if self.io.write_all(&bytes).is_err() {
+                        // The terminal has closed its end.
+                        break;
+                    }
+                }
+                Out::Notice(notice) => self.tell(notice),
             }
         }
         drop(self.exited);
+    }
+
+    fn tell(&self, notice: LinkNotice) {
+        // Called with no lock held, so it may wait on the terminal.
+        let watch = lock(&self.shared.watch).take();
+        if let Some(mut watch) = watch {
+            watch(notice);
+            lock(&self.shared.watch).get_or_insert(watch);
+        }
     }
 }
 

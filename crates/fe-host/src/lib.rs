@@ -49,7 +49,7 @@ pub use process::{
     ProcessIo, ProcessKill,
 };
 #[cfg(unix)]
-pub use pty::{PtyControl, PtyStream};
+pub use pty::{LinkNotice, LinkWatch, PtyControl, PtyStream};
 pub use pty::{PtyEnds, PtyHost, PtyIo, PtySize};
 pub use search::{
     FileMatches, FilesStream, FilesSummary, LineMatch, SearchFailed, SearchFilter, SearchHost,

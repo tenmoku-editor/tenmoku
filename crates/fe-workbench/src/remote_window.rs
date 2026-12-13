@@ -907,11 +907,14 @@ impl RemoteLink {
             attempt: reconnecting.attempts.max(1),
             next_in: Duration::ZERO,
         };
-        let resume = self.session.map(|session| fe_remote_proto::Resume {
-            session,
-            // No stream resumes yet: the ptys' is parts 9 and 10.
-            streams: Vec::new(),
-        });
+        // Each pty and where it has been read to: the host hangs up one
+        // left out (D § 7).
+        #[cfg(unix)]
+        let streams =
+            (self.pending.ready_host()).map_or_else(Vec::new, |host| host.resume_streams());
+        #[cfg(not(unix))]
+        let streams = Vec::new();
+        let resume = (self.session).map(|session| fe_remote_proto::Resume { session, streams });
         // Sign In brings forward the window the prompt is in.
         self.prompting = (self.prompting)
             .filter(|window| self.windows.iter().any(|(w, _)| w == window))
@@ -2457,5 +2460,126 @@ mod reconnect_grace_tests {
                 (default.protocol, default.build, default.window)
             );
         }
+    }
+}
+
+/// The redial's `Hello.resume`, from the link's own lost-and-backoff path,
+/// with no window.
+#[cfg(all(test, unix))]
+mod pty_resume_tests {
+    use super::*;
+    use fe_host::{LinkNotice, PtyEnds, PtyHost as _, PtySize, PtyStream};
+    use fe_remote_proto::{BUILD, Config, Location, Mux, PathBytes};
+    use gpui::TestAppContext;
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    fn read_until(io: &mut UnixStream, text: &str) {
+        let mut output = Vec::new();
+        let mut buf = [0; 4096];
+        while !String::from_utf8_lossy(&output).contains(text) {
+            let n = io.read(&mut buf).expect("output within the limit");
+            assert!(n > 0, "closed: {:?}", String::from_utf8_lossy(&output));
+            output.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    #[gpui::test]
+    fn a_reconnect_lists_the_ptys_so_they_resume(cx: &mut TestAppContext) {
+        // The link's end is heard from the mux's thread.
+        cx.executor().allow_parking();
+        // Short, for the socket's path.
+        let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let paths = tenmoku_server::Paths::new(BUILD, Some(dir.path()), Some(dir.path())).unwrap();
+        let daemon = tenmoku_server::Daemon::claim(paths, Default::default())
+            .unwrap()
+            .expect("no other daemon in the test's folder");
+        let links = Arc::new(Mutex::new(Vec::new()));
+        let dialed = links.clone();
+        cx.update(|cx| {
+            set_dialer(
+                cx,
+                Arc::new(move |dial: Dial| {
+                    let (client, server) = UnixStream::pair().unwrap();
+                    dialed.lock().unwrap().push(client.try_clone().unwrap());
+                    let daemon = daemon.clone();
+                    std::thread::spawn(move || {
+                        let _ = daemon.serve(tenmoku_server::socket_link(server).unwrap());
+                    });
+                    let config = Config {
+                        heartbeat: None,
+                        ..Config::default()
+                    };
+                    let location = Location {
+                        destination: dial.host.destination(),
+                        path: PathBytes(dial.path.as_bytes().to_vec()),
+                    };
+                    let link = tenmoku_server::socket_link(client).unwrap();
+                    let (mux, welcome) = Mux::client(link, config, location, dial.resume).unwrap();
+                    Ok(Connection::over(mux, welcome))
+                }),
+            );
+        });
+        let location = ProjectLocation::parse("ssh://neon/tenmoku-remote-test/app").unwrap();
+        let link = cx.update(|cx| connect_remote(&location, cx));
+        cx.run_until_parked();
+
+        let host = link
+            .read_with(cx, |link, _| link.pending.ready_host())
+            .expect("connected");
+        let script = "stty -echo -onlcr; echo up; read x; echo again $x; read x";
+        let size = PtySize {
+            rows: 24,
+            cols: 80,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let shell = (
+            "/bin/sh".to_owned(),
+            vec!["-c".to_owned(), script.to_owned()],
+        );
+        let opened = host
+            .open(Some(shell), Path::new("/"), HashMap::new(), size)
+            .unwrap();
+        let PtyEnds::Stream(PtyStream {
+            mut io,
+            mut control,
+            ..
+        }) = opened.ends
+        else {
+            panic!("a remote pty that isn't a stream");
+        };
+        io.set_read_timeout(Some(WAIT)).unwrap();
+        let (told, notices) = mpsc::channel();
+        control.watch_link(Box::new(move |notice| {
+            let _ = told.send(notice);
+        }));
+        read_until(&mut io, "up");
+
+        let connection = link
+            .read_with(cx, |link, _| link.conn())
+            .and_then(|conn| conn.current())
+            .expect("connected");
+        let cut = links.lock().unwrap().pop().expect("a link");
+        cut.shutdown(std::net::Shutdown::Both).unwrap();
+        let until = Instant::now() + WAIT;
+        while connection.mux().lost().is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(notices.recv_timeout(WAIT), Ok(LinkNotice::Reconnecting));
+        io.write_all(b"two\n").unwrap();
+        cx.run_until_parked();
+        // The backoff's first wait.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+
+        assert_eq!(notices.recv_timeout(WAIT), Ok(LinkNotice::Resumed));
+        read_until(&mut io, "again two");
+        control.kill();
+        link.update(cx, |link, cx| link.disconnect(cx));
     }
 }

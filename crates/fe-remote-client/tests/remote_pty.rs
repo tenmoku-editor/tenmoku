@@ -292,7 +292,7 @@ fn the_terminal_dropping_the_pty_hangs_the_remote_shell_up() {
 }
 
 #[test]
-fn a_lost_link_ends_the_pty_with_no_exit_status() {
+fn a_lost_link_with_no_reconnect_coming_ends_the_pty_with_no_exit_status() {
     let s = served();
     let (_dir, cwd) = project();
     let mut pty = open(
@@ -305,6 +305,8 @@ fn a_lost_link_ends_the_pty_with_no_exit_status() {
     pty.read_until("up");
 
     s.cut.shutdown(Shutdown::Both).unwrap();
+    // As the window does once the grace is over (D § 7).
+    s.remote.conn().disconnected();
     assert_eq!(pty.exit(), None);
 }
 
