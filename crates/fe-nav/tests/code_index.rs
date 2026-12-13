@@ -1,9 +1,16 @@
 //! `CodeIndex::search`: questions find the chunks that answer them, with
-//! the per-file cap, filter, limit, stats and the size limit.
+//! the per-file cap, filter, limit, stats and the size limit; and its name
+//! boost's check, under a counting allocator.
 
 mod common;
 
-use std::{collections::HashSet, fmt::Write as _, path::Path};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    collections::HashSet,
+    fmt::Write as _,
+    path::Path,
+};
 
 use common::{build_into, built, found, hit, project, write};
 use fe_nav::{CodeIndex, SearchOptions, extract_chunks, terms};
@@ -339,7 +346,7 @@ fn stats_count_files_chunks_and_bytes() {
     assert_eq!(stats.terms, words.len());
     assert!(!stats.capped);
     // At least the postings and chunk records.
-    assert!(stats.approx_bytes > postings * 8 + chunks * 28, "{stats:?}");
+    assert!(stats.approx_bytes > postings * 2 + chunks * 28, "{stats:?}");
     assert!(stats.approx_bytes < 4 << 20, "{stats:?}");
 
     // Fewer files, fewer bytes.
@@ -387,4 +394,156 @@ fn capped_index_stops_adding() {
     index.extend(vec![extract_chunks(&root, Path::new("late.rs")).unwrap()]);
     assert_eq!(index.stats().files, stats.files);
     assert!(found(&index, "late", &options).is_empty());
+}
+
+#[test]
+fn a_common_word_scores_found_chunks_alike_when_few_or_many() {
+    // 5,700 one-line functions, 4,560 of them saying `gadget`, a common
+    // word. Six say `quokka`, few enough that `gadget`'s list skips to
+    // them (it does below 4,560 / 64); 189 say `wombat`, too many, so it's
+    // read through. Those at 1000 say all three.
+    let (_dir, root) = project();
+    for file in ["alpha", "beta", "gamma"] {
+        let mut text = String::new();
+        for ix in 0..1_900 {
+            let mut body = "value;".to_owned();
+            if ix % 5 != 1 {
+                body.push_str(&" gadget;".repeat(1 + ix % 2));
+            }
+            if ix == 7 || ix == 1000 {
+                body.push_str(&" quokka;".repeat(1 + ix % 3));
+            }
+            if ix % 30 == 10 {
+                body.push_str(" wombat;");
+            }
+            writeln!(text, "fn {file}_{ix:04}() {{ {body} }}").unwrap();
+        }
+        write(&root, &format!("src/{file}.rs"), text);
+    }
+    let index = built(&root);
+    let options = SearchOptions {
+        limit: 1_000,
+        per_file: 1_000,
+        ..SearchOptions::default()
+    };
+    let score = |question: &str, name: &str| {
+        let hits = index.search(question, &options);
+        (hits.iter().find(|hit| hit.name == Some(name)))
+            .unwrap_or_else(|| panic!("{name} for {question:?}: {hits:?}"))
+            .score
+    };
+    assert_eq!(index.search("quokka gadget", &options).len(), 6);
+    assert!(index.search("wombat gadget", &options).len() >= 189);
+    for file in ["alpha", "beta", "gamma"] {
+        let name = format!("{file}_1000");
+        let skipped = score("quokka gadget", &name) - score("quokka", &name);
+        let read = score("wombat gadget", &name) - score("wombat", &name);
+        assert!(skipped > 0.1, "{name}: {skipped}");
+        assert!(
+            (skipped - read).abs() <= 1e-4 * read,
+            "{name}: {skipped} vs {read}"
+        );
+    }
+}
+
+struct Counting;
+
+thread_local! {
+    /// Whether this thread's allocations are counted.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn note() {
+    if ARMED.try_with(Cell::get).unwrap_or(false) {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+    }
+}
+
+// SAFETY: each call is the system allocator's, with the same arguments.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note();
+        // SAFETY: as the caller's.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        note();
+        // SAFETY: as the caller's.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        note();
+        // SAFETY: as the caller's.
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: as the caller's.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Whether each name gets the name boost for `question`, and how many
+/// allocations deciding it made.
+fn boosts(question: &str, names: &[&str]) -> (Vec<bool>, usize) {
+    let mut boost = CodeIndex::name_boost(question);
+    let mut out = Vec::with_capacity(names.len());
+    ALLOCATIONS.set(0);
+    ARMED.set(true);
+    for name in names {
+        out.push(boost(name));
+    }
+    ARMED.set(false);
+    (out, ALLOCATIONS.get())
+}
+
+#[test]
+fn name_boost_allocates_nothing() {
+    let (boosted, allocations) = boosts(
+        "where do we update the frame",
+        &[
+            "update_frame",
+            "UpdateFrames",
+            "frame_update",
+            "update",
+            "local_0_0",
+            "aktualisiereFrameÜberUpdate",
+            "Größe",
+            "ΟΔΟΣ_update_frame",
+        ],
+    );
+    assert_eq!(boosted, [true, true, true, true, false, true, false, true]);
+    assert_eq!(allocations, 0, "ASCII question");
+
+    let (boosted, allocations) = boosts(
+        "größe ändern",
+        &[
+            "größeÄndern",
+            "GRÖSSE_ändern",
+            "ÄndereGröße",
+            "Größe",
+            "ΟΔΟΣ_größe_ändern",
+            "change_size",
+        ],
+    );
+    assert_eq!(boosted, [true, false, false, true, true, false]);
+    assert_eq!(allocations, 0, "Unicode question");
+}
+
+#[test]
+fn name_boost_lowers_a_final_sigma_as_std_does() {
+    // A capital sigma lowers to ς (U+03C2) at the end of a word and σ
+    // (U+03C3) elsewhere, as `str::to_lowercase`, and so the index's words,
+    // have it.
+    let names = ["ΟΔΟΣ", "ΟΔΟΣ_ΣΤΑΣΗ", "ΟΔΟΣΤ", "οδο\u{3c3}"];
+    assert_eq!(boosts("ΟΔΟΣ", &names).0, [true, true, false, false]);
+    assert_eq!(boosts("οδο\u{3c2}", &names).0, [true, true, false, false]);
+    assert_eq!(boosts("οδο\u{3c3}", &names).0, [false, false, false, true]);
+    assert_eq!(boosts("οδοστ", &names).0, [false, false, true, false]);
 }

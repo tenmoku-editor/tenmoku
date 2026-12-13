@@ -162,6 +162,14 @@ impl Names {
             + self.ids.len() * 2 * size_of::<usize>()
     }
 
+    /// Trims the collections to what they hold.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.strings.shrink_to_fit();
+        self.ids.shrink_to_fit();
+        self.refs.shrink_to_fit();
+        self.free.shrink_to_fit();
+    }
+
     pub(crate) fn get(&self, id: u32) -> &str {
         self.strings[id as usize]
             .as_deref()

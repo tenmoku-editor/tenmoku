@@ -55,6 +55,7 @@ mod extract;
 mod file_set;
 mod index;
 pub mod l10n;
+mod postings;
 mod provider;
 mod references;
 mod scip;

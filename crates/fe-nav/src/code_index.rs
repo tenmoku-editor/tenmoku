@@ -22,6 +22,7 @@ use crate::{
     chunks::chunk_language,
     file_set::{FileSet, FileState},
     index::Names,
+    postings::{DROPPED, PostingList},
     terms,
 };
 
@@ -52,6 +53,10 @@ const MAX_QUERY_WORDS: usize = 64;
 /// The cancel flag is checked once every this many postings or candidates.
 const CANCEL_EVERY: usize = 4096;
 
+/// The chunks the other query words found are kept by id, for a common
+/// word's list to skip to, while they're at most its length over this.
+const SKIP_RATIO: usize = 64;
+
 /// Free chunk ids are reclaimed once there are at least this many, and
 /// they're at least a quarter of all ids.
 const RECLAIM_MIN: usize = 4096;
@@ -67,16 +72,17 @@ const COMMON_MIN_CHUNKS: usize = 4096;
 /// No text is kept: a chunk is a fixed record of its place, its name and
 /// its container (each distinct name stored once), and each distinct word
 /// of the chunk is one posting `(chunk, weighted frequency)` in the word's
-/// list. The weighted frequency folds the word's count in each field into
-/// one, BM25F-style: name ×3, doc comment ×2, container and the file's
-/// path ×1.5, body ×1.
+/// list, delta-encoded as varints. The weighted frequency folds the
+/// word's count in each field into one, BM25F-style: name ×3, doc comment
+/// ×2, container and the file's path ×1.5, body ×1.
 ///
 /// Built and kept current as [`crate::SymbolIndex`] is, through the same
 /// file set: [`CodeIndex::extend`] is [`crate::build_chunks`]'s sink, and
 /// watcher batches go through [`CodeIndex::plan`], then
 /// [`crate::extract_all_chunks`] from [`CodeIndex::canonical_root`]
 /// without the lock, then [`CodeIndex::update`]. The ordering rules of
-/// [`crate::SymbolIndex`]'s docs apply.
+/// [`crate::SymbolIndex`]'s docs apply. [`CodeIndex::finish`] trims the
+/// collections the build grew; watcher updates grow them again as needed.
 ///
 /// Past [`CodeIndex::MAX_BYTES`], files are no longer added, and
 /// [`CodeIndexStats::capped`] says so; searches still find what was added.
@@ -110,12 +116,15 @@ pub struct CodeIndex {
     free_chunks: usize,
     /// The chunks' names and containers.
     names: Names,
+    /// By name id: its [`name_shape`], so the name boost's pre-check rules
+    /// most names out without reading them.
+    name_shapes: Vec<u64>,
     /// Each word's id, which indexes `postings`.
     terms: HashMap<Box<str>, u32>,
     free_terms: Vec<u32>,
     /// By term id: the chunks with the word, and its weighted frequency in
     /// each. May hold postings of free chunks; see [`CodeIndex`].
-    postings: Vec<Vec<Posting>>,
+    postings: Vec<PostingList>,
     /// The postings of the live chunks.
     live_postings: usize,
     /// The bytes of the keys in `terms`.
@@ -155,9 +164,6 @@ struct Record {
     container: u32,
     kind: ChunkKind,
 }
-
-/// A chunk with a word, and the word's weighted frequency in it.
-type Posting = (u32, u16);
 
 /// The size of a [`CodeIndex`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -259,6 +265,7 @@ impl CodeIndex {
             live_chunks: 0,
             free_chunks: 0,
             names: Names::default(),
+            name_shapes: Vec::new(),
             terms: HashMap::new(),
             free_terms: Vec::new(),
             postings: Vec::new(),
@@ -315,10 +322,18 @@ impl CodeIndex {
     /// Marks the build complete, once its last batch is in. Returns the
     /// files to extract again for batches planned while building, whose
     /// removed files' chunks are dropped here; see [`CodeIndex::plan`].
+    ///
+    /// Trims the collections the build grew to what they hold, unless the
+    /// index is capped: it stays at its limit then, so watcher updates
+    /// don't add files past where the build stopped.
     pub fn finish(&mut self) -> Reindex {
         self.complete = true;
         let delta = self.file_set.finish();
-        self.reindex(delta)
+        let reindex = self.reindex(delta);
+        if !self.capped {
+            self.shrink_to_fit();
+        }
+        reindex
     }
 
     /// Applies a batch of changes from a [`fe_project::ProjectWatcher`] to
@@ -411,18 +426,18 @@ impl CodeIndex {
         // With no free chunk, every posting is live.
         let all_live = self.free_chunks == 0;
         // By query word: its list, and how many live chunks have it.
-        let mut lists: Vec<(&[Posting], usize)> = Vec::with_capacity(words.len());
+        let mut lists: Vec<(&PostingList, usize)> = Vec::with_capacity(words.len());
         for word in &words {
             if cancelled() {
                 return Vec::new();
             }
             let list = (self.terms.get(word.as_str()))
-                .map_or(&[][..], |&term| &self.postings[term as usize]);
+                .map_or(&EMPTY, |&term| &self.postings[term as usize]);
             let with = if all_live {
                 list.len()
             } else {
                 (list.iter())
-                    .filter(|&&(chunk, _)| self.is_live(chunk))
+                    .filter(|&(chunk, _)| self.is_live(chunk))
                     .count()
             };
             lists.push((list, with));
@@ -436,8 +451,15 @@ impl CodeIndex {
         let mut scores = vec![0f32; self.chunks.len()];
         let mut matched = vec![0u64; self.chunks.len()];
         // The other words find chunks first, so the common ones only add to
-        // those.
+        // those. While the chunks found are few against the common words'
+        // lists, their ids are kept too, so those lists skip to them.
         let mut found = false;
+        let few = (lists.iter().enumerate())
+            .filter(|&(ix, _)| common & 1 << ix != 0)
+            .map(|(_, &(_, with))| with / SKIP_RATIO)
+            .min()
+            .unwrap_or(0);
+        let mut found_ids = (common != 0).then(Vec::new);
         if common != 0 {
             for (ix, &(list, _)) in lists.iter().enumerate() {
                 if common & 1 << ix != 0 {
@@ -446,16 +468,27 @@ impl CodeIndex {
                 if cancelled() {
                     return Vec::new();
                 }
-                for &(chunk, _) in list {
+                for (chunk, _) in list.iter() {
                     if step() {
                         return Vec::new();
                     }
                     if all_live || self.is_live(chunk) {
-                        matched[chunk as usize] |= 1 << ix;
+                        let bits = &mut matched[chunk as usize];
+                        if *bits == 0 {
+                            if found_ids.as_ref().is_some_and(|ids| ids.len() >= few) {
+                                found_ids = None;
+                            } else if let Some(ids) = &mut found_ids {
+                                ids.push(chunk);
+                            }
+                        }
+                        *bits |= 1 << ix;
                         found = true;
                     }
                 }
             }
+        }
+        if let Some(ids) = &mut found_ids {
+            ids.sort_unstable();
         }
         // Scored in the query's order, so each chunk's sum is added up as
         // it always was.
@@ -469,7 +502,34 @@ impl CodeIndex {
             let adds_only = found && common & 1 << ix != 0;
             let with = with as f32;
             let idf = (1.0 + (chunks - with + 0.5) / (with + 0.5)).ln();
-            for &(chunk, frequency) in list {
+            let bm25 = |frequency: u16, length: u32| {
+                let tf = f32::from(frequency) / WEIGHT_SCALE;
+                let length = length as f32 / WEIGHT_SCALE;
+                idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * length / average))
+            };
+            if adds_only && let Some(ids) = &found_ids {
+                // Each found chunk, live, looked up in the list in order.
+                let mut postings = list.iter();
+                let mut posting = None;
+                for &chunk in ids {
+                    if step() {
+                        return Vec::new();
+                    }
+                    if posting.is_none_or(|(at, _)| at < chunk) {
+                        posting = postings.seek(chunk);
+                    }
+                    let Some((at, frequency)) = posting else {
+                        break;
+                    };
+                    if at == chunk {
+                        let at = at as usize;
+                        scores[at] += bm25(frequency, self.lengths[at]);
+                        matched[at] |= 1 << ix;
+                    }
+                }
+                continue;
+            }
+            for (chunk, frequency) in list.iter() {
                 if step() {
                     return Vec::new();
                 }
@@ -477,9 +537,7 @@ impl CodeIndex {
                 if !(all_live || self.is_live(chunk)) || (adds_only && matched[at] == 0) {
                     continue;
                 }
-                let tf = f32::from(frequency) / WEIGHT_SCALE;
-                let length = self.lengths[at] as f32 / WEIGHT_SCALE;
-                scores[at] += idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * length / average));
+                scores[at] += bm25(frequency, self.lengths[at]);
                 matched[at] |= 1 << ix;
             }
         }
@@ -487,7 +545,7 @@ impl CodeIndex {
         let keys = BoostKeys::new(&words);
         // By name id: whether it gets the boost, once decided.
         let mut boosted: Vec<Boost> = Vec::new();
-        let mut scratch = String::new();
+        let mut scratch = String::with_capacity(64);
         let mut best = BinaryHeap::with_capacity(options.limit.min(1024));
         // The current file's best `per_file` chunks, worst on top.
         let mut in_file = BinaryHeap::with_capacity(options.per_file.min(1024));
@@ -534,12 +592,11 @@ impl CodeIndex {
                         boosted.resize(at + 1, Boost::Undecided);
                     }
                     if boosted[at] == Boost::Undecided {
-                        let name = self.names.get(record.name);
-                        boosted[at] = if name_matches(name, &keys, &mut scratch) {
-                            Boost::Yes
-                        } else {
-                            Boost::No
-                        };
+                        // The shape first: reading the name would cost a
+                        // cache miss for each of many.
+                        let matches = could_match(self.name_shapes[at], &keys)
+                            && name_matches(self.names.get(record.name), &keys, &mut scratch);
+                        boosted[at] = if matches { Boost::Yes } else { Boost::No };
                     }
                     boosted[at] == Boost::Yes
                 };
@@ -555,6 +612,17 @@ impl CodeIndex {
         (best.into_sorted_vec().into_iter())
             .map(|candidate| self.hit(&candidate, &words))
             .collect()
+    }
+
+    /// [`CodeIndex::search`]'s name boost for `question`, as a check of a
+    /// chunk's name, for tests.
+    #[doc(hidden)]
+    pub fn name_boost(question: &str) -> impl FnMut(&str) -> bool {
+        let mut words = terms::query_words(question);
+        words.truncate(MAX_QUERY_WORDS);
+        let keys = BoostKeys::new(&words);
+        let mut scratch = String::with_capacity(64);
+        move |name| !keys.keys.is_empty() && name_matches(name, &keys, &mut scratch)
     }
 
     fn is_live(&self, chunk: u32) -> bool {
@@ -642,9 +710,8 @@ impl CodeIndex {
                     length = length.saturating_add(weight);
                 }
             }
-            let name = (chunk.name.as_deref()).map_or(NONE, |name| self.names.intern(name));
-            let container =
-                (chunk.container.as_deref()).map_or(NONE, |name| self.names.intern(name));
+            let name = (chunk.name.as_deref()).map_or(NONE, |name| self.intern(name));
+            let container = (chunk.container.as_deref()).map_or(NONE, |name| self.intern(name));
             let chunk_id = to_u32(self.chunks.len());
             self.chunks.push(Record {
                 file: id,
@@ -663,7 +730,7 @@ impl CodeIndex {
             for (word, frequency) in frequencies.drain() {
                 let frequency = u16::try_from(frequency).unwrap_or(u16::MAX);
                 let term = self.term(word);
-                self.push_posting(term, (chunk_id, frequency), swept);
+                self.push_posting(term, chunk_id, frequency, swept);
             }
         }
         self.live_postings += postings;
@@ -679,6 +746,17 @@ impl CodeIndex {
         });
     }
 
+    /// The id of a chunk's name or container, interned, with its shape.
+    fn intern(&mut self, name: &str) -> u32 {
+        let id = self.names.intern(name);
+        let at = id as usize;
+        if at >= self.name_shapes.len() {
+            self.name_shapes.resize(at + 1, 0);
+        }
+        self.name_shapes[at] = name_shape(name);
+        id
+    }
+
     /// The id of `word`, added if it's new.
     fn term(&mut self, word: &str) -> u32 {
         if let Some(&id) = self.terms.get(word) {
@@ -687,7 +765,7 @@ impl CodeIndex {
         let id = match self.free_terms.pop() {
             Some(id) => id,
             None => {
-                self.postings.push(Vec::new());
+                self.postings.push(PostingList::new());
                 to_u32(self.postings.len() - 1)
             }
         };
@@ -698,16 +776,16 @@ impl CodeIndex {
 
     /// Adds a posting to a word's list, sweeping the list of free chunks'
     /// postings first if it isn't in `swept` yet.
-    fn push_posting(&mut self, term: u32, posting: Posting, swept: &mut HashSet<u32>) {
+    fn push_posting(&mut self, term: u32, chunk: u32, frequency: u16, swept: &mut HashSet<u32>) {
         let list = &mut self.postings[term as usize];
-        let before = list.capacity();
+        let before = list.heap_bytes();
         if self.free_chunks > 0 && swept.insert(term) {
             let chunks = &self.chunks;
-            list.retain(|&(chunk, _)| chunks[chunk as usize].file != NONE);
+            list.retain(|chunk| chunks[chunk as usize].file != NONE);
         }
-        list.push(posting);
-        self.posting_bytes -= before * size_of::<Posting>();
-        self.posting_bytes += list.capacity() * size_of::<Posting>();
+        list.push(chunk, frequency);
+        self.posting_bytes -= before;
+        self.posting_bytes += list.heap_bytes();
     }
 
     /// Removes the files with these ids, and frees their chunks; their
@@ -746,7 +824,7 @@ impl CodeIndex {
     /// postings, renumbers the live chunks in order, and drops the words
     /// left with no postings.
     fn reclaim(&mut self) {
-        let mut renumbered = vec![NONE; self.chunks.len()];
+        let mut renumbered = vec![DROPPED; self.chunks.len()];
         let mut next = 0;
         for (chunk, new_id) in renumbered.iter_mut().enumerate() {
             if self.chunks[chunk].file != NONE {
@@ -767,14 +845,13 @@ impl CodeIndex {
         }
         self.posting_bytes = 0;
         for list in &mut self.postings {
-            list.retain_mut(|(chunk, _)| {
-                *chunk = renumbered[*chunk as usize];
-                *chunk != NONE
-            });
-            if list.capacity() > 2 * list.len() {
+            let before = list.heap_bytes();
+            list.renumber(&renumbered);
+            // Renumbering only shortens a list's bytes.
+            if before > 2 * list.encoded_bytes() {
                 list.shrink_to_fit();
             }
-            self.posting_bytes += list.capacity() * size_of::<Posting>();
+            self.posting_bytes += list.heap_bytes();
         }
         let (postings, free_terms) = (&mut self.postings, &mut self.free_terms);
         let mut freed_bytes = 0;
@@ -803,13 +880,36 @@ impl CodeIndex {
             + self.chunks.capacity() * size_of::<Record>()
             + self.lengths.capacity() * size_of::<u32>()
             + self.names.approx_bytes()
+            + self.name_shapes.capacity() * size_of::<u64>()
             + self.terms.capacity() * (size_of::<(Box<str>, u32)>() + 1)
             + self.term_bytes
             + self.free_terms.capacity() * size_of::<u32>()
-            + self.postings.capacity() * size_of::<Vec<Posting>>()
+            + self.postings.capacity() * size_of::<PostingList>()
             + self.posting_bytes
     }
+
+    /// Trims every collection to what it holds, once the build is done.
+    fn shrink_to_fit(&mut self) {
+        self.files.shrink_to_fit();
+        self.free_files.shrink_to_fit();
+        self.by_rel.shrink_to_fit();
+        self.chunks.shrink_to_fit();
+        self.lengths.shrink_to_fit();
+        self.names.shrink_to_fit();
+        self.name_shapes.shrink_to_fit();
+        self.terms.shrink_to_fit();
+        self.free_terms.shrink_to_fit();
+        self.postings.shrink_to_fit();
+        self.posting_bytes = 0;
+        for list in &mut self.postings {
+            list.shrink_to_fit();
+            self.posting_bytes += list.heap_bytes();
+        }
+    }
 }
+
+/// The list of a word no chunk has.
+static EMPTY: PostingList = PostingList::new();
 
 /// The length and modification time file `id` had when it was read.
 fn file_state(files: &[Option<File>], id: u32) -> FileState {
@@ -831,10 +931,15 @@ enum Boost {
 /// A query's words without underscores, the keys of [`name_matches`].
 struct BoostKeys {
     keys: Vec<String>,
-    /// By key: the ASCII bytes a name must have, lowercased and as bits,
-    /// for the key to be one of its words: the key's own, but for a final
-    /// *y*, which [`terms::fold`] may have added.
-    needs: Vec<u128>,
+    /// By key: the classes of the ASCII bytes a name must have, lowercased
+    /// and as [`name_shape`] gives them, for the key to be one of its
+    /// words: the key's own, but for a final *y*, which [`terms::fold`]
+    /// may have added.
+    needs: Vec<u64>,
+    /// Whether a key has a Greek small sigma, either form: only then does
+    /// lowercasing a capital one need [`str::to_lowercase`]'s word-final
+    /// rule.
+    sigma: bool,
 }
 
 impl BoostKeys {
@@ -845,10 +950,11 @@ impl BoostKeys {
                 let stem = key.strip_suffix('y').unwrap_or(key);
                 (stem.bytes())
                     .filter(u8::is_ascii)
-                    .fold(0u128, |bits, b| bits | 1 << b)
+                    .fold(0, |bits, b| bits | byte_class(b))
             })
             .collect();
-        Self { keys, needs }
+        let sigma = keys.iter().any(|key| key.contains(['σ', 'ς']));
+        Self { keys, needs, sigma }
     }
 }
 
@@ -857,26 +963,16 @@ impl BoostKeys {
 /// underscores, hold every key, or one key is its whole name, lowercased
 /// and without underscores.
 ///
-/// An ASCII name is ruled out first from its bytes alone: a key can only be
-/// one of its words if the name has the key's bytes (a word is a part of
-/// it, lowercased, perhaps folded to a prefix and a *y*), and only its
-/// whole name if it's as long. Otherwise it walks the name's words in
-/// place, lowercasing each into `scratch`, so it allocates nothing once
-/// `scratch` has grown to the name, unless the name isn't ASCII.
+/// An ASCII name is ruled out first from its shape ([`could_match`]).
+/// Otherwise it walks the name's words in place, lowercasing each into
+/// `scratch` ([`lowercase_into`]), so it allocates nothing once `scratch`
+/// has grown to the name.
 fn name_matches(name: &str, keys: &BoostKeys, scratch: &mut String) -> bool {
-    if name.is_ascii() {
-        let (mut has, mut len) = (0u128, 0);
-        for b in name.bytes().filter(|&b| b != b'_') {
-            has |= 1 << b.to_ascii_lowercase();
-            len += 1;
-        }
-        let whole = keys.keys.iter().any(|key| key.len() == len);
-        if !whole && keys.needs.iter().any(|&needs| needs & !has != 0) {
-            return false;
-        }
+    if !could_match(name_shape(name), keys) {
+        return false;
     }
-    let keys = &keys.keys;
-    lowercase_into(name, scratch);
+    let (sigma, keys) = (keys.sigma, &keys.keys);
+    lowercase_into(name, sigma, scratch);
     if keys.iter().any(|key| is_key(scratch, key)) {
         return true;
     }
@@ -887,9 +983,9 @@ fn name_matches(name: &str, keys: &BoostKeys, scratch: &mut String) -> bool {
             return;
         }
         match piece {
-            terms::Piece::Whole(token) => lowercase_into(token, scratch),
+            terms::Piece::Whole(token) => lowercase_into(token, sigma, scratch),
             terms::Piece::Part(part) => {
-                lowercase_into(part, scratch);
+                lowercase_into(part, sigma, scratch);
                 let (stem, tail) = terms::fold_split(scratch);
                 let stem = stem.len();
                 scratch.truncate(stem);
@@ -907,13 +1003,71 @@ fn name_matches(name: &str, keys: &BoostKeys, scratch: &mut String) -> bool {
     held == all
 }
 
-/// Puts `text` lowercased, as [`str::to_lowercase`] gives it, in `out`.
-fn lowercase_into(text: &str, out: &mut String) {
+/// A name with a byte that isn't ASCII has this shape: nothing is ruled out.
+const SHAPE_UNKNOWN: u64 = 1 << 63;
+/// A shape's length, from this bit.
+const SHAPE_LEN_SHIFT: u32 = 48;
+/// The longest length a shape holds; one this long may be longer.
+const SHAPE_LONG: u64 = 0xff;
+
+/// A name's shape, for the name boost's pre-check: the classes of its bytes
+/// but underscores, lowercased ([`byte_class`]), and how many there are,
+/// up to [`SHAPE_LONG`]; [`SHAPE_UNKNOWN`] for a name that isn't ASCII.
+fn name_shape(name: &str) -> u64 {
+    if !name.is_ascii() {
+        return SHAPE_UNKNOWN;
+    }
+    let (mut classes, mut len) = (0u64, 0u64);
+    for b in name.bytes().filter(|&b| b != b'_') {
+        classes |= byte_class(b.to_ascii_lowercase());
+        len += 1;
+    }
+    classes | len.min(SHAPE_LONG) << SHAPE_LEN_SHIFT
+}
+
+/// An ASCII byte's class, as a bit below [`SHAPE_LEN_SHIFT`]: one each for
+/// the lowercase letters and the digits, and 12 shared by the rest.
+fn byte_class(b: u8) -> u64 {
+    1 << match b {
+        b'a'..=b'z' => b - b'a',
+        b'0'..=b'9' => 26 + (b - b'0'),
+        _ => 36 + b % 12,
+    }
+}
+
+/// Whether a name of this [`name_shape`] could get the boost, as far as
+/// its shape tells: a key can only be one of its words if the name has
+/// the key's byte classes (a word is a part of it, lowercased, perhaps
+/// folded to a prefix and a *y*), and only its whole name if it's as long.
+fn could_match(shape: u64, keys: &BoostKeys) -> bool {
+    if shape & SHAPE_UNKNOWN != 0 {
+        return true;
+    }
+    let len = shape >> SHAPE_LEN_SHIFT & SHAPE_LONG;
+    len == SHAPE_LONG
+        || keys.keys.iter().any(|key| key.len() as u64 == len)
+        || keys.needs.iter().all(|&needs| needs & !shape == 0)
+}
+
+/// Puts `text` lowercased in `out`, char by char, allocating nothing once
+/// `out` has grown to it.
+///
+/// That's [`str::to_lowercase`]'s text but for a capital sigma, which it
+/// lowers to *ς* at the end of a word and *σ* elsewhere, by Unicode
+/// properties std doesn't expose; here it's always *σ*. The two forms are
+/// the same length, and [`terms::kept`] and [`terms::fold_split`] only
+/// look at ASCII endings and lengths, so the difference only shows where a
+/// key holds a small sigma. For those (`sigma`), a text with a capital one
+/// is lowercased by [`str::to_lowercase`] itself, the one case that
+/// allocates.
+fn lowercase_into(text: &str, sigma: bool, out: &mut String) {
     out.clear();
     if text.is_ascii() {
         out.extend(text.chars().map(|c| c.to_ascii_lowercase()));
-    } else {
+    } else if sigma && text.contains('Σ') {
         out.push_str(&text.to_lowercase());
+    } else {
+        out.extend(text.chars().flat_map(char::to_lowercase));
     }
 }
 
