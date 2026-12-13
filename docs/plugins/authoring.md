@@ -80,6 +80,12 @@ in a prompt, and nothing is granted until they accept:
 | `tasks` | add tasks, and run them |
 | `lsp:<server>` | send requests to the named language server |
 
+`buffer.read` and `buffer.write` reach the same workspace as
+`fs.read:workspace`: your plugin sees a buffer only when its file is inside a
+trusted workspace root (symlinks followed), or it is untitled in a trusted
+window. Loose files, such as one opened with no folder or your settings file,
+are not visible, and neither is anything in a remote window.
+
 Some combinations carry an extra warning, such as `buffer.read` with `net:`
 (your text could leave the machine). `process.spawn:*` and `net:*` are
 full-access wildcards: they show as full access and need a second acceptance.
