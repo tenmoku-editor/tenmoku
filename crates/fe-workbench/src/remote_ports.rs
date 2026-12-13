@@ -86,7 +86,8 @@ impl RemotePorts {
 
     /// `ports`, which a run or task configuration declares, are forwarded
     /// without asking: now, those listening already, and the others when
-    /// they appear.
+    /// they appear. No configuration declares one until T2491.
+    #[cfg(test)]
     pub(crate) fn declare(&mut self, ports: impl IntoIterator<Item = u16>, cx: &mut Context<Self>) {
         for port in ports {
             self.declared.insert(port);
@@ -94,6 +95,19 @@ impl RemotePorts {
                 self.forward(port, false, cx);
             }
         }
+    }
+
+    /// `ports` are forwarded here already, as `remote.ports` has them: they
+    /// aren't offered.
+    #[cfg(unix)]
+    pub(crate) fn already_forwarded(&mut self, ports: impl IntoIterator<Item = u16>) {
+        self.forwarded.extend(ports);
+    }
+
+    /// Toasts show in `workbench`'s window from now on.
+    #[cfg(unix)]
+    pub(crate) fn show_in(&mut self, workbench: WeakEntity<Workbench>) {
+        self.workbench = workbench;
     }
 
     fn report(&mut self, report: &[Listening], cx: &mut Context<Self>) {
@@ -199,37 +213,39 @@ fn auto_forward(cx: &App) -> AutoForward {
         })
 }
 
-/// `subscription`'s reports as a channel the UI thread can await, fed from
-/// a thread of its own. Dropping the channel's receiver lets go of
-/// `subscription` at once, cancelling it, whether or not a report comes;
-/// the subscription ending closes the channel.
+/// The reports of the subscription `subscribe` makes, as a channel the UI
+/// thread can await, fed from a thread of its own, which `subscribe` runs
+/// on: it may wait for the host. Dropping the channel's receiver lets go of
+/// the subscription at once, cancelling it, whether or not a report comes;
+/// the subscription ending, or not starting, closes the channel.
 pub(crate) fn reports(
-    subscription: fe_host::Subscription<Vec<Listening>>,
+    subscribe: impl FnOnce() -> io::Result<fe_host::Subscription<Vec<Listening>>> + Send + 'static,
 ) -> io::Result<async_channel::Receiver<Vec<Listening>>> {
-    let (items, source) = subscription.into_parts();
     let (sender, reports) = async_channel::unbounded();
-    let watching = sender.clone();
     std::thread::Builder::new()
-        .name("remote-ports-watch".into())
-        .spawn(move || {
-            // Closed: the receiver went, or the reports ended.
-            futures::executor::block_on(watching.closed());
-            drop(source);
-        })?;
-    let bridged = std::thread::Builder::new()
         .name("remote-ports".into())
         .spawn(move || {
+            let (items, source) = match subscribe() {
+                Ok(subscription) => subscription.into_parts(),
+                Err(error) => return log::warn!("can't watch the host's ports: {error}"),
+            };
+            let watching = sender.clone();
+            let watched = std::thread::Builder::new()
+                .name("remote-ports-watch".into())
+                .spawn(move || {
+                    // Closed: the receiver went, or the reports ended.
+                    futures::executor::block_on(watching.closed());
+                    drop(source);
+                });
+            if let Err(error) = watched {
+                return log::warn!("can't watch the host's ports: {error}");
+            }
             while let Ok(report) = items.recv() {
                 if sender.send_blocking(report).is_err() {
                     return;
                 }
             }
             sender.close();
-        });
-    if let Err(error) = bridged {
-        // The watcher lets go of the subscription.
-        reports.close();
-        return Err(error);
-    }
+        })?;
     Ok(reports)
 }

@@ -19,6 +19,11 @@
 //!   The steps are the pill's Connecting and Installing. A failure is
 //!   Disconnected, with a notice of why, and its window's calls fail until
 //!   Reconnect, which starts a fresh session.
+//! - **Ports** (D § 8): each connection forwards the `remote.ports` entries
+//!   and offers the ports the session's programs listen on
+//!   ([`crate::remote_ports`]), with the toasts in the link's first window.
+//!   A resumed link keeps both; a disconnect drops them, and the next
+//!   connection makes them again.
 //! - **A dropped link** (D § 7): EOF, or the heartbeat's missed pongs, puts
 //!   every window on the host in Reconnecting, with one toast, kept in the
 //!   inbox, and the link is dialed again on [`fe_remote_client::Backoff`]'s
@@ -70,6 +75,8 @@ use gpui::{
 };
 use kiln_l10n::{tr, verbatim};
 
+#[cfg(unix)]
+use crate::remote_ports::{self, RemotePorts};
 use crate::{
     Workbench,
     remote_pill::{PillAction, PillState, RemotePill},
@@ -192,6 +199,15 @@ struct Reconnecting {
     _grace: Task<()>,
 }
 
+/// What a connection does about ports.
+#[cfg(unix)]
+struct Ports {
+    /// Offers the ports the host reports, and holds the forwards.
+    detected: Entity<RemotePorts>,
+    #[cfg(test)]
+    forwards: Arc<fe_remote_client::Forwards>,
+}
+
 /// A host's connection, shared by every window on it.
 pub(crate) struct RemoteLink {
     host: HostId,
@@ -203,6 +219,10 @@ pub(crate) struct RemoteLink {
     pending: Arc<pending::Pending>,
     #[cfg(unix)]
     conn: Option<fe_remote_client::Conn>,
+    /// The connection's port forwards and detected ports, until it
+    /// disconnects.
+    #[cfg(unix)]
+    ports: Option<Ports>,
     /// The connect's steps and how it ended, until there's a connection,
     /// whose own log Show Log shows then; once that connection has gone,
     /// its log, kept, and how it went.
@@ -268,6 +288,8 @@ impl RemoteLink {
             pending: Arc::default(),
             #[cfg(unix)]
             conn: None,
+            #[cfg(unix)]
+            ports: None,
             log: String::new(),
             attempt: 0,
             dialing: false,
@@ -633,6 +655,13 @@ impl RemoteLink {
         // The connection's log has the connect's transcript from here.
         self.log.clear();
         let current = conn.current();
+        if fresh {
+            // What they held was the old session's.
+            self.ports = None;
+        }
+        if self.ports.is_none() {
+            self.ports = self.make_ports(conn.clone(), cx);
+        }
         self.conn = Some(conn);
         self.state = PillState::Connected {
             rtt: None,
@@ -680,6 +709,66 @@ impl RemoteLink {
     #[cfg(not(unix))]
     fn connected(&mut self, connection: Connection, _: &mut Context<Self>) {
         connection.close();
+    }
+
+    /// Forwards `remote.ports` over `conn` and offers the ports the
+    /// session's programs listen on.
+    #[cfg(unix)]
+    fn make_ports(&self, conn: fe_remote_client::Conn, cx: &mut Context<Self>) -> Option<Ports> {
+        use fe_remote_client::{Forwards, PortSpec, RemoteHost};
+        let declared = (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
+            .map(|settings| settings.settings().remote.ports.clone())
+            .unwrap_or_default();
+        let specs = (declared.iter())
+            .filter_map(|port| port.resolve())
+            .map(|(host, local)| PortSpec { host, local })
+            .collect();
+        let forwards = Arc::new(Forwards::new(conn.clone(), specs));
+        for unbound in forwards.unbound() {
+            log::warn!("can't forward port {}: {}", unbound.spec, unbound.error);
+        }
+        let reports = remote_ports::reports(move || RemoteHost::new(conn).listening_ports())
+            .inspect_err(|error| log::warn!("can't watch the host's ports: {error}"))
+            .ok()?;
+        let forwarder = {
+            let forwards = forwards.clone();
+            Arc::new(move |port: u16| Ok(forwards.forward(port.into())?.local))
+        };
+        let (host, window) = (self.host_label(), self.first_window());
+        let detected = cx.new(|cx| {
+            let mut detected = RemotePorts::new(host, window, reports, forwarder, cx);
+            detected.already_forwarded(forwards.list().iter().map(|forward| forward.host_port));
+            detected
+        });
+        Some(Ports {
+            detected,
+            #[cfg(test)]
+            forwards,
+        })
+    }
+
+    /// The window the detected ports' toasts show in.
+    #[cfg(unix)]
+    fn first_window(&self) -> WeakEntity<Workbench> {
+        (self.windows.first()).map_or_else(WeakEntity::new_invalid, |(_, w)| w.clone())
+    }
+
+    /// The windows changed: the toasts show in the first of them.
+    fn windows_changed(&self, cx: &mut Context<Self>) {
+        #[cfg(unix)]
+        if let Some(ports) = &self.ports {
+            let window = self.first_window();
+            (ports.detected).update(cx, |detected, _| detected.show_in(window));
+        }
+        #[cfg(not(unix))]
+        let _ = cx;
+    }
+
+    /// The host ports forwarded now, and where here; `None` with no
+    /// connection to forward them over.
+    #[cfg(all(test, unix))]
+    pub(crate) fn forwards(&self) -> Option<Vec<fe_remote_client::Forward>> {
+        self.ports.as_ref().map(|ports| ports.forwards.list())
     }
 
     /// The link is back after a drop or a disconnect: each window checks
@@ -867,6 +956,7 @@ impl RemoteLink {
         self.on_connected.clear();
         #[cfg(unix)]
         {
+            self.ports = None;
             if let Some(conn) = &self.conn {
                 // Its log, ssh's stderr and the bootstrap's, is what's
                 // wanted now: keep it past the connection. A dropped
@@ -1047,6 +1137,7 @@ pub fn attach_remote(workbench: &Entity<Workbench>, window: &mut Window, cx: &mu
                 link.disconnect(cx);
                 return true;
             }
+            link.windows_changed(cx);
             false
         });
         if last {
@@ -1060,6 +1151,7 @@ pub fn attach_remote(workbench: &Entity<Workbench>, window: &mut Window, cx: &mu
     .detach();
     link.update(cx, |link, cx| {
         link.windows.push((handle, weak.clone()));
+        link.windows_changed(cx);
         if link.fresh {
             link.connect(Some(handle), cx);
         }

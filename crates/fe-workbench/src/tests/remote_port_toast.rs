@@ -3,7 +3,8 @@
 //! once, or left alone, as `remote.auto_forward` says, and one a run or task
 //! configuration declares is forwarded whatever it says. The reports come
 //! straight from each test, and the forwards go to a stand-in that moves
-//! each port up by one, as a local port in use would.
+//! each port up by one, as a local port in use would. [`wiring`]'s tests are
+//! a remote window's own, over a daemon in this process.
 
 use std::{
     io,
@@ -230,7 +231,7 @@ fn dropping_the_reports_lets_go_of_a_quiet_subscription() {
     let (_quiet, items) = mpsc::channel();
     let (dropped, source_dropped) = mpsc::channel();
     let subscription = fe_host::Subscription::new(items, Dropped(dropped));
-    let reports = remote_ports::reports(subscription).unwrap();
+    let reports = remote_ports::reports(move || Ok(subscription)).unwrap();
     drop(reports);
     // A bound, not a wait for timing: the source goes at once.
     assert_eq!(
@@ -238,4 +239,223 @@ fn dropping_the_reports_lets_go_of_a_quiet_subscription() {
         Ok(()),
         "assertion: the subscription's source is dropped"
     );
+}
+
+/// A remote window's connection forwards `remote.ports` and offers what the
+/// session's programs listen on, over [`Served::dial_daemon`]: the host is
+/// this machine, so what listens there is this machine's.
+#[cfg(unix)]
+mod wiring {
+    use std::{
+        io::{BufRead as _, BufReader, Read as _, Write as _},
+        net::{TcpListener, TcpStream},
+        path::Path,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use fe_host::{Pipe, ProcSpec, ProcStdio, ProcessIo};
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    use super::super::{
+        panel,
+        remote_window::{Daemon, HOST_ROOT, Served, app, choose, draw, neon, window_on},
+        settings_file, toasts,
+    };
+    use crate::{
+        PillAction, PillState, Workbench,
+        remote_window::{RemoteLink, link_of},
+    };
+
+    /// How long a toast or a lost link may take: far past a passing run.
+    const WAIT: Duration = Duration::from_secs(60);
+
+    /// A port nothing listens on, as far as can be known.
+    fn free_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    /// A listener on this machine that echoes, outside the session, and its
+    /// port.
+    fn echo() -> u16 {
+        let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = echo.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in echo.incoming() {
+                let Ok(mut stream) = stream else { return };
+                thread::spawn(move || {
+                    let mut bytes = [0; 2];
+                    if stream.read_exact(&mut bytes).is_ok() {
+                        stream.write_all(&bytes).ok();
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn echoes(local: std::net::SocketAddr) -> bool {
+        let mut stream = TcpStream::connect(local).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.write_all(b"hi").unwrap();
+        let mut back = [0; 2];
+        stream.read_exact(&mut back).is_ok() && back == *b"hi"
+    }
+
+    /// A program of the window's session listening on the host, on `port` or
+    /// on any: its port. It ends by itself if it isn't killed.
+    fn listen(
+        workbench: &Entity<Workbench>,
+        port: u16,
+        cx: &mut VisualTestContext,
+    ) -> (ProcessIo, u16) {
+        let script = "use IO::Socket::IP; $| = 1; \
+            my $s = IO::Socket::IP->new(Listen => 5, LocalHost => '127.0.0.1', \
+            LocalPort => $ARGV[0]) or die; print $s->sockport, qq(\\n); sleep 120";
+        let hosts = workbench.read_with(cx, |workbench, _| workbench.hosts.clone());
+        let mut program = hosts
+            .process
+            .spawn(ProcSpec {
+                program: "perl".into(),
+                args: vec!["-e".into(), script.into(), port.to_string().into()],
+                env: Vec::new(),
+                cwd: "/".into(),
+                stdio: ProcStdio {
+                    stdout: Pipe::Piped,
+                    ..ProcStdio::default()
+                },
+            })
+            .unwrap();
+        let mut said = String::new();
+        BufReader::new(program.stdout.take().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        (program, said.trim().parse().unwrap())
+    }
+
+    fn offer(port: u16) -> String {
+        format!("Port {port} is listening on neon")
+    }
+
+    /// Waits for the host's next looks to offer `port`.
+    fn offered(workbench: &Entity<Workbench>, port: u16, cx: &mut VisualTestContext) {
+        let until = Instant::now() + WAIT;
+        while !toasts(workbench, cx).contains(&offer(port)) {
+            assert!(
+                Instant::now() < until,
+                "assertion: port {port} is offered: {:?}",
+                toasts(workbench, cx)
+            );
+            thread::sleep(Duration::from_millis(50));
+            draw(cx);
+        }
+    }
+
+    /// The host ports the link forwards, with where each listens here.
+    fn forwards(link: &Entity<RemoteLink>, cx: &mut VisualTestContext) -> Option<Vec<(u16, u16)>> {
+        link.read_with(cx, |link, _| {
+            let forwards = link.forwards()?;
+            Some(
+                (forwards.iter())
+                    .map(|forward| (forward.host_port, forward.local.port()))
+                    .collect(),
+            )
+        })
+    }
+
+    fn connected(link: &Entity<RemoteLink>, cx: &mut VisualTestContext) -> bool {
+        let state = link.read_with(cx, |link, _| link.pill_state());
+        matches!(state, PillState::Connected { .. })
+    }
+
+    /// Cuts the link and lets the window see it, then lets its first attempt
+    /// resume the session.
+    fn drop_and_resume(daemon: &Daemon, link: &Entity<RemoteLink>, cx: &mut VisualTestContext) {
+        let conn = link.read_with(cx, |link, _| link.conn()).unwrap();
+        let connection = conn.current().unwrap();
+        daemon.cut();
+        let until = Instant::now() + WAIT;
+        while connection.mux().lost().is_none() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        draw(cx);
+        assert!(!connected(link, cx), "the link was lost");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        draw(cx);
+        assert!(connected(link, cx), "resumed");
+    }
+
+    #[gpui::test]
+    fn a_connection_forwards_remote_ports_and_offers_the_sessions_listeners(
+        cx: &mut TestAppContext,
+    ) {
+        let served = Served::new(&[("a.txt", "\n")]);
+        // One entry reaching a listener outside the session, one a program
+        // of it listens on.
+        let (outside, inside) = (echo(), free_port());
+        let (local, inside_local) = (free_port(), free_port());
+        let dir = tempfile::tempdir().unwrap();
+        let settings =
+            format!("[remote]\nports = [\"{outside}:{local}\", \"{inside}:{inside_local}\"]\n");
+        settings_file(dir.path(), &settings, cx);
+        app(cx);
+        let daemon = cx.update(|cx| served.dial_daemon(cx));
+        let (workbench, mut vcx) = window_on(&neon(Path::new(HOST_ROOT)), cx);
+        let cx = &mut vcx;
+        // The test's thread runs background work: the tree's repository poll
+        // would wait on a link that's down.
+        panel(&workbench, cx).update(cx, |panel, _| panel.stop_polling_repository());
+        let host = fe_host::HostId::ssh("neon").unwrap();
+        let link = cx.update(|_, cx| link_of(&host, cx)).unwrap();
+        let declared = Some(vec![(outside, local), (inside, inside_local)]);
+        assert_eq!(forwards(&link, cx), declared);
+        assert!(echoes(([127, 0, 0, 1], local).into()));
+
+        // A port `remote.ports` forwards isn't offered; another is.
+        let (mut first, _) = listen(&workbench, inside, cx);
+        let (mut second, port) = listen(&workbench, 0, cx);
+        offered(&workbench, port, cx);
+        assert!(!toasts(&workbench, cx).contains(&offer(inside)));
+
+        // A lost link: the next connection does both.
+        drop_and_resume(&daemon, &link, cx);
+        assert_eq!(forwards(&link, cx), declared);
+        assert!(echoes(([127, 0, 0, 1], local).into()));
+        let (mut third, port) = listen(&workbench, 0, cx);
+        offered(&workbench, port, cx);
+
+        // Disconnected, both go; Reconnect makes them again.
+        choose(&workbench, PillAction::Disconnect, cx);
+        assert_eq!(forwards(&link, cx), None);
+        assert!(
+            TcpStream::connect(("127.0.0.1", local)).is_err(),
+            "assertion: nothing listens once disconnected"
+        );
+        choose(&workbench, PillAction::Reconnect, cx);
+        assert!(connected(&link, cx));
+        assert_eq!(forwards(&link, cx), declared);
+        assert!(echoes(([127, 0, 0, 1], local).into()));
+        let (mut fourth, port) = listen(&workbench, 0, cx);
+        offered(&workbench, port, cx);
+
+        for program in [&mut first, &mut second, &mut third, &mut fourth] {
+            program.kill.kill();
+        }
+    }
+
+    #[gpui::test]
+    fn the_toasts_move_to_the_next_window_as_the_first_closes(cx: &mut TestAppContext) {
+        let served = Served::new(&[("a/x.txt", "\n"), ("b/y.txt", "\n")]);
+        app(cx);
+        cx.update(|cx| served.dial(cx));
+        let (_, mut first_cx) = window_on(&neon(&Path::new(HOST_ROOT).join("a")), cx);
+        let (second, mut vcx) = window_on(&neon(&Path::new(HOST_ROOT).join("b")), cx);
+        first_cx.update(|window, _| window.remove_window());
+        let cx = &mut vcx;
+        draw(cx);
+        let (program, port) = listen(&second, 0, cx);
+        offered(&second, port, cx);
+        program.kill.kill();
+    }
 }
