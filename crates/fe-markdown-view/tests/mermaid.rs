@@ -3,15 +3,13 @@
 
 use std::{path::Path, sync::Arc};
 
-use fe_gpui::{EditorPalette, EditorSettings, EditorTheme};
 use fe_markdown_view::{
     ElementOptions, MarkdownStyle, MarkdownView, document_element, markdown_element, mermaid_svg,
 };
 use gpui::{
-    Bounds, Context, Entity, IntoElement, ParentElement as _, Pixels, Render, Rgba, TestAppContext,
+    Context, Entity, IntoElement, ParentElement as _, Render, Rgba, TestAppContext,
     VisualTestContext, Window, div, px,
 };
-use kiln_ui::{Theme, UiTheme};
 
 const FLOWCHART: &str =
     "```mermaid\nflowchart TD\n  A[Start] --> B{Ok?}\n  B -->|yes| C[Done]\n```\n";
@@ -19,42 +17,17 @@ const SEQUENCE: &str =
     "```Mermaid\nsequenceDiagram\n  Alice->>Bob: Hello\n  Bob-->>Alice: Hi\n```\n";
 const RUST: &str = "```rust\nfn main() {}\n```\n";
 
-fn style(cx: &mut TestAppContext, dark: bool) -> MarkdownStyle {
-    cx.update(|cx| {
-        let (palette, ui) = if dark {
-            (EditorPalette::fastedit_dark(), UiTheme::default_dark())
-        } else {
-            (EditorPalette::fastedit_light(), Theme::light().ui_theme())
-        };
-        let editor = EditorTheme::from_palette(palette, &EditorSettings::default(), cx);
-        MarkdownStyle::new(&editor, &ui)
-    })
-}
+mod support;
 
-/// A view of `markdown` in a test window, drawn once whatever it loads has
-/// landed.
+use support::{bounds, settle, style};
+
+/// A view of `markdown` in the dark style, as `/doc.md`.
 fn open<'a>(
     cx: &'a mut TestAppContext,
     markdown: &str,
 ) -> (Entity<MarkdownView>, &'a mut VisualTestContext) {
     let style = style(cx, true);
-    let document = Arc::new(fe_markdown::parse(markdown));
-    let doc = Path::new("/doc.md").to_owned();
-    let (view, cx) =
-        cx.add_window_view(move |_, cx| MarkdownView::new(document, doc, None, style, cx));
-    settle(cx);
-    (view, cx)
-}
-
-fn settle(cx: &mut VisualTestContext) {
-    for _ in 0..3 {
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-    }
-}
-
-fn bounds(cx: &mut VisualTestContext, selector: String) -> Option<Bounds<Pixels>> {
-    cx.debug_bounds(selector.leak())
+    support::open(cx, markdown, Path::new("/doc.md"), None, style)
 }
 
 #[gpui::test]

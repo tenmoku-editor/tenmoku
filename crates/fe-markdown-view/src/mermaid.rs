@@ -13,17 +13,69 @@ use crate::MarkdownStyle;
 #[cfg(feature = "mermaid")]
 pub use engine::{DiagramError, mermaid_svg};
 #[cfg(feature = "mermaid")]
-pub(crate) use engine::{DiagramSource, forget, render};
-
-/// A diagram drawn: none without the `mermaid` feature.
+#[doc(hidden)]
+pub use engine::{DiagramLoader, DiagramSource};
+#[cfg(feature = "mermaid")]
+pub(crate) use engine::{forget, render};
 #[cfg(not(feature = "mermaid"))]
 pub(crate) type DiagramSource = std::convert::Infallible;
 
-/// Drops `gone`'s image from GPUI's cache: there are none without the
+#[cfg(feature = "mermaid")]
+use std::collections::HashMap;
+
+/// How many views draw each diagram, so one view's change of document
+/// or style doesn't drop what another still waits on or shows.
+#[cfg(feature = "mermaid")]
+#[derive(Default)]
+struct Holders(HashMap<DiagramSource, usize>);
+
+#[cfg(feature = "mermaid")]
+impl gpui::Global for Holders {}
+
+/// Records that a view draws `source`.
+#[cfg(feature = "mermaid")]
+pub(crate) fn hold(source: &DiagramSource, cx: &mut gpui::App) {
+    *cx.default_global::<Holders>()
+        .0
+        .entry(source.clone())
+        .or_default() += 1;
+}
+
+/// Records that a view no longer draws `source`, dropping its image from
+/// GPUI's cache, cancelling a load under way, once no view does.
+#[cfg(feature = "mermaid")]
+pub(crate) fn release(source: &DiagramSource, cx: &mut gpui::App) {
+    let holders = &mut cx.default_global::<Holders>().0;
+    let Some(count) = holders.get_mut(source) else {
+        return;
+    };
+    *count -= 1;
+    if *count == 0 {
+        holders.remove(source);
+        forget(source, cx);
+    }
+}
+
+/// How many diagrams views hold, for tests of the release.
+#[doc(hidden)]
+#[cfg(feature = "mermaid")]
+pub fn held_diagrams(cx: &gpui::App) -> usize {
+    cx.try_global::<Holders>()
+        .map_or(0, |holders| holders.0.len())
+}
+
+/// Records that a view draws `source`: there are none without the `mermaid`
+/// feature.
+#[cfg(not(feature = "mermaid"))]
+pub(crate) fn hold(source: &DiagramSource, _: &mut gpui::App) {
+    match *source {}
+}
+
+/// Records that a view no longer draws `source`: there are none without the
 /// `mermaid` feature.
 #[cfg(not(feature = "mermaid"))]
-pub(crate) fn forget(gone: &DiagramSource, _: &mut gpui::App) {
-    match *gone {}
+pub(crate) fn release(source: &DiagramSource, _: &mut gpui::App) {
+    match *source {}
 }
 
 /// The Mermaid fence `code` as code: without the `mermaid` feature,
@@ -535,14 +587,28 @@ mod engine {
 
     /// A diagram to draw: its source and what it's drawn in.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub(crate) struct DiagramSource {
+    #[doc(hidden)]
+    pub struct DiagramSource {
         code: Arc<str>,
         colours: DiagramColours,
     }
 
+    impl DiagramSource {
+        /// The source of the fence `code` in `style`, for tests of GPUI's
+        /// cache.
+        #[doc(hidden)]
+        pub fn new(code: &str, style: &MarkdownStyle) -> Self {
+            Self {
+                code: code.into(),
+                colours: DiagramColours::new(style),
+            }
+        }
+    }
+
     /// A drawn diagram, and how many of its pixels a logical pixel is.
     #[derive(Clone)]
-    pub(crate) struct Diagram {
+    #[doc(hidden)]
+    pub struct Diagram {
         image: Arc<RenderImage>,
         scale: f32,
     }
@@ -550,7 +616,8 @@ mod engine {
     /// Draws a [`DiagramSource`]: merman, then GPUI's SVG renderer, on the
     /// background executor. GPUI caches the result per source until
     /// [`crate::MarkdownView`] removes the ones it no longer draws.
-    pub(crate) enum DiagramLoader {}
+    #[doc(hidden)]
+    pub enum DiagramLoader {}
 
     impl Asset for DiagramLoader {
         type Source = DiagramSource;

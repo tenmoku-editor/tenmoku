@@ -53,5 +53,9 @@ tempfile.workspace = true
 name = "mermaid"
 required-features = ["mermaid"]
 
+[[test]]
+name = "mermaid_release"
+required-features = ["mermaid"]
+
 [lints]
 workspace = true

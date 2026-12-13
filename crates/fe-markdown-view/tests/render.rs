@@ -15,24 +15,18 @@ use fe_gpui::{EditorPalette, EditorSettings, EditorTheme};
 use fe_markdown::BlockKind;
 use fe_markdown_view::{MarkdownStyle, MarkdownView, MarkdownViewEvent};
 use fe_syntax::Highlight;
-use gpui::{
-    Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, http_client, point, px,
-};
+use gpui::{Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, http_client, point, px};
 use kiln_ui::{Theme, UiTheme};
 
+mod support;
+
+use support::{bounds, settle};
+
 fn dark_style(cx: &mut TestAppContext) -> MarkdownStyle {
-    cx.update(|cx| {
-        let editor = EditorTheme::from_palette(
-            EditorPalette::fastedit_dark(),
-            &EditorSettings::default(),
-            cx,
-        );
-        MarkdownStyle::new(&editor, &UiTheme::default_dark())
-    })
+    support::style(cx, true)
 }
 
-/// A view of `markdown`, the file at `doc`, in a test window, drawn once
-/// whatever it loads has landed.
+/// A view of `markdown`, the file at `doc`, in the dark style.
 fn open<'a>(
     cx: &'a mut TestAppContext,
     markdown: &str,
@@ -40,23 +34,7 @@ fn open<'a>(
     root: Option<&Path>,
 ) -> (Entity<MarkdownView>, &'a mut VisualTestContext) {
     let style = dark_style(cx);
-    let document = Arc::new(fe_markdown::parse(markdown));
-    let (doc, root) = (doc.to_owned(), root.map(Path::to_owned));
-    let (view, cx) =
-        cx.add_window_view(move |_, cx| MarkdownView::new(document, doc, root, style, cx));
-    settle(cx);
-    (view, cx)
-}
-
-fn settle(cx: &mut VisualTestContext) {
-    for _ in 0..3 {
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-    }
-}
-
-fn bounds(cx: &mut VisualTestContext, selector: String) -> Option<Bounds<Pixels>> {
-    cx.debug_bounds(selector.leak())
+    support::open(cx, markdown, doc, root, style)
 }
 
 #[gpui::test]

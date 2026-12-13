@@ -96,6 +96,14 @@ impl MarkdownView {
         style: MarkdownStyle,
         cx: &mut Context<Self>,
     ) -> Self {
+        // A dropped view lets go of its diagrams, as one that stops drawing
+        // them does.
+        cx.on_release(|view, cx| {
+            for gone in view.diagrams.drain() {
+                mermaid::release(&gone, cx);
+            }
+        })
+        .detach();
         Self {
             document,
             doc_path,
@@ -269,9 +277,10 @@ impl MarkdownView {
     }
 }
 
-/// Drops from GPUI's cache the diagrams drawn before this frame, `before`,
-/// and not in it, as when `set_document` or `set_style` replaced them, so
-/// editing a diagram doesn't grow the cache; `before` becomes this frame's.
+/// Releases the diagrams drawn before this frame, `before`, and not in it,
+/// as when `set_document` or `set_style` replaced them, and holds the new
+/// ones; a diagram leaves GPUI's cache when no view holds it. `before`
+/// becomes this frame's.
 fn forget_diagrams(
     before: &mut HashSet<mermaid::DiagramSource>,
     tracked: &RefCell<Tracked>,
@@ -280,8 +289,11 @@ fn forget_diagrams(
     let drawn: HashSet<_> = std::mem::take(&mut tracked.borrow_mut().diagrams)
         .into_iter()
         .collect();
+    for new in drawn.difference(before) {
+        mermaid::hold(new, cx);
+    }
     for gone in before.difference(&drawn) {
-        mermaid::forget(gone, cx);
+        mermaid::release(gone, cx);
     }
     *before = drawn;
 }

@@ -61,7 +61,7 @@ pub use blocks::{
 };
 pub use compact::markdown_element;
 #[cfg(feature = "mermaid")]
-pub use mermaid::{DiagramError, mermaid_svg};
+pub use mermaid::{DiagramError, DiagramLoader, DiagramSource, held_diagrams, mermaid_svg};
 pub use style::MarkdownStyle;
 pub use view::LinkHandler;
 pub use view::{MarkdownView, MarkdownViewEvent};
