@@ -13,7 +13,7 @@ use kiln::{
 };
 
 use super::{State, Tracking, left};
-use crate::{git::sync_arrow_parts, pane_toolbar::NavButtons};
+use crate::{git::sync_arrow_parts, pane_toolbar::NavButtons, tests::draw};
 
 const LONG: &str = "feature/a-very-long-branch-name-that-cannot-fit-in-the-widget-at-all";
 
@@ -58,11 +58,6 @@ fn bar(cx: &mut TestAppContext, state: State, width: f32) -> &mut VisualTestCont
     cx.simulate_resize(size(px(width), px(38.)));
     draw(cx);
     cx
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 fn bounds(selector: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
