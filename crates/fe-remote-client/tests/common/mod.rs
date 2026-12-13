@@ -5,6 +5,8 @@
 #![allow(dead_code, unreachable_pub)]
 
 pub mod fake_ssh;
+#[cfg(unix)]
+pub mod resume;
 
 use fe_remote_client::testing::{self, ChildTransport};
 use fe_remote_client::{Answer, Archive, Connector, Probe, Release, ServerSource, State};

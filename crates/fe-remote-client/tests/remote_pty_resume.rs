@@ -9,23 +9,20 @@
 
 mod common;
 
-use common::Host;
+use common::resume::{Client, Server, fifo, seq};
 use fe_host::{LinkNotice, PtyControl, PtyEnds, PtyHost, PtySize, PtyStream};
-use fe_remote_client::{Conn, Connection, RemoteHost};
-use fe_remote_proto::testing::{Cut, Direction, Latency, cut, location};
-use fe_remote_proto::{BUILD, Config as MuxConfig, Link, Mux, Resume};
+use fe_remote_client::RemoteHost;
+use fe_remote_proto::Link;
+use fe_remote_proto::testing::{Cut, Direction, Latency, cut};
 use fe_terminal::{GridSize, OutputTap, Terminal, TerminalEvent, TerminalOptions};
 use std::collections::HashMap;
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
-use tenmoku_server::{Daemon, Paths};
 
 /// How long a wait may take: far past anything a passing run needs.
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
@@ -36,80 +33,6 @@ const SIZE: PtySize = PtySize {
     cell_width: 8,
     cell_height: 16,
 };
-
-/// A daemon in this process, and a project folder on it.
-struct Server {
-    daemon: Daemon,
-    _host: Host,
-    _dir: TempDir,
-    cwd: PathBuf,
-}
-
-impl Server {
-    fn new() -> Server {
-        let host = Host::new();
-        let runtime = host.dir.path();
-        let paths = Paths::new(BUILD, Some(runtime), Some(runtime)).unwrap();
-        let daemon = Daemon::claim(paths, tenmoku_server::Config::default())
-            .unwrap()
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = std::fs::canonicalize(dir.path()).unwrap();
-        Server {
-            daemon,
-            _host: host,
-            _dir: dir,
-            cwd,
-        }
-    }
-
-    /// A connection that resumes `resume` over `link`'s ends, and the
-    /// thread serving it.
-    fn connect(
-        &self,
-        (ours, theirs): (Link, Link),
-        resume: Option<Resume>,
-    ) -> (Connection, JoinHandle<()>) {
-        let daemon = self.daemon.clone();
-        let served = thread::spawn(move || {
-            // A cut link ends it, one way or another.
-            let _ = daemon.serve(theirs);
-        });
-        let config = MuxConfig {
-            heartbeat: None,
-            ..MuxConfig::default()
-        };
-        let (mux, welcome) = Mux::client(ours, config, location(), resume).unwrap();
-        (Connection::over(mux, welcome), served)
-    }
-
-    fn client(&self, link: (Link, Link)) -> (Client, JoinHandle<()>) {
-        let (connection, served) = self.connect(link, None);
-        let conn = Conn::new(connection);
-        let remote = RemoteHost::new(conn.clone());
-        (Client { conn, remote }, served)
-    }
-
-    /// Reconnects `client` once its server has seen the old link go,
-    /// listing what its host says to.
-    fn reconnect(&self, client: &Client, old: JoinHandle<()>) -> JoinHandle<()> {
-        old.join().unwrap();
-        let session = client.conn.current().unwrap().welcome().session;
-        let resume = Resume {
-            session,
-            streams: client.remote.resume_streams(),
-        };
-        let (connection, served) = self.connect(Link::pipe().unwrap(), Some(resume));
-        assert!(client.conn.reconnected(connection), "a fresh session");
-        served
-    }
-}
-
-#[derive(Clone)]
-struct Client {
-    conn: Conn,
-    remote: RemoteHost,
-}
 
 /// A link that drops once `at` bytes have gone to the client.
 fn cut_at(at: u64) -> (Link, Link) {
@@ -261,19 +184,6 @@ impl Pty {
         assert_eq!(n, 0, "the exit socket closes");
         self.control.exit_status().and_then(|s| s.code())
     }
-}
-
-/// A FIFO in `dir`.
-fn fifo(dir: &Path, name: &str) -> PathBuf {
-    let path = dir.join(name);
-    let made = Command::new("mkfifo").arg(&path).status().unwrap();
-    assert!(made.success());
-    path
-}
-
-/// What `seq 1 n` writes.
-fn seq(n: u32) -> String {
-    (1..=n).map(|i| format!("{i}\n")).collect()
 }
 
 #[test]

@@ -64,6 +64,15 @@ workbench-runs-summary-build = { $crates ->
    *[other] { $errors } errors
 }
 
+## A line in a run's output
+
+# Where a run on a remote host couldn't keep all the program wrote while the
+# connection was down. $count is a number of bytes.
+workbench-runs-output-lost = { $count ->
+    [one] { $count } byte of output was lost while disconnected
+   *[other] { $count } bytes of output were lost while disconnected
+}
+
 ## A run's age: how long since it ended, or, while it runs, since it began.
 ## Drawn short at the row's right; spelled out in its accessible name.
 

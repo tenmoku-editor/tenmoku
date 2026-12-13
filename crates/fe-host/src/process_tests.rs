@@ -59,6 +59,13 @@ fn stderr_to_stdout_reads_in_the_order_written() {
 }
 
 #[test]
+fn a_local_program_has_no_link_to_watch() {
+    let io = start(sh("exit 0", piped(ErrPipe::Piped)));
+    assert!(io.stdout_link.is_none() && io.stderr_link.is_none());
+    io.output().unwrap();
+}
+
+#[test]
 fn a_null_stream_is_handed_back_as_none() {
     let io = start(sh("exit 0", ProcStdio::default()));
     assert!(io.stdin.is_none() && io.stdout.is_none() && io.stderr.is_none());

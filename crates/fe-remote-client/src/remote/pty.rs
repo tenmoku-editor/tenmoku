@@ -31,12 +31,12 @@
 use super::RemoteHost;
 use super::conn::{Attempt, Conn, Failed, Retry, STOP_POLL};
 use super::fs::{ended, mux_failed, request};
-use super::{Wakeup, wire};
+use super::{Listed, Wakeup, first_event, wire};
 use fe_host::{LinkNotice, LinkWatch, PtyControl, PtyEnds, PtyHost, PtyIo, PtySize, PtyStream};
 use fe_remote_proto::window::INITIAL_WINDOW;
 use fe_remote_proto::{
     ControlOp, Event, Mux, MuxError, OpenTarget, Opened, PTY_BYTES, PtyIn, PtyOpen, PtyOut,
-    ResumableStream, ResumeHandle, SessionToken, Status, StreamEvent, StreamOffset, chan,
+    ResumableStream, SessionToken, Status, StreamEvent, chan,
 };
 #[cfg(feature = "test-support")]
 use std::cell::Cell;
@@ -48,7 +48,6 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::pin::pin;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
@@ -59,46 +58,6 @@ use std::thread;
 const OUTPUT_HELD: usize = 8;
 /// The terminal's input reads waiting to be sent.
 const INPUT_HELD: usize = 4;
-
-/// The ptys a reconnect may resume, by their session.
-static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
-
-struct Kept {
-    id: u64,
-    session: SessionToken,
-    handle: ResumeHandle,
-}
-
-/// A pty's entry in [`KEPT`], there while this is.
-struct Listed(u64);
-
-impl Listed {
-    /// Lists the pty just opened on `attempt`'s link, unless that link is
-    /// lost. A redial asks for the list only once the link is lost, and
-    /// both look under the list's lock: so a pty listed here is on every
-    /// redial's list, and one a redial may have left out, for the host to
-    /// hang up, fails its open instead.
-    fn new(attempt: &Attempt, handle: ResumeHandle) -> io::Result<Listed> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let mut kept = lock(&KEPT);
-        if attempt.mux().lost().is_some() {
-            return Err(attempt.lost());
-        }
-        kept.push(Kept {
-            id,
-            session: attempt.connection.welcome().session,
-            handle,
-        });
-        Ok(Listed(id))
-    }
-}
-
-impl Drop for Listed {
-    fn drop(&mut self) {
-        lock(&KEPT).retain(|kept| kept.id != self.0);
-    }
-}
 
 #[cfg(feature = "test-support")]
 thread_local! {
@@ -112,22 +71,6 @@ impl RemoteHost {
     #[doc(hidden)]
     pub fn before_next_pty_is_listed(run: impl FnOnce() + 'static) {
         BEFORE_LISTING.set(Some(Box::new(run)));
-    }
-
-    /// The `Hello.resume` streams for a reconnect of this host's session:
-    /// each of its ptys and where this side has read to. Ask right before
-    /// each attempt to connect; the ptys then take themselves up on the
-    /// connection [`Conn::reconnected`] puts in. A pty left out of the list
-    /// is hung up by the host.
-    pub fn resume_streams(&self) -> Vec<StreamOffset> {
-        let Some(connection) = self.conn.current() else {
-            return Vec::new();
-        };
-        let session = connection.welcome().session;
-        (lock(&KEPT).iter())
-            .filter(|kept| kept.session == session)
-            .map(|kept| kept.handle.offset())
-            .collect()
     }
 }
 
@@ -225,19 +168,7 @@ fn started(mux: &Mux, open: &ControlOp) -> Result<(ResumableStream, u32), Failed
     let mut stream = mux
         .resumable(chan, INITIAL_WINDOW as usize)
         .map_err(mux_failed)?;
-    // A lost link doesn't end a resumable stream, and a shell that hasn't
-    // said its pid fails the open with it.
-    let wake = Arc::new(Wakeup::default());
-    let waker = Waker::from(wake.clone());
-    let mut cx = Context::from_waker(&waker);
-    let first = loop {
-        match stream.poll_recv(&mut cx) {
-            Poll::Ready(event) => break event,
-            Poll::Pending if mux.poll_lost(&mut cx).is_ready() => return Err(Failed::Lost),
-            Poll::Pending => wake.wait(None),
-        }
-    };
-    match first {
+    match first_event(mux, &mut stream) {
         Some(StreamEvent::Data(body)) => match stream.decode::<PtyOut>(&body) {
             Ok(PtyOut::Started { pid }) => Ok((stream, pid)),
             Ok(body) => Err(wire::invalid(format_args!("a pty that began with {body:?}")).into()),

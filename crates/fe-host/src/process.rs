@@ -23,6 +23,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(unix)]
+use crate::pty::LinkWatch;
 use kiln_core::platform::{ProcessTree, TreeHandle};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
@@ -141,6 +143,20 @@ pub struct ProcessIo {
     /// `stderr`'s pipe, as `stdout_fd` is `stdout`'s.
     #[cfg(unix)]
     pub stderr_fd: Option<RawFd>,
+    /// Has a watch told what becomes of the link `stdout` is reached over,
+    /// as a pty's is ([`crate::PtyControl::watch_link`]): `None` for a
+    /// program with no link to lose. Call it before the first read. The
+    /// watch is called by the thread reading `stdout`, from inside a read,
+    /// so only while one is made: at a
+    /// [`Gap`](crate::LinkNotice::Gap), after every byte before it has been
+    /// returned and before any after it. The program runs on. With no watch
+    /// registered, a gap fails that read and every one after it, so output
+    /// with a hole in it is never taken for whole.
+    #[cfg(unix)]
+    pub stdout_link: Option<Box<dyn FnOnce(LinkWatch) + Send>>,
+    /// `stderr`'s link, as `stdout_link` is `stdout`'s.
+    #[cfg(unix)]
+    pub stderr_link: Option<Box<dyn FnOnce(LinkWatch) + Send>>,
     pub exited: Box<dyn ProcessExit>,
     pub kill: Arc<dyn ProcessKill>,
     /// Its process id on the host, which is its group's on Unix.
@@ -281,6 +297,10 @@ impl ProcessHost for LocalProcess {
             stdout_fd: stdout.as_ref().map(|pipe| pipe.fd),
             #[cfg(unix)]
             stderr_fd: stderr.as_ref().map(|pipe| pipe.fd),
+            #[cfg(unix)]
+            stdout_link: None,
+            #[cfg(unix)]
+            stderr_link: None,
             stdout: stdout.map(|pipe| pipe.reader),
             stderr: stderr.map(|pipe| pipe.reader),
             kill: Arc::new(LocalKill(tree.handle())),

@@ -20,6 +20,11 @@
 //! Output view: up to [`OUTPUT_CAP`], past which the oldest go and
 //! [`RunOutput::truncated`] is set.
 //!
+//! A remote host's program runs on through a lost link, and its run with it
+//! (D § 7). Where the host couldn't keep all it wrote meanwhile, a line in
+//! its stream's place says how many bytes were lost, and a line cut short by
+//! the gap ends there. Should the host's session end instead, the run fails.
+//!
 //! Nothing waits unbounded: the readers hand over a few lines at a time, a
 //! batch takes in at most [`BATCH_CAP`], and a few batches wait for the main
 //! thread. Past that the pipes fill and the program waits, so a slow sink or
@@ -49,7 +54,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError, TryRecvError},
     },
     thread,
@@ -57,6 +62,8 @@ use std::{
 };
 
 use fe_host::{ErrPipe, LoginShell, Pipe, ProcSpec, ProcStdio, ProcessHost, ProcessKill};
+#[cfg(unix)]
+use fe_host::{LinkNotice, LinkWatch};
 use gpui::{App, AppContext as _, Context, Entity, Subscription, Task, WeakEntity};
 use kiln_l10n::{tr, verbatim};
 
@@ -661,10 +668,20 @@ fn run_to_end(
             return;
         }
     };
+    #[cfg(unix)]
+    let (stdout_link, stderr_link) = (io.stdout_link.take(), io.stderr_link.take());
+    let stdout = io.stdout.take().map(UpToGap::new);
+    let stderr = io.stderr.take().map(UpToGap::new);
+    #[cfg(unix)]
+    for (pipe, link) in [(&stdout, stdout_link), (&stderr, stderr_link)] {
+        if let (Some(pipe), Some(link)) = (pipe, link) {
+            pipe.watch(link);
+        }
+    }
     let tree = &mut io.exited;
     let (lines, read) = mpsc::sync_channel(LINES_IN_FLIGHT);
-    let mut reader_error = read_lines(io.stdout.take(), Stream::Stdout, started, lines.clone())
-        .and_then(|()| read_lines(io.stderr.take(), Stream::Stderr, started, lines))
+    let mut reader_error = read_lines(stdout, Stream::Stdout, started, lines.clone())
+        .and_then(|()| read_lines(stderr, Stream::Stderr, started, lines))
         .err();
     let mut pending: Vec<OutputLine> = Vec::new();
     let mut pending_size = 0;
@@ -834,11 +851,61 @@ fn deliver(lines: Vec<OutputLine>, sink: &mut dyn LineSink) -> Message {
     }
 }
 
+/// A program's pipe, its reads stopping where output was lost: at a gap in
+/// a remote one's, a read says the pipe has ended, once, with [`Self::lost`]
+/// saying how much went, and the next reads go on past it.
+struct UpToGap {
+    pipe: Box<dyn Read + Send>,
+    /// The bytes lost and not yet taken.
+    lost: Arc<AtomicU64>,
+    /// What was read past the gap, still to be given.
+    past: Vec<u8>,
+}
+
+impl UpToGap {
+    fn new(pipe: Box<dyn Read + Send>) -> Self {
+        Self {
+            pipe,
+            lost: Arc::default(),
+            past: Vec::new(),
+        }
+    }
+
+    /// Has the pipe's link tell of its gaps.
+    #[cfg(unix)]
+    fn watch(&self, link: Box<dyn FnOnce(LinkWatch) + Send>) {
+        let total = self.lost.clone();
+        link(Box::new(move |notice| {
+            if let LinkNotice::Gap { lost } = notice {
+                total.fetch_add(lost, Ordering::SeqCst);
+            }
+        }));
+    }
+}
+
+impl Read for UpToGap {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.past.is_empty() {
+            let n = buf.len().min(self.past.len());
+            buf[..n].copy_from_slice(&self.past[..n]);
+            self.past.drain(..n);
+            return Ok(n);
+        }
+        let n = self.pipe.read(buf)?;
+        // Told inside that read: what it gave comes after the gap.
+        if self.lost.load(Ordering::SeqCst) > 0 {
+            self.past = buf[..n].to_vec();
+            return Ok(0);
+        }
+        Ok(n)
+    }
+}
+
 /// Reads `pipe`'s lines on a thread of its own, each to `lines` with when it
 /// was read, until the pipe closes or nobody's listening: an error if the
 /// thread couldn't start, and the pipe, dropped, is unread.
 fn read_lines(
-    pipe: Option<impl Read + Send + 'static>,
+    pipe: Option<UpToGap>,
     stream: Stream,
     started: Instant,
     lines: mpsc::SyncSender<OutputLine>,
@@ -846,37 +913,55 @@ fn read_lines(
     let Some(pipe) = pipe else {
         return Ok(());
     };
+    let total = pipe.lost.clone();
     let read = move || {
         let mut reader = BufReader::new(pipe);
         let mut bytes = Vec::new();
+        // The last part sent didn't end its line.
+        let mut open = false;
         loop {
             bytes.clear();
-            match (&mut reader)
+            let read = (&mut reader)
                 .take(MAX_LINE as u64)
-                .read_until(b'\n', &mut bytes)
-            {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
-            }
-            let at = started.elapsed();
-            let ends = bytes.last() == Some(&b'\n');
-            if ends {
-                bytes.pop();
-                if bytes.last() == Some(&b'\r') {
-                    bytes.pop();
-                }
-            }
-            // A part cut at `MAX_LINE`, or the last line, ending unended.
-            let ends = ends || bytes.len() < MAX_LINE;
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            let line = OutputLine {
+                .read_until(b'\n', &mut bytes);
+            let lost = total.swap(0, Ordering::SeqCst);
+            let line = |text, ends| OutputLine {
                 stream,
                 text,
-                at,
+                at: started.elapsed(),
                 ends,
             };
-            if lines.send(line).is_err() {
-                return;
+            if matches!(read, Ok(n) if n > 0) {
+                let newline = bytes.last() == Some(&b'\n');
+                if newline {
+                    bytes.pop();
+                    if bytes.last() == Some(&b'\r') {
+                        bytes.pop();
+                    }
+                }
+                // A part cut at `MAX_LINE`, or the last line, ending unended;
+                // one cut short by a gap ends there.
+                let ends = newline || lost > 0 || bytes.len() < MAX_LINE;
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if lines.send(line(text, ends)).is_err() {
+                    return;
+                }
+                open = !ends;
+            }
+            if lost > 0 {
+                // A gap right after a part cut at `MAX_LINE` ends its line.
+                if std::mem::take(&mut open) && lines.send(line(String::new(), true)).is_err() {
+                    return;
+                }
+                let said = tr!("workbench-runs-output-lost", count = lost);
+                if lines.send(line(said.into(), true)).is_err() {
+                    return;
+                }
+            }
+            match read {
+                Ok(0) if lost == 0 => return,
+                Err(_) => return,
+                Ok(_) => {}
             }
         }
     };
@@ -898,5 +983,255 @@ impl LoginShell for SystemLoginShell {
     fn which(&self, program: &OsStr) -> Option<PathBuf> {
         // A bare name is looked up on a `PATH`, whatever the folder.
         fe_lsp::LoginPath::system().resolve(Path::new(program), None, Path::new(""))
+    }
+}
+
+/// What a run shows of a remote program whose link is lost (D § 7, § 11),
+/// from the runner's thread down, with no window.
+#[cfg(all(test, unix))]
+mod link_tests {
+    use super::*;
+    use fe_remote_client::{Conn, Connection, RemoteHost};
+    use fe_remote_proto::{BUILD, Config, Link, Location, Mux, PathBytes, Resume};
+    use std::thread::JoinHandle;
+    use tenmoku_server::{Daemon, Paths};
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    struct Ignore;
+
+    impl LineSink for Ignore {
+        fn line(&mut self, _: Stream, _: &str, _: Duration) -> Vec<RunUpdate> {
+            Vec::new()
+        }
+    }
+
+    fn connect(daemon: &Daemon, resume: Option<Resume>) -> (Connection, JoinHandle<()>) {
+        let (ours, theirs) = Link::pipe().unwrap();
+        let daemon = daemon.clone();
+        let served = thread::spawn(move || {
+            let _ = daemon.serve(theirs);
+        });
+        let config = Config {
+            heartbeat: None,
+            ..Config::default()
+        };
+        let location = Location {
+            destination: "test".into(),
+            path: PathBytes(b"/".to_vec()),
+        };
+        let (mux, welcome) = Mux::client(ours, config, location, resume).unwrap();
+        (Connection::over(mux, welcome), served)
+    }
+
+    /// A run of `sh -c script` on a remote host, and what it tells the main
+    /// thread.
+    struct Run {
+        daemon: Daemon,
+        conn: Conn,
+        host: RemoteHost,
+        served: Option<JoinHandle<()>>,
+        messages: async_channel::Receiver<Message>,
+        lines: Vec<String>,
+        // Holds the daemon's socket.
+        _dir: tempfile::TempDir,
+    }
+
+    impl Run {
+        fn start(script: &str) -> Run {
+            // Short, for the socket's path.
+            let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+            let paths = Paths::new(BUILD, Some(dir.path()), Some(dir.path())).unwrap();
+            let daemon = Daemon::claim(paths, Default::default())
+                .unwrap()
+                .expect("no other daemon in the test's folder");
+            let (connection, served) = connect(&daemon, None);
+            let conn = Conn::new(connection);
+            let host = RemoteHost::new(conn.clone());
+            let (sender, messages) = async_channel::unbounded();
+            let spec = RunSpec {
+                kind: RunKind::Build,
+                title: "test".into(),
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                cwd: dir.path().to_owned(),
+                env: Vec::new(),
+                merged: true,
+            };
+            let remote = host.clone();
+            thread::spawn(move || {
+                run_to_end(spec, &remote, Box::new(Ignore), Arc::default(), &sender)
+            });
+            Run {
+                daemon,
+                conn,
+                host,
+                served: Some(served),
+                messages,
+                lines: Vec::new(),
+                _dir: dir,
+            }
+        }
+
+        /// The next message, its lines kept: how the run ended, if it says.
+        fn next(&mut self) -> Option<RunEnd> {
+            let deadline = Instant::now() + WAIT;
+            let message = loop {
+                match self.messages.try_recv() {
+                    Ok(message) => break message,
+                    Err(_) => assert!(Instant::now() < deadline, "a message within the limit"),
+                }
+                thread::sleep(POLL);
+            };
+            match message {
+                Message::Batch { lines, .. } => {
+                    self.lines
+                        .extend(lines.lines().map(|line| line.text.clone()));
+                    None
+                }
+                Message::CantRun(said) => panic!("{said}"),
+                Message::Ended { end, .. } => Some(end),
+            }
+        }
+
+        fn until_line(&mut self, text: &str) {
+            while !self.lines.iter().any(|line| line == text) {
+                assert_eq!(self.next(), None);
+            }
+        }
+
+        fn end(&mut self) -> RunEnd {
+            loop {
+                if let Some(end) = self.next() {
+                    return end;
+                }
+            }
+        }
+
+        /// Drops the link, and waits for both ends to see it.
+        fn hang_up(&mut self) {
+            let connection = self.conn.current().unwrap();
+            connection.shutdown();
+            self.served.take().unwrap().join().unwrap();
+            while connection.mux().lost().is_none() {
+                thread::sleep(POLL);
+            }
+        }
+
+        fn reconnect(&mut self) {
+            let resume = Resume {
+                session: self.conn.current().unwrap().welcome().session,
+                streams: self.host.resume_streams(),
+            };
+            let (connection, served) = connect(&self.daemon, Some(resume));
+            assert!(self.conn.reconnected(connection), "a fresh session");
+            self.served = Some(served);
+        }
+    }
+
+    fn fifo(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        path
+    }
+
+    #[test]
+    fn a_run_says_how_much_was_lost_at_the_gap_and_carries_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let go = fifo(dir.path(), "go");
+        let written = fifo(dir.path(), "written");
+        // 10 MB with nobody there, past the 8 MiB the host keeps.
+        let mut run = Run::start(&format!(
+            "echo ready; read x < {}; seq -f %0100.0f 1 100000; echo > {}; echo done",
+            go.display(),
+            written.display()
+        ));
+        run.until_line("ready");
+        run.hang_up();
+        std::fs::write(go, "go\n").unwrap();
+        std::fs::read(written).unwrap();
+        run.reconnect();
+        assert_eq!(run.end(), RunEnd::Passed);
+
+        let said: Vec<usize> = (run.lines.iter().enumerate())
+            .filter(|(_, line)| line.ends_with("of output were lost while disconnected"))
+            .map(|(at, _)| at)
+            .collect();
+        let [at] = said[..] else {
+            panic!("one gap: {said:?}");
+        };
+        assert!(at > 0 && run.lines[0] == "ready", "at {at}");
+        assert_eq!(run.lines.last().unwrap(), "done");
+        assert!(run.lines.len() < 100_003, "{}", run.lines.len());
+    }
+
+    #[test]
+    fn a_run_fails_once_no_connection_is_coming() {
+        let mut run = Run::start("echo up; exec sleep 1000");
+        run.until_line("up");
+        run.hang_up();
+        // As when the grace ends.
+        run.conn.disconnected();
+        assert_eq!(run.end(), RunEnd::Failed { code: None });
+    }
+
+    /// Gives `before`, then tells of a gap and gives `after`.
+    struct Gappy {
+        before: std::io::Cursor<Vec<u8>>,
+        after: Option<&'static str>,
+        watch: Arc<Mutex<Option<LinkWatch>>>,
+    }
+
+    impl Read for Gappy {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.before.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            let Some(after) = self.after.take() else {
+                return Ok(0);
+            };
+            if let Some(watch) = self.watch.lock().unwrap().as_mut() {
+                watch(LinkNotice::Gap { lost: 1 });
+            }
+            buf[..after.len()].copy_from_slice(after.as_bytes());
+            Ok(after.len())
+        }
+    }
+
+    /// What [`read_lines`] gives for a pipe with a gap after `before`, then
+    /// `tial`.
+    fn cut_after(before: &str) -> Vec<(String, bool)> {
+        let watch = Arc::new(Mutex::new(None));
+        let pipe = UpToGap::new(Box::new(Gappy {
+            before: std::io::Cursor::new(before.into()),
+            after: Some("tial\n"),
+            watch: watch.clone(),
+        }));
+        pipe.watch(Box::new(move |told| *watch.lock().unwrap() = Some(told)));
+        let (lines, read) = mpsc::sync_channel(LINES_IN_FLIGHT);
+        read_lines(Some(pipe), Stream::Stdout, Instant::now(), lines).unwrap();
+        read.iter().map(|l| (l.text, l.ends)).collect()
+    }
+
+    const LOST_ONE: &str = "1 byte of output was lost while disconnected";
+
+    #[test]
+    fn a_line_cut_by_a_gap_ends_there() {
+        let expected = ["a", "par", LOST_ONE, "tial"];
+        assert_eq!(
+            cut_after("a\npar"),
+            expected.map(|text| (text.to_owned(), true))
+        );
+
+        // Right after parts cut at `MAX_LINE`, which leave the line open.
+        let part = "x".repeat(MAX_LINE);
+        for parts in [1, 3] {
+            let mut expected = vec![(part.clone(), false); parts];
+            expected.extend(["", LOST_ONE, "tial"].map(|text| (text.to_owned(), true)));
+            let read = cut_after(&part.repeat(parts));
+            assert!(read == expected, "{parts} parts: {} lines", read.len());
+        }
     }
 }

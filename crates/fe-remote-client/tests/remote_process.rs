@@ -35,6 +35,10 @@ const SIGKILL: i32 = 9;
 /// Each way: every call takes a round trip.
 const ONE_WAY: Duration = Duration::from_millis(5);
 
+/// What a resumable stream's `Data` body adds to its bytes: the offset and
+/// the length, at most.
+const CHUNK_FRAMING: usize = 16;
+
 fn served(hosts: Hosts) -> (RemoteHost, UnixStream) {
     let served = common::Served::new(hosts, ONE_WAY);
     (RemoteHost::new(Conn::new(served.connection)), served.cut)
@@ -221,20 +225,24 @@ fn dropping_the_program_ends_and_reaps_it_on_the_host() {
 }
 
 #[test]
-fn a_lost_link_fails_the_programs_calls() {
+fn a_lost_link_fails_the_programs_calls_once_no_other_is_coming() {
     let _hung = watchdog();
-    let (remote, cut) = served(Hosts::local());
-    let mut io = remote
+    let served = common::Served::new(Hosts::local(), ONE_WAY);
+    let conn = Conn::new(served.connection);
+    let mut io = RemoteHost::new(conn.clone())
         .spawn(sh("echo ready; exec sleep 1000", piped(ErrPipe::Null)))
         .unwrap();
     let mut stdout = BufReader::new(io.stdout.take().unwrap());
     assert_eq!(line(&mut stdout), "ready");
-    cut.shutdown(Shutdown::Both).unwrap();
+    served.cut.shutdown(Shutdown::Both).unwrap();
+    // Until this, a read and a wait would wait for the next connection
+    // (remote_process_resume.rs).
+    conn.disconnected();
     let lost = |e: &io::Error| matches!(LinkError::of(e), Some(LinkError::Lost(_)));
     let read = stdout.read(&mut [0; 8]).unwrap_err();
     assert!(lost(&read), "{read}");
     let wait = io.exited.wait().unwrap_err();
-    assert!(lost(&wait), "{wait}");
+    assert!(wait.kind() == io::ErrorKind::NotConnected, "{wait}");
     assert!(!io.kill.kill());
 }
 
@@ -340,6 +348,14 @@ impl Wire {
             }
             st = self.wait(st);
         }
+    }
+
+    /// The kind and channel of the frame the writer is stuck in, once
+    /// [`Wire::stalled`].
+    fn stuck_in(&self) -> (Kind, u16) {
+        let st = self.lock();
+        let h = &st.buf[st.at..st.at + HEADER];
+        (kind(h[4]), u16::from_le_bytes([h[6], h[7]]))
     }
 
     fn frames(&self) -> Vec<(Kind, u16, usize)> {
@@ -673,7 +689,7 @@ fn a_flooding_child_delays_an_echo_on_another_channel_by_at_most_one_chunk() {
     // had coalesced.
     let ahead = flooded_ahead(&frames[paused_at..echoed], flood_chan);
     assert!(
-        ahead <= CHUNK,
+        ahead <= CHUNK + CHUNK_FRAMING,
         "{ahead} bytes of the flood came ahead of the echo: {:?}",
         &frames[paused_at..=echoed]
     );
@@ -725,9 +741,20 @@ fn small_frames_the_writer_holds_put_no_chunk_ahead_of_an_echo() {
     while flood_reads.recv().unwrap() < 100 + CHUNK {}
 
     // The writer takes the small output, holds it, and is stuck writing it
-    // out; the echo is queued behind it.
-    wire.pause_from(held_at + 1);
-    let small_at = wire.stalled();
+    // out; the echo is queued behind it. The acknowledgements of what was
+    // typed, which go first, are read past.
+    let data: Vec<u16> = (wire.frames().iter())
+        .filter(|(kind, chan, _)| *kind == Kind::Data && *chan >= 64)
+        .map(|(_, chan, _)| *chan)
+        .collect();
+    let [flood_chan, echo_chan] = data[..] else {
+        panic!("each program's first body: {data:?}");
+    };
+    let mut small_at = held_at;
+    while wire.stuck_in() != (Kind::Data, flood_chan) {
+        wire.pause_from(small_at + 1);
+        small_at = wire.stalled();
+    }
     echo_in.write_all(b"ping\n").unwrap();
     assert_eq!(echo_reads.recv().unwrap(), 2);
     assert_eq!(echo_reads.recv().unwrap(), 2 + 5);
@@ -737,13 +764,12 @@ fn small_frames_the_writer_holds_put_no_chunk_ahead_of_an_echo() {
     echo.stdout.as_mut().unwrap().read_exact(&mut got).unwrap();
     assert_eq!(&got, b"x\nping\n");
     let frames = wire.frames();
-    let (_, echo_chan, _) = frames[held_at];
-    let (kind, flood_chan, small) = frames[small_at];
-    assert_eq!((kind, small), (Kind::Data, 100));
+    let (_, _, small) = frames[small_at];
+    assert!((100..=100 + CHUNK_FRAMING).contains(&small), "{small}");
     let echoed = wire.frame_after(small_at, |chan| chan == echo_chan);
     let ahead = flooded_ahead(&frames[small_at..echoed], flood_chan);
     assert!(
-        ahead <= CHUNK,
+        ahead <= CHUNK + CHUNK_FRAMING,
         "{ahead} bytes of the flood came ahead of the echo: {:?}",
         &frames[small_at..=echoed]
     );

@@ -16,8 +16,9 @@
 //! again on each next connection. Dropping a watch's or a pairing
 //! session's subscription, or a search's stream, cancels its request. A
 //! program, like a shell, isn't started again on a lost link, and belongs
-//! to the session that started it; a pty's channel resumes on the next
-//! connection of that session ([`RemoteHost::resume_streams`]).
+//! to the session that started it; a pty's channel and a program's resume
+//! on the next connection of that session, which the reconnect's
+//! `Hello.resume` asks for ([`RemoteHost::resume_streams`]).
 //!
 //! [`Forwards`] are the window's forwarded ports over the same [`Conn`]
 //! (D § 8): a loopback listener each, relayed over `Open{Tcp}` channels.
@@ -42,11 +43,16 @@ pub use conn::{Conn, LinkError};
 pub use forward::{BadPortSpec, Forward, ForwardSource, Forwards, PortSpec, Unbound};
 pub use open::{OpenFile, OpenRequest, Refusal};
 
+use conn::Attempt;
 use fe_host::HostSet;
+use fe_remote_proto::{
+    Mux, ResumableStream, ResumeHandle, SessionToken, StreamEvent, StreamOffset,
+};
 use std::ffi::OsString;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::task::Wake;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 /// A host reached over a connection to its tenmoku-server. Cheap to
@@ -70,6 +76,23 @@ impl RemoteHost {
         &self.conn
     }
 
+    /// The `Hello.resume` streams for a reconnect of this host's session:
+    /// each of its ptys' and programs' channels, and where this side has
+    /// read to. Ask right before each attempt to connect; they then take
+    /// themselves up on the connection [`Conn::reconnected`] puts in. One
+    /// left out of the list is let go by the host: a pty is hung up, and a
+    /// program's pipes close.
+    pub fn resume_streams(&self) -> Vec<StreamOffset> {
+        let Some(connection) = self.conn.current() else {
+            return Vec::new();
+        };
+        let session = connection.welcome().session;
+        (kept().iter())
+            .filter(|kept| kept.session == session)
+            .map(|kept| kept.handle.offset())
+            .collect()
+    }
+
     /// A remote window's hosts: this one for each trait.
     pub fn host_set(&self) -> HostSet {
         HostSet {
@@ -78,6 +101,68 @@ impl RemoteHost {
             search: Arc::new(self.clone()),
             process: Arc::new(self.clone()),
             pty: Arc::new(self.clone()),
+        }
+    }
+}
+
+/// The channels a reconnect may resume, ptys' and programs', by their
+/// session. Kept for the process, not in a [`RemoteHost`]: a window makes a
+/// new one on each reconnect.
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+struct Kept {
+    id: u64,
+    session: SessionToken,
+    handle: ResumeHandle,
+}
+
+fn kept() -> MutexGuard<'static, Vec<Kept>> {
+    KEPT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A channel's entry in [`KEPT`], there while this is.
+struct Listed(u64);
+
+impl Listed {
+    /// Lists the channel just opened on `attempt`'s link, unless that link
+    /// is lost. A redial asks for the list only once the link is lost, and
+    /// both look under the list's lock: so a channel listed here is on every
+    /// redial's list, and one a redial may have left out, for the host to
+    /// let go, fails its open instead.
+    fn new(attempt: &Attempt, handle: ResumeHandle) -> io::Result<Listed> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut kept = kept();
+        if attempt.mux().lost().is_some() {
+            return Err(attempt.lost());
+        }
+        kept.push(Kept {
+            id,
+            session: attempt.connection.welcome().session,
+            handle,
+        });
+        Ok(Listed(id))
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        kept().retain(|kept| kept.id != self.0);
+    }
+}
+
+/// The first event of a channel just made. A lost link doesn't end a
+/// resumable stream, and one that hasn't said how it began fails its open
+/// with it: `None` then, as at the stream's end.
+fn first_event(mux: &Mux, stream: &mut ResumableStream) -> Option<StreamEvent> {
+    let wake = Arc::new(Wakeup::default());
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match stream.poll_recv(&mut cx) {
+            Poll::Ready(event) => return event,
+            Poll::Pending if mux.poll_lost(&mut cx).is_ready() => return None,
+            Poll::Pending => wake.wait(None),
         }
     }
 }

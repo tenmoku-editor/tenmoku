@@ -929,6 +929,25 @@ impl ResumableStream {
         self.seat.locked(here, away)
     }
 
+    /// Asks the peer to stop sending, on this link or, while it's down, the
+    /// next. This side's direction goes on. What was on its way still
+    /// arrives, at most the channel's window of it.
+    pub fn cancel(&self) {
+        let chan = self.seat.chan;
+        self.locked(
+            |shared, st, mut s| {
+                let cancel = !s.stream.closed_in && !s.cancel_sent;
+                s.cancel_sent |= cancel;
+                drop(s);
+                if cancel {
+                    shared.urgent_empty(st, Kind::Cancel, chan, 0);
+                }
+            },
+            // Sent once a resume takes it up.
+            |s| s.cancel_sent |= !s.stream.closed_in,
+        );
+    }
+
     /// Ends this side's direction, after what it has sent, on this link
     /// or, while it's down, the next.
     pub fn end(&self, status: Status) -> Result<(), MuxError> {
