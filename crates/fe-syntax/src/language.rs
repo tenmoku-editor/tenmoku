@@ -36,12 +36,28 @@ impl Language {
         self.name
     }
 
-    /// Its usual file extension, without the dot: the first a language compiled
-    /// into this build lists. `None` for a [registered](crate::register_language)
-    /// one, and for one known only by its file names.
+    /// Its usual file extension, without the dot: the first of
+    /// [`Language::extensions`].
     pub fn first_extension(&self) -> Option<&'static str> {
-        let def = DEFS.iter().find(|def| def.name == self.name)?;
-        def.extensions.first().copied()
+        self.extensions().first().copied()
+    }
+
+    /// The file extensions, without the dot, a language compiled into this
+    /// build is chosen for. Empty for a [registered](crate::register_language)
+    /// one, and for one known only by its file names.
+    pub fn extensions(&self) -> &'static [&'static str] {
+        self.built_in().map_or(&[], |def| def.extensions)
+    }
+
+    /// The whole file names a language compiled into this build is chosen
+    /// for. Empty for a [registered](crate::register_language) one. Names
+    /// chosen by their path or by how they start aren't among them.
+    pub fn file_names(&self) -> &'static [&'static str] {
+        self.built_in().map_or(&[], |def| def.file_names)
+    }
+
+    fn built_in(&self) -> Option<&'static Def> {
+        DEFS.iter().find(|def| def.name == self.name)
     }
 
     /// Whether a file called `file_name` has `extension`, a claim without the
@@ -362,7 +378,7 @@ pub fn loaded_language(name: &str) -> Option<&'static Language> {
 /// Every language compiled into this build, then those
 /// [registered](crate::register_language) so far.
 pub fn language_names() -> impl Iterator<Item = &'static str> {
-    listed().map(|def| def.name).chain(runtime::names())
+    built_in_language_names().chain(runtime::names())
 }
 
 /// The built-in language `spec` would take a name, extension, file name or
@@ -394,6 +410,12 @@ pub(crate) fn built_in_clash(spec: &GrammarSpec) -> Option<(&'static str, Clash)
                 Some((built_in, Clash::Interpreter(interpreter.clone())))
             })
         })
+}
+
+/// Every language compiled into this build, as [`language_names`] lists them
+/// but without those [registered](crate::register_language).
+pub fn built_in_language_names() -> impl Iterator<Item = &'static str> {
+    listed().map(|def| def.name)
 }
 
 /// `name` if a language compiled into this build is called it, as

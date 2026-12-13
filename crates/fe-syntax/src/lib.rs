@@ -80,8 +80,8 @@ pub use imports::{ImportsError, module_specifiers, module_specifiers_supported};
 pub use indent::{IndentSuggestion, closer_outdents, suggest_indent};
 pub use injection::{EmbeddedRegion, EmbeddedRegions, InjectedNode};
 pub use language::{
-    Language, language_by_name, language_for_path, language_name_for_path, language_names,
-    loaded_language,
+    Language, built_in_language_names, language_by_name, language_for_path, language_name_for_path,
+    language_names, loaded_language,
 };
 pub use modeline::language_name_for_modeline;
 pub use outline::{

@@ -18,7 +18,7 @@ use fe_language_gallery::{
 const PNG: [u8; 67] = [
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
-    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
     0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
     0x42, 0x60, 0x82,
 ];
@@ -106,7 +106,11 @@ fn three_languages_make_a_page_of_cards_in_both_themes() {
     assert_eq!(by_id("zig").license.as_deref(), Some("MIT"));
     // Native samples parse cleanly and highlight, their injections too.
     assert_eq!(by_id("rust").problems, []);
-    assert_eq!(by_id("markdown").problems, []);
+    // Markdown's Mermaid fence needs a WebAssembly grammar, not built here.
+    let markdown = &by_id("markdown").problems;
+    assert_eq!(markdown.len(), 1, "{markdown:?}");
+    assert_eq!(markdown[0].kind, ProblemKind::NoModule);
+    assert!(markdown[0].detail.starts_with("mermaid: "), "{markdown:?}");
     let zig: Vec<ProblemKind> = by_id("zig").problems.iter().map(|p| p.kind).collect();
     assert_eq!(zig, [ProblemKind::NoModule]);
 
@@ -207,4 +211,136 @@ fn every_wasm_grammar_with_a_sample_is_listed_and_one_without_is_a_problem() {
     let kinds: Vec<ProblemKind> = entry.problems.iter().map(|p| p.kind).collect();
     assert_eq!(kinds, [ProblemKind::NoSample]);
     assert!(read(&options.out.join("index.html")).contains(">no sample</div>"));
+}
+
+/// A grammar directory under `grammars` for `id`, whose module is `wasm`,
+/// for `.{id}` files, injecting `needs`.
+fn grammar(grammars: &Path, id: &str, wasm: &str, needs: &[&str]) {
+    let dir = grammars.join(id);
+    fs::create_dir_all(dir.join("test")).unwrap();
+    fs::write(
+        dir.join("extension.toml"),
+        format!(
+            "name = \"{id} syntax\"\nlicense = \"MIT\"\n\n[[contributes.grammars]]\n\
+             language = \"{id}\"\nwasm = \"{wasm}\"\nextensions = [\"{id}\"]\n\
+             highlights = \"highlights.scm\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("grammar-source.toml"),
+        format!("parity_needs = {needs:?}\n"),
+    )
+    .unwrap();
+    fs::write(dir.join("highlights.scm"), "(string) @string\n").unwrap();
+    fs::write(dir.join(format!("test/sample.{id}")), "{\"a\": \"b\"}\n").unwrap();
+}
+
+/// Options over `dir/grammars`, with fe-syntax's JSON fixture as the one
+/// built module.
+fn with_json_module(dir: &Path, languages: &[&str]) -> Options {
+    let mut options = options(dir, languages);
+    options.sources.grammars = dir.join("grammars");
+    options.sources.modules = dir.join("modules");
+    fs::create_dir_all(&options.sources.grammars).unwrap();
+    fs::create_dir_all(&options.sources.modules).unwrap();
+    fs::copy(
+        repository().join("crates/fe-syntax/tests/fixtures/tree-sitter-json.wasm"),
+        options.sources.modules.join("tree-sitter-json.wasm"),
+    )
+    .unwrap();
+    options
+}
+
+/// The details of `id`'s problems, each a `no-module` one.
+fn unbuilt<'a>(manifest: &'a Manifest, id: &str) -> Vec<&'a str> {
+    let entry = manifest.languages.iter().find(|e| e.id == id).unwrap();
+    (entry.problems.iter())
+        .map(|problem| {
+            assert_eq!(problem.kind, ProblemKind::NoModule, "{problem:?}");
+            problem.detail.split(": ").next().unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn a_missing_injected_grammar_is_a_problem_of_the_cards_that_need_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // Built itself, and highlighted, but what it injects isn't.
+    let mut options = with_json_module(dir.path(), &["zzhost"]);
+    let grammars = options.sources.grammars.clone();
+    grammar(&grammars, "zzhost", "tree-sitter-json.wasm", &["zzdep"]);
+    grammar(&grammars, "zzdep", "tree-sitter-zzdep.wasm", &[]);
+    let manifest = generate(&Stub::default(), &options).unwrap();
+    assert_eq!(unbuilt(&manifest, "zzhost"), ["zzdep"]);
+    assert_eq!(manifest.unlisted_problems().len(), 1);
+
+    // A built-in's fence, by extension or name, and what that one needs.
+    grammar(&grammars, "zzmid", "tree-sitter-json.wasm", &["zzleaf"]);
+    grammar(&grammars, "zzleaf", "tree-sitter-zzleaf.wasm", &["zzmid"]);
+    let samples = dir.path().join("samples");
+    fs::create_dir(&samples).unwrap();
+    fs::write(
+        samples.join("markdown.md"),
+        "# T\n\n```zzhost\n{}\n```\n\n> ```zzmid,x\n> {}\n> ```\n\n```rust\n```\n",
+    )
+    .unwrap();
+    options.sources.native = vec![samples];
+    options.languages = vec!["markdown".to_owned()];
+    let manifest = generate(&Stub::default(), &options).unwrap();
+    assert_eq!(unbuilt(&manifest, "markdown"), ["zzdep", "zzleaf"]);
+}
+
+#[test]
+fn a_registered_wasm_grammar_stays_wasm_in_the_next_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = with_json_module(dir.path(), &["zzjson"]);
+    grammar(
+        &options.sources.grammars,
+        "zzjson",
+        "tree-sitter-json.wasm",
+        &[],
+    );
+    let first = generate(&Stub::default(), &options).unwrap();
+    assert!(fe_syntax::language_names().any(|name| name == "zzjson"));
+    assert_eq!(first.languages[0].kind, fe_language_gallery::Kind::Wasm);
+    assert_eq!(first.languages[0].problems, []);
+    assert_eq!(generate(&Stub::default(), &options).unwrap(), first);
+}
+
+#[test]
+fn every_built_in_language_has_its_files_licence_and_source() {
+    let sources = Sources::repository(&repository());
+    let manifest = collect(&sources, &[], &Theme::ALL, str::to_owned).unwrap();
+    let native =
+        (manifest.languages.iter()).filter(|entry| entry.kind == fe_language_gallery::Kind::Native);
+    for entry in native {
+        assert!(entry.license.is_some(), "{} has a licence", entry.id);
+        // CSV and TSV are our own grammar, with no upstream.
+        let source = entry.source.as_deref().unwrap_or_default();
+        let ours = matches!(entry.id.as_str(), "csv" | "tsv");
+        assert!(
+            ours != source.starts_with("https://"),
+            "{}: {source:?}",
+            entry.id
+        );
+    }
+    let by_id = |id: &str| manifest.languages.iter().find(|e| e.id == id).unwrap();
+    let source = |id: &str| by_id(id).source.clone().unwrap();
+    assert!(source("python").starts_with("https://crates.io/crates/tree-sitter-python/"));
+    assert!(source("tsx").starts_with("https://crates.io/crates/tree-sitter-typescript/"));
+    assert!(source("gitignore").contains("/tree-sitter-gitignore/tree/"));
+    assert_eq!(by_id("ini").license.as_deref(), Some("Apache-2.0"));
+    // Every extension and file name the build chooses them by, those with
+    // an extension directory included.
+    assert!(by_id("python").extensions.contains(&"pyi".to_owned()));
+    assert!(by_id("javascript").extensions.contains(&"jsx".to_owned()));
+    assert!(by_id("toml").file_names.contains(&"Cargo.lock".to_owned()));
+    assert!(by_id("json").file_names.contains(&".babelrc".to_owned()));
+}
+
+#[test]
+fn the_stubs_png_decodes() {
+    let image = image::load_from_memory_with_format(&PNG, image::ImageFormat::Png).unwrap();
+    assert_eq!((image.width(), image.height()), (1, 1));
 }

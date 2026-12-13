@@ -3,12 +3,11 @@
 //! `manifest.json` beside it and the renders in `img/<id>.<theme>.png`).
 //!
 //! [`collect`] finds the languages and their samples: the built-in ones
-//! (those compiled into this build, [`fe_syntax::language_names`]), whose
-//! samples are fe-syntax's golden ones, and the first-party WebAssembly ones,
+//! (those compiled into this build), whose samples are fe-syntax's golden ones, and the first-party WebAssembly ones,
 //! a directory each under `extensions/grammars/`. A language in both is
 //! listed once, as built in. [`generate`] registers the WebAssembly grammars
-//! from their built modules (`scripts/build-grammar-wasm.sh` writes them to
-//! `target/grammar-wasm/`), parses and highlights each sample with its
+//! the samples need from their built modules
+//! (`scripts/build-grammar-wasm.sh` writes them to `target/grammar-wasm/`), parses and highlights each sample with its
 //! language's real driver to find its [`Problem`]s, has a [`Renderer`] draw it
 //! in each [`Theme`], and writes the page ([`render_index`]).
 //!
@@ -16,6 +15,7 @@
 //! `language_gallery` example draws with the screenshot harness. This crate
 //! has no GPUI, and its tests render with a stub.
 
+mod dependencies;
 mod html;
 mod known;
 mod problems;
@@ -284,7 +284,7 @@ pub fn collect(
     themes: &[Theme],
     label: fn(&str) -> String,
 ) -> Result<Manifest, String> {
-    let native: BTreeSet<&str> = fe_syntax::language_names().collect();
+    let native: BTreeSet<&str> = fe_syntax::built_in_language_names().collect();
     let wasm = sources.wasm_languages()?;
     let mut ids: BTreeSet<String> = native.iter().map(|id| (*id).to_owned()).collect();
     ids.extend(wasm.iter().cloned());
@@ -311,16 +311,6 @@ pub fn collect(
             false => None,
         };
         let sample = sources.sample(&id, kind, extension.as_ref());
-        let mut extensions = Vec::new();
-        let mut file_names = Vec::new();
-        if let Some(extension) = &extension {
-            extensions.clone_from(&extension.grammar.extensions);
-            file_names.clone_from(&extension.grammar.file_names);
-        } else if let Some(first) =
-            fe_syntax::language_by_name(&id).and_then(|l| l.first_extension())
-        {
-            extensions.push(first.to_owned());
-        }
         let name = match (kind, &extension) {
             (Kind::Wasm, Some(extension)) => extension.name(),
             _ => label(&id),
@@ -335,14 +325,35 @@ pub fn collect(
                 .collect(),
             None => BTreeMap::new(),
         };
+        // A built-in one is described as the build has it, though it may
+        // have an extension directory too, whose packs are still its own.
+        let (extensions, file_names, license, source) = match (kind, &extension) {
+            (Kind::Wasm, Some(extension)) => (
+                extension.grammar.extensions.clone(),
+                extension.grammar.file_names.clone(),
+                Some(extension.license().to_owned()),
+                extension.source.url(),
+            ),
+            _ => {
+                let language = fe_syntax::language_by_name(&id);
+                let owned = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+                let (license, source) = sources.built_in_origin(&id)?;
+                (
+                    language.map_or_else(Vec::new, |l| owned(l.extensions())),
+                    language.map_or_else(Vec::new, |l| owned(l.file_names())),
+                    license,
+                    source,
+                )
+            }
+        };
         entries.push(Entry {
             name,
             kind,
             extensions,
             file_names,
             packs: (extension.as_ref()).map_or_else(Vec::new, |e| e.grammar.packs.clone()),
-            license: extension.as_ref().map(|e| e.license().to_owned()),
-            source: extension.as_ref().and_then(|e| e.source.url()),
+            license,
+            source,
             sample: sample.map(|path| sources.relative(&path)),
             images,
             problems,
@@ -356,13 +367,19 @@ pub fn collect(
     })
 }
 
+/// Whether `id` is a language compiled into this build, whatever has been
+/// registered since.
+fn is_built_in(id: &str) -> bool {
+    fe_syntax::built_in_language_names().any(|name| name == id)
+}
+
 /// `img/<id>.<theme>.png`.
 pub fn image_name(id: &str, theme: Theme) -> String {
     format!("img/{id}.{}.png", theme.name())
 }
 
-/// Collects the languages, registers the WebAssembly ones whose modules are
-/// built, finds each sample's problems, renders each sample in each theme,
+/// Collects the languages, registers the WebAssembly ones their samples need
+/// whose modules are built, finds each sample's problems, renders each sample in each theme,
 /// and writes the page into `options.out`. Returns what `manifest.json` holds.
 ///
 /// A language whose module isn't built, or whose render fails, is still
@@ -381,7 +398,7 @@ pub fn generate(renderer: &dyn Renderer, options: &Options) -> Result<Manifest, 
         load: Duration::from_secs(120),
         ..fe_syntax::GrammarDeadlines::DEFAULT
     });
-    let registered = register_wasm(&options.sources, &manifest, options.progress);
+    let mut needs = dependencies::register(&options.sources, &manifest, options.progress)?;
     let img = options.out.join("img");
     fs::create_dir_all(&img).map_err(|error| format!("{}: {error}", img.display()))?;
     for entry in &mut manifest.languages {
@@ -391,9 +408,10 @@ pub fn generate(renderer: &dyn Renderer, options: &Options) -> Result<Manifest, 
         (options.progress)(&entry.id);
         let path = options.sources.root.join(sample);
         let text = fs::read_to_string(&path).map_err(|error| format!("{sample}: {error}"))?;
-        match registered.get(&entry.id) {
-            Some(Err(problem)) => entry.problems.push(problem.clone()),
-            _ => match fe_syntax::language_by_name(&entry.id) {
+        let needs = needs.remove(&entry.id).unwrap_or_default();
+        match needs.own {
+            Err(problem) => entry.problems.push(problem),
+            Ok(()) => match fe_syntax::language_by_name(&entry.id) {
                 Some(language) => entry.problems.extend(problems::check(language, &text)),
                 None => entry.problems.push(Problem::new(
                     ProblemKind::NotLoaded,
@@ -401,6 +419,7 @@ pub fn generate(renderer: &dyn Renderer, options: &Options) -> Result<Manifest, 
                 )),
             },
         }
+        entry.problems.extend(needs.missing);
         let sample = Sample {
             id: entry.id.clone(),
             path,
@@ -438,52 +457,4 @@ pub fn write(out: &Path, manifest: &Manifest) -> Result<(), String> {
         fs::write(&file, text).map_err(|error| format!("{}: {error}", file.display()))?;
     }
     Ok(())
-}
-
-/// Registers each WebAssembly language of `manifest` that has a sample, and
-/// the languages their samples inject (`parity_needs`), as the app registers
-/// an extension's: under its id. What became of each of `manifest`'s, by id:
-/// a language already known (registered before) counts as registered.
-fn register_wasm(
-    sources: &Sources,
-    manifest: &Manifest,
-    progress: fn(&str),
-) -> BTreeMap<String, Result<(), Problem>> {
-    let shown: Vec<&str> = (manifest.languages.iter())
-        .filter(|entry| entry.kind == Kind::Wasm && entry.sample.is_some())
-        .map(|entry| entry.id.as_str())
-        .collect();
-    let mut needed: BTreeSet<String> = BTreeSet::new();
-    for id in &shown {
-        if let Ok(extension) = sources.extension(id) {
-            needed.extend(extension.source.parity_needs.iter().cloned());
-        }
-    }
-    let mut results = BTreeMap::new();
-    for id in shown.iter().copied().map(str::to_owned).chain(needed) {
-        if results.contains_key(&id) || fe_syntax::language_by_name(&id).is_some() {
-            results.entry(id).or_insert(Ok(()));
-            continue;
-        }
-        progress(&format!("registering {id}"));
-        let result = (sources.extension(&id))
-            .map_err(|error| Problem::new(ProblemKind::NotLoaded, error))
-            .and_then(|extension| {
-                let spec = extension.spec(&sources.grammars.join(&id), &sources.modules);
-                if !spec.wasm.is_file() {
-                    return Err(Problem::new(
-                        ProblemKind::NoModule,
-                        format!(
-                            "{} isn't built: scripts/build-grammar-wasm.sh {id}",
-                            spec.wasm.display()
-                        ),
-                    ));
-                }
-                fe_syntax::register_language(&spec)
-                    .map(|_| ())
-                    .map_err(|error| Problem::new(ProblemKind::NotLoaded, error.to_string()))
-            });
-        results.insert(id, result);
-    }
-    results
 }

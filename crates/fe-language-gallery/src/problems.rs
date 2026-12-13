@@ -1,6 +1,8 @@
 //! A sample's problems, found with its language's real driver: the parse a
 //! [`Syntax`] runs, and its highlights with every injected language loaded.
 
+use std::collections::BTreeSet;
+
 use fe_buffer::Buffer;
 use fe_syntax::{Language, Syntax};
 use tree_sitter::Node;
@@ -53,6 +55,32 @@ pub(crate) fn check(language: &'static Language, text: &str) -> Vec<Problem> {
         ));
     }
     problems
+}
+
+/// The languages the fences of the Markdown `text` name, as written but for
+/// what follows a comma or colon.
+pub(crate) fn fence_names(text: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Some(markdown) = fe_syntax::language_by_name("markdown") else {
+        return names;
+    };
+    let buffer = Buffer::new(text);
+    let mut syntax = Syntax::new(markdown, buffer.current());
+    syntax.finish(syntax.parse_job().run());
+    let Some(tree) = syntax.tree() else {
+        return names;
+    };
+    let mut nodes = vec![tree.root_node()];
+    while let Some(node) = nodes.pop() {
+        if node.kind() == "language" {
+            let name = text.get(node.byte_range()).unwrap_or_default();
+            let name = name.split([',', ':']).next().unwrap_or_default().trim();
+            names.insert(name.to_owned());
+        }
+        let mut cursor = node.walk();
+        nodes.extend(node.children(&mut cursor));
+    }
+    names
 }
 
 /// The first ERROR or MISSING node under `node`, in document order.

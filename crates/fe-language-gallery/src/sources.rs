@@ -76,6 +76,23 @@ impl Sources {
         })
     }
 
+    /// The licence and source of the built-in `id`'s grammar, as the
+    /// repository's `THIRD_PARTY.md` lists them.
+    pub(crate) fn built_in_origin(
+        &self,
+        id: &str,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        let file = self.root.join("THIRD_PARTY.md");
+        let text =
+            fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+        // TSX is the other grammar of TypeScript's crate, and has its row.
+        let feature = match id {
+            "tsx" => "typescript",
+            id => id,
+        };
+        Ok(origin_in(&text, feature).unwrap_or_default())
+    }
+
     /// `id`'s sample: a built-in's from [`Sources::native`] first, a
     /// WebAssembly one's from its extension's `test/` first.
     pub(crate) fn sample(
@@ -107,6 +124,48 @@ impl Sources {
             .collect::<Vec<_>>()
             .join("/")
     }
+}
+
+/// The licence and source in the grammar table's row for `feature`:
+/// `| Feature | Crate | Version | Upstream | License | Query |`.
+fn origin_in(third_party: &str, feature: &str) -> Option<(Option<String>, Option<String>)> {
+    let (_, table) = third_party.split_once("\n## Tree-sitter grammars and highlight queries")?;
+    let table = table.split("\n## ").next()?;
+    let cells = table.lines().find_map(|line| {
+        let cells: Vec<&str> = line.strip_prefix('|')?.split('|').map(str::trim).collect();
+        let listed = cells.first()?.split(',').any(|name| name.trim() == feature);
+        listed.then_some(cells)
+    })?;
+    let &[_, krate, version, upstream, license, ..] = cells.as_slice() else {
+        return None;
+    };
+    // Cells carry footnote marks and remarks: `tree-sitter-yaml`'s version is
+    // `0.7.2, patched²`.
+    let first = |cell: &str| {
+        let cell = cell.split(',').next().unwrap_or_default();
+        cell.trim_end_matches(|c: char| "⁰¹²³⁴⁵⁶⁷⁸⁹".contains(c))
+            .to_owned()
+    };
+    // Ours, in this repository, is under its licence.
+    let license = match first(license).as_str() {
+        "ours" => env!("CARGO_PKG_LICENSE").to_owned(),
+        license => license.to_owned(),
+    };
+    let upstream = first(upstream);
+    // Our own grammar, "in this repository", has no page to link to.
+    let source = upstream.starts_with("https://").then(|| {
+        if let Some(commit) = version.strip_prefix("commit `") {
+            let commit = commit.split('`').next().unwrap_or_default();
+            format!("{upstream}/tree/{commit}")
+        } else {
+            format!(
+                "https://crates.io/crates/{}/{}",
+                first(krate),
+                first(version)
+            )
+        }
+    });
+    Some((Some(license), source))
 }
 
 /// The sample named after `id` in `dir`, which isn't a golden file or an

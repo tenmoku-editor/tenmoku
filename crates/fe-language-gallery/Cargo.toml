@@ -20,6 +20,8 @@ tree-sitter.workspace = true
 [dev-dependencies]
 # Highlights complete whatever the machine's load, as in fe-syntax's own tests.
 fe-syntax = { workspace = true, features = ["no-query-budget"] }
+# Checks the stub renderer's PNG decodes.
+image.workspace = true
 tempfile.workspace = true
 
 [lints]
