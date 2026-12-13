@@ -5,8 +5,8 @@
 //! has come, which says the subscription is in place. A thread then feeds
 //! each `Data`, decoded, to the [`Subscription`] until it is dropped, which
 //! cancels the request. When the link drops, the thread sends the request
-//! again on the next connection, and delivers what the caller says stands
-//! for the gap, if anything, before what comes on it.
+//! again on the next connection, as the caller has changed it for that: a
+//! watch says how much it got, so the server can go on from there.
 
 use super::conn::{Attempt, Conn, Failed, Retry};
 use super::fs::{ended, request};
@@ -28,9 +28,10 @@ pub(super) struct Follow<Op, T> {
     /// A `Data` body as what the subscription delivers, `None` for one
     /// that delivers nothing; an error ends the subscription.
     pub(super) decode: fn(&Stream, &[u8]) -> io::Result<Option<T>>,
-    /// What is delivered once the request runs again on a next connection,
-    /// for what may have been missed meanwhile.
-    pub(super) again: fn() -> Option<T>,
+    /// Told of each item delivered, to keep count in `op`.
+    pub(super) delivered: fn(&mut Op, &T),
+    /// Makes `op` the one that runs again on a next connection.
+    pub(super) again: fn(&mut Op),
 }
 
 /// Sends `follow.op` on `conn` and follows it: see the module's docs.
@@ -136,9 +137,12 @@ impl<Op: Serialize, T> Following<Op, T> {
 
     /// Decodes `bytes` and sends what they say: false once nothing more
     /// should be.
-    fn deliver(&self, bytes: &[u8]) -> bool {
+    fn deliver(&mut self, bytes: &[u8]) -> bool {
         match (self.follow.decode)(&self.stream, bytes) {
-            Ok(Some(item)) => self.tx.send(item).is_ok(),
+            Ok(Some(item)) => {
+                (self.follow.delivered)(&mut self.follow.op, &item);
+                self.tx.send(item).is_ok()
+            }
             Ok(None) => true,
             Err(_) => false,
         }
@@ -147,6 +151,7 @@ impl<Op: Serialize, T> Following<Op, T> {
     /// Sends the request again on the next connection: false if there's
     /// none, or the host refuses.
     fn again(&mut self) -> bool {
+        (self.follow.again)(&mut self.follow.op);
         loop {
             let wake = self.wake.clone();
             let next = self.conn.next_unless(&self.attempt, || wake.stopped());
@@ -157,11 +162,6 @@ impl<Op: Serialize, T> Following<Op, T> {
             match start(&self.attempt, self.follow.chan, &self.follow.op, &self.wake) {
                 Ok((stream, first)) => {
                     self.stream = stream;
-                    if let Some(item) = (self.follow.again)()
-                        && self.tx.send(item).is_err()
-                    {
-                        return false;
-                    }
                     return self.deliver(&first);
                 }
                 Err(Failed::Lost) => {}

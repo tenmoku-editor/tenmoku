@@ -11,6 +11,9 @@
 //! up before it serves any request, so each side resends from the other's
 //! `recv_next`. A pty the client no longer lists is hung up.
 //!
+//! It keeps its resumable watches too ([`Watches`]), which go on recording
+//! what changes while it's detached, for the client to take up again.
+//!
 //! One mutex guards everything, and one condvar says it changed: the reaper
 //! waits on it for the next deadline, and [`Snapshot`] readers for what they
 //! want to see. The clock wakes it too when a test moves it.
@@ -21,7 +24,7 @@ use crate::forward;
 use crate::ports::{self, Roots};
 use crate::process::{self, Processes, Table};
 use crate::pty::{self, Kept};
-use crate::services::Services;
+use crate::services::{Services, Watches};
 use crate::shim::Shim;
 use fe_remote_proto::{
     Accept, ControlOp, HandshakeError, Hello, Incoming, IoError, IoKind, Link, Mux, OpenTarget,
@@ -142,6 +145,8 @@ struct Session {
     processes: Arc<Table>,
     /// Its resumable ptys, kept through the grace.
     ptys: Vec<Kept>,
+    /// Its resumable watches, which stop when it ends.
+    watches: Arc<Watches>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,6 +174,8 @@ struct Resumed {
     /// The ptys the client no longer lists, or whose resume it can't
     /// have: hung up.
     unwanted: Vec<Arc<pty::Control>>,
+    /// The new link's number for the session's watches.
+    link: u64,
 }
 
 /// A pty channel a resume takes up on the new link: the session's handle,
@@ -244,10 +251,12 @@ impl Shared {
         let mut made = None;
         let mut taken = Vec::new();
         let mut unwanted = Vec::new();
+        let mut link_number = 0;
         let handshake = Mux::server(link, self.config.mux.clone(), |hello| {
             let (accept, resumed) = self.accept(hello, conn)?;
             made = Some(accept.session);
             (taken, unwanted) = (resumed.taken, resumed.unwanted);
+            link_number = resumed.link;
             on_accept();
             Ok(accept)
         });
@@ -286,7 +295,7 @@ impl Shared {
             t.control.poke();
         }
         let hosts = (self.config.hosts)();
-        let Some(table) = self.processes(token) else {
+        let Some((table, watches)) = self.tables(token) else {
             // Its grace ran out between the handshake and here.
             log!("session {} ended before it was served", hex(token));
             return Ok(token);
@@ -308,7 +317,7 @@ impl Shared {
                 pids
             }
         }));
-        let services = Services::new(hosts, self.config.rooms.clone());
+        let services = Services::new(hosts, watches, link_number, self.config.rooms.clone());
         // Shared with the threads that answer `Open`.
         let mux = Arc::new(mux);
         let channels = Arc::new(forward::Channels::new());
@@ -361,6 +370,7 @@ impl Shared {
         let token = if let Some(session) = resumed {
             session.link = Attachment::Attached(conn);
             session.grace = grace;
+            resumes.link = session.watches.relink();
             log!("session {} re-attached", hex(session.token));
             let wanted = hello.resume.as_ref().map_or(&[][..], |r| &r.streams[..]);
             // Nothing is let go of yet: a handshake that fails from here
@@ -420,6 +430,7 @@ impl Shared {
                 groups: Vec::new(),
                 processes: Table::new(),
                 ptys: Vec::new(),
+                watches: Arc::default(),
             });
             token
         };
@@ -536,11 +547,11 @@ impl Shared {
         Ok(pid)
     }
 
-    /// `session`'s programs, if it's live.
-    fn processes(&self, token: SessionToken) -> Option<Arc<Table>> {
+    /// `session`'s programs and watches, if it's live.
+    fn tables(&self, token: SessionToken) -> Option<(Arc<Table>, Arc<Watches>)> {
         let st = self.lock();
         let session = st.sessions.iter().find(|s| s.token == token)?;
-        Some(session.processes.clone())
+        Some((session.processes.clone(), session.watches.clone()))
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {

@@ -22,7 +22,8 @@ impl RemoteHost {
                 op: PortsOp::Watch,
                 name: "remote-ports",
                 decode: report,
-                again: || None,
+                delivered: |_, _| {},
+                again: |_| {},
             },
         )
     }

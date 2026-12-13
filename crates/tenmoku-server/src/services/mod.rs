@@ -7,6 +7,8 @@
 //! Channel 6 is the host side of fe-collab's `RoomHost`, the daemon's one
 //! set of rooms.
 //!
+//! A session's resumable watches outlive its links, in its [`Watches`].
+//!
 //! An fs request runs on one of the session's few fs workers, but for one
 //! that uploads its bytes, which takes them on a thread of its own. A watch or a
 //! search runs on a thread of its own for as long as it streams, and stops
@@ -18,6 +20,8 @@ mod pool;
 mod pump;
 mod search;
 mod watch;
+
+pub(crate) use watch::Watches;
 
 use fe_collab::RoomHost;
 use fe_host::LoginShell;
@@ -102,14 +106,25 @@ impl LoginShell for HostShell {
 /// One session's services, for as long as its link serves it.
 pub(crate) struct Services {
     hosts: Hosts,
+    /// The session's, which outlive this link.
+    watches: Arc<Watches>,
+    /// This link's number among the session's ([`Watches::relink`]).
+    link: u64,
     fs_workers: Pool,
     collab: collab::Service,
 }
 
 impl Services {
-    pub(crate) fn new(hosts: Hosts, rooms: Arc<dyn RoomHost>) -> Services {
+    pub(crate) fn new(
+        hosts: Hosts,
+        watches: Arc<Watches>,
+        link: u64,
+        rooms: Arc<dyn RoomHost>,
+    ) -> Services {
         Services {
             hosts,
+            watches,
+            link,
             fs_workers: Pool::new("fs-service", FS_WORKERS),
             collab: collab::Service::new(rooms),
         }
@@ -136,8 +151,10 @@ impl Services {
             }
             chan::WATCH => {
                 let host = self.hosts.watch.clone();
+                let watches = self.watches.clone();
+                let link = self.link;
                 on_a_thread("watch-service", incoming, move |incoming| {
-                    watch::serve(&*host, incoming);
+                    watch::serve(&*host, &watches, link, incoming);
                 });
             }
             chan::SEARCH => {

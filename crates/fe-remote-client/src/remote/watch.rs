@@ -5,10 +5,13 @@
 //! `watch` returns once it has come, as the local impl returns once its
 //! watcher is: a change made after that is reported. A thread then feeds
 //! the subscription until it is dropped, which cancels the request
-//! ([`super::follow`]). When the link drops, the thread watches again on
-//! the next connection and delivers a [`FsChange::Rescan`], since what
-//! changed meanwhile isn't known (phase 9's resume replays the session's
-//! dirty set instead).
+//! ([`super::follow`]).
+//!
+//! The watch is resumable ([`WatchOp::Resumable`]): the session's host side
+//! goes on watching through a dropped link. On the next connection the
+//! thread asks for it again, saying how many changes it has received, and
+//! gets the rest as [`FsChange::Path`]s (D § 7), or a [`FsChange::Rescan`]
+//! if they were too many to keep or the session is a fresh one.
 
 use super::follow::{Follow, follow};
 use super::{RemoteHost, wire};
@@ -16,11 +19,18 @@ use fe_host::{FsChange, Subscription, WatchHost};
 use fe_remote_proto::{Stream, WatchOp, chan};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The next watch's key: its session is this process's alone, so no two
+/// watches of one have the same.
+static NEXT_KEY: AtomicU64 = AtomicU64::new(0);
 
 impl WatchHost for RemoteHost {
     fn watch(&self, root: &Path) -> io::Result<Subscription<Vec<FsChange>>> {
-        let op = WatchOp::Watch {
+        let op = WatchOp::Resumable {
             root: wire::bytes(root),
+            key: NEXT_KEY.fetch_add(1, Ordering::Relaxed),
+            received: None,
         };
         follow(
             &self.conn,
@@ -29,7 +39,16 @@ impl WatchHost for RemoteHost {
                 op,
                 name: "remote-watch",
                 decode: batch,
-                again: || Some(vec![FsChange::Rescan]),
+                delivered: |op, batch| {
+                    if let WatchOp::Resumable { received, .. } = op {
+                        *received.get_or_insert(0) += batch.len() as u64;
+                    }
+                },
+                again: |op| {
+                    if let WatchOp::Resumable { received, .. } = op {
+                        received.get_or_insert(0);
+                    }
+                },
             },
         )
     }
