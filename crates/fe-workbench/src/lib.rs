@@ -48,6 +48,7 @@ pub mod coverage;
 mod crash_notice;
 pub mod csv_records;
 mod csv_table;
+mod csv_table_view;
 pub mod debug_breakpoints;
 mod debug_consent;
 pub mod debug_gutter;
@@ -319,6 +320,7 @@ pub fn init(cx: &mut App) {
     lane_marks::init(cx);
     reassigned_underline::init(cx);
     csv_table::init(cx);
+    csv_table_view::init(cx);
     rainbow_variables::init(cx);
     debug_breakpoints::init(cx);
     debug_session::init(cx);

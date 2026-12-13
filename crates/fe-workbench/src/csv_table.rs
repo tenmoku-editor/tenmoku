@@ -35,7 +35,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, EntityId, Global, Subscription, Task, WeakEntity,
 };
 use kiln_l10n::{tr, verbatim};
-use unicode_width::UnicodeWidthChar as _;
+use unicode_width::UnicodeWidthStr as _;
 
 use crate::{Workbench, csv_records, quickfix_commands};
 
@@ -61,14 +61,14 @@ const TSV: &str = verbatim!("tsv");
 
 /// How a file's fields are separated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Csv,
     Tsv,
 }
 
 impl Kind {
     /// The kind of `view`'s language, if it's csv or tsv.
-    fn of(view: &EditorView) -> Option<Kind> {
+    pub(crate) fn of(view: &EditorView) -> Option<Kind> {
         match view.syntax()?.language().name() {
             CSV => Some(Kind::Csv),
             TSV => Some(Kind::Tsv),
@@ -76,7 +76,8 @@ impl Kind {
         }
     }
 
-    fn separator(self) -> u8 {
+    /// What separates its fields, for [`csv_records::records`].
+    pub(crate) fn separator(self) -> u8 {
         match self {
             Kind::Csv => b',',
             Kind::Tsv => b'\t',
@@ -110,10 +111,10 @@ fn table(text: &str, kind: Kind, tab_size: usize) -> Table {
         return Table::TooLarge;
     }
     let rows: Vec<Vec<Cell>> = (records.iter())
-        .map(|record| cells(text, record, tab_size))
+        .map(|record| cells(text, record, kind, tab_size))
         .collect();
-    // Each column's span: the widest field's, a field over the cap counted
-    // as if it were at the cap.
+    // Each column's span: the widest field's, a record's final field among
+    // them, a field over the cap counted as if it were at the cap.
     let mut spans: Vec<usize> = Vec::new();
     for row in &rows {
         if spans.len() < row.len() {
@@ -127,7 +128,7 @@ fn table(text: &str, kind: Kind, tab_size: usize) -> Table {
     let mut padding = Vec::new();
     for row in &rows {
         for (column, cell) in row.iter().enumerate() {
-            if cell.width <= MAX_WIDTH && spans[column] > cell.span {
+            if cell.padded && cell.width <= MAX_WIDTH && spans[column] > cell.span {
                 padding.push((cell.end, (spans[column] - cell.span) as u32));
             }
         }
@@ -146,59 +147,61 @@ struct Cell {
     /// How wide it is.
     width: usize,
     /// How far from its start the next field starts: its width and its
-    /// separator's.
+    /// separator's, or for a record's final field, those of a separator
+    /// after it.
     span: usize,
+    /// Whether a separator follows it, so it may be padded: a record's
+    /// final field only sets its column's width.
+    padded: bool,
 }
 
-/// The fields of `record` to line up: those on its first row with a
-/// separator after them, up to the first field holding a line break.
+/// The fields of `record`, a record of a `kind` file, to line up: those on
+/// its first row, up to the first field holding a line break.
 ///
 /// A tab reaches the next tab stop counting each char as one column, as
 /// [`fe_display::ExpandedRow`] expands it, whatever the padding before it;
-/// every other char is as wide as its display width (a wide one 2).
-fn cells(text: &str, record: &csv_records::Record, tab_size: usize) -> Vec<Cell> {
+/// the text between tabs is as wide as its display width, measured as a
+/// whole, so a composed emoji is 2 ([`unicode_width::UnicodeWidthStr`]).
+fn cells(text: &str, record: &csv_records::Record, kind: Kind, tab_size: usize) -> Vec<Cell> {
     let fields = &record.fields;
     let lined = (fields.iter())
         .take_while(|field| !text[(*field).clone()].contains('\n'))
         .count();
-    let separated = lined.min(fields.len() - 1);
-    if separated == 0 {
-        return Vec::new();
-    }
-    // Each field's start and end, then the next field's start.
-    let mut offsets: Vec<usize> = (fields[..separated].iter())
-        .flat_map(|field| [field.start, field.end])
-        .collect();
-    offsets.push(fields[separated].start);
-    let row_start = fields[0].start;
     let tab_size = tab_size.max(1);
-    let mut columns = Vec::with_capacity(offsets.len());
-    let (mut char_column, mut column) = (0, 0);
-    let mut targets = offsets.iter().peekable();
-    for (at, ch) in text[row_start..fields[separated].start].char_indices() {
-        while targets
-            .next_if(|&&target| target <= row_start + at)
-            .is_some()
-        {
-            columns.push(column);
+    // Where the row has reached: in chars, for tab stops, and in display
+    // columns.
+    let (mut chars, mut column) = (0, 0);
+    let walk = |range: Range<usize>, chars: &mut usize, column: &mut usize| {
+        for (k, piece) in text[range].split('\t').enumerate() {
+            if k > 0 {
+                let tab = tab_size - *chars % tab_size;
+                *chars += tab;
+                *column += tab;
+            }
+            *chars += piece.chars().count();
+            *column += piece.width();
         }
-        if ch == '\t' {
-            let width = tab_size - char_column % tab_size;
-            char_column += width;
-            column += width;
-        } else {
-            char_column += 1;
-            column += ch.width().unwrap_or(0);
-        }
+    };
+    let mut at = fields.first().map_or(0, |field| field.start);
+    let mut cells = Vec::with_capacity(lined);
+    for (k, field) in fields[..lined].iter().enumerate() {
+        walk(at..field.start, &mut chars, &mut column);
+        let start = column;
+        walk(field.clone(), &mut chars, &mut column);
+        let width = column - start;
+        let separator = match kind {
+            Kind::Csv => 1,
+            Kind::Tsv => tab_size - chars % tab_size,
+        };
+        cells.push(Cell {
+            end: field.end,
+            width,
+            span: width + separator,
+            padded: k + 1 < fields.len(),
+        });
+        at = field.end;
     }
-    columns.resize(offsets.len(), column);
-    (0..separated)
-        .map(|k| Cell {
-            end: fields[k].end,
-            width: columns[2 * k + 1] - columns[2 * k],
-            span: columns[2 * k + 2] - columns[2 * k],
-        })
-        .collect()
+    cells
 }
 
 /// An editor followed.
@@ -494,5 +497,60 @@ mod tests {
             panic!("aligned");
         };
         assert_eq!(padding, [(text.find("ab").unwrap() + 2, 1)]);
+    }
+
+    #[test]
+    fn a_records_final_field_widens_its_column() {
+        // "Alexandra" is the second column's widest, though it ends its
+        // record: "b" and "x" are padded to it and its comma.
+        let text = "a,b,c\n1,Alexandra\n2,x,y\n";
+        let Table::Aligned { padding, .. } = table(text, Kind::Csv, 4) else {
+            panic!("aligned");
+        };
+        assert_eq!(
+            padding,
+            [(text.find(",c").unwrap(), 8), (text.find(",y").unwrap(), 8)]
+        );
+    }
+
+    #[test]
+    fn a_tsv_records_final_field_widens_its_column() {
+        // Tab size 4: "Alexandra" from column 4 ends at 13, as if a tab
+        // took it to 16; "b" and "x" end at 5, their tabs taking them to
+        // 8, so they're padded by 8.
+        let text = "a\tb\tc\n1\tAlexandra\n2\tx\ty\n";
+        let Table::Aligned { padding, .. } = table(text, Kind::Tsv, 4) else {
+            panic!("aligned");
+        };
+        assert_eq!(
+            padding,
+            [
+                (text.find("\tc").unwrap(), 8),
+                (text.find("\ty").unwrap(), 8)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_composed_emoji_is_as_wide_as_it_shows() {
+        // Both are 2 wide: nothing to pad.
+        let text = "👩\u{200d}💻,x\n👩,y\n";
+        let Table::Aligned { padding, .. } = table(text, Kind::Csv, 4) else {
+            panic!("aligned");
+        };
+        assert_eq!(padding, []);
+    }
+
+    #[test]
+    fn a_composed_emoji_in_tsv_is_2_wide_but_3_chars_for_tab_stops() {
+        // Tab size 4. "👩‍💻" is 2 wide and 3 chars, so its tab takes it 1
+        // more, to 3; "👩" is 2 wide and 1 char, so its tab takes it 3
+        // more, to 5: the first is padded by 2. The second column lines up
+        // by itself.
+        let text = "👩\u{200d}💻\ta\tx\n👩\tbb\ty\n";
+        let Table::Aligned { padding, .. } = table(text, Kind::Tsv, 4) else {
+            panic!("aligned");
+        };
+        assert_eq!(padding, [(text.find("\ta").unwrap(), 2)]);
     }
 }

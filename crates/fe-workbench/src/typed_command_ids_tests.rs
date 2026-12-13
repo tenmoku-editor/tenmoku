@@ -689,6 +689,11 @@ const MOVED: &[(&str, &str, &str)] = &[
         "editor && notebook",
     ),
     (
+        "csv.show_table_to_side",
+        "CSV: Open Table View to the Side",
+        "editor && csv",
+    ),
+    (
         "github.set_token",
         "GitHub: Set Token…",
         "workbench && !remote",

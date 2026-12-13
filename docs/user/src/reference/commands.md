@@ -102,6 +102,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 
 | ID | Title | macOS | Linux and Windows |
 |---|---|---|---|
+| `csv.show_table_to_side` | CSV: Open Table View to the Side | — | — |
 | `csv.toggle_table_mode` | CSV: Toggle Table Mode | — | — |
 
 ## `debug`
