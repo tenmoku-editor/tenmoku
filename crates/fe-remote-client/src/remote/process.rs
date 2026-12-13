@@ -70,6 +70,9 @@ impl ProcessHost for RemoteHost {
                     ErrPipe::Stdout => ProcStderr::Stdout,
                 },
             },
+            // The channels belong to the link until this side resumes
+            // them (T2337).
+            resumable: false,
         }));
         let ((main, started, stderr), attempt) =
             (self.conn).run_on(Retry::Never, |attempt| start(attempt, &open))?;

@@ -12,19 +12,28 @@
 //! `which` and `login_path` answer from the same host, whose bare programs
 //! are looked up on the login shell's `PATH`, as fe-lsp's `LoginPath`
 //! finds it ([`crate::HostShell`]).
+//!
+//! A program opened with resumable channels ([`ProcOpen::resumable`], D § 7)
+//! has them kept by its session ([`Kept`]): through the grace its output is
+//! read on, the newest [`PROCESS_KEPT`] bytes of each stream past what the
+//! client acknowledged kept for it, and the session's next link resumes
+//! them ([`crate::server`]).
 
 mod pipes;
 mod table;
 
+pub(crate) use pipes::Splice;
 pub(crate) use table::Table;
 
 use crate::forward::Channels;
+use crate::pty::Owner;
 use crate::services::{absolute, io_failure, on_a_thread};
 use fe_host::{ErrPipe, Pipe, ProcSpec, ProcStdio, ProcessHost};
 use fe_remote_proto::{
     Incoming, IoError, IoKind, Mux, Opened, PathBytes, ProcOpen, ProcSignal, ProcStarted,
-    ProcStderr, ProcessData, ProcessOp, Status,
+    ProcStderr, ProcessData, ProcessOp, ResumeHandle, Status,
 };
+use pipes::Channel;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::sync::Arc;
@@ -37,10 +46,25 @@ use table::Order;
 /// bounds how long a teardown can wait for one.
 const LONGEST_GRACE: Duration = Duration::from_secs(60);
 
+/// The most of a resumable program's output kept for the client per
+/// stream past what it has acknowledged, while the link is down (D § 3,
+/// § 7).
+pub(crate) const PROCESS_KEPT: usize = 8 << 20;
+
 /// A session's programs, and the host that starts them.
 pub(crate) struct Processes {
     pub(crate) table: Arc<Table>,
     pub(crate) host: Arc<dyn ProcessHost>,
+    /// The session, and the link of it these requests come on: it keeps a
+    /// resumable program's channels.
+    pub(crate) owner: Owner,
+}
+
+/// A resumable program's channel, as its session keeps it: the handle its
+/// next link resumes it with, and the pipes spliced to it.
+pub(crate) struct Kept {
+    pub(crate) handle: ResumeHandle,
+    pub(crate) splice: Splice,
 }
 
 /// Answers `Open{Process}` on a thread of its own, so starting the program
@@ -81,27 +105,51 @@ fn start(mux: &Mux, channels: &Channels, procs: &Processes, incoming: Incoming, 
         let _ = incoming.stream.end(Status::Cancelled);
         return;
     }
-    let claimed = channels.claim(mux, false).and_then(|main| {
+    let claim = || claim(mux, channels, open.resumable);
+    let claimed = claim().and_then(|main| {
         let stderr = match started.stderr {
-            Some(pipe) => Some((channels.claim(mux, false)?, pipe)),
+            Some(pipe) => Some((claim()?, pipe)),
             None => None,
         };
         Ok((main, stderr))
     });
     let (main, stderr) = match claimed {
-        Ok(claimed) => claimed,
+        Ok((main, stderr)) => (
+            Splice::new(main),
+            stderr.map(|(stream, pipe)| (Splice::new(stream), pipe)),
+        ),
         Err(status) => {
             release();
             let _ = incoming.stream.end(status);
             return;
         }
     };
+    let splices: Vec<Splice> = std::iter::once(&main)
+        .chain(stderr.as_ref().map(|(splice, _)| splice))
+        .cloned()
+        .collect();
+    // A resumable program's channels are the session's from here, so a
+    // link lost from now on leaves them for the next.
+    if open.resumable && !procs.keep(&splices) {
+        release();
+        let _ = incoming.stream.end(Status::Error(IoError {
+            kind: IoKind::Other,
+            message: "the session has moved to another link".into(),
+        }));
+        return;
+    }
+    // From here on, a way out that names no channel to the client lets the
+    // session's channels go too.
+    let release = || {
+        release();
+        procs.let_go(&splices);
+    };
     // Ahead of everything else on the channel, which waits for the client
     // to claim it.
     let first = ProcStarted {
         id: proc.id,
         pid: proc.pid,
-        stderr: stderr.as_ref().map(|(stream, _)| stream.chan()),
+        stderr: stderr.as_ref().map(|(splice, _)| splice.chan()),
     };
     if main.send(&first).is_err() {
         return release();
@@ -117,9 +165,45 @@ fn start(mux: &Mux, channels: &Channels, procs: &Processes, incoming: Incoming, 
         return release();
     }
     drop(incoming);
-    pipes::splice(main, started.stdout, started.stdin, &proc);
-    if let Some((stream, pipe)) = stderr {
-        pipes::splice(stream, Some(pipe), None, &proc);
+    main.start(started.stdout, started.stdin, &proc);
+    if let Some((splice, pipe)) = stderr {
+        splice.start(Some(pipe), None, &proc);
+    }
+}
+
+/// Claims a program's channel: resumable, keeping up to [`PROCESS_KEPT`]
+/// while the link is down, if the open asked for that.
+fn claim(mux: &Mux, channels: &Channels, resumable: bool) -> Result<Channel, Status> {
+    if resumable {
+        (channels.claim_resumable(mux, PROCESS_KEPT)).map(Channel::Kept)
+    } else {
+        channels.claim(mux, false).map(Channel::Link)
+    }
+}
+
+impl Processes {
+    /// Has the session keep `splices`' resumable channels: false if this
+    /// link no longer serves it, whose client then can't know of them.
+    fn keep(&self, splices: &[Splice]) -> bool {
+        let kept = (splices.iter())
+            .filter_map(|splice| {
+                Some(Kept {
+                    handle: splice.handle()?,
+                    splice: splice.clone(),
+                })
+            })
+            .collect();
+        let owner = &self.owner;
+        (owner.shared).keep_process_channels(owner.session, owner.conn, kept)
+    }
+
+    /// Lets `splices` go, and the session forgets those it keeps.
+    fn let_go(&self, splices: &[Splice]) {
+        for splice in splices {
+            splice.let_go();
+        }
+        let owner = &self.owner;
+        (owner.shared).forget_process_channels(owner.session, splices);
     }
 }
 

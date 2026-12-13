@@ -11,6 +11,14 @@
 //! up before it serves any request, so each side resends from the other's
 //! `recv_next`. A pty the client no longer lists is hung up.
 //!
+//! Its programs' resumable channels ([`process::Kept`]) are kept and
+//! resumed the same way: their output read on through the grace, up to
+//! [`process::PROCESS_KEPT`] per stream past what the client has
+//! acknowledged, and a `Gap` past that. A channel the client no longer
+//! lists is let go, as at its cancel and `End`; the program runs on, for
+//! the client to reap or let go on channel 5. The grace's end lets them all
+//! go, with the session's programs ended as ever.
+//!
 //! It keeps its resumable watches too ([`Watches`]), which go on recording
 //! what changes while it's detached, for the client to take up again.
 //!
@@ -22,7 +30,7 @@ use crate::Config;
 use crate::clock::Clock;
 use crate::forward;
 use crate::ports::{self, Roots};
-use crate::process::{self, Processes, Table};
+use crate::process::{self, Processes, Splice, Table};
 use crate::pty::{self, Kept};
 use crate::services::{Services, Watches};
 use crate::shim::Shim;
@@ -83,6 +91,8 @@ pub struct SessionInfo {
     pub groups: Vec<u32>,
     /// The channels of the resumable ptys it keeps for a resume.
     pub ptys: Vec<u16>,
+    /// The resumable channels of its programs it keeps for a resume.
+    pub process_channels: Vec<u16>,
     /// How many ptys on their way out it holds until their shells have
     /// gone, for its TERM and KILL: no resume answers them, and a pty in
     /// `ptys` may have one's channel.
@@ -145,6 +155,9 @@ struct Session {
     processes: Arc<Table>,
     /// Its resumable ptys, kept through the grace.
     ptys: Vec<Kept>,
+    /// Its programs' resumable channels, kept through the grace until the
+    /// client's resume no longer lists them.
+    process_channels: Vec<process::Kept>,
     /// Its resumable watches, which stop when it ends.
     watches: Arc<Watches>,
 }
@@ -174,17 +187,38 @@ struct Resumed {
     /// The ptys the client no longer lists, or whose resume it can't
     /// have: hung up.
     unwanted: Vec<Arc<pty::Control>>,
+    /// The program channels the client no longer lists, or whose resume
+    /// it can't have: let go.
+    unwanted_channels: Vec<Splice>,
     /// The new link's number for the session's watches.
     link: u64,
 }
 
-/// A pty channel a resume takes up on the new link: the session's handle,
-/// the client's side of it, and whether the server's answer lost output.
+/// A channel a resume takes up on the new link: the session's handle, the
+/// client's side of it, what runs it, and whether the server's answer lost
+/// output.
 struct Taken {
     handle: ResumeHandle,
     client: StreamOffset,
-    control: Arc<pty::Control>,
+    by: TakenBy,
     gap: bool,
+}
+
+/// What runs a channel a resume takes up.
+enum TakenBy {
+    Pty(Arc<pty::Control>),
+    Process(Splice),
+}
+
+impl TakenBy {
+    /// Wakes it to try again what it waits for: a send held while the
+    /// resume's answer stood.
+    fn poke(&self) {
+        match self {
+            TakenBy::Pty(control) => control.poke(),
+            TakenBy::Process(splice) => splice.poke(),
+        }
+    }
 }
 
 impl Shared {
@@ -251,11 +285,13 @@ impl Shared {
         let mut made = None;
         let mut taken = Vec::new();
         let mut unwanted = Vec::new();
+        let mut unwanted_channels = Vec::new();
         let mut link_number = 0;
         let handshake = Mux::server(link, self.config.mux.clone(), |hello| {
             let (accept, resumed) = self.accept(hello, conn)?;
             made = Some(accept.session);
             (taken, unwanted) = (resumed.taken, resumed.unwanted);
+            unwanted_channels = resumed.unwanted_channels;
             link_number = resumed.link;
             on_accept();
             Ok(accept)
@@ -264,11 +300,12 @@ impl Shared {
             Ok((mux, _)) => mux,
             Err(e) => {
                 // A session made for a link that then failed to start
-                // waits for its client like any other, with every pty it
-                // kept, and those keep to their caps again.
+                // waits for its client like any other, with every pty and
+                // program channel it kept, and those keep to their caps
+                // again.
                 for t in &taken {
                     t.handle.withdraw_answer();
-                    t.control.poke();
+                    t.by.poke();
                 }
                 if let Some(token) = made {
                     self.detach(token, conn);
@@ -280,19 +317,20 @@ impl Shared {
         let token = made.expect("an accepted handshake made a session");
         // The client that has the session now has let these go.
         self.let_go(token, &unwanted);
+        self.let_channels_go(token, &unwanted_channels);
         // Before any request, so no new stream takes a resumed one's
         // channel, and before the pty sees the client's first resize.
         for t in taken {
-            if t.gap {
-                t.control.owe_redraw();
+            if let (true, TakenBy::Pty(control)) = (t.gap, &t.by) {
+                control.owe_redraw();
             }
             if let Err(e) = mux.resume(&t.handle, StreamResume::From(t.client)) {
                 // The link is lost already: the next one resumes it.
-                log!("can't resume pty channel {}: {e}", t.client.chan);
+                log!("can't resume channel {}: {e}", t.client.chan);
                 t.handle.withdraw_answer();
             }
             // A send held while the answer stood may go now.
-            t.control.poke();
+            t.by.poke();
         }
         let hosts = (self.config.hosts)();
         let Some((table, watches)) = self.tables(token) else {
@@ -300,9 +338,15 @@ impl Shared {
             log!("session {} ended before it was served", hex(token));
             return Ok(token);
         };
+        let owner = pty::Owner {
+            shared: self.me.upgrade().expect("a link is served through the Arc"),
+            session: token,
+            conn,
+        };
         let procs = Arc::new(Processes {
             table,
             host: hosts.process.clone(),
+            owner: owner.clone(),
         });
         // Its programs and the shells of the ptys it keeps, whichever link
         // opened them; a pty of this link's alone is held by its thread.
@@ -322,11 +366,6 @@ impl Shared {
         let mux = Arc::new(mux);
         let channels = Arc::new(forward::Channels::new());
         let shim = Arc::new(Shim::new(self.config.shim.clone()));
-        let owner = pty::Owner {
-            shared: self.me.upgrade().expect("a link is served through the Arc"),
-            session: token,
-            conn,
-        };
         while let Some(incoming) = mux.accept() {
             if incoming.header.chan == chan::CONTROL {
                 answer(&mux, &channels, &shim, &owner, &procs, &roots, incoming);
@@ -377,28 +416,34 @@ impl Shared {
             // leaves the session as it was, for the client's next try.
             // One on its way out isn't answered: a pty opened since may
             // have its channel.
-            for kept in session.ptys.iter().filter(|k| !k.control.leaving()) {
-                let chan = kept.handle.chan();
-                let Some(client) = wanted.iter().find(|o| o.chan == chan) else {
+            let ptys = (session.ptys.iter())
+                .filter(|k| !k.control.leaving())
+                .map(|k| (&k.handle, TakenBy::Pty(k.control.clone())));
+            let channels = (session.process_channels.iter())
+                .map(|k| (&k.handle, TakenBy::Process(k.splice.clone())));
+            for (handle, by) in ptys.chain(channels) {
+                let chan = handle.chan();
+                let answered = match wanted.iter().find(|o| o.chan == chan) {
+                    Some(client) => (handle.answer(client.recv_next))
+                        .map(|answer| (*client, answer))
+                        .inspect_err(|e| log!("can't resume channel {chan}: {e}"))
+                        .ok(),
                     // The client has let it go.
-                    resumes.unwanted.push(kept.control.clone());
-                    continue;
+                    None => None,
                 };
-                match kept.handle.answer(client.recv_next) {
-                    Ok(answer) => {
+                match (answered, by) {
+                    (Some((client, answer)), by) => {
                         let gap = matches!(answer, StreamResume::Gap { .. });
                         streams.push(answer);
                         resumes.taken.push(Taken {
-                            handle: kept.handle.clone(),
-                            client: *client,
-                            control: kept.control.clone(),
+                            handle: handle.clone(),
+                            client,
+                            by,
                             gap,
                         });
                     }
-                    Err(e) => {
-                        log!("can't resume pty channel {chan}: {e}");
-                        resumes.unwanted.push(kept.control.clone());
-                    }
+                    (None, TakenBy::Pty(control)) => resumes.unwanted.push(control),
+                    (None, TakenBy::Process(splice)) => resumes.unwanted_channels.push(splice),
                 }
             }
             session.token
@@ -430,6 +475,7 @@ impl Shared {
                 groups: Vec::new(),
                 processes: Table::new(),
                 ptys: Vec::new(),
+                process_channels: Vec::new(),
                 watches: Arc::default(),
             });
             token
@@ -473,6 +519,45 @@ impl Shared {
                     kept.control.hang_up();
                 }
             }
+        }
+    }
+
+    /// Lets `splices` go, which `token`'s session forgets.
+    fn let_channels_go(&self, token: SessionToken, splices: &[Splice]) {
+        for splice in splices {
+            splice.let_go();
+        }
+        self.forget_process_channels(token, splices);
+    }
+
+    /// Keeps a resumable program's channels in `token`'s session, opened on
+    /// the link numbered `conn`: false if that link no longer serves the
+    /// session, whose client then can't know of them.
+    pub(crate) fn keep_process_channels(
+        &self,
+        token: SessionToken,
+        conn: u64,
+        kept: Vec<process::Kept>,
+    ) -> bool {
+        let mut st = self.lock();
+        let Some(session) = st.sessions.iter_mut().find(|s| s.token == token) else {
+            return false;
+        };
+        if session.link != Attachment::Attached(conn) {
+            return false;
+        }
+        session.process_channels.extend(kept);
+        self.changed.notify_all();
+        true
+    }
+
+    /// `token`'s session lets go of the program channels `splices` run.
+    pub(crate) fn forget_process_channels(&self, token: SessionToken, splices: &[Splice]) {
+        let mut st = self.lock();
+        if let Some(session) = st.sessions.iter_mut().find(|s| s.token == token) {
+            (session.process_channels)
+                .retain(|kept| !splices.iter().any(|splice| splice.is(&kept.splice)));
+            self.changed.notify_all();
         }
     }
 
@@ -740,6 +825,10 @@ impl Shared {
             }
             // Nothing starts in it from here on.
             session.processes.terminate();
+            // Nobody will read its programs' output.
+            for kept in &session.process_channels {
+                kept.splice.let_go();
+            }
             for kept in &session.ptys {
                 kept.control.terminate();
             }
@@ -800,6 +889,9 @@ fn snapshot(st: &State) -> Snapshot {
                     .collect(),
                 ptys: (s.ptys.iter())
                     .filter(|kept| !kept.control.leaving())
+                    .map(|kept| kept.handle.chan())
+                    .collect(),
+                process_channels: (s.process_channels.iter())
                     .map(|kept| kept.handle.chan())
                     .collect(),
                 leaving: s.ptys.iter().filter(|kept| kept.control.leaving()).count(),

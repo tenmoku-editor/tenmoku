@@ -65,6 +65,7 @@ fn sh(script: &str, stdio: ProcStdio) -> ProcOpen {
         env: Vec::new(),
         cwd: "/".into(),
         stdio,
+        resumable: false,
     }
 }
 

@@ -23,8 +23,22 @@
 //! reap it. Its id is the session's, never reused, so a signal sent late
 //! reaches nothing rather than a later program given the same pid. The
 //! program belongs to the session, not the link (D § 3): a lost link
-//! leaves it running, its pipes held open unread, until the client lets it
-//! go or the session is torn down (TERM, then KILL, to its process group).
+//! leaves it running until the client lets it go or the session is torn
+//! down (TERM, then KILL, to its process group).
+//!
+//! What a lost link does to its stdio depends on the open:
+//!
+//! - Plain channels belong to the link: the pipes are held open, unread,
+//!   so a program that writes blocks once its pipe is full.
+//! - Resumable ones ([`ProcOpen::resumable`]) belong to the session: both
+//!   ends make the program's channel, and its stderr channel, a
+//!   [`crate::ResumableStream`]. The host goes on reading the program's
+//!   output for the session's grace, keeping what the client hasn't
+//!   acknowledged, up to 8 MiB per stream (§ 3), and the next link of the
+//!   session resumes each channel from the client's `recv_next` (§ 7).
+//!   Past the cap the oldest output goes, the program running on, and the
+//!   resume answers with a `Gap` of the bytes lost. The client's input
+//!   resumes the same way, from the host's `recv_next`.
 
 use crate::PathBytes;
 use serde::{Deserialize, Serialize};
@@ -42,6 +56,11 @@ pub struct ProcOpen {
     /// Where it runs: absolute on the host.
     pub cwd: PathBytes,
     pub stdio: ProcStdio,
+    /// The client makes the program's channels [`crate::ResumableStream`]s,
+    /// so its stdio outlives a lost link for the session's grace and
+    /// resumes on the next link. Otherwise they're plain streams, which
+    /// belong to the link.
+    pub resumable: bool,
 }
 
 /// fe-host's `ProcStdio`: which of the program's streams are piped.

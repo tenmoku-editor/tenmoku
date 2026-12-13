@@ -190,6 +190,7 @@ impl PortsSession {
                 stdout: true,
                 stderr: ProcStderr::Stdout,
             },
+            resumable: false,
         };
         let mut reply = (self.client)
             .request(chan::CONTROL, &ControlOp::Open(OpenTarget::Process(open)))

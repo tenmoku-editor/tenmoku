@@ -7,10 +7,12 @@
 //! ([`stdio::attach`]). Each link is one client window's session. A session
 //! whose link drops waits its grace for its client (the `Hello`'s
 //! `reconnect_grace`, else [`Config::grace`]), keeping its
-//! resumable ptys running, then its process groups and ptys are torn down,
-//! and the daemon exits [`Config::linger`] after its last session. A client
-//! that comes back within the grace resumes the session, and its ptys'
-//! output from the byte it last read (D § 7).
+//! resumable ptys and its programs running, then its process groups,
+//! programs and ptys are torn down, and the daemon exits [`Config::linger`]
+//! after its last session. A client that comes back within the grace
+//! resumes the session, and its ptys' output and its programs' resumable
+//! stdio from the byte it last read, or past a `Gap` where more than the
+//! cap was lost (D § 7).
 //!
 //! [`serve`] runs one session over any link, so a client's tests can run a
 //! server in-process without the binary.
@@ -23,8 +25,9 @@
 //! client asks for a resumable one, with a `tenmoku` command on its
 //! `PATH` that opens files in the client's window ([`shim`], D § 6).
 //! `Open{Process}` starts a program in the session, on a channel of its
-//! own, and channel 5 is its control: the session owns its programs, and
-//! tears them down with it (D § 3, § 5). The fixed service channels serve
+//! own, which outlives the link when the client asks for resumable ones,
+//! and channel 5 is its control: the session owns its programs, and tears
+//! them down with it (D § 3, § 5). The fixed service channels serve
 //! fe-host's `FsHost`, `WatchHost` and `SearchHost` from the session's
 //! [`Hosts`] (D § 2.2, § 5), channel 6 the daemon's pairing rooms,
 //! [`Config::rooms`], to every session on it, and channel 7 the ports the
@@ -66,7 +69,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long a session waits for its client after the link drops, its
-/// resumable ptys running meanwhile (D § 3).
+/// resumable ptys and its programs running meanwhile (D § 3).
 pub const GRACE: Duration = Duration::from_secs(10 * 60);
 /// The shortest and longest grace a `Hello.reconnect_grace` may set: the
 /// range of the `remote.reconnect_grace` setting. One outside it is held to
