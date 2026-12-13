@@ -14,12 +14,12 @@ use std::{
 };
 
 use fe_remote_proto::{Bind, Listening};
-use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui::{AppContext as _, Entity, Subscription, TestAppContext, VisualTestContext};
 
 use super::{draw, open, settings_file, toasts};
 use crate::{
     Launch, Workbench,
-    remote_ports::{self, RemotePorts},
+    remote_ports::{self, Done, Ledger, RemotePorts},
 };
 
 /// A window offering the ports the test reports, with `settings` as the
@@ -30,6 +30,10 @@ struct Offered<'a> {
     report: async_channel::Sender<Vec<Listening>>,
     /// The host ports forwarded.
     forwarded: Arc<Mutex<Vec<u16>>>,
+    /// The host ports whose forwards were stopped.
+    stopped: Arc<Mutex<Vec<u16>>>,
+    /// The runs declaring ports, each until it's taken.
+    runs: Vec<Option<Subscription>>,
     cx: &'a mut VisualTestContext,
     _settings: tempfile::TempDir,
 }
@@ -44,7 +48,7 @@ fn offered<'a>(settings: &str, fails: bool, cx: &'a mut TestAppContext) -> Offer
     let (workbench, cx, _) = open(cx, launch);
     let forwarded: Arc<Mutex<Vec<u16>>> = Arc::default();
     let recorded = forwarded.clone();
-    let forward = Arc::new(move |port: u16| -> io::Result<SocketAddr> {
+    let forward = Arc::new(move |port: u16, _: u16| -> io::Result<SocketAddr> {
         recorded.lock().unwrap().push(port);
         match fails {
             true => Err(io::Error::new(io::ErrorKind::AddrInUse, "no free port")),
@@ -53,13 +57,19 @@ fn offered<'a>(settings: &str, fails: bool, cx: &'a mut TestAppContext) -> Offer
     });
     let (report, reports) = async_channel::unbounded();
     let weak = workbench.downgrade();
-    let ports =
-        cx.update(|_, cx| cx.new(|cx| RemotePorts::new("neon".into(), weak, reports, forward, cx)));
+    let stopped: Arc<Mutex<Vec<u16>>> = Arc::default();
+    let stops = stopped.clone();
+    let stop = Arc::new(move |port: u16| stops.lock().unwrap().push(port));
+    let ports = cx.update(|_, cx| {
+        cx.new(|cx| RemotePorts::new("neon".into(), weak, reports, forward, stop, cx))
+    });
     Offered {
         workbench,
         ports,
         report,
         forwarded,
+        stopped,
+        runs: Vec::new(),
         cx,
         _settings: dir,
     }
@@ -103,11 +113,22 @@ impl Offered<'_> {
         })
     }
 
-    /// A run or task configuration declares `port`.
-    fn declare(&mut self, port: u16) {
-        self.ports
-            .update(self.cx, |ports, cx| ports.declare([port], cx));
+    /// A run or task configuration declares `port`: the run's place in
+    /// [`Self::runs`].
+    fn declare(&mut self, port: u16) -> usize {
+        let run = (self.ports).update(self.cx, |ports, cx| ports.declare([(port, port)], cx));
+        self.runs.push(Some(run));
         draw(self.cx);
+        self.runs.len() - 1
+    }
+
+    fn end(&mut self, run: usize) {
+        self.runs[run] = None;
+        draw(self.cx);
+    }
+
+    fn stopped(&self) -> Vec<u16> {
+        self.stopped.lock().unwrap().clone()
     }
 
     /// The host ports forwarded, by port: each forward runs on its own.
@@ -216,6 +237,116 @@ fn a_declared_port_is_forwarded_once_however_often_it_appears(cx: &mut TestAppCo
     assert_eq!(s.forwarded(), [3000]);
 }
 
+#[gpui::test]
+fn a_port_appearing_after_its_run_ended_is_not_forwarded(cx: &mut TestAppContext) {
+    let mut s = offered("[remote]\nauto_forward = \"off\"\n", false, cx);
+    let run = s.declare(3000);
+    s.end(run);
+    s.report(&[3000]);
+    assert_eq!(s.forwarded(), Vec::<u16>::new());
+}
+
+#[gpui::test]
+fn a_forward_stops_with_the_last_run_declaring_its_port(cx: &mut TestAppContext) {
+    let mut s = offered("[remote]\nauto_forward = \"off\"\n", false, cx);
+    let (first, second) = (s.declare(3000), s.declare(3000));
+    s.report(&[3000]);
+    s.end(first);
+    assert_eq!(s.stopped(), Vec::<u16>::new());
+    s.end(second);
+    assert_eq!(s.stopped(), [3000]);
+    // Another program's, later: nothing declares it.
+    s.report(&[]);
+    s.report(&[3000]);
+    assert_eq!(s.forwarded(), [3000]);
+}
+
+#[gpui::test]
+fn a_forward_asked_for_in_the_toast_outlasts_the_run(cx: &mut TestAppContext) {
+    let mut s = offered("", false, cx);
+    s.report(&[3000]);
+    let run = s.declare(3000);
+    s.choose(1);
+    s.end(run);
+    assert_eq!(s.stopped(), Vec::<u16>::new());
+}
+
+#[gpui::test]
+fn a_remote_ports_entry_that_bound_later_outlasts_a_run_declaring_it(cx: &mut TestAppContext) {
+    let mut s = offered("[remote]\nauto_forward = \"off\"\n", false, cx);
+    // Named by `remote.ports`, though it couldn't be bound as it connected.
+    s.ports
+        .update(s.cx, |ports, _| ports.configure([(3000, 3000)]));
+    let run = s.declare(3000);
+    s.report(&[3000]);
+    s.end(run);
+    assert_eq!(s.forwarded(), [3000]);
+    assert_eq!(s.stopped(), Vec::<u16>::new());
+}
+
+#[test]
+fn a_failure_after_its_run_ended_leaves_the_next_runs_forward_to_be_made() {
+    let mut ledger = Ledger::default();
+    let a = ledger.want(3000, 3000, true, false).unwrap();
+    assert!(!ledger.give_up(3000), "in flight: stopped as it lands");
+    assert_eq!(ledger.want(3000, 3000, true, false), None, "one at a time");
+    let Done::Replace {
+        stop: false,
+        start: b,
+    } = ledger.done(a, false)
+    else {
+        panic!("assertion: the second run's forward is made");
+    };
+    assert_eq!(ledger.done(b, true), Done::Nothing);
+    // Still the second run's to stop.
+    assert!(ledger.give_up(3000));
+}
+
+#[test]
+fn a_forward_made_after_its_run_ended_is_stopped() {
+    let mut ledger = Ledger::default();
+    let a = ledger.want(3000, 3000, true, false).unwrap();
+    assert!(!ledger.give_up(3000));
+    assert_eq!(ledger.done(a, true), Done::Stop);
+    assert!(!ledger.is_wanted(3000));
+}
+
+#[test]
+fn a_late_forward_stands_in_for_a_newer_one_only_at_the_same_local_port() {
+    let mut ledger = Ledger::default();
+    let a = ledger.want(3000, 3000, true, false).unwrap();
+    ledger.give_up(3000);
+    ledger.want(3000, 4000, true, false);
+    let Done::Replace {
+        stop: true,
+        start: b,
+    } = ledger.done(a, true)
+    else {
+        panic!("assertion: the old local port is let go of");
+    };
+    assert_eq!((b.port, b.local), (3000, 4000));
+    assert_eq!(ledger.done(b, true), Done::Nothing);
+
+    let mut ledger = Ledger::default();
+    let a = ledger.want(3000, 3000, true, false).unwrap();
+    ledger.give_up(3000);
+    ledger.want(3000, 3000, true, false);
+    assert_eq!(ledger.done(a, true), Done::Nothing);
+    assert!(ledger.give_up(3000), "and it's the newer run's to stop");
+}
+
+#[test]
+fn a_want_that_fails_is_forgotten_and_opens_once_made() {
+    let mut ledger = Ledger::default();
+    let a = ledger.want(3000, 3000, false, false).unwrap();
+    // Asked to open while it's in flight: opened as it lands.
+    assert_eq!(ledger.want(3000, 3000, false, true), None);
+    assert_eq!(ledger.done(a, true), Done::Open);
+    let again = ledger.want(3000, 3000, false, true).unwrap();
+    assert_eq!(ledger.done(again, false), Done::Failed);
+    assert!(!ledger.is_wanted(3000));
+}
+
 /// Says when it's dropped.
 struct Dropped(mpsc::Sender<()>);
 
@@ -258,7 +389,7 @@ mod wiring {
     use gpui::{Entity, TestAppContext, VisualTestContext};
 
     use super::super::{
-        panel,
+        free_port, panel,
         remote_window::{Daemon, HOST_ROOT, Served, app, choose, draw, neon, window_on},
         settings_file, toasts,
     };
@@ -269,12 +400,6 @@ mod wiring {
 
     /// How long a toast or a lost link may take: far past a passing run.
     const WAIT: Duration = Duration::from_secs(60);
-
-    /// A port nothing listens on, as far as can be known.
-    fn free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    }
 
     /// A listener on this machine that echoes, outside the session, and its
     /// port.

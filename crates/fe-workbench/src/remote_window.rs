@@ -725,9 +725,11 @@ impl RemoteLink {
         let declared = (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
             .map(|settings| settings.settings().remote.ports.clone())
             .unwrap_or_default();
-        let specs = (declared.iter())
+        let configured: Vec<(u16, u16)> = (declared.iter())
             .filter_map(|port| port.resolve())
-            .map(|(host, local)| PortSpec { host, local })
+            .collect();
+        let specs = (configured.iter())
+            .map(|&(host, local)| PortSpec { host, local })
             .collect();
         let forwards = Arc::new(Forwards::new(conn.clone(), specs));
         for unbound in forwards.unbound() {
@@ -738,11 +740,20 @@ impl RemoteLink {
             .ok()?;
         let forwarder = {
             let forwards = forwards.clone();
-            Arc::new(move |port: u16| Ok(forwards.forward(port.into())?.local))
+            Arc::new(move |host: u16, local: u16| {
+                Ok(forwards.forward(PortSpec { host, local })?.local)
+            })
+        };
+        let stopper = {
+            let forwards = forwards.clone();
+            Arc::new(move |port: u16| {
+                forwards.stop(port);
+            })
         };
         let (host, window) = (self.host_label(), self.first_window());
         let detected = cx.new(|cx| {
-            let mut detected = RemotePorts::new(host, window, reports, forwarder, cx);
+            let mut detected = RemotePorts::new(host, window, reports, forwarder, stopper, cx);
+            detected.configure(configured);
             detected.already_forwarded(forwards.list().iter().map(|forward| forward.host_port));
             detected
         });
@@ -751,6 +762,20 @@ impl RemoteLink {
             #[cfg(test)]
             forwards,
         })
+    }
+
+    /// Declares the ports, each the host's and the local one it asks for,
+    /// that a task or launch configuration starting says it listens on
+    /// ([`RemotePorts::declare`]), until the run drops what this returns;
+    /// nothing with no connection.
+    #[cfg(unix)]
+    pub(crate) fn declare_ports(
+        &self,
+        ports: Vec<(u16, u16)>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Subscription> {
+        let open = self.ports.as_ref()?;
+        Some((open.detected).update(cx, |detected, cx| detected.declare(ports, cx)))
     }
 
     /// The window the detected ports' toasts show in.

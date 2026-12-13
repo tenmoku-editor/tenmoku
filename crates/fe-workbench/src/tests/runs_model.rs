@@ -53,6 +53,7 @@ fn task(label: &str, group: Option<Group>, cwd: &Path) -> Task {
         default: false,
         source: Source::File,
         problem_matcher: None,
+        ports: Vec::new(),
     }
 }
 

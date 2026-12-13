@@ -35,6 +35,9 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+#[cfg(unix)]
+use fe_config::recent::ProjectLocation;
+use fe_config::remote_settings::PortForward;
 use fe_editor::diagnostics::{Problem, Severity};
 use fe_terminal_view::{TerminalView, TerminalViewEvent};
 use fe_text::Text;
@@ -452,6 +455,7 @@ impl Workbench {
         let before: Vec<EntityId> = (terminal.read(cx).views()).map(Entity::entity_id).collect();
         let started = terminal.update(cx, |terminal, cx| terminal.add_task(&task, window, cx));
         if started {
+            let ports = self.declare_ports(&task.ports, cx);
             // Before its first layout, when its session starts.
             let reading = reading.map(|(keep, reading)| {
                 let captured: Captured = Arc::new(Mutex::new(Capture::new(keep)));
@@ -466,10 +470,32 @@ impl Workbench {
                 }
                 (captured, reading)
             });
-            self.follow_task_tab(&task, &before, heard, reading, cx);
+            self.follow_task_tab(&task, &before, heard, reading, ports, cx);
             self.show_terminal_dock(window, cx);
         }
         started
+    }
+
+    /// The ports a task or launch configuration says it listens on, as it
+    /// starts: a remote window's detected ports are told of them, to forward
+    /// each as it appears, until the run drops what this returns. `None` in
+    /// a local window.
+    pub(crate) fn declare_ports(
+        &self,
+        ports: &[PortForward],
+        cx: &mut Context<Self>,
+    ) -> Option<Subscription> {
+        #[cfg(unix)]
+        if !ports.is_empty()
+            && let Some(ProjectLocation::Remote { host, .. }) = self.location()
+            && let Some(link) = crate::remote_window::link_of(host, cx)
+        {
+            let ports = ports.iter().filter_map(PortForward::resolve).collect();
+            return link.update(cx, |link, cx| link.declare_ports(ports, cx));
+        }
+        #[cfg(not(unix))]
+        let _ = (ports, cx);
+        None
     }
 
     /// Hears the session `task` just started in the active tab. If it took the
@@ -481,6 +507,7 @@ impl Workbench {
         before: &[EntityId],
         heard: Option<RunHeard>,
         reading: Option<(Captured, ExitHeard)>,
+        mut ports: Option<Subscription>,
         cx: &mut Context<Self>,
     ) {
         let terminal = self.terminal().clone();
@@ -508,6 +535,9 @@ impl Workbench {
             let reading = reading.clone();
             move |workbench, view, event: &TerminalViewEvent, cx| {
                 if let TerminalViewEvent::Exited(code) = *event {
+                    // Its declared ports go with the session, as they do
+                    // if the tab closes or reruns, dropping this.
+                    drop(ports.take());
                     let (end, summary) = run_end(code);
                     (workbench.runs.clone())
                         .update(cx, |runs, cx| runs.finish(run, end, summary, cx));

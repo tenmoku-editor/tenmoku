@@ -61,6 +61,7 @@ fn cargo_task(s: &Lsp, label: &str, line: String) -> Task {
         default: false,
         source: Source::Cargo,
         problem_matcher: None,
+        ports: Vec::new(),
     }
 }
 
@@ -405,6 +406,7 @@ fn a_task_reads_its_output_with_its_matcher(cx: &mut TestAppContext) {
     let file_task = |s: &Lsp, label: &str, matcher: Option<&str>| Task {
         source: Source::File,
         problem_matcher: matcher.map(ToOwned::to_owned),
+        ports: Vec::new(),
         ..printing_task(s, label, output, 0)
     };
 
@@ -452,6 +454,7 @@ fn gcc_task(s: &Lsp, label: &str, output: &str) -> Task {
     Task {
         source: Source::File,
         problem_matcher: Some("gcc".to_owned()),
+        ports: Vec::new(),
         ..printing_task(s, label, output, 0)
     }
 }

@@ -13,27 +13,170 @@
 //!
 //! A port a run or task configuration declares ([`RemotePorts::declare`])
 //! is forwarded as it appears, or at once if it's listening already,
-//! whatever the setting says, and whether or not it was seen before. A port
-//! is offered once: one that closes and listens again isn't offered again,
+//! whatever the setting says, and whether or not it was seen before, for as
+//! long as the run lasts: once no run declares it, a forward made for that
+//! alone stops, unless the setting is `forward`. A port is offered once: one that closes and listens again isn't offered again,
 //! nor is one the window forwarded. A port is forwarded once, unless the
 //! forward fails, which says why in an error toast.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use fe_config::remote_settings::AutoForward;
 use fe_remote_proto::Listening;
-use gpui::{App, AppContext as _, Context, Task, WeakEntity};
+use gpui::{App, AppContext as _, Context, Subscription, Task, WeakEntity};
 use kiln_l10n::{tr, verbatim};
 
 use crate::Workbench;
 use crate::workbench::toast::Toast;
 
-/// Forwards a host port here, from a background thread: where it listens
-/// locally. A window's `Forwards::forward`.
-pub(crate) type Forwarder = Arc<dyn Fn(u16) -> io::Result<SocketAddr> + Send + Sync>;
+/// Forwards a host port, the first, here, from a background thread, asking
+/// for the local port that's second: where it listens locally. A window's
+/// `Forwards::forward`.
+pub(crate) type Forwarder = Arc<dyn Fn(u16, u16) -> io::Result<SocketAddr> + Send + Sync>;
+
+/// Stops forwarding a host port. A window's `Forwards::stop`.
+pub(crate) type Stopper = Arc<dyn Fn(u16) + Send + Sync>;
+
+/// A forward to make: the host's port, the local one to ask for, and which
+/// of the port's wants asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Start {
+    pub(crate) port: u16,
+    pub(crate) local: u16,
+    want: u64,
+}
+
+/// What's left to do once a forward has been made, or failed to be.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Done {
+    Nothing,
+    /// It was asked for in the browser.
+    Open,
+    /// It failed, and the port is no longer wanted: say why.
+    Failed,
+    /// No longer wanted: stop it.
+    Stop,
+    /// It was made, or failed, for a want that has since been replaced:
+    /// stop it if it was made, then make this one.
+    Replace {
+        stop: bool,
+        start: Start,
+    },
+}
+
+/// The host ports wanted forwarded. A port has one operation in flight at a
+/// time, and what comes of it is measured against what's wanted by then: a
+/// late one neither clears nor stands in for a newer want.
+#[derive(Default)]
+pub(crate) struct Ledger {
+    wanted: HashMap<u16, Wanted>,
+    /// The ports with a forward being made.
+    busy: HashSet<u16>,
+    /// The number the next want gets.
+    next: u64,
+}
+
+struct Wanted {
+    want: u64,
+    local: u16,
+    /// Only runs declaring it want it: it goes with the last of them.
+    held: bool,
+    /// To be opened in the browser once forwarded.
+    open: bool,
+}
+
+impl Ledger {
+    pub(crate) fn is_wanted(&self, port: u16) -> bool {
+        self.wanted.contains_key(&port)
+    }
+
+    /// Wants `port` forwarded at `local`, and opened if `open`; `held` if
+    /// a run's declaration is why. A port wanted already keeps its local
+    /// port. What to start now, if anything: nothing while one is in
+    /// flight, nor for a port wanted already, unless to open it.
+    pub(crate) fn want(&mut self, port: u16, local: u16, held: bool, open: bool) -> Option<Start> {
+        let new = !self.wanted.contains_key(&port);
+        if new {
+            self.next += 1;
+        }
+        let next = self.next;
+        let wanted = self.wanted.entry(port).or_insert(Wanted {
+            want: next,
+            local,
+            held,
+            open: false,
+        });
+        wanted.open |= open;
+        if !(new || open) || !self.busy.insert(port) {
+            return None;
+        }
+        Some(Start {
+            port,
+            local: wanted.local,
+            want: wanted.want,
+        })
+    }
+
+    /// `port` is forwarded already, and stays.
+    pub(crate) fn forwarded(&mut self, port: u16) {
+        self.next += 1;
+        self.wanted.insert(
+            port,
+            Wanted {
+                want: self.next,
+                local: port,
+                held: false,
+                open: false,
+            },
+        );
+    }
+
+    /// `port` was asked for by the user: it outlasts any run.
+    pub(crate) fn keep(&mut self, port: u16) {
+        if let Some(wanted) = self.wanted.get_mut(&port) {
+            wanted.held = false;
+        }
+    }
+
+    /// No run declares `port` any more. Whether to stop its forward now:
+    /// one in flight is stopped as it lands.
+    pub(crate) fn give_up(&mut self, port: u16) -> bool {
+        if !self.wanted.get(&port).is_some_and(|wanted| wanted.held) {
+            return false;
+        }
+        self.wanted.remove(&port);
+        !self.busy.contains(&port)
+    }
+
+    /// The forward `started` asked for was made, or failed to be.
+    pub(crate) fn done(&mut self, started: Start, made: bool) -> Done {
+        let port = started.port;
+        self.busy.remove(&port);
+        let Some(wanted) = self.wanted.get_mut(&port) else {
+            return if made { Done::Stop } else { Done::Nothing };
+        };
+        if wanted.want != started.want && !(made && wanted.local == started.local) {
+            self.busy.insert(port);
+            let start = Start {
+                port,
+                local: wanted.local,
+                want: wanted.want,
+            };
+            return Done::Replace { stop: made, start };
+        }
+        if !made {
+            self.wanted.remove(&port);
+            return Done::Failed;
+        }
+        match std::mem::take(&mut wanted.open) {
+            true => Done::Open,
+            false => Done::Nothing,
+        }
+    }
+}
 
 /// A remote window's detected ports.
 pub(crate) struct RemotePorts {
@@ -42,15 +185,25 @@ pub(crate) struct RemotePorts {
     /// The window the toasts show in.
     workbench: WeakEntity<Workbench>,
     forward: Forwarder,
+    stop: Stopper,
     /// The ports the host's last report named.
     listening: HashSet<u16>,
     /// The ports offered, or left to `remote.auto_forward`: each is, on
     /// its first appearance only.
     offered: HashSet<u16>,
     /// The ports forwarded, or being forwarded.
-    forwarded: HashSet<u16>,
-    /// The ports a run or task configuration declares.
-    declared: HashSet<u16>,
+    ledger: Ledger,
+    /// The ports `remote.ports` names, with their local ports, whether or
+    /// not they could be forwarded: no run's end stops them.
+    configured: HashMap<u16, u16>,
+    /// The ports the runs under way declare, each with every run declaring
+    /// it, by its number, and the local port that run asks for.
+    declared: HashMap<u16, Vec<(u64, u16)>>,
+    /// The number the next declaration gets.
+    next_run: u64,
+    /// Where a declaration says it's over.
+    over: async_channel::Sender<u64>,
+    _over: Task<()>,
     _reports: Task<()>,
 }
 
@@ -63,8 +216,20 @@ impl RemotePorts {
         workbench: WeakEntity<Workbench>,
         reports: async_channel::Receiver<Vec<Listening>>,
         forward: Forwarder,
+        stop: Stopper,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (over, ended) = async_channel::unbounded();
+        let ended = cx.spawn(async move |ports, cx| {
+            while let Ok(run) = ended.recv().await {
+                if ports
+                    .update(cx, |ports, cx| ports.release(run, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
         let reports = cx.spawn(async move |ports, cx| {
             while let Ok(report) = reports.recv().await {
                 if (ports.update(cx, |ports, cx| ports.report(&report, cx))).is_err() {
@@ -76,32 +241,83 @@ impl RemotePorts {
             host,
             workbench,
             forward,
+            stop,
             listening: HashSet::new(),
             offered: HashSet::new(),
-            forwarded: HashSet::new(),
-            declared: HashSet::new(),
+            ledger: Ledger::default(),
+            configured: HashMap::new(),
+            declared: HashMap::new(),
+            next_run: 0,
+            over,
+            _over: ended,
             _reports: reports,
         }
     }
 
-    /// `ports`, which a run or task configuration declares, are forwarded
-    /// without asking: now, those listening already, and the others when
-    /// they appear. No configuration declares one until T2491.
-    #[cfg(test)]
-    pub(crate) fn declare(&mut self, ports: impl IntoIterator<Item = u16>, cx: &mut Context<Self>) {
-        for port in ports {
-            self.declared.insert(port);
+    /// `ports`, which a run or task configuration declares, each the host's
+    /// port and the local one it asks for, are forwarded without asking:
+    /// now, those listening already, and the others when they appear. The
+    /// run holds what this returns, and drops it as it ends.
+    pub(crate) fn declare(
+        &mut self,
+        ports: impl IntoIterator<Item = (u16, u16)>,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        self.next_run += 1;
+        let run = self.next_run;
+        for (port, local) in ports {
+            self.declared.entry(port).or_default().push((run, local));
             if self.listening.contains(&port) {
-                self.forward(port, false, cx);
+                self.forward_declared(port, cx);
             }
         }
+        let over = self.over.clone();
+        Subscription::new(move || {
+            over.try_send(run).ok();
+        })
+    }
+
+    /// Run `run` is over: the ports no other declares are given up, and the
+    /// forwards made for them stop.
+    fn release(&mut self, run: u64, cx: &mut Context<Self>) {
+        let mut given_up = Vec::new();
+        self.declared.retain(|&port, runs| {
+            runs.retain(|&(declaring, _)| declaring != run);
+            if runs.is_empty() {
+                given_up.push(port);
+            }
+            !runs.is_empty()
+        });
+        for port in given_up {
+            if auto_forward(cx) != AutoForward::Forward && self.ledger.give_up(port) {
+                (self.stop)(port);
+            }
+        }
+    }
+
+    /// Forwards a port a run declares, at the local port `remote.ports`
+    /// gives it, else the one the latest run asks for.
+    fn forward_declared(&mut self, port: u16, cx: &mut Context<Self>) {
+        let asked = (self.declared.get(&port))
+            .and_then(|runs| runs.last())
+            .map_or(port, |&(_, local)| local);
+        let held = !self.configured.contains_key(&port);
+        self.forward(port, asked, held, false, cx);
+    }
+
+    /// `remote.ports` names these host ports, each with its local one.
+    #[cfg(any(unix, test))]
+    pub(crate) fn configure(&mut self, ports: impl IntoIterator<Item = (u16, u16)>) {
+        self.configured.extend(ports);
     }
 
     /// `ports` are forwarded here already, as `remote.ports` has them: they
     /// aren't offered.
     #[cfg(unix)]
     pub(crate) fn already_forwarded(&mut self, ports: impl IntoIterator<Item = u16>) {
-        self.forwarded.extend(ports);
+        for port in ports {
+            self.ledger.forwarded(port);
+        }
     }
 
     /// Toasts show in `workbench`'s window from now on.
@@ -123,15 +339,15 @@ impl RemotePorts {
     }
 
     fn appeared(&mut self, port: u16, cx: &mut Context<Self>) {
-        if self.declared.contains(&port) {
-            return self.forward(port, false, cx);
+        if self.declared.contains_key(&port) {
+            return self.forward_declared(port, cx);
         }
-        if self.forwarded.contains(&port) || !self.offered.insert(port) {
+        if self.ledger.is_wanted(port) || !self.offered.insert(port) {
             return;
         }
         match auto_forward(cx) {
             AutoForward::Off => {}
-            AutoForward::Forward => self.forward(port, false, cx),
+            AutoForward::Forward => self.forward(port, port, false, false, cx),
             AutoForward::Notify => self.offer(port, cx),
         }
     }
@@ -155,45 +371,65 @@ impl RemotePorts {
         cx.spawn(async move |ports, cx| {
             // Open in Browser is the first; none if the toast went unanswered.
             if let Ok(Some(choice)) = answered.recv().await {
-                (ports.update(cx, |ports, cx| ports.forward(port, choice == 0, cx))).ok();
+                (ports.update(cx, |ports, cx| {
+                    // Asked for: it outlasts any run that declares it.
+                    ports.ledger.keep(port);
+                    ports.forward(port, port, false, choice == 0, cx);
+                }))
+                .ok();
             }
         })
         .detach();
     }
 
-    /// Forwards `port` off this thread, then opens it in the browser if
-    /// `open`; a failure says why, and lets a later appearance or
-    /// declaration try again. A port forwarded already isn't again, unless
-    /// it's to be opened.
-    fn forward(&mut self, port: u16, open: bool, cx: &mut Context<Self>) {
-        if !self.forwarded.insert(port) && !open {
-            return;
+    /// Forwards `port` at `local`, or at its `remote.ports` one, then
+    /// opens it in the browser if `open`; a failure says why, and lets a
+    /// later appearance or declaration try again. A port forwarded already
+    /// isn't again, unless it's to be opened.
+    fn forward(&mut self, port: u16, local: u16, held: bool, open: bool, cx: &mut Context<Self>) {
+        let local = self.configured.get(&port).copied().unwrap_or(local);
+        if let Some(start) = self.ledger.want(port, local, held, open) {
+            self.start(start, cx);
         }
+    }
+
+    /// Makes the forward `start` asks for, off this thread.
+    fn start(&mut self, start: Start, cx: &mut Context<Self>) {
         let forward = self.forward.clone();
-        let forwarding = cx.background_spawn(async move { forward(port) });
+        let forwarding = cx.background_spawn(async move { forward(start.port, start.local) });
         cx.spawn(async move |ports, cx| {
             let forwarded = forwarding.await;
-            (ports.update(cx, |ports, cx| match forwarded {
-                Ok(local) if open => {
-                    cx.open_url(&format!(verbatim!("http://localhost:{}"), local.port()))
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    log::warn!("can't forward port {port}: {error}");
-                    ports.forwarded.remove(&port);
-                    let title = tr!(
-                        "workbench-remote-port-cant-forward",
-                        port = port.to_string()
-                    );
-                    ports.toast(
-                        Toast::error(title.to_string()).detail(error.to_string()),
-                        cx,
-                    );
-                }
-            }))
-            .ok();
+            (ports.update(cx, |ports, cx| ports.done(start, forwarded, cx))).ok();
         })
         .detach();
+    }
+
+    fn done(&mut self, start: Start, forwarded: io::Result<SocketAddr>, cx: &mut Context<Self>) {
+        let port = start.port;
+        match (self.ledger.done(start, forwarded.is_ok()), forwarded) {
+            (Done::Open, Ok(local)) => {
+                cx.open_url(&format!(verbatim!("http://localhost:{}"), local.port()));
+            }
+            (Done::Stop, _) => (self.stop)(port),
+            (Done::Replace { stop, start }, _) => {
+                if stop {
+                    (self.stop)(port);
+                }
+                self.start(start, cx);
+            }
+            (Done::Failed, Err(error)) => {
+                log::warn!("can't forward port {port}: {error}");
+                let title = tr!(
+                    "workbench-remote-port-cant-forward",
+                    port = port.to_string()
+                );
+                self.toast(
+                    Toast::error(title.to_string()).detail(error.to_string()),
+                    cx,
+                );
+            }
+            _ => {}
+        }
     }
 
     fn toast(&self, toast: Toast, cx: &mut App) {

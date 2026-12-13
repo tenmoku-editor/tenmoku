@@ -179,6 +179,7 @@ fn config(test: &ResolvedTest, adapter: AdapterRef, cwd: PathBuf) -> LaunchConfi
         console: None,
         adapter_args: Map::new(),
         blockers: Vec::new(),
+        ports: Vec::new(),
     }
 }
 
@@ -238,6 +239,7 @@ fn build_task(test: &ResolvedTest, argv: Vec<String>) -> Task {
         default: false,
         source: Source::Cargo,
         problem_matcher: None,
+        ports: Vec::new(),
     }
 }
 

@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::task_defs::{Group, ProjectFiles, Source, Task, TaskCommand, TaskDiagnostic, load};
+use fe_config::remote_settings::PortForward;
 
 const ROOT: &str = "/project";
 
@@ -934,4 +935,49 @@ fn names_starting_with_a_dash_are_tasks_not_options() {
         task(&tasks, "yarn -x").command,
         argv(&["yarn", "run", "--", "-x"])
     );
+}
+
+#[test]
+fn ports_parse_in_the_remote_ports_forms() {
+    let files = FakeFiles::with(&[(
+        ".tenmoku/tasks.toml",
+        "[[task]]\nlabel = \"server\"\ncommand = \"serve\"\nports = [5173, \"5432:15432\"]\n\
+         [[task]]\nlabel = \"quiet\"\ncommand = \"true\"\n",
+    )]);
+    let (tasks, diagnostics) = files.load();
+    assert_eq!(
+        task(&tasks, "server").ports,
+        [
+            PortForward::Same(5173),
+            PortForward::Mapped("5432:15432".to_owned())
+        ]
+    );
+    assert!(task(&tasks, "quiet").ports.is_empty());
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn a_bad_ports_entry_leaves_its_task_out_with_a_diagnostic() {
+    let not_array = "must be an array of ports";
+    for (ports, why) in [
+        ("5173", not_array),
+        ("\"5173\"", not_array),
+        ("[0]", "0 isn't a port"),
+        ("[65536]", "65536 isn't a port"),
+        ("[-1]", "-1 isn't a port"),
+        ("[\"5173\"]", "5173 isn't a port"),
+        ("[\"0:80\"]", "0:80 isn't a port"),
+        ("[\"80:65536\"]", "80:65536 isn't a port"),
+        ("[3000, true]", "true isn't a port"),
+    ] {
+        let text = format!("[[task]]\nlabel = \"server\"\ncommand = \"serve\"\nports = {ports}\n");
+        let files = FakeFiles::with(&[(".tenmoku/tasks.toml", &text)]);
+        let (tasks, diagnostics) = files.load();
+        assert!(tasks.is_empty(), "{ports}: {tasks:?}");
+        let message = &diagnostic_for(&diagnostics, "server").message;
+        assert!(
+            message.contains("`ports`") && message.contains(why),
+            "{ports}: {message}"
+        );
+    }
 }

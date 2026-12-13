@@ -163,6 +163,7 @@ fn a_task_made_by_the_editor_is_not_taken_for_a_files(cx: &mut TestAppContext) {
         default: false,
         source: Source::File,
         problem_matcher: Some("go".to_owned()),
+        ports: Vec::new(),
     };
     let here = made(&debug.root, "here");
     run_task(&mut debug, here);

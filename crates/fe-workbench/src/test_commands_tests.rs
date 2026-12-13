@@ -121,6 +121,7 @@ fn cargo_command_for_a_test_in_a_nested_module() {
             default: false,
             source: Source::Cargo,
             problem_matcher: None,
+            ports: Vec::new(),
         }
     );
 

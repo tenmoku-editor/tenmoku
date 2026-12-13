@@ -127,6 +127,7 @@ fn detected(name: String, adapter: AdapterRef, root: &Path) -> LaunchConfig {
         console: None,
         adapter_args: Map::new(),
         blockers: Vec::new(),
+        ports: Vec::new(),
     }
 }
 

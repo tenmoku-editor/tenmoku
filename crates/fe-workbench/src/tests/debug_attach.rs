@@ -344,6 +344,7 @@ fn attach_arguments_name_the_process_by_the_adapters_key() {
             console: None,
             adapter_args: Default::default(),
             blockers: Vec::new(),
+            ports: Vec::new(),
         };
         launch::session_options(launch::Resolve {
             config,

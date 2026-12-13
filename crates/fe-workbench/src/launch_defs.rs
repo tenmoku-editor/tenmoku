@@ -24,6 +24,7 @@
 //! stop_on_entry = false
 //! pre_launch_task = "build server"   # a task's label, the file's or detected
 //! console = "integrated"             # "integrated" or "internal"
+//! ports = [8080, "5432:15432"]       # forwarded in a remote window
 //!
 //! [launch.adapter_args]              # passed to the adapter as written
 //! sourceMap = { "/rustc/abc" = "/home/me/src/rust" }
@@ -115,13 +116,14 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use fe_config::remote_settings::PortForward;
 use fe_dap::{HostOs, Registry, registry::JAVA};
 use kiln::core::path_util::resolve_beneath;
 use kiln_l10n::tr;
 use serde_json::{Map, Value};
 
 pub use crate::task_defs::ProjectFiles;
-use crate::task_defs::Task;
+use crate::task_defs::{Task, parse_ports};
 
 mod detect;
 mod launch_json;
@@ -134,7 +136,7 @@ pub const LAUNCH_FILE: &str = ".tenmoku/launch.toml";
 pub const LAUNCH_JSON: &str = ".vscode/launch.json";
 
 /// The keys a `[[launch]]` entry can have.
-const ENTRY_KEYS: [&str; 14] = [
+const ENTRY_KEYS: [&str; 15] = [
     "name",
     "adapter",
     "request",
@@ -146,6 +148,7 @@ const ENTRY_KEYS: [&str; 14] = [
     "pre_launch_task",
     "console",
     "adapter_args",
+    "ports",
     // Attach's.
     "pid",
     "host",
@@ -242,6 +245,9 @@ pub struct LaunchConfig {
     pub console: Option<Console>,
     /// Merged last into the launch arguments, as written.
     pub adapter_args: Map<String, Value>,
+    /// The ports it listens on, which a remote window forwards as they
+    /// appear; the launch file's only.
+    pub ports: Vec<PortForward>,
     /// Why it can't start, in words; empty when it can.
     pub blockers: Vec<String>,
 }
@@ -470,7 +476,7 @@ fn file_configs(
                 diagnostics.push(report(tr!("workbench-debug-launch-unknown-key", key = key)));
             }
         }
-        match parse_file_entry(&typed, entry.get("adapter_args"), project) {
+        match parse_file_entry(&typed, entry, project) {
             Ok(config) if names.insert(config.name.clone()) => {
                 if config.request == Request::Launch {
                     for key in ATTACH_KEYS
@@ -521,11 +527,11 @@ fn entry_name(entry: &Value, index: usize) -> String {
         .map_or_else(|| format!("#{}", index + 1), str::to_owned)
 }
 
-/// An entry from its [`typed_json`] form, with its `adapter_args` as the
-/// file wrote them.
+/// An entry from its [`typed_json`] form, with its `adapter_args` and
+/// `ports` read as the file wrote them.
 fn parse_file_entry(
     entry: &Value,
-    adapter_args: Option<&toml::Value>,
+    written: &toml::Value,
     project: &Project<'_>,
 ) -> Result<LaunchConfig, String> {
     let entry =
@@ -543,7 +549,8 @@ fn parse_file_entry(
         }
         Some(_) => return Err(not_a_string("console")),
     };
-    config.adapter_args = match adapter_args {
+    config.ports = parse_ports(written.get("ports"))?;
+    config.adapter_args = match written.get("adapter_args") {
         None => Map::new(),
         Some(toml::Value::Table(args)) => {
             let mut path = "adapter_args".to_owned();
@@ -681,6 +688,7 @@ fn parse_common(
         pre_launch,
         console: None,
         adapter_args: Map::new(),
+        ports: Vec::new(),
         blockers: Vec::new(),
     })
 }

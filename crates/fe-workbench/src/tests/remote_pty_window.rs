@@ -144,6 +144,7 @@ fn task(command: TaskCommand, cwd: &str) -> Task {
         default: false,
         source: Source::File,
         problem_matcher: None,
+        ports: Vec::new(),
     }
 }
 

@@ -471,6 +471,7 @@ impl ResolvedTest {
             default: false,
             source,
             problem_matcher: matcher.map(str::to_owned),
+            ports: Vec::new(),
         }
     }
 }

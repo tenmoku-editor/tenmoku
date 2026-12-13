@@ -18,6 +18,7 @@
 //! group = "run"                    # build, test or run
 //! default = true                   # the group's default task
 //! problem_matcher = "rustc"        # carried as is, for whoever reads output
+//! ports = [5173, "5432:15432"]     # forwarded in a remote window
 //! ```
 //!
 //! An entry that can't be used is left out with a [`TaskDiagnostic`] naming
@@ -89,6 +90,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use fe_config::remote_settings::PortForward;
 use kiln::core::path_util::resolve_beneath;
 use kiln_l10n::{tr, verbatim};
 use serde::Deserialize;
@@ -98,7 +100,7 @@ use serde::de::{Deserializer, MapAccess, Visitor};
 pub const TASKS_FILE: &str = ".tenmoku/tasks.toml";
 
 /// The keys a `[[task]]` entry can have.
-const ENTRY_KEYS: [&str; 7] = [
+const ENTRY_KEYS: [&str; 8] = [
     "label",
     "command",
     "cwd",
@@ -106,6 +108,7 @@ const ENTRY_KEYS: [&str; 7] = [
     "group",
     "default",
     "problem_matcher",
+    "ports",
 ];
 
 /// The makefile names, in the order `make` looks for them.
@@ -190,6 +193,9 @@ pub struct Task {
     pub source: Source,
     /// The file's name for how to read its output, not interpreted here.
     pub problem_matcher: Option<String>,
+    /// The ports it listens on, which a remote window forwards as they
+    /// appear.
+    pub ports: Vec<PortForward>,
 }
 
 /// How a task's command runs.
@@ -404,7 +410,23 @@ fn parse_entry(entry: &toml::Value, root: &Path) -> Result<Task, String> {
                     .to_owned(),
             ),
         },
+        ports: parse_ports(entry.get("ports"))?,
     })
+}
+
+/// A `ports` key, in `remote.ports`' forms: a port, or a `"<host>:<local>"`
+/// pair of them. One bad port is the whole key's problem. The launch file
+/// reads its own with this too.
+pub(crate) fn parse_ports(ports: Option<&toml::Value>) -> Result<Vec<PortForward>, String> {
+    let in_key = |why: gpui::SharedString| format!(verbatim!("`ports`: {}"), why);
+    let Some(ports) = ports else {
+        return Ok(Vec::new());
+    };
+    let ports = (ports.as_array()).ok_or_else(|| in_key(tr!("config-remote-ports-not-array")))?;
+    ports
+        .iter()
+        .map(|port| PortForward::from_toml(port).map_err(|why| in_key(why.into())))
+        .collect()
 }
 
 /// A tasks file entry's problem, as `parse_entry` says it.
@@ -570,6 +592,7 @@ fn detected_as(
         default: false,
         source,
         problem_matcher: None,
+        ports: Vec::new(),
     }
 }
 

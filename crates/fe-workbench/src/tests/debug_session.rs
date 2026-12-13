@@ -693,6 +693,7 @@ fn a_debuggee_tab_never_becomes_the_last_task(cx: &mut TestAppContext) {
         default: false,
         source: Source::File,
         problem_matcher: None,
+        ports: Vec::new(),
     };
     let (workbench, real) = (debug.workbench.clone(), task.clone());
     debug.cx.update(|window, cx| {
@@ -946,6 +947,7 @@ fn launch_arguments_are_built_and_an_expanded_cwd_stays_in_the_root() {
             .into_iter()
             .collect(),
         blockers: Vec::new(),
+        ports: Vec::new(),
     };
     let resolve = |cwd: Cwd| Resolve {
         config: config(cwd),
@@ -1179,6 +1181,7 @@ fn a_read_run_keeps_its_output_whatever_the_scrollback(cx: &mut TestAppContext) 
         default: false,
         source: Source::File,
         problem_matcher: None,
+        ports: Vec::new(),
     };
     let heard: Rc<RefCell<Option<Option<TaskExit>>>> = Rc::default();
     let workbench = debug.workbench.clone();
@@ -1596,6 +1599,7 @@ fn config_named(name: &str) -> LaunchConfig {
         console: None,
         adapter_args: Default::default(),
         blockers: Vec::new(),
+        ports: Vec::new(),
     }
 }
 

@@ -59,8 +59,6 @@ config-spell-scopes-not-list = must be a list of "comments", "strings" and "text
 
 ## `lsp.python_server`. $value is the value as written, quotes and all.
 
-config-remote-port-bad = { $value } isn't a port or a "host:local" pair of them, each from 1 to 65535; entry ignored
-config-remote-ports-not-array = must be an array of ports, each 3000 or "5432:15432"; ignored
 config-python-server-unknown = { $value } isn't a Python server: use "pyrefly", "ty" or "pyright"; ignored, so the default applies
 
 ## A settings file the Settings editor couldn't parse. $error is the TOML
@@ -130,3 +128,9 @@ config-snippets-example-intro = For example:
 
 config-plugin-limit-clamped = { $key } is more than this computer allows, or less than it can run on; using { $limit }
 config-plugin-limit-invalid = { $key } isn't a valid value, such as { $example }; ignored
+
+## public `remote.ports`' problems, which fe-workbench's tasks and launch files
+## report for their `ports` too.
+
+config-remote-port-bad = { $value } isn't a port or a "host:local" pair of them, each from 1 to 65535; entry ignored
+config-remote-ports-not-array = must be an array of ports, each 3000 or "5432:15432"; ignored

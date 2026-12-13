@@ -75,6 +75,30 @@ pub enum PortForward {
 }
 
 impl PortForward {
+    /// The entry `port` writes: a port (1 to 65535), or a `"<host>:<local>"`
+    /// pair of them. `remote.ports` and the `ports` of a task or launch
+    /// configuration are read with this.
+    ///
+    /// # Errors
+    ///
+    /// Why it isn't one, in the active locale.
+    pub fn from_toml(port: &toml::Value) -> Result<Self, String> {
+        let parsed = match port {
+            toml::Value::Integer(number) => u16::try_from(*number).ok().map(Self::Same),
+            toml::Value::String(text) => Some(Self::Mapped(text.clone())),
+            _ => None,
+        };
+        parsed
+            .filter(|port| (port.resolve()).is_some_and(|(host, local)| host != 0 && local != 0))
+            .ok_or_else(|| {
+                let value = match port {
+                    toml::Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                kiln_l10n::tr!("config-remote-port-bad", value = value).to_string()
+            })
+    }
+
     /// The host's port and the local port it is offered on. `None` for a
     /// mapped form the schema didn't check, which is only reachable through
     /// [`PortForward::Mapped`] built in code.

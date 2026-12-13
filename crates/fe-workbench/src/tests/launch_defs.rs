@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use fe_config::remote_settings::PortForward;
 use fe_dap::{HostOs, Registry};
 use fe_lsp::LoginPath;
 use kiln_l10n::tr;
@@ -155,6 +156,7 @@ fn base(name: &str, adapter: AdapterRef) -> LaunchConfig {
         console: None,
         adapter_args: Map::new(),
         blockers: Vec::new(),
+        ports: Vec::new(),
     }
 }
 
@@ -1523,4 +1525,23 @@ fn an_open_python_file_offers_debug_current_file() {
         assert_eq!(configs, [detected_bin("app")], "{language:?}");
     }
     assert_eq!(FakeFiles::default().names(), Vec::<String>::new());
+}
+
+#[test]
+fn ports_parse_in_the_remote_ports_forms_and_a_bad_one_leaves_the_entry_out() {
+    let files = launch_file(
+        "[[launch]]\nname = \"server\"\nadapter = \"debugpy\"\nports = [8080, \"5432:15432\"]\n\
+         [[launch]]\nname = \"bad\"\nadapter = \"debugpy\"\nports = [0]\n",
+    );
+    let (configs, diagnostics) = files.load();
+    assert_eq!(names(&configs), ["server"]);
+    assert_eq!(
+        config(&configs, "server").ports,
+        [
+            PortForward::Same(8080),
+            PortForward::Mapped("5432:15432".to_owned())
+        ]
+    );
+    let why = format!("`ports`: {}", tr!("config-remote-port-bad", value = "0"));
+    assert_eq!(messages(&diagnostics), [left_out(LAUNCH_FILE, "bad", &why)]);
 }

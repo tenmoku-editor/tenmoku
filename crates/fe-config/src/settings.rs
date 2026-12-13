@@ -24,6 +24,7 @@ use crate::agent_settings::{
     narrow_agents,
 };
 use crate::debug_settings::{PROJECT_DEBUG, narrow_debug};
+use crate::remote_settings::PortForward;
 use crate::{
     diagnostic::{Diagnostic, Severity},
     layers::Layer,
@@ -2971,13 +2972,15 @@ fn drop_bad_ports(layer: &mut Layer) {
     let mut problems: Vec<String> = Vec::new();
     match remote.get_mut("ports") {
         None => return,
-        Some(toml::Value::Array(ports)) => ports.retain(|port| match port_problem(port) {
-            None => true,
-            Some(problem) => {
-                problems.push(problem);
-                false
-            }
-        }),
+        Some(toml::Value::Array(ports)) => {
+            ports.retain(|port| match PortForward::from_toml(port) {
+                Ok(_) => true,
+                Err(problem) => {
+                    problems.push(problem);
+                    false
+                }
+            });
+        }
         Some(_) => {
             remote.remove("ports");
             problems.push(kiln_l10n::tr!("config-remote-ports-not-array").to_string());
@@ -2999,29 +3002,6 @@ fn drop_bad_ports(layer: &mut Layer) {
         );
         layer.diagnostics.push(warning);
     }
-}
-
-/// Why `port` isn't a forwarded port, in the active locale, or `None` if it
-/// is one.
-fn port_problem(port: &toml::Value) -> Option<String> {
-    let in_range = |number: i64| (1..=65535).contains(&number);
-    match port {
-        toml::Value::Integer(number) if in_range(*number) => None,
-        toml::Value::String(text) => match text.split_once(':') {
-            Some((host, local))
-                if host.parse().is_ok_and(in_range) && local.parse().is_ok_and(in_range) =>
-            {
-                None
-            }
-            _ => Some(bad_port(text)),
-        },
-        other => Some(bad_port(&other.to_string())),
-    }
-}
-
-/// The warning for `value`, which isn't a port.
-fn bad_port(value: &str) -> String {
-    kiln_l10n::tr!("config-remote-port-bad", value = value.to_string()).to_string()
 }
 
 /// `lsp.python_server`, as a diagnostic names it.

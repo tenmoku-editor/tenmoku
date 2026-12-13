@@ -313,6 +313,7 @@ impl TaskPicker {
                     default: false,
                     source: *source,
                     problem_matcher: None,
+                    ports: Vec::new(),
                 };
                 (tr!("workbench-task-custom-run", command = line), Ok(task))
             }

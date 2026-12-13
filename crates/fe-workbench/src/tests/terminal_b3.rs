@@ -165,6 +165,7 @@ fn task(label: &str, cwd: &std::path::Path) -> Task {
         default: false,
         source: Source::File,
         problem_matcher: None,
+        ports: Vec::new(),
     }
 }
 

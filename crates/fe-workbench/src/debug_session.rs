@@ -438,6 +438,9 @@ pub struct Debugger {
     settings: DebugSettings,
     next_id: u64,
     starting: Option<Starting>,
+    /// The declared ports of the configuration starting or running
+    /// ([`Workbench::declare_ports`]).
+    ports: Option<Subscription>,
     /// The window's sessions (D23): a start's, then the children its
     /// adapter asks for, each after its parent. A start replaces them all,
     /// and a child goes once it has ended.
@@ -866,9 +869,17 @@ impl Debugger {
     fn give_up_start(&mut self, cx: &mut Context<Self>) -> bool {
         let given_up = self.starting.take().is_some();
         if given_up {
+            self.release_ports();
             cx.emit(DebuggerEvent::StartGivenUp);
         }
         given_up
+    }
+
+    /// Gives up the declared ports once nothing is starting or running.
+    fn release_ports(&mut self) {
+        if self.starting.is_none() && self.sessions.iter().all(|r| r.ended() || r.stopping) {
+            self.ports = None;
+        }
     }
 
     /// Gives up start `id`, if it's the one under way.
@@ -918,6 +929,7 @@ impl Debugger {
         running.stopping = true;
         running.session.stop();
         let unstarted = std::mem::take(&mut running.unstarted);
+        self.release_ports();
         self.close_tabs(unstarted, cx);
         true
     }
@@ -1104,6 +1116,7 @@ pub(crate) fn init(cx: &mut App) {
             settings,
             next_id: 0,
             starting: None,
+            ports: None,
             sessions: Vec::new(),
             focused: None,
             last: None,
@@ -1175,6 +1188,7 @@ fn cargo_build_task(argv: &[String], root: &Path) -> ProjectTask {
         default: false,
         source: task_defs::Source::Cargo,
         problem_matcher: None,
+        ports: Vec::new(),
     }
 }
 
@@ -1487,6 +1501,8 @@ impl Workbench {
                 });
             }
         }
+        let ports = self.declare_ports(&config.ports, cx);
+        debugger.update(cx, |debugger, _| debugger.ports = ports);
         config.args.extend(args);
         let (task, bin) = match &config.pre_launch {
             None => return self.launch_debug(id, config, None, cx),
@@ -2181,6 +2197,7 @@ impl Workbench {
             // parent's, over TCP): that's no news.
             let quiet = parent.is_some() && running.stopping;
             debugger.close_tabs(unstarted, cx);
+            debugger.release_ports();
             let focused = debugger.focused == Some(id);
             let follow = state == SessionState::Stopped
                 && !focused

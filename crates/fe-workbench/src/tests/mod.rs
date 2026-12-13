@@ -285,6 +285,8 @@ mod reassigned_underline_setting;
 mod references_landing;
 mod references_panel;
 mod remote_connect_cancel;
+#[cfg(unix)]
+mod remote_declared_ports;
 mod remote_hang_up;
 mod remote_live_log;
 mod remote_no_ai;
@@ -564,6 +566,12 @@ pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "git {args:?} failed: {stderr}");
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A port nothing listens on, as far as can be known.
+pub(crate) fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
 }
 
 /// kiln's settings service over a user settings file in `dir` holding
