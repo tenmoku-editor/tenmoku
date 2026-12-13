@@ -24,6 +24,7 @@ fn seeds() -> Vec<Vec<u8>> {
             destination: "neon".into(),
             path: "/home/me/src/app".into(),
         },
+        reconnect_grace: Some(10),
     };
     let entries = FsData::Tree(vec![Entry {
         name: PathBytes(b"main\xff.rs".to_vec()),

@@ -317,6 +317,7 @@ fn a_hello_with_a_window_under_256_kib_is_refused() {
         window: MIN_WINDOW - 1,
         resume: None,
         location: testing::location(),
+        reconnect_grace: None,
     };
     raw.send(Kind::Hello, chan::CONTROL, 0, &hello);
     let (h, b) = raw.recv().unwrap();

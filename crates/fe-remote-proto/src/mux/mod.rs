@@ -16,6 +16,7 @@ mod stream;
 pub use stream::{ResumableStream, ResumeHandle, StopSignal, Stream};
 
 use crate::clock::Clock;
+use crate::control::HelloHead;
 use crate::frame::{self, check_body};
 use crate::heartbeat::{HEARTBEAT, Heartbeat, MISSED_PONGS, Rtt};
 use crate::link::Link;
@@ -58,6 +59,10 @@ pub struct Config {
     /// How often this side pings; `None` for never.
     pub heartbeat: Option<Duration>,
     pub clock: Clock,
+    /// A client's `Hello.reconnect_grace`, in minutes: how long the server
+    /// keeps the session once the link drops; `None` leaves it to the
+    /// server. A server ignores it.
+    pub reconnect_grace: Option<u32>,
 }
 
 impl Default for Config {
@@ -69,6 +74,7 @@ impl Default for Config {
             accept_cap: Mux::ACCEPT_CAP,
             heartbeat: Some(HEARTBEAT),
             clock: Clock::System,
+            reconnect_grace: None,
         }
     }
 }
@@ -225,6 +231,7 @@ fn client_handshake(
         window: config.window,
         resume,
         location,
+        reconnect_grace: config.reconnect_grace,
     };
     write_frame(w, &frame::encode(Kind::Hello, chan::CONTROL, 0, &hello)?)?;
     let (h, b) = read_handshake(r)?;
@@ -261,7 +268,9 @@ fn server_handshake(
     if h.kind != Kind::Hello {
         return Err(HandshakeError::Unexpected(h.kind));
     }
-    let hello: Hello = frame::body(&h, &b)?;
+    // The head first: a `Hello` of another build may not decode as ours,
+    // and gets its refusal by name all the same.
+    let head: HelloHead = frame::body_prefix(&h, &b)?;
     let mut refuse = |reason: String| {
         // The refusal is a courtesy: the link closes either way.
         if let Ok(f) = frame::encode(
@@ -276,12 +285,13 @@ fn server_handshake(
         }
         HandshakeError::Refused(reason)
     };
-    if hello.protocol != config.protocol || hello.build != config.build {
+    if head.protocol != config.protocol || head.build != config.build {
         return Err(refuse(format!(
             "client protocol {} build {:?}, server protocol {} build {:?}",
-            hello.protocol, hello.build, config.protocol, config.build
+            head.protocol, head.build, config.protocol, config.build
         )));
     }
+    let hello: Hello = frame::body(&h, &b)?;
     if hello.window < MIN_WINDOW {
         return Err(refuse(format!(
             "the client's window of {} bytes is under the {MIN_WINDOW}-byte minimum",

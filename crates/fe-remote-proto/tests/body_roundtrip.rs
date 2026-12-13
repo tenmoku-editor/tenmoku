@@ -100,14 +100,18 @@ fn hello() -> impl Strategy<Value = Hello> {
         any::<u32>(),
         option::of(resume),
         location,
+        option::of(any::<u32>()),
     )
-        .prop_map(|(protocol, build, window, resume, location)| Hello {
-            protocol,
-            build,
-            window,
-            resume,
-            location,
-        })
+        .prop_map(
+            |(protocol, build, window, resume, location, reconnect_grace)| Hello {
+                protocol,
+                build,
+                window,
+                resume,
+                location,
+                reconnect_grace,
+            },
+        )
 }
 
 fn welcome() -> impl Strategy<Value = Welcome> {

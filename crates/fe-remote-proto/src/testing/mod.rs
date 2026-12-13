@@ -143,6 +143,7 @@ impl RawPeer {
             window,
             resume: None,
             location: location(),
+            reconnect_grace: None,
         };
         self.send(Kind::Hello, chan::CONTROL, 0, &hello);
         let (h, b) = self.recv().expect("no answer to the Hello");

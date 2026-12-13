@@ -52,6 +52,7 @@ fn hello_len() -> u64 {
         window: quiet().window,
         resume: None,
         location: testing::location(),
+        reconnect_grace: None,
     };
     encode(Kind::Hello, chan::CONTROL, 0, &hello).unwrap().len() as u64
 }
@@ -1435,6 +1436,7 @@ fn a_cancel_while_an_ended_stream_waits_to_resend_sends_its_end() {
             }],
         }),
         location: testing::location(),
+        reconnect_grace: None,
     };
     raw.send(Kind::Hello, chan::CONTROL, 0, &hello);
     let (h, _) = raw.recv().unwrap();

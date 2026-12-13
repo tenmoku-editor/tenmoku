@@ -5,7 +5,8 @@
 //! ([`Daemon`]). `tenmoku-server --stdio`, which ssh runs, connects to it,
 //! starting it if need be, and splices its stdio to the daemon's socket
 //! ([`stdio::attach`]). Each link is one client window's session. A session
-//! whose link drops waits [`Config::grace`] for its client, keeping its
+//! whose link drops waits its grace for its client (the `Hello`'s
+//! `reconnect_grace`, else [`Config::grace`]), keeping its
 //! resumable ptys running, then its process groups and ptys are torn down,
 //! and the daemon exits [`Config::linger`] after its last session. A client
 //! that comes back within the grace resumes the session, and its ptys'
@@ -67,6 +68,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// How long a session waits for its client after the link drops, its
 /// resumable ptys running meanwhile (D § 3).
 pub const GRACE: Duration = Duration::from_secs(10 * 60);
+/// The shortest and longest grace a `Hello.reconnect_grace` may set: the
+/// range of the `remote.reconnect_grace` setting. One outside it is held to
+/// it.
+pub const MIN_GRACE: Duration = Duration::from_secs(60);
+pub const MAX_GRACE: Duration = Duration::from_secs(60 * 60);
 /// How long the daemon stays after its last session ends (D § 3).
 pub const LINGER: Duration = Duration::from_secs(60);
 
@@ -75,6 +81,10 @@ pub struct Config {
     /// The protocol, build and window the handshake goes by. The server
     /// doesn't ping: the client does, and the server answers (D § 2.5).
     pub mux: fe_remote_proto::Config,
+    /// How long a detached session waits for its client when the `Hello`
+    /// that last attached it names no `reconnect_grace`; a `Hello` that
+    /// names one sets that session's own, held to
+    /// [`MIN_GRACE`]..=[`MAX_GRACE`]. [`serve`] holds every session to it.
     pub grace: Duration,
     pub linger: Duration,
     /// The time the grace, the teardown and the linger read.
@@ -111,7 +121,9 @@ impl Default for Config {
 /// at once, for nothing else can reach it to resume it. Refuses a `Hello`
 /// of another protocol or build, as the daemon does.
 pub fn serve(link: Link, config: Config) -> Result<SessionToken, HandshakeError> {
-    let shared = server::Shared::new(Config {
+    // Nothing can reach a session of this link once it's lost, so it ends
+    // at once whatever grace the `Hello` asks for.
+    let shared = server::Shared::fixed_grace(Config {
         grace: Duration::ZERO,
         ..config
     });

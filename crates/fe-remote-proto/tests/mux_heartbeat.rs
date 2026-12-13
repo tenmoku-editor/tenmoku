@@ -335,6 +335,7 @@ fn a_child_that_stops_reading_is_killed_and_reaped() {
         window: INITIAL_WINDOW,
         resume: None,
         location: testing::location(),
+        reconnect_grace: None,
     };
     let hello_len = encode(Kind::Hello, chan::CONTROL, 0, &hello).unwrap().len();
     // Takes the Hello, answers, then closes its stdin and keeps its stdout

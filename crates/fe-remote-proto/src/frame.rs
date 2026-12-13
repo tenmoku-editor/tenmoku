@@ -14,10 +14,10 @@
 //! here trusts a byte it reads: the length is checked against `MAX_BODY`
 //! before anything is allocated for the body.
 
+use crate::control::HelloHead;
 use crate::{
-    CollabEvent, CollabOp, ControlOp, Credit, FsChange, FsData, FsOp, Hello, Listening, Opened,
-    PortsOp, ProcessData, ProcessOp, Refused, Result, SearchData, SearchOp, Status, WatchOp,
-    Welcome, chan,
+    CollabEvent, CollabOp, ControlOp, Credit, FsChange, FsData, FsOp, Listening, Opened, PortsOp,
+    ProcessData, ProcessOp, Refused, Result, SearchData, SearchOp, Status, WatchOp, Welcome, chan,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
@@ -199,6 +199,18 @@ pub fn body<'a, T: Deserialize<'a>>(header: &Header, bytes: &'a [u8]) -> Result<
     Ok(value)
 }
 
+/// Decodes a value from the start of the body of the frame `header` heads,
+/// ignoring the bytes after it: a [`HelloHead`](crate::control::HelloHead)
+/// read from a `Hello` of any build.
+pub(crate) fn body_prefix<'a, T: Deserialize<'a>>(header: &Header, bytes: &'a [u8]) -> Result<T> {
+    let (value, _rest) = postcard::take_from_bytes(bytes).map_err(|e| FrameError::Body {
+        kind: header.kind,
+        chan: header.chan,
+        message: e.to_string(),
+    })?;
+    Ok(value)
+}
+
 /// Splits the frame at the start of `bytes` into its header, its body and
 /// the bytes after it.
 pub fn decode_frame(bytes: &[u8]) -> Result<(Header, &[u8], &[u8])> {
@@ -263,7 +275,9 @@ pub(crate) fn check_body(header: &Header, bytes: &[u8]) -> Result<()> {
         chan: header.chan,
     };
     match (header.kind, header.chan) {
-        (Kind::Hello, chan::CONTROL) => drop(body::<Hello>(header, bytes)?),
+        // Only the head: another build's `Hello` may be longer or shorter,
+        // and is refused by name once the head is read (§ 2.5).
+        (Kind::Hello, chan::CONTROL) => drop(body_prefix::<HelloHead>(header, bytes)?),
         (Kind::Welcome, chan::CONTROL) => drop(body::<Welcome>(header, bytes)?),
         (Kind::Refused, chan::CONTROL) => drop(body::<Refused>(header, bytes)?),
         (Kind::Ping | Kind::Pong, chan::CONTROL) => body::<()>(header, bytes)?,

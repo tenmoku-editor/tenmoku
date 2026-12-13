@@ -118,6 +118,7 @@ fn a_server_refuses_a_hello_of_another_build_with_the_reason() {
         window: INITIAL_WINDOW,
         resume: None,
         location: testing::location(),
+        reconnect_grace: None,
     };
     raw.send(Kind::Hello, chan::CONTROL, 0, &hello);
     let (h, b) = raw.recv().unwrap();

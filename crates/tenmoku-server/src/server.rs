@@ -41,6 +41,7 @@ pub const TERM_WAIT: Duration = Duration::from_secs(2);
 const TORN_DOWN_KEPT: usize = 16;
 /// The longest [`Shared::wait_for`] waits, in real time: far past anything
 /// a test waits for, so a broken one fails instead of hanging.
+const MINUTE: Duration = Duration::from_secs(60);
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// What a daemon holds now, for its log and for tests.
@@ -95,6 +96,9 @@ pub struct TornDown {
 
 pub(crate) struct Shared {
     pub(crate) config: Config,
+    /// Whether a `Hello.reconnect_grace` sets its session's grace; else
+    /// every session's is `config.grace`.
+    hello_grace: bool,
     state: Mutex<State>,
     changed: Condvar,
     /// Moves of a manual clock wake the reaper through this.
@@ -126,6 +130,9 @@ struct Session {
     destination: String,
     path: PathBytes,
     link: Attachment,
+    /// How long it waits for its client once detached: from the `Hello`
+    /// that last attached it, else `Config::grace`.
+    grace: Duration,
     /// Its process groups' leaders. A leader is reaped only once its group
     /// has had its KILL: while it's unreaped, its pid, and so the group's
     /// id, can't be given to another process, so the signals can't land on
@@ -174,7 +181,19 @@ struct Taken {
 }
 
 impl Shared {
+    /// Shared state whose sessions each wait the grace their `Hello` names,
+    /// or `config.grace` when it names none: the daemon's.
     pub(crate) fn new(config: Config) -> Arc<Shared> {
+        Shared::with(config, true)
+    }
+
+    /// Shared state whose every session waits `config.grace`, whatever its
+    /// `Hello` names.
+    pub(crate) fn fixed_grace(config: Config) -> Arc<Shared> {
+        Shared::with(config, false)
+    }
+
+    fn with(config: Config, hello_grace: bool) -> Arc<Shared> {
         let now = config.clock.now();
         Arc::new_cyclic(|me: &std::sync::Weak<Shared>| {
             let weak = me.clone();
@@ -189,6 +208,7 @@ impl Shared {
             config.clock.subscribe(&wake);
             Shared {
                 config,
+                hello_grace,
                 state: Mutex::new(State {
                     idle_since: Some(now),
                     ..State::default()
@@ -335,10 +355,12 @@ impl Shared {
                 .iter_mut()
                 .find(|s| s.token == r.session && matches!(s.link, Attachment::Detached(_)))
         });
+        let grace = self.grace(hello);
         let mut streams = Vec::new();
         let mut resumes = Resumed::default();
         let token = if let Some(session) = resumed {
             session.link = Attachment::Attached(conn);
+            session.grace = grace;
             log!("session {} re-attached", hex(session.token));
             let wanted = hello.resume.as_ref().map_or(&[][..], |r| &r.streams[..]);
             // Nothing is let go of yet: a handshake that fails from here
@@ -394,6 +416,7 @@ impl Shared {
                 destination: hello.location.destination.clone(),
                 path: hello.location.path.clone(),
                 link: Attachment::Attached(conn),
+                grace,
                 groups: Vec::new(),
                 processes: Table::new(),
                 ptys: Vec::new(),
@@ -409,6 +432,18 @@ impl Shared {
             },
             resumes,
         ))
+    }
+
+    /// The grace a session `hello` attaches waits once detached: its
+    /// `reconnect_grace` held to [`MIN_GRACE`](crate::MIN_GRACE)..=[`MAX_GRACE`](crate::MAX_GRACE), or
+    /// `Config::grace` when it names none.
+    fn grace(&self, hello: &Hello) -> Duration {
+        match hello.reconnect_grace {
+            Some(minutes) if self.hello_grace => {
+                (MINUTE * minutes).clamp(crate::MIN_GRACE, crate::MAX_GRACE)
+            }
+            _ => self.config.grace,
+        }
     }
 
     /// Hangs up `token`'s ptys that `controls` run. Each goes from the
@@ -673,9 +708,8 @@ impl Shared {
     /// TERM, however late it went. The linger counts from when the grace
     /// ended.
     fn expire(&self, st: &mut State, now: Instant) {
-        let grace = self.config.grace;
         let end = |s: &Session| match s.link {
-            Attachment::Detached(since) => after(since, grace).filter(|end| now >= *end),
+            Attachment::Detached(since) => after(since, s.grace).filter(|end| now >= *end),
             Attachment::Attached(_) => None,
         };
         let (ended, live): (Vec<Session>, Vec<Session>) =
@@ -688,7 +722,7 @@ impl Shared {
             log!(
                 "session {} ended: no client came back within {:?}",
                 hex(session.token),
-                grace
+                session.grace
             );
             for group in &session.groups {
                 signal_group(group, libc::SIGTERM);
@@ -724,7 +758,7 @@ impl Shared {
 
     fn next_deadline(&self, st: &State, linger: Option<Duration>) -> Option<Instant> {
         let graces = st.sessions.iter().filter_map(|s| match s.link {
-            Attachment::Detached(since) => after(since, self.config.grace),
+            Attachment::Detached(since) => after(since, s.grace),
             Attachment::Attached(_) => None,
         });
         let kills = st.ending.iter().map(|e| e.kill_at);

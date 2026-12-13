@@ -16,6 +16,20 @@ pub struct Hello {
     /// Re-attaches to a session whose link dropped (§ 7).
     pub resume: Option<Resume>,
     pub location: Location,
+    /// How many minutes the server keeps the session for a client to come
+    /// back once the link drops (§ 7): the user's `remote.reconnect_grace`.
+    /// The server holds it to 1-60; `None` takes the server's default.
+    /// Last, as fields a later build adds go after it.
+    pub reconnect_grace: Option<u32>,
+}
+
+/// The start of every build's [`Hello`]: what the server checks before it
+/// reads the rest, so a client whose `Hello` has grown or shrunk still gets
+/// a `Refused` naming the mismatch rather than a decode error.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct HelloHead {
+    pub protocol: u32,
+    pub build: String,
 }
 
 /// The server's answer to a [`Hello`] it accepts. The client closes the link

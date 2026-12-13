@@ -93,6 +93,10 @@ pub struct Dial {
     pub sign_in: Option<fe_remote_client::SignIn>,
     /// `remote.dev_server`, from user settings.
     pub dev_server: Option<PathBuf>,
+    /// `remote.reconnect_grace`, in minutes, from user settings: sent as
+    /// `Hello.reconnect_grace`, so the server keeps the session as long as
+    /// the window keeps trying.
+    pub reconnect_grace: u32,
     /// Told each step, from the connect's threads.
     pub on_state: Arc<dyn Fn(PillState) + Send + Sync>,
     /// Cancelled by the pill's Cancel, or as the link goes: the connect
@@ -476,6 +480,7 @@ impl RemoteLink {
         let sign_in = prompting.and_then(|window| self.sign_in(window, on_state.clone(), cx));
         let dev_server = (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
             .and_then(|settings| settings.settings().remote.dev_server.clone());
+        let reconnect_grace = reconnect_grace(cx);
         let cancel = fe_remote_client::Cancel::new();
         self.cancel = Some(cancel.clone());
         self.live = fe_remote_client::Log::default();
@@ -489,6 +494,7 @@ impl RemoteLink {
             path: self.path.clone(),
             sign_in,
             dev_server,
+            reconnect_grace,
             on_state,
             cancel,
             resume,
@@ -808,9 +814,7 @@ impl RemoteLink {
             let notes = std::mem::replace(&mut self.log, connection.log());
             self.log.push_str(&notes);
         }
-        let minutes = (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
-            .map_or(10, |settings| settings.settings().remote.reconnect_grace);
-        let grace = Duration::from_secs(u64::from(minutes) * 60);
+        let grace = Duration::from_secs(u64::from(reconnect_grace(cx)) * 60);
         let now = cx.background_executor().now();
         let grace_over = cx.spawn(async move |link, cx| {
             cx.background_executor().timer(grace).await;
@@ -1593,6 +1597,25 @@ pub(crate) fn signing_in(
     })
 }
 
+/// `remote.reconnect_grace` from user settings, in minutes: its default
+/// without them.
+fn reconnect_grace(cx: &App) -> u32 {
+    (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>()).map_or_else(
+        || fe_config::remote_settings::RemoteSettings::default().reconnect_grace,
+        |settings| settings.settings().remote.reconnect_grace,
+    )
+}
+
+/// The Connector's mux config for a connect whose window keeps trying for
+/// `reconnect_grace` minutes: the server keeps the session as long.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn connect_config(reconnect_grace: u32) -> fe_remote_proto::Config {
+    fe_remote_proto::Config {
+        reconnect_grace: Some(reconnect_grace),
+        ..fe_remote_proto::Config::default()
+    }
+}
+
 /// The system ssh's connect ([`Dial`]): `ssh -T` to the host, the server
 /// installed from `remote.dev_server` or the release download (D § 1,
 /// § 4), sign-in prompts in the window's askpass.
@@ -1641,7 +1664,7 @@ fn ssh_dial(dial: Dial) -> Result<Connection, Failed> {
             path: PathBytes(dial.path.as_bytes().to_vec()),
         },
         source: ServerSource::for_build(BUILD, dial.dev_server, release),
-        mux: fe_remote_proto::Config::default(),
+        mux: connect_config(dial.reconnect_grace),
         // The window's prompt, through the connect's askpass, which
         // reports SigningIn while it waits. Without one, a prompt is
         // cancelled.
@@ -2390,6 +2413,24 @@ mod pending {
 
         fn login_path(&self) -> Option<OsString> {
             self.pending.now().ok()?.login_path()
+        }
+    }
+}
+
+#[cfg(test)]
+mod reconnect_grace_tests {
+    use super::connect_config;
+
+    #[test]
+    fn the_connect_config_carries_the_setting() {
+        for minutes in [1, 10, 60] {
+            let config = connect_config(minutes);
+            assert_eq!(config.reconnect_grace, Some(minutes));
+            let default = fe_remote_proto::Config::default();
+            assert_eq!(
+                (config.protocol, config.build, config.window),
+                (default.protocol, default.build, default.window)
+            );
         }
     }
 }
