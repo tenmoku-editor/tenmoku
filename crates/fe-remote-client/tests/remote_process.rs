@@ -12,6 +12,7 @@ mod common;
 
 use fe_host::{
     ErrPipe, LocalProcess, LoginShell, Pipe, ProcSpec, ProcStdio, ProcessHost, ProcessIo,
+    ProcessKill,
 };
 use fe_remote_client::{Conn, Connection, LinkError, RemoteHost};
 use fe_remote_proto::testing::watchdog;
@@ -463,10 +464,12 @@ fn kind(byte: u8) -> Kind {
 
 /// A host whose programs are `LocalProcess`'s, telling a program's
 /// `reads` each time the server reads the stdout of a program it runs as
-/// that program: how much it had read before.
+/// that program: how much it had read before. It tells `signals`, if it has
+/// one, each signal its programs' kill handles are sent.
 struct Watched {
     local: LocalProcess,
     watched: Vec<(OsString, Mutex<mpsc::Sender<usize>>)>,
+    signals: Option<mpsc::Sender<Signal>>,
 }
 
 /// Hosts whose server reads of `programs`' stdouts are told, in turn, on
@@ -484,10 +487,55 @@ fn watching<const N: usize>(programs: [&str; N]) -> (Hosts, [mpsc::Receiver<usiz
         process: Arc::new(Watched {
             local: LocalProcess::default(),
             watched,
+            signals: None,
         }),
         ..Hosts::local()
     };
     (hosts, reads.try_into().unwrap())
+}
+
+/// Hosts whose programs' signals are told, in turn, on the receiver.
+fn recording_signals() -> (Hosts, mpsc::Receiver<Signal>) {
+    let (send, signals) = mpsc::channel();
+    let hosts = Hosts {
+        process: Arc::new(Watched {
+            local: LocalProcess::default(),
+            watched: Vec::new(),
+            signals: Some(send),
+        }),
+        ..Hosts::local()
+    };
+    (hosts, signals)
+}
+
+#[derive(Debug, PartialEq)]
+enum Signal {
+    Interrupt,
+    Terminate,
+    Kill,
+}
+
+/// A program's kill handle that says what it's sent, then sends it.
+struct Recorded {
+    inner: Arc<dyn ProcessKill>,
+    signals: mpsc::Sender<Signal>,
+}
+
+impl ProcessKill for Recorded {
+    fn terminate(&self) -> bool {
+        let _ = self.signals.send(Signal::Terminate);
+        self.inner.terminate()
+    }
+
+    fn kill(&self) -> bool {
+        let _ = self.signals.send(Signal::Kill);
+        self.inner.kill()
+    }
+
+    fn interrupt(&self) -> bool {
+        let _ = self.signals.send(Signal::Interrupt);
+        self.inner.interrupt()
+    }
 }
 
 impl ProcessHost for Watched {
@@ -496,6 +544,12 @@ impl ProcessHost for Watched {
             .find(|(program, _)| *program == spec.program)
             .map(|(_, reads)| reads.lock().unwrap().clone());
         let mut io = self.local.spawn(spec)?;
+        if let Some(signals) = &self.signals {
+            io.kill = Arc::new(Recorded {
+                inner: io.kill,
+                signals: signals.clone(),
+            });
+        }
         if let Some(reads) = reads {
             // With no pipe to wait on, the server reads as output comes, so
             // each read it begins is told here: the next once it has queued
@@ -699,10 +753,13 @@ fn small_frames_the_writer_holds_put_no_chunk_ahead_of_an_echo() {
 #[test]
 fn signals_dont_wait_for_the_hosts_answer() {
     let _hung = watchdog();
+    let (hosts, signals) = recording_signals();
     let wire = Wire::default();
-    let remote = served_on(&wire, Hosts::local());
-    let script = "trap 'echo interrupted' INT; trap 'echo terminated; exit 3' TERM; \
-                  echo ready; while :; do sleep 0.01; done";
+    let remote = served_on(&wire, hosts);
+    // The order the shell would run two traps in isn't the order the signals
+    // came: bash defers INT's while it waits for a child, and runs TERM's at
+    // once. So INT does nothing here, and the order is the host's to tell.
+    let script = "trap : INT; trap 'exit 3' TERM; echo ready; while :; do sleep 0.01; done";
     let mut io = remote.spawn(sh(script, piped(ErrPipe::Null))).unwrap();
     let mut stdout = BufReader::new(io.stdout.take().unwrap());
     assert_eq!(line(&mut stdout), "ready");
@@ -714,8 +771,8 @@ fn signals_dont_wait_for_the_hosts_answer() {
     assert!(io.kill.terminate());
     wire.resume();
     // In the order sent.
-    assert_eq!(line(&mut stdout), "interrupted");
-    assert_eq!(line(&mut stdout), "terminated");
+    assert_eq!(signals.recv().unwrap(), Signal::Interrupt);
+    assert_eq!(signals.recv().unwrap(), Signal::Terminate);
     assert_eq!(io.exited.wait().unwrap().code(), Some(3));
 }
 
