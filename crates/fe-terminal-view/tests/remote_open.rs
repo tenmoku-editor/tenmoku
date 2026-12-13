@@ -12,8 +12,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
 
 use fe_terminal_view::{LocalPty, TerminalOptions, TerminalStyle, TerminalView, TerminalViewEvent};
 use gpui::{
@@ -40,24 +38,6 @@ fn style() -> TerminalStyle {
         cursor: rgb(0xffcc00).into(),
         selection: rgb(0x334466).into(),
         ansi: TerminalStyle::ansi_for(background),
-    }
-}
-
-/// Draws until `done` holds. Panics after 5 s, naming `what`.
-fn until(
-    cx: &mut VisualTestContext,
-    what: &str,
-    mut done: impl FnMut(&mut VisualTestContext) -> bool,
-) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        if done(cx) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -122,16 +102,8 @@ fn press(keys: &str, cx: &mut VisualTestContext) {
     }
 }
 
-fn text(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> String {
-    view.read_with(cx, |view, _| {
-        view.terminal()
-            .map(|t| t.snapshot().text())
-            .unwrap_or_default()
-    })
-}
-
 #[gpui::test]
-fn input_before_a_remote_session_lands_reaches_it_in_order(cx: &mut TestAppContext) {
+async fn input_before_a_remote_session_lands_reaches_it_in_order(cx: &mut TestAppContext) {
     let mut options = TerminalOptions::new(std::env::temp_dir());
     let script = "read line; printf 'got[%s]\\n' \"$line\"; exec cat >/dev/null";
     options.shell = Some(("/bin/sh".into(), vec!["-c".into(), script.into()]));
@@ -151,25 +123,30 @@ fn input_before_a_remote_session_lands_reaches_it_in_order(cx: &mut TestAppConte
         "the open is still in flight"
     );
 
-    until(cx, "the shell to read the line", |cx| {
-        text(&view, cx).contains("got[echo pasted日本]")
-    });
+    // The shell read the line: woken by the view's notifications, and
+    // failing at `condition`'s deadline.
+    cx.condition(&view, |view, _| {
+        view.terminal()
+            .is_some_and(|t| t.snapshot().text().contains("got[echo pasted日本]"))
+    })
+    .await;
 }
 
 #[gpui::test]
-fn input_before_a_remote_open_that_fails_is_dropped(cx: &mut TestAppContext) {
+async fn input_before_a_remote_open_that_fails_is_dropped(cx: &mut TestAppContext) {
     let missing = std::env::temp_dir().join("tenmoku-remote-open-test-missing");
     let mut options = TerminalOptions::new(&missing);
     options.shell = Some(("/bin/sh".into(), vec!["-c".into(), "cat".into()]));
     let (view, cx, events) = opening(cx, options);
 
     press("l s enter", cx);
-    until(cx, "the failed open's exit", |_| {
+    cx.condition(&view, |_, _| {
         events
             .borrow()
             .iter()
             .any(|e| matches!(e, TerminalViewEvent::Exited(None)))
-    });
+    })
+    .await;
     assert!(view.read_with(cx, |view, _| view.terminal().is_none()));
     // Nothing is held for a session that won't come.
     press("x", cx);
