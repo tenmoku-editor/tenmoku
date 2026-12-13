@@ -10,9 +10,9 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
+use fe_git::testing::git_at;
 use fe_gpui::{EditorSettings, EditorTheme, EditorView};
 use gpui::{ClipboardItem, Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
 
@@ -31,36 +31,6 @@ const INIT: &str = "2026-01-01T00:00:00Z";
 const REMOTE: &str = "2026-01-02T00:00:00Z";
 const LOGIN: &str = "2026-01-03T00:00:00Z";
 const LATER: &str = "2026-01-04T00:00:00Z";
-
-/// Runs `git` in `dir`, with the developer's own config shut out, committing
-/// at `date`; its output, trimmed.
-fn git_at(dir: &Path, args: &[&str], date: &str) -> String {
-    let output = Command::new("git")
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "init.defaultBranch=main",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_DATE", date)
-        .env("GIT_COMMITTER_DATE", date)
-        .output()
-        .expect("run git");
-    assert!(
-        output.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
-}
 
 fn git(dir: &Path, args: &[&str]) -> String {
     git_at(dir, args, LATER)

@@ -42,6 +42,40 @@ mod remote;
 pub mod remote_link;
 mod stage;
 mod stash;
+/// Test support: the `git` runner fe-git's and the workbench's tests build
+/// repositories with. Hidden rather than behind a feature, so a test in either
+/// crate reaches it with no manifest change.
+#[doc(hidden)]
+pub mod testing {
+    use std::path::Path;
+    use std::process::Command;
+
+    /// Runs `git args` in `dir`, with the developer's own config shut out, a
+    /// fixed identity and default branch, nothing signed, and both the author
+    /// and committer dates at `date`; its output, trimmed. A `-c key=value`
+    /// leading `args` overrides these settings. Panics if `git` fails.
+    pub fn git_at(dir: &Path, args: &[&str], date: &str) -> String {
+        let output = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(["-c", "init.defaultBranch=main"])
+            .args(["-c", "advice.nestedTag=false"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+}
 mod worktree;
 
 pub use askpass::{Askpass, AskpassRequest};
