@@ -1124,11 +1124,13 @@ impl Pump {
     /// Sizes the pty: the kernel tells the program (`SIGWINCH`) if the size
     /// changed. After a resume that lost output, a resize to the size the
     /// pty has already is the client asking for a redraw: the size goes
-    /// one row off and back, so the program hears of it all the same.
+    /// one row off and back, so the program hears of it all the same. Only
+    /// that resize takes the owed redraw: one that changes the size (a
+    /// replay from before the dropped link) sets it and leaves it owed.
     fn resize(&mut self, size: PtySize) {
-        let redraw = self.control.redraw.swap(false, Ordering::SeqCst);
+        let redraw = size == self.size && self.control.redraw.swap(false, Ordering::SeqCst);
         // These fail only for a fd that isn't a pty's.
-        if redraw && size == self.size {
+        if redraw {
             let rows = if size.rows > 1 {
                 size.rows - 1
             } else {

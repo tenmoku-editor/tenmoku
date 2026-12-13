@@ -1109,3 +1109,51 @@ fn a_resume_whose_handshake_fails_lets_go_of_no_pty() {
     pty.read_until("got hi\n");
     assert!(heard.try_recv().is_err());
 }
+
+#[test]
+fn replayed_resize_leaves_the_owed_redraw() {
+    let host = Host::new();
+    let (daemon, _clock) = claim_daemon(&host, Config::default());
+    let (_dir, cwd) = folder();
+    let (client, welcome, served) = serve_client(&daemon, None);
+    let token = welcome.session;
+    let written = cwd.join("written");
+    let script = format!(
+        "stty -onlcr -echo; n=0; trap 'n=$((n+1)); echo WINCH$n' WINCH; echo ready; read x; \
+         head -c 2000000 /dev/zero | tr '\\0' a; echo; : > {}; \
+         while :; do sleep 0.05; done",
+        written.display()
+    );
+    let mut pty = open(&client, resumable(&script, &cwd));
+    pty.read_until("ready\n");
+    pty.type_in("go\n");
+    client.close();
+    assert_eq!(served.join().unwrap().unwrap(), token);
+    wait_detached(&daemon, token);
+    let deadline = Instant::now() + WAIT_LIMIT;
+    while !common::exists(&written) {
+        assert!(Instant::now() < deadline, "the program never wrote it all");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let (_client, streams) = resume(&daemon, token, &[&pty]);
+    let [StreamResume::Gap { lost, .. }] = streams[..] else {
+        panic!("{streams:?}");
+    };
+    assert!(lost > 0);
+    match pty.body() {
+        Some(PtyOut::Output(bytes)) => pty.output.extend(bytes),
+        other => panic!("{other:?} after the gap"),
+    }
+    // A resize the client sent before the cut, replayed: it changes the
+    // size, so it only sets it.
+    let other = PtySize {
+        rows: SIZE.rows + 3,
+        ..SIZE
+    };
+    pty.send(PtyIn::Resize(other));
+    pty.read_until("WINCH1");
+    // The redraw is still owed: the next resize to this size toggles it.
+    pty.send(PtyIn::Resize(other));
+    pty.read_until("WINCH2");
+}
