@@ -1,0 +1,41 @@
+# Ruff, Python's formatter and linter as a first-party plugin: a spike (T2471), not installed by
+# default and not in the signed index. Built by `build.zsh` for wasm32-wasip2; unlike todos, the
+# component is not checked in. Not a member of the workspace. What needs no host
+# (src/ruff_core.rs) is tested natively: `cargo test --manifest-path extensions/plugins/ruff/Cargo.toml`.
+[package]
+name = "ruff-plugin"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# Ruff's crates, pinned to one release: `ruff_linter` carries ruff's version, the component
+# crates their own 0.0.x. Bump them together, to the versions one `ruff_wasm` release names.
+[dependencies]
+ruff_formatter = "=0.0.24"
+ruff_linter = "=0.17.7"
+ruff_python_ast = "=0.0.24"
+ruff_python_codegen = "=0.0.24"
+ruff_python_formatter = "=0.0.24"
+ruff_python_index = "=0.0.24"
+ruff_python_parser = "=0.0.24"
+ruff_python_trivia = "=0.0.24"
+ruff_source_file = "=0.0.24"
+ruff_text_size = "=0.0.24"
+ruff_workspace = { version = "=0.0.24", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Written here, as the guest crates write it: the root manifest has no entry for the guest side.
+wit-bindgen = "0.57"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

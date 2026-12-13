@@ -1,0 +1,22 @@
+[project]
+name = "shop"
+version = "0.1.0"
+requires-python = ">=3.9"
+
+[tool.ruff]
+line-length = 72
+# As `ruff check .` skips it, so must a file given by name: the editor's buffer.
+force-exclude = true
+extend-exclude = ["generated.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "N"]
+ignore = ["E731"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["F401", "B011"]
+
+[tool.ruff.format]
+quote-style = "single"
+indent-style = "tab"
+docstring-code-format = true

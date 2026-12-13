@@ -1,0 +1,12 @@
+id = "tenmoku.ruff"
+name = "Ruff"
+version = "0.1.0"
+license = "Apache-2.0"
+description = "Formats and checks Python with Ruff, built in: no ruff to install."
+
+[engine]
+tenmoku = "1.1"
+
+[contributes.plugin]
+wasm = "ruff.wasm"
+capabilities = ["commands", "buffer.read", "buffer.write", "decorations", "jobs", "fs.read:workspace"]
