@@ -11,6 +11,10 @@
 //!   offset of that version, sent in the session's position encoding.
 //!   A server that has moved on answers `Unavailable("buffer changed")`:
 //!   nothing is rebased.
+//! - **Which run.** [`LspManager::lean_session`] names what would answer:
+//!   the lead and its open of the buffer. It changes as the server is
+//!   turned off or on, restarts, or opens the buffer, so a caller showing
+//!   an answer knows to ask again.
 //! - **Which goal.** `$/lean/plainGoal` first: the tactic goals there.
 //!   Only if that's `null` (no tactic proof at the position),
 //!   `$/lean/plainTermGoal` at the same position and version: the expected
@@ -34,7 +38,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::document::Admitted;
-use crate::event::LspError;
+use crate::event::{LspError, ServerId};
+use crate::identity::{IncarnationId, SessionId};
 use crate::manager::LspManager;
 use crate::requests::call_raw;
 use crate::server::{Admit, Command};
@@ -86,6 +91,15 @@ impl TermGoal {
     }
 }
 
+/// What [`LspManager::lean_goal`] would ask for a buffer: its lead, and
+/// the session and open the lead has it in. Only good to compare, and only
+/// with another from the same manager.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeanSession {
+    server: Option<ServerId>,
+    open: Option<(SessionId, IncarnationId)>,
+}
+
 /// `$/lean/plainGoal`'s reply when not `null`. Its `rendered` markdown is
 /// the goals again, so it isn't read.
 #[derive(Deserialize)]
@@ -101,6 +115,14 @@ struct PlainTermGoal {
 }
 
 impl LspManager {
+    /// The run that would answer [`lean_goal`](Self::lean_goal) for
+    /// `buffer` now.
+    pub fn lean_session(&self, buffer: BufferId) -> LeanSession {
+        let server = self.lead_of(buffer);
+        let open = server.and_then(|server| self.active_identity(buffer, server));
+        LeanSession { server, open }
+    }
+
     /// The Lean goal at byte `offset` of open buffer `buffer`, at its
     /// `version`: the tactic goals there, else the term's expected type.
     /// `Ok(None)` if Lean has neither. See the [module](self).

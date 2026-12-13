@@ -7,12 +7,12 @@
 //!   buffer routed as `lean` ([`routed_language`]) it asks
 //!   [`LspManager::lean_goal`] at the newest cursor's head once the caret
 //!   and text have been still for [`SETTLE`], and asks again after every
-//!   caret move or edit. A newer ask drops the older one's future, which
-//!   cancels its request. Hidden, it asks nothing, and drops what's in
-//!   flight; shown again, it asks once.
-//! - **Which reply.** Each ask has a generation, with the buffer, version
-//!   and offset it was made at: a reply is shown only if it answers the
-//!   newest ask, whatever order replies come in.
+//!   caret move or edit, and whenever what would answer changes (the
+//!   manager, or [`LspManager::lean_session`]). A newer ask drops the older
+//!   one's future, which cancels its request. Hidden, it asks nothing, and
+//!   drops what's in flight; shown again, it asks once.
+//! - **Which reply.** Each ask has a generation: a reply is shown only if
+//!   it answers the newest ask, whatever order replies come in.
 //! - **What it shows.** The goals under a count ("2 goals"), each in the
 //!   editor's font, or "No goals"; a term goal under "Expected type"; or a
 //!   line saying why there's none. While an ask is out, "Waiting for Lean…"
@@ -20,18 +20,19 @@
 //!   Its Copy action puts what it shows on the clipboard.
 //!
 //! The Workbench tells it what to follow each frame ([`Workbench::follow_lean_goals`]),
-//! as it tells the outline.
+//! as it tells the outline. A frame may come late, or not at all for a
+//! server's own changes, so it also looks again before sending an ask,
+//! before showing a reply, and every [`WATCH`] while it shows a Lean file.
 
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fe_buffer::{BufferId, Version};
-use fe_gpui::EditorView;
-use fe_lsp::{LeanGoal, LspError, LspManager};
+use fe_lsp::{LeanGoal, LeanSession, LspError, LspManager};
 use fe_ui::{ActiveTheme as _, FamilySlot, FontFamilies, Icon};
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    App, AppContext as _, AsyncApp, ClipboardItem, Context, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window, div, px,
 };
@@ -61,6 +62,9 @@ pub(crate) const SIDEBAR: SidebarPanel = SidebarPanel {
 /// How long the caret and text stay still before the panel asks.
 pub(crate) const SETTLE: Duration = Duration::from_millis(100);
 
+/// How often the shown panel looks for a change no frame told it of.
+pub(crate) const WATCH: Duration = Duration::from_millis(500);
+
 /// The routed language the panel asks about.
 const LEAN: &str = "lean";
 
@@ -80,19 +84,15 @@ pub(crate) enum Shown {
 }
 
 /// Where the panel asks: the active editor's buffer, its version and the
-/// newest cursor's head.
+/// newest cursor's head, and what would answer there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct At {
     buffer: BufferId,
     version: Version,
     offset: usize,
-}
-
-/// An ask, which its reply is checked against when it lands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Ask {
-    at: At,
-    generation: u64,
+    /// Which manager, as [`At::session`] only compares within one.
+    manager: u64,
+    session: LeanSession,
 }
 
 pub(crate) struct LeanGoalsPanel {
@@ -103,16 +103,19 @@ pub(crate) struct LeanGoalsPanel {
     /// asks, if the editor is Lean's. `None` before the first follow.
     followed: Option<(bool, Option<At>)>,
     generation: u64,
-    /// The newest ask, while its reply hasn't landed.
-    asked: Option<Ask>,
+    /// The newest ask's generation, while its reply hasn't landed.
+    asked: Option<u64>,
     /// The newest ask's settle and request: dropping it cancels both.
     task: Option<Task<()>>,
+    /// Looks again every [`WATCH`], while it shows a Lean file.
+    watch: Option<Task<()>>,
+    workbench: WeakEntity<Workbench>,
     this: WeakEntity<Self>,
     focus: FocusHandle,
 }
 
 impl LeanGoalsPanel {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(workbench: WeakEntity<Workbench>, cx: &mut Context<Self>) -> Self {
         Self {
             shown: Shown::NotLean,
             waiting: false,
@@ -120,6 +123,8 @@ impl LeanGoalsPanel {
             generation: 0,
             asked: None,
             task: None,
+            watch: None,
+            workbench,
             this: cx.weak_entity(),
             focus: cx.focus_handle(),
         }
@@ -129,30 +134,17 @@ impl LeanGoalsPanel {
         tr!("workbench-lean-goals-title")
     }
 
-    /// Follows `editor`, the active one, while the panel is `visible`,
-    /// asking `manager` (if there is one) where its caret is once that has
+    /// Follows `at`, where the active editor is if it's Lean's, while the
+    /// panel is `visible`, asking `manager` (if there is one) once that has
     /// settled. Nothing happens if neither has changed since the last
     /// follow.
-    pub(crate) fn follow(
+    fn follow(
         &mut self,
-        editor: Option<&Entity<EditorView>>,
+        at: Option<At>,
         visible: bool,
         manager: Option<Arc<Mutex<LspManager>>>,
         cx: &mut Context<Self>,
     ) {
-        let at = editor.and_then(|editor| {
-            let view = editor.read(cx);
-            if routed_language(view).as_deref() != Some(LEAN) {
-                return None;
-            }
-            let model = view.model();
-            let buffer = model.buffer();
-            Some(At {
-                buffer: buffer.id(),
-                version: buffer.version(),
-                offset: model.primary_selection().head(),
-            })
-        });
         let followed = Some((visible, at));
         if self.followed == followed {
             return;
@@ -163,6 +155,11 @@ impl LeanGoalsPanel {
         self.task = None;
         self.asked = None;
         self.waiting = false;
+        if !visible || at.is_none() {
+            self.watch = None;
+        } else if self.watch.is_none() {
+            self.watch = Some(self.watching(cx));
+        }
         cx.notify();
         if !visible {
             return;
@@ -175,26 +172,51 @@ impl LeanGoalsPanel {
             self.shown = Shown::NoServer;
             return;
         };
-        let ask = Ask {
-            at,
-            generation: self.generation,
-        };
+        let ask = self.generation;
         self.asked = Some(ask);
         self.waiting = true;
+        let workbench = self.workbench.clone();
         self.task = Some(cx.spawn(async move |panel, cx| {
             cx.background_executor().timer(SETTLE).await;
+            // Looking again replaces this ask if anything has changed.
+            let newest = |cx: &mut AsyncApp| {
+                workbench
+                    .update(cx, |workbench, cx| workbench.follow_lean_goals(cx))
+                    .ok()?;
+                let asked = panel.read_with(cx, |panel, _| panel.asked).ok()?;
+                (asked == Some(ask)).then_some(())
+            };
+            if newest(cx).is_none() {
+                return;
+            }
             let asked = lock(&manager).lean_goal(at.buffer, at.version, at.offset);
             let answer = asked.await;
-            panel
-                .update(cx, |panel, cx| panel.landed(ask, answer, cx))
-                .ok();
+            if newest(cx).is_some() {
+                panel
+                    .update(cx, |panel, cx| panel.landed(ask, answer, cx))
+                    .ok();
+            }
         }));
+    }
+
+    /// Has the workbench look again every [`WATCH`].
+    fn watching(&self, cx: &mut Context<Self>) -> Task<()> {
+        let workbench = self.workbench.clone();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor().timer(WATCH).await;
+                let looked = workbench.update(cx, |workbench, cx| workbench.follow_lean_goals(cx));
+                if looked.is_err() {
+                    return;
+                }
+            }
+        })
     }
 
     /// Shows `answer` if it answers the newest ask.
     fn landed(
         &mut self,
-        ask: Ask,
+        ask: u64,
         answer: Result<Option<LeanGoal>, LspError>,
         cx: &mut Context<Self>,
     ) {
@@ -338,7 +360,8 @@ impl Workbench {
     /// been.
     pub(crate) fn show_lean_goals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dock().read(cx).lean_goals().is_none() {
-            let panel = cx.new(LeanGoalsPanel::new);
+            let workbench = cx.weak_entity();
+            let panel = cx.new(|cx| LeanGoalsPanel::new(workbench, cx));
             self.dock()
                 .update(cx, |dock, cx| dock.set_lean_goals(panel.clone(), cx));
         }
@@ -347,17 +370,35 @@ impl Workbench {
 
     /// Tells the Lean Goals panel, if it has been made, which editor is
     /// active and whether it shows: called as the workbench renders, so a
-    /// caret move, an edit or the dock hiding it reaches it.
+    /// caret move, an edit or the dock hiding it reaches it, and by the
+    /// panel when no frame may have.
     pub(crate) fn follow_lean_goals(&mut self, cx: &mut Context<Self>) {
         let Some(panel) = self.dock().read(cx).lean_goals().cloned() else {
             return;
         };
-        let editor = self.active_editor(cx).cloned();
         let visible = self.tool_shown(crate::DockPanel::LeanGoals.id(), cx);
         let manager = self.lsp.manager();
-        panel.update(cx, |panel, cx| {
-            panel.follow(editor.as_ref(), visible, manager, cx)
+        let generation = self.lsp.generation();
+        let at = self.active_editor(cx).and_then(|editor| {
+            let view = editor.read(cx);
+            if routed_language(view).as_deref() != Some(LEAN) {
+                return None;
+            }
+            let model = view.model();
+            let buffer = model.buffer();
+            Some(At {
+                buffer: buffer.id(),
+                version: buffer.version(),
+                offset: model.primary_selection().head(),
+                manager: generation,
+                session: manager
+                    .as_ref()
+                    .map_or_else(LeanSession::default, |manager| {
+                        lock(manager).lean_session(buffer.id())
+                    }),
+            })
         });
+        panel.update(cx, |panel, cx| panel.follow(at, visible, manager, cx));
     }
 }
 

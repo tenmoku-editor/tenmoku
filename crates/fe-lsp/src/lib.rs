@@ -173,7 +173,7 @@ pub use launcher::{
     ExitInfo, LOGIN_SHELL_TIMEOUT, LaunchCancel, LocalLauncher, LoginPath, PullDiagnostics,
     ReadinessMode, ServerIo, ServerLauncher, ServerProcess, ServerSpec, UnversionedDiagnostics,
 };
-pub use lean_goal::{LeanGoal, TermGoal};
+pub use lean_goal::{LeanGoal, LeanSession, TermGoal};
 pub use linked_editing::LinkedEditing;
 pub use lsp_types::FileChangeType;
 pub use manager::{

@@ -8,10 +8,11 @@ use fe_gpui::EditorView;
 use fe_lsp::fake::{InitializeReply, Record, Reply, Script, Scripted, initialize_result};
 use fe_lsp::lean_goal::{PLAIN_GOAL, PLAIN_TERM_GOAL};
 use gpui::{Entity, Focusable as _, TestAppContext};
+use kiln_shell::DockView as _;
 use lsp_types::PositionEncodingKind;
 use serde_json::{Value, json};
 
-use super::{LeanGoalsPanel, SETTLE, Shown};
+use super::{LeanGoalsPanel, SETTLE, Shown, WATCH};
 use crate::{DockPanel, tests::lsp::Lsp};
 
 /// Two lines: the caret's line is the first's `n`, or the second's `rfl`.
@@ -101,6 +102,43 @@ fn caret(s: &mut Lsp, offset: usize) {
         cx.notify();
     });
     s.draw();
+}
+
+/// Turns the Lean server on or off, as a change to the user's settings does.
+fn enable_lean(s: &mut Lsp, enabled: bool) {
+    s.write_user_settings(&format!("[lsp.servers.lean]\nenabled = {enabled}\n"));
+    let mut settings = Settings::default();
+    settings.lsp.servers.insert(
+        "lean".to_owned(),
+        LspServerSettings {
+            enabled,
+            ..LspServerSettings::default()
+        },
+    );
+    let event = SettingsEvent {
+        settings: Arc::new(settings),
+        previous: Arc::new(Settings::default()),
+        diagnostics: Vec::new(),
+    };
+    let workbench = s.workbench.clone();
+    workbench.update(&mut s.cx, |w, cx| w.reload_settings(&event, cx));
+}
+
+/// Lets the panel look again and settle, until it shows `want`.
+fn watch_until(s: &mut Lsp, want: Shown) {
+    s.until(&format!("the panel to show {want:?} unprompted"), |s| {
+        s.cx.executor().advance_clock(WATCH);
+        s.cx.executor().advance_clock(SETTLE);
+        s.cx.run_until_parked();
+        shown(s) == want && !panel(s).read_with(&s.cx, |p, _| p.is_waiting())
+    });
+}
+
+/// How many `method` requests the fake has answered.
+fn replied(s: &Lsp, method: &str) -> usize {
+    (s.fake.records().iter())
+        .filter(|record| matches!(record, Record::Replied { method: m, .. } if m == method))
+        .count()
 }
 
 fn show(s: &mut Lsp) {
@@ -216,22 +254,7 @@ fn term_goal_none_and_no_server_states(cx: &mut TestAppContext) {
     assert_eq!(asked(&s, PLAIN_GOAL).len(), before);
 
     // Back on the Lean file, with its server turned off.
-    s.write_user_settings("[lsp.servers.lean]\nenabled = false\n");
-    let mut settings = Settings::default();
-    settings.lsp.servers.insert(
-        "lean".to_owned(),
-        LspServerSettings {
-            enabled: false,
-            ..LspServerSettings::default()
-        },
-    );
-    let event = SettingsEvent {
-        settings: Arc::new(settings),
-        previous: Arc::new(Settings::default()),
-        diagnostics: Vec::new(),
-    };
-    let workbench = s.workbench.clone();
-    workbench.update(&mut s.cx, |w, cx| w.reload_settings(&event, cx));
+    enable_lean(&mut s, false);
     s.open("T.lean");
     settle_until(&mut s, Shown::NoServer);
     assert_eq!(text(&s), "No Lean server is running for this file");
@@ -269,4 +292,94 @@ fn hidden_panel_asks_nothing(cx: &mut TestAppContext) {
     s.cx.executor().advance_clock(SETTLE * 2);
     s.draw();
     assert_eq!(asked(&s, PLAIN_GOAL).len(), 2);
+}
+
+/// Changes to the followed state that draw no frame.
+#[derive(Clone, Copy, Debug)]
+enum Unseen {
+    Caret,
+    Edit,
+    Hide,
+}
+
+/// Makes `change` without notifying anything, so no frame follows it.
+fn unseen(s: &mut Lsp, change: Unseen) {
+    match change {
+        Unseen::Caret => editor(s).update(&mut s.cx, |editor, _| {
+            editor.model_mut().set_cursor(3);
+        }),
+        Unseen::Edit => editor(s).update(&mut s.cx, |editor, _| {
+            editor.model_mut().insert(" ");
+        }),
+        Unseen::Hide => {
+            let dock = (s.workbench).read_with(&s.cx, |w, _| w.dock().clone());
+            dock.update(&mut s.cx, |dock, _| dock.dock_mut().set_visible(false));
+        }
+    }
+}
+
+#[gpui::test]
+fn a_change_before_the_next_frame_stops_the_ask_being_sent(cx: &mut TestAppContext) {
+    for change in [Unseen::Caret, Unseen::Edit, Unseen::Hide] {
+        let mut s = setup(cx);
+        reply(&s, PLAIN_GOAL, goals(&["⊢ True"]));
+        show(&mut s);
+        unseen(&mut s, change);
+        s.cx.executor().advance_clock(SETTLE);
+        s.cx.run_until_parked();
+        // The old ask sent nothing; a newer one, if any, is still settling.
+        assert_eq!(asked(&s, PLAIN_GOAL), Vec::<Value>::new(), "{change:?}");
+    }
+}
+
+#[gpui::test]
+fn a_reply_that_lands_before_the_next_frame_is_checked(cx: &mut TestAppContext) {
+    for change in [Unseen::Caret, Unseen::Edit, Unseen::Hide] {
+        let mut s = setup(cx);
+        s.fake.set_reply(
+            PLAIN_GOAL,
+            Scripted {
+                reply: goals(&["⊢ stale"]),
+                delay: Duration::from_secs(5),
+            },
+        );
+        show(&mut s);
+        s.cx.executor().advance_clock(SETTLE);
+        s.until("the ask", |s| asked(s, PLAIN_GOAL).len() == 1);
+        s.clock.wait_for_sleep(Duration::from_secs(5));
+
+        unseen(&mut s, change);
+        s.clock.advance(Duration::from_secs(5));
+        // Not `until`, which draws: only the reply may bring the change in.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while replied(&s, PLAIN_GOAL) == 0 {
+            assert!(std::time::Instant::now() < deadline, "no reply: {change:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..20 {
+            s.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(shown(&s), Shown::NotLean, "{change:?}");
+    }
+}
+
+#[gpui::test]
+fn follows_the_server_as_it_is_turned_off_on_and_restarted(cx: &mut TestAppContext) {
+    let mut s = setup(cx);
+    reply(&s, PLAIN_GOAL, goals(&["⊢ first"]));
+    show(&mut s);
+    settle_until(&mut s, Shown::Goals(vec!["⊢ first".to_owned()]));
+
+    // The caret stays still and the buffer stays shown throughout.
+    enable_lean(&mut s, false);
+    watch_until(&mut s, Shown::NoServer);
+
+    reply(&s, PLAIN_GOAL, goals(&["⊢ enabled"]));
+    enable_lean(&mut s, true);
+    watch_until(&mut s, Shown::Goals(vec!["⊢ enabled".to_owned()]));
+
+    reply(&s, PLAIN_GOAL, goals(&["⊢ restarted"]));
+    s.run("lsp.restart");
+    watch_until(&mut s, Shown::Goals(vec!["⊢ restarted".to_owned()]));
 }
