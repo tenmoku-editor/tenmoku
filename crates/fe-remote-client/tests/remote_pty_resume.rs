@@ -216,6 +216,41 @@ impl Pty {
             .expect("a notice within the limit")
     }
 
+    /// [`Pty::notice`], reading output while it waits. Notices come in
+    /// order with the output, so one behind more output than the socket
+    /// holds (8 KiB on macOS) only comes once that output is read.
+    fn notice_reading(&mut self) -> LinkNotice {
+        self.io
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let deadline = Instant::now() + WAIT_LIMIT;
+        let notice = loop {
+            if let Ok(notice) = self.notices.try_recv() {
+                break notice;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "a notice within the limit: {}",
+                self.shown()
+            );
+            let mut buf = [0; 4096];
+            match self.io.read(&mut buf) {
+                Ok(0) => panic!("the pty closed: {}", self.shown()),
+                Ok(n) => self.output.extend_from_slice(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => panic!("{e}: {}", self.shown()),
+            }
+        };
+        self.io.set_read_timeout(Some(WAIT_LIMIT)).unwrap();
+        notice
+    }
+
     /// The exit's code, once the exit socket closes.
     fn exit(&mut self) -> Option<i32> {
         let mut byte = [0; 1];
@@ -252,9 +287,9 @@ fn output_cut_inside_a_frame_reaches_the_terminal_once_and_in_order() {
         while pty.output.len() < 20_000 {
             pty.read_more();
         }
-        assert_eq!(pty.notice(), LinkNotice::Reconnecting);
+        assert_eq!(pty.notice_reading(), LinkNotice::Reconnecting);
         let _served = server.reconnect(&client, served);
-        assert_eq!(pty.notice(), LinkNotice::Resumed);
+        assert_eq!(pty.notice_reading(), LinkNotice::Resumed);
         pty.read_until("done\n");
         let expected = format!("start\n{}done\n", seq(60000));
         assert!(
