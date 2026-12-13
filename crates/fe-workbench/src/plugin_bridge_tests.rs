@@ -227,11 +227,16 @@ fn start(cx: &mut TestAppContext, text: &str, plugins: bool) -> Dir {
     dir
 }
 
-/// A workbench showing `file` with `text` if any, in a window of its own,
-/// active and drawn.
-fn window(cx: &mut TestAppContext, file: Option<(PathBuf, &str)>) -> WindowHandle<Workbench> {
+/// A workbench on `root`, trusted, showing `file` with `text` if any, in a
+/// window of its own, active and drawn: plugins reach only the buffers of a
+/// trusted root.
+fn window(
+    cx: &mut TestAppContext,
+    root: &Path,
+    file: Option<(PathBuf, &str)>,
+) -> WindowHandle<Workbench> {
     let launch = Launch {
-        root: None,
+        root: Some(root.to_owned()),
         file: file.map(|(path, text)| (path, Some(Buffer::new(text).into()))),
     };
     let window = cx.add_window(move |window, cx| {
@@ -242,6 +247,7 @@ fn window(cx: &mut TestAppContext, file: Option<(PathBuf, &str)>) -> WindowHandl
         .update(cx, |workbench, window, cx| {
             window.activate_window();
             window.focus(&workbench.focus_handle(cx), cx);
+            workbench.set_root_trust(true, cx);
         })
         .unwrap();
     draw(cx, window);
@@ -351,7 +357,7 @@ fn read(cx: &mut TestAppContext, args: &str) -> Result<(u64, String), Error> {
 fn buffer_ids_follow_open_buffers(cx: &mut TestAppContext) {
     let dir = start(cx, "alpha\n", false);
     let a = dir.path().join("a.txt");
-    let first = window(cx, Some((a.clone(), "alpha\n")));
+    let first = window(cx, dir.path(), Some((a.clone(), "alpha\n")));
     let shown = active_editor(cx, first);
     // A split in the window, and a model of the buffer in another window.
     first
@@ -364,7 +370,7 @@ fn buffer_ids_follow_open_buffers(cx: &mut TestAppContext) {
         .unwrap();
     draw(cx, first);
     assert_eq!(editors(cx, first).len(), 2);
-    let second = window(cx, None);
+    let second = window(cx, dir.path(), None);
     let split = shown.read_with(cx, |editor, _| editor.model().split());
     let pane = second
         .update(cx, |workbench, _, cx| {
@@ -404,7 +410,7 @@ fn buffer_ids_follow_open_buffers(cx: &mut TestAppContext) {
     assert_eq!(editors(cx, second).len(), 1);
     assert!(cx.update(|cx| snapshot(id, cx)).is_none());
     assert!(cx.update(|cx| snapshot(beta, cx)).is_some());
-    let again = window(cx, Some((a, "alpha\n")));
+    let again = window(cx, dir.path(), Some((a, "alpha\n")));
     let reopened = active_id(cx, again);
     assert!(reopened != id && reopened != beta, "{reopened}");
     assert_eq!(active_id(cx, second), beta);
@@ -413,7 +419,11 @@ fn buffer_ids_follow_open_buffers(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_granted_plugin_reads_edits_and_proposes(cx: &mut TestAppContext) {
     let dir = start(cx, "alpha beta\n", true);
-    let shown = window(cx, Some((dir.path().join("a.txt"), "alpha beta\n")));
+    let shown = window(
+        cx,
+        dir.path(),
+        Some((dir.path().join("a.txt"), "alpha beta\n")),
+    );
     let found = dir.install(EDITOR, EDITOR_GUEST, &["buffer.read", "buffer.write"]);
     load(cx, &[EDITOR], vec![found]);
     let editor = active_editor(cx, shown);
@@ -474,7 +484,7 @@ fn a_plugin_invokes_an_allowlisted_editor_command(cx: &mut TestAppContext) {
     const WRITER: &str = "acme.writer";
     const MOVER: &str = "acme.mover";
     let dir = start(cx, "alpha\n", true);
-    let shown = window(cx, Some((dir.path().join("a.txt"), "alpha\n")));
+    let shown = window(cx, dir.path(), Some((dir.path().join("a.txt"), "alpha\n")));
     let writer = dir.install(WRITER, INVOKER.as_bytes(), &["commands", "buffer.write"]);
     let mover = dir.install(MOVER, INVOKER.as_bytes(), &["commands"]);
     load(cx, &[WRITER, MOVER], vec![writer, mover]);
@@ -507,8 +517,52 @@ fn a_plugin_invokes_an_allowlisted_editor_command(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_plugin_command_runs_only_on_a_buffer_plugins_reach(cx: &mut TestAppContext) {
+    const WRITER: &str = "acme.writer";
+    let dir = start(cx, "alpha\n", true);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let loose = elsewhere.path().join("loose.txt");
+    fs::write(&loose, "loose\n").unwrap();
+    // A file outside the trusted root, shown in its window.
+    let shown = window(cx, dir.path(), Some((loose, "loose\n")));
+    let writer = dir.install(WRITER, INVOKER.as_bytes(), &["commands", "buffer.write"]);
+    load(cx, &[WRITER], vec![writer]);
+    let editor = active_editor(cx, shown);
+    let insert = |cx: &mut TestAppContext| call(cx, WRITER, "editor.insert", r#"{"text":"!"}"#);
+    let refused = insert(cx);
+    assert!(
+        matches!(&refused, Err(Error::Denied(why)) if why.contains("outside the workspace")),
+        "{refused:?}"
+    );
+    assert_eq!(text(cx, &editor), "loose\n");
+
+    // The root's own file runs it, until the root is untrusted.
+    shown
+        .update(cx, |workbench, window, cx| {
+            let pane = workbench.pane().clone();
+            pane.update(cx, |pane, cx| {
+                pane.open(dir.path().join("a.txt"), window, cx)
+            });
+        })
+        .unwrap();
+    draw(cx, shown);
+    let editor = active_editor(cx, shown);
+    insert(cx).unwrap();
+    assert_eq!(text(cx, &editor), "!alpha\n");
+    shown
+        .update(cx, |workbench, _, cx| workbench.set_root_trust(false, cx))
+        .unwrap();
+    draw(cx, shown);
+    let refused = insert(cx);
+    assert!(matches!(&refused, Err(Error::Denied(_))), "{refused:?}");
+    assert_eq!(text(cx, &editor), "!alpha\n");
+}
+
+#[gpui::test]
 fn a_buffer_a_diff_view_shows_keeps_its_id(cx: &mut TestAppContext) {
     let (_dir, workbench, cx) = opened(cx, &[("a.txt", "alpha\n")]);
+    // Plugins reach only the buffers of a trusted root.
+    crate::tests::trust(&workbench, cx);
     let tab = editor(&pane(&workbench, cx), cx);
     let id = TestAppContext::update(cx, |cx| buffer_id(&tab, cx)).unwrap();
     run("diff.compare_saved", cx);
@@ -612,7 +666,7 @@ fn a_program_run_leaves_the_call_its_time_on_the_buffers(cx: &mut TestAppContext
     use kiln_plugin::bindings::kiln::extension::process::Host as _;
 
     let dir = start(cx, "alpha\n", false);
-    let shown = window(cx, Some((dir.path().join("a.txt"), "alpha\n")));
+    let shown = window(cx, dir.path(), Some((dir.path().join("a.txt"), "alpha\n")));
     let id = active_id(cx, shown);
     let (bridge, jobs) = Bridge::new();
     let commands = kiln_plugin::commands::CommandHost::new(Vec::new(), bridge.dispatcher());

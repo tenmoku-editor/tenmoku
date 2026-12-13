@@ -23,12 +23,14 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc::SyncSender},
+    time::Duration,
 };
 
 use fe_buffer::BufferEvent;
 use fe_gpui::EditorView;
-use gpui::{App, Entity, EntityId, Focusable as _, Global, Subscription, WeakEntity};
+use gpui::{App, Entity, EntityId, Focusable as _, Global, Subscription, Task, WeakEntity};
 use kiln_plugin::{
     bindings::kiln::extension::{
         events::{BufferOpened, BufferSaved, Event, EventKinds, SelectionChanged},
@@ -40,7 +42,10 @@ use kiln_plugin::{
     runner::Diagnostic,
 };
 
-use crate::{Workbench, plugin_bridge, plugin_host::Work};
+use crate::{
+    RootChanged, TrustChanged, Workbench, plugin_bridge, plugin_host::Work,
+    project_panel::PanelEvent,
+};
 
 /// One plugin's end of the events. Clones share it.
 #[derive(Clone)]
@@ -197,6 +202,46 @@ struct PluginEvents {
 
 impl Global for PluginEvents {}
 
+/// What changes which buffers plugins reach, observed whether or not a
+/// plugin takes events, as plugins' decorations and diagnostics follow it
+/// too: each workbench window's root, its trust and the files in its root
+/// changing (a symlink retargeted), and each open editor's file.
+#[derive(Default)]
+struct Reach {
+    windows: HashMap<EntityId, FollowedWindow>,
+    editors: HashMap<EntityId, Followed>,
+    /// Checks every [`RECHECK`], from the first plugin loaded, for what
+    /// nothing above tells of: a link on the way to an editor's file
+    /// retargeted outside the root, or the root's own folders, or a change
+    /// the watcher dropped.
+    recheck: Option<Task<()>>,
+}
+
+/// How often what plugins reach is checked for a change nothing told of
+/// ([`Reach::recheck`]). Their reads, edits, commands and events check it at
+/// each call, so this bounds only how long a buffer that left keeps its
+/// open event watch, decorations and diagnostics.
+const RECHECK: Duration = Duration::from_secs(2);
+
+/// A workbench window, followed for its root, its trust, and its project
+/// panel's watcher batches: a symlink in the root retargeted changes where
+/// its editors' files lead.
+struct FollowedWindow {
+    /// The project panel followed.
+    panel: EntityId,
+    _subscriptions: [Subscription; 3],
+}
+
+impl Global for Reach {}
+
+/// An open editor, followed for its file.
+struct Followed {
+    _notified: Subscription,
+    /// Its file when last seen: saved under another, its buffer may come
+    /// into the workspace plugins reach, or leave it.
+    path: Option<PathBuf>,
+}
+
 /// An open buffer, followed.
 struct Watched {
     id: u64,
@@ -236,9 +281,12 @@ pub(crate) fn config_reloaded(cx: &mut App) {
     }
 }
 
-/// The open editors or the focus may have changed: buffers opened and
-/// closed since, and the focus if it moved, are sent.
+/// The open editors, the windows or the focus may have changed: buffers
+/// opened and closed since, and the focus if it moved, are sent, and the
+/// windows and editors opened since are followed for what plugins reach
+/// ([`Reach`]).
 pub(crate) fn sync(cx: &mut App) {
+    observe_reach(cx);
     if live(cx) {
         follow(cx);
     }
@@ -290,6 +338,16 @@ fn push(event: HostEvent, cx: &App) {
 /// is sent first, then each buffer opened as opened and each closed as
 /// closed, the focus if it moved and the focused editor's selection.
 fn follow(cx: &mut App) {
+    observe_reach(cx);
+    if cx.global::<Reach>().recheck.is_none() {
+        let task = cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(RECHECK).await;
+                cx.update(recheck);
+            }
+        });
+        cx.global_mut::<Reach>().recheck = Some(task);
+    }
     cx.default_global::<PluginEvents>();
     catch_up(cx);
     observe(cx);
@@ -299,11 +357,23 @@ fn follow(cx: &mut App) {
         let buffer = editor.read(cx).model().buffer().id();
         buffers.insert(buffer);
         if let Some(watched) = cx.global_mut::<PluginEvents>().buffers.get_mut(&buffer) {
-            // Its editor closed, another still shows it.
-            if watched.editor.upgrade().is_none() {
-                watched.editor = editor.downgrade();
+            if watched.id == *id {
+                // Its editor closed, another still shows it.
+                if watched.editor.upgrade().is_none() {
+                    watched.editor = editor.downgrade();
+                }
+                continue;
             }
-            continue;
+            // It left plugins' reach and came back since it was followed,
+            // under a new id: closed, then opened anew.
+            let events = cx.global_mut::<PluginEvents>();
+            let gone = events.buffers.remove(&buffer).map(|watched| watched.id);
+            if let Some(gone) = gone {
+                if events.selection.as_ref().is_some_and(|(of, _)| *of == gone) {
+                    events.selection = None;
+                }
+                push(HostEvent::BufferClosed(gone), cx);
+            }
         }
         let subscription = editor.update(cx, |view, _| view.model_mut().buffer_mut().subscribe());
         let watched = Watched {
@@ -343,6 +413,80 @@ fn follow(cx: &mut App) {
         }
     }
     selection(cx);
+}
+
+/// Follows each workbench window and open editor not yet followed for what
+/// plugins reach ([`Reach`]), and stops following those closed.
+fn observe_reach(cx: &mut App) {
+    let windows: Vec<_> = (cx.windows().into_iter())
+        .filter_map(|window| window.downcast::<Workbench>())
+        .filter_map(|window| window.entity(cx).ok())
+        .collect();
+    let editors: Vec<_> = (windows.iter())
+        .flat_map(|workbench| workbench.read(cx).file_editors(cx))
+        .collect();
+    let open: HashSet<EntityId> = (windows.iter().map(Entity::entity_id))
+        .chain(editors.iter().map(Entity::entity_id))
+        .collect();
+    let reach = cx.default_global::<Reach>();
+    reach.windows.retain(|window, _| open.contains(window));
+    reach.editors.retain(|editor, _| open.contains(editor));
+    for workbench in windows {
+        let panel = workbench.read(cx).panel().clone();
+        let followed = cx.global::<Reach>().windows.get(&workbench.entity_id());
+        if followed.is_some_and(|followed| followed.panel == panel.entity_id()) {
+            continue;
+        }
+        let trust = cx.subscribe(&workbench, |_, _: &TrustChanged, cx| reach_changed(cx));
+        let root = cx.subscribe(&workbench, |_, _: &RootChanged, cx| reach_changed(cx));
+        let files = cx.subscribe(&panel, |_, event: &PanelEvent, cx| {
+            if matches!(event, PanelEvent::FsChanged(_)) {
+                reach_changed(cx);
+            }
+        });
+        let window = FollowedWindow {
+            panel: panel.entity_id(),
+            _subscriptions: [trust, root, files],
+        };
+        (cx.global_mut::<Reach>().windows).insert(workbench.entity_id(), window);
+    }
+    for editor in editors {
+        if cx
+            .global::<Reach>()
+            .editors
+            .contains_key(&editor.entity_id())
+        {
+            continue;
+        }
+        let followed = Followed {
+            _notified: cx.observe(&editor, |editor, cx| moved(&editor, cx)),
+            path: editor.read(cx).model().path().map(ToOwned::to_owned),
+        };
+        (cx.global_mut::<Reach>().editors).insert(editor.entity_id(), followed);
+    }
+}
+
+/// `editor` notified: saved under another file, its buffer may have come
+/// into the workspace plugins reach, or left it.
+fn moved(editor: &Entity<EditorView>, cx: &mut App) {
+    let now = editor.read(cx).model().path();
+    let Some(followed) =
+        (cx.try_global::<Reach>()).and_then(|reach| reach.editors.get(&editor.entity_id()))
+    else {
+        return;
+    };
+    if followed.path.as_deref() == now {
+        return;
+    }
+    let now = now.map(ToOwned::to_owned);
+    if let Some(followed) = cx
+        .global_mut::<Reach>()
+        .editors
+        .get_mut(&editor.entity_id())
+    {
+        followed.path = now;
+    }
+    reach_changed(cx);
 }
 
 /// Observes each workbench window's open editors not yet observed, and
@@ -399,6 +543,23 @@ fn changed(editor: &Entity<EditorView>, cx: &mut App) {
     selection(cx);
 }
 
+/// While a plugin is loaded, resyncs what plugins reach if it changed with
+/// nothing telling of it ([`Reach::recheck`]).
+fn recheck(cx: &mut App) {
+    if live(cx) && plugin_bridge::reach_moved(cx) {
+        reach_changed(cx);
+    }
+}
+
+/// Which buffers plugins reach may have changed (a window's root or its
+/// trust, or a buffer's file): after the update under way, those that came
+/// into the workspace are sent as opened, those that left it as closed, and
+/// plugins' decorations and diagnostics follow.
+pub(crate) fn reach_changed(cx: &mut App) {
+    cx.defer(sync);
+    cx.defer(crate::plugin_paint::sync);
+}
+
 /// Sends what changed in followed buffer `buffer`, saved to `path` if it
 /// was, or else to its editor's path.
 fn drain(buffer: fe_buffer::BufferId, path: Option<String>, cx: &mut App) {
@@ -407,6 +568,12 @@ fn drain(buffer: fe_buffer::BufferId, path: Option<String>, cx: &mut App) {
     };
     let happened = watched.events.drain();
     if happened.is_empty() {
+        return;
+    }
+    // Its id gone, or another since (it left plugins' reach): what happened
+    // is told of by its close, and its opening anew, which are due.
+    if plugin_bridge::id(buffer, cx) != Some(watched.id) {
+        reach_changed(cx);
         return;
     }
     let editor = watched.editor.clone();
@@ -439,7 +606,10 @@ fn drain(buffer: fe_buffer::BufferId, path: Option<String>, cx: &mut App) {
                 let Some((id, version)) =
                     plugin_bridge::advance(buffer, version, snapshot.as_ref(), cx)
                 else {
-                    log::debug!("a save of buffer {buffer:?} names a version plugins never had");
+                    log::debug!(
+                        "a save of buffer {buffer:?} names a version plugins never had, \
+                         or one they no longer reach"
+                    );
                     continue;
                 };
                 let path = path.clone().or_else(|| {
@@ -482,7 +652,8 @@ fn selection(cx: &mut App) {
         ranges.push(range(&primary.range));
         (model.buffer().id(), version, ranges)
     };
-    if !cx.global::<PluginEvents>().buffers.contains_key(&buffer) {
+    let watched = cx.global::<PluginEvents>().buffers.get(&buffer);
+    if watched.is_none_or(|watched| plugin_bridge::id(buffer, cx) != Some(watched.id)) {
         return;
     }
     // Its changes not yet sent go first, each counted at its own version:

@@ -22,7 +22,8 @@
 //!   ([`unload`]) ends its load: its sets leave the store, and the editors'
 //!   diagnostics from that load are cleared. A buffer no editor shows any more
 //!   is closed in the store ([`sync`]): plugin diagnostics are for open
-//!   buffers only.
+//!   buffers only. An editor whose buffer plugins no longer reach
+//!   ([`plugin_bridge::open_editors`]) is cleared of them.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -175,7 +176,41 @@ pub(crate) fn sync(cx: &mut App) {
         .map(|(_, buffer)| *buffer)
         .collect();
     lock(&state.changed).extend(unseen);
+    let keys: Vec<u64> = state.keys.values().copied().collect();
+    unshow(&editors, &keys, cx);
     show_changed(cx);
+}
+
+/// Clears plugins' diagnostics, those of owner keys `keys`, from each open
+/// editor not in `listed`, the editors plugins reach: one whose buffer left
+/// the workspace (its root untrusted, its file saved elsewhere) keeps none
+/// it was shown while it was in it.
+fn unshow(listed: &HashMap<EntityId, u64>, keys: &[u64], cx: &mut App) {
+    if keys.is_empty() {
+        return;
+    }
+    let unlisted: Vec<Entity<EditorView>> = (cx.windows().into_iter())
+        .filter_map(|window| window.downcast::<crate::Workbench>())
+        .filter_map(|window| window.read(cx).ok())
+        .flat_map(|workbench| workbench.file_editors(cx))
+        .filter(|editor| !listed.contains_key(&editor.entity_id()))
+        .collect();
+    for editor in unlisted {
+        editor.update(cx, |view, cx| {
+            let model = view.model_mut();
+            let mut changed = false;
+            for key in keys {
+                let owner = DiagnosticOwner::Plugin(*key);
+                let set = model.diagnostic_set::<DiagnosticOwner, DiagnosticIdentity>();
+                if let Some(held) = set.and_then(|set| set.identity(owner)) {
+                    changed |= model.clear_diagnostics(owner, held);
+                }
+            }
+            if changed {
+                cx.notify();
+            }
+        });
+    }
 }
 
 /// The editors' diagnostics were all reset: each is shown the plugins' again,

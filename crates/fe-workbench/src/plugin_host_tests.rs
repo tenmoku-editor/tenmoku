@@ -169,8 +169,17 @@ fn start_with_call_deadline(cx: &mut TestAppContext, deadline: Duration) -> Plug
 
 /// A workbench with no folder, focused, in a window of its own, active.
 fn window(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext) {
+    window_on(cx, None)
+}
+
+/// A workbench on `root`, if any, trusted, focused, in a window of its own,
+/// active: plugins reach only the buffers of a trusted root.
+fn window_on<'a>(
+    cx: &'a mut TestAppContext,
+    root: Option<&Path>,
+) -> (Entity<Workbench>, &'a mut VisualTestContext) {
     let launch = Launch {
-        root: None,
+        root: root.map(Path::to_owned),
         file: None,
     };
     let (workbench, vcx) = cx.add_window_view(move |window, cx| {
@@ -180,6 +189,9 @@ fn window(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext
     vcx.update(|window, cx| {
         window.activate_window();
         window.focus(&workbench.focus_handle(cx), cx);
+        if root.is_some() {
+            workbench.update(cx, |workbench, cx| workbench.set_root_trust(true, cx));
+        }
     });
     draw(vcx);
     (workbench, vcx)
@@ -1588,7 +1600,8 @@ fn an_event_handler_edits_its_buffer_after_a_slow_process(cx: &mut TestAppContex
         .grant(NAPPER, (1, 0, 0), &grants(&capabilities), &[nap], false)
         .unwrap();
     let found = plugins.install(NAPPER, "1.0.0", NAPPER_WAT, &capabilities);
-    let (workbench, vcx) = window(cx);
+    // Its buffers, which plugins reach, are the trusted root's.
+    let (workbench, vcx) = window_on(cx, Some(plugins.dir.path()));
     vcx.update(|_, cx| set_plugins(cx, vec![found]));
     until(vcx, "the plugin to run", running(NAPPER));
 

@@ -275,14 +275,18 @@ fn start(cx: &mut TestAppContext) -> (Dir, Settings) {
     (dir, settings)
 }
 
-/// A workbench showing `file`, if any, in a window of its own, active and
-/// drawn.
-fn window(cx: &mut TestAppContext, file: Option<PathBuf>) -> WindowHandle<Workbench> {
+/// A workbench on the test's folder, trusted, showing `file`, if any, in a
+/// window of its own, active and drawn: plugins reach only the buffers of a
+/// trusted root.
+fn window(cx: &mut TestAppContext, dir: &Dir, file: Option<PathBuf>) -> WindowHandle<Workbench> {
     let file = file.map(|path| {
         let text = fs::read_to_string(&path).unwrap();
         (path, Some(Buffer::new(&text).into()))
     });
-    let launch = Launch { root: None, file };
+    let launch = Launch {
+        root: Some(dir.path().to_owned()),
+        file,
+    };
     let window = cx.add_window(move |window, cx| {
         let theme = EditorTheme::default_dark(cx);
         Workbench::new(launch, theme, EditorSettings::default(), window, cx)
@@ -291,6 +295,7 @@ fn window(cx: &mut TestAppContext, file: Option<PathBuf>) -> WindowHandle<Workbe
         .update(cx, |workbench, window, cx| {
             window.activate_window();
             window.focus(&workbench.focus_handle(cx), cx);
+            workbench.set_root_trust(true, cx);
         })
         .unwrap();
     draw(cx, window);
@@ -420,7 +425,7 @@ fn one(start: u64, end: u64) -> Vec<Range> {
 #[gpui::test]
 fn buffer_lifecycle_reaches_a_subscribed_plugin(cx: &mut TestAppContext) {
     let (dir, _settings) = start(cx);
-    let window = window(cx, None);
+    let window = window(cx, &dir, None);
     let inbox = load(cx, &dir, OPENED | CHANGED | SAVED | CLOSED);
     // Held, what's queued is what it subscribed to, each kept apart.
     inbox.hold(true);
@@ -503,7 +508,7 @@ fn buffer_lifecycle_reaches_a_subscribed_plugin(cx: &mut TestAppContext) {
 #[gpui::test]
 fn focus_selection_and_config_events_arrive(cx: &mut TestAppContext) {
     let (dir, settings) = start(cx);
-    let window = window(cx, Some(dir.file("a.txt")));
+    let window = window(cx, &dir, Some(dir.file("a.txt")));
     open(cx, window, dir.file("b.txt"));
     let b = active_editor(cx, window);
     let b_id = id_of(cx, &b);
@@ -554,7 +559,7 @@ fn a_plugin_that_falls_behind_never_slows_typing(cx: &mut TestAppContext) {
     let (dir, _settings) = start(cx);
     // A queue of one, so one event it hasn't taken fills it.
     cx.update(|cx| cx.global_mut::<PluginHost>().limits.event_queue = 1);
-    let window = window(cx, Some(dir.file("a.txt")));
+    let window = window(cx, &dir, Some(dir.file("a.txt")));
     let a = active_editor(cx, window);
     let a_id = id_of(cx, &a);
     let inbox = load(cx, &dir, OPENED | CHANGED);
@@ -618,7 +623,7 @@ fn a_plugin_that_falls_behind_never_slows_typing(cx: &mut TestAppContext) {
 fn a_save_names_the_version_it_wrote(cx: &mut TestAppContext) {
     let (dir, _settings) = start(cx);
     let a = dir.file("a.txt");
-    let window = window(cx, Some(a.clone()));
+    let window = window(cx, &dir, Some(a.clone()));
     let editor = active_editor(cx, window);
     focus(cx, window, &editor);
     let id = id_of(cx, &editor);
@@ -653,7 +658,7 @@ fn a_save_names_the_version_it_wrote(cx: &mut TestAppContext) {
 #[gpui::test]
 fn focus_leaving_every_buffer_is_sent(cx: &mut TestAppContext) {
     let (dir, _settings) = start(cx);
-    let window = window(cx, Some(dir.file("a.txt")));
+    let window = window(cx, &dir, Some(dir.file("a.txt")));
     let editor = active_editor(cx, window);
     focus(cx, window, &editor);
     let id = id_of(cx, &editor);
@@ -675,8 +680,8 @@ fn focus_leaving_every_buffer_is_sent(cx: &mut TestAppContext) {
 #[gpui::test]
 fn closing_a_window_closes_its_buffers(cx: &mut TestAppContext) {
     let (dir, _settings) = start(cx);
-    let first = window(cx, Some(dir.file("a.txt")));
-    let second = window(cx, Some(dir.file("b.txt")));
+    let first = window(cx, &dir, Some(dir.file("a.txt")));
+    let second = window(cx, &dir, Some(dir.file("b.txt")));
     let b = active_editor(cx, second);
     let b_id = id_of(cx, &b);
     let inbox = load(cx, &dir, OPENED | CLOSED);
@@ -699,7 +704,7 @@ fn closing_a_window_closes_its_buffers(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_focused_buffers_changes_go_before_its_selection(cx: &mut TestAppContext) {
     let (dir, _settings) = start(cx);
-    let window = window(cx, Some(dir.file("a.txt")));
+    let window = window(cx, &dir, Some(dir.file("a.txt")));
     let a = active_editor(cx, window);
     open(cx, window, dir.file("b.txt"));
     let b = active_editor(cx, window);
@@ -724,7 +729,7 @@ fn a_focused_buffers_changes_go_before_its_selection(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_save_finishing_over_256_changes_later_names_its_version(cx: &mut TestAppContext) {
     let (dir, _settings) = start(cx);
-    let window = window(cx, Some(dir.file("a.txt")));
+    let window = window(cx, &dir, Some(dir.file("a.txt")));
     let editor = active_editor(cx, window);
     let id = id_of(cx, &editor);
     let inbox = load(cx, &dir, SAVED);
@@ -763,7 +768,7 @@ fn a_save_finishing_over_256_changes_later_names_its_version(cx: &mut TestAppCon
 #[gpui::test]
 fn a_keymap_reload_sends_config_reloaded(cx: &mut TestAppContext) {
     let (dir, settings) = start(cx);
-    let _window = window(cx, Some(dir.file("a.txt")));
+    let _window = window(cx, &dir, Some(dir.file("a.txt")));
     let inbox = load(cx, &dir, CONFIG);
 
     // Only the keymap's text changes: the settings stay as they were.

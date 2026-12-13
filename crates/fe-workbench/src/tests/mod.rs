@@ -255,6 +255,7 @@ mod pane_maximize;
 mod pane_toolbar;
 mod pane_toolbar_no_path_item;
 mod pdf_notice;
+mod plugin_buffer_scope;
 mod plugin_edit_origin;
 mod plugin_log_budget;
 mod plugin_main_thread_wait;

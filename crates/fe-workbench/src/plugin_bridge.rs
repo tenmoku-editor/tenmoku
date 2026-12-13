@@ -8,7 +8,13 @@
 //!   given to another buffer in the session ([`buffer_id`]). A plugin reads,
 //!   edits and proposes by it; events and decorations name buffers by it
 //!   too. Its version, as plugins see it, goes up by one with each change
-//!   to its text seen since the last.
+//!   to its text seen since the last. Only a buffer of the workspace has
+//!   one, shown in a trusted local window: of a file inside a trusted local
+//!   window's root, where it leads, or untitled ([`open_editors`]), as a
+//!   plugin's `fs` grant reaches only those roots (a remote window's root
+//!   is a host's path, never one of them). Any other has no id, and none of its
+//!   events are sent; one that leaves the workspace (its root untrusted,
+//!   saved elsewhere) loses its id as a closed one does.
 //! - **Buffers.** The buffers live on the main thread, where their views
 //!   are, and a plugin calls on its own thread, so each call is handed off
 //!   to the main thread with a bounded wait: the plugin waits for it until
@@ -506,6 +512,7 @@ impl Served {
         let editor = (window.read(cx).ok())
             .and_then(|workbench| workbench.active_editor(cx).cloned())
             .ok_or_else(|| failed(&tr!("workbench-extensions-bridge-no-editor")))?;
+        self.may_reach(&invocation, window, &editor, cx)?;
         // A plugin's save is checked against the file it writes: none queued
         // before it, which would write wherever the buffer's path is by
         // then, and no save hook, so that the save takes its path now.
@@ -544,6 +551,41 @@ impl Served {
         }
     }
 
+    /// Refuses a plugin's editor command on `editor`, of the active window
+    /// `window`, unless plugins reach its buffer ([`reachable`]): a command
+    /// runs only where a plugin could read or edit the buffer by its id.
+    fn may_reach(
+        &self,
+        invocation: &Invocation,
+        window: WindowHandle<Workbench>,
+        editor: &Entity<EditorView>,
+        cx: &App,
+    ) -> Result<(), PluginDenied> {
+        let Actor::Host(plugin) = &invocation.actor else {
+            return Ok(());
+        };
+        let roots = trusted_roots(cx);
+        let view = editor.read(cx);
+        let reached =
+            (window.read(cx).ok()).is_some_and(|workbench| reachable(workbench, view, &roots, cx));
+        if reached {
+            return Ok(());
+        }
+        let Some(path) = view.model().path() else {
+            return Err(PluginDenied::MissingPath {
+                plugin: plugin.clone(),
+                command: invocation.command.clone(),
+                arg: "the buffer's file",
+            });
+        };
+        Err(PluginDenied::OutsideWorkspace {
+            plugin: plugin.clone(),
+            command: invocation.command.clone(),
+            arg: "the buffer's file",
+            path: path.display().to_string(),
+        })
+    }
+
     /// Refuses a plugin's [`SAVE`] of the buffer at `path` unless it's a
     /// file inside a workspace root: not an untitled buffer, which saving
     /// would ask the user where to put, nor a file the plugin's
@@ -562,9 +604,7 @@ impl Served {
         let roots: Vec<PathBuf> = (self.policy.workspace_roots().iter())
             .filter_map(|root| resolved(root))
             .collect();
-        let inside =
-            resolved(path).is_some_and(|path| roots.iter().any(|root| path.starts_with(root)));
-        if inside {
+        if inside(path, &roots) {
             return Ok(());
         }
         Err(PluginDenied::OutsideWorkspace {
@@ -630,6 +670,49 @@ fn resolved(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(resolved)
+}
+
+/// Whether `path` leads inside one of `roots`, each resolved already
+/// ([`resolved`]): never a path that can't be resolved.
+fn inside(path: &Path, roots: &[PathBuf]) -> bool {
+    resolved(path).is_some_and(|path| roots.iter().any(|root| path.starts_with(root)))
+}
+
+/// The roots plugins reach, resolved ([`resolved`]): the trusted local
+/// windows' ([`crate::plugin_host::open_roots`]), the workspace a plugin's
+/// `fs` grant reaches, whose files' buffers it reaches. A remote window's
+/// root is a host's path, never one of them.
+fn trusted_roots(cx: &App) -> Vec<PathBuf> {
+    (crate::plugin_host::open_roots(cx).into_iter())
+        .filter(|(_, trusted)| *trusted)
+        .filter_map(|(root, _)| resolved(&root))
+        .collect()
+}
+
+/// Whether plugins reach `editor`'s buffer through it, an editor of
+/// `workbench`'s, the roots they reach being `roots`: the window is a
+/// trusted local one (a remote window's files are a host's, which a path
+/// here doesn't name), and its file leads inside one of them, or it is
+/// untitled.
+fn reachable(workbench: &Workbench, editor: &EditorView, roots: &[PathBuf], cx: &App) -> bool {
+    workbench.root_trusted()
+        && !workbench.is_remote(cx)
+        && (editor.model().path()).is_none_or(|path| inside(path, roots))
+}
+
+/// Whether plugins reach buffer `buffer` now: an editor of it is one
+/// [`open_editors`] lists, its file checked where it leads now.
+fn reachable_buffer(buffer: BufferId, cx: &App) -> bool {
+    let roots = trusted_roots(cx);
+    (cx.windows().into_iter())
+        .filter_map(|window| window.downcast::<Workbench>())
+        .filter_map(|window| window.read(cx).ok())
+        .any(|workbench| {
+            (workbench.file_editors(cx).iter()).any(|editor| {
+                let view = editor.read(cx);
+                view.model().buffer().id() == buffer && reachable(workbench, view, &roots, cx)
+            })
+        })
 }
 
 /// Runs plugins' invocations on the main thread.
@@ -867,11 +950,15 @@ impl Tracked {
     }
 }
 
-/// Every window's open editors, the tabs' and the diff views' working
-/// sides ([`Workbench::file_editors`]), the active window's first, each
-/// with its buffer's id and its plugin version. A buffer no editor shows
-/// any more loses its id. Plugins' events of the changes not sent yet go
-/// first, so that each version they name is one counted here.
+/// The open editors plugins reach, of every trusted local window: the tabs' and
+/// the diff views' working sides ([`Workbench::file_editors`]), the active
+/// window's first, each with its buffer's id and its plugin version. Only
+/// those of a file inside a trusted local window's root, where it leads
+/// ([`resolved`]: symlinks and `..` followed), and the untitled ones: the
+/// workspace plugins' `fs` grants reach ([`reachable`]). A buffer no
+/// editor plugins reach shows any more loses its id, as a closed one does:
+/// shown again, it gets a new one. Plugins' events of the changes not sent
+/// yet go first, so that each version they name is one counted here.
 pub(crate) fn open_editors(cx: &mut App) -> Vec<(u64, u64, Entity<EditorView>)> {
     crate::plugin_events::catch_up(cx);
     let active = cx.active_window().map(|window| window.window_id());
@@ -879,9 +966,13 @@ pub(crate) fn open_editors(cx: &mut App) -> Vec<(u64, u64, Entity<EditorView>)> 
         .filter_map(|window| window.downcast::<Workbench>())
         .collect();
     windows.sort_by_key(|window| Some(window.window_id()) != active);
+    let roots = trusted_roots(cx);
     let editors: Vec<_> = (windows.iter())
         .filter_map(|window| window.read(cx).ok())
-        .flat_map(|workbench| workbench.file_editors(cx))
+        .flat_map(|workbench| {
+            (workbench.file_editors(cx).into_iter())
+                .filter(|editor| reachable(workbench, editor.read(cx), &roots, cx))
+        })
         .map(|editor| {
             let buffer = editor.read(cx).model().buffer();
             (buffer.id(), buffer.version(), editor)
@@ -889,8 +980,10 @@ pub(crate) fn open_editors(cx: &mut App) -> Vec<(u64, u64, Entity<EditorView>)> 
         .collect();
     let open: HashSet<BufferId> = editors.iter().map(|(buffer, ..)| *buffer).collect();
     let ids = cx.default_global::<BufferIds>();
+    let before = ids.open.len();
     ids.open.retain(|buffer, _| open.contains(buffer));
-    (editors.into_iter())
+    let dropped = ids.open.len() < before;
+    let listed = (editors.into_iter())
         .map(|(buffer, version, editor)| {
             let tracked = ids.open.entry(buffer).or_insert_with(|| {
                 ids.last += 1;
@@ -906,7 +999,40 @@ pub(crate) fn open_editors(cx: &mut App) -> Vec<(u64, u64, Entity<EditorView>)> 
             }
             (tracked.id, tracked.version, editor)
         })
-        .collect()
+        .collect();
+    // Plugins hear of each id gone, and what's painted for them follows,
+    // before a buffer back in their reach is known by its new one.
+    if dropped {
+        crate::plugin_events::reach_changed(cx);
+    }
+    listed
+}
+
+/// Whether the buffers plugins reach now differ from those with an id:
+/// one has left their reach or come into it since [`open_editors`] last
+/// listed them, a link on the way to its file retargeted, say.
+pub(crate) fn reach_moved(cx: &App) -> bool {
+    let roots = trusted_roots(cx);
+    let reached: HashSet<BufferId> = (cx.windows().into_iter())
+        .filter_map(|window| window.downcast::<Workbench>())
+        .filter_map(|window| window.read(cx).ok())
+        .flat_map(|workbench| {
+            (workbench.file_editors(cx).into_iter())
+                .filter(|editor| reachable(workbench, editor.read(cx), &roots, cx))
+                .map(|editor| editor.read(cx).model().buffer().id())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let given: HashSet<BufferId> = (cx.try_global::<BufferIds>())
+        .map(|ids| ids.open.keys().copied().collect())
+        .unwrap_or_default();
+    reached != given
+}
+
+/// The id plugins know buffer `buffer` by now, if it has one.
+pub(crate) fn id(buffer: BufferId, cx: &App) -> Option<u64> {
+    let ids = cx.try_global::<BufferIds>()?;
+    ids.open.get(&buffer).map(|tracked| tracked.id)
 }
 
 /// Buffer `buffer`'s id and its plugin version at `version`, if it has an
@@ -915,13 +1041,24 @@ pub(crate) fn open_editors(cx: &mut App) -> Vec<(u64, u64, Entity<EditorView>)> 
 /// it was given, such as a save's that finished after more typing: each
 /// batch of edits since is one plugin version, counted in `snapshot`, of the
 /// buffer at `version` or later. None if it was never given one,
-/// or the buffer no longer keeps its edits back that far.
+/// or the buffer no longer keeps its edits back that far. None too once
+/// plugins no longer reach it ([`reachable_buffer`]: its window untrusted,
+/// its file saved elsewhere or a symlink on its way retargeted), so that
+/// none of its events are sent: its id goes at the next
+/// [`open_editors`], which is due then.
 pub(crate) fn advance(
     buffer: BufferId,
     version: Version,
     snapshot: Option<&BufferSnapshot>,
     cx: &mut App,
 ) -> Option<(u64, u64)> {
+    if !cx.default_global::<BufferIds>().open.contains_key(&buffer) {
+        return None;
+    }
+    if !reachable_buffer(buffer, cx) {
+        crate::plugin_events::reach_changed(cx);
+        return None;
+    }
     let tracked = cx.default_global::<BufferIds>().open.get_mut(&buffer)?;
     if version > tracked.seen {
         tracked.bump(version);

@@ -518,3 +518,52 @@ fn an_editor_from_a_copied_model_drops_what_was_cleared_or_ended(cx: &mut TestAp
     let _state = t.publish(state, "lint", vec![error()]);
     t.until_shown("the next load's error everywhere", &errors, &error_rows);
 }
+
+/// Publishes a diagnostic on `src/main.rs` and waits for it to show.
+fn publish_one(t: &mut Setup) {
+    let state = t.slice();
+    let _state = t.publish(
+        state,
+        "lint",
+        vec![plugin_diagnostic(
+            Y,
+            Severity::Error,
+            "cannot find `y`",
+            None,
+        )],
+    );
+    t.until_shown(
+        "the plugin's diagnostic",
+        &[(Y, "cannot find `y`", Some(NAME))],
+        &[file_row(1), row("E", "cannot find `y`", NAME, "3:5")],
+    );
+}
+
+#[gpui::test]
+fn diagnostics_leave_the_editors_of_an_untrusted_root(cx: &mut TestAppContext) {
+    let mut t = setup(cx);
+    publish_one(&mut t);
+
+    // Plugins reach the buffer no more: what they published on it goes.
+    let workbench = t.s.workbench.clone();
+    (t.s.cx).update(|_, cx| workbench.update(cx, |w, cx| w.set_root_trust(false, cx)));
+    t.until_shown("no diagnostics", &[], &[]);
+}
+
+#[gpui::test]
+fn diagnostics_leave_an_editor_saved_outside_the_workspace(cx: &mut TestAppContext) {
+    let mut t = setup(cx);
+    publish_one(&mut t);
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = elsewhere.path().join("main.rs");
+    let editor = t.editors()[0].clone();
+    (t.s.cx).update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            view.save_as(outside.clone(), window, cx).detach()
+        });
+    });
+    t.s.draw();
+    assert_eq!(fs::read_to_string(&outside).unwrap(), MAIN);
+    t.until_shown("no diagnostics", &[], &[]);
+}

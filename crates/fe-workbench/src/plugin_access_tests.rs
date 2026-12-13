@@ -69,7 +69,7 @@ struct Setup<'a> {
 const A: &str = "alpha\nbeta\n";
 const B: &str = "one\ntwo\nthree\n";
 
-/// A window on a root with `a.txt` showing, active and drawn, and plugins'
+/// A window on a trusted root with `a.txt` showing, active and drawn, and plugins'
 /// invocations served against a [`Policy`] granting nothing yet.
 fn setup(cx: &mut TestAppContext) -> Setup<'_> {
     let root = tempfile::tempdir().unwrap();
@@ -92,6 +92,8 @@ fn setup(cx: &mut TestAppContext) -> Setup<'_> {
         window.activate_window();
         let editor = workbench.read(cx).active_editor(cx).unwrap().clone();
         window.focus(&editor.focus_handle(cx), cx);
+        // Plugins' editor commands run only on buffers of a trusted root.
+        workbench.update(cx, |workbench, cx| workbench.set_root_trust(true, cx));
     });
     draw(cx);
     let policy = Arc::new(Policy {

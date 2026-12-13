@@ -39,6 +39,8 @@ fn a_stalled_main_thread_leaves_the_call_its_time(cx: &mut TestAppContext) {
     // The plugin calls on a thread of its own.
     cx.executor().allow_parking();
     let (_dir, workbench, cx) = opened(cx, &[("a.txt", "alpha\n")]);
+    // Plugins reach only the buffers of a trusted root.
+    crate::tests::trust(&workbench, cx);
     let shown = editor(&pane(&workbench, cx), cx);
     let id = TestAppContext::update(cx, |cx| buffer_id(&shown, cx)).unwrap();
     let (bridge, jobs) = Bridge::new();
@@ -73,6 +75,8 @@ fn a_stalled_main_thread_leaves_the_call_its_time(cx: &mut TestAppContext) {
 fn a_stall_past_the_share_still_fails_the_read(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_dir, workbench, cx) = opened(cx, &[("a.txt", "alpha\n")]);
+    // Plugins reach only the buffers of a trusted root.
+    crate::tests::trust(&workbench, cx);
     let shown = editor(&pane(&workbench, cx), cx);
     let id = TestAppContext::update(cx, |cx| buffer_id(&shown, cx)).unwrap();
     let version = TestAppContext::update(cx, |cx| snapshot(id, cx))

@@ -136,14 +136,18 @@ fn start(cx: &mut TestAppContext, text: &str) -> Dir {
     dir
 }
 
-/// A workbench showing `file` if any, in a window of its own, active and
-/// drawn.
-fn window(cx: &mut TestAppContext, file: Option<PathBuf>) -> WindowHandle<Workbench> {
+/// A workbench on `root`, trusted, showing `file` if any, in a window of
+/// its own, active and drawn: plugins reach only the buffers of a trusted
+/// root.
+fn window(cx: &mut TestAppContext, root: &Path, file: Option<PathBuf>) -> WindowHandle<Workbench> {
     let file = file.map(|path| {
         let text = fs::read_to_string(&path).unwrap();
         (path, Some(Buffer::new(&text).into()))
     });
-    let launch = Launch { root: None, file };
+    let launch = Launch {
+        root: Some(root.to_owned()),
+        file,
+    };
     let window = cx.add_window(move |window, cx| {
         let theme = EditorTheme::default_dark(cx);
         Workbench::new(launch, theme, EditorSettings::default(), window, cx)
@@ -152,6 +156,7 @@ fn window(cx: &mut TestAppContext, file: Option<PathBuf>) -> WindowHandle<Workbe
         .update(cx, |workbench, window, cx| {
             window.activate_window();
             window.focus(&workbench.focus_handle(cx), cx);
+            workbench.set_root_trust(true, cx);
         })
         .unwrap();
     draw(cx, window);
@@ -246,13 +251,13 @@ fn pushed_decorations_reach_the_editor(cx: &mut TestAppContext) {
     const PAINTER: &str = "acme.painter";
     let dir = start(cx, "one two three\n");
     let a = dir.file("a.txt");
-    let first = window(cx, Some(a.clone()));
+    let first = window(cx, dir.0.path(), Some(a.clone()));
     let painter = dir.install(PAINTER, EMPTY, &["decorations"]);
     load(cx, &[PAINTER], vec![painter]);
     let shown = editors(cx, first)[0].clone();
     // Another window's editor of the buffer, and a split, which carries
     // the provider of the editor it was made from.
-    let second = window(cx, None);
+    let second = window(cx, dir.0.path(), None);
     let model = shown.read_with(cx, |editor, _| editor.model().split());
     second
         .update(cx, |workbench, _, cx| {
@@ -424,10 +429,152 @@ fn item(id: &str, text: &str, command: &str, alignment: Alignment) -> Item {
 }
 
 #[gpui::test]
+fn decorations_leave_an_editor_saved_outside_the_workspace(cx: &mut TestAppContext) {
+    const PAINTER: &str = "acme.painter";
+    let dir = start(cx, "one two three\n");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let window = window(cx, dir.0.path(), Some(dir.file("a.txt")));
+    let painter = dir.install(PAINTER, EMPTY, &["decorations"]);
+    load(cx, &[PAINTER], vec![painter]);
+    let shown = editors(cx, window)[0].clone();
+    let id = cx.update(|cx| buffer_id(&shown, cx)).unwrap();
+    let paint = cx.update(paint);
+    let buffers = cx.update(|cx| bridge_buffers(cx)).unwrap();
+    let decorations = paint.decorations(PAINTER, &grants(&["decorations"]), buffers);
+    let state = HostState {
+        decorations,
+        ..HostState::default()
+    };
+    let (_state, set) = on_thread(cx, &paint, state, move |state| {
+        state.set_decorations(id, 1, "lint".into(), vec![highlight(4..7)])
+    });
+    set.unwrap();
+    draw(cx, window);
+    assert_eq!(highlights(cx, &shown), [4..7]);
+
+    // Saved outside every trusted root, plugins reach it no more: what they
+    // painted on it goes.
+    let outside = elsewhere.path().join("a.txt");
+    window
+        .update(cx, |_, window, cx| {
+            shown.update(cx, |view, cx| {
+                view.save_as(outside.clone(), window, cx).detach()
+            });
+        })
+        .unwrap();
+    draw(cx, window);
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "one two three\n");
+    assert_eq!(highlights(cx, &shown), Vec::<Range<usize>>::new());
+    assert_eq!(cx.update(|cx| buffer_id(&shown, cx)), None);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn decorations_leave_an_editor_whose_symlink_is_retargeted_out(cx: &mut TestAppContext) {
+    const PAINTER: &str = "acme.painter";
+    let dir = start(cx, "one two three\n");
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(elsewhere.path().join("a.txt"), "one two three\n").unwrap();
+    let link = dir.file("link.txt");
+    std::os::unix::fs::symlink(dir.file("a.txt"), &link).unwrap();
+    let window = window(cx, dir.0.path(), Some(link.clone()));
+    // A plugin that subscribes to no events.
+    let painter = dir.install(PAINTER, EMPTY, &["decorations"]);
+    load(cx, &[PAINTER], vec![painter]);
+    let shown = editors(cx, window)[0].clone();
+    let id = cx.update(|cx| buffer_id(&shown, cx)).unwrap();
+    let paint = cx.update(paint);
+    let buffers = cx.update(|cx| bridge_buffers(cx)).unwrap();
+    let decorations = paint.decorations(PAINTER, &grants(&["decorations"]), buffers);
+    let state = HostState {
+        decorations,
+        ..HostState::default()
+    };
+    let (_state, set) = on_thread(cx, &paint, state, move |state| {
+        state.set_decorations(id, 1, "lint".into(), vec![highlight(4..7)])
+    });
+    set.unwrap();
+    draw(cx, window);
+    assert_eq!(highlights(cx, &shown), [4..7]);
+
+    // Retargeted out of the root, the buffer untouched: once the watcher
+    // says, what plugins painted on it goes.
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("a.txt"), &link).unwrap();
+    let changes = [fe_host::FsChange::Path(link)];
+    window
+        .update(cx, |workbench, _, cx| {
+            let panel = workbench.panel().clone();
+            panel.update(cx, |panel, cx| panel.apply_fs_changes(&changes, cx));
+        })
+        .unwrap();
+    draw(cx, window);
+    assert_eq!(highlights(cx, &shown), Vec::<Range<usize>>::new());
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn decorations_leave_an_editor_whose_outside_link_is_retargeted(cx: &mut TestAppContext) {
+    const PAINTER: &str = "acme.painter";
+    let dir = start(cx, "one two three\n");
+    // `link.txt` leads through `ext/b`, outside the root and its watcher,
+    // back to `a.txt`.
+    let ext = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(elsewhere.path().join("a.txt"), "one two three\n").unwrap();
+    let b = ext.path().join("b");
+    std::os::unix::fs::symlink(dir.file("a.txt"), &b).unwrap();
+    let link = dir.file("link.txt");
+    std::os::unix::fs::symlink(&b, &link).unwrap();
+    let window = window(cx, dir.0.path(), Some(link));
+    // A plugin that subscribes to no events.
+    let painter = dir.install(PAINTER, EMPTY, &["decorations"]);
+    load(cx, &[PAINTER], vec![painter]);
+    let shown = editors(cx, window)[0].clone();
+    let id = cx.update(|cx| buffer_id(&shown, cx)).unwrap();
+    let paint = cx.update(paint);
+    let buffers = cx.update(|cx| bridge_buffers(cx)).unwrap();
+    let decorations = paint.decorations(PAINTER, &grants(&["decorations"]), buffers);
+    let state = HostState {
+        decorations,
+        ..HostState::default()
+    };
+    let (_state, set) = on_thread(cx, &paint, state, move |state| {
+        state.set_decorations(id, 1, "lint".into(), vec![highlight(4..7)])
+    });
+    set.unwrap();
+    draw(cx, window);
+    assert_eq!(highlights(cx, &shown), [4..7]);
+    // Another file's tab in front: the link's editor, hidden, doesn't notify.
+    fs::write(dir.file("c.txt"), "c\n").unwrap();
+    window
+        .update(cx, |workbench, window, cx| {
+            let pane = workbench.pane().clone();
+            pane.update(cx, |pane, cx| pane.open(dir.file("c.txt"), window, cx));
+        })
+        .unwrap();
+    draw(cx, window);
+    assert_eq!(editors(cx, window).len(), 2);
+    assert_eq!(highlights(cx, &shown), [4..7]);
+    // What opening started on timers (a debounced highlight, say) is done,
+    // so that nothing but the check that runs every few seconds follows.
+    cx.executor().advance_clock(Duration::from_secs(5));
+    draw(cx, window);
+
+    // `ext/b` retargeted out of the root, nothing telling of it: within a
+    // few seconds, what plugins painted on the buffer goes.
+    fs::remove_file(&b).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("a.txt"), &b).unwrap();
+    cx.executor().advance_clock(Duration::from_secs(5));
+    draw(cx, window);
+    assert_eq!(highlights(cx, &shown), Vec::<Range<usize>>::new());
+}
+
+#[gpui::test]
 fn status_items_show_and_run_their_command(cx: &mut TestAppContext) {
     let dir = start(cx, "alpha\n");
-    let first = window(cx, Some(dir.file("a.txt")));
-    let second = window(cx, None);
+    let first = window(cx, dir.0.path(), Some(dir.file("a.txt")));
+    let second = window(cx, dir.0.path(), None);
     let tool = dir.install(TOOL, COMMANDS, &["commands", "status"]);
     let bare = dir.install(BARE, EMPTY, &["status"]);
     load(cx, &[TOOL, BARE], vec![tool, bare]);
