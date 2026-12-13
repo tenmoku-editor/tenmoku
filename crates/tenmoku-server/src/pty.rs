@@ -115,7 +115,7 @@ pub(crate) fn open(
     let (mux, channels, shim, owner) = (mux.clone(), channels.clone(), shim.clone(), owner.clone());
     let roots = roots.clone();
     let spawned = thread::Builder::new().name("pty".into()).spawn(move || {
-        shim.provide(&mux, &mut open);
+        shim.provide(&mut open);
         serve(&mux, &channels, &owner, &roots, incoming, &open)
     });
     if let Err(e) = spawned {

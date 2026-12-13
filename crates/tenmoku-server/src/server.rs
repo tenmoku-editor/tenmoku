@@ -155,6 +155,8 @@ struct Session {
     processes: Arc<Table>,
     /// Its resumable ptys, kept through the grace.
     ptys: Vec<Kept>,
+    /// The `tenmoku` command's socket, which link after link serves.
+    shim: Arc<Shim>,
     /// Its programs' resumable channels, kept through the grace until the
     /// client's resume no longer lists them.
     process_channels: Vec<process::Kept>,
@@ -318,6 +320,13 @@ impl Shared {
         // The client that has the session now has let these go.
         self.let_go(token, &unwanted);
         self.let_channels_go(token, &unwanted_channels);
+        // Shared with the threads that answer `Open`.
+        let mux = Arc::new(mux);
+        // Before the first pty resumes: its shell may run `tenmoku` at once.
+        let shim = self.shim(token);
+        if let Some(shim) = &shim {
+            shim.attach(conn, &mux);
+        }
         // Before any request, so no new stream takes a resumed one's
         // channel, and before the pty sees the client's first resize.
         for t in taken {
@@ -333,6 +342,10 @@ impl Shared {
             t.by.poke();
         }
         let hosts = (self.config.hosts)();
+        let Some(shim) = shim else {
+            log!("session {} ended before it was served", hex(token));
+            return Ok(token);
+        };
         let Some((table, watches)) = self.tables(token) else {
             // Its grace ran out between the handshake and here.
             log!("session {} ended before it was served", hex(token));
@@ -362,10 +375,7 @@ impl Shared {
             }
         }));
         let services = Services::new(hosts, watches, link_number, self.config.rooms.clone());
-        // Shared with the threads that answer `Open`.
-        let mux = Arc::new(mux);
         let channels = Arc::new(forward::Channels::new());
-        let shim = Arc::new(Shim::new(self.config.shim.clone()));
         while let Some(incoming) = mux.accept() {
             if incoming.header.chan == chan::CONTROL {
                 answer(&mux, &channels, &shim, &owner, &procs, &roots, incoming);
@@ -377,7 +387,7 @@ impl Shared {
                 services.serve(incoming);
             }
         }
-        shim.stop();
+        shim.detach(conn);
         drop(services);
         let lost = mux.wait_lost();
         log!("session {} lost its link: {lost}", hex(token));
@@ -475,6 +485,7 @@ impl Shared {
                 groups: Vec::new(),
                 processes: Table::new(),
                 ptys: Vec::new(),
+                shim: Arc::new(Shim::new(self.config.shim.clone())),
                 process_channels: Vec::new(),
                 watches: Arc::default(),
             });
@@ -630,6 +641,12 @@ impl Shared {
         session.groups.push(child);
         self.changed.notify_all();
         Ok(pid)
+    }
+
+    /// `session`'s programs, if it's live.
+    fn shim(&self, token: SessionToken) -> Option<Arc<Shim>> {
+        let st = self.lock();
+        (st.sessions.iter().find(|s| s.token == token)).map(|s| s.shim.clone())
     }
 
     /// `session`'s programs and watches, if it's live.
@@ -824,6 +841,7 @@ impl Shared {
                 signal_group(group, libc::SIGTERM);
             }
             // Nothing starts in it from here on.
+            session.shim.stop();
             session.processes.terminate();
             // Nobody will read its programs' output.
             for kept in &session.process_channels {

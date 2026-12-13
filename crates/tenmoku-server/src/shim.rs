@@ -5,11 +5,13 @@
 //! and the session asks its client with a request of its own on channel 0
 //! (D § 2.2).
 //!
-//! A link makes its socket as it opens its first pty, under a name of its
-//! own in [`ShimConfig::dir`], and takes it away as it ends: the ptys go
-//! with the link, and whatever outlives them (a tmux server, say) finds
-//! no socket rather than another session's. The folder and the socket are
-//! this user's alone.
+//! A session makes its socket as it opens its first pty, under a name of its
+//! own in [`ShimConfig::dir`], and takes it away as it ends. The ptys are
+//! kept through the reconnect grace and their environments are fixed at
+//! spawn, so the socket outlives a link: requests go to the session's
+//! current link, and fail at once while it has none. Whatever outlives the
+//! session (a tmux server, say) finds no socket rather than another
+//! session's. The folder and the socket are this user's alone.
 //!
 //! The script is first on the `PATH` a shell starts with. A login shell's
 //! profile may put folders before it (macOS's `path_helper` does), and then
@@ -41,7 +43,7 @@ use std::time::Duration;
 const COMMAND: &str = "tenmoku";
 /// The variable that names a terminal's socket to the command.
 pub const SOCKET_ENV: &str = "TENMOKU_REMOTE_SOCKET";
-/// A link's socket is named like this, at this length, in
+/// A session's socket is named like this, at this length, in
 /// [`ShimConfig::dir`].
 pub(crate) const SOCKET_NAME: &str = "012def";
 /// Where the command is, in [`ShimConfig::dir`]: longer than a socket's
@@ -114,11 +116,15 @@ fn random() -> io::Result<u32> {
     Ok(u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]))
 }
 
-/// One link's requests from its terminals.
+/// A session's requests from its terminals.
 pub(crate) struct Shim {
     config: Option<ShimConfig>,
     state: Mutex<State>,
+    /// The link that serves the session now, by the daemon's number for it.
+    link: Link,
 }
+
+type Link = Arc<Mutex<Option<(u64, Arc<Mux>)>>>;
 
 enum State {
     /// No pty has been opened, or none got a socket.
@@ -129,7 +135,7 @@ enum State {
         poll: Arc<Poller>,
         stopped: Arc<AtomicBool>,
     },
-    /// The link has ended.
+    /// The session has ended.
     Off,
 }
 
@@ -138,6 +144,21 @@ impl Shim {
         Shim {
             config,
             state: Mutex::new(State::Idle),
+            link: Link::default(),
+        }
+    }
+
+    /// Requests go to `mux`, link `conn`'s, from now on.
+    pub(crate) fn attach(&self, conn: u64, mux: &Arc<Mux>) {
+        *self.link.lock().unwrap_or_else(|e| e.into_inner()) = Some((conn, mux.clone()));
+    }
+
+    /// Link `conn` is lost, unless a newer one has taken over: requests
+    /// fail until the next link.
+    pub(crate) fn detach(&self, conn: u64) {
+        let mut link = self.link.lock().unwrap_or_else(|e| e.into_inner());
+        if link.as_ref().is_some_and(|(c, _)| *c == conn) {
+            *link = None;
         }
     }
 
@@ -147,11 +168,11 @@ impl Shim {
 
     /// Puts the command in the environment of the pty `open` asks for. One
     /// that can't be is logged, and the pty goes without.
-    pub(crate) fn provide(&self, mux: &Arc<Mux>, open: &mut PtyOpen) {
+    pub(crate) fn provide(&self, open: &mut PtyOpen) {
         let Some(config) = &self.config else {
             return;
         };
-        match self.environment(config, mux, &open.env) {
+        match self.environment(config, &open.env) {
             Ok(Some(env)) => {
                 (open.env).retain(|(name, _)| env.iter().all(|(set, _)| set != name));
                 open.env.extend(env);
@@ -161,11 +182,10 @@ impl Shim {
         }
     }
 
-    /// The variables to set over `env`; `None` once the link is over.
+    /// The variables to set over `env`; `None` once the session is over.
     fn environment(
         &self,
         config: &ShimConfig,
-        mux: &Arc<Mux>,
         env: &[(String, String)],
     ) -> io::Result<Option<[(String, String); 2]>> {
         let mut st = self.lock();
@@ -174,7 +194,7 @@ impl Shim {
         }
         let bin = config.command()?;
         if let State::Idle = *st {
-            *st = listen(config, mux)?;
+            *st = listen(config, &self.link)?;
         }
         let State::Listening { socket, .. } = &*st else {
             return Ok(None);
@@ -202,7 +222,7 @@ impl Shim {
         ]))
     }
 
-    /// The link is over: no more requests are taken.
+    /// The session is over: no more requests are taken.
     pub(crate) fn stop(&self) {
         let was = std::mem::replace(&mut *self.lock(), State::Off);
         if let State::Listening {
@@ -221,13 +241,19 @@ impl Shim {
     }
 }
 
-/// Binds the link's socket, and takes requests from it on a thread.
-fn listen(config: &ShimConfig, mux: &Arc<Mux>) -> io::Result<State> {
+impl Drop for Shim {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Binds the session's socket, and takes requests from it on a thread.
+fn listen(config: &ShimConfig, link: &Link) -> io::Result<State> {
     let socket = config.dir.join(format!("{:06x}", random()?));
     // Not over a file there: that's another link's.
     let listener = UnixListener::bind(&socket)?;
     let inode = paths::inode(&socket);
-    let made = serve(listener, mux).inspect_err(|_| {
+    let made = serve(listener, link).inspect_err(|_| {
         let _ = fs::remove_file(&socket);
     });
     let (poll, stopped) = made?;
@@ -239,7 +265,7 @@ fn listen(config: &ShimConfig, mux: &Arc<Mux>) -> io::Result<State> {
     })
 }
 
-fn serve(listener: UnixListener, mux: &Arc<Mux>) -> io::Result<(Arc<Poller>, Arc<AtomicBool>)> {
+fn serve(listener: UnixListener, link: &Link) -> io::Result<(Arc<Poller>, Arc<AtomicBool>)> {
     listener.set_nonblocking(true)?;
     let poll = Arc::new(Poller::new()?);
     let stopped = Arc::new(AtomicBool::new(false));
@@ -247,7 +273,7 @@ fn serve(listener: UnixListener, mux: &Arc<Mux>) -> io::Result<(Arc<Poller>, Arc
         listener,
         poll: poll.clone(),
         stopped: stopped.clone(),
-        mux: mux.clone(),
+        link: link.clone(),
         open: Arc::default(),
     };
     thread::Builder::new()
@@ -264,7 +290,7 @@ struct Accepting {
     listener: UnixListener,
     poll: Arc<Poller>,
     stopped: Arc<AtomicBool>,
-    mux: Arc<Mux>,
+    link: Link,
     /// The requests taken and not yet answered.
     open: Arc<Mutex<usize>>,
 }
@@ -302,11 +328,11 @@ impl Accepting {
 
     /// Serves `caller` on a thread of its own.
     fn take(&self, caller: UnixStream) {
-        let (mux, open) = (self.mux.clone(), self.open.clone());
+        let (link, open) = (self.link.clone(), self.open.clone());
         let spawned = thread::Builder::new()
             .name("shim-open".into())
             .spawn(move || {
-                let status = match relay(&mux, &open, &caller) {
+                let status = match relay(&link, &open, &caller) {
                     Ok(status) => status,
                     Err(e) => Status::Error(IoError::from(&e)),
                 };
@@ -318,7 +344,7 @@ impl Accepting {
     }
 }
 
-/// One of the link's [`OPEN_REQUESTS`].
+/// One of the session's [`OPEN_REQUESTS`].
 struct Slot(Arc<Mutex<usize>>);
 
 impl Slot {
@@ -360,7 +386,7 @@ fn answer(mut caller: &UnixStream, status: &Status) {
 
 /// Reads `caller`'s request, makes it of the client, and gives how it
 /// ended: one past [`OPEN_REQUESTS`] fails.
-fn relay(mux: &Mux, open_now: &Arc<Mutex<usize>>, caller: &UnixStream) -> io::Result<Status> {
+fn relay(link: &Link, open_now: &Arc<Mutex<usize>>, caller: &UnixStream) -> io::Result<Status> {
     caller.set_nonblocking(false)?;
     caller.set_read_timeout(Some(SEND_WAIT))?;
     let invalid = |why: &str| io::Error::new(ErrorKind::InvalidData, why.to_owned());
@@ -380,6 +406,11 @@ fn relay(mux: &Mux, open_now: &Arc<Mutex<usize>>, caller: &UnixStream) -> io::Re
     let Some(_slot) = Slot::take(open_now) else {
         return Ok(busy());
     };
+    // Taken last: a request waits on no link.
+    let mux = (link.lock().unwrap_or_else(|e| e.into_inner()))
+        .as_ref()
+        .map(|(_, mux)| mux.clone())
+        .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "the window is reconnecting"))?;
     let request = mux
         .request(chan::CONTROL, &op)
         .map_err(|e| io::Error::new(ErrorKind::NotConnected, e))?;
