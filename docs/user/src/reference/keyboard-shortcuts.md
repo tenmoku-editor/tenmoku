@@ -545,6 +545,12 @@ The default key bindings, by command, with the keys on each platform and the con
 |---|---|---|---|---|
 | `spell.suggest` | Spelling: Suggest Corrections… | <kbd>⌥⌘.</kbd> | <kbd>Ctrl+Alt+.</kbd> | `editor` |
 
+## `sql`
+
+| Command | Title | macOS | Linux and Windows | Context |
+|---|---|---|---|---|
+| `sql.run` | Database: Run Statement | <kbd>⌘↩</kbd> | <kbd>Ctrl+Enter</kbd> | `editor && sql` |
+
 ## `tasks`
 
 | Command | Title | macOS | Linux and Windows | Context |

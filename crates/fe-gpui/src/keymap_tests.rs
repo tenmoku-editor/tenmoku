@@ -433,8 +433,9 @@ fn default_keymap_matches_the_old_table(cx: &mut TestAppContext) {
     // workbench's too, though bound in `editor` (or the Changes panel); so
     // are the chat's, bound in the composer, Peek Definition, Peek
     // References and the peek's, bound in `editor` and its widget, the
-    // debugger's, bound in `editor` and the workbench's debug contexts, and
-    // a notebook's, bound in `editor && notebook`.
+    // debugger's, bound in `editor` and the workbench's debug contexts, a
+    // notebook's, bound in `editor && notebook`, and a SQL editor's, bound
+    // in `editor && sql`.
     let find = |binding: &&fe_keymap::Binding| {
         let command = binding.command.as_str();
         command.starts_with("find.")
@@ -451,6 +452,7 @@ fn default_keymap_matches_the_old_table(cx: &mut TestAppContext) {
             || command.starts_with("markdown.")
             || command.starts_with("spell.")
             || command.starts_with("notebook.")
+            || command.starts_with("sql.")
     };
     for binding in bindings
         .iter()

@@ -1641,6 +1641,49 @@ impl Workbench {
         self.copy_database_name(cx.cx);
     }
 
+    /// Database: Open Table
+    ///
+    /// Shows every row of the table or view selected in the Databases
+    /// panel, in a results grid below (`sql_run.rs`).
+    #[command(id = "database.open_table", context = "workbench && !remote")]
+    fn open_database_table_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.open_database_table(cx.window, cx.cx);
+    }
+
+    // Running SQL from a `.sql` editor (sql_run.rs).
+
+    /// Database: Run Statement
+    ///
+    /// Runs the statement at the caret, or the selection's statements,
+    /// against the file's connection, with the results in a grid below the
+    /// editor. Asks for a connection first if the file has none.
+    #[command(id = "sql.run", context = "editor && sql && !remote")]
+    fn run_sql_command(&mut self, cx: &mut Cx<Self>) {
+        self.in_editor(cx, Self::run_sql);
+    }
+
+    /// Database: Choose Connection for This File…
+    ///
+    /// Picks the saved connection the active `.sql` file's statements run
+    /// against, or adds a SQLite database for it.
+    #[command(id = "sql.choose_connection", context = "editor && sql && !remote")]
+    fn choose_sql_connection_command(&mut self, cx: &mut Cx<Self>) {
+        self.in_editor(cx, |this, window, cx| {
+            this.choose_sql_connection(false, window, cx)
+        });
+    }
+
+    /// Database: Cancel Query
+    ///
+    /// Stops the statement running in the active results view, or in the
+    /// active editor's.
+    #[command(id = "sql.cancel", context = "workbench && !remote")]
+    fn cancel_sql_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.cancel_sql(cx.cx);
+    }
+
     /// Toggle Incoming and Outgoing Calls
     #[command(id = "hierarchy.toggle_direction")]
     fn toggle_hierarchy_direction_command(&mut self, cx: &mut Cx<Self>) {

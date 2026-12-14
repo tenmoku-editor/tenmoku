@@ -430,6 +430,7 @@ fn vim_layer_of_the_default_keymap(_: &mut TestAppContext) {
                 || bindings[index].command.as_str().starts_with("peek.")
                 || bindings[index].command.as_str().starts_with("debug.")
                 || bindings[index].command.as_str().starts_with("notebook.")
+                || bindings[index].command.as_str().starts_with("sql.")
                 || matches!(
                     context.as_deref(),
                     Some(

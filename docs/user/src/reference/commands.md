@@ -111,6 +111,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 |---|---|---|---|
 | `database.add_sqlite` | Database: Add SQLite Database… | — | — |
 | `database.copy_name` | Database: Copy Name | — | — |
+| `database.open_table` | Database: Open Table | — | — |
 | `database.refresh` | Database: Refresh | — | — |
 | `database.remove` | Database: Remove Connection | — | — |
 | `database.rename` | Database: Rename Connection… | — | — |
@@ -795,6 +796,14 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `spell.previous` | Spelling: Previous Misspelling | — | — |
 | `spell.suggest` | Spelling: Suggest Corrections… | <kbd>⌥⌘.</kbd> | <kbd>Ctrl+Alt+.</kbd> |
 | `spell.toggle` | Spelling: Toggle Spell Check | — | — |
+
+## `sql`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `sql.cancel` | Database: Cancel Query | — | — |
+| `sql.choose_connection` | Database: Choose Connection for This File… | — | — |
+| `sql.run` | Database: Run Statement | <kbd>⌘↩</kbd> | <kbd>Ctrl+Enter</kbd> |
 
 ## `start_page`
 

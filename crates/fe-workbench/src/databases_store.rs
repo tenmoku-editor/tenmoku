@@ -18,12 +18,22 @@
 //! - **Schemas.** Each connection's [`Schema`], as last read: [`refresh`]
 //!   reads it again and [`schema`] gives it. A read that lands after a newer
 //!   one was asked for, or after the connection went, is dropped.
+//! - **Runs.** [`database`] gives a connection's database to run SQL on
+//!   (`sql_run.rs`), opening it first, off this thread, if it isn't: one a
+//!   connection, which every run shares, so statements share its
+//!   transaction. Schema reads have a database of their own, so a run
+//!   holding rows for the asking never holds them up.
+//! - **Files' connections.** The connection a `.sql` file runs against, by
+//!   the file's canonical path, in `<state dir>/databases/files.json`,
+//!   written whole ([`write_atomic`]) each time one is chosen. A file whose
+//!   connection was removed has none.
 //!
 //! [`refresh`]: DatabasesStore::refresh
 //! [`schema`]: DatabasesStore::schema
+//! [`database`]: DatabasesStore::database
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     hash::{BuildHasher as _, Hasher as _},
     io::Read as _,
     path::{Path, PathBuf},
@@ -79,7 +89,10 @@ pub(crate) enum SchemaState {
 
 /// A connection's open database and its schema.
 struct Opened {
+    /// What schema reads use.
     database: Option<Arc<Database>>,
+    /// What runs use ([`DatabasesStore::database`]).
+    runs: Option<Arc<Database>>,
     schema: SchemaState,
     /// The latest read's number: a read that lands with another is dropped.
     reading: u64,
@@ -90,6 +103,7 @@ impl Default for Opened {
     fn default() -> Self {
         Self {
             database: None,
+            runs: None,
             schema: SchemaState::Unread,
             reading: 0,
             _task: None,
@@ -102,19 +116,26 @@ pub(crate) struct DatabasesStore {
     /// `connections.json`, if there's a state directory.
     file: Option<PathBuf>,
     connections: Vec<Connection>,
-    /// By connection id, once its schema has been asked for.
+    /// By connection id, once its schema or database has been asked for.
     opened: HashMap<String, Opened>,
+    /// Each `.sql` file's connection id, by its canonical path.
+    files: BTreeMap<PathBuf, String>,
 }
 
 impl DatabasesStore {
     /// The store kept in `file`, read from it now; empty with no file, or
-    /// one that can't be read (logged).
+    /// one that can't be read (logged). The files' connections are read
+    /// from `files.json` beside it.
     pub(crate) fn read(file: Option<PathBuf>) -> Self {
-        let connections = file.as_deref().map(read_connections).unwrap_or_default();
+        let connections = file.as_deref().map(read_json).unwrap_or_default();
+        let files = (file.as_deref())
+            .map(|file| read_json(&files_file(file)))
+            .unwrap_or_default();
         Self {
             file,
             connections,
             opened: HashMap::new(),
+            files,
         }
     }
 
@@ -133,6 +154,57 @@ impl DatabasesStore {
         self.connections
             .iter()
             .find(|connection| connection.id == id)
+    }
+
+    /// The connection chosen for the `.sql` file at `path` (canonical), if
+    /// one was and it's still saved.
+    pub(crate) fn file_connection(&self, path: &Path) -> Option<&Connection> {
+        self.connection(self.files.get(path)?)
+    }
+
+    /// Chooses connection `id` for the `.sql` file at `path` (canonical),
+    /// and writes the choices down.
+    pub(crate) fn set_file_connection(&mut self, path: PathBuf, id: &str, cx: &mut Context<Self>) {
+        if self.files.get(&path).map(String::as_str) == Some(id) {
+            return;
+        }
+        self.files.insert(path, id.to_owned());
+        if let Some(file) = self.file.as_deref().map(files_file)
+            && let Err(error) = write_json(&file, &self.files)
+        {
+            log::warn!("databases: can't save {}: {error}", file.display());
+        }
+        cx.notify();
+    }
+
+    /// Connection `id`'s open database, to run statements on: opened now,
+    /// off this thread, if it isn't yet. `None` once the connection is gone.
+    pub(crate) fn database(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Result<Arc<Database>, DbError>>> {
+        let Some(connection) = self.connection(id).cloned() else {
+            return Task::ready(None);
+        };
+        let opened = self.opened.entry(id.to_owned()).or_default();
+        if let Some(database) = &opened.runs {
+            return Task::ready(Some(Ok(database.clone())));
+        }
+        let id = id.to_owned();
+        cx.spawn(async move |store, cx| {
+            let database = cx
+                .background_spawn(async move { open(&connection).map(Arc::new) })
+                .await;
+            store
+                .update(cx, |store, _| {
+                    let opened = store.opened.get_mut(&id)?;
+                    // Another run may have opened it meanwhile.
+                    Some(database.map(|database| opened.runs.get_or_insert(database).clone()))
+                })
+                .ok()
+                .flatten()
+        })
     }
 
     /// Adds a read-write connection to the SQLite file at `path`, named after
@@ -265,7 +337,7 @@ impl DatabasesStore {
     /// The list changed: written, then told.
     fn changed(&mut self, cx: &mut Context<Self>) {
         if let Some(file) = &self.file
-            && let Err(error) = write_connections(file, &self.connections)
+            && let Err(error) = write_json(file, &self.connections)
         {
             log::warn!("databases: can't save {}: {error}", file.display());
         }
@@ -285,26 +357,31 @@ fn open(connection: &Connection) -> Result<Database, DbError> {
     }
 }
 
-/// The connections in `file`; none, logged, if it can't be read. None
+/// What `file` holds; the default, logged, if it can't be read, and
 /// silently if it isn't there.
-fn read_connections(file: &Path) -> Vec<Connection> {
+fn read_json<T: Default + serde::de::DeserializeOwned>(file: &Path) -> T {
     let text = match std::fs::read(file) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return T::default(),
         Err(error) => {
             log::warn!("databases: can't read {}: {error}", file.display());
-            return Vec::new();
+            return T::default();
         }
     };
     serde_json::from_slice(&text).unwrap_or_else(|error| {
         log::warn!("databases: can't read {}: {error}", file.display());
-        Vec::new()
+        T::default()
     })
 }
 
-/// Writes `connections` to `file`, making its folder.
-fn write_connections(file: &Path, connections: &[Connection]) -> std::io::Result<()> {
-    let mut json = serde_json::to_vec_pretty(connections).map_err(std::io::Error::other)?;
+/// `files.json`, beside `connections.json` (`file`).
+fn files_file(file: &Path) -> PathBuf {
+    file.with_file_name(verbatim!("files.json"))
+}
+
+/// Writes `value` to `file` as JSON, making its folder.
+fn write_json<T: Serialize + ?Sized>(file: &Path, value: &T) -> std::io::Result<()> {
+    let mut json = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
     json.push(b'\n');
     write_atomic(
         file,
@@ -360,6 +437,13 @@ impl Global for StateDir {}
 #[cfg(test)]
 pub(crate) fn set_state_dir(cx: &mut App, dir: Option<PathBuf>) {
     cx.set_global(StateDir(dir));
+}
+
+/// Forgets the app's store, so the next ask reads it from its files again,
+/// as a newly started app would.
+#[cfg(test)]
+pub(crate) fn forget_store(cx: &mut App) {
+    cx.remove_global::<Store>();
 }
 
 /// The state directory set, or the user's. Under test, none unless set,

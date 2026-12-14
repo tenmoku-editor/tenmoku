@@ -46,6 +46,7 @@ command-csv-toggle_table_mode = CSV: Toggle Table Mode
 
 command-database-add_sqlite = Database: Add SQLite Database…
 command-database-copy_name = Database: Copy Name
+command-database-open_table = Database: Open Table
 command-database-refresh = Database: Refresh
 command-database-remove = Database: Remove Connection
 command-database-rename = Database: Rename Connection…
@@ -358,6 +359,10 @@ command-spell-next = Spelling: Next Misspelling
 command-spell-previous = Spelling: Previous Misspelling
 command-spell-suggest = Spelling: Suggest Corrections…
 command-spell-toggle = Spelling: Toggle Spell Check
+
+command-sql-cancel = Database: Cancel Query
+command-sql-choose_connection = Database: Choose Connection for This File…
+command-sql-run = Database: Run Statement
 
 command-start_page-open_recent_file = Open Recent File
 command-start_page-open_recent_folder = Open Recent Folder

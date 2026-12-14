@@ -3032,3 +3032,13 @@ context = "editor && notebook"
 keys = "ctrl-enter"
 command = "notebook.run_cell"
 context = "editor && notebook"
+
+# Running SQL in a `.sql` editor (fe-workbench's sql_run.rs): cmd-enter on
+# macOS, ctrl-enter elsewhere, runs the statement at the caret or the
+# selection's statements, in vim's normal and insert modes alike. Later than
+# the editor's own secondary-enter (Insert Line Below), which it takes over in
+# a SQL editor only. Cancel has no key: the results' button and the palette.
+[[bindings]]
+keys = "secondary-enter"
+command = "sql.run"
+context = "editor && sql"

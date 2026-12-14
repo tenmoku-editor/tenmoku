@@ -281,6 +281,8 @@ pub struct Workbench {
     pub(crate) hosts: HostSet,
     /// The editor whose file the project panel last revealed.
     revealed: Option<EntityId>,
+    /// SQL editors' flags and connections ([`crate::sql_run`]).
+    pub(crate) sql: crate::sql_run::SqlState,
     /// The launch file the host is reading, and the pane it opens in, until
     /// [`Workbench::file_read`] hands it over.
     launch_read: Option<(PathBuf, WeakEntity<Pane>)>,
@@ -941,6 +943,7 @@ impl Workbench {
             root: launch_root.clone(),
             hosts,
             revealed: None,
+            sql: Default::default(),
             launch_read: launch_read.map(|path| (path, pane.downgrade())),
             prompting: false,
             _consent_prompt: crate::lsp_consent_prompt::ConsentPrompt::new(window, cx),
@@ -1227,6 +1230,46 @@ impl Workbench {
         })
     }
 
+    /// Puts `item`, new, in the pane `direction` of `pane`, or in a pane
+    /// split off from `pane` that way if there's none, showing it there: the
+    /// pane it's in. A pane split off is active, as a moved tab's is; one
+    /// already there isn't made so.
+    pub(crate) fn place_beside(
+        &mut self,
+        pane: &Entity<Pane>,
+        direction: crate::Direction,
+        item: Box<dyn kiln_shell::ItemHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Pane> {
+        use kiln_shell::PaneView as _;
+        if let Some(side) = self.pane_group(cx).neighbour(pane, direction, cx) {
+            side.update(cx, |side, cx| {
+                side.insert_item(item, None, window, cx);
+                cx.notify();
+            });
+            return side;
+        }
+        // Into `pane` unshown, then split off with it, as a tab moved is.
+        let id = item.id();
+        pane.update(cx, |pane, cx| {
+            pane.pane_mut().push(item, cx);
+            pane.items_changed(cx);
+        });
+        let destination = crate::pane_group::Destination::Split {
+            pane: pane.clone(),
+            direction,
+        };
+        self.workspace().clone().update(cx, |workspace, cx| {
+            workspace.move_tab(pane, id, destination, window, cx)
+        });
+        // The pane split off, which holds it now: not found by `neighbour`,
+        // which goes by where panes were last drawn.
+        (self.panes(cx).into_iter())
+            .find(|pane| (pane.read(cx).tabs().iter()).any(|tab| tab.item().id() == id))
+            .unwrap_or_else(|| pane.clone())
+    }
+
     /// Puts the setup wizard's sheet over the window, on its first page, with
     /// focus in it. Showing already, it stays as it is.
     pub fn show_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1328,6 +1371,7 @@ impl Render for Workbench {
         window.set_window_title(&self.active.read(cx).title(cx));
         let followed = self.follow_active_editor(window, cx);
         self.follow_lean_goals(cx);
+        self.follow_sql(cx);
         self.land_problem(window, cx);
         // Once the frame says what's in view.
         if self.spelling.is_active() {

@@ -34,3 +34,68 @@ workbench-databases-new-name = Connection name
 workbench-databases-more = More Actions
 # A database command in a remote window.
 workbench-databases-remote = Databases aren't available in remote windows yet
+
+# Running SQL from a `.sql` editor (sql_run.rs, T2410): `workbench-sql-…`.
+# The status bar item of a SQL editor whose file has no connection chosen.
+workbench-sql-no-connection = No Connection
+# The connection picker's placeholder.
+workbench-sql-choose-placeholder = Choose a connection for this file
+# Database: Run Statement with the caret where no statement is.
+workbench-sql-no-statement = No statement at the cursor
+# Database: Open Table with something other than a table or view selected.
+workbench-sql-select-table = Select a table or view first
+
+# The results view (query_results_view.rs). Its tab's title; $name is the
+# file's or the table's name.
+workbench-sql-results-title = Results: { $name }
+# The header's state while a statement runs; $seconds is how long, as 1.2.
+workbench-sql-results-running = Running… { $seconds } s
+workbench-sql-results-cancel = Cancel
+workbench-sql-results-cancelled = Cancelled
+# A result set's rows: $rows is how many, with thousands grouped, $count the
+# same ungrouped, $time how long it took.
+workbench-sql-results-rows = { $count ->
+    [one] { $rows } row · { $time }
+   *[other] { $rows } rows · { $time }
+}
+# The rows loaded of a result set with more to fetch.
+workbench-sql-results-rows-more = { $rows } rows · more
+# A statement that returns no rows: how many it changed.
+workbench-sql-results-changed = { $count ->
+    [one] { $rows } row changed
+   *[other] { $rows } rows changed
+}
+# The statements of a run that return no rows, and the rows they changed.
+workbench-sql-results-summary = { $statements ->
+    [one] 1 statement
+   *[other] { $statements } statements
+} changed { $count ->
+    [one] { $rows } row
+   *[other] { $rows } rows
+}
+# The header's state when sorted while more rows remain: $state is the
+# state.
+workbench-sql-results-sorted-loaded = { $state } · sorted the loaded rows
+# The engine's message for statement $number of a run of several.
+workbench-sql-results-error-at = Statement { $number }: { $message }
+# A duration: milliseconds, or seconds as 1.2.
+workbench-sql-results-ms = { $ms } ms
+workbench-sql-results-seconds = { $seconds } s
+# A blob cell: its size.
+workbench-sql-results-blob-bytes = <blob { $size } B>
+workbench-sql-results-blob-kb = <blob { $size } KB>
+workbench-sql-results-blob-mb = <blob { $size } MB>
+# The badge while the connection is in a transaction.
+workbench-sql-results-in-transaction = In transaction
+# The result sets' segments, named to a screen reader, and each segment:
+# the statement's number, then its first and last words.
+workbench-sql-results-sets = Result sets
+workbench-sql-results-set = { $number }: { $first } … { $last }
+workbench-sql-results-set-short = { $number }: { $statement }
+# The note once a result set has loaded as many rows as it may.
+workbench-sql-results-capped = Showing the first { $rows } rows. Export to get them all.
+# The note under a result set an earlier statement of a run left with more
+# rows: only the run's last statement pages.
+workbench-sql-results-cut = Showing the first { $rows } rows. Run the statement alone to see the rest.
+# A run whose connection was removed before it started.
+workbench-sql-results-connection-gone = The connection was removed

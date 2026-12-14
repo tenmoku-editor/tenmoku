@@ -80,7 +80,10 @@ fn ssh(root: &Path) -> ProjectLocation {
 }
 
 /// The ids of the commands the palette lists, opened where focus is.
-fn palette_ids(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<String> {
+pub(super) fn palette_ids(
+    workbench: &Entity<Workbench>,
+    cx: &mut VisualTestContext,
+) -> Vec<String> {
     cx.simulate_keystrokes("cmd-shift-p");
     draw(cx);
     let picker: Entity<Picker<CommandPalette>> = workbench.read_with(cx, |workbench, cx| {

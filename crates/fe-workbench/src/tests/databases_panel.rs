@@ -28,7 +28,7 @@ const SHOP: &str = "
 
 /// Runs `sql` on the SQLite file at `path`, made empty first if it isn't
 /// there, through fe-db; panics on an error.
-fn sql(path: &Path, sql: &str) {
+pub(super) fn sql(path: &Path, sql: &str) {
     if !path.exists() {
         std::fs::write(path, b"").unwrap();
     }

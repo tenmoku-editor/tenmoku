@@ -733,6 +733,26 @@ const MOVED: &[(&str, &str, &str)] = &[
         "Database: Copy Name",
         "workbench && !remote",
     ),
+    (
+        "database.open_table",
+        "Database: Open Table",
+        "workbench && !remote",
+    ),
+    (
+        "sql.run",
+        "Database: Run Statement",
+        "editor && sql && !remote",
+    ),
+    (
+        "sql.choose_connection",
+        "Database: Choose Connection for This File…",
+        "editor && sql && !remote",
+    ),
+    (
+        "sql.cancel",
+        "Database: Cancel Query",
+        "workbench && !remote",
+    ),
 ];
 
 #[gpui::test]

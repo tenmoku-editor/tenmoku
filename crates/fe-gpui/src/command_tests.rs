@@ -206,6 +206,8 @@ fn table_is_the_only_binding_source(cx: &mut TestAppContext) {
             ),
             ("ctrl-enter".to_string(), "notebook.run_cell", false),
         ])
+        // A SQL editor's (fe-workbench's sql_run.rs).
+        .chain([("cmd-enter".to_string(), "sql.run", false)])
         .collect();
     assert_eq!(others, context_free);
     for binding in bindings {

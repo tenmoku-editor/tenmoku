@@ -278,6 +278,7 @@ mod project_os_commands;
 mod project_panel;
 #[cfg(target_os = "macos")]
 mod project_undo;
+mod query_results_view;
 pub(crate) mod quick_open;
 mod quick_open_races;
 mod rail_b3;
@@ -317,6 +318,7 @@ mod settings_caret;
 mod sidebar_b3;
 mod splits;
 mod splits_followups;
+mod sql_run;
 mod status_bar;
 mod status_bar_b3;
 mod status_bar_go_to_line;

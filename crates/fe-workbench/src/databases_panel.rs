@@ -16,7 +16,8 @@
 //! - **Empty**, it says so, with a button that adds a SQLite file.
 //! - **Commands** (`database.*`, in `workbench_commands.rs`) act on the
 //!   selected node's connection, or say to select one first. The header's ⋯
-//!   menu offers them.
+//!   menu offers them. Enter or a double click on a table or view opens its
+//!   rows ([`OPEN_TABLE`], `sql_run.rs`).
 //! - **Rename** opens a name field over the tree (kiln-ui's [`TextField`],
 //!   as the project tree's rename has): Enter renames, Escape or leaving
 //!   it doesn't.
@@ -65,6 +66,9 @@ const KEY_CONTEXT: &str = "databases_panel";
 
 /// The empty state's selector.
 pub(crate) const EMPTY_SELECTOR: &str = "databases-empty";
+
+/// Opens the selected table's rows ([`crate::sql_run`]).
+pub(crate) const OPEN_TABLE: &str = "database.open_table";
 
 /// Tables or views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -551,7 +555,14 @@ impl DatabasesPanel {
             }
             // A right click: the ⋯ menu, at the pointer.
             TreeEvent::ContextMenu(_, at) => self.open_menu(*at, None, window, cx),
-            // Enter on a node with children opens or closes it.
+            // Enter, or a double click, on a table or view opens its rows.
+            // Once the panel's update is over: the command reads it.
+            TreeEvent::Confirmed(Node::Table(_)) => {
+                window.defer(cx, |window, cx| {
+                    kiln_shell::dock::run_action(OPEN_TABLE, window, cx)
+                });
+            }
+            // Enter on another node with children opens or closes it.
             TreeEvent::Confirmed(node) => {
                 let expanded = self.tree.read(cx).is_expanded(node);
                 if self.tree.read(cx).model().is_parent(node) {
@@ -848,6 +859,9 @@ impl Render for DatabasesPanel {
     }
 }
 
+/// What runs once a connection is added: given its id.
+pub(crate) type Added = dyn FnOnce(&mut Workbench, &str, &mut Window, &mut Context<Workbench>);
+
 impl Workbench {
     /// In a remote window, which doesn't offer databases: shows "Databases
     /// aren't available in remote windows yet" and is true, the command not
@@ -886,6 +900,17 @@ impl Workbench {
     /// database, adds it read-write, named after its stem, and shows it
     /// expanded. A file that isn't one is refused, with a notice.
     pub(crate) fn add_sqlite_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_sqlite_database_then(None, window, cx);
+    }
+
+    /// [`Workbench::add_sqlite_database`], then `added` with the new
+    /// connection's id.
+    pub(crate) fn add_sqlite_database_then(
+        &mut self,
+        added: Option<Box<Added>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.refuse_remote_databases(cx) {
             return;
         }
@@ -927,6 +952,9 @@ impl Workbench {
                 let panel = workbench.databases_panel(window, cx);
                 workbench.run_dock_op(DockOp::ShowDatabases, window, cx);
                 panel.update(cx, |panel, cx| panel.reveal_connection(&id, cx));
+                if let Some(added) = added {
+                    added(workbench, &id, window, cx);
+                }
             }))
             .ok();
         })
@@ -936,7 +964,7 @@ impl Workbench {
     /// The node selected in the Databases panel, if it's been made; else
     /// "Select a connection first", and `None`. In a remote window, its
     /// notice, and `None`.
-    fn selected_database_node(&mut self, cx: &mut Context<Self>) -> Option<Node> {
+    pub(crate) fn selected_database_node(&mut self, cx: &mut Context<Self>) -> Option<Node> {
         if self.refuse_remote_databases(cx) {
             return None;
         }
