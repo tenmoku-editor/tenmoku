@@ -5,16 +5,20 @@
 //! siblings inside matched delimiters, is diffed region by region with a
 //! shortest-path search over pairs of syntax positions (`graph.rs`,
 //! `dijkstra.rs`), so an edited region has novel tokens only where it
-//! changed.
+//! changed. A diff is in bytes; `align.rs` turns it into the rows a diff
+//! view draws inside each line hunk.
 //!
 //! The approach follows difftastic's design (Wilfred Hughes). The search
 //! and its graph adapt difftastic's code; their file headers and
 //! THIRD_PARTY.md say from where.
 
+mod align;
 mod dijkstra;
 mod graph;
 mod syntax;
 mod unchanged;
+
+pub use align::{HunkRows, align};
 
 use std::{cell::Cell, ops::Range};
 
