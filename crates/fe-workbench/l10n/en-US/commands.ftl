@@ -368,6 +368,8 @@ command-spell-toggle = Spelling: Toggle Spell Check
 
 command-sql-cancel = Database: Cancel Query
 command-sql-choose_connection = Database: Choose Connection for This File…
+command-sql-clear_history = Database: Clear Query History
+command-sql-history = Database: Query History…
 command-sql-run = Database: Run Statement
 
 command-start_page-open_recent_file = Open Recent File

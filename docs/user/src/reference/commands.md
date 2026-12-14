@@ -814,6 +814,8 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 |---|---|---|---|
 | `sql.cancel` | Database: Cancel Query | — | — |
 | `sql.choose_connection` | Database: Choose Connection for This File… | — | — |
+| `sql.clear_history` | Database: Clear Query History | — | — |
+| `sql.history` | Database: Query History… | — | — |
 | `sql.run` | Database: Run Statement | <kbd>⌘↩</kbd> | <kbd>Ctrl+Enter</kbd> |
 
 ## `start_page`

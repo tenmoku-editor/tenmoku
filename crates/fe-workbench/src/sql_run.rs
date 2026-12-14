@@ -15,7 +15,8 @@
 //!   ([`fe_db::statement_at`]), or the statements the primary selection
 //!   covers ([`fe_db::statements_in`]), in the view below the editor, split
 //!   off if there's none, focus staying in the editor. No statement there
-//!   says so.
+//!   says so. Query History's alt-enter runs its statement the same way
+//!   ([`crate::sql_history`], which lists what ran).
 //! - **Read-only and production.** Before a run, its statements are
 //!   classified ([`fe_db::effect`], an unrecognized one counting as a
 //!   write). On a read-only connection, one that writes refuses the whole
@@ -87,6 +88,16 @@ const RUN: usize = 1;
 
 /// How often a toggle looks whether the running query is over.
 const WAIT: Duration = Duration::from_millis(100);
+
+/// What choosing a connection runs.
+#[derive(Clone, Debug)]
+pub(crate) enum Then {
+    Nothing,
+    /// The statement at the caret, or the selection's.
+    AtCaret,
+    /// These statements.
+    Statement(String),
+}
 
 /// A window's SQL state.
 #[derive(Default)]
@@ -247,13 +258,13 @@ impl Workbench {
         let editors = self.open_editors(cx);
         (self.sql.flagged).retain(|id, _| editors.iter().any(|e| e.entity_id() == *id));
         for editor in editors {
-            let sql = !remote && is_sql(editor.read(cx));
+            let sql = !remote && self.is_sql_editor(&editor, cx);
             if self.sql.flagged.insert(editor.entity_id(), sql) != Some(sql) {
                 editor.update(cx, |editor, cx| editor.set_key_context_flag(FLAG, sql, cx));
             }
         }
         let status = match self.active_editor(cx).cloned() {
-            Some(editor) if !remote && is_sql(editor.read(cx)) => {
+            Some(editor) if !remote && self.is_sql_editor(&editor, cx) => {
                 Some(match self.sql_connection(&editor, cx) {
                     Some(connection) => {
                         (SharedString::from(connection.name), connection.production)
@@ -291,6 +302,15 @@ impl Workbench {
             });
     }
 
+    /// Whether `editor` is a SQL editor ([`is_sql`]), or an untitled one
+    /// bound to a connection, as Query History opens where no SQL grammar
+    /// is installed.
+    pub(crate) fn is_sql_editor(&self, editor: &Entity<EditorView>, cx: &App) -> bool {
+        let view = editor.read(cx);
+        is_sql(view)
+            || view.model().path().is_none() && self.sql.untitled.contains_key(&editor.entity_id())
+    }
+
     /// `path` canonical, as connections are kept by.
     fn canonical_sql_path(&mut self, path: &std::path::Path) -> PathBuf {
         if let Some(canonical) = self.sql.canonical.get(path) {
@@ -323,7 +343,7 @@ impl Workbench {
     }
 
     /// Chooses connection `id` for `editor`'s file, or for it if untitled.
-    fn set_sql_connection(
+    pub(crate) fn set_sql_connection(
         &mut self,
         editor: &Entity<EditorView>,
         id: &str,
@@ -350,14 +370,14 @@ impl Workbench {
             return None;
         }
         let editor = self.active_editor(cx).cloned()?;
-        is_sql(editor.read(cx)).then_some(editor)
+        self.is_sql_editor(&editor, cx).then_some(editor)
     }
 
     /// `sql.choose_connection`: the connection picker for the active SQL
-    /// editor, which runs its statement once one is chosen if `then_run`.
+    /// editor, which runs `then` once one is chosen.
     pub(crate) fn choose_sql_connection(
         &mut self,
-        then_run: bool,
+        then: Then,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -372,7 +392,7 @@ impl Workbench {
             connections: store.read(cx).connections().to_vec(),
             current,
             matches: Vec::new(),
-            then_run,
+            then,
         };
         self.dismiss_palette(window, cx);
         let picker = cx.new(|cx| {
@@ -413,10 +433,10 @@ impl Workbench {
             self.toasts.update(cx, |layer, cx| layer.push(notice, cx));
             return;
         }
-        let Some(connection) = self.sql_connection(&editor, cx) else {
-            self.choose_sql_connection(true, window, cx);
+        if self.sql_connection(&editor, cx).is_none() {
+            self.choose_sql_connection(Then::AtCaret, window, cx);
             return;
-        };
+        }
         // Each statement as it's run, one to a line, each ending its own.
         let sql = (statements.iter())
             .map(|statement| {
@@ -428,9 +448,25 @@ impl Workbench {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        self.run_statements(&editor, sql, window, cx);
+    }
+
+    /// Runs `sql` for `editor`, as its connection's flags allow; with none
+    /// chosen, chooses first.
+    pub(crate) fn run_statements(
+        &mut self,
+        editor: &Entity<EditorView>,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(connection) = self.sql_connection(editor, cx) else {
+            self.choose_sql_connection(Then::Statement(sql), window, cx);
+            return;
+        };
         match verdict(&connection, &sql) {
-            Verdict::Ask(lines) => self.confirm_run(&editor, connection, sql, &lines, window, cx),
-            verdict => self.run_for_editor(&editor, connection, sql, verdict, window, cx),
+            Verdict::Ask(lines) => self.confirm_run(editor, connection, sql, &lines, window, cx),
+            verdict => self.run_for_editor(editor, connection, sql, verdict, window, cx),
         }
     }
 
@@ -653,8 +689,8 @@ pub(crate) struct ConnectionPicker {
     current: Option<String>,
     /// Indices into `connections`, `connections.len()` being Add.
     matches: Vec<usize>,
-    /// Runs the editor's statement once one is chosen.
-    then_run: bool,
+    /// What runs once one is chosen.
+    then: Then,
 }
 
 impl ConnectionPicker {
@@ -740,7 +776,7 @@ impl PickerDelegate for ConnectionPicker {
         else {
             return true;
         };
-        let then_run = self.then_run;
+        let after = self.then.clone();
         let chosen = self.connections.get(self.matches[ix]).map(|c| c.id.clone());
         window.defer(cx, move |window, cx| {
             workbench.update(cx, |workbench, cx| {
@@ -749,9 +785,16 @@ impl PickerDelegate for ConnectionPicker {
                                  window: &mut Window,
                                  cx: &mut Context<Workbench>| {
                     workbench.set_sql_connection(&editor, id, cx);
-                    if then_run {
-                        window.focus(&editor.focus_handle(cx), cx);
-                        workbench.run_sql(window, cx);
+                    match after {
+                        Then::Nothing => {}
+                        Then::AtCaret => {
+                            window.focus(&editor.focus_handle(cx), cx);
+                            workbench.run_sql(window, cx);
+                        }
+                        Then::Statement(sql) => {
+                            window.focus(&editor.focus_handle(cx), cx);
+                            workbench.run_statements(&editor, sql, window, cx);
+                        }
                     }
                 };
                 match chosen.as_deref() {

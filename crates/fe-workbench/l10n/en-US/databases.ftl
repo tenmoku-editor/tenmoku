@@ -137,3 +137,19 @@ workbench-sql-production-alter-drop = { $kind } … DROP: { $statement }
 workbench-sql-production-destructive = { $kind }: { $statement }
 # Statements it doesn't list: $count of them.
 workbench-sql-production-more = and { $count } more
+
+# Query History (sql_history.rs, T2413). The picker's placeholder, and its
+# status line with nothing run yet, or nothing matching.
+workbench-sql-history-placeholder = Search query history
+workbench-sql-history-empty = No queries yet
+workbench-sql-history-no-match = No matching queries
+# A row's outcome: how many rows, more remaining, or that it failed.
+workbench-sql-history-rows = { $count ->
+    [one] { $rows } row
+   *[other] { $rows } rows
+}
+workbench-sql-history-rows-more = { $rows }+ rows
+workbench-sql-history-failed = failed
+# Clear Query History's prompt, and its button.
+workbench-sql-history-clear-title = Clear the query history?
+workbench-sql-history-clear = Clear

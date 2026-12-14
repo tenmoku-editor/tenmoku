@@ -319,6 +319,7 @@ mod settings_caret;
 mod sidebar_b3;
 mod splits;
 mod splits_followups;
+mod sql_history;
 mod sql_run;
 mod sql_safety;
 mod status_bar;

@@ -173,6 +173,7 @@ pub mod spell;
 mod spell_commands;
 pub mod spell_ranges;
 mod spell_squiggles;
+mod sql_history;
 mod sql_run;
 mod start_page;
 mod start_page_model;

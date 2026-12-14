@@ -17,6 +17,9 @@
 //!   are summed in one line ("2 statements changed 5 rows"). Only the
 //!   run's last statement keeps its cursor: an earlier one with more rows
 //!   than its first page is cut there, so the statements after it run.
+//! - **History.** A run's events come by way of the query history
+//!   ([`sql_history::follow`]), which records each statement however long
+//!   this view lasts.
 //! - **The grid** is a [`DataTable`] of the shown set's loaded rows, each
 //!   numbered: NULL muted, numbers right-aligned, text cut at [`TEXT_CAP`]
 //!   bytes, a blob as `<blob 1.2 KB>`. Scrolling near its end fetches
@@ -89,6 +92,7 @@ use crate::{
     Workbench,
     databases_store::{self, Connection, Engine},
     path_commands::RevealSeam,
+    sql_history,
     sql_run::{self, Verdict},
 };
 
@@ -851,7 +855,7 @@ impl QueryResultsView {
             Verdict::Run | Verdict::Confirmed | Verdict::Ask(_) => {}
         }
         let run = database.run(self.sql.clone(), Dialect::Sqlite);
-        let events = run.events.clone();
+        let events = sql_history::follow(run.events.clone(), self.sql.clone(), &connection, cx);
         // Followed by the store too, as this view may be rerun or closed
         // before it hears what the run did.
         if (0..self.statements.len()).any(|index| self.changes_schema(index))

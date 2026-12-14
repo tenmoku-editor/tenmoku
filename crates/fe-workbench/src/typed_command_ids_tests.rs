@@ -764,6 +764,16 @@ const MOVED: &[(&str, &str, &str)] = &[
         "workbench && !remote",
     ),
     (
+        "sql.history",
+        "Database: Query History…",
+        "workbench && !remote",
+    ),
+    (
+        "sql.clear_history",
+        "Database: Clear Query History",
+        "workbench && !remote",
+    ),
+    (
         "results.copy_rows_tsv",
         "Results: Copy Loaded Rows as TSV",
         "workbench && !remote",

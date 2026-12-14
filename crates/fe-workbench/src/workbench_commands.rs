@@ -1693,7 +1693,7 @@ impl Workbench {
     #[command(id = "sql.choose_connection", context = "editor && sql && !remote")]
     fn choose_sql_connection_command(&mut self, cx: &mut Cx<Self>) {
         self.in_editor(cx, |this, window, cx| {
-            this.choose_sql_connection(false, window, cx)
+            this.choose_sql_connection(crate::sql_run::Then::Nothing, window, cx)
         });
     }
 
@@ -1705,6 +1705,27 @@ impl Workbench {
     fn cancel_sql_command(&mut self, cx: &mut Cx<Self>) {
         self.ran(cx);
         self.cancel_sql(cx.cx);
+    }
+
+    // Query History (sql_history.rs).
+
+    /// Database: Query History…
+    ///
+    /// Lists the statements run, newest first. Enter puts the selected one
+    /// at the caret of the SQL editor; Alt-Enter runs it too.
+    #[command(id = "sql.history", context = "workbench && !remote")]
+    fn query_history_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.show_query_history(cx.window, cx.cx);
+    }
+
+    /// Database: Clear Query History
+    ///
+    /// Asks, then forgets every statement run.
+    #[command(id = "sql.clear_history", context = "workbench && !remote")]
+    fn clear_query_history_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.clear_query_history(cx.window, cx.cx);
     }
 
     // A results view's (query_results_view.rs).

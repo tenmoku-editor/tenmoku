@@ -382,6 +382,8 @@ const LISTED_ANYWHERE: &[&str] = &[
     "search.show_replace",
     "spell.toggle",
     "sql.cancel",
+    "sql.clear_history",
+    "sql.history",
     "tasks.rerun_last",
     "tasks.run",
     "tasks.run_build",
