@@ -131,6 +131,8 @@ pub(crate) enum Request {
         /// The worker checks it between statements and, through a progress
         /// handler, while a statement executes.
         cancel: Arc<AtomicBool>,
+        /// Set for [`Run::session_only`].
+        session: Arc<AtomicBool>,
     },
     Fetch {
         id: u64,
@@ -212,12 +214,14 @@ impl Database {
         let cancel = Arc::new(AtomicBool::new(false));
         *current = Some((id, Arc::clone(&cancel)));
         let (tx, events) = async_channel::unbounded();
+        let session = Arc::new(AtomicBool::new(false));
         let request = Request::Run {
             id,
             sql,
             dialect,
             events: tx,
             cancel: Arc::clone(&cancel),
+            session: Arc::clone(&session),
         };
         if let Err(mpsc::SendError(Request::Run { events: tx, .. })) =
             self.handle.requests.send(request)
@@ -232,8 +236,16 @@ impl Database {
             events,
             id,
             cancel,
+            session,
             requests: self.handle.requests.clone(),
         }
+    }
+
+    /// Runs one statement afresh to hand every row of its result to a
+    /// callback ([`RunAll::each`]). As [`Database::run`] does, it interrupts
+    /// a run already going, and [`Database::interrupt`] cancels it.
+    pub fn run_all(&self, sql: String) -> RunAll {
+        RunAll(self.run(sql, Dialect::Sqlite))
     }
 
     /// The connection's schema, read on the worker once any statement it
@@ -280,10 +292,22 @@ pub struct Run {
     pub events: async_channel::Receiver<RunEvent>,
     id: u64,
     cancel: Arc<AtomicBool>,
+    session: Arc<AtomicBool>,
     requests: mpsc::Sender<Request>,
 }
 
 impl Run {
+    /// Whether a statement of this run, as far as its events say, depends on
+    /// what another connection to the same file wouldn't have: TEMP tables,
+    /// views or triggers, an attached database, a `PRAGMA` set that changes
+    /// what queries return, or its reading a `PRAGMA` or one of the
+    /// connection's counters (`changes()` and the like). Running it again
+    /// elsewhere could then give other rows. It's up to date for a statement
+    /// by the time its `Columns` is sent.
+    pub fn session_only(&self) -> bool {
+        self.session.load(Ordering::Acquire)
+    }
+
     /// Asks for up to `rows` (at least one) more of the current result set,
     /// when the last `StatementDone` said there were `more`.
     pub fn fetch(&self, rows: usize) {
@@ -296,6 +320,70 @@ impl Run {
     /// run.
     pub fn next_statement(&self) {
         let _ = self.requests.send(Request::NextStatement { id: self.id });
+    }
+}
+
+/// What [`RunAll::each`] hands its callback.
+#[derive(Debug)]
+pub enum Batch<'a> {
+    /// The columns, once, before any rows.
+    Columns(&'a [Column]),
+    /// The next page, of up to [`PAGE`] rows.
+    Rows(&'a [Row]),
+}
+
+/// Why a [`RunAll`] stopped short.
+#[derive(Debug)]
+pub enum RunAllError {
+    /// The statement failed, was interrupted, or the worker is gone.
+    Db(DbError),
+    /// The callback's error.
+    Write(std::io::Error),
+}
+
+impl fmt::Display for RunAllError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RunAllError::Db(error) => error.fmt(f),
+            RunAllError::Write(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RunAllError {}
+
+/// A run to the end of a result set, from [`Database::run_all`]. Dropping it,
+/// or the future [`RunAll::each`] gives, ends the run.
+pub struct RunAll(Run);
+
+impl RunAll {
+    /// Fetches page after page, each handed to `batch` before the next is
+    /// asked for, so a result is never all in memory. Gives how many rows
+    /// there were.
+    pub async fn each(
+        self,
+        mut batch: impl FnMut(Batch<'_>) -> std::io::Result<()>,
+    ) -> Result<u64, RunAllError> {
+        let run = self.0;
+        let mut total = 0;
+        loop {
+            let Ok(event) = run.events.recv().await else {
+                return Err(RunAllError::Db(DbError::Closed));
+            };
+            match event {
+                RunEvent::Columns(columns) => {
+                    batch(Batch::Columns(&columns)).map_err(RunAllError::Write)?;
+                }
+                RunEvent::Rows(rows) => {
+                    batch(Batch::Rows(&rows)).map_err(RunAllError::Write)?;
+                    total += rows.len() as u64;
+                }
+                RunEvent::StatementDone { more: true, .. } => run.fetch(PAGE),
+                RunEvent::Error { error, .. } => return Err(RunAllError::Db(error)),
+                RunEvent::Finished => return Ok(total),
+                RunEvent::StatementStarted { .. } | RunEvent::StatementDone { .. } => {}
+            }
+        }
     }
 }
 

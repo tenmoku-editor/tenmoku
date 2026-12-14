@@ -99,6 +99,27 @@ workbench-sql-results-capped = Showing the first { $rows } rows. Export to get t
 workbench-sql-results-cut = Showing the first { $rows } rows. Run the statement alone to see the rest.
 # A run whose connection was removed before it started.
 workbench-sql-results-connection-gone = The connection was removed
+# The results header's ⋯ button, and its menu.
+workbench-sql-results-more = More Actions
+# The export's line in the header while it writes, and once done: $rows is
+# how many rows, with thousands grouped, $count the same ungrouped, $name the
+# file's name.
+workbench-sql-results-exporting = Exporting… { $count ->
+    [one] { $rows } row
+   *[other] { $rows } rows
+}
+workbench-sql-results-exported = Exported { $count ->
+    [one] { $rows } row
+   *[other] { $rows } rows
+} to { $name }
+# Export Results… on a statement that writes.
+workbench-sql-results-export-not-query = Only queries can be exported
+# Export Results… while the connection is in a transaction.
+workbench-sql-results-export-transaction = Commit or roll back before exporting
+# Export Results… on a result that may depend on what only its connection has.
+workbench-sql-results-export-session = Can't export: the result depends on this session's temporary tables, attached databases, settings or counters
+# An export that failed: $message is why, the engine's or the system's.
+workbench-sql-results-export-failed = Export failed: { $message }
 
 # Read-only and production connections (sql_run.rs, T2411). The refusal in
 # the results header: statement $number writes. $kind is its SQL verb, as

@@ -34,35 +34,61 @@
 //!   tone.
 //! - **Refused.** A run its read-only connection refused shows why, on the
 //!   error tint, and no results.
+//! - **Copy.** The header's ⋯ button, a right click on the grid and the
+//!   palette copy the shown set's loaded rows, as sorted, with the column
+//!   names, as TSV or CSV, or as JSON objects keyed by them.
+//! - **Export.** Export Results… asks for a file (JSON if it ends in
+//!   `.json`, else CSV) and runs the shown
+//!   statement again, on a read-only database of its own, so every row is
+//!   written, not only the loaded ones, and neither the grid's paging nor
+//!   another run ends it. Rows go to a temporary file beside the target,
+//!   renamed over it once all are written; Cancel, closing the view or an
+//!   error removes it. Only a query is run again, and only where that
+//!   database would see what the run saw: not inside a transaction, nor with
+//!   TEMP objects, attached databases, a result-changing `PRAGMA` or a read
+//!   of the connection's settings or counters ([`Run::session_only`]).
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp::Ordering,
     collections::HashMap,
+    fs,
     future::Future,
+    io,
     ops::Range,
     path::{Path, PathBuf},
     pin::Pin,
     rc::Rc,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant},
 };
 
-use fe_db::{Column, Database, DbError, Dialect, Effect, PAGE, Row, Run, RunEvent, Value};
+use fe_db::{
+    Batch, Column, Database, DbError, Dialect, Effect, JsonWriter, OpenOptions, PAGE, Row, Run,
+    RunEvent, Value,
+};
 use fe_ui::{
-    ActiveTheme as _, BadgeTone, Button, CellStyle, DataTable, DataTableEvent, SegmentedControl,
-    SortState, TableCell, TableLook, TableModel,
+    ActiveTheme as _, BadgeTone, Button, CellStyle, DataTable, DataTableEvent, Icon, MenuEntry,
+    MenuInput, PopupMenu, Role, SegmentedControl, SortState, TableCell, TableLook, TableModel,
+    clipboard,
 };
 use gpui::{
-    App, AppContext as _, Context, Entity, EntityId, FocusHandle, Focusable, Global, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, AppContext as _, Bounds, Context, Entity, EntityId, FocusHandle,
+    Focusable, Global, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Pixels, Point, Render, SharedString, Styled as _, Subscription, Task, WeakEntity, Window,
+    anchored, canvas, deferred, div, prelude::FluentBuilder as _, px,
 };
+use kiln_core::platform::{Os, replace_file};
 use kiln_l10n::{text, tr, verbatim};
 use kiln_shell::PaneItem;
 
 use crate::{
-    databases_store::{self, Connection},
+    Workbench,
+    databases_store::{self, Connection, Engine},
+    path_commands::RevealSeam,
     sql_run::{self, Verdict},
 };
 
@@ -74,6 +100,200 @@ pub(crate) const TEXT_CAP: usize = 4 * 1024;
 
 /// The most characters of the statement's first line the header shows.
 pub(crate) const FIRST_LINE: usize = 80;
+
+/// What the loaded rows are copied as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyFormat {
+    Tsv,
+    Csv,
+    Json,
+}
+
+/// The ⋯ and context menu's items: `None` is a separator.
+const MENU: [Option<MenuItem>; 5] = [
+    Some(MenuItem::Copy(CopyFormat::Tsv)),
+    Some(MenuItem::Copy(CopyFormat::Csv)),
+    Some(MenuItem::Copy(CopyFormat::Json)),
+    None,
+    Some(MenuItem::Export),
+];
+
+#[derive(Clone, Copy)]
+enum MenuItem {
+    Copy(CopyFormat),
+    Export,
+}
+
+impl MenuItem {
+    fn command(self) -> &'static str {
+        match self {
+            MenuItem::Copy(CopyFormat::Tsv) => "results.copy_rows_tsv",
+            MenuItem::Copy(CopyFormat::Csv) => "results.copy_rows_csv",
+            MenuItem::Copy(CopyFormat::Json) => "results.copy_rows_json",
+            MenuItem::Export => "results.export",
+        }
+    }
+}
+
+/// The open menu.
+struct OpenMenu {
+    menu: PopupMenu,
+    /// Where it hangs from, in the window.
+    at: Point<Pixels>,
+    /// The ⋯ button's bounds, whose own click closes it.
+    opener: Option<Bounds<Pixels>>,
+}
+
+/// The last export asked for.
+enum Export {
+    /// Writing: `rows` so far. Dropping the task stops it and removes the
+    /// temporary file.
+    Running {
+        rows: u64,
+        _task: Task<()>,
+    },
+    Done {
+        rows: u64,
+        path: PathBuf,
+    },
+    /// Refused, or failed, and why.
+    Failed(SharedString),
+}
+
+/// A file being written beside its target, removed unless [`TempFile::keep`]
+/// renamed it over the target.
+struct TempFile {
+    path: PathBuf,
+    kept: bool,
+}
+
+impl TempFile {
+    /// A new file beside `target`, named as `write_atomic` names its own:
+    /// `<target>.<pid>.<n>.tmp`.
+    fn create(target: &Path) -> io::Result<(TempFile, fs::File)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let mut name = target.as_os_str().to_owned();
+            name.push(format!(
+                verbatim!(".{}.{}.tmp"),
+                std::process::id(),
+                NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+            ));
+            let path = PathBuf::from(name);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => return Ok((TempFile { path, kept: false }, file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn keep(mut self, target: &Path) -> io::Result<()> {
+        replace_file(&self.path, target)?;
+        self.kept = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The file an export writes, in the format its name asks for.
+enum ExportFile {
+    /// With the columns, once known.
+    Csv(Vec<Column>),
+    /// The writer, once the columns are known.
+    Json(Option<JsonWriter>),
+}
+
+impl ExportFile {
+    fn for_target(target: &Path) -> ExportFile {
+        match target.extension() {
+            Some(extension) if extension.eq_ignore_ascii_case("json") => ExportFile::Json(None),
+            _ => ExportFile::Csv(Vec::new()),
+        }
+    }
+
+    fn batch(&mut self, out: &mut impl io::Write, batch: Batch<'_>) -> io::Result<()> {
+        match (self, batch) {
+            (ExportFile::Csv(columns), Batch::Columns(found)) => {
+                *columns = found.to_vec();
+                fe_db::write_csv_header(out, found)
+            }
+            (ExportFile::Csv(columns), Batch::Rows(page)) => fe_db::write_csv(out, columns, page),
+            (ExportFile::Json(writer), Batch::Columns(found)) => {
+                *writer = Some(JsonWriter::begin(out, found)?);
+                Ok(())
+            }
+            (ExportFile::Json(writer), Batch::Rows(page)) => match writer {
+                Some(writer) => writer.rows(out, page),
+                None => Ok(()),
+            },
+        }
+    }
+
+    fn end(self, out: &mut impl io::Write) -> io::Result<()> {
+        match self {
+            ExportFile::Json(Some(writer)) => writer.end(out),
+            ExportFile::Json(None) | ExportFile::Csv(_) => Ok(()),
+        }
+    }
+}
+
+/// Runs `sql` against the SQLite database at `database` to its last row,
+/// writing it to a temporary file beside `target`, reporting the rows
+/// written so far on `progress`. Blocks on the file, so it's for the
+/// background executor.
+async fn write_export(
+    database: PathBuf,
+    sql: String,
+    target: PathBuf,
+    progress: async_channel::Sender<u64>,
+) -> Result<(TempFile, u64), String> {
+    let database = Database::open_sqlite(&database, OpenOptions { read_only: true })
+        .map_err(|error| error.to_string())?;
+    let (temp, file) = TempFile::create(&target).map_err(|error| error.to_string())?;
+    let mut out = io::BufWriter::new(file);
+    let mut format = ExportFile::for_target(&target);
+    let mut written = 0;
+    let rows = (database.run_all(sql))
+        .each(|batch| {
+            let page = match batch {
+                Batch::Rows(page) => page.len() as u64,
+                Batch::Columns(_) => 0,
+            };
+            format.batch(&mut out, batch)?;
+            if page > 0 {
+                written += page;
+                let _ = progress.try_send(written);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    format.end(&mut out).map_err(|error| error.to_string())?;
+    out.into_inner()
+        .map_err(io::IntoInnerError::into_error)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| error.to_string())?;
+    Ok((temp, rows))
+}
+
+/// `element`, found by `selector` in tests.
+fn selected(selector: &'static str, element: impl IntoElement) -> impl IntoElement {
+    div()
+        .debug_selector(move || selector.to_owned())
+        .child(element)
+}
 
 /// What a view shows the results of.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -145,6 +365,8 @@ struct ResultSet {
     /// so they won't be fetched.
     cut: bool,
     elapsed: Duration,
+    /// Its statement saw state only the run's connection has.
+    session_only: bool,
 }
 
 /// The grid's rows: a result set's loaded rows, in `order` if sorted.
@@ -408,6 +630,10 @@ pub(crate) struct QueryResultsView {
     sort: Option<(usize, SortState)>,
     row_cap: usize,
     live: Option<Live>,
+    export: Option<Export>,
+    menu: Option<OpenMenu>,
+    /// The ⋯ button's bounds in the window, as last drawn.
+    more: Rc<Cell<Bounds<Pixels>>>,
     table: Entity<DataTable<ResultRows>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -459,6 +685,9 @@ impl QueryResultsView {
             sort: None,
             row_cap: ROW_CAP,
             live: None,
+            export: None,
+            menu: None,
+            more: Rc::default(),
             table,
             _subscriptions: subscriptions,
         }
@@ -542,6 +771,10 @@ impl QueryResultsView {
         self.changed = (0, 0);
         self.shown = 0;
         self.sort = None;
+        // A finished export's line was about the last run; one going goes on.
+        if !matches!(self.export, Some(Export::Running { .. })) {
+            self.export = None;
+        }
         self.show_set(0, cx);
     }
 
@@ -653,6 +886,10 @@ impl QueryResultsView {
                     more: false,
                     cut: false,
                     elapsed: Duration::ZERO,
+                    // Unknown, so assumed, once the run has been let go.
+                    session_only: (self.live.as_ref())
+                        .and_then(|live| live.run.as_ref())
+                        .is_none_or(Run::session_only),
                 });
                 if self.sets.len() == 1 {
                     self.show_set(0, cx);
@@ -944,6 +1181,358 @@ impl QueryResultsView {
         cx.notify();
     }
 
+    /// Copies the shown set's loaded rows, in the order shown, under its
+    /// column names.
+    pub(crate) fn copy_rows(&mut self, format: CopyFormat, cx: &mut Context<Self>) {
+        let Some(set) = self.sets.get(self.shown) else {
+            return;
+        };
+        let order = self.order();
+        let loaded = set.rows.borrow();
+        let rows = (0..loaded.len()).map(|i| {
+            let i = order.as_ref().map_or(i, |order| order[i]);
+            &loaded[i]
+        });
+        let text = match format {
+            CopyFormat::Tsv => {
+                let names: Row = (set.columns.iter())
+                    .map(|column| Value::Text(column.name.clone()))
+                    .collect();
+                let lines: Vec<String> = std::iter::once(&names)
+                    .chain(rows)
+                    .map(fe_db::tsv_line)
+                    .collect();
+                lines.join("\n")
+            }
+            CopyFormat::Csv => {
+                let mut out = Vec::new();
+                // Writing to memory can't fail.
+                let _ = fe_db::write_csv_header(&mut out, &set.columns);
+                for row in rows {
+                    let _ = fe_db::write_csv(&mut out, &set.columns, std::slice::from_ref(row));
+                }
+                String::from_utf8_lossy(&out).into_owned()
+            }
+            CopyFormat::Json => {
+                let mut out = Vec::new();
+                // Writing to memory can't fail.
+                if let Ok(mut writer) = JsonWriter::begin(&mut out, &set.columns) {
+                    for row in rows {
+                        let _ = writer.rows(&mut out, std::slice::from_ref(row));
+                    }
+                    let _ = writer.end(&mut out);
+                }
+                String::from_utf8_lossy(&out).into_owned()
+            }
+        };
+        drop(loaded);
+        clipboard::write_text(
+            cx,
+            text,
+            clipboard::Origin::new(clipboard::OriginKind::Copy),
+        );
+    }
+
+    /// `results.export`: asks where to, then writes the shown statement's
+    /// every row there.
+    pub(crate) fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.export, Some(Export::Running { .. })) {
+            return;
+        }
+        let index = (self.sets.get(self.shown)).map_or(self.current, |set| set.index);
+        let sql = self.statement_text(index).to_owned();
+        if sql.is_empty() {
+            return;
+        }
+        if fe_db::effect(&sql, Dialect::Sqlite) != Effect::Read {
+            self.export_failed(tr!("workbench-sql-results-export-not-query"), cx);
+            return;
+        }
+        if self.in_transaction() {
+            self.export_failed(tr!("workbench-sql-results-export-transaction"), cx);
+            return;
+        }
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        let database = match &connection.engine {
+            Engine::Sqlite { path } => path.clone(),
+        };
+        let Some(set) = self.sets.get(self.shown) else {
+            return;
+        };
+        if set.session_only {
+            self.export_failed(tr!("workbench-sql-results-export-session"), cx);
+            return;
+        }
+        let dir = (self.path.as_deref().unwrap_or(&database).parent())
+            .map(Path::to_owned)
+            .unwrap_or_default();
+        // A file's name without its extension; a table's as it is.
+        let stem = match &self.path {
+            Some(path) => (path.file_stem()).map_or_else(
+                || self.name.clone(),
+                |stem| stem.to_string_lossy().into_owned(),
+            ),
+            None => self.name.replace(['/', '\\'], "_"),
+        };
+        let name = format!(verbatim!("{}-results.csv"), stem);
+        let answer = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |view, cx| {
+            let target = match answer.await {
+                Ok(Ok(Some(target))) => target,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    let message = SharedString::from(error.to_string());
+                    view.update(cx, |view, cx| view.export_failed(message, cx))
+                        .ok();
+                    return;
+                }
+            };
+            view.update(cx, |view, cx| view.start_export(database, sql, target, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn start_export(
+        &mut self,
+        database: PathBuf,
+        sql: String,
+        target: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.export, Some(Export::Running { .. })) {
+            return;
+        }
+        let (progress, written) = async_channel::unbounded();
+        let work = cx.background_spawn(write_export(database, sql, target.clone(), progress));
+        let task = cx.spawn(async move |view, cx| {
+            while let Ok(count) = written.recv().await {
+                let updated = view.update(cx, |view, cx| {
+                    if let Some(Export::Running { rows, .. }) = &mut view.export {
+                        *rows = count;
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+            let result = work.await;
+            view.update(cx, |view, cx| {
+                // Renamed here, where Cancel can't come between.
+                let result = result.and_then(|(temp, rows)| {
+                    temp.keep(&target).map_err(|error| error.to_string())?;
+                    Ok(rows)
+                });
+                match result {
+                    Ok(rows) => {
+                        view.export = Some(Export::Done { rows, path: target });
+                        cx.notify();
+                    }
+                    Err(error) => view.export_failed(
+                        tr!("workbench-sql-results-export-failed", message = error),
+                        cx,
+                    ),
+                }
+            })
+            .ok();
+        });
+        self.export = Some(Export::Running {
+            rows: 0,
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    fn export_failed(&mut self, message: SharedString, cx: &mut Context<Self>) {
+        self.export = Some(Export::Failed(message));
+        cx.notify();
+    }
+
+    /// Stops the export going, leaving no file.
+    pub(crate) fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.export, Some(Export::Running { .. })) {
+            self.export = None;
+            cx.notify();
+        }
+    }
+
+    /// The export's line in the header, as it reads.
+    pub(crate) fn export_text(&self) -> Option<SharedString> {
+        Some(match self.export.as_ref()? {
+            Export::Running { rows, .. } => tr!(
+                "workbench-sql-results-exporting",
+                count = *rows,
+                rows = grouped(*rows as usize)
+            ),
+            Export::Done { rows, path } => tr!(
+                "workbench-sql-results-exported",
+                count = *rows,
+                rows = grouped(*rows as usize),
+                name = (path.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            Export::Failed(message) => message.clone(),
+        })
+    }
+
+    /// The export's line, with Cancel while it runs and Reveal once done.
+    fn export_line(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let text = self.export_text()?;
+        let colors = &cx.theme().colors;
+        let failed = matches!(self.export, Some(Export::Failed(_)));
+        let error = BadgeTone::Error.colors(colors).0;
+        let this = cx.weak_entity();
+        let button = match self.export.as_ref()? {
+            Export::Running { .. } => Some(
+                Button::new(
+                    verbatim!("sql-results-export-cancel"),
+                    text!("workbench-sql-results-cancel"),
+                )
+                .small()
+                .on_click(move |_, _, cx| {
+                    this.update(cx, |view, cx| view.cancel_export(cx)).ok();
+                }),
+            ),
+            Export::Done { path, .. } => {
+                let path = path.clone();
+                let title = match Os::current() {
+                    Os::MacOs => text!("workbench-project-reveal-in-finder"),
+                    _ => text!("workbench-project-reveal-in-file-manager"),
+                };
+                Some(
+                    Button::new(verbatim!("sql-results-export-reveal"), title)
+                        .small()
+                        .on_click(
+                            move |_, _, cx| match cx.try_global::<RevealSeam>().copied() {
+                                Some(RevealSeam(reveal)) => reveal(&path, cx),
+                                None => cx.reveal_path(&path),
+                            },
+                        ),
+                )
+            }
+            Export::Failed(_) => None,
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .debug_selector(|| verbatim!("sql-results-export").into())
+                        .when(failed, |line| line.text_color(error))
+                        .child(text),
+                )
+                .children(
+                    button.map(|button| selected(verbatim!("sql-results-export-button"), button)),
+                ),
+        )
+    }
+
+    /// Opens the menu at `at`, or closes it if it's open: under the ⋯ button
+    /// (`opener`, whose own click closes it), or at a right click.
+    fn open_menu(
+        &mut self,
+        at: Point<Pixels>,
+        opener: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_menu(window, cx);
+        let entries = (MENU.iter())
+            .map(|item| match item {
+                Some(item) => MenuEntry::Item {
+                    title: fe_command::l10n::command_label(item.command(), ""),
+                    shortcut: None,
+                },
+                None => MenuEntry::Separator,
+            })
+            .collect();
+        let disabled = (MENU.iter().enumerate())
+            .filter(|(_, item)| item.is_some() && self.sets.is_empty())
+            .map(|(ix, _)| ix);
+        let focus = self.table.focus_handle(cx);
+        let menu = PopupMenu::new(entries)
+            .disabled(disabled)
+            .item_nodes()
+            .take_focus(
+                &focus,
+                verbatim!("results_menu"),
+                window,
+                cx,
+                |view, _, cx| {
+                    view.menu = None;
+                    cx.notify();
+                },
+            );
+        self.menu = Some(OpenMenu { menu, at, opener });
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.menu.take() {
+            open.menu.close(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// What the open menu's keys and pointer ask.
+    fn on_menu_input(&mut self, input: MenuInput, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.menu else {
+            return;
+        };
+        match input {
+            MenuInput::Handled => cx.notify(),
+            MenuInput::Chosen(ix) => {
+                self.close_menu(window, cx);
+                match MENU.get(ix).copied().flatten() {
+                    Some(MenuItem::Copy(format)) => self.copy_rows(format, cx),
+                    Some(MenuItem::Export) => self.export(window, cx),
+                    None => {}
+                }
+            }
+            MenuInput::Escape => self.close_menu(window, cx),
+            MenuInput::PressedOutside(at)
+                if !open.opener.is_some_and(|opener| opener.contains(&at)) =>
+            {
+                self.close_menu(window, cx);
+            }
+            MenuInput::PressedOutside(_) => {}
+        }
+    }
+
+    fn render_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open = self.menu.as_ref()?;
+        let menu = open.menu.render(
+            "results-menu-panel",
+            cx,
+            |view| Some(&mut view.menu.as_mut()?.menu),
+            Self::on_menu_input,
+        );
+        let menu = fe_ui::node(
+            menu,
+            window,
+            cx,
+            Role::Menu,
+            tr!("workbench-sql-results-more"),
+        );
+        Some(
+            deferred(
+                anchored()
+                    .position(open.at)
+                    .anchor(Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(4.))
+                    .child(menu),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
     fn title(&self) -> SharedString {
         tr!("workbench-sql-results-title", name = self.name.clone())
     }
@@ -1034,6 +1623,7 @@ impl QueryResultsView {
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let export = self.export_line(cx);
         let colors = &cx.theme().colors;
         let (muted, error) = (colors.text.muted, BadgeTone::Error.colors(colors).0);
         let tone = |tone: BadgeTone| tone.colors(colors).0;
@@ -1082,6 +1672,30 @@ impl QueryResultsView {
                 this.update(cx, |view, cx| view.cancel(cx)).ok();
             })
         });
+        let this = cx.weak_entity();
+        let bounds = self.more.clone();
+        let more = Button::icon_only(verbatim!("sql-results-more"), Icon::Ellipsis)
+            .name(tr!("workbench-sql-results-more"))
+            .ghost()
+            .small()
+            .on_click(move |_, window, cx| {
+                this.update(cx, |view, cx| match view.menu {
+                    Some(_) => view.close_menu(window, cx),
+                    None => {
+                        let opener = view.more.get();
+                        let at = opener.bottom_left() + gpui::point(px(0.), px(2.));
+                        view.open_menu(at, Some(opener), window, cx);
+                    }
+                })
+                .ok();
+            });
+        // Records the button's bounds, for the menu to hang under.
+        let measure = canvas(move |drawn, _, _| bounds.set(drawn), |_, _, _, _| {})
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full();
+        let more = div().relative().child(more).child(measure);
         let transaction = self.in_transaction().then(|| {
             badge(
                 tr!("workbench-sql-results-in-transaction"),
@@ -1138,7 +1752,8 @@ impl QueryResultsView {
                             .text_color(muted)
                             .child(self.first_line()),
                     )
-                    .children(transaction),
+                    .children(transaction)
+                    .child(selected(verbatim!("sql-results-more"), more)),
             )
             .child(
                 div()
@@ -1153,6 +1768,7 @@ impl QueryResultsView {
                     )
                     .children(cancel),
             )
+            .children(export)
             .children(summary)
             .children(segments)
             .children(self.note().map(|note| div().text_color(muted).child(note)))
@@ -1178,8 +1794,9 @@ impl Focusable for QueryResultsView {
 }
 
 impl Render for QueryResultsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = self.header(cx);
+        let menu = self.render_menu(window, cx);
         let ui = fe_ui::ui_theme(cx);
         div()
             .size_full()
@@ -1194,8 +1811,28 @@ impl Render for QueryResultsView {
                     .debug_selector(|| verbatim!("sql-results-grid").into())
                     .flex_1()
                     .min_h_0()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                            view.open_menu(event.position, None, window, cx);
+                        }),
+                    )
                     .child(self.table.clone()),
             )
+            .children(menu)
+    }
+}
+
+impl Workbench {
+    /// The results view a `results.…` command acts on: the active one, or
+    /// the active editor's.
+    pub(crate) fn shown_results(&self, cx: &App) -> Option<Entity<QueryResultsView>> {
+        let active = (self.pane().read(cx).active_item())
+            .and_then(|item| item.to_any_view().downcast::<QueryResultsView>().ok());
+        active.or_else(|| {
+            let editor = self.active_editor(cx)?;
+            view_of(&Source::Editor(editor.entity_id()), cx)
+        })
     }
 }
 

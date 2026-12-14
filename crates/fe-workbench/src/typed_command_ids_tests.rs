@@ -763,6 +763,26 @@ const MOVED: &[(&str, &str, &str)] = &[
         "Database: Cancel Query",
         "workbench && !remote",
     ),
+    (
+        "results.copy_rows_tsv",
+        "Results: Copy Loaded Rows as TSV",
+        "workbench && !remote",
+    ),
+    (
+        "results.copy_rows_csv",
+        "Results: Copy Loaded Rows as CSV",
+        "workbench && !remote",
+    ),
+    (
+        "results.copy_rows_json",
+        "Results: Copy Loaded Rows as JSON",
+        "workbench && !remote",
+    ),
+    (
+        "results.export",
+        "Results: Export Results…",
+        "workbench && !remote",
+    ),
 ];
 
 #[gpui::test]

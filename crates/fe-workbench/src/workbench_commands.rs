@@ -24,7 +24,9 @@ use crate::{
     nav::NavOp,
     notebook::NotebookOp,
     open::OpenOp,
-    persist, references_panel, update_check,
+    persist,
+    query_results_view::CopyFormat,
+    references_panel, update_check,
     workbench::git_commands::GitCommand,
     workbench::recent_picker::RecentOp,
 };
@@ -1703,6 +1705,56 @@ impl Workbench {
     fn cancel_sql_command(&mut self, cx: &mut Cx<Self>) {
         self.ran(cx);
         self.cancel_sql(cx.cx);
+    }
+
+    // A results view's (query_results_view.rs).
+
+    /// Results: Copy Loaded Rows as TSV
+    ///
+    /// Copies the loaded rows of the active results view, or of the active
+    /// editor's, under their column names, tab-separated.
+    #[command(id = "results.copy_rows_tsv", context = "workbench && !remote")]
+    fn copy_result_rows_tsv_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        if let Some(view) = self.shown_results(cx.cx) {
+            view.update(cx.cx, |view, cx| view.copy_rows(CopyFormat::Tsv, cx));
+        }
+    }
+
+    /// Results: Copy Loaded Rows as CSV
+    ///
+    /// Copies the loaded rows of the active results view, or of the active
+    /// editor's, under their column names, as CSV.
+    #[command(id = "results.copy_rows_csv", context = "workbench && !remote")]
+    fn copy_result_rows_csv_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        if let Some(view) = self.shown_results(cx.cx) {
+            view.update(cx.cx, |view, cx| view.copy_rows(CopyFormat::Csv, cx));
+        }
+    }
+
+    /// Results: Copy Loaded Rows as JSON
+    ///
+    /// Copies the loaded rows of the active results view, or of the active
+    /// editor's, as a JSON array of objects keyed by column name.
+    #[command(id = "results.copy_rows_json", context = "workbench && !remote")]
+    fn copy_result_rows_json_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        if let Some(view) = self.shown_results(cx.cx) {
+            view.update(cx.cx, |view, cx| view.copy_rows(CopyFormat::Json, cx));
+        }
+    }
+
+    /// Results: Export Results…
+    ///
+    /// Runs the query of the active results view, or of the active editor's,
+    /// again and writes every row to a CSV or JSON file.
+    #[command(id = "results.export", context = "workbench && !remote")]
+    fn export_results_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        if let Some(view) = self.shown_results(cx.cx) {
+            view.update(cx.cx, |view, view_cx| view.export(cx.window, view_cx));
+        }
     }
 
     /// Toggle Incoming and Outgoing Calls

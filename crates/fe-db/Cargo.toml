@@ -11,6 +11,7 @@ publish.workspace = true
 async-channel.workspace = true
 kiln-l10n.workspace = true
 rusqlite.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 futures.workspace = true

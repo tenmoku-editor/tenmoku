@@ -46,7 +46,10 @@ use std::{
 
 use kiln_l10n::verbatim;
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, Rows, Statement, config::DbConfig, types::ValueRef,
+    Connection, ErrorCode, OpenFlags, Rows, Statement,
+    config::DbConfig,
+    hooks::{AuthAction, AuthContext, Authorization},
+    types::ValueRef,
 };
 
 use crate::{
@@ -88,6 +91,13 @@ pub(crate) fn spawn(path: &Path, options: OpenOptions) -> Result<Handle, DbError
         }),
     )
     .map_err(|e| DbError::Open(message(&e)))?;
+    let watch: Arc<Watch> = Arc::default();
+    let watching = Arc::clone(&watch);
+    conn.authorizer(Some(move |action: AuthContext<'_>| {
+        watching.see(&action);
+        Authorization::Allow
+    }))
+    .map_err(|e| DbError::Open(message(&e)))?;
     // `sqlite3_interrupt` stops whatever the connection is executing, so
     // it's only called while that's the run being cancelled, under the lock
     // the worker takes to move on from it: a run that's over or not yet
@@ -110,6 +120,7 @@ pub(crate) fn spawn(path: &Path, options: OpenOptions) -> Result<Handle, DbError
         },
         in_transaction: Arc::clone(&in_transaction),
         active,
+        watch,
     };
     thread::Builder::new()
         .name(verbatim!("fe-db sqlite").to_owned())
@@ -246,6 +257,7 @@ struct Worker {
     inbox: Inbox,
     in_transaction: Arc<AtomicBool>,
     active: Active,
+    watch: Arc<Watch>,
 }
 
 impl Worker {
@@ -258,6 +270,7 @@ impl Worker {
                     dialect,
                     events,
                     cancel,
+                    session,
                 } => {
                     self.set_active(Some(Arc::clone(&cancel)));
                     let mut run = RunState {
@@ -267,13 +280,16 @@ impl Worker {
                         id,
                         cancel: &cancel,
                         events: &events,
+                        watch: &self.watch,
+                        session: &session,
                     };
                     run.run(&sql, dialect);
                     self.set_active(None);
                     let _ = events.try_send(RunEvent::Finished);
                 }
                 Request::Schema { reply } => {
-                    let _ = reply.try_send(read_schema(&self.conn).map_err(|e| db_error(&e)));
+                    let _ = reply
+                        .try_send(read_schema(&self.conn, &self.watch).map_err(|e| db_error(&e)));
                 }
                 // For a run that's over.
                 Request::Fetch { .. }
@@ -297,6 +313,8 @@ struct RunState<'a> {
     id: u64,
     cancel: &'a AtomicBool,
     events: &'a async_channel::Sender<RunEvent>,
+    watch: &'a Watch,
+    session: &'a AtomicBool,
 }
 
 /// How a statement ended.
@@ -366,7 +384,8 @@ impl RunState<'_> {
             };
             match outcome {
                 Outcome::Next => {}
-                Outcome::End => return,
+                // Letting go of a write partway may have rolled back.
+                Outcome::End => return self.publish(),
                 Outcome::Failed(error) => {
                     self.publish();
                     self.send(RunEvent::Error { index, error });
@@ -377,11 +396,18 @@ impl RunState<'_> {
     }
 
     fn statement(&mut self, text: &str) -> Outcome {
+        let session =
+            self.watch.pragma_set.load(Ordering::Acquire) || holds_session_state(self.conn);
+        // What the statement reads, not what that check did.
+        self.watch.local_read.store(false, Ordering::Release);
         let started = Instant::now();
         let mut stmt = match self.conn.prepare(text) {
             Ok(stmt) => stmt,
             Err(e) => return Outcome::Failed(db_error(&e)),
         };
+        if session || self.watch.local_read.load(Ordering::Acquire) {
+            self.session.store(true, Ordering::Release);
+        }
         if stmt.column_count() == 0 {
             let before = self.conn.total_changes();
             if let Err(e) = stmt.raw_execute() {
@@ -517,6 +543,87 @@ impl RunState<'_> {
     }
 }
 
+/// Whether the connection has a database attached or anything in TEMP:
+/// state of its own that another connection to the file wouldn't see. True
+/// too if that can't be read.
+fn holds_session_state(conn: &Connection) -> bool {
+    let read = || -> rusqlite::Result<bool> {
+        let names: Vec<String> = conn
+            .prepare(verbatim!("PRAGMA database_list"))?
+            .query_map([], |row| Ok(text(row.get_ref(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if names.iter().any(|name| name != "main" && name != "temp") {
+            return Ok(true);
+        }
+        // TEMP is listed once it's been used; reading it before would open
+        // it.
+        if !names.iter().any(|name| name == "temp") {
+            return Ok(false);
+        }
+        conn.query_row(
+            verbatim!("SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema)"),
+            [],
+            |row| row.get(0),
+        )
+    };
+    read().unwrap_or(true)
+}
+
+/// What the connection's authorizer notes as statements are prepared. It
+/// refuses nothing.
+#[derive(Default)]
+struct Watch {
+    /// The statement being prepared reads what's the connection's own: a
+    /// `PRAGMA`, directly or as a `pragma_…` table, or one of its counters.
+    local_read: AtomicBool,
+    /// A `PRAGMA` that changes what queries return has been set.
+    pragma_set: AtomicBool,
+    /// The TEMP trigger [`fires`] is asking after, and whether it was seen.
+    probe: Mutex<Option<String>>,
+    probed: AtomicBool,
+}
+
+impl Watch {
+    fn see(&self, context: &AuthContext<'_>) {
+        /// The functions that answer for the connection's own past.
+        const COUNTERS: &[&str] = &["last_insert_rowid", "changes", "total_changes"];
+        /// The pragmas that change a query's rows or column names.
+        const SHAPING: &[&str] = &[
+            "case_sensitive_like",
+            "reverse_unordered_selects",
+            "full_column_names",
+            "short_column_names",
+        ];
+        let is_one_of =
+            |name: &str, names: &[&str]| names.iter().any(|n| name.eq_ignore_ascii_case(n));
+        let local = match context.action {
+            AuthAction::Function { function_name } => is_one_of(function_name, COUNTERS),
+            AuthAction::Read { table_name, .. } => {
+                let name = table_name.to_ascii_lowercase();
+                // `sqlite_stmt` lists the connection's own statements.
+                name.starts_with("pragma_") || name == "sqlite_stmt"
+            }
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value,
+            } => {
+                if pragma_value.is_some() && is_one_of(pragma_name, SHAPING) {
+                    self.pragma_set.store(true, Ordering::Release);
+                }
+                true
+            }
+            _ => false,
+        };
+        if local {
+            self.local_read.store(true, Ordering::Release);
+        }
+        let probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner);
+        if probe.is_some() && context.accessor == probe.as_deref() {
+            self.probed.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// A row's values, the first `width` of them.
 fn read(row: &rusqlite::Row<'_>, width: usize) -> Row {
     (0..width)
@@ -598,7 +705,7 @@ fn integer(row: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<i64> {
 /// Reads the schema: every database in `PRAGMA database_list`, and in
 /// each, its tables and views (not `sqlite_%` internals) and their
 /// columns, indexes and triggers.
-fn read_schema(conn: &Connection) -> rusqlite::Result<Schema> {
+fn read_schema(conn: &Connection, watch: &Watch) -> rusqlite::Result<Schema> {
     // seq, name, file; in seq order.
     let names: Vec<String> = conn
         .prepare(verbatim!("PRAGMA database_list"))?
@@ -613,7 +720,7 @@ fn read_schema(conn: &Connection) -> rusqlite::Result<Schema> {
     }
     for (db, trigger) in triggers {
         let target = if databases[db].name.eq_ignore_ascii_case("temp") {
-            temp_target(&databases, &trigger)
+            temp_target(conn, watch, &databases, &trigger)
         } else {
             Some(db)
         };
@@ -703,10 +810,18 @@ fn table_mut<'a>(db: &'a mut SchemaDb, name: &str) -> Option<&'a mut Table> {
 
 /// Which database a TEMP trigger's table is in. Only a TEMP trigger can be
 /// on another database's table, and `sqlite_schema` keeps no record of
-/// which: its `ON` clause names it (`ON aux.t`), or else the table is found
-/// as SQLite finds an unqualified name, TEMP first, then `main`, then the
-/// attached databases in order.
-fn temp_target(databases: &[SchemaDb], trigger: &TriggerRow) -> Option<usize> {
+/// which: its `ON` clause names it (`ON aux.t`), or else the name was
+/// resolved when the trigger was made, maybe before a table or view that
+/// now shadows it. So where several databases have the name, SQLite is
+/// asked which one's statements run the trigger. Failing that, the table is
+/// found as SQLite finds an unqualified name, TEMP first, then `main`, then
+/// the attached databases in order.
+fn temp_target(
+    conn: &Connection,
+    watch: &Watch,
+    databases: &[SchemaDb],
+    trigger: &TriggerRow,
+) -> Option<usize> {
     if let Some(db) = trigger_database(&trigger.sql) {
         return databases
             .iter()
@@ -719,13 +834,50 @@ fn temp_target(databases: &[SchemaDb], trigger: &TriggerRow) -> Option<usize> {
         .iter()
         .position(|d| d.name.eq_ignore_ascii_case("main"));
     let rest = (0..databases.len()).filter(|i| Some(*i) != temp && Some(*i) != main);
-    temp.into_iter().chain(main).chain(rest).find(|&db| {
-        let db = &databases[db];
-        db.tables
-            .iter()
-            .chain(&db.views)
-            .any(|table| table.name.eq_ignore_ascii_case(&trigger.on))
-    })
+    let named: Vec<(usize, &Table)> = (temp.into_iter().chain(main).chain(rest))
+        .filter_map(|db| {
+            let found = databases[db].tables.iter().chain(&databases[db].views);
+            let table = found
+                .into_iter()
+                .find(|table| table.name.eq_ignore_ascii_case(&trigger.on))?;
+            Some((db, table))
+        })
+        .collect();
+    let bound = (named.len() > 1)
+        .then(|| {
+            (named.iter())
+                .find(|(db, table)| fires(conn, watch, &databases[*db].name, table, &trigger.name))
+        })
+        .flatten();
+    bound.or_else(|| named.first()).map(|(db, _)| *db)
+}
+
+/// Whether a statement changing `db`'s `table` would run TEMP trigger
+/// `trigger`: each kind is prepared, never run, with the authorizer watching
+/// for actions the trigger's program is compiled to take.
+fn fires(conn: &Connection, watch: &Watch, db: &str, table: &Table, trigger: &str) -> bool {
+    let ask = |name: Option<String>| {
+        *watch.probe.lock().unwrap_or_else(PoisonError::into_inner) = name;
+    };
+    watch.probed.store(false, Ordering::Release);
+    ask(Some(trigger.to_owned()));
+    let target = format!("{}.{}", quoted(db), quoted(&table.name));
+    let set: Vec<String> = (table.columns.iter())
+        .filter(|column| !column.hidden)
+        .map(|column| format!("{0} = {0}", quoted(&column.name)))
+        .collect();
+    let probes = [
+        format!("DELETE FROM {target}"),
+        format!("INSERT INTO {target} DEFAULT VALUES"),
+        format!("UPDATE {target} SET {}", set.join(", ")),
+    ];
+    for probe in probes {
+        // A view takes only the changes it has triggers for: the others
+        // fail to prepare.
+        let _ = conn.prepare(&probe);
+    }
+    ask(None);
+    watch.probed.load(Ordering::Acquire)
 }
 
 /// The database a `CREATE TRIGGER` statement's `ON` clause names, if it

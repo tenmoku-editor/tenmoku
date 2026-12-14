@@ -728,6 +728,15 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `references_panel.select_next` | Select Next Reference | <kbd>↓</kbd>, <kbd>J</kbd> | <kbd>Down</kbd>, <kbd>J</kbd> |
 | `references_panel.select_prev` | Select Previous Reference | <kbd>↑</kbd>, <kbd>K</kbd> | <kbd>Up</kbd>, <kbd>K</kbd> |
 
+## `results`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `results.copy_rows_csv` | Results: Copy Loaded Rows as CSV | — | — |
+| `results.copy_rows_json` | Results: Copy Loaded Rows as JSON | — | — |
+| `results.copy_rows_tsv` | Results: Copy Loaded Rows as TSV | — | — |
+| `results.export` | Results: Export Results… | — | — |
+
 ## `runs`
 
 | ID | Title | macOS | Linux and Windows |

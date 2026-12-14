@@ -2463,6 +2463,7 @@ dependencies = [
  "futures",
  "kiln-l10n",
  "rusqlite",
+ "serde_json",
  "tempfile",
 ]
 

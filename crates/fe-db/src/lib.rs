@@ -13,7 +13,7 @@
 //!
 //! [`Database`] is an open connection, so far to SQLite files only: runs of
 //! statements with their rows paged out ([`Run`], [`RunEvent`]), cancel, and
-//! the [`Schema`]. Its work happens on a worker thread of its own, never the
+//! the [`Schema`]. [`write_csv`], [`JsonWriter`] and [`tsv_line`] write results out. Its work happens on a worker thread of its own, never the
 //! caller's. Connections are read-only by default and hardened against a
 //! hostile file (`src/sqlite.rs` says how, and why).
 //!
@@ -21,13 +21,17 @@
 
 mod connection;
 mod effect;
+mod export;
 mod schema;
 mod sqlite;
 mod statements;
 mod value;
 
-pub use connection::{Database, DbError, OpenOptions, PAGE, Run, RunEvent};
+pub use connection::{
+    Batch, Database, DbError, OpenOptions, PAGE, Run, RunAll, RunAllError, RunEvent,
+};
 pub use effect::{Destructive, Effect, effect, kind};
+pub use export::{JsonWriter, tsv_line, write_csv, write_csv_header, write_json};
 pub use schema::{ColumnInfo, Index, Schema, SchemaDb, Table};
 pub use sqlite::BUSY_TIMEOUT;
 pub use statements::{Dialect, Statement, statement_at, statements, statements_in};

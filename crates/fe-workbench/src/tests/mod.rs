@@ -278,6 +278,7 @@ mod project_os_commands;
 mod project_panel;
 #[cfg(target_os = "macos")]
 mod project_undo;
+mod query_results_export;
 mod query_results_view;
 pub(crate) mod quick_open;
 mod quick_open_races;

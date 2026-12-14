@@ -638,13 +638,7 @@ impl Workbench {
     /// `sql.cancel`: stops the statement running in the active results
     /// view, or in the active editor's.
     pub(crate) fn cancel_sql(&mut self, cx: &mut Context<Self>) {
-        let active = (self.pane().read(cx).active_item())
-            .and_then(|item| item.to_any_view().downcast::<QueryResultsView>().ok());
-        let view = active.or_else(|| {
-            let editor = self.active_editor(cx)?;
-            view_of(&Source::Editor(editor.entity_id()), cx)
-        });
-        if let Some(view) = view {
+        if let Some(view) = self.shown_results(cx) {
             view.update(cx, |view, cx| view.cancel(cx));
         }
     }
