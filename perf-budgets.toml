@@ -151,3 +151,26 @@ row = "PERF.md § Project search: rare regex with a text anchor (317 ms)"
 bench = "fe-project/search"
 fastest_ms = 3.7
 row = "PERF.md § Project search: time to first batch (3.1 ms)"
+
+# Ask the Codebase's index over 10,000 files
+# (cargo bench -p fe-nav --bench nav -- "code search").
+
+[bench."code search 10k files/build default threads"]
+bench = "fe-nav/nav"
+fastest_ms = 1620
+row = "PERF.md § Code search: build, default threads (1.35 s)"
+
+[bench."code search 10k files/query 3 words"]
+bench = "fe-nav/nav"
+fastest_ms = 5.6
+row = "PERF.md § Code search: query, 3 words (4.65 ms)"
+
+[bench."code search 10k files/query rare identifier"]
+bench = "fe-nav/nav"
+fastest_ms = 0.28
+row = "PERF.md § Code search: query, rare identifier (229 µs)"
+
+[bench."code search 10k files/query 8 words"]
+bench = "fe-nav/nav"
+fastest_ms = 2.6
+row = "PERF.md § Code search: query, 8 words (2.19 ms)"

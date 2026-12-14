@@ -72,7 +72,8 @@ lowering one after a speed-up doesn't.
   listed as not measured. Without either flag the output is as it was.
 - `[bench]` holds criterion cases by full id: the keystroke bench's
   `type/small` and `type/10k-rust`, the project tree's open, Cmd-P over
-  100k paths and project search over 40 MB. `scripts/bench-budgets.sh
+  100k paths, project search over 40 MB and the code search index's build
+  and queries. `scripts/bench-budgets.sh
   [criterion-dir [budgets-file]]` compares each case's fastest sample under
   `target/criterion` (several rounds' trees count, as for bench-compare.sh)
   with its `fastest_ms`; a result file it can't read stops it (exit 2). The
@@ -1305,34 +1306,36 @@ scores more candidates.
 ### Code search (Ask the Codebase)
 
 `cargo bench -p fe-nav --bench nav -- "code search"`: `CodeIndex` over the
-same corpus. Two runs on the M3 Max, measured 2026-12-10 at a load average
-of 48 to 60 with 15 of 16 GB of swap in use, so every time here is inflated
-and only the order of magnitude holds. Medians of the second run, with the
-fastest sample of either run in brackets.
-
-**Over target.** `approx_bytes` is 157.5 MB against 80 MB, and a 3-word
-query's fastest is 570 ms against 20 ms. The times were taken under load; the
-size doesn't depend on it. T2482 (search) and T2483 (postings and size) tune
-the index, and the cases get budgets in `perf-budgets.toml` once it is
-measured again (T2484).
+same corpus. Measured 2026-12-14 on the M3 Max, **under load**, not on a
+quiet Mac: other lanes held the 1-minute load average at 10 to 19, with 18
+of 19 GB of swap in use. Three rounds, each running the code from before the
+tuning and then the tuned code back to back. Medians of the second round,
+with the fastest sample of any round in brackets.
 
 **Index after the build:** 10,000 files, 300,001 chunks, 270,479 terms,
-6,578,859 postings, `approx_bytes` 157.5 MB (not capped). The first build
-grew the peak RSS from 14 MB to 160 to 187 MB (+146 to +173 MB), measured in
+6,578,859 postings, `approx_bytes` 75.8 MB (not capped). The first build
+grew the peak RSS from 8 MB to 141 to 148 MB (+133 to +140 MB), measured in
 a process that builds nothing else.
 
-| Case | Time | Target |
+| Case | Time | Limit (fastest) |
 |---|---|---|
-| build, default threads | 7.52 s (5.90 s) | none |
-| query, 3 words (`where do we update the frame`) | 1.72 s (570 ms), **over** | 20 ms, fastest |
-| query, rare identifier (`rare_needle_fn`) | 1.62 s (710 ms) | none |
-| query, 8 words | 0.96 s (560 ms) | none |
+| build, default threads | 1.52 s (1.35 s) | 1.62 s |
+| query, 3 words (`where do we update the frame`) | 4.73 ms (4.65 ms) | 5.6 ms |
+| query, rare identifier (`rare_needle_fn`) | 247 µs (229 µs) | 280 µs |
+| query, 8 words | 2.23 ms (2.19 ms) | 2.6 ms |
 
-The symbol index on this corpus builds in 2.08 s and takes 63.5 MB; the code
-index's fastest build is nearly three times that time (the two were measured
-under different loads), and it takes two and a half times the memory. The
-rare identifier is no cheaper than the 3-word query because it is also
-searched by its parts, and `fn` is in nearly every chunk.
+The limits are `perf-budgets.toml`'s, the fastest sample plus about 20%.
+The times swung with the load: the fastest sample of a round ran from 1.35
+to 2.20 s for the build, 4.65 to 7.33 ms for 3 words and 2.19 to 2.94 ms for
+8 words, so a single round on a busy machine can be over its limit. Because
+the samples come from loaded runs, the limits may be loose on a quiet Mac.
+
+Delta-encoded postings, trimmed when the build finishes (T2483), and dense
+per-chunk scoring in which a word in most chunks adds no hits of its own
+(T2482) took `approx_bytes` from 157.5 MB to 75.8 MB and the 3-word query's
+fastest from 570 ms (2026-12-10, under heavier load) to 4.65 ms; the code
+from before them, run alongside, took 158 ms, so much of the 570 ms was the
+load. The symbol index on this corpus builds in 2.08 s and takes 63.5 MB.
 
 ### Language server answers: locations in unopened files
 

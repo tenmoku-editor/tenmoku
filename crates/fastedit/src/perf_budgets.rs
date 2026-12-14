@@ -110,6 +110,15 @@ pub(crate) const BENCH_CASES: &[(&str, &[&str])] = &[
             "search 10k files/first batch",
         ],
     ),
+    (
+        "fe-nav/nav",
+        &[
+            "code search 10k files/build default threads",
+            "code search 10k files/query 3 words",
+            "code search 10k files/query rare identifier",
+            "code search 10k files/query 8 words",
+        ],
+    ),
 ];
 
 /// A parsed budgets file.
