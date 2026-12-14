@@ -25,7 +25,7 @@ It refuses a binary that is not for the target's OS and architecture, and a Linu
 dynamically linked. No per-archive .sha256 is written: the signed sums file stands for them.
 
 With --sums, writes DIR/tenmoku-server-<version>-SHA256SUMS over the three archives in DIR (all
-three must be there) and, when TENMOKU_UPDATE_PRIVATE_KEY is set, signs it with --signer
+three must be there) and, when a private key is set, signs it with --signer
 (sign_update_feed, crates/fastedit/examples/sign_update_feed.rs) into SHA256SUMS.sig. The key goes
 to the signer on stdin only, and the public half the signer reports must be
 TENMOKU_UPDATE_PUBLIC_KEY, which the client checks the signature with; otherwise no .sig is left.
@@ -44,8 +44,9 @@ fails and writes nothing.
   --out DIR         where the archive or sums go (default: dist)
   -h, --help        this text
 
-  TENMOKU_UPDATE_PRIVATE_KEY   the base64 Ed25519 private key (a 32-byte seed)
-  TENMOKU_UPDATE_PUBLIC_KEY    its public half, as the app builds it in
+  TENMOKU_UPDATE_PRIVATE_KEY       the base64 Ed25519 private key (a 32-byte seed), or
+  TENMOKU_UPDATE_PRIVATE_KEY_FILE  a file holding it (not both)
+  TENMOKU_UPDATE_PUBLIC_KEY        its public half, as the app builds it in
 
 It prints the archive's or the sums file's path last and exits non-zero on any failure.
 EOF
@@ -60,9 +61,10 @@ need_arg() {
 	[ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value (see --help)"
 }
 
+# shellcheck source=/dev/null
+. "$here/lib/update-signing.sh"
 # The key, out of the environment before anything else runs, so only the signer sees it.
-private_key=${TENMOKU_UPDATE_PRIVATE_KEY:-}
-unset TENMOKU_UPDATE_PRIVATE_KEY
+take_private_key
 
 target="" binary="" sums="" signer="" require="" version="" out=dist
 while [ $# -gt 0 ]; do
@@ -116,7 +118,8 @@ if [ -n "$sums" ]; then
 	[ -z "$binary" ] || die "--binary is for --target"
 	name="tenmoku-server-$version-SHA256SUMS"
 	rm -f "$out/$name" "$out/$name.sig"
-	[ -n "$private_key" ] || [ -z "$require" ] ||
+	private_key_source
+	[ -n "$key_from" ] || [ -z "$require" ] ||
 		die "no TENMOKU_UPDATE_PRIVATE_KEY, and --require-signature: $name would be unsigned, and no client installs from it"
 	# The || after the subshell turns errexit off inside it, so every step there exits itself.
 	(
@@ -128,21 +131,14 @@ if [ -n "$sums" ]; then
 		done
 	) >"$out/$name.tmp" || { rm -f "$out/$name.tmp"; exit 1; }
 	mv "$out/$name.tmp" "$out/$name"
-	if [ -z "$private_key" ]; then
+	if [ -z "$key_from" ]; then
 		echo "build-tenmoku-server: $name is left unsigned: no TENMOKU_UPDATE_PRIVATE_KEY" >&2
 	else
 		public_key=${TENMOKU_UPDATE_PUBLIC_KEY:-}
 		[ -n "$public_key" ] || die "a private key but no TENMOKU_UPDATE_PUBLIC_KEY: the client would have no key to check the sums with"
 		[ -n "$signer" ] || die "--signer is required to sign the sums"
 		[ -x "$signer" ] || die "no signer at $signer"
-		# printf is a builtin: the key reaches the signer's stdin and no argv.
-		signed=$(printf '%s' "$private_key" | "$signer" sign "$out/$name") ||
-			{ rm -f "$out/$name.sig"; die "signing $name failed"; }
-		if [ "$signed" != "$public_key" ]; then
-			rm -f "$out/$name.sig"
-			die "the private key's public half is not TENMOKU_UPDATE_PUBLIC_KEY; no signature written"
-		fi
-		[ -s "$out/$name.sig" ] || die "the signer wrote no $name.sig"
+		sign_feed "$signer" "$out/$name"
 	fi
 	echo "$out/$name"
 	exit 0

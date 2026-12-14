@@ -74,44 +74,8 @@ die() {
 	exit 1
 }
 
-# The private key, from TENMOKU_UPDATE_PRIVATE_KEY or _FILE: sets key_from, or dies.
-private_key_source() {
-	if [ -n "${TENMOKU_UPDATE_PRIVATE_KEY:-}" ] && [ -n "${TENMOKU_UPDATE_PRIVATE_KEY_FILE:-}" ]; then
-		die "set TENMOKU_UPDATE_PRIVATE_KEY or TENMOKU_UPDATE_PRIVATE_KEY_FILE, not both"
-	elif [ -n "${TENMOKU_UPDATE_PRIVATE_KEY:-}" ]; then
-		key_from="TENMOKU_UPDATE_PRIVATE_KEY"
-	elif [ -n "${TENMOKU_UPDATE_PRIVATE_KEY_FILE:-}" ]; then
-		key_from="TENMOKU_UPDATE_PRIVATE_KEY_FILE"
-		[ -r "$TENMOKU_UPDATE_PRIVATE_KEY_FILE" ] ||
-			die "cannot read TENMOKU_UPDATE_PRIVATE_KEY_FILE: $TENMOKU_UPDATE_PRIVATE_KEY_FILE"
-	else
-		key_from=""
-	fi
-}
-
-# Reads the private key named by key_from into private_key or private_key_file and takes both
-# key variables out of the environment, so only the signer ever sees the key.
-take_private_key() {
-	private_key=${TENMOKU_UPDATE_PRIVATE_KEY:-}
-	private_key_file=${TENMOKU_UPDATE_PRIVATE_KEY_FILE:-}
-	unset TENMOKU_UPDATE_PRIVATE_KEY TENMOKU_UPDATE_PRIVATE_KEY_FILE
-}
-
-# Signs feed file $2 with signer $1, the key (take_private_key's) on its stdin only, and checks
-# its public half is TENMOKU_UPDATE_PUBLIC_KEY: no .sig is left otherwise.
-sign_feed() {
-	rm -f "$2.sig"
-	if [ "$key_from" = TENMOKU_UPDATE_PRIVATE_KEY ]; then
-		# printf is a builtin: the key reaches the signer's stdin and no argv.
-		signed=$(printf '%s' "$private_key" | "$1" sign "$2") || die "signing $2 failed"
-	else
-		signed=$("$1" sign "$2" <"$private_key_file") || die "signing $2 failed"
-	fi
-	if [ "$signed" != "$TENMOKU_UPDATE_PUBLIC_KEY" ]; then
-		rm -f "$2.sig"
-		die "the private key's public half is not TENMOKU_UPDATE_PUBLIC_KEY; no signature written"
-	fi
-}
+# shellcheck source=/dev/null
+. "$here/lib/update-signing.sh"
 
 # The vpk in VPK, PATH or ~/.dotnet/tools, checked against the crate's pin unless dry ($1).
 find_vpk() {
@@ -203,6 +167,7 @@ pack_linux() {
 	[ -f "$pack_dir/tenmoku" ] || die "no tenmoku in $pack_dir"
 	[ -d "$pack_dir/Licenses" ] || die "no Licenses/ in $pack_dir"
 
+	take_private_key
 	private_key_source
 	public_key=${TENMOKU_UPDATE_PUBLIC_KEY:-}
 	case "$public_key" in
@@ -215,7 +180,6 @@ pack_linux() {
 		[ -n "$signer" ] || die "--signer is required to sign the feed"
 		[ -n "$dry_run" ] || [ -x "$signer" ] || die "no signer at $signer"
 	fi
-	take_private_key
 	find_vpk "$dry_run"
 
 	work=$(mktemp -d)
@@ -297,6 +261,9 @@ if [ "${1:-}" = --linux ]; then
 	pack_linux "$@"
 fi
 
+# The key reaches the signer only: unexported before cargo, bundle-macos.sh and vpk run.
+take_private_key
+
 version=""
 feed=""
 out=""
@@ -346,17 +313,9 @@ public_key=$TENMOKU_UPDATE_PUBLIC_KEY
 case "$public_key" in
 *[!A-Za-z0-9+/=]*) die "TENMOKU_UPDATE_PUBLIC_KEY is not base64" ;;
 esac
-if [ -n "${TENMOKU_UPDATE_PRIVATE_KEY:-}" ] && [ -n "${TENMOKU_UPDATE_PRIVATE_KEY_FILE:-}" ]; then
-	die "set TENMOKU_UPDATE_PRIVATE_KEY or TENMOKU_UPDATE_PRIVATE_KEY_FILE, not both"
-elif [ -n "${TENMOKU_UPDATE_PRIVATE_KEY:-}" ]; then
-	key_from="TENMOKU_UPDATE_PRIVATE_KEY"
-elif [ -n "${TENMOKU_UPDATE_PRIVATE_KEY_FILE:-}" ]; then
-	key_from="TENMOKU_UPDATE_PRIVATE_KEY_FILE"
-	[ -r "$TENMOKU_UPDATE_PRIVATE_KEY_FILE" ] ||
-		die "cannot read TENMOKU_UPDATE_PRIVATE_KEY_FILE: $TENMOKU_UPDATE_PRIVATE_KEY_FILE"
-else
+private_key_source
+[ -n "$key_from" ] ||
 	die "no private key: set TENMOKU_UPDATE_PRIVATE_KEY or TENMOKU_UPDATE_PRIVATE_KEY_FILE (see --help)"
-fi
 
 app_identity=${VPK_SIGN_APP_IDENTITY:-}
 install_identity=${VPK_SIGN_INSTALL_IDENTITY:-}
@@ -427,11 +386,6 @@ vpk_version=$("$vpk" -h 2>&1 | sed -n 's/.*Velopack CLI \([^ ]*\).*/\1/p' | head
 
 mkdir -p "$out"
 
-# The key reaches the signer only: unexported before cargo, bundle-macos.sh and vpk run.
-private_key=${TENMOKU_UPDATE_PRIVATE_KEY:-}
-private_key_file=${TENMOKU_UPDATE_PRIVATE_KEY_FILE:-}
-unset TENMOKU_UPDATE_PRIVATE_KEY TENMOKU_UPDATE_PRIVATE_KEY_FILE
-
 TENMOKU_UPDATE_FEED="$feed" TENMOKU_UPDATE_PUBLIC_KEY="$public_key" \
 	cargo build --release -p fastedit --bin tenmoku --example sign_update_feed ||
 	die "cargo build failed"
@@ -443,17 +397,5 @@ env -u TENMOKU_FEED_URL -u TENMOKU_ED_PUBLIC_KEY -u SPARKLE_FRAMEWORK \
 "$@" || die "vpk pack failed"
 [ -f "$feed_file" ] || die "vpk wrote no $feed_file"
 
-rm -f "$feed_file.sig"
-if [ "$key_from" = TENMOKU_UPDATE_PRIVATE_KEY ]; then
-	# printf is a builtin: the key reaches the signer's stdin and no argv.
-	signed=$(printf '%s' "$private_key" | "$signer" sign "$feed_file") ||
-		die "signing $feed_file failed"
-else
-	signed=$("$signer" sign "$feed_file" <"$private_key_file") ||
-		die "signing $feed_file failed"
-fi
-if [ "$signed" != "$public_key" ]; then
-	rm -f "$feed_file.sig"
-	die "the private key's public half is not TENMOKU_UPDATE_PUBLIC_KEY; no signature written"
-fi
+sign_feed "$signer" "$feed_file"
 echo "$feed_file.sig"

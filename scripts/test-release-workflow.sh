@@ -1101,6 +1101,23 @@ TENMOKU_UPDATE_PRIVATE_KEY=secretseed TENMOKU_UPDATE_PUBLIC_KEY=AbCd= sums_run -
 [ -s "$sumsfile.sig" ] || fail "--require-signature with a key wrote no signature"
 ok "--sums --require-signature refuses to leave the sums unsigned"
 
+# The shared signing helper (scripts/lib/update-signing.sh): the key from a file, and a signer
+# that fails after writing a .sig, or writes an empty one or none, leaves no .sig.
+printf 'fileseed' >"$srv/key"
+# A subshell, as above: the key file must not outlive the call.
+(TENMOKU_UPDATE_PRIVATE_KEY='' TENMOKU_UPDATE_PRIVATE_KEY_FILE="$srv/key" TENMOKU_UPDATE_PUBLIC_KEY=AbCd= \
+	sums_run --signer "$srv/signer" --require-signature) || { cat "$srv/log"; fail "--sums with a key file failed"; }
+[ -s "$sumsfile.sig" ] && [ "$(cat "$srv/signer.stdin")" = fileseed ] || fail "the key file did not reach the signer's stdin"
+for body in 'echo sig >"$2.sig"; exit 1' ': >"$2.sig"; echo AbCd=' 'echo AbCd='; do
+	printf '%s\n' '#!/bin/sh' 'cat >/dev/null' "$body" >"$srv/bad-signer"
+	chmod 755 "$srv/bad-signer"
+	if TENMOKU_UPDATE_PRIVATE_KEY=secretseed TENMOKU_UPDATE_PUBLIC_KEY=AbCd= sums_run --signer "$srv/bad-signer"; then
+		fail "--sums passed with a signer doing: $body"
+	fi
+	[ ! -e "$sumsfile.sig" ] || fail "a .sig was left by a signer doing: $body"
+done
+ok "--sums takes the key from a file, and a failed signer or an empty or missing .sig leaves none"
+
 # The workflow's own sums step: a tag push, stable or preview, fails without the key (and so
 # publishes nothing, as publish needs this job); a manual run warns and goes on unsigned.
 step_body "Write and sign the tenmoku-server SHA256SUMS" >"$t/sums-step.sh"
