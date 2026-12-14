@@ -26,18 +26,25 @@
 //!   ascending, descending, then not: stably, numbers before text before
 //!   blobs, NULLs last. While more rows remain the header says only the
 //!   loaded rows are sorted.
-//! - **Schema changes.** Once a run that changed the schema (`CREATE`,
-//!   `ALTER`, `DROP` …) ends, its connection's schema is read again, so the
-//!   Databases panel shows the change.
+//! - **Schema changes.** As a statement that changed the schema (`CREATE`,
+//!   `ALTER`, `DROP` …) or ended a transaction is done, and again once its
+//!   run is over, its connection's schema is read again, so the Databases
+//!   panel shows the change.
+//! - **Production.** A production connection's header is in the warning
+//!   tone.
+//! - **Refused.** A run its read-only connection refused shows why, on the
+//!   error tint, and no results.
 
 use std::{
     cell::RefCell,
     cmp::Ordering,
     collections::HashMap,
+    future::Future,
     ops::Range,
     path::{Path, PathBuf},
+    pin::Pin,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -54,7 +61,10 @@ use gpui::{
 use kiln_l10n::{text, tr, verbatim};
 use kiln_shell::PaneItem;
 
-use crate::databases_store::{self, Connection, SchemaState};
+use crate::{
+    databases_store::{self, Connection},
+    sql_run::{self, Verdict},
+};
 
 /// The most rows a result set loads.
 pub(crate) const ROW_CAP: usize = 100_000;
@@ -90,6 +100,17 @@ pub(crate) fn view_of(source: &Source, cx: &App) -> Option<Entity<QueryResultsVi
     cx.try_global::<Views>()?.0.get(source)?.upgrade()
 }
 
+/// Whether a statement is running against connection `id`, from any view.
+pub(crate) fn run_in_progress(id: &str, cx: &App) -> bool {
+    (cx.try_global::<Views>().into_iter())
+        .flat_map(|views| views.0.values().filter_map(WeakEntity::upgrade))
+        .any(|view| {
+            let view = view.read(cx);
+            matches!(view.state, State::Running(_))
+                && view.connection.as_ref().is_some_and(|c| c.id == id)
+        })
+}
+
 /// Where a run is.
 #[derive(Clone, Debug, PartialEq)]
 enum State {
@@ -101,6 +122,11 @@ enum State {
     Cancelled,
     /// Statement `index` failed with the engine's message.
     Failed {
+        index: usize,
+        message: String,
+    },
+    /// Nothing ran: statement `index` writes, on a read-only connection.
+    Refused {
         index: usize,
         message: String,
     },
@@ -243,6 +269,8 @@ fn compare(a: &Value, b: &Value) -> Ordering {
         (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
         (Value::Integer(x), Value::Real(y)) => integer_real(*x, *y),
         (Value::Real(x), Value::Integer(y)) => integer_real(*y, *x).reverse(),
+        // `-0.0` equals `0.0`, as each does the integer 0.
+        (Value::Real(x), Value::Real(y)) if x == y => Ordering::Equal,
         (Value::Real(x), Value::Real(y)) => x.total_cmp(y),
         (Value::Text(x), Value::Text(y)) => x.cmp(y),
         (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
@@ -296,7 +324,7 @@ fn duration(elapsed: Duration) -> SharedString {
 }
 
 /// `text` cut to `max` characters, with an ellipsis if it was.
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_owned(),
@@ -327,13 +355,26 @@ fn segment(number: usize, statement: &str) -> SharedString {
 
 /// The run going, or the last.
 struct Live {
-    /// `None` until the database is open.
+    /// `None` until the database is open, and once the run is over.
     run: Option<Run>,
-    database: Option<Arc<Database>>,
+    /// The store's, which closes it.
+    database: Option<Weak<Database>>,
     /// A page asked for and not yet come.
     fetching: bool,
     _task: Task<()>,
     ticker: Task<()>,
+}
+
+/// What a run does once its database is open.
+enum Step {
+    /// It's started: its events.
+    Run(async_channel::Receiver<RunEvent>),
+    /// The connection changed: wait for this database instead.
+    Reopen(Task<Option<Result<Arc<Database>, DbError>>>),
+    /// The connection turned production: run only if this says to.
+    Ask(Pin<Box<dyn Future<Output = bool>>>),
+    /// Nothing runs.
+    Stop,
 }
 
 /// What [`QueryResultsView::run`] runs.
@@ -342,6 +383,8 @@ pub(crate) struct Request {
     pub(crate) sql: String,
     /// The connection's database, being opened.
     pub(crate) database: Task<Option<Result<Arc<Database>, DbError>>>,
+    /// The user said to run it on production.
+    pub(crate) confirmed: bool,
 }
 
 /// A run's results, as a pane item. See the module's docs.
@@ -382,7 +425,22 @@ impl QueryResultsView {
             table.set_look(TableLook::from_theme(cx), cx);
             table
         });
-        let subscription = cx.subscribe_in(&table, window, Self::table_event);
+        let store = databases_store::store(cx);
+        let subscriptions = vec![
+            cx.subscribe_in(&table, window, Self::table_event),
+            // The connection's name and flags, as they change.
+            cx.observe(&store, |view, store, cx| {
+                let Some(shown) = &view.connection else {
+                    return;
+                };
+                if let Some(now) = store.read(cx).connection(&shown.id)
+                    && now != shown
+                {
+                    view.connection = Some(now.clone());
+                    cx.notify();
+                }
+            }),
+        ];
         let this = cx.weak_entity();
         let views = &mut cx.default_global::<Views>().0;
         views.retain(|_, view| view.upgrade().is_some());
@@ -402,33 +460,41 @@ impl QueryResultsView {
             row_cap: ROW_CAP,
             live: None,
             table,
-            _subscriptions: vec![subscription],
+            _subscriptions: subscriptions,
         }
     }
 
     /// Runs `request`, in place of the run shown, which is let go.
-    pub(crate) fn run(&mut self, request: Request, cx: &mut Context<Self>) {
+    pub(crate) fn run(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         let Request {
             connection,
             sql,
-            database,
+            mut database,
+            mut confirmed,
         } = request;
-        self.statements = (fe_db::statements(&sql, Dialect::Sqlite).into_iter())
-            .map(|statement| statement.range)
-            .collect();
-        self.sql = sql;
-        self.connection = Some(connection);
-        self.state = State::Running(Instant::now());
-        self.current = 0;
-        self.sets.clear();
-        self.changed = (0, 0);
-        self.shown = 0;
-        self.sort = None;
-        self.show_set(0, cx);
-        let task = cx.spawn(async move |view, cx| {
-            let database = database.await;
-            let Ok(Some(events)) = view.update(cx, |view, cx| view.opened(database, cx)) else {
-                return;
+        self.reset(connection, sql, State::Running(Instant::now()), cx);
+        let task = cx.spawn_in(window, async move |view, cx| {
+            let events = loop {
+                let opened = database.await;
+                let step = view.update_in(cx, |view, window, cx| {
+                    view.opened(opened, confirmed, window, cx)
+                });
+                match step {
+                    Ok(Step::Run(events)) => break events,
+                    Ok(Step::Reopen(again)) => database = again,
+                    Ok(Step::Ask(answer)) => {
+                        if !answer.await {
+                            view.update(cx, |view, cx| view.cancel(cx)).ok();
+                            return;
+                        }
+                        confirmed = true;
+                        let Ok(again) = view.update(cx, |view, cx| view.database(cx)) else {
+                            return;
+                        };
+                        database = again;
+                    }
+                    Ok(Step::Stop) | Err(_) => return,
+                }
             };
             while let Ok(event) = events.recv().await {
                 let finished = event == RunEvent::Finished;
@@ -447,6 +513,36 @@ impl QueryResultsView {
         });
         self.tick(cx);
         cx.notify();
+    }
+
+    /// Refuses to run `sql` on read-only `connection`, saying why of its
+    /// statement `index`, in place of the run shown, which is let go.
+    pub(crate) fn refuse(
+        &mut self,
+        connection: Connection,
+        sql: String,
+        index: usize,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.live = None;
+        self.reset(connection, sql, State::Refused { index, message }, cx);
+    }
+
+    /// Shows `sql` of `connection` in `state`, with no results.
+    fn reset(&mut self, connection: Connection, sql: String, state: State, cx: &mut Context<Self>) {
+        self.statements = (fe_db::statements(&sql, Dialect::Sqlite).into_iter())
+            .map(|statement| statement.range)
+            .collect();
+        self.sql = sql;
+        self.connection = Some(connection);
+        self.state = state;
+        self.current = 0;
+        self.sets.clear();
+        self.changed = (0, 0);
+        self.shown = 0;
+        self.sort = None;
+        self.show_set(0, cx);
     }
 
     /// Redraws once a second while running, so its time ticks.
@@ -468,34 +564,76 @@ impl QueryResultsView {
         }
     }
 
-    /// The database is open, or failed to: the run starts on it, and its
-    /// events are what's waited for next.
+    /// The connection's database, being opened.
+    fn database(&self, cx: &mut Context<Self>) -> Task<Option<Result<Arc<Database>, DbError>>> {
+        let Some(connection) = &self.connection else {
+            return Task::ready(None);
+        };
+        let id = connection.id.clone();
+        databases_store::store(cx).update(cx, |store, cx| store.database(&id, cx))
+    }
+
+    /// The database is open, or failed to. The connection may have changed
+    /// meanwhile, so it's asked again what it allows, and the run starts
+    /// only then.
     fn opened(
         &mut self,
         database: Option<Result<Arc<Database>, DbError>>,
+        confirmed: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<async_channel::Receiver<RunEvent>> {
+    ) -> Step {
         if !matches!(self.state, State::Running(_)) {
-            return None;
+            return Step::Stop;
         }
         let database = match database {
-            Some(Ok(database)) => database,
+            Some(Ok(database)) => Some(database),
             Some(Err(error)) => {
                 self.fail(0, error.to_string(), cx);
-                return None;
+                return Step::Stop;
             }
-            None => {
-                let message = tr!("workbench-sql-results-connection-gone").to_string();
-                self.fail(0, message, cx);
-                return None;
-            }
+            None => None,
         };
+        let store = databases_store::store(cx);
+        let connection = (self.connection.as_ref())
+            .and_then(|shown| store.read(cx).connection(&shown.id).cloned());
+        let Some((database, connection)) = database.zip(connection) else {
+            let message = tr!("workbench-sql-results-connection-gone").to_string();
+            self.fail(0, message, cx);
+            return Step::Stop;
+        };
+        if !store.read(cx).is_current(&connection.id, &database) {
+            return Step::Reopen(self.database(cx));
+        }
+        match sql_run::verdict(&connection, &self.sql) {
+            Verdict::Refuse { index, message } => {
+                let sql = std::mem::take(&mut self.sql);
+                self.refuse(connection, sql, index, message, cx);
+                return Step::Stop;
+            }
+            Verdict::Ask(lines) if !confirmed => {
+                let answer = sql_run::ask(&connection.name, &lines, window, cx);
+                return Step::Ask(Box::pin(answer));
+            }
+            Verdict::Run | Verdict::Confirmed | Verdict::Ask(_) => {}
+        }
         let run = database.run(self.sql.clone(), Dialect::Sqlite);
         let events = run.events.clone();
-        let live = self.live.as_mut()?;
+        // Followed by the store too, as this view may be rerun or closed
+        // before it hears what the run did.
+        if (0..self.statements.len()).any(|index| self.changes_schema(index))
+            && let Some(connection) = &self.connection
+        {
+            let id = connection.id.clone();
+            let store = databases_store::store(cx);
+            store.update(cx, |store, cx| store.refresh_after_run(id, &database, cx));
+        }
+        let Some(live) = self.live.as_mut() else {
+            return Step::Stop;
+        };
         live.run = Some(run);
-        live.database = Some(database);
-        Some(events)
+        live.database = Some(Arc::downgrade(&database));
+        Step::Run(events)
     }
 
     fn fail(&mut self, index: usize, message: String, cx: &mut Context<Self>) {
@@ -538,31 +676,38 @@ impl QueryResultsView {
             } => self.statement_done(changed, elapsed, more, cx),
             RunEvent::Error { index, error } => {
                 self.transaction_changed(cx);
-                if let Some(live) = &mut self.live {
-                    live.fetching = false;
-                }
+                // A run holding rows, ended by a later run on the
+                // connection: what it shows stands, cut.
+                let held = self.state == State::Done && error == DbError::Interrupted;
+                self.end_run(held);
                 match error {
-                    // A run holding rows, ended by a later run on the
-                    // connection: what it shows stands, with no more.
-                    DbError::Interrupted if self.state == State::Done => {
-                        if let Some(set) = self.sets.last_mut()
-                            && set.more
-                        {
-                            set.more = false;
-                            set.cut = true;
-                        }
-                    }
+                    _ if held => {}
                     DbError::Interrupted => self.state = State::Cancelled,
                     error => self.fail(index, error.to_string(), cx),
                 }
             }
             RunEvent::Finished => {
+                self.end_run(false);
                 if matches!(self.state, State::Running(_)) {
                     self.state = State::Done;
                 }
             }
         }
         cx.notify();
+    }
+
+    /// The run is over: no set has more rows to fetch, `cut` saying that
+    /// one which had them is left short.
+    fn end_run(&mut self, cut: bool) {
+        if let Some(live) = &mut self.live {
+            live.fetching = false;
+            live.run = None;
+        }
+        for set in &mut self.sets {
+            if std::mem::take(&mut set.more) {
+                set.cut |= cut;
+            }
+        }
     }
 
     fn statement_done(
@@ -611,7 +756,7 @@ impl QueryResultsView {
     /// statement, from whichever view: false before the run has started.
     pub(crate) fn in_transaction(&self) -> bool {
         (self.live.as_ref())
-            .and_then(|live| live.database.as_ref())
+            .and_then(|live| live.database.as_ref()?.upgrade())
             .is_some_and(|database| database.in_transaction())
     }
 
@@ -635,14 +780,24 @@ impl QueryResultsView {
         }
     }
 
-    /// Whether statement `index` changes the schema: `CREATE`, `ALTER`,
-    /// `DROP` and the like.
+    /// Whether statement `index` may change what a schema read finds:
+    /// `CREATE`, `ALTER`, `DROP` and the like, or the end of a transaction,
+    /// which may have held one.
     fn changes_schema(&self, index: usize) -> bool {
-        matches!(
-            fe_db::effect(self.statement_text(index), Dialect::Sqlite),
+        let statement = self.statement_text(index);
+        match fe_db::effect(statement, Dialect::Sqlite) {
             Effect::Schema
-                | Effect::Destructive(fe_db::Destructive::Drop | fe_db::Destructive::AlterDrop)
-        )
+            | Effect::Destructive(fe_db::Destructive::Drop | fe_db::Destructive::AlterDrop) => true,
+            Effect::Transaction => {
+                let verb = statement.split(|c: char| !c.is_ascii_alphabetic()).next();
+                verb.is_some_and(|verb| {
+                    ["COMMIT", "END", "ROLLBACK", "RELEASE"]
+                        .iter()
+                        .any(|end| verb.eq_ignore_ascii_case(end))
+                })
+            }
+            _ => false,
+        }
     }
 
     /// Reads the connection's schema again, as a statement just changed it,
@@ -655,7 +810,7 @@ impl QueryResultsView {
         let id = connection.id.clone();
         let store = databases_store::store(cx);
         store.update(cx, |store, cx| {
-            if store.schema_state(&id) != SchemaState::Unread {
+            if store.schema_state(&id) != databases_store::SchemaState::Unread {
                 store.refresh(&id, cx);
             }
         });
@@ -750,6 +905,9 @@ impl QueryResultsView {
         let Some(set) = self.sets.get(self.shown) else {
             return;
         };
+        if self.state != State::Done {
+            return;
+        }
         let Some(live) = self.live.as_mut() else {
             return;
         };
@@ -794,7 +952,7 @@ impl QueryResultsView {
     /// the run's first; its first line, cut.
     pub(crate) fn first_line(&self) -> String {
         let index = match (&self.state, self.sets.get(self.shown)) {
-            (State::Failed { index, .. }, _) => *index,
+            (State::Failed { index, .. } | State::Refused { index, .. }, _) => *index,
             (_, Some(set)) => set.index,
             _ => 0,
         };
@@ -818,7 +976,9 @@ impl QueryResultsView {
                 number = index + 1,
                 message = message.clone()
             ),
-            State::Failed { message, .. } => message.clone().into(),
+            State::Failed { message, .. } | State::Refused { message, .. } => {
+                message.clone().into()
+            }
             State::Done => match set {
                 Some(set) => {
                     let loaded = set.rows.borrow().len();
@@ -891,7 +1051,7 @@ impl QueryResultsView {
             let badge = if connection.production {
                 Some(badge(
                     tr!("workbench-databases-production"),
-                    tone(BadgeTone::Error),
+                    tone(BadgeTone::Warning),
                 ))
             } else if connection.read_only {
                 Some(badge(
@@ -908,7 +1068,8 @@ impl QueryResultsView {
                 .child(div().child(connection.name.clone()))
                 .children(badge)
         });
-        let failed = matches!(self.state, State::Failed { .. });
+        let failed = self.failed();
+        let production = self.connection.as_ref().is_some_and(|c| c.production);
         let running = matches!(self.state, State::Running(_));
         let this = cx.weak_entity();
         let cancel = running.then(|| {
@@ -959,6 +1120,9 @@ impl QueryResultsView {
             .py_1()
             .border_b_1()
             .border_color(colors.border.subtle)
+            .when(production, |header| {
+                header.bg(tone(BadgeTone::Warning).opacity(0.12))
+            })
             .child(
                 div()
                     .flex()
@@ -992,6 +1156,11 @@ impl QueryResultsView {
             .children(summary)
             .children(segments)
             .children(self.note().map(|note| div().text_color(muted).child(note)))
+    }
+
+    /// Whether the header shows an error.
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self.state, State::Failed { .. } | State::Refused { .. })
     }
 
     fn statement_text(&self, index: usize) -> &str {
@@ -1083,10 +1252,6 @@ impl QueryResultsView {
 
     pub(crate) fn is_running(&self) -> bool {
         matches!(self.state, State::Running(_))
-    }
-
-    pub(crate) fn failed(&self) -> bool {
-        matches!(self.state, State::Failed { .. })
     }
 
     pub(crate) fn set_row_cap(&mut self, cap: usize) {

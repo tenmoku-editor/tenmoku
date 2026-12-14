@@ -116,6 +116,8 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `database.remove` | Database: Remove Connection | — | — |
 | `database.rename` | Database: Rename Connection… | — | — |
 | `database.show` | Database: Show Databases | — | — |
+| `database.toggle_production` | Database: Toggle Production | — | — |
+| `database.toggle_read_only` | Database: Toggle Read-Only | — | — |
 
 ## `debug`
 

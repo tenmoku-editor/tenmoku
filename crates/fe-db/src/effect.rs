@@ -91,6 +91,38 @@ pub fn effect(statement: &str, dialect: Dialect) -> Effect {
     .classify(&tokens)
 }
 
+/// What kind of statement `statement`, one statement's text, is, as a user
+/// would name it: its leading keyword, uppercased, with what it acts on for
+/// `CREATE`, `ALTER` and `DROP` (`DROP TABLE`). For a `WITH` query, the
+/// `DELETE`, `UPDATE`, `INSERT` or `REPLACE` it heads, if one. Empty when
+/// there's no word to name.
+pub fn kind(statement: &str, dialect: Dialect) -> String {
+    let mut depth = 0usize;
+    // The words outside parentheses.
+    let mut words = Lexer::new(statement, dialect).filter_map(|token| {
+        if token.is_punct(statement, b'(') {
+            depth += 1;
+        } else if token.is_punct(statement, b')') {
+            depth = depth.saturating_sub(1);
+        }
+        (depth == 0 && token.kind == TokenKind::Word)
+            .then(|| statement[token.range].to_ascii_uppercase())
+    });
+    let mut verb = words.next().unwrap_or_default();
+    if verb == "WITH" {
+        let headed =
+            words.find(|word| matches!(&**word, "DELETE" | "UPDATE" | "INSERT" | "REPLACE"));
+        verb = headed.unwrap_or(verb);
+    }
+    let object = matches!(&*verb, "CREATE" | "ALTER" | "DROP")
+        .then(|| words.find(|word| !matches!(&**word, "TEMP" | "TEMPORARY" | "UNIQUE" | "VIRTUAL")))
+        .flatten();
+    match object {
+        Some(object) => [verb, object].join(" "),
+        None => verb,
+    }
+}
+
 struct Classifier<'a> {
     text: &'a str,
     dialect: Dialect,

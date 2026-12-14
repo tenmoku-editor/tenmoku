@@ -11,18 +11,23 @@
 //!   looked.
 //! - **What.** Each [`Connection`]: an id, its name, the engine with what it
 //!   opens ([`Engine`]), and whether it's read-only or production, which
-//!   later cards act on.
+//!   running SQL acts on (`sql_run.rs`).
 //! - **Open databases.** A connection's [`fe_db::Database`] is opened the
 //!   first time its schema is asked for, off this thread (opening reads
 //!   the file), and closed when the connection is removed.
 //! - **Schemas.** Each connection's [`Schema`], as last read: [`refresh`]
 //!   reads it again and [`schema`] gives it. A read that lands after a newer
-//!   one was asked for, or after the connection went, is dropped.
+//!   one was asked for, or after the connection went, is dropped. A read
+//!   takes a database of its own first, then, once no run holds it, the one
+//!   runs use, which also sees that one's `TEMP` objects, attached databases
+//!   and uncommitted changes.
 //! - **Runs.** [`database`] gives a connection's database to run SQL on
 //!   (`sql_run.rs`), opening it first, off this thread, if it isn't: one a
 //!   connection, which every run shares, so statements share its
 //!   transaction. Schema reads have a database of their own, so a run
-//!   holding rows for the asking never holds them up.
+//!   holding rows for the asking never holds them up. Once the connection's
+//!   read-only flag changes, the next ask reopens it, unless a transaction
+//!   that may have written is open.
 //! - **Files' connections.** The connection a `.sql` file runs against, by
 //!   the file's canonical path, in `<state dir>/databases/files.json`,
 //!   written whole ([`write_atomic`]) each time one is chosen. A file whose
@@ -55,9 +60,9 @@ pub(crate) struct Connection {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) engine: Engine,
-    /// Writes are refused (card 7). Not yet acted on.
+    /// Writes are refused before they run, and it's opened read-only.
     pub(crate) read_only: bool,
-    /// Marked as production (card 7). Not yet acted on.
+    /// Writes ask first.
     pub(crate) production: bool,
 }
 
@@ -91,8 +96,9 @@ pub(crate) enum SchemaState {
 struct Opened {
     /// What schema reads use.
     database: Option<Arc<Database>>,
-    /// What runs use ([`DatabasesStore::database`]).
-    runs: Option<Arc<Database>>,
+    /// What runs use ([`DatabasesStore::database`]), and whether it was
+    /// opened read-only.
+    runs: Option<(Arc<Database>, bool)>,
     schema: SchemaState,
     /// The latest read's number: a read that lands with another is dropped.
     reading: u64,
@@ -188,22 +194,45 @@ impl DatabasesStore {
             return Task::ready(None);
         };
         let opened = self.opened.entry(id.to_owned()).or_default();
-        if let Some(database) = &opened.runs {
-            return Task::ready(Some(Ok(database.clone())));
+        let mut reopened = false;
+        if let Some((database, read_only)) = &opened.runs {
+            if usable(database, *read_only, &connection) {
+                return Task::ready(Some(Ok(database.clone())));
+            }
+            // Dropping it lets go of any rows it holds.
+            opened.runs = None;
+            reopened = true;
         }
         let id = id.to_owned();
         cx.spawn(async move |store, cx| {
+            let read_only = connection.read_only;
             let database = cx
                 .background_spawn(async move { open(&connection).map(Arc::new) })
                 .await;
             store
-                .update(cx, |store, _| {
+                .update(cx, |store, cx| {
                     let opened = store.opened.get_mut(&id)?;
                     // Another run may have opened it meanwhile.
-                    Some(database.map(|database| opened.runs.get_or_insert(database).clone()))
+                    let database = database.map(|database| {
+                        let (database, _) = opened.runs.get_or_insert((database, read_only));
+                        database.clone()
+                    });
+                    // The last one's `TEMP` objects went with it.
+                    if reopened && store.schema_state(&id) != SchemaState::Unread {
+                        store.refresh(&id, cx);
+                    }
+                    Some(database)
                 })
                 .ok()
                 .flatten()
+        })
+    }
+
+    /// Whether `database` is what connection `id` would run on now.
+    pub(crate) fn is_current(&self, id: &str, database: &Arc<Database>) -> bool {
+        let runs = self.opened.get(id).and_then(|opened| opened.runs.as_ref());
+        (self.connection(id).zip(runs)).is_some_and(|(connection, (runs, read_only))| {
+            Arc::ptr_eq(runs, database) && usable(runs, *read_only, connection)
         })
     }
 
@@ -260,6 +289,49 @@ impl DatabasesStore {
         true
     }
 
+    /// Sets whether connection `id` is read-only.
+    pub(crate) fn set_read_only(&mut self, id: &str, read_only: bool, cx: &mut Context<Self>) {
+        self.edit(id, cx, |connection| connection.read_only = read_only);
+    }
+
+    /// Sets whether connection `id` is production.
+    pub(crate) fn set_production(&mut self, id: &str, production: bool, cx: &mut Context<Self>) {
+        self.edit(id, cx, |connection| connection.production = production);
+    }
+
+    /// Changes connection `id`, if it's still saved, and writes the list.
+    fn edit(&mut self, id: &str, cx: &mut Context<Self>, edit: impl FnOnce(&mut Connection)) {
+        if let Some(connection) = self.connections.iter_mut().find(|c| c.id == id) {
+            edit(connection);
+            self.changed(cx);
+        }
+    }
+
+    /// Reads connection `id`'s schema again, if it has been read, once the
+    /// run just started on `database` is over, however it ends: finished,
+    /// cancelled, or replaced before anyone saw what it did.
+    pub(crate) fn refresh_after_run(
+        &mut self,
+        id: String,
+        database: &Database,
+        cx: &mut Context<Self>,
+    ) {
+        // Answered once the run is over.
+        let over = database.schema();
+        cx.spawn(async move |store, cx| {
+            // Read again whether or not that read worked.
+            drop(over.await);
+            store
+                .update(cx, |store, cx| {
+                    if store.schema_state(&id) != SchemaState::Unread {
+                        store.refresh(&id, cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
     /// Connection `id`'s schema as far as it's been read.
     pub(crate) fn schema_state(&self, id: &str) -> SchemaState {
         match self.opened.get(id) {
@@ -300,6 +372,7 @@ impl DatabasesStore {
         };
         opened.schema = SchemaState::Loading(before);
         let database = opened.database.clone();
+        let runs = opened.runs.as_ref().map(|(database, _)| database.schema());
         let id = id.to_owned();
         opened._task = Some(cx.spawn(async move |store, cx| {
             let read = cx
@@ -330,6 +403,22 @@ impl DatabasesStore {
                     cx.notify();
                 })
                 .ok();
+            let Some(Ok(schema)) = (match runs {
+                Some(runs) => Some(runs.await),
+                None => None,
+            }) else {
+                return;
+            };
+            store
+                .update(cx, |store, cx| {
+                    if let Some(opened) = store.opened.get_mut(&id)
+                        && opened.reading == reading
+                    {
+                        opened.schema = SchemaState::Read(schema);
+                        cx.notify();
+                    }
+                })
+                .ok();
         }));
         cx.notify();
     }
@@ -343,6 +432,13 @@ impl DatabasesStore {
         }
         cx.notify();
     }
+}
+
+/// Whether `database`, opened read-only or not, still serves `connection`'s
+/// runs: it's open as the connection now says, or closing it would roll back
+/// what a transaction wrote.
+fn usable(database: &Database, read_only: bool, connection: &Connection) -> bool {
+    read_only == connection.read_only || (!read_only && database.in_transaction())
 }
 
 /// Opens `connection`'s database. Blocks while the file's header is read.

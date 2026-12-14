@@ -245,6 +245,8 @@ const LISTED_ANYWHERE: &[&str] = &[
     "database.remove",
     "database.rename",
     "database.show",
+    "database.toggle_production",
+    "database.toggle_read_only",
     "debug.continue",
     "debug.evaluate",
     "debug.frame_down",

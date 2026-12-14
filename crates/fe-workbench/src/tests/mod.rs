@@ -319,6 +319,7 @@ mod sidebar_b3;
 mod splits;
 mod splits_followups;
 mod sql_run;
+mod sql_safety;
 mod status_bar;
 mod status_bar_b3;
 mod status_bar_go_to_line;

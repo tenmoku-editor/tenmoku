@@ -1651,6 +1651,27 @@ impl Workbench {
         self.open_database_table(cx.window, cx.cx);
     }
 
+    /// Database: Toggle Read-Only
+    ///
+    /// Makes the connection selected in the Databases panel, or the active
+    /// SQL file's, refuse statements that write, or lets them run again.
+    #[command(id = "database.toggle_read_only", context = "workbench && !remote")]
+    fn toggle_database_read_only_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.toggle_database_read_only(cx.window, cx.cx);
+    }
+
+    /// Database: Toggle Production
+    ///
+    /// Marks the connection selected in the Databases panel, or the active
+    /// SQL file's, as production, where statements that write ask first, or
+    /// unmarks it.
+    #[command(id = "database.toggle_production", context = "workbench && !remote")]
+    fn toggle_database_production_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.toggle_database_production(cx.window, cx.cx);
+    }
+
     // Running SQL from a `.sql` editor (sql_run.rs).
 
     /// Database: Run Statement

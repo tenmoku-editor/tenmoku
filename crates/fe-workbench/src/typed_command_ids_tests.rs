@@ -739,6 +739,16 @@ const MOVED: &[(&str, &str, &str)] = &[
         "workbench && !remote",
     ),
     (
+        "database.toggle_read_only",
+        "Database: Toggle Read-Only",
+        "workbench && !remote",
+    ),
+    (
+        "database.toggle_production",
+        "Database: Toggle Production",
+        "workbench && !remote",
+    ),
+    (
         "sql.run",
         "Database: Run Statement",
         "editor && sql && !remote",

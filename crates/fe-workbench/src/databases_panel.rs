@@ -17,7 +17,8 @@
 //! - **Commands** (`database.*`, in `workbench_commands.rs`) act on the
 //!   selected node's connection, or say to select one first. The header's ⋯
 //!   menu offers them. Enter or a double click on a table or view opens its
-//!   rows ([`OPEN_TABLE`], `sql_run.rs`).
+//!   rows ([`OPEN_TABLE`], `sql_run.rs`). The two toggles, of the read-only
+//!   and production flags, act on the active SQL file's connection too.
 //! - **Rename** opens a name field over the tree (kiln-ui's [`TextField`],
 //!   as the project tree's rename has): Enter renames, Escape or leaving
 //!   it doesn't.
@@ -42,6 +43,7 @@ use crate::{
     Workbench,
     databases_store::{self, Connection, DatabasesStore, SchemaState},
     dock::{DockOp, SidebarPanel},
+    sql_run,
     workbench::toast::Toast,
 };
 
@@ -975,6 +977,53 @@ impl Workbench {
             self.toasts.update(cx, |layer, cx| layer.push(notice, cx));
         }
         selected
+    }
+
+    /// The connection `database.toggle_*` act on: the panel's selected one
+    /// while the panel has focus, else the active SQL file's, else the
+    /// panel's selected one; with none, as [`Self::selected_database_node`].
+    fn toggled_connection(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<String> {
+        if self.refuse_remote_databases(cx) {
+            return None;
+        }
+        let in_panel = (self.dock().read(cx).databases())
+            .is_some_and(|panel| panel.focus_handle(cx).contains_focused(window, cx));
+        let editor = (self.active_editor(cx).cloned())
+            .filter(|editor| !in_panel && sql_run::is_sql(editor.read(cx)));
+        if let Some(connection) = editor.and_then(|editor| self.sql_connection(&editor, cx)) {
+            return Some(connection.id);
+        }
+        let node = self.selected_database_node(cx)?;
+        Some(node.connection().to_owned())
+    }
+
+    /// `database.toggle_read_only`.
+    pub(crate) fn toggle_database_read_only(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.toggled_connection(window, cx) {
+            self.toggle_connection_read_only(&id, cx);
+        }
+    }
+
+    /// `database.toggle_production`.
+    pub(crate) fn toggle_database_production(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.toggled_connection(window, cx) else {
+            return;
+        };
+        let store = databases_store::store(cx);
+        store.update(cx, |store, cx| {
+            if let Some(production) = store.connection(&id).map(|c| c.production) {
+                store.set_production(&id, !production, cx);
+            }
+        });
+        cx.notify();
     }
 
     /// `database.remove`: forgets the selected node's connection, closing

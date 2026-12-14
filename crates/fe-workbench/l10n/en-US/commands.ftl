@@ -51,6 +51,8 @@ command-database-refresh = Database: Refresh
 command-database-remove = Database: Remove Connection
 command-database-rename = Database: Rename Connection…
 command-database-show = Database: Show Databases
+command-database-toggle_production = Database: Toggle Production
+command-database-toggle_read_only = Database: Toggle Read-Only
 
 command-diagnostics-next = Go to Next Problem
 command-diagnostics-previous = Go to Previous Problem

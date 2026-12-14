@@ -16,21 +16,32 @@
 //!   covers ([`fe_db::statements_in`]), in the view below the editor, split
 //!   off if there's none, focus staying in the editor. No statement there
 //!   says so.
+//! - **Read-only and production.** Before a run, its statements are
+//!   classified ([`fe_db::effect`], an unrecognized one counting as a
+//!   write). On a read-only connection, one that writes refuses the whole
+//!   run, naming it. Else on a production connection, any that write ask
+//!   first, the destructive ones listed first, Cancel the default. The
+//!   flags are read again once the database is open, just before the run
+//!   ([`crate::query_results_view`]), as they may have changed meanwhile.
+//! - **The flags.** `database.toggle_read_only` and
+//!   `database.toggle_production` set them (`databases_panel.rs`). Turning
+//!   read-only off waits for a running query.
 //! - **`sql.cancel`** stops the statement running in the active results
 //!   view, or the active editor's.
 //! - **`database.open_table`** runs `SELECT *` of the table or view
 //!   selected in the Databases panel, in a view of its own: no buffer.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, future::Future, path::PathBuf, time::Duration};
 
-use fe_db::Dialect;
+use fe_db::{Destructive, Dialect, Effect};
 use fe_gpui::EditorView;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, Focusable as _, IntoElement as _,
-    ParentElement as _, SharedString, Styled as _, WeakEntity, Window, div,
+    ParentElement as _, PromptButton, PromptLevel, SharedString, Styled as _, Task, WeakEntity,
+    Window, div,
 };
 use kiln_l10n::{text, tr, verbatim};
-use kiln_shell::{ItemId, ModalId, StatusSide, picker::joined_label};
+use kiln_shell::{ItemId, ModalId, StatusSide, StatusTone, picker::joined_label};
 
 use crate::{
     Direction, Pane, Workbench,
@@ -38,7 +49,9 @@ use crate::{
     databases_store::{self, Connection, Engine},
     pane::file_name,
     picker::{Picker, PickerDelegate},
-    query_results_view::{QueryResultsView, Request, Source, view_of},
+    query_results_view::{
+        FIRST_LINE, QueryResultsView, Request, Source, cut, run_in_progress, view_of,
+    },
     workbench::toast::Toast,
 };
 
@@ -66,6 +79,15 @@ pub(crate) fn is_sql(view: &EditorView) -> bool {
     by_path || (view.syntax()).is_some_and(|syntax| syntax.language().name() == verbatim!("sql"))
 }
 
+/// The most writing statements the production prompt lists.
+const LISTED: usize = 5;
+
+/// The production prompt's Run button, after its Cancel.
+const RUN: usize = 1;
+
+/// How often a toggle looks whether the running query is over.
+const WAIT: Duration = Duration::from_millis(100);
+
 /// A window's SQL state.
 #[derive(Default)]
 pub(crate) struct SqlState {
@@ -76,7 +98,133 @@ pub(crate) struct SqlState {
     /// Editors' paths, canonical.
     canonical: HashMap<PathBuf, PathBuf>,
     /// What the status item says, as last set.
-    status: Option<SharedString>,
+    status: Option<(SharedString, bool)>,
+    /// Connections to make writable once their running query is over.
+    waiting: HashMap<String, Task<()>>,
+}
+
+/// What a connection's flags say of a run.
+#[derive(Debug)]
+pub(crate) enum Verdict {
+    Run,
+    /// The user said to run it on production.
+    Confirmed,
+    /// Statement `index` writes, on a read-only connection.
+    Refuse {
+        index: usize,
+        message: String,
+    },
+    /// These statements write, on a production connection.
+    Ask(Vec<String>),
+}
+
+/// Why a read-only connection refuses statement `number`.
+fn refusal(number: usize, statement: &str, effect: Effect) -> String {
+    if effect == Effect::Unknown {
+        return tr!("workbench-sql-read-only-unknown", number = number).to_string();
+    }
+    let kind = fe_db::kind(statement, Dialect::Sqlite);
+    let article = match kind.starts_with(['A', 'E', 'I', 'O', 'U']) {
+        true => verbatim!("an"),
+        false => verbatim!("a"),
+    };
+    tr!(
+        "workbench-sql-read-only",
+        number = number,
+        article = article,
+        kind = kind
+    )
+    .to_string()
+}
+
+/// A writing statement as the production prompt lists it: its first line,
+/// after why it's destructive if it is.
+fn listed(statement: &str, effect: Effect) -> String {
+    let line = statement.lines().next().unwrap_or_default();
+    let line = cut(line.trim_end().trim_end_matches(';').trim_end(), FIRST_LINE);
+    let Effect::Destructive(why) = effect else {
+        return line;
+    };
+    let kind = fe_db::kind(statement, Dialect::Sqlite);
+    let listed = match why {
+        Destructive::DeleteWithoutWhere | Destructive::UpdateWithoutWhere => tr!(
+            "workbench-sql-production-without-where",
+            kind = kind,
+            statement = line
+        ),
+        Destructive::AlterDrop => tr!(
+            "workbench-sql-production-alter-drop",
+            kind = kind,
+            statement = line
+        ),
+        Destructive::Drop | Destructive::Truncate => tr!(
+            "workbench-sql-production-destructive",
+            kind = kind,
+            statement = line
+        ),
+    };
+    listed.to_string()
+}
+
+/// What `connection`'s flags say of running `sql`.
+pub(crate) fn verdict(connection: &Connection, sql: &str) -> Verdict {
+    let writes: Vec<(usize, &str, Effect)> = (fe_db::statements(sql, Dialect::Sqlite).iter())
+        .enumerate()
+        .map(|(index, statement)| {
+            let text = statement.text(sql);
+            (index, text, fe_db::effect(text, Dialect::Sqlite))
+        })
+        .filter(|(_, _, effect)| !effect.is_read_only())
+        .collect();
+    let Some(&(index, text, effect)) = writes.first() else {
+        return Verdict::Run;
+    };
+    if connection.read_only {
+        let message = refusal(index + 1, text, effect);
+        return Verdict::Refuse { index, message };
+    }
+    if !connection.production {
+        return Verdict::Run;
+    }
+    let (destructive, others): (Vec<_>, Vec<_>) =
+        (writes.into_iter()).partition(|(_, _, effect)| matches!(effect, Effect::Destructive(_)));
+    let lines = (destructive.into_iter().chain(others))
+        .map(|(_, text, effect)| listed(text, effect))
+        .collect();
+    Verdict::Ask(lines)
+}
+
+/// Asks whether to run statements that write, `lines`, on the production
+/// connection named `connection`: true only on Run.
+pub(crate) fn ask(
+    connection: &str,
+    lines: &[String],
+    window: &mut Window,
+    cx: &mut App,
+) -> impl Future<Output = bool> + use<> {
+    let cancel = tr!("kiln-ui-cancel").to_string();
+    let run = tr!("workbench-sql-production-run").to_string();
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        &tr!("workbench-sql-production-title"),
+        Some(&detail(connection, lines)),
+        // Cancel first and not a cancel button: Enter's and Escape's.
+        &[PromptButton::ok(cancel), PromptButton::new(run)],
+        cx,
+    );
+    async move { answer.await == Ok(RUN) }
+}
+
+/// The production prompt's detail: the connection, then the first
+/// [`LISTED`] of `lines` and how many more there are.
+fn detail(connection: &str, lines: &[String]) -> String {
+    let more = lines.len().saturating_sub(LISTED);
+    let more = (more > 0).then(|| tr!("workbench-sql-production-more", count = more).to_string());
+    std::iter::once(connection.to_owned())
+        .chain(lines.iter().take(LISTED).cloned())
+        .chain(more)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The `SELECT` that opens a table: every row of `table` in `db`.
@@ -107,8 +255,10 @@ impl Workbench {
         let status = match self.active_editor(cx).cloned() {
             Some(editor) if !remote && is_sql(editor.read(cx)) => {
                 Some(match self.sql_connection(&editor, cx) {
-                    Some(connection) => SharedString::from(connection.name),
-                    None => tr!("workbench-sql-no-connection"),
+                    Some(connection) => {
+                        (SharedString::from(connection.name), connection.production)
+                    }
+                    None => (tr!("workbench-sql-no-connection"), false),
                 })
             }
             _ => None,
@@ -120,7 +270,7 @@ impl Workbench {
         self.status_bar()
             .clone()
             .update(cx, |bar, cx| match status {
-                Some(text) => {
+                Some((text, production)) => {
                     let tooltip = fe_command::l10n::command_label(CHOOSE, "");
                     let item = kiln_shell::StatusItem::new(
                         STATUS_ITEM,
@@ -129,6 +279,10 @@ impl Workbench {
                         text,
                     )
                     .icon(fe_ui::Icon::Database)
+                    .tone(match production {
+                        true => StatusTone::Warning,
+                        false => StatusTone::Default,
+                    })
                     .tooltip(tooltip)
                     .command(fe_command::Invocation::of(CHOOSE).expect("a valid command id"));
                     bar.set_item(item, cx);
@@ -148,7 +302,11 @@ impl Workbench {
     }
 
     /// The connection chosen for `editor`'s file, or for it if untitled.
-    fn sql_connection(&mut self, editor: &Entity<EditorView>, cx: &mut App) -> Option<Connection> {
+    pub(crate) fn sql_connection(
+        &mut self,
+        editor: &Entity<EditorView>,
+        cx: &mut App,
+    ) -> Option<Connection> {
         let store = databases_store::store(cx);
         let path = editor.read(cx).model().path().map(ToOwned::to_owned);
         let store = store.read(cx);
@@ -270,13 +428,80 @@ impl Workbench {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        match verdict(&connection, &sql) {
+            Verdict::Ask(lines) => self.confirm_run(&editor, connection, sql, &lines, window, cx),
+            verdict => self.run_for_editor(&editor, connection, sql, verdict, window, cx),
+        }
+    }
+
+    /// Asks before `sql` writes to production `connection`, listing `lines`,
+    /// and runs it only on Run.
+    fn confirm_run(
+        &mut self,
+        editor: &Entity<EditorView>,
+        connection: Connection,
+        sql: String,
+        lines: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = ask(&connection.name, lines, window, cx);
+        let editor = editor.downgrade();
+        cx.spawn_in(window, async move |workbench, cx| {
+            if !answer.await {
+                return;
+            }
+            workbench
+                .update_in(cx, |workbench, window, cx| {
+                    let Some(editor) = editor.upgrade() else {
+                        return;
+                    };
+                    let store = databases_store::store(cx);
+                    // As it is now: it may have turned read-only since.
+                    let now = store.read(cx).connection(&connection.id).cloned();
+                    let connection = now.unwrap_or(connection);
+                    let verdict = verdict(&connection, &sql);
+                    // What would ask has been answered.
+                    let verdict = match verdict {
+                        Verdict::Ask(_) => Verdict::Confirmed,
+                        verdict => verdict,
+                    };
+                    workbench.run_for_editor(&editor, connection, sql, verdict, window, cx);
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Runs `sql`, or shows why it's refused, in `editor`'s results view,
+    /// focus staying in the editor.
+    fn run_for_editor(
+        &mut self,
+        editor: &Entity<EditorView>,
+        connection: Connection,
+        sql: String,
+        verdict: Verdict,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (name, path) = {
             let path = editor.read(cx).model().path().map(ToOwned::to_owned);
             (file_name(path.as_deref()).to_string(), path)
         };
         let source = Source::Editor(editor.entity_id());
         let pane = self.pane().clone();
-        self.show_results(source, name, path, connection, sql, window, cx);
+        match verdict {
+            Verdict::Refuse { index, message } => {
+                let (_, view) = self.results_view(source, name, path, window, cx);
+                view.update(cx, |view, cx| {
+                    view.refuse(connection, sql, index, message, cx)
+                });
+            }
+            verdict => {
+                let confirmed = matches!(verdict, Verdict::Confirmed);
+                self.show_results(source, name, path, connection, sql, confirmed, window, cx);
+            }
+        }
         // Focus stays in the editor.
         self.activate(pane, window, cx);
         window.focus(&editor.focus_handle(cx), cx);
@@ -303,15 +528,15 @@ impl Workbench {
             db: at.db.clone(),
             table: at.table.clone(),
         };
-        let (pane, view) = self.show_results(source, at.table, None, connection, sql, window, cx);
+        let (pane, view) =
+            self.show_results(source, at.table, None, connection, sql, false, window, cx);
         // Its pane active, so its commands (Cancel, Close Tab) find it.
         self.activate(pane, window, cx);
         window.focus(&view.focus_handle(cx), cx);
     }
 
-    /// Runs `sql` against `connection` in `source`'s results view: the one
-    /// it has, shown where it is, or a new one below the active pane, split
-    /// off if there's none: the pane it's in, and the view.
+    /// Runs `sql` against `connection` in `source`'s results view
+    /// ([`Workbench::results_view`]): the pane it's in, and the view.
     #[allow(clippy::too_many_arguments)]
     fn show_results(
         &mut self,
@@ -320,6 +545,30 @@ impl Workbench {
         path: Option<PathBuf>,
         connection: Connection,
         sql: String,
+        confirmed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<Pane>, Entity<QueryResultsView>) {
+        let (pane, view) = self.results_view(source, name, path, window, cx);
+        let database =
+            databases_store::store(cx).update(cx, |store, cx| store.database(&connection.id, cx));
+        let request = Request {
+            connection,
+            sql,
+            database,
+            confirmed,
+        };
+        view.update(cx, |view, cx| view.run(request, window, cx));
+        (pane, view)
+    }
+
+    /// `source`'s results view: the one it has, shown where it is, or a new
+    /// one below the active pane, split off if there's none.
+    fn results_view(
+        &mut self,
+        source: Source,
+        name: String,
+        path: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Entity<Pane>, Entity<QueryResultsView>) {
@@ -329,7 +578,7 @@ impl Workbench {
             })?;
             Some((pane, view))
         });
-        let (pane, view) = match shown {
+        match shown {
             Some((pane, view)) => {
                 let ix = (pane.read(cx).tabs().iter())
                     .position(|tab| tab.item().id() == ItemId(view.entity_id()));
@@ -345,16 +594,45 @@ impl Workbench {
                 let pane = self.place_beside(&active, Direction::Down, item, window, cx);
                 (pane, view)
             }
+        }
+    }
+
+    /// Sets whether connection `id` is read-only. Making it writable waits
+    /// for its running query; asking again meanwhile leaves it read-only.
+    pub(crate) fn toggle_connection_read_only(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.sql.waiting.remove(id).is_some() {
+            return;
+        }
+        let store = databases_store::store(cx);
+        let Some(read_only) = store.read(cx).connection(id).map(|c| c.read_only) else {
+            return;
         };
-        let database =
-            databases_store::store(cx).update(cx, |store, cx| store.database(&connection.id, cx));
-        let request = Request {
-            connection,
-            sql,
-            database,
-        };
-        view.update(cx, |view, cx| view.run(request, cx));
-        (pane, view)
+        if !read_only || !run_in_progress(id, cx) {
+            store.update(cx, |store, cx| store.set_read_only(id, !read_only, cx));
+            cx.notify();
+            return;
+        }
+        let notice = Toast::info(tr!("workbench-sql-waiting"));
+        self.toasts.update(cx, |layer, cx| layer.push(notice, cx));
+        let waiting = id.to_owned();
+        let task = cx.spawn(async move |workbench, cx| {
+            loop {
+                cx.background_executor().timer(WAIT).await;
+                let done = workbench.update(cx, |workbench, cx| {
+                    if run_in_progress(&waiting, cx) {
+                        return false;
+                    }
+                    store.update(cx, |store, cx| store.set_read_only(&waiting, false, cx));
+                    workbench.sql.waiting.remove(&waiting);
+                    cx.notify();
+                    true
+                });
+                if !matches!(done, Ok(false)) {
+                    return;
+                }
+            }
+        });
+        self.sql.waiting.insert(id.to_owned(), task);
     }
 
     /// `sql.cancel`: stops the statement running in the active results
@@ -507,7 +785,7 @@ impl Workbench {
 
     /// The SQL status item's text, if it shows.
     pub(crate) fn sql_status(&self) -> Option<SharedString> {
-        self.sql.status.clone()
+        Some(self.sql.status.as_ref()?.0.clone())
     }
 }
 

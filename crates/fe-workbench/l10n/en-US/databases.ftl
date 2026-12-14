@@ -99,3 +99,20 @@ workbench-sql-results-capped = Showing the first { $rows } rows. Export to get t
 workbench-sql-results-cut = Showing the first { $rows } rows. Run the statement alone to see the rest.
 # A run whose connection was removed before it started.
 workbench-sql-results-connection-gone = The connection was removed
+
+# Read-only and production connections (sql_run.rs, T2411). The refusal in
+# the results header: statement $number writes. $kind is its SQL verb, as
+# DELETE or DROP TABLE, $article the English article before it (a or an).
+workbench-sql-read-only = This connection is read-only: statement { $number } is { $article } { $kind }
+workbench-sql-read-only-unknown = This connection is read-only: statement { $number } is an unknown statement
+# Turning read-only off while a query runs.
+workbench-sql-waiting = Waiting for the running query
+# The prompt before writing to a production connection, and its button.
+workbench-sql-production-title = Run on production?
+workbench-sql-production-run = Run
+# A destructive statement it lists: $kind is SQL, $statement its first line.
+workbench-sql-production-without-where = { $kind } without WHERE: { $statement }
+workbench-sql-production-alter-drop = { $kind } … DROP: { $statement }
+workbench-sql-production-destructive = { $kind }: { $statement }
+# Statements it doesn't list: $count of them.
+workbench-sql-production-more = and { $count } more

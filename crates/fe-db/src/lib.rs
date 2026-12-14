@@ -27,7 +27,7 @@ mod statements;
 mod value;
 
 pub use connection::{Database, DbError, OpenOptions, PAGE, Run, RunEvent};
-pub use effect::{Destructive, Effect, effect};
+pub use effect::{Destructive, Effect, effect, kind};
 pub use schema::{ColumnInfo, Index, Schema, SchemaDb, Table};
 pub use sqlite::BUSY_TIMEOUT;
 pub use statements::{Dialect, Statement, statement_at, statements, statements_in};
