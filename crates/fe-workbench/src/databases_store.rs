@@ -341,8 +341,7 @@ impl DatabasesStore {
     }
 
     /// Connection `id`'s schema as last read, if it has been: what
-    /// completion reads (card 10).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// completion reads ([`crate::sql_completion`]).
     pub(crate) fn schema(&self, id: &str) -> Option<&Schema> {
         match &self.opened.get(id)?.schema {
             SchemaState::Read(schema) | SchemaState::Loading(Some(schema)) => Some(schema),

@@ -7,6 +7,9 @@
 //! trigger bodies) rather than parse it, so they work on any `.sql` file with
 //! no grammar installed and don't trip over dialect syntax.
 //!
+//! [`completion_context`] says what completing at a caret offers: table and
+//! view names, a relation's columns, or the statement's columns.
+//!
 //! [`effect()`] says what a statement does ([`Effect`]: read, write, schema
 //! change, destructive), for read-only connections and confirming risky
 //! statements.
@@ -20,6 +23,7 @@
 //! Nothing here draws anything.
 
 mod connection;
+mod context;
 mod effect;
 mod export;
 mod schema;
@@ -30,6 +34,7 @@ mod value;
 pub use connection::{
     Batch, Database, DbError, OpenOptions, PAGE, Run, RunAll, RunAllError, RunEvent,
 };
+pub use context::{CompletionContext, RelationRef, completion_context, identifier, relations};
 pub use effect::{Destructive, Effect, effect, kind};
 pub use export::{JsonWriter, tsv_line, write_csv, write_csv_header, write_json};
 pub use schema::{ColumnInfo, Index, Schema, SchemaDb, Table};

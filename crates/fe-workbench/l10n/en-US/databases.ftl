@@ -153,3 +153,14 @@ workbench-sql-history-failed = failed
 # Clear Query History's prompt, and its button.
 workbench-sql-history-clear-title = Clear the query history?
 workbench-sql-history-clear = Clear
+
+# Schema-aware completion in a `.sql` editor (sql_completion.rs, T2414): a
+# table's or view's detail in the menu; $count is how many columns it has.
+workbench-sql-completion-table = { $count ->
+    [one] table · { $count } column
+   *[other] table · { $count } columns
+}
+workbench-sql-completion-view = { $count ->
+    [one] view · { $count } column
+   *[other] view · { $count } columns
+}

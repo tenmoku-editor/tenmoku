@@ -1879,6 +1879,7 @@ impl Workbench {
         self.sync_markdown_renderers(cx);
         self.sweep_debug_hover(&editors, cx);
         self.lsp.hover.ignore.sync(&editors, cx);
+        self.lsp.hover.sql.sync(self, &editors, cx);
         let hover: Rc<dyn fe_gpui::HoverProvider> = self.lsp.hover.clone();
         let completion: Rc<dyn fe_gpui::CompletionProvider> = self.lsp.hover.clone();
         let signature_help: Rc<dyn fe_gpui::SignatureHelpProvider> = self.lsp.hover.clone();
@@ -3101,7 +3102,8 @@ impl CodeActioner {
 /// add the user's and extensions' snippets ([`crate::extension_snippets`]),
 /// server or none, unless a punctuation trigger character asked. In an ignore file,
 /// completions add paths and hovers add a pattern's matches, server or none
-/// ([`crate::ignore_assist`]).
+/// ([`crate::ignore_assist`]). In a SQL editor, completions add its
+/// connection's tables and columns ([`crate::sql_completion`]).
 #[derive(Default)]
 pub(crate) struct LspHover {
     manager: RefCell<Weak<Mutex<LspManager>>>,
@@ -3110,6 +3112,7 @@ pub(crate) struct LspHover {
     /// Runs the commands accepted completions have.
     executor: RefCell<Option<gpui::BackgroundExecutor>>,
     ignore: Rc<crate::ignore_assist::IgnoreAssist>,
+    sql: crate::sql_completion::SqlAssist,
     /// The stops of the debugger's values the popovers may show, by buffer:
     /// swept each frame, closing a popover whose stop is over
     /// ([`crate::debug_hover`]).
@@ -3126,6 +3129,13 @@ impl LspHover {
     /// The workbench, if `buffer` is an ignore file to help with.
     fn ignore_host(&self, buffer: BufferId) -> Option<(WeakEntity<Workbench>, gpui::AsyncApp)> {
         (self.ignore.covers(buffer))
+            .then(|| self.workbench.borrow().clone())
+            .flatten()
+    }
+
+    /// The workbench, if `buffer` is a SQL editor's to help with.
+    fn sql_host(&self, buffer: BufferId) -> Option<(WeakEntity<Workbench>, gpui::AsyncApp)> {
+        (self.sql.covers(buffer))
             .then(|| self.workbench.borrow().clone())
             .flatten()
     }
@@ -3248,6 +3258,10 @@ impl fe_gpui::CompletionProvider for LspHover {
         if self.ignore.covers(buffer) && !triggers.iter().any(|trigger| trigger == path) {
             triggers.push(path.to_owned());
         }
+        let dot = crate::sql_completion::TRIGGER;
+        if self.sql.covers(buffer) && !triggers.iter().any(|trigger| trigger == dot) {
+            triggers.push(dot.to_owned());
+        }
         triggers
     }
 
@@ -3262,6 +3276,7 @@ impl fe_gpui::CompletionProvider for LspHover {
             .then(|| self.workbench.borrow().clone())
             .flatten();
         let ignore = self.ignore_host(buffer);
+        let sql = self.sql_host(buffer);
         let trigger = match trigger {
             CompletionTrigger::Invoked => fe_lsp::CompletionTrigger::Invoked,
             CompletionTrigger::Character(c) => fe_lsp::CompletionTrigger::Character(c),
@@ -3277,6 +3292,12 @@ impl fe_gpui::CompletionProvider for LspHover {
                     crate::extension_snippets::snippet_completions(
                         cx, &workbench, buffer, version, offset,
                     )
+                })
+            });
+            // Read on the first poll too: it reads only what's cached.
+            let sql = sql.and_then(|(workbench, cx)| {
+                cx.update(|cx| {
+                    crate::sql_completion::sql_completions(&workbench, cx, buffer, version, offset)
                 })
             });
             let paths = match ignore {
@@ -3299,7 +3320,11 @@ impl fe_gpui::CompletionProvider for LspHover {
                 },
                 None => None,
             };
-            if snippets.items.is_empty() && !snippets.is_incomplete && paths.is_none() {
+            if snippets.items.is_empty()
+                && !snippets.is_incomplete
+                && paths.is_none()
+                && sql.is_none()
+            {
                 return list;
             }
             let mut list = list.unwrap_or_default();
@@ -3308,6 +3333,10 @@ impl fe_gpui::CompletionProvider for LspHover {
             if let Some(paths) = paths {
                 list.items.extend(paths.items);
                 list.is_incomplete |= paths.is_incomplete;
+            }
+            if let Some(sql) = sql {
+                list.items.extend(sql.items);
+                list.is_incomplete |= sql.is_incomplete;
             }
             Some(list)
         })
