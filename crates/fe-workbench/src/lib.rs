@@ -49,6 +49,8 @@ mod crash_notice;
 pub mod csv_records;
 mod csv_table;
 mod csv_table_view;
+mod databases_panel;
+mod databases_store;
 pub mod debug_breakpoints;
 mod debug_consent;
 pub mod debug_gutter;

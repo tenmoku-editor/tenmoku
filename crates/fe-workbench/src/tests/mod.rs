@@ -143,6 +143,7 @@ mod completion_words;
 mod csv_records;
 mod csv_table;
 mod csv_table_view;
+mod databases_panel;
 mod debug_attach;
 mod debug_breakpoints;
 mod debug_commands;

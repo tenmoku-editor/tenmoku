@@ -3006,6 +3006,7 @@ dependencies = [
  "fe-chat-view",
  "fe-config",
  "fe-dap",
+ "fe-db",
  "fe-editor",
  "fe-fileview",
  "fe-fonts",

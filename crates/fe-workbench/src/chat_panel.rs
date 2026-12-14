@@ -3781,7 +3781,7 @@ pub(crate) fn provider(
 /// window they were invoked in, wherever focus is: the workbench's root
 /// doesn't attach the panel's commands. After the dispatch, which has the
 /// window out. `chat.new` outside a chat panel, as in a remote window, which
-/// has none, shows the remote notice there ([`Workbench::refuse_remote_ai`]).
+/// has none, shows the remote notice there ([`Workbench::refuse_remote`]).
 pub(crate) fn init(cx: &mut App) {
     // The worker's view of each folder's trust follows the app's decisions,
     // not a window's: an unresolved window is no revocation, and a folder
@@ -3806,7 +3806,8 @@ pub(crate) fn init(cx: &mut App) {
     // for it shows the notice (D § 10), and in a local one does nothing.
     cx.on_action(|_: &NewChat, cx| {
         on_workbench(cx, |workbench, _, cx| {
-            workbench.refuse_remote_ai(DockOp::ShowChat, cx);
+            let notice = crate::dock::remote_notice(DockOp::ShowChat);
+            workbench.refuse_remote(DockOp::ShowChat, notice, cx);
         });
     });
     cx.on_action(|_: &SetApiKey, cx| {

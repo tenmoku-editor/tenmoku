@@ -902,7 +902,7 @@ impl Workbench {
     /// so what the sidebar does after (search's replace field, Changes'
     /// focus) stands.
     pub(crate) fn run_dock_op(&mut self, op: DockOp, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_remote_ai(op, cx) {
+        if self.refuse_remote(op, crate::dock::remote_notice(op), cx) {
             return;
         }
         self.settle_placements(cx);
@@ -931,16 +931,22 @@ impl Workbench {
         self.dock.read(cx).is_remote()
     }
 
-    /// In a remote window, a show op of a panel it doesn't offer, the
-    /// Agents, Chat or AI Changes panel, from a key, a command or the AI's
-    /// own code: shows "AI chat and agents aren't available in remote
-    /// windows yet" and is true, the op not to be done. False otherwise.
-    pub(crate) fn refuse_remote_ai(&mut self, op: DockOp, cx: &mut Context<Self>) -> bool {
+    /// In a remote window, a show op of a panel it doesn't offer (the
+    /// Agents, Chat, AI Changes or Databases panel), from a key, a command or
+    /// the panel's own code: shows `notice`, such as "AI chat and agents
+    /// aren't available in remote windows yet" ([`crate::dock::remote_notice`]),
+    /// and is true, the op not to be done. False otherwise.
+    pub(crate) fn refuse_remote(
+        &mut self,
+        op: DockOp,
+        notice: gpui::SharedString,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let refused = (crate::dock::shown_by(op))
             .and_then(crate::DockPanel::of)
             .is_some_and(|panel| !panel.offered(self.is_remote(cx)));
         if refused {
-            let notice = toast::Toast::info(kiln_l10n::tr!("workbench-dock-remote-no-ai"));
+            let notice = toast::Toast::info(notice);
             self.toasts.update(cx, |layer, cx| layer.push(notice, cx));
         }
         refused

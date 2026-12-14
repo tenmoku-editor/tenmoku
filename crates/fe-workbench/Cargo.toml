@@ -56,6 +56,9 @@ fe-nav.workspace = true
 fe-project.workspace = true
 # Test runs' output read into test events, and each test's history.
 fe-runlog = { path = "../fe-runlog" }
+# The Databases panel's connections: SQLite files opened, and their schemas
+# read, on fe-db's worker threads (src/databases_store.rs).
+fe-db = { path = "../fe-db" }
 # The Search panel's structural mode: its patterns and its project scan.
 fe-structural.workspace = true
 fe-syntax.workspace = true

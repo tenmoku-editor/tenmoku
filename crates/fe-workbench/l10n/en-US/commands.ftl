@@ -44,6 +44,13 @@ command-commit_diff-toggle_section = Commit Diff: Toggle Section
 command-csv-show_table_to_side = CSV: Open Table View to the Side
 command-csv-toggle_table_mode = CSV: Toggle Table Mode
 
+command-database-add_sqlite = Database: Add SQLite Database…
+command-database-copy_name = Database: Copy Name
+command-database-refresh = Database: Refresh
+command-database-remove = Database: Remove Connection
+command-database-rename = Database: Rename Connection…
+command-database-show = Database: Show Databases
+
 command-diagnostics-next = Go to Next Problem
 command-diagnostics-previous = Go to Previous Problem
 command-diagnostics-search_document = Search Diagnostics in File

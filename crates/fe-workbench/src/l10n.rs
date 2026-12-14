@@ -39,5 +39,6 @@ kiln_l10n::resources! {
         "../l10n/en-US/lean_goals.ftl",
         "../l10n/en-US/crash.ftl",
         "../l10n/en-US/csv.ftl",
+        "../l10n/en-US/databases.ftl",
     ],
 }

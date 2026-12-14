@@ -30,8 +30,9 @@
 //! ([`Dock::set_history`]), the others with the dock; the Call Hierarchy panel
 //! is made by `nav.show_call_hierarchy` ([`Dock::set_hierarchy`]), and the
 //! Quickfix List panel by `:copen` and its commands ([`Dock::set_quickfix`],
-//! [`quickfix_panel`]), and the Lean Goals panel by `lean.show_goals`
-//! ([`Dock::set_lean_goals`]). With vim on,
+//! [`quickfix_panel`]), the Lean Goals panel by `lean.show_goals`
+//! ([`Dock::set_lean_goals`]), and the Databases panel by `database.show`
+//! and its other commands ([`Dock::set_databases`]). With vim on,
 //! `<C-w>h`/`l`/`j` past the panes' edge focus what the dock shows
 //! ([`Dock::focus_active`], `dock_focus.rs`).
 //!
@@ -63,6 +64,7 @@ use crate::{
     ProjectPanel, ReferencesPanel,
     agents_panel::{self, AgentsPanel},
     ai_changes_panel::AiChangesPanel,
+    databases_panel::DatabasesPanel,
     debug_panel::{self, DebugPanel},
     lean_goals_panel::LeanGoalsPanel,
     outline_panel::CaretSymbol,
@@ -108,6 +110,7 @@ impl DockPanel {
     pub const CallHierarchy: DockPanel = crate::hierarchy_panel::SIDEBAR.panel;
     pub const Quickfix: DockPanel = quickfix_panel::SIDEBAR.panel;
     pub const LeanGoals: DockPanel = crate::lean_goals_panel::SIDEBAR.panel;
+    pub const Databases: DockPanel = crate::databases_panel::SIDEBAR.panel;
 }
 
 impl DockPanel {
@@ -187,6 +190,7 @@ const PANELS: &[&SidebarPanel] = &[
     &crate::hierarchy_panel::SIDEBAR,
     &quickfix_panel::SIDEBAR,
     &crate::lean_goals_panel::SIDEBAR,
+    &crate::databases_panel::SIDEBAR,
 ];
 
 const _: () = {
@@ -200,40 +204,61 @@ const _: () = {
     }
     // History ([`Dock::set_history`]), then AI Changes
     // ([`Dock::set_ai_changes`]), Call Hierarchy ([`Dock::set_hierarchy`]),
-    // Quickfix List ([`Dock::set_quickfix`]) and Lean Goals
-    // ([`Dock::set_lean_goals`]), the panels registered after the dock is
-    // made, are added at the rail's end, in that order: their places.
+    // Quickfix List ([`Dock::set_quickfix`]), Lean Goals
+    // ([`Dock::set_lean_goals`]) and Databases ([`Dock::set_databases`]),
+    // the panels registered after the dock is made, are added at the rail's
+    // end, in that order: their places.
     assert!(
-        PANELS[PANELS.len() - 5].order
+        PANELS[PANELS.len() - 6].order
             == crate::workbench::git_commands::git_history::SIDEBAR.order,
-        "History, registered fifth from last, is fifth from last on the rail"
+        "History, registered sixth from last, is sixth from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 4].order == crate::ai_changes_panel::SIDEBAR.order,
-        "AI Changes, registered fourth from last, is fourth from last on the rail"
+        PANELS[PANELS.len() - 5].order == crate::ai_changes_panel::SIDEBAR.order,
+        "AI Changes, registered fifth from last, is fifth from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 3].order == crate::hierarchy_panel::SIDEBAR.order,
-        "Call Hierarchy, registered third from last, is third from last on the rail"
+        PANELS[PANELS.len() - 4].order == crate::hierarchy_panel::SIDEBAR.order,
+        "Call Hierarchy, registered fourth from last, is fourth from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 2].order == quickfix_panel::SIDEBAR.order,
-        "Quickfix List, registered last but one, is last but one on the rail"
+        PANELS[PANELS.len() - 3].order == quickfix_panel::SIDEBAR.order,
+        "Quickfix List, registered third from last, is third from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 1].order == crate::lean_goals_panel::SIDEBAR.order,
-        "Lean Goals, registered last, is last on the rail"
+        PANELS[PANELS.len() - 2].order == crate::lean_goals_panel::SIDEBAR.order,
+        "Lean Goals, registered last but one, is last but one on the rail"
+    );
+    assert!(
+        PANELS[PANELS.len() - 1].order == crate::databases_panel::SIDEBAR.order,
+        "Databases, registered last, is last on the rail"
     );
 };
 
 /// The panels of [`PANELS`] a remote window doesn't offer (D § 10,
 /// docs/decisions/j8wvgszah0-remote-development.md): the AI's, whose tools
-/// read, write and run on this machine, not the window's host.
-const LOCAL_ONLY: [DockPanel; 3] = [DockPanel::Agents, DockPanel::Chat, DockPanel::AiChanges];
+/// read, write and run on this machine, not the window's host, and
+/// Databases, whose connections are this machine's files.
+const LOCAL_ONLY: [DockPanel; 4] = [
+    DockPanel::Agents,
+    DockPanel::Chat,
+    DockPanel::AiChanges,
+    DockPanel::Databases,
+];
+
+/// What a remote window says of a show op of a panel of [`LOCAL_ONLY`]:
+/// that databases, or else AI chat and agents, aren't available there yet.
+pub(crate) fn remote_notice(op: DockOp) -> SharedString {
+    match shown_by(op).and_then(DockPanel::of) {
+        Some(DockPanel::Databases) => tr!("workbench-databases-remote"),
+        _ => tr!("workbench-dock-remote-no-ai"),
+    }
+}
 
 impl SidebarPanel {
     /// Whether a window offers it: a local window every panel of
-    /// [`PANELS`], a remote one all but the AI's ([`LOCAL_ONLY`]), which
+    /// [`PANELS`], a remote one all but the AI's and Databases
+    /// ([`LOCAL_ONLY`]), which
     /// its rail then never has.
     pub(crate) fn offered(&self, remote: bool) -> bool {
         !remote || !LOCAL_ONLY.contains(&self.panel)
@@ -686,6 +711,14 @@ dock_item!(
     true,
     |panel: &LeanGoalsPanel, _: &App| panel.pane_actions()
 );
+// Its header carries ⋯, its menu.
+dock_item!(
+    DatabasesPanel,
+    crate::databases_panel::SIDEBAR,
+    DatabasesPanel::title,
+    true,
+    |panel: &DatabasesPanel, _: &App| panel.pane_actions()
+);
 
 /// A rail button was clicked: a panel's, for which the workbench runs
 /// [`Dock::rail_op`], or a bottom tool window's action, or a bottom tool
@@ -733,6 +766,8 @@ pub struct Dock {
     quickfix: Option<Entity<QuickfixPanel>>,
     /// Made the first time it's asked for.
     lean_goals: Option<Entity<LeanGoalsPanel>>,
+    /// Made the first time it's asked for; never in a remote window.
+    databases: Option<Entity<DatabasesPanel>>,
     /// The bottom dock's, kept here for the workbench's git code.
     git_log: Option<Entity<GitLogPanel>>,
     /// Made with the dock in a local window; none in a remote one.
@@ -789,12 +824,13 @@ pub(crate) struct PendingGroups {
 }
 
 /// The tool windows made on first use.
-pub(crate) const LAZY_TOOLS: [DockPanel; 5] = [
+pub(crate) const LAZY_TOOLS: [DockPanel; 6] = [
     DockPanel::History,
     DockPanel::CallHierarchy,
     DockPanel::Quickfix,
     DockPanel::AiChanges,
     DockPanel::LeanGoals,
+    DockPanel::Databases,
 ];
 
 /// The Explorer: `project`'s tree, its lead, over `outline`, collapsed at
@@ -938,6 +974,7 @@ impl Dock {
             hierarchy: None,
             quickfix: None,
             lean_goals: None,
+            databases: None,
             git_log: Some(git_log),
             chat,
             ai_changes: None,
@@ -1273,6 +1310,10 @@ impl Dock {
                 Some(panel) => DockItem::title(panel.read(cx), cx),
                 None => tr!("workbench-lean-goals-title"),
             },
+            DockPanel::Databases => match self.databases.as_ref() {
+                Some(panel) => DockItem::title(panel.read(cx), cx),
+                None => tr!("workbench-databases-title"),
+            },
             DockPanel::AiChanges => match self.ai_changes.as_ref() {
                 Some(panel) => DockItem::title(panel.read(cx), cx),
                 None => tr!("workbench-dock-ai-changes-title"),
@@ -1364,6 +1405,23 @@ impl Dock {
     pub(crate) fn set_lean_goals(&mut self, panel: Entity<LeanGoalsPanel>, cx: &mut Context<Self>) {
         self.state.add_panel(panel.clone(), cx);
         self.lean_goals = Some(panel);
+        self.sync_foot(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn databases(&self) -> Option<&Entity<DatabasesPanel>> {
+        self.databases.as_ref()
+    }
+
+    /// Registers `panel`, the Databases panel made on first use, as
+    /// [`Dock::set_lean_goals`] does the Lean Goals panel; nothing in a
+    /// remote window, which doesn't offer it.
+    pub(crate) fn set_databases(&mut self, panel: Entity<DatabasesPanel>, cx: &mut Context<Self>) {
+        if !DockPanel::Databases.offered(self.remote) {
+            return;
+        }
+        self.state.add_panel(panel.clone(), cx);
+        self.databases = Some(panel);
         self.sync_foot(cx);
         cx.notify();
     }
@@ -1734,6 +1792,9 @@ impl Dock {
             DockPanel::LeanGoals => {
                 return self.lean_goals.as_ref().map(|panel| panel.focus_handle(cx));
             }
+            DockPanel::Databases => {
+                return self.databases.as_ref().map(|panel| panel.focus_handle(cx));
+            }
             _ => return None,
         };
         let stack = container.read(cx).stack().read(cx);
@@ -1893,6 +1954,9 @@ pub(crate) enum DockOp {
     ShowQuickfix,
     /// `lean.show_goals`, once it has made the panel.
     ShowLeanGoals,
+    /// `database.show`, and the other `database.*` commands that show the
+    /// panel, once they have made it.
+    ShowDatabases,
     /// The Chat button, and `chat.open` once it has made the panel.
     ShowChat,
     /// The Agents button and `agent.show_panel`: shows the Agents panel.

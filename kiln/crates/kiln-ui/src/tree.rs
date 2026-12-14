@@ -10,18 +10,23 @@
 //! expanded, moves to its first child) and `left` collapses it (or,
 //! collapsed, moves to its parent). It draws a scrollbar over its right
 //! edge while its rows overflow.
+//!
+//! A model may give a node a detail after its label and a badge at the
+//! row's right end ([`TreeModel::detail`], [`TreeModel::badge`]), each in a
+//! [`BadgeTone`]'s colour. A right click on a row selects it and asks for
+//! its context menu ([`TreeEvent::ContextMenu`]).
 
 use std::{cell::Cell, collections::HashSet, hash::Hash, ops::Range, rc::Rc};
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
-    Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Point, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
     UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, uniform_list,
 };
 
 use crate::{
-    CHEVRON_WIDTH, Icon, TREE_INDENT, TreeRow, UiTheme,
+    ActiveTheme as _, BadgeTone, CHEVRON_WIDTH, Icon, TREE_INDENT, TreeRow, UiTheme,
     nav::{NavKey, nav_key, page_rows},
     scroll_area::scrollbar,
     tree_row::PADDING,
@@ -51,6 +56,19 @@ pub trait TreeModel: 'static {
     fn icon(&self, _id: &Self::Id, _expanded: bool) -> Option<Icon> {
         None
     }
+
+    /// A text after `id`'s label, as a count or a type after a name, drawn
+    /// in its tone's colour ([`BadgeTone::Neutral`] dims it); it gives way
+    /// before the label does ([`TreeRow::detail`]). None by default.
+    fn detail(&self, _id: &Self::Id) -> Option<(SharedString, BadgeTone)> {
+        None
+    }
+
+    /// A short text at `id`'s row's right end, in its tone's colour
+    /// ([`TreeRow::badge`]). None by default.
+    fn badge(&self, _id: &Self::Id) -> Option<(SharedString, BadgeTone)> {
+        None
+    }
 }
 
 /// What a [`Tree`] tells its subscribers.
@@ -65,6 +83,10 @@ pub enum TreeEvent<Id> {
     Expanded(Id),
     /// A node was collapsed by a click on its chevron or a key.
     Collapsed(Id),
+    /// A node was right-clicked, at this point in the window: it's selected
+    /// first (a [`TreeEvent::Selected`] if it wasn't) and the tree focused,
+    /// for its owner to open a context menu there.
+    ContextMenu(Id, Point<Pixels>),
 }
 
 /// One visible row: an expanded node's descendants follow it.
@@ -298,6 +320,23 @@ impl<M: TreeModel> Tree<M> {
         cx.stop_propagation();
     }
 
+    /// A right click on row `ix` at `at`: see [`TreeEvent::ContextMenu`].
+    fn on_secondary_click(
+        &mut self,
+        ix: usize,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.rows.get(ix).map(|row| row.id.clone()) else {
+            return;
+        };
+        // The row's handler takes the press, the tree's focus-on-press too.
+        window.focus(&self.focus, cx);
+        self.select(ix, cx);
+        cx.emit(TreeEvent::ContextMenu(id, at));
+    }
+
     fn on_row_click(&mut self, ix: usize, event: &ClickEvent, cx: &mut Context<Self>) {
         if event.click_count() >= 2 {
             self.confirm(ix, cx);
@@ -315,6 +354,9 @@ impl<M: TreeModel> Tree<M> {
         // TreeRow reads cx.theme(); the UiTheme it takes is ignored.
         let theme = UiTheme::default();
         let focused = self.focus.is_focused(window);
+        let tokens = cx.theme().colors;
+        let tone = move |(text, tone): (SharedString, BadgeTone)| (text, tone.colors(&tokens).0);
+        let tree = cx.entity().downgrade();
         range
             .filter_map(|ix| {
                 let row = self.rows.get(ix)?;
@@ -323,11 +365,28 @@ impl<M: TreeModel> Tree<M> {
                     .depth(row.depth)
                     .when(row.is_parent, |tree_row| tree_row.directory(expanded))
                     .when_some(self.model.icon(&row.id, expanded), TreeRow::icon)
+                    .when_some(
+                        self.model.detail(&row.id).map(&tone),
+                        |tree_row, (text, color)| tree_row.detail(text, color),
+                    )
+                    .when_some(
+                        self.model.badge(&row.id).map(&tone),
+                        |tree_row, (text, color)| tree_row.badge(text, color),
+                    )
                     .selected(self.selected == Some(ix))
                     .focused(focused)
                     .on_click(
                         cx.listener(move |tree, event, _, cx| tree.on_row_click(ix, event, cx)),
-                    );
+                    )
+                    .on_secondary_click({
+                        let tree = tree.clone();
+                        move |at, window, cx| {
+                            (tree.update(cx, |tree, cx| {
+                                tree.on_secondary_click(ix, at, window, cx)
+                            }))
+                            .ok();
+                        }
+                    });
                 // The chevron's own target, over the row so a click on it
                 // toggles the node rather than selecting the row.
                 let chevron = row.is_parent.then(|| {

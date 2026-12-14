@@ -25,7 +25,7 @@ fn base() -> [(
     Icon,
     &'static str,
     DockOp,
-); 11] {
+); 12] {
     [
         (
             DockPanel::Explorer,
@@ -114,6 +114,14 @@ fn base() -> [(
             Icon::Target,
             "lean.show_goals",
             DockOp::ShowLeanGoals,
+        ),
+        (
+            DockPanel::Databases,
+            "Databases",
+            "databases",
+            Icon::Database,
+            "database.show",
+            DockOp::ShowDatabases,
         ),
     ]
 }
@@ -262,6 +270,7 @@ fn the_rail_always_has_the_base_five() {
             DockPanel::AiChanges,
             DockPanel::CallHierarchy,
             DockPanel::Quickfix,
+            DockPanel::Databases,
         ]
     );
 }
@@ -333,6 +342,7 @@ fn each_panels_show_command_shows_it(cx: &mut TestAppContext) {
         DockPanel::Chat,
         DockPanel::Quickfix,
         DockPanel::LeanGoals,
+        DockPanel::Databases,
     ];
     for panel in order {
         dispatch(panel.show_command(), cx);

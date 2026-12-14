@@ -4,12 +4,12 @@
 //! `right`, collapsed by the chevron or `left`, selected like a list's.
 
 use gpui::{
-    AppContext as _, Context, Entity, Focusable as _, IntoElement, Modifiers, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, TestAppContext, VisualTestContext, Window,
-    div, px,
+    AppContext as _, Context, Entity, Focusable as _, IntoElement, Modifiers, MouseButton,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, TestAppContext,
+    VisualTestContext, Window, div, px,
 };
 
-use crate::{Icon, ROW_HEIGHT, Tree, TreeEvent, TreeModel};
+use crate::{BadgeTone, Icon, ROW_HEIGHT, Tree, TreeEvent, TreeModel};
 
 /// src/{lib.rs, ui/{button.rs}}, README, and an empty dir.
 struct Files;
@@ -44,6 +44,14 @@ impl TreeModel for Files {
             Icon::Folder
         };
         self.is_parent(id).then_some(icon)
+    }
+
+    fn detail(&self, id: &&'static str) -> Option<(SharedString, BadgeTone)> {
+        (*id == "README").then(|| ("12 KB".into(), BadgeTone::Neutral))
+    }
+
+    fn badge(&self, id: &&'static str) -> Option<(SharedString, BadgeTone)> {
+        (*id == "README").then(|| ("M".into(), BadgeTone::Modified))
     }
 }
 
@@ -240,4 +248,40 @@ fn the_selection_follows_its_node(cx: &mut TestAppContext) {
     tree.update(cx, |tree, cx| tree.set_expanded(&"src", true, cx));
     assert_eq!(selected(&host, cx), Some("README"), "moved down two rows");
     assert!(tree.read_with(cx, |tree, _| tree.is_expanded(&"src")));
+}
+
+#[gpui::test]
+fn a_models_details_and_badges_are_drawn(cx: &mut TestAppContext) {
+    let (_host, cx) = host(cx);
+    assert!(cx.debug_bounds("tree-detail:README").is_some());
+    assert!(cx.debug_bounds("tree-badge:README").is_some());
+    assert!(cx.debug_bounds("tree-detail:src").is_none());
+    assert!(cx.debug_bounds("tree-badge:src").is_none());
+}
+
+#[gpui::test]
+fn a_right_click_selects_the_row_and_asks_for_its_menu(cx: &mut TestAppContext) {
+    let (host, cx) = host(cx);
+    let tree = tree(&host, cx);
+    let row = cx.debug_bounds("tree-detail:README").unwrap();
+    cx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::none());
+    draw(cx);
+    assert_eq!(selected(&host, cx), Some("README"));
+    assert_eq!(
+        take_events(&host, cx),
+        [
+            TreeEvent::Selected("README"),
+            TreeEvent::ContextMenu("README", row.center()),
+        ]
+    );
+    assert!(cx.update(|window, cx| tree.focus_handle(cx).is_focused(window)));
+
+    // Again on the selected row: no new selection.
+    cx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+    draw(cx);
+    assert_eq!(
+        take_events(&host, cx),
+        [TreeEvent::ContextMenu("README", row.center())]
+    );
 }

@@ -703,6 +703,36 @@ const MOVED: &[(&str, &str, &str)] = &[
         "GitHub: Clear Token",
         "workbench && !remote",
     ),
+    (
+        "database.show",
+        "Database: Show Databases",
+        "workbench && !remote",
+    ),
+    (
+        "database.add_sqlite",
+        "Database: Add SQLite Database…",
+        "workbench && !remote",
+    ),
+    (
+        "database.remove",
+        "Database: Remove Connection",
+        "workbench && !remote",
+    ),
+    (
+        "database.rename",
+        "Database: Rename Connection…",
+        "workbench && !remote",
+    ),
+    (
+        "database.refresh",
+        "Database: Refresh",
+        "workbench && !remote",
+    ),
+    (
+        "database.copy_name",
+        "Database: Copy Name",
+        "workbench && !remote",
+    ),
 ];
 
 #[gpui::test]

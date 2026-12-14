@@ -105,6 +105,17 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `csv.show_table_to_side` | CSV: Open Table View to the Side | — | — |
 | `csv.toggle_table_mode` | CSV: Toggle Table Mode | — | — |
 
+## `database`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `database.add_sqlite` | Database: Add SQLite Database… | — | — |
+| `database.copy_name` | Database: Copy Name | — | — |
+| `database.refresh` | Database: Refresh | — | — |
+| `database.remove` | Database: Remove Connection | — | — |
+| `database.rename` | Database: Rename Connection… | — | — |
+| `database.show` | Database: Show Databases | — | — |
+
 ## `debug`
 
 | ID | Title | macOS | Linux and Windows |

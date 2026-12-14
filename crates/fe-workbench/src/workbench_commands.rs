@@ -1596,6 +1596,51 @@ impl Workbench {
         self.show_lean_goals(cx.window, cx.cx);
     }
 
+    // The Databases panel's (databases_panel.rs). Not offered in a remote
+    // window: hidden from its palette, and run there they show a notice.
+
+    /// Database: Show Databases
+    #[command(id = "database.show", context = "workbench && !remote")]
+    fn show_databases_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.show_databases(cx.window, cx.cx);
+    }
+
+    /// Database: Add SQLite Database…
+    #[command(id = "database.add_sqlite", context = "workbench && !remote")]
+    fn add_sqlite_database_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.add_sqlite_database(cx.window, cx.cx);
+    }
+
+    /// Database: Remove Connection
+    #[command(id = "database.remove", context = "workbench && !remote")]
+    fn remove_database_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.remove_database(cx.cx);
+    }
+
+    /// Database: Rename Connection…
+    #[command(id = "database.rename", context = "workbench && !remote")]
+    fn rename_database_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.rename_database(cx.window, cx.cx);
+    }
+
+    /// Database: Refresh
+    #[command(id = "database.refresh", context = "workbench && !remote")]
+    fn refresh_database_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.refresh_database(cx.cx);
+    }
+
+    /// Database: Copy Name
+    #[command(id = "database.copy_name", context = "workbench && !remote")]
+    fn copy_database_name_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.copy_database_name(cx.cx);
+    }
+
     /// Toggle Incoming and Outgoing Calls
     #[command(id = "hierarchy.toggle_direction")]
     fn toggle_hierarchy_direction_command(&mut self, cx: &mut Cx<Self>) {

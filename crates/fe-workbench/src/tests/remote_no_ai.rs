@@ -32,7 +32,7 @@ const AI_COMMANDS: [&str; 3] = ["chat.open", "chat.ask_about_selection", "agent.
 /// A workbench showing `a.rs` from a temporary folder, at that folder as an
 /// ssh location if `remote`, else as a local one, through this machine's
 /// hosts, in an active headless window with its editor focused.
-fn opened(
+pub(super) fn opened(
     cx: &mut TestAppContext,
     remote: bool,
 ) -> (Entity<Workbench>, &mut VisualTestContext, tempfile::TempDir) {

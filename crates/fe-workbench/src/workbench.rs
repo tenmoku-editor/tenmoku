@@ -529,7 +529,7 @@ impl Workbench {
     /// docs/decisions/j8wvgszah0-remote-development.md): its dock has no
     /// Agents, Chat or AI Changes panel, their commands are hidden from the
     /// palette (the `remote` flag of its key context), and running one
-    /// shows a notice ([`Self::refuse_remote_ai`]).
+    /// shows a notice ([`Self::refuse_remote`]).
     pub fn with_location(
         launch: Launch,
         location: Option<ProjectLocation>,
