@@ -5,78 +5,39 @@
 //! then the rest by an LCS of hashes (imara-diff's Myers: Histogram rescans
 //! the region per hunk, quadratic on interleaved changes). In each replaced
 //! run, lists paired one to one with the same kind and delimiters are
-//! compared child by child. Otherwise the run is opened up: the side with
-//! more atoms (both, when even) has its lists replaced by their delimiters
-//! and children, and the run is diffed again, so code wrapped in a new
-//! block on one side lines up with the other side's code. What can't be
-//! opened further is novel.
+//! compared child by child. A run replaced by nothing is novel; any other
+//! is a [`Region`] for the graph search (`dijkstra.rs`), which can enter a
+//! list on one side alone, so code wrapped in a new block on one side lines
+//! up with the other side's code.
 //!
 //! Work is a stack of sequence pairs, not recursion, so a deep tree can't
 //! overflow the stack.
 //!
 //! Every step is bounded or interruptible: the clock is asked every
-//! [`ASK_EVERY`] units of work (an item hashed, an atom listed, an anchor
-//! placed) and once more at the end. The one step that can't ask, a Myers
-//! LCS, is only run on at most [`MAX_LCS_ITEMS`] items a side; a longer
-//! sequence is first cut at the items that are unique on both sides (as
-//! patience diff does), and between those anchors diffed again.
+//! [`ASK_EVERY`](super::ASK_EVERY) units of work (an item hashed, an atom
+//! listed, an anchor placed, an item copied or sorted), never charged for a
+//! whole sequence up front. The one step that can't ask, a Myers LCS, is
+//! only run on at most [`MAX_LCS_ITEMS`] items a side; a longer sequence is
+//! first cut at the items that are unique on both sides (as patience diff
+//! does), and between those anchors diffed again. With no such items, it is
+//! diffed a window of [`MAX_LCS_ITEMS`] at a time.
 
 use imara_diff::{Algorithm, Diff, InternedInput};
 
-use std::{
-    collections::HashMap,
-    hash::{DefaultHasher, Hash, Hasher},
-    ops::Range,
-};
+use std::{collections::HashMap, ops::Range};
 
 use super::{
-    Fallback, SyntaxDiff,
+    Clock, Fallback, Region, SyntaxDiff, atoms, copied, sort_by_key,
     syntax::{Lowered, Shape},
 };
-
-/// Units of work between asks of the clock.
-const ASK_EVERY: usize = 4096;
 
 /// The most items a side a Myers LCS is run on. Myers' work is at most
 /// `(n + m) * d` steps, `d <= n + m`, so about 16 million here, a few
 /// milliseconds.
 const MAX_LCS_ITEMS: usize = 2048;
 
-/// One element of a sequence being diffed: a subtree, or the delimiter of a
-/// list that was opened up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Item {
-    Node(usize),
-    Open(usize),
-    Close(usize),
-}
-
-type Work = Vec<(Vec<Item>, Vec<Item>)>;
-
-/// The `out_of_time` closure, asked as work is done.
-struct Clock<'a> {
-    out_of_time: &'a mut dyn FnMut() -> bool,
-    work: usize,
-}
-
-impl Clock<'_> {
-    /// Counts `units` of work done, asking the clock each [`ASK_EVERY`].
-    fn tick(&mut self, units: usize) -> Result<(), Fallback> {
-        let before = self.work / ASK_EVERY;
-        self.work += units;
-        if self.work / ASK_EVERY != before {
-            self.ask()?;
-        }
-        Ok(())
-    }
-
-    fn ask(&mut self) -> Result<(), Fallback> {
-        if (self.out_of_time)() {
-            return Err(Fallback::OutOfTime);
-        }
-        Ok(())
-    }
-}
+/// Sequences of sibling node ids to diff, a pair at a time.
+type Work = Vec<(Vec<usize>, Vec<usize>)>;
 
 struct Side<'a> {
     lowered: &'a Lowered,
@@ -93,37 +54,16 @@ impl Side<'_> {
         }
     }
 
-    fn hash(&self, item: Item) -> u64 {
-        match item {
-            Item::Node(id) => self.lowered.nodes[id].hash,
-            Item::Open(id) | Item::Close(id) => {
-                let open = matches!(item, Item::Open(_));
-                let mut hasher = DefaultHasher::new();
-                2u8.hash(&mut hasher);
-                open.hash(&mut hasher);
-                if let Some(range) = self.delimiter(id, open) {
-                    self.text[range].hash(&mut hasher);
-                }
-                hasher.finish()
-            }
-        }
-    }
-
-    fn hashes(&self, items: &[Item], clock: &mut Clock<'_>) -> Result<Vec<u64>, Fallback> {
+    fn hashes(&self, items: &[usize], clock: &mut Clock<'_>) -> Result<Vec<u64>, Fallback> {
         clock.tick(items.len())?;
-        Ok(items.iter().map(|&item| self.hash(item)).collect())
+        Ok(items
+            .iter()
+            .map(|&id| self.lowered.nodes[id].hash)
+            .collect())
     }
 
-    fn size(&self, item: Item) -> u64 {
-        match item {
-            Item::Node(id) => u64::from(self.lowered.nodes[id].size),
-            Item::Open(_) | Item::Close(_) => 1,
-        }
-    }
-
-    /// The kind and delimiter texts of a list, if `item` is one.
-    fn list_key(&self, item: Item) -> Option<(u16, Option<&str>, Option<&str>)> {
-        let Item::Node(id) = item else { return None };
+    /// The kind and delimiter texts of a list, if `id` is one.
+    fn list_key(&self, id: usize) -> Option<(u16, Option<&str>, Option<&str>)> {
         let node = &self.lowered.nodes[id];
         match &node.shape {
             Shape::List { open, close, .. } => Some((
@@ -141,83 +81,25 @@ impl Side<'_> {
             Shape::Atom { .. } => &[],
         }
     }
-
-    /// `items` with each list replaced by its delimiters and children:
-    /// `None` if none of them is a list.
-    fn open_up(&self, items: &[Item]) -> Option<Vec<Item>> {
-        let mut out = Vec::with_capacity(items.len());
-        let mut opened = false;
-        for &item in items {
-            match item {
-                Item::Node(id) if matches!(self.lowered.nodes[id].shape, Shape::List { .. }) => {
-                    opened = true;
-                    if self.delimiter(id, true).is_some() {
-                        out.push(Item::Open(id));
-                    }
-                    out.extend(self.children(id).iter().map(|&child| Item::Node(child)));
-                    if self.delimiter(id, false).is_some() {
-                        out.push(Item::Close(id));
-                    }
-                }
-                _ => out.push(item),
-            }
-        }
-        opened.then_some(out)
-    }
-
-    /// The byte ranges of the atoms and delimiters in `item`, in order.
-    fn atoms(
-        &self,
-        item: Item,
-        out: &mut Vec<Range<usize>>,
-        clock: &mut Clock<'_>,
-    ) -> Result<(), Fallback> {
-        let mut stack = vec![item];
-        while let Some(item) = stack.pop() {
-            clock.tick(1)?;
-            match item {
-                Item::Open(id) | Item::Close(id) => {
-                    out.extend(self.delimiter(id, matches!(item, Item::Open(_))));
-                }
-                Item::Node(id) => match &self.lowered.nodes[id].shape {
-                    Shape::Atom { bytes, .. } => out.push(bytes.clone()),
-                    Shape::List {
-                        open,
-                        children,
-                        close,
-                    } => {
-                        // Pushed in reverse, so popped in order.
-                        if close.is_some() {
-                            stack.push(Item::Close(id));
-                        }
-                        stack.extend(children.iter().rev().map(|&child| Item::Node(child)));
-                        if open.is_some() {
-                            stack.push(Item::Open(id));
-                        }
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
 }
 
-struct PrePass<'a> {
+struct PrePass<'a, 'c> {
     sides: [Side<'a>; 2],
-    clock: Clock<'a>,
+    clock: &'a mut Clock<'c>,
     out: SyntaxDiff,
+    regions: Vec<Region>,
     /// Scratch for [`Self::matched`].
     scratch: [Vec<Range<usize>>; 2],
 }
 
-impl PrePass<'_> {
+impl PrePass<'_, '_> {
     /// Matches two items with equal hashes, atom by atom.
-    fn matched(&mut self, left: Item, right: Item) -> Result<(), Fallback> {
+    fn matched(&mut self, left: usize, right: usize) -> Result<(), Fallback> {
         let [l, r] = &mut self.scratch;
         l.clear();
         r.clear();
-        self.sides[0].atoms(left, l, &mut self.clock)?;
-        self.sides[1].atoms(right, r, &mut self.clock)?;
+        atoms(self.sides[0].lowered, left, l, self.clock)?;
+        atoms(self.sides[1].lowered, right, r, self.clock)?;
         let common = l.len().min(r.len());
         self.out
             .matched
@@ -228,28 +110,41 @@ impl PrePass<'_> {
         Ok(())
     }
 
-    fn novel(&mut self, side: usize, items: &[Item]) -> Result<(), Fallback> {
+    fn novel(&mut self, side: usize, items: &[usize]) -> Result<(), Fallback> {
         for &item in items {
-            self.sides[side].atoms(item, &mut self.out.novel[side], &mut self.clock)?;
+            atoms(
+                self.sides[side].lowered,
+                item,
+                &mut self.out.novel[side],
+                self.clock,
+            )?;
         }
         Ok(())
     }
 
     /// Diffs one pair of sequences, pushing the pairs left to diff on
     /// `work`.
-    fn sequence(&mut self, left: &[Item], right: &[Item], work: &mut Work) -> Result<(), Fallback> {
-        let lh = self.sides[0].hashes(left, &mut self.clock)?;
-        let rh = self.sides[1].hashes(right, &mut self.clock)?;
+    fn sequence(
+        &mut self,
+        left: &[usize],
+        right: &[usize],
+        work: &mut Work,
+    ) -> Result<(), Fallback> {
+        let lh = self.sides[0].hashes(left, self.clock)?;
+        let rh = self.sides[1].hashes(right, self.clock)?;
         let limit = lh.len().min(rh.len());
-        let prefix = (0..limit).take_while(|&i| lh[i] == rh[i]).count();
-        let suffix = (0..limit - prefix)
-            .take_while(|&i| lh[lh.len() - 1 - i] == rh[rh.len() - 1 - i])
-            .count();
-        for i in 0..prefix {
-            self.matched(left[i], right[i])?;
+        let mut prefix = 0;
+        while prefix < limit && lh[prefix] == rh[prefix] {
+            self.matched(left[prefix], right[prefix])?;
+            prefix += 1;
         }
-        for i in 0..suffix {
-            self.matched(left[left.len() - 1 - i], right[right.len() - 1 - i])?;
+        let mut suffix = 0;
+        while suffix < limit - prefix && lh[lh.len() - 1 - suffix] == rh[rh.len() - 1 - suffix] {
+            self.matched(
+                left[left.len() - 1 - suffix],
+                right[right.len() - 1 - suffix],
+            )?;
+            suffix += 1;
         }
         let (left, right) = (
             &left[prefix..left.len() - suffix],
@@ -265,38 +160,64 @@ impl PrePass<'_> {
         if left.len() > MAX_LCS_ITEMS || right.len() > MAX_LCS_ITEMS {
             return self.anchored(left, right, lh, rh, work);
         }
+        let pairs = self.lcs(lh, rh)?;
+        let (l, r) = self.keep(left, right, &pairs, work)?;
+        self.replaced(&left[l..], &right[r..], work)
+    }
+
+    /// The pairs of equal items an LCS of `lh` and `rh` (at most
+    /// [`MAX_LCS_ITEMS`] a side) matches, in order.
+    fn lcs(&mut self, lh: &[u64], rh: &[u64]) -> Result<Vec<(usize, usize)>, Fallback> {
         let mut input = InternedInput::default();
         input.update_before(lh.iter().copied());
         input.update_after(rh.iter().copied());
         let diff = Diff::compute(Algorithm::Myers, &input);
         self.clock.ask()?;
+        let mut pairs = Vec::new();
         let (mut at_left, mut at_right) = (0usize, 0usize);
-        for hunk in diff.hunks() {
-            let (before, after) = (
-                hunk.before.start as usize..hunk.before.end as usize,
-                hunk.after.start as usize..hunk.after.end as usize,
-            );
+        let ends = diff.hunks().map(|hunk| (hunk.before, hunk.after)).chain([(
+            lh.len() as u32..lh.len() as u32,
+            rh.len() as u32..rh.len() as u32,
+        )]);
+        for (before, after) in ends {
             // What's between hunks is equal.
-            for (l, r) in (at_left..before.start).zip(at_right..after.start) {
-                self.matched(left[l], right[r])?;
-            }
-            self.replaced(&left[before.clone()], &right[after.clone()], work)?;
-            (at_left, at_right) = (before.end, after.end);
+            let equal = (at_left..before.start as usize).zip(at_right..after.start as usize);
+            self.clock.tick(equal.len())?;
+            pairs.extend(equal);
+            (at_left, at_right) = (before.end as usize, after.end as usize);
         }
-        for (l, r) in (at_left..left.len()).zip(at_right..right.len()) {
+        Ok(pairs)
+    }
+
+    /// Matches `pairs` (indices into `left` and `right`, in order), each
+    /// stretch before and between them a replaced run. Returns where the
+    /// sides are after the last pair.
+    fn keep(
+        &mut self,
+        left: &[usize],
+        right: &[usize],
+        pairs: &[(usize, usize)],
+        work: &mut Work,
+    ) -> Result<(usize, usize), Fallback> {
+        let (mut at_left, mut at_right) = (0usize, 0usize);
+        for &(l, r) in pairs {
+            // Nothing in these stretches is equal, or the LCS would be
+            // longer.
+            self.replaced(&left[at_left..l], &right[at_right..r], work)?;
             self.matched(left[l], right[r])?;
+            (at_left, at_right) = (l + 1, r + 1);
         }
-        Ok(())
+        Ok((at_left, at_right))
     }
 
     /// A sequence too long for one LCS: the items unique to one place on
     /// each side are matched, the longest run of them in the same order on
-    /// both, and the stretches between them diffed again. With none, the
-    /// whole is a replaced run.
+    /// both, and the stretches between them diffed again. With none, it's
+    /// diffed a window at a time ([`Self::windowed`]).
     fn anchored(
         &mut self,
-        left: &[Item],
-        right: &[Item],
+        left: &[usize],
+        right: &[usize],
         lh: &[u64],
         rh: &[u64],
         work: &mut Work,
@@ -304,8 +225,8 @@ impl PrePass<'_> {
         // Per hash: how often on each side, and where last.
         let mut seen: HashMap<u64, [(u32, usize); 2]> = HashMap::new();
         for (side, hashes) in [lh, rh].into_iter().enumerate() {
-            self.clock.tick(hashes.len())?;
             for (at, &hash) in hashes.iter().enumerate() {
+                self.clock.tick(1)?;
                 let entry = &mut seen.entry(hash).or_default()[side];
                 entry.0 += 1;
                 entry.1 = at;
@@ -313,92 +234,129 @@ impl PrePass<'_> {
         }
         // Unique on both sides, in left order: (left, right).
         let mut pairs: Vec<(usize, usize)> = Vec::new();
-        self.clock.tick(lh.len())?;
         for &hash in lh {
+            self.clock.tick(1)?;
             if let Some(&[(1, l), (1, r)]) = seen.get(&hash) {
                 pairs.push((l, r));
             }
         }
-        pairs.sort_unstable();
-        let anchors = increasing(&pairs, &mut self.clock)?;
+        sort_by_key(&mut pairs, |&pair| pair, self.clock)?;
+        let anchors = increasing(&pairs, self.clock)?;
         if anchors.is_empty() {
-            return self.replaced(left, right, work);
+            return self.windowed(left, right, lh, rh, work);
         }
         let (mut at_left, mut at_right) = (0usize, 0usize);
         for (l, r) in anchors {
             self.matched(left[l], right[r])?;
             if l > at_left || r > at_right {
-                work.push((left[at_left..l].to_vec(), right[at_right..r].to_vec()));
+                work.push((
+                    copied(&left[at_left..l], self.clock)?,
+                    copied(&right[at_right..r], self.clock)?,
+                ));
             }
             (at_left, at_right) = (l + 1, r + 1);
         }
         if at_left < left.len() || at_right < right.len() {
-            work.push((left[at_left..].to_vec(), right[at_right..].to_vec()));
+            work.push((
+                copied(&left[at_left..], self.clock)?,
+                copied(&right[at_right..], self.clock)?,
+            ));
         }
         Ok(())
     }
 
+    /// A sequence too long for one LCS with no anchors (every item repeated,
+    /// as in a long run of alike statements): an LCS of a window of
+    /// [`MAX_LCS_ITEMS`] items a side from where the last window left off,
+    /// the matches in the window's first half kept and the rest left for the
+    /// next window. The window that reaches both ends is kept whole. Each
+    /// window is one bounded LCS, with the clock asked between them.
+    fn windowed(
+        &mut self,
+        left: &[usize],
+        right: &[usize],
+        lh: &[u64],
+        rh: &[u64],
+        work: &mut Work,
+    ) -> Result<(), Fallback> {
+        let (mut l, mut r) = (0usize, 0usize);
+        loop {
+            let (lw, rw) = (
+                (left.len() - l).min(MAX_LCS_ITEMS),
+                (right.len() - r).min(MAX_LCS_ITEMS),
+            );
+            if lw == 0 || rw == 0 {
+                break;
+            }
+            let last = l + lw == left.len() && r + rw == right.len();
+            let mut pairs = self.lcs(&lh[l..l + lw], &rh[r..r + rw])?;
+            if !last {
+                // Pairs increase on both sides, so the first half's are a
+                // prefix.
+                let half = pairs.partition_point(|&(i, j)| i < lw / 2 && j < rw / 2);
+                pairs.truncate(half);
+            }
+            let (left_window, right_window) = (&left[l..l + lw], &right[r..r + rw]);
+            if pairs.is_empty() && !last {
+                // Nothing alike in the first halves: they're replaced. At
+                // least one side is a whole window, so this moves on.
+                let (hl, hr) = (lw / 2, rw / 2);
+                self.replaced(&left_window[..hl], &right_window[..hr], work)?;
+                (l, r) = (l + hl, r + hr);
+                continue;
+            }
+            let (kl, kr) = self.keep(left_window, right_window, &pairs, work)?;
+            (l, r) = (l + kl, r + kr);
+            if last {
+                break;
+            }
+        }
+        self.replaced(&left[l..], &right[r..], work)
+    }
+
     /// A run replaced by another: novel if either side is empty, compared
-    /// child by child if it's lists paired one to one, else opened up.
-    fn replaced(&mut self, left: &[Item], right: &[Item], work: &mut Work) -> Result<(), Fallback> {
+    /// child by child if it's lists paired one to one, else a region for
+    /// the search.
+    fn replaced(
+        &mut self,
+        left: &[usize],
+        right: &[usize],
+        work: &mut Work,
+    ) -> Result<(), Fallback> {
         if left.is_empty() || right.is_empty() {
             self.novel(0, left)?;
             return self.novel(1, right);
         }
-        self.clock.tick(left.len() + right.len())?;
-        let paired = left.len() == right.len()
-            && left.iter().zip(right).all(|(&l, &r)| {
-                let key = self.sides[0].list_key(l);
-                key.is_some() && key == self.sides[1].list_key(r)
-            });
-        if paired {
-            for (&l, &r) in left.iter().zip(right) {
-                let (Item::Node(l), Item::Node(r)) = (l, r) else {
-                    unreachable!("list_key is only Some for a node");
-                };
-                for open in [true, false] {
-                    if let (Some(a), Some(b)) = (
-                        self.sides[0].delimiter(l, open),
-                        self.sides[1].delimiter(r, open),
-                    ) {
-                        self.out.matched.push((a, b));
-                    }
-                }
-                let wrap = |side: &Side<'_>, id| {
-                    side.children(id)
-                        .iter()
-                        .map(|&child| Item::Node(child))
-                        .collect()
-                };
-                work.push((wrap(&self.sides[0], l), wrap(&self.sides[1], r)));
+        let mut paired = left.len() == right.len();
+        for (&l, &r) in left.iter().zip(right) {
+            if !paired {
+                break;
             }
+            self.clock.tick(1)?;
+            let key = self.sides[0].list_key(l);
+            paired = key.is_some() && key == self.sides[1].list_key(r);
+        }
+        if !paired {
+            self.regions.push(Region {
+                left: copied(left, self.clock)?,
+                right: copied(right, self.clock)?,
+            });
             return Ok(());
         }
-        let size = |side: &Side<'_>, items: &[Item]| -> u64 {
-            items.iter().map(|&item| side.size(item)).sum()
-        };
-        let (left_size, right_size) = (size(&self.sides[0], left), size(&self.sides[1], right));
-        // The bigger side may wrap the smaller: open it up first.
-        let (mut new_left, mut new_right) = (None, None);
-        if left_size >= right_size {
-            new_left = self.sides[0].open_up(left);
+        for (&l, &r) in left.iter().zip(right) {
+            for open in [true, false] {
+                if let (Some(a), Some(b)) = (
+                    self.sides[0].delimiter(l, open),
+                    self.sides[1].delimiter(r, open),
+                ) {
+                    self.out.matched.push((a, b));
+                }
+            }
+            work.push((
+                copied(self.sides[0].children(l), self.clock)?,
+                copied(self.sides[1].children(r), self.clock)?,
+            ));
         }
-        if right_size >= left_size {
-            new_right = self.sides[1].open_up(right);
-        }
-        if new_left.is_none() && new_right.is_none() {
-            new_left = self.sides[0].open_up(left);
-            new_right = self.sides[1].open_up(right);
-        }
-        if new_left.is_none() && new_right.is_none() {
-            // Atoms both sides, with no equal pair.
-            self.novel(0, left)?;
-            return self.novel(1, right);
-        }
-        work.push((
-            new_left.unwrap_or_else(|| left.to_vec()),
-            new_right.unwrap_or_else(|| right.to_vec()),
-        ));
         Ok(())
     }
 }
@@ -413,8 +371,8 @@ fn increasing(
     // length k + 1; back[i]: the pair before `i` in its run.
     let mut tails: Vec<usize> = Vec::new();
     let mut back: Vec<Option<usize>> = Vec::with_capacity(pairs.len());
-    clock.tick(pairs.len())?;
     for (i, &(_, second)) in pairs.iter().enumerate() {
+        clock.tick(1)?;
         let k = tails.partition_point(|&t| pairs[t].1 < second);
         back.push(k.checked_sub(1).map(|k| tails[k]));
         if k == tails.len() {
@@ -426,6 +384,7 @@ fn increasing(
     let mut run = Vec::with_capacity(tails.len());
     let mut at = tails.last().copied();
     while let Some(i) = at {
+        clock.tick(1)?;
         run.push(pairs[i]);
         at = back[i];
     }
@@ -433,44 +392,31 @@ fn increasing(
     Ok(run)
 }
 
-/// Matches `sides`' identical subtrees; the rest is novel.
-pub(crate) fn diff(
+/// Matches `sides`' identical subtrees. The novel runs (one side empty)
+/// are in the diff, unsorted; the regions left for the search are returned
+/// with it.
+pub(super) fn diff(
     sides: &[Lowered; 2],
     texts: [&str; 2],
-    out_of_time: &mut impl FnMut() -> bool,
-) -> Result<SyntaxDiff, Fallback> {
+    clock: &mut Clock<'_>,
+) -> Result<(SyntaxDiff, Vec<Region>), Fallback> {
     let mut pass = PrePass {
         sides: [0, 1].map(|i| Side {
             lowered: &sides[i],
             text: texts[i],
         }),
-        clock: Clock {
-            out_of_time,
-            work: 0,
-        },
+        clock,
         out: SyntaxDiff::default(),
+        regions: Vec::new(),
         scratch: Default::default(),
     };
-    let mut work = vec![(
-        vec![Item::Node(sides[0].root)],
-        vec![Item::Node(sides[1].root)],
-    )];
+    let mut work: Work = vec![(vec![sides[0].root], vec![sides[1].root])];
     while let Some((left, right)) = work.pop() {
         pass.clock.ask()?;
         pass.sequence(&left, &right, &mut work)?;
     }
-    let PrePass {
-        mut out, mut clock, ..
-    } = pass;
-    for novel in &mut out.novel {
-        novel.sort_unstable_by_key(|range| range.start);
-        clock.ask()?;
-    }
-    out.matched.sort_unstable_by_key(|(left, _)| left.start);
-    // Asked after the last of the work, so a diff that ran out of time is
-    // never returned.
-    clock.ask()?;
-    Ok(out)
+    pass.clock.ask()?;
+    Ok((pass.out, pass.regions))
 }
 
 #[cfg(test)]
@@ -480,10 +426,7 @@ mod tests {
     #[test]
     fn increasing_finds_the_longest_run() {
         let mut never = || false;
-        let mut clock = Clock {
-            out_of_time: &mut never,
-            work: 0,
-        };
+        let mut clock = Clock::new(&mut never);
         let pairs = [(0, 3), (1, 0), (2, 1), (3, 4), (4, 2), (5, 5)];
         assert_eq!(
             increasing(&pairs, &mut clock).unwrap(),
@@ -524,6 +467,89 @@ mod tests {
         assert_eq!(diff.matched.len(), 6 * items - 7);
     }
 
+    /// `count` alternating `a();` and `b();` statements in a function,
+    /// starting with `a` or `b`, then `extra`.
+    fn alternating(count: usize, first_b: bool, extra: &str) -> String {
+        let body: String = (0..count)
+            .map(|i| {
+                if (i % 2 == 1) == first_b {
+                    "    a();\n"
+                } else {
+                    "    b();\n"
+                }
+            })
+            .collect();
+        format!("fn f() {{\n{body}{extra}}}\n")
+    }
+
+    #[test]
+    fn a_long_repeated_sequence_shifted_by_one_keeps_its_lcs() {
+        // T880 F3: past the LCS bound with no item unique on either side
+        // (every statement is `a();` or `b();`), and no common prefix or
+        // suffix. One statement a side is novel; the rest match.
+        let rust = fe_syntax::language_by_name("rust").unwrap();
+        let items = MAX_LCS_ITEMS + 152;
+        let left = alternating(items, false, "");
+        // The first `a();` gone, one added at the end.
+        let right = alternating(items - 1, true, "    a();\n");
+        let diff = super::super::syntax_diff(
+            rust,
+            &left,
+            &right,
+            &super::super::Limits::default(),
+            || false,
+        )
+        .unwrap();
+        for (side, text) in [&left, &right].into_iter().enumerate() {
+            let novel: String = diff.novel[side]
+                .iter()
+                .map(|range| &text[range.clone()])
+                .collect();
+            assert!(novel == "a();" || novel == "b();", "{side}: {novel:?}");
+        }
+        // Four atoms a statement and six for the function, all but one
+        // statement a side matched.
+        assert_eq!(diff.matched.len(), 4 * (items - 1) + 6);
+    }
+
+    #[test]
+    fn the_clock_is_asked_inside_a_windowed_diff() {
+        // T880 F2: the anchor scan, the windows and the copies ask as they
+        // go, and stopping at any ask stops the pre-pass.
+        let rust = fe_syntax::language_by_name("rust").unwrap();
+        let items = 3 * MAX_LCS_ITEMS;
+        let left = alternating(items, false, "");
+        let right = alternating(items - 1, true, "    a();\n");
+        let limits = super::super::Limits::default();
+        let lower = |text: &str| {
+            let tree = fe_syntax::parse_str(rust, text, || false).unwrap();
+            super::super::syntax::lower(rust, &tree, text, &limits, &mut || false).unwrap()
+        };
+        let sides = [lower(&left), lower(&right)];
+        let mut asks = 0;
+        let mut count = || {
+            asks += 1;
+            false
+        };
+        let (found, _) = diff(&sides, [&left, &right], &mut Clock::new(&mut count)).unwrap();
+        assert_eq!(found.matched.len(), 4 * (items - 1) + 6);
+        // Each of the ~12k items is hashed, scanned and matched atom by atom.
+        assert!(asks > 3 * items / super::super::ASK_EVERY, "{asks}");
+        let total = asks;
+        for stop_at in 1..=total {
+            let mut asks = 0;
+            let mut stop = || {
+                asks += 1;
+                asks >= stop_at
+            };
+            assert_eq!(
+                diff(&sides, [&left, &right], &mut Clock::new(&mut stop)),
+                Err(Fallback::OutOfTime),
+                "{stop_at} of {total}"
+            );
+        }
+    }
+
     #[test]
     fn the_clock_is_asked_inside_a_large_match() {
         // One work item, the root, matched whole: the atoms are listed with
@@ -539,8 +565,9 @@ mod tests {
             asks += 1;
             false
         };
-        let found = diff(&sides, [&text, &text], &mut count).unwrap();
+        let (found, regions) = diff(&sides, [&text, &text], &mut Clock::new(&mut count)).unwrap();
         assert!(found.novel.iter().all(Vec::is_empty));
+        assert!(regions.is_empty());
         // 3000 × 6 atoms a side, listed once each: past 8 × ASK_EVERY.
         assert!(asks > 8, "{asks}");
         // And the last of them stops it.
@@ -551,7 +578,7 @@ mod tests {
             asks == total
         };
         assert_eq!(
-            diff(&sides, [&text, &text], &mut stop_last),
+            diff(&sides, [&text, &text], &mut Clock::new(&mut stop_last)),
             Err(Fallback::OutOfTime)
         );
     }

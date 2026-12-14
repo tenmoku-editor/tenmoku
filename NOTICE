@@ -59,6 +59,11 @@ crates/fe-gpui/src/element/minimap_glyphs.rs)
 Copyright (c) Microsoft Corporation.
 Licensed under the MIT License.
 
+difftastic (the syntax diff's graph and shortest-route search, adapted in
+crates/fe-structural/src/diff: graph.rs, dijkstra.rs)
+Copyright (c) 2021-2025 Wilfred Hughes.
+Licensed under the MIT License.
+
 nvim-treesitter (highlight queries, adapted in crates/fe-syntax/queries: toml.scm, kotlin.scm)
 Copyright The nvim-treesitter contributors. Its LICENSE names no holder.
 Licensed under the Apache License, Version 2.0.

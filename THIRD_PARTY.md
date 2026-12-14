@@ -48,6 +48,8 @@ this repository. Change both files together.
 | `crates/fe-syntax/queries/definitions/scala.scm` | tree-sitter-scala crate `queries/tags.scm` | version 0.26.2 | MIT |
 | `crates/fe-syntax/queries/outline/lua.scm` | tree-sitter-lua crate `queries/tags.scm` | version 0.5.0 | MIT |
 | `crates/fe-emmet/src/data.rs` | [Emmet](https://github.com/emmetio/emmet) `src/snippets/html.json`, `src/snippets/css.json` and `src/markup/lorem/latin.json`, as `crates/fe-emmet/data/html.json`, `data/css.json` and `data/lorem.txt`; the lists in `src/config.ts`, `src/snippets/variables.json` and `src/markup/implicit-tag.ts` | `9f0944960ec3f14c994dfbe23a925e55858c7f43` | MIT |
+| `crates/fe-structural/src/diff/graph.rs` | [difftastic](https://github.com/Wilfred/difftastic) `src/diff/graph.rs` | `73772cae1be347af12d8628220679253bab589d8` | MIT |
+| `crates/fe-structural/src/diff/dijkstra.rs` | difftastic `src/diff/shortest_path.rs`, `src/diff/graph.rs` (`populate_change_map`) | `73772cae1be347af12d8628220679253bab589d8` | MIT |
 | `kiln/crates/kiln-ui/src/text_field.rs` | [gpui-pre](https://crates.io/crates/gpui-pre) 0.3.7 `examples/input.rs` (Zed's Apache-2.0 GPUI) | zed `1a28cff` | Apache-2.0 |
 
 gpui-kit is Copyright 2024 - 2026 Longbridge. Its files carry no license
@@ -82,6 +84,11 @@ shared `ecma` file). Each starts with a header naming the source file,
 commit and licence and saying what was changed: mostly captures on brackets
 dropped, as `indent.rs` handles brackets itself, `@indent.align`, which we
 don't support, replaced, and patterns of ours added at the end.
+
+The syntax diff's graph and its shortest-route search in
+`crates/fe-structural/src/diff/` adapt difftastic's (Copyright (c) 2021-2025
+Wilfred Hughes, MIT). Each file starts with a header naming the source files,
+commit and licence and saying what was changed.
 
 The outline and definitions queries adapted from a grammar crate's
 `queries/tags.scm` come from the crate version `fe-syntax` already links
