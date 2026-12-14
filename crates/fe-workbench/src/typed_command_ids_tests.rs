@@ -798,6 +798,31 @@ const MOVED: &[(&str, &str, &str)] = &[
         "Search: Ask the Codebase…",
         "workbench && !remote",
     ),
+    (
+        "clipboard.show_history",
+        "Clipboard: Paste from History…",
+        "workbench",
+    ),
+    (
+        "clipboard.clear_history",
+        "Clipboard: Clear History",
+        "workbench",
+    ),
+    (
+        "clipboard.paste_plain",
+        "Clipboard: Paste as Plain Text",
+        "picker && clipboard_history",
+    ),
+    (
+        "clipboard.toggle_pin",
+        "Clipboard: Pin or Unpin Entry",
+        "picker && clipboard_history",
+    ),
+    (
+        "clipboard.remove_entry",
+        "Clipboard: Remove Entry",
+        "picker && clipboard_history",
+    ),
 ];
 
 #[gpui::test]

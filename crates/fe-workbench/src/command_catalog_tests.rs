@@ -238,6 +238,8 @@ const LISTED_ANYWHERE: &[&str] = &[
     "app.show_all",
     "app.show_whats_new",
     "chat.review_latest_changes",
+    "clipboard.clear_history",
+    "clipboard.show_history",
     "database.add_sqlite",
     "database.copy_name",
     "database.open_table",

@@ -34,6 +34,12 @@ command-chat-review_latest_changes = Review Latest Chat Changes
 command-chat-set_api_key = Chat: Set API Key…
 command-chat-setup = Chat: Set Up AI Chat…
 
+command-clipboard-clear_history = Clipboard: Clear History
+command-clipboard-paste_plain = Clipboard: Paste as Plain Text
+command-clipboard-remove_entry = Clipboard: Remove Entry
+command-clipboard-show_history = Clipboard: Paste from History…
+command-clipboard-toggle_pin = Clipboard: Pin or Unpin Entry
+
 command-commit_diff-collapse_all = Commit Diff: Collapse All
 command-commit_diff-expand_all = Commit Diff: Expand All
 command-commit_diff-expand_hidden = Commit Diff: Show Hidden Lines

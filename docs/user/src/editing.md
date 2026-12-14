@@ -19,3 +19,27 @@ the newest 100 texts of up to 512 KiB each by default: set
 to change that, or `clipboard.history = false` to turn it off, which also
 empties it. These are in your own settings file only; a project's file can't
 set them.
+
+### Paste from History
+
+**Clipboard: Paste from History…** (Cmd-Alt-V on macOS, Ctrl-Alt-V
+elsewhere) opens a list of the history: pinned entries first, then the
+newest first. Each row shows the text's first line, where it came from
+(Copy, Cut, `Yank "a`, `Delete "1`, Terminal), its size and how long ago it
+was copied. Type to filter the list by the entries' text; the selected
+entry's first 20 lines show under the list.
+
+| Key | In the list |
+| --- | --- |
+| Enter | Paste the entry at every cursor of the editor you opened the list from, as Cmd-V would: one line per cursor when the counts match, and formatted if `editor.format_on_paste` is on. In vim's normal mode it puts the entry as `p` does (below the line if it was copied whole lines), so `p` and `.` repeat it. |
+| Shift-Enter | Paste the entry as plain text: not formatted, and in vim mode without touching any register. |
+| Alt-P | Pin or unpin the entry. Pinned entries stay at the top and are never dropped to make room. |
+| Cmd-Backspace (Ctrl-Backspace elsewhere) | Remove the entry from the history. |
+
+Opened from the terminal or a panel, with no editor to paste into, Enter
+and Shift-Enter put the entry on the clipboard instead, moving it to the top
+of the history.
+
+**Clipboard: Clear History** empties the history. If any entries are
+pinned it asks first: **Clear All** removes them too, **Keep Pinned** keeps
+them.

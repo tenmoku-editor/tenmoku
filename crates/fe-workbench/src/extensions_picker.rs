@@ -25,8 +25,8 @@
 use std::{collections::VecDeque, path::PathBuf};
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Global, IntoElement as _, ParentElement as _,
-    PromptLevel, SharedString, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, Context, FocusHandle, Global, IntoElement, ParentElement as _, PromptLevel,
+    SharedString, Styled as _, Subscription, Window, div, px,
 };
 use kiln::{
     core::{LicenseClass, Manifest, extension::ExtensionSource as Installed},
@@ -650,6 +650,26 @@ impl ExtensionsPicker {
     }
 }
 
+/// A picker row of two lines in the picker's row height (the design
+/// language's "Dense two-line rows"): `top`, then `bottom` under it,
+/// smaller, dimmed and cut to the row's width. The extensions picker's, and
+/// the clipboard history's.
+pub(crate) fn two_line_row(top: impl IntoElement, bottom: impl IntoElement, cx: &App) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(div().text_size(px(11.)).line_height(px(12.)).child(top))
+        .child(
+            div()
+                .text_size(px(10.))
+                .line_height(px(11.))
+                .truncate()
+                .text_color(fe_ui::ui_theme(cx).muted_text)
+                .child(bottom),
+        )
+}
+
 impl PickerDelegate for ExtensionsPicker {
     /// Rows whose name or ID holds `query`, ignoring case.
     fn update_matches(&mut self, query: String, cx: &mut Context<Picker<Self>>) {
@@ -672,27 +692,8 @@ impl PickerDelegate for ExtensionsPicker {
 
     fn render_match(&self, ix: usize, _: bool, cx: &App) -> AnyElement {
         let row = self.row(ix);
-        // Two lines in the picker's row height.
-        div()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(div().text_size(px(11.)).line_height(px(12.)).child(format!(
-                "{}  {} {}  {}",
-                row.name,
-                row.id,
-                row.version,
-                row.label()
-            )))
-            .child(
-                div()
-                    .text_size(px(10.))
-                    .line_height(px(11.))
-                    .truncate()
-                    .text_color(fe_ui::ui_theme(cx).muted_text)
-                    .child(row.detail()),
-            )
-            .into_any_element()
+        let top = format!("{}  {} {}  {}", row.name, row.id, row.version, row.label());
+        two_line_row(top, row.detail(), cx).into_any_element()
     }
 
     /// The extension's name and version, then its state.

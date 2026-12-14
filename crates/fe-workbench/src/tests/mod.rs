@@ -133,6 +133,7 @@ mod caret_keys_hosts;
 mod caret_keys_lines;
 mod changes_b3;
 mod chat_edit_root_spelling;
+mod clipboard_picker;
 mod clipboard_settings;
 mod close_folder;
 mod closing_brace_hints;

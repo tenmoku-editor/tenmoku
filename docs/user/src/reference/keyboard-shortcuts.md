@@ -28,6 +28,15 @@ The default key bindings, by command, with the keys on each platform and the con
 | `chat.send` | Send Message | <kbd>↩</kbd> | <kbd>Enter</kbd> | `chat_composer && editor` |
 | `chat.stop` | Stop Reply | <kbd>⎋</kbd> | <kbd>Esc</kbd> | `chat_composer && editor` |
 
+## `clipboard`
+
+| Command | Title | macOS | Linux and Windows | Context |
+|---|---|---|---|---|
+| `clipboard.paste_plain` | Clipboard: Paste as Plain Text | <kbd>⇧↩</kbd> | <kbd>Shift+Enter</kbd> | `picker && clipboard_history` |
+| `clipboard.remove_entry` | Clipboard: Remove Entry | <kbd>⌘⌫</kbd> | <kbd>Ctrl+Backspace</kbd> | `picker && clipboard_history && text_input` |
+| `clipboard.show_history` | Clipboard: Paste from History… | <kbd>⌥⌘V</kbd> | <kbd>Ctrl+Alt+V</kbd> | `workbench` |
+| `clipboard.toggle_pin` | Clipboard: Pin or Unpin Entry | <kbd>⌥P</kbd> | <kbd>Alt+P</kbd> | `picker && clipboard_history` |
+
 ## `command_palette`
 
 | Command | Title | macOS | Linux and Windows | Context |

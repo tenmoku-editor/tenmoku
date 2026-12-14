@@ -40,6 +40,7 @@ mod chat_panel;
 mod chat_setup;
 mod chat_setup_command;
 mod chat_tool_loop;
+mod clipboard_picker;
 mod closed_editors;
 mod closing_brace_hints;
 mod code_search;

@@ -72,6 +72,8 @@ fn table_is_the_only_binding_source(cx: &mut TestAppContext) {
                         | "zen_mode"
                         | "terminal"
                         | "picker"
+                        | "picker && clipboard_history"
+                        | "picker && clipboard_history && text_input"
                         | "text_input"
                         | "(settings_editor || find_bar || search_panel || shortcuts_editor || inline_edit || vim_line || git_log_panel || debug_panel) && text_input"
                         | "search_panel"

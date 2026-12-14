@@ -3042,3 +3042,28 @@ context = "editor && notebook"
 keys = "secondary-enter"
 command = "sql.run"
 context = "editor && sql"
+
+# Clipboard history (fe-workbench's clipboard_picker.rs): Paste from History
+# anywhere in the window, and in its picker, Shift-Enter pastes the entry as
+# plain text, Alt-P pins or unpins it and Secondary-Backspace removes it.
+[[bindings]]
+keys = "secondary-alt-v"
+command = "clipboard.show_history"
+context = "workbench"
+
+[[bindings]]
+keys = "shift-enter"
+command = "clipboard.paste_plain"
+context = "picker && clipboard_history"
+
+[[bindings]]
+keys = "alt-p"
+command = "clipboard.toggle_pin"
+context = "picker && clipboard_history"
+
+# In the picker's query, deep as the input's own Secondary-Backspace (Clear
+# Input on macOS, Delete Word Left elsewhere) and later, so it wins there.
+[[bindings]]
+keys = "secondary-backspace"
+command = "clipboard.remove_entry"
+context = "picker && clipboard_history && text_input"

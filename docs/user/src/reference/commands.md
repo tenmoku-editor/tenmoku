@@ -72,6 +72,16 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `chat.setup` | Chat: Set Up AI Chat… | — | — |
 | `chat.stop` | Stop Reply | <kbd>⎋</kbd> | <kbd>Esc</kbd> |
 
+## `clipboard`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `clipboard.clear_history` | Clipboard: Clear History | — | — |
+| `clipboard.paste_plain` | Clipboard: Paste as Plain Text | <kbd>⇧↩</kbd> | <kbd>Shift+Enter</kbd> |
+| `clipboard.remove_entry` | Clipboard: Remove Entry | <kbd>⌘⌫</kbd> | <kbd>Ctrl+Backspace</kbd> |
+| `clipboard.show_history` | Clipboard: Paste from History… | <kbd>⌥⌘V</kbd> | <kbd>Ctrl+Alt+V</kbd> |
+| `clipboard.toggle_pin` | Clipboard: Pin or Unpin Entry | <kbd>⌥P</kbd> | <kbd>Alt+P</kbd> |
+
 ## `command_palette`
 
 | ID | Title | macOS | Linux and Windows |

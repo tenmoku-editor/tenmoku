@@ -2,7 +2,7 @@
 //! ([`Workbench::show_palette`]): quick open and the language, theme,
 //! go-to-line, recent and toolbar pickers (and those made afresh each
 //! time: the buffer, git files, config files, keymaps, diagnostics and
-//! buffer lines pickers), and the breadcrumbs and
+//! buffer lines pickers and the clipboard history), and the breadcrumbs and
 //! navigation buttons they read from.
 
 use std::path::{Path, PathBuf};
@@ -449,10 +449,12 @@ pub(crate) enum Palette {
     Todos,
     /// `search.ask_codebase`'s code chunks.
     Ask,
+    /// `clipboard.show_history`'s entries.
+    ClipboardHistory,
 }
 
 impl Palette {
-    const ALL: [Palette; 22] = [
+    const ALL: [Palette; 23] = [
         Palette::QuickOpen,
         Palette::Language,
         Palette::Toolbar,
@@ -475,6 +477,7 @@ impl Palette {
         Palette::BufferLines,
         Palette::Todos,
         Palette::Ask,
+        Palette::ClipboardHistory,
     ];
 
     /// Its id in the modal layer.
@@ -502,6 +505,7 @@ impl Palette {
             Palette::BufferLines => "buffer_lines",
             Palette::Todos => "todos",
             Palette::Ask => "ask",
+            Palette::ClipboardHistory => "clipboard_history",
         })
     }
 

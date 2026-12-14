@@ -16,6 +16,7 @@ use kiln_shell::{DockPosition, PaneView as _};
 use crate::{
     Axis, Direction, Pane, ReferencesPanel, Workbench,
     ai_changes_panel::{self, AiChangesOp},
+    clipboard_picker::PickerCommand,
     dock::{DockOp, Place, ProblemsOp, problems_panel},
     dock_layout,
     encoding_picker::EncodingAction,
@@ -1737,6 +1738,67 @@ impl Workbench {
     fn clear_query_history_command(&mut self, cx: &mut Cx<Self>) {
         self.ran(cx);
         self.clear_query_history(cx.window, cx.cx);
+    }
+
+    // Clipboard history (clipboard_picker.rs).
+
+    /// Clipboard: Paste from History…
+    ///
+    /// Lists what was copied, cut or yanked, pinned entries first, then
+    /// newest first. Enter pastes the selected one into the editor it was
+    /// opened from; with none, puts it on the clipboard.
+    #[command(id = "clipboard.show_history")]
+    fn show_clipboard_history_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.show_clipboard_history(cx.window, cx.cx);
+    }
+
+    /// Clipboard: Clear History
+    ///
+    /// Forgets every entry; with pinned ones, asks first whether they go too.
+    #[command(id = "clipboard.clear_history")]
+    fn clear_clipboard_history_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.clear_clipboard_history(cx.window, cx.cx);
+    }
+
+    /// Clipboard: Paste as Plain Text
+    ///
+    /// The picker's (clipboard_picker.rs): nothing unless it shows.
+    #[command(
+        id = "clipboard.paste_plain",
+        context = "picker && clipboard_history",
+        palette = false
+    )]
+    fn clipboard_paste_plain(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.clipboard_picker_command(PickerCommand::PastePlain, cx.window, cx.cx);
+    }
+
+    /// Clipboard: Pin or Unpin Entry
+    ///
+    /// The picker's (clipboard_picker.rs): nothing unless it shows.
+    #[command(
+        id = "clipboard.toggle_pin",
+        context = "picker && clipboard_history",
+        palette = false
+    )]
+    fn clipboard_toggle_pin(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.clipboard_picker_command(PickerCommand::TogglePin, cx.window, cx.cx);
+    }
+
+    /// Clipboard: Remove Entry
+    ///
+    /// The picker's (clipboard_picker.rs): nothing unless it shows.
+    #[command(
+        id = "clipboard.remove_entry",
+        context = "picker && clipboard_history",
+        palette = false
+    )]
+    fn clipboard_remove_entry(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.clipboard_picker_command(PickerCommand::Remove, cx.window, cx.cx);
     }
 
     // A results view's (query_results_view.rs).

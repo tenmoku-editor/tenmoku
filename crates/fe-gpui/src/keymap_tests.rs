@@ -396,6 +396,8 @@ fn default_keymap_matches_the_old_table(cx: &mut TestAppContext) {
                         | "zen_mode"
                         | "terminal"
                         | "picker"
+                        | "picker && clipboard_history"
+                        | "picker && clipboard_history && text_input"
                         | "toast"
                         | "text_input"
                         | "(settings_editor || find_bar || search_panel || shortcuts_editor || inline_edit || vim_line || git_log_panel || debug_panel) && text_input"
