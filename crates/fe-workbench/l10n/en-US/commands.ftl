@@ -323,6 +323,7 @@ command-results-copy_rows_csv = Results: Copy Loaded Rows as CSV
 command-results-copy_rows_json = Results: Copy Loaded Rows as JSON
 command-results-copy_rows_tsv = Results: Copy Loaded Rows as TSV
 command-results-export = Results: Export Results…
+command-search-ask_codebase = Search: Ask the Codebase…
 command-search-buffer_lines = Search Lines in Buffer
 command-search-clear_results = Clear Search Results
 command-search-collapse_all = Collapse All

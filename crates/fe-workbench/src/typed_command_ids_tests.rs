@@ -793,6 +793,11 @@ const MOVED: &[(&str, &str, &str)] = &[
         "Results: Export Results…",
         "workbench && !remote",
     ),
+    (
+        "search.ask_codebase",
+        "Search: Ask the Codebase…",
+        "workbench && !remote",
+    ),
 ];
 
 #[gpui::test]

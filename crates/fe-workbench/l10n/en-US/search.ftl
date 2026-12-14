@@ -198,6 +198,20 @@ workbench-search-pattern-no-language = { $language } isn't installed
 # structural search scans this machine's files, not the host's.
 workbench-search-structural-remote = Structural search isn't available in remote windows yet
 
+## Ask the Codebase (ask_picker.rs): a picker ranking the project's code for
+## a question. While the index builds its status line reuses
+## workbench-navigation-indexing.
+
+workbench-search-ask-placeholder = Ask a question about the code
+# The status line with nothing typed yet.
+workbench-search-ask-hint = Ask a question or type some words, such as: where do we retry requests
+# The index stopped adding files at its memory limit: `$count` files are in it.
+workbench-search-ask-capped = Index limited to { $count ->
+        [one] { $count } file
+       *[other] { $count } files
+    }
+workbench-search-ask-none = No code matches the question
+
 ## Commands
 
 # Its title in the palette and the Keyboard Shortcuts editor; the other search

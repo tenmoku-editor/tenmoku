@@ -31,6 +31,7 @@ mod agent_tools;
 mod agents_panel;
 mod ai_changes_buffers;
 mod ai_changes_panel;
+mod ask_picker;
 mod auto_save;
 mod build_runner;
 mod build_timeline_view;

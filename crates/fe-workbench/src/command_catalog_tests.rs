@@ -377,6 +377,7 @@ const LISTED_ANYWHERE: &[&str] = &[
     "results.copy_rows_json",
     "results.copy_rows_tsv",
     "results.export",
+    "search.ask_codebase",
     "search.replace_all",
     "search.show",
     "search.show_replace",

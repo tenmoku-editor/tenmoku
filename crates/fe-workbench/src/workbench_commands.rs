@@ -983,6 +983,17 @@ impl Workbench {
         self.dock_command(DockOp::ReplaceAll, cx);
     }
 
+    /// Search: Ask the Codebase…
+    ///
+    /// Ranks the project's code for a question typed in a picker
+    /// (ask_picker.rs). Not offered in a remote window: the index reads this
+    /// machine's disk.
+    #[command(id = "search.ask_codebase", context = "workbench && !remote")]
+    fn ask_codebase_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.show_ask("", cx.window, cx.cx);
+    }
+
     /// Show Changes
     #[command(id = "git.show_changes")]
     fn show_changes(&mut self, cx: &mut Cx<Self>) {

@@ -79,12 +79,14 @@ impl Workbench {
         }
         let previous = window.focused(cx);
         let picker = self.quick_open.clone();
+        let remote = self.is_remote(cx);
         if show {
             let workbench = cx.entity().downgrade();
             picker.update(cx, |picker, cx| {
                 picker
                     .delegate
                     .hand_symbols_to(workbench, window.window_handle());
+                picker.delegate.offer_ask(!remote);
                 picker.delegate.opened(previous, cx);
                 picker.show(window, cx);
             });
@@ -268,7 +270,6 @@ impl Workbench {
 
     /// The picker shown as `palette`, if it's the one showing: those made
     /// afresh each time they show, which the workbench doesn't keep.
-    #[cfg(test)]
     pub(crate) fn shown_palette<D: crate::PickerDelegate>(
         &self,
         palette: Palette,
@@ -446,10 +447,12 @@ pub(crate) enum Palette {
     BufferLines,
     /// `todo.list`'s TODO comments of the project.
     Todos,
+    /// `search.ask_codebase`'s code chunks.
+    Ask,
 }
 
 impl Palette {
-    const ALL: [Palette; 21] = [
+    const ALL: [Palette; 22] = [
         Palette::QuickOpen,
         Palette::Language,
         Palette::Toolbar,
@@ -471,6 +474,7 @@ impl Palette {
         Palette::Diagnostics,
         Palette::BufferLines,
         Palette::Todos,
+        Palette::Ask,
     ];
 
     /// Its id in the modal layer.
@@ -497,6 +501,7 @@ impl Palette {
             Palette::Diagnostics => "diagnostics",
             Palette::BufferLines => "buffer_lines",
             Palette::Todos => "todos",
+            Palette::Ask => "ask",
         })
     }
 

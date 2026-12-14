@@ -778,7 +778,10 @@ impl Workbench {
             recent_picker::record(root, true, cx);
         }
         let nav_state = Nav::new(launch_root.clone(), cx);
-        let code_search = CodeSearch::new(launch_root.clone());
+        let code_search = CodeSearch {
+            live: (CodeSearch::new(launch_root.clone()).live)
+                .on_progress(crate::ask_picker::index_progressed),
+        };
         let status_bar = cx.new(|_| StatusBar::new());
         let toasts = cx.new(|cx| toast::ToastLayer::new(window, cx));
         let inbox = cx.new(|cx| {
@@ -1682,7 +1685,7 @@ mod keymaps_picker;
 mod diagnostics_picker;
 
 #[path = "buffer_lines_picker.rs"]
-mod buffer_lines_picker;
+pub(crate) mod buffer_lines_picker;
 
 #[path = "todo_picker.rs"]
 mod todo_picker;

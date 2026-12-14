@@ -17,7 +17,9 @@
 //! hands the file picked to it instead of opening it.
 //!
 //! A query starting with `@` goes to the symbol picker, the rest as its query
-//! ([`QuickOpen::hand_symbols_to`]), as VS Code's quick open does.
+//! ([`QuickOpen::hand_symbols_to`]), as VS Code's quick open does; one
+//! starting with `?` goes to Ask the Codebase the same way, unless the window
+//! is remote ([`QuickOpen::offer_ask`]).
 
 use std::{
     fmt::Write as _,
@@ -90,8 +92,10 @@ pub struct QuickOpen {
     cancel: Arc<WalkCancel>,
     /// Takes the file picked, if set, in place of opening it.
     pick: Option<Pick>,
-    /// Takes an `@` query, if set, and the window it's shown in.
+    /// Takes an `@` or `?` query, if set, and the window it's shown in.
     symbols: Option<(WeakEntity<Workbench>, AnyWindowHandle)>,
+    /// Whether a `?` query goes to Ask the Codebase there.
+    ask: bool,
     #[cfg(test)]
     pub(crate) walks: usize,
     #[cfg(test)]
@@ -120,6 +124,7 @@ impl QuickOpen {
             cancel: Arc::default(),
             pick: None,
             symbols: None,
+            ask: false,
             #[cfg(test)]
             walks: 0,
             #[cfg(test)]
@@ -151,6 +156,12 @@ impl QuickOpen {
         window: AnyWindowHandle,
     ) {
         self.symbols = Some((workbench, window));
+    }
+
+    /// Hands `?` queries to Ask the Codebase, in the window `@` queries go
+    /// to, if `ask`.
+    pub(crate) fn offer_ask(&mut self, ask: bool) {
+        self.ask = ask;
     }
 
     /// Lists the root's files through `host`, the window's: the next walk
@@ -277,6 +288,29 @@ impl QuickOpen {
         }));
     }
 
+    /// Shows another picker with `query` in place of this one, through
+    /// `show`, once this update is done, if there's a workbench to show it:
+    /// whether there is.
+    fn hand_over(
+        &self,
+        query: &str,
+        cx: &mut Context<Picker<Self>>,
+        show: fn(&mut Workbench, &str, &mut Window, &mut Context<Workbench>),
+    ) -> bool {
+        let Some((workbench, window)) = self.symbols.clone() else {
+            return false;
+        };
+        let query = query.to_owned();
+        // The picker is being updated now.
+        cx.defer(move |cx| {
+            let shown = window.update(cx, |_, window, cx| {
+                workbench.update(cx, |workbench, cx| show(workbench, &query, window, cx))
+            });
+            drop(shown);
+        });
+        true
+    }
+
     /// Matches the input's text again, as the index changed.
     fn requery(&mut self, cx: &mut Context<Picker<Self>>) {
         self.update_matches(self.query.clone(), cx);
@@ -358,21 +392,13 @@ impl QuickOpen {
 impl PickerDelegate for QuickOpen {
     fn update_matches(&mut self, query: String, cx: &mut Context<Picker<Self>>) {
         // A file open with no folder has symbols too; picking a file for
-        // something else has no use for them.
-        if let Some(symbols) = query.strip_prefix('@')
-            && self.pick.is_none()
-            && let Some((workbench, window)) = self.symbols.clone()
-        {
-            let symbols = symbols.to_owned();
-            // The picker is being updated now.
-            cx.defer(move |cx| {
-                let shown = window.update(cx, |_, window, cx| {
-                    workbench.update(cx, |workbench, cx| {
-                        workbench.show_document_symbols(&symbols, window, cx)
-                    })
-                });
-                drop(shown);
-            });
+        // something else has no use for them, nor for an answer.
+        let handed = match (query.chars().next(), self.pick.is_none()) {
+            (Some('@'), true) => self.hand_over(&query[1..], cx, Workbench::show_document_symbols),
+            (Some('?'), true) if self.ask => self.hand_over(&query[1..], cx, Workbench::show_ask),
+            _ => false,
+        };
+        if handed {
             return;
         }
         if self.root.is_none() {

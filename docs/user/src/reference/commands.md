@@ -752,6 +752,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 
 | ID | Title | macOS | Linux and Windows |
 |---|---|---|---|
+| `search.ask_codebase` | Search: Ask the Codebase… | — | — |
 | `search.buffer_lines` | Search Lines in Buffer | — | — |
 | `search.clear_results` | Clear Search Results | — | — |
 | `search.collapse_all` | Collapse All | — | — |

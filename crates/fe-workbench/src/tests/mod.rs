@@ -123,6 +123,7 @@ mod after_frame;
 #[cfg(unix)]
 mod agent_command_env;
 mod agent_command_tree;
+mod ask_picker;
 mod bottom_panel_b3;
 mod bottom_panel_groups;
 mod breadcrumb_symbol_icons;
