@@ -178,6 +178,8 @@ mod editor_menu_context;
 mod editorconfig_clean_open;
 mod embedded_shading;
 mod embedded_shading_setting;
+mod emmet_context;
+mod emmet_expand;
 mod extension_replace_grants;
 mod file_associations_redetect;
 mod file_icon_set_surfaces;
@@ -552,7 +554,15 @@ pub(crate) use fe_test_support::draw;
 /// Runs workbench command `id` as the palette would, for what has the focus,
 /// then [`draw`]s.
 pub(crate) fn run_command(id: &str, cx: &mut VisualTestContext) {
-    let context = fe_command::ContextStack::new().with(fe_command::ContextFrame::new("workbench"));
+    run_command_in(id, &["workbench"], cx);
+}
+
+/// [`run_command`], invoked in `frames`' key contexts, outermost first (as
+/// `["workbench", "editor"]`).
+pub(crate) fn run_command_in(id: &str, frames: &[&str], cx: &mut VisualTestContext) {
+    let context = (frames.iter()).fold(fe_command::ContextStack::new(), |stack, name| {
+        stack.with(fe_command::ContextFrame::new(*name))
+    });
     let run =
         fe_gpui::commands::RunCommand(fe_command::Invocation::of(id).unwrap().context(context));
     cx.update(|window, cx| window.dispatch_action(Box::new(run), cx));

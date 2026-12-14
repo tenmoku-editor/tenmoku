@@ -31,6 +31,8 @@ fe-registry.workspace = true
 # sessions (debug_session.rs).
 fe-dap.workspace = true
 fe-editor.workspace = true
+# Emmet: Expand Abbreviation (src/emmet.rs).
+fe-emmet.workspace = true
 # Files too large to read open in a read-only view.
 fe-fileview.workspace = true
 fe-host.workspace = true

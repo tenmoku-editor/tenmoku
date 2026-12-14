@@ -11,7 +11,7 @@ use fe_keymap::CatalogError;
 use gpui::{Focusable as _, TestAppContext, VisualTestContext};
 use kiln::platform::command_actions::typed_command;
 
-use crate::{Launch, Workbench};
+use crate::{Launch, Workbench, tests::run_command_in as run_in};
 
 /// Each moved command's ID, title and key context, as its registry had them.
 const MOVED: &[(&str, &str, &str)] = &[
@@ -373,6 +373,11 @@ const MOVED: &[(&str, &str, &str)] = &[
     ("spell.toggle", "Spelling: Toggle Spell Check", "workbench"),
     ("spell.next", "Spelling: Next Misspelling", "editor"),
     ("spell.previous", "Spelling: Previous Misspelling", "editor"),
+    (
+        "emmet.expand_abbreviation",
+        "Emmet: Expand Abbreviation",
+        "editor",
+    ),
     ("tasks.run", "Tasks: Run Task…", "workbench"),
     ("tasks.rerun_last", "Tasks: Rerun Last Task", "workbench"),
     ("tasks.run_build", "Tasks: Run Build Task", "workbench"),
@@ -1063,18 +1068,6 @@ fn terminal_commands_run_only_in_the_terminals_context(cx: &mut TestAppContext) 
     }
     run("terminal.vi_mode", &["workbench", "terminal"], cx);
     assert!(shown(cx), "terminal.vi_mode in the terminal");
-}
-
-/// Dispatches `id` as a `RunCommand` from the focused element, invoked in
-/// `frames`' context, and lets it land.
-fn run_in(id: &str, frames: &[&'static str], cx: &mut VisualTestContext) {
-    let stack = (frames.iter()).fold(ContextStack::new(), |stack, frame| {
-        stack.with(ContextFrame::new(*frame))
-    });
-    let run = RunCommand(Invocation::of(id).unwrap().context(stack));
-    cx.update(|window, cx| window.dispatch_action(Box::new(run), cx));
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 /// A workbench rooted at a project of `a.rs`, showing it, focused, its

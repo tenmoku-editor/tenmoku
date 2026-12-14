@@ -319,6 +319,12 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `editor.unfold_all` | Unfold All | <kbd>⌘K ⌘J</kbd> | <kbd>Ctrl+K Ctrl+J</kbd> |
 | `editor.unfold_recursively` | Unfold Recursively | <kbd>⌘K ⌘&#93;</kbd> | <kbd>Ctrl+K Ctrl+&#93;</kbd> |
 
+## `emmet`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `emmet.expand_abbreviation` | Emmet: Expand Abbreviation | — | — |
+
 ## `find`
 
 | ID | Title | macOS | Linux and Windows |

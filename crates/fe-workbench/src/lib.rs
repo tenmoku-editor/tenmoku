@@ -70,6 +70,7 @@ mod dock_focus;
 mod dock_layout;
 mod editor_menu;
 mod embedded_shading;
+mod emmet;
 mod encoding_picker;
 mod extension_install;
 mod extension_snippets;

@@ -921,6 +921,51 @@
       },
       "type": "object"
     },
+    "EmmetSettings": {
+      "description": "`[emmet]`: abbreviations such as `ul>li*3` and `m10` expanded to markup\nand CSS.",
+      "properties": {
+        "completions": {
+          "default": true,
+          "description": "Offer the abbreviation before the caret's expansion in the completion\nmenu. Not in effect yet: a coming release reads it.",
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Expand Emmet abbreviations. Off turns off Emmet everywhere.",
+          "type": "boolean"
+        },
+        "languages": {
+          "default": [
+            "html",
+            "javascript",
+            "tsx",
+            "vue",
+            "svelte",
+            "astro",
+            "erb",
+            "ejs",
+            "blade",
+            "php",
+            "twig",
+            "handlebars",
+            "css",
+            "scss",
+            "less"
+          ],
+          "description": "The languages Emmet works in, by name (`html`, `tsx`, `css`, ...).\nOne outside the default list is treated as HTML.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tab": {
+          "default": true,
+          "description": "Tab after an abbreviation expands it; where there's nothing to\nexpand, Tab does what it otherwise does. Not in effect yet: a coming\nrelease reads it.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "ExtensionsSettings": {
       "description": "Settings for the installed extensions (extensions record §10). They're\nthe user's, not a folder's, so a project file may not set them.",
       "properties": {
@@ -2610,6 +2655,32 @@
         "wrap_mode": "viewport"
       },
       "description": "The text editor."
+    },
+    "emmet": {
+      "$ref": "#/$defs/EmmetSettings",
+      "default": {
+        "completions": true,
+        "enabled": true,
+        "languages": [
+          "html",
+          "javascript",
+          "tsx",
+          "vue",
+          "svelte",
+          "astro",
+          "erb",
+          "ejs",
+          "blade",
+          "php",
+          "twig",
+          "handlebars",
+          "css",
+          "scss",
+          "less"
+        ],
+        "tab": true
+      },
+      "description": "Emmet: abbreviations such as `ul>li*3` and `m10` expanded to markup\nand CSS."
     },
     "extensions": {
       "$ref": "#/$defs/ExtensionsSettings",

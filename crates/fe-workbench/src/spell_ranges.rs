@@ -287,7 +287,7 @@ fn tokens_crossing(
 /// of one, or the text of one that has no node for the whole, as in PHP's
 /// heredocs. What holds strings together, like C's `concatenated_string`, or
 /// has one inside, like Ruby's `string_array`, is not.
-fn is_string_kind(kind: &str) -> bool {
+pub(crate) fn is_string_kind(kind: &str) -> bool {
     matches!(
         kind,
         "string"
@@ -344,7 +344,7 @@ fn is_string_text_kind(kind: &str) -> bool {
 /// Whether a node of this `kind` is a comment: `comment`, `line_comment`,
 /// `block_comment`, `multiline_comment`. Its parts, such as a doc comment's
 /// marker or text, aren't named so.
-fn is_comment_kind(kind: &str) -> bool {
+pub(crate) fn is_comment_kind(kind: &str) -> bool {
     kind == "comment" || kind.ends_with("_comment")
 }
 

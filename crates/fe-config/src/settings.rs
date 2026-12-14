@@ -82,6 +82,10 @@ pub struct Settings {
     /// project file can't set it.
     #[serde(default)]
     pub clipboard: ClipboardSettings,
+    /// Emmet: abbreviations such as `ul>li*3` and `m10` expanded to markup
+    /// and CSS.
+    #[serde(default)]
+    pub emmet: EmmetSettings,
     /// Working on a remote host over ssh. All four are the user's own: a
     /// project file can't set them.
     #[serde(default)]
@@ -927,6 +931,58 @@ impl Default for ClipboardSettings {
             history_max_entry_kb: 512,
             history_terminal: false,
             history_persist: false,
+        }
+    }
+}
+
+/// `[emmet]`: abbreviations such as `ul>li*3` and `m10` expanded to markup
+/// and CSS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct EmmetSettings {
+    /// Expand Emmet abbreviations. Off turns off Emmet everywhere.
+    pub enabled: bool,
+    /// Tab after an abbreviation expands it; where there's nothing to
+    /// expand, Tab does what it otherwise does. Not in effect yet: a coming
+    /// release reads it.
+    pub tab: bool,
+    /// Offer the abbreviation before the caret's expansion in the completion
+    /// menu. Not in effect yet: a coming release reads it.
+    pub completions: bool,
+    /// The languages Emmet works in, by name (`html`, `tsx`, `css`, ...).
+    /// One outside the default list is treated as HTML.
+    pub languages: Vec<String>,
+}
+
+/// `emmet.languages` by default.
+pub const EMMET_DEFAULT_LANGUAGES: &[&str] = &[
+    "html",
+    "javascript",
+    "tsx",
+    "vue",
+    "svelte",
+    "astro",
+    "erb",
+    "ejs",
+    "blade",
+    "php",
+    "twig",
+    "handlebars",
+    "css",
+    "scss",
+    "less",
+];
+
+impl Default for EmmetSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tab: true,
+            completions: true,
+            languages: EMMET_DEFAULT_LANGUAGES
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
         }
     }
 }

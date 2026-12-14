@@ -947,6 +947,24 @@ fn the_csv_command_is_cataloged_and_listed_in_csv_editors(cx: &mut TestAppContex
     }
 }
 
+/// Emmet: Expand Abbreviation (`emmet.rs`), whose title and context
+/// `typed_command_ids_tests`' `MOVED` pins, is cataloged, and the palette
+/// lists it with an editor focused, not the project panel.
+#[gpui::test]
+fn emmet_expand_abbreviation_is_cataloged_and_listed_in_editors(cx: &mut TestAppContext) {
+    let id = "emmet.expand_abbreviation";
+    let command = CommandId::parse(id).unwrap();
+    assert_eq!(
+        crate::command_catalog().check(&command, &Value::Null),
+        Ok(())
+    );
+    let (_dir, workbench, cx) = opened(cx);
+    assert!(listed(&workbench, cx).iter().any(|listed| listed == id));
+    cx.simulate_keystrokes("cmd-shift-e");
+    draw(cx);
+    assert!(!listed(&workbench, cx).iter().any(|listed| listed == id));
+}
+
 /// The notebook commands (`notebook.rs`), whose titles and contexts
 /// `typed_command_ids_tests`' `MOVED` pins.
 const NOTEBOOK_COMMANDS: &[&str] = &[

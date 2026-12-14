@@ -43,3 +43,41 @@ of the history.
 **Clipboard: Clear History** empties the history. If any entries are
 pinned it asks first: **Clear All** removes them too, **Keep Pinned** keeps
 them.
+
+## Emmet
+
+Emmet writes markup and CSS from short abbreviations. Type one, then run
+**Emmet: Expand Abbreviation** from the command palette: the abbreviation
+before the cursor becomes what it stands for, with the cursor at the first
+place to fill in. Tab moves to the next place, as in a snippet, and one undo
+puts the abbreviation back.
+
+| Typed | Expands to |
+| --- | --- |
+| `ul>li.item*3` | a `<ul>` with three `<li class="item">`, the cursor in the first |
+| `div#main.wrap` | `<div id="main" class="wrap"></div>` |
+| `m10` (in a CSS rule) | `margin: 10px;` |
+| `label[for=a]` (in JSX) | `<label htmlFor="a"></label>` |
+
+What an abbreviation expands to depends on where the cursor is:
+
+- HTML in an HTML file, and in the text of a template (Vue, Svelte, Astro,
+  ERB, EJS, Blade, PHP, Twig, Handlebars).
+- CSS in a stylesheet (CSS, SCSS, Less) and inside a `<style>` element,
+  only where a declaration starts inside a rule: not in a selector or a
+  value.
+- JSX in a JavaScript or TSX file, only in an element's children:
+  `className` and `htmlFor` for `class` and `for`, and empty elements closed
+  with `/>`.
+- Nothing inside a template's code (`{{ }}`, `<% %>`), a string, a comment
+  or a tag, nor in code outside JSX.
+
+A single word expands only if Emmet knows it, as an HTML element (`div`), a
+snippet (`a:link`, `!`), `lorem` text or a CSS property (`bgc`); anything
+else, like `hello`, is left as it is, and Tenmoku says there's no
+abbreviation to expand. With more than one cursor or text selected nothing
+expands.
+
+Set `emmet.enabled = false` to turn Emmet off, or `emmet.languages` to
+choose the languages it works in; a language you add there is treated as
+HTML. See [the `emmet` settings](reference/settings.md#emmet).

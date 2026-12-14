@@ -93,6 +93,8 @@ command-editor-peek_definition = Peek Definition
 command-editor-peek_references = Peek References
 command-editor-toggle_provenance = Toggle Edit Provenance
 
+command-emmet-expand_abbreviation = Emmet: Expand Abbreviation
+
 command-find-close = Close Find
 command-find-next = Find Next
 command-find-previous = Find Previous

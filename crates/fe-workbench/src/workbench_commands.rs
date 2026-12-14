@@ -2258,6 +2258,16 @@ impl Workbench {
         });
     }
 
+    /// Emmet: Expand Abbreviation
+    #[command(id = "emmet.expand_abbreviation", context = "editor")]
+    fn emmet_expand_abbreviation_command(&mut self, cx: &mut Cx<Self>) {
+        self.in_context("editor", cx, |this, _, cx| {
+            if let Some(editor) = this.active_editor(cx).cloned() {
+                crate::emmet::expand(&editor, cx);
+            }
+        });
+    }
+
     /// Restart Language Server
     #[command(id = "lsp.restart")]
     fn restart_language_server(&mut self, cx: &mut Cx<Self>) {

@@ -582,6 +582,22 @@ settings-template-clipboard-history_persist =
     Keep the history between launches, on disk. Not in effect yet: a coming
     release reads it.
 
+settings-template-emmet-enabled =
+    Expand Emmet abbreviations, as ul>li*3 and m10. Off turns off Emmet
+    everywhere.
+
+settings-template-emmet-tab =
+    Tab after an abbreviation expands it; where there's nothing to expand, Tab
+    does what it otherwise does. Not in effect yet: a coming release reads it.
+
+settings-template-emmet-completions =
+    Offer the abbreviation before the caret's expansion in the completion menu.
+    Not in effect yet: a coming release reads it.
+
+settings-template-emmet-languages =
+    The languages Emmet works in, by name. One outside this list is treated as
+    HTML.
+
 settings-template-extensions-disabled =
     The IDs of installed extensions to turn off, as in ["acme.solarized"]: they
     stay installed but contribute nothing. An ID no extension has is ignored. A

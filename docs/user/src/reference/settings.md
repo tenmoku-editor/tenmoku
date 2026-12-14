@@ -853,6 +853,38 @@ The pinned rows' text scrolls sideways with the editor's; off, it stays at the f
 - Type: boolean
 - Default: `true`
 
+## `emmet`
+
+Emmet: abbreviations such as `ul>li*3` and `m10` expanded to markup and CSS.
+
+### `emmet.completions`
+
+Offer the abbreviation before the caret's expansion in the completion menu. Not in effect yet: a coming release reads it.
+
+- Type: boolean
+- Default: `true`
+
+### `emmet.enabled`
+
+Expand Emmet abbreviations. Off turns off Emmet everywhere.
+
+- Type: boolean
+- Default: `true`
+
+### `emmet.languages`
+
+The languages Emmet works in, by name (`html`, `tsx`, `css`, ...). One outside the default list is treated as HTML.
+
+- Type: array of string
+- Default: `["html", "javascript", "tsx", "vue", "svelte", "astro", "erb", "ejs", "blade", "php", "twig", "handlebars", "css", "scss", "less"]`
+
+### `emmet.tab`
+
+Tab after an abbreviation expands it; where there's nothing to expand, Tab does what it otherwise does. Not in effect yet: a coming release reads it.
+
+- Type: boolean
+- Default: `true`
+
 ## `extensions`
 
 Installed extensions. A project file can't set them.

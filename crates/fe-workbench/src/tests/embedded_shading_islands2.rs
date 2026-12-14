@@ -26,7 +26,7 @@ fn repository() -> PathBuf {
 /// Registers the extension `language`'s grammar, from `wasm` in
 /// `target/grammar-wasm`, with its queries, for its sample's extension, and
 /// returns the sample.
-fn load(language: &str, wasm: &str, sample: &str) -> PathBuf {
+pub(in crate::tests) fn load(language: &str, wasm: &str, sample: &str) -> PathBuf {
     fe_syntax::set_grammar_deadlines(fe_syntax::GrammarDeadlines {
         load: std::time::Duration::from_secs(120),
         parse: std::time::Duration::from_secs(120),

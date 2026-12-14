@@ -15,6 +15,7 @@ settings-group-editor = Editor
 settings-group-completion = Completion
 settings-group-minimap = Minimap
 settings-group-sticky_scroll = Sticky Scroll
+settings-group-emmet = Emmet
 settings-group-extensions = Extensions
 settings-group-files = Files
 settings-group-git = Git
@@ -498,6 +499,25 @@ settings-editor-wrap_mode =
     .viewport = Wrap at the window's edge.
     .column = Wrap at `wrap_column` columns, however wide the window.
     .bounded = Wrap at the smaller of the window's edge and `wrap_column` columns.
+
+settings-emmet =
+    Emmet: abbreviations such as `ul>li*3` and `m10` expanded to markup
+    and CSS.
+
+settings-emmet-completions =
+    Offer the abbreviation before the caret's expansion in the completion
+    menu. Not in effect yet: a coming release reads it.
+
+settings-emmet-enabled = Expand Emmet abbreviations. Off turns off Emmet everywhere.
+
+settings-emmet-languages =
+    The languages Emmet works in, by name (`html`, `tsx`, `css`, ...).
+    One outside the default list is treated as HTML.
+
+settings-emmet-tab =
+    Tab after an abbreviation expands it; where there's nothing to
+    expand, Tab does what it otherwise does. Not in effect yet: a coming
+    release reads it.
 
 settings-extensions = Installed extensions. A project file can't set them.
 

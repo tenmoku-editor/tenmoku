@@ -54,3 +54,10 @@ workbench-editor-menu-annotate-blame = Annotate with Git Blame
 workbench-editor-menu-hide-blame = Hide Git Blame
 workbench-editor-menu-ask-about-selection = Ask Agent About Selection
 workbench-editor-menu-ask-about-line = Ask Agent About This Line
+
+## Emmet: Expand Abbreviation (emmet.rs), as a notice.
+
+# Nothing before the caret is an abbreviation Emmet expands there.
+workbench-editor-emmet-nothing = No abbreviation to expand
+# The editor can't be changed.
+workbench-editor-emmet-read-only = Can't expand an abbreviation: the editor is read-only

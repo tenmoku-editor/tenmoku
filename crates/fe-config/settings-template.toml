@@ -576,6 +576,23 @@
 # release reads it.
 # history_persist = false
 
+[emmet]
+# Expand Emmet abbreviations, as ul>li*3 and m10. Off turns off Emmet
+# everywhere.
+# enabled = true
+#
+# Tab after an abbreviation expands it; where there's nothing to expand, Tab
+# does what it otherwise does. Not in effect yet: a coming release reads it.
+# tab = true
+#
+# Offer the abbreviation before the caret's expansion in the completion menu.
+# Not in effect yet: a coming release reads it.
+# completions = true
+#
+# The languages Emmet works in, by name. One outside this list is treated as
+# HTML.
+# languages = ["html", "javascript", "tsx", "vue", "svelte", "astro", "erb", "ejs", "blade", "php", "twig", "handlebars", "css", "scss", "less"]
+
 [extensions]
 # The IDs of installed extensions to turn off, as in ["acme.solarized"]: they
 # stay installed but contribute nothing. An ID no extension has is ignored. A

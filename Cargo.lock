@@ -3014,6 +3014,7 @@ dependencies = [
  "fe-dap",
  "fe-db",
  "fe-editor",
+ "fe-emmet",
  "fe-fileview",
  "fe-fonts",
  "fe-git",
