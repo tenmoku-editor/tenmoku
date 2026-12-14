@@ -18,7 +18,9 @@
 //! and on each next connection, which also retries one that couldn't
 //! listen before.
 
-use super::conn::{Conn, Epoch, Watcher};
+use super::conn::{Attempt, Conn, Epoch, Failed, Watcher};
+use super::fs::{ended, mux_failed};
+use super::wire;
 use fe_remote_proto::{ControlOp, Event, OpenTarget, Opened, Relay, chan, relay};
 use std::fmt;
 use std::io;
@@ -553,39 +555,117 @@ impl Accepting {
     /// channel it brings after a stop is claimed and dropped at once, which
     /// ends the host's connection too.
     fn opened(&self) -> Option<fe_remote_proto::Stream> {
-        let open = ControlOp::Open(OpenTarget::Tcp {
-            host: HOST_LOOPBACK.into(),
-            port: self.port,
-        });
         // Sent under the lock, so a stop that comes first sends nothing.
-        // The connection isn't held while the reply is awaited: a
-        // disconnect lets it go, and the reply ends with the link.
-        let (mut reply, generation) = {
+        let opening = {
             let cs = self.conns.lock();
             if cs.stopped {
                 return None;
             }
-            let attempt = self.conn.live().ok()?;
-            let reply = attempt.mux().request(chan::CONTROL, &open).ok()?;
-            (reply, attempt.generation)
+            open_tcp(&self.conn, self.port).ok()?
         };
-        let mut opened = None;
-        while let Some(Event::Data(bytes)) = reply.recv() {
-            opened = reply.decode::<Opened>(&bytes).ok();
-        }
-        let Opened { chan } = opened?;
-        // The channel is the link's the Open went on, or nobody's.
-        let attempt = self.conn.live().ok()?;
-        if attempt.generation != generation {
-            return None;
-        }
-        let mux = attempt.mux();
-        let stream = mux.stream(chan).ok()?;
+        let (stream, _) = opening.wait(&self.conn).ok()?;
         if self.conns.stopped() {
             return None;
         }
-        mux.set_bulk(chan, true);
         Some(stream)
+    }
+}
+
+/// An `Open{Tcp}` sent: [`TcpOpening::wait`] claims the channel it brings.
+pub(crate) struct TcpOpening {
+    reply: fe_remote_proto::Stream,
+    /// The connection it went on.
+    generation: u64,
+}
+
+/// Sends `Open{Tcp{host: "127.0.0.1", port}}` on channel 0 of the
+/// connection now (D § 8): a connection from the host to its loopback
+/// `port`, relayed over a channel of its own. A forward's connections and
+/// a debug adapter's (D § 5) open this way.
+pub(crate) fn open_tcp(conn: &Conn, port: u16) -> io::Result<TcpOpening> {
+    let open = ControlOp::Open(OpenTarget::Tcp {
+        host: HOST_LOOPBACK.into(),
+        port,
+    });
+    let attempt = conn.live()?;
+    let reply = (attempt.mux().request(chan::CONTROL, &open)).map_err(|e| match mux_failed(e) {
+        Failed::Io(error) => error,
+        Failed::Lost => attempt.lost(),
+    })?;
+    Ok(TcpOpening {
+        reply,
+        generation: attempt.generation,
+    })
+}
+
+impl TcpOpening {
+    /// Waits for the host's answer and claims the channel, as a bulk one
+    /// (D § 2.4), with the connection it's on. Fails with
+    /// [`TcpFailed::Refused`] when the host couldn't connect, and otherwise
+    /// with a [`super::LinkError`] when the link went first.
+    ///
+    /// The connection isn't held while the reply is awaited: a disconnect
+    /// lets it go, and the reply ends with the link. The channel is the
+    /// link's the `Open` went on, or nobody's.
+    pub(crate) fn wait(
+        mut self,
+        conn: &Conn,
+    ) -> Result<(fe_remote_proto::Stream, Attempt), TcpFailed> {
+        let lost = || TcpFailed::Other(super::LinkError::Lost(fe_remote_proto::Lost::Eof).into());
+        let mut opened = None;
+        loop {
+            match self.reply.recv() {
+                Some(Event::Data(bytes)) => {
+                    let body = self.reply.decode::<Opened>(&bytes);
+                    opened = Some(body.map_err(wire::invalid).map_err(TcpFailed::Other)?);
+                }
+                Some(Event::End(status)) => match ended(status) {
+                    Ok(()) => break,
+                    Err(Failed::Io(error)) => return Err(TcpFailed::Refused(error)),
+                    Err(Failed::Lost) => return Err(lost()),
+                },
+                None => return Err(lost()),
+            }
+        }
+        let Opened { chan } = opened
+            .ok_or_else(|| TcpFailed::Other(wire::invalid("an Open that named no channel")))?;
+        let attempt = conn.live().map_err(TcpFailed::Other)?;
+        if attempt.generation != self.generation {
+            return Err(lost());
+        }
+        let mux = attempt.mux();
+        let stream = mux.stream(chan).map_err(|e| {
+            TcpFailed::Other(match mux_failed(e) {
+                Failed::Io(error) => error,
+                Failed::Lost => attempt.lost(),
+            })
+        })?;
+        mux.set_bulk(chan, true);
+        Ok((stream, attempt))
+    }
+}
+
+/// Why an `Open{Tcp}` brought no channel.
+#[derive(Debug)]
+pub(crate) enum TcpFailed {
+    /// The host's connect failed: nothing accepted the connection on that
+    /// port then (refused, or a full backlog's timeout).
+    Refused(io::Error),
+    /// The link went, or the reply made no sense.
+    Other(io::Error),
+}
+
+impl TcpFailed {
+    pub(crate) fn refused(&self) -> bool {
+        matches!(self, TcpFailed::Refused(_))
+    }
+}
+
+impl From<TcpFailed> for io::Error {
+    fn from(failed: TcpFailed) -> io::Error {
+        match failed {
+            TcpFailed::Refused(error) | TcpFailed::Other(error) => error,
+        }
     }
 }
 

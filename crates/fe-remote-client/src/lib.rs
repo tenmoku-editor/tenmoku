@@ -27,11 +27,15 @@
 //! [`Backoff`] and connects again with [`Connector::connect_resuming`]. Its [`Forwards`] forward ports
 //! through the protocol to `127.0.0.1` here (D § 8). A [`RemoteLauncher`]
 //! is fe-lsp's launcher over a window's `ProcessHost`: its language
-//! servers run on the host (D § 5). An [`OpenRequest`] is
+//! servers run on the host (D § 5). A [`RemoteAdapterLauncher`] is
+//! fe-dap's: its debug adapters run there too, and one over TCP is reached
+//! through the host's relay (D § 5, § 8). An [`OpenRequest`] is
 //! a remote terminal's `tenmoku file.rs` (D § 6).
 
 pub mod bootstrap;
 mod connect;
+#[cfg(unix)]
+mod dap_launcher;
 mod fetch;
 mod lsp_launcher;
 mod reconnect;
@@ -54,6 +58,8 @@ pub use bootstrap::{Asset, Probe};
 pub use connect::{
     Answer, Cancel, ConnectError, Connection, Connector, Failed, Log, SignIn, State, server_build,
 };
+#[cfg(unix)]
+pub use dap_launcher::{ADAPTER_PORTS, RemoteAdapterLauncher};
 pub use fetch::{
     CACHE_DIR, Download, DownloadError, FetchError, Fetching, GRANTED_HOSTS, PUBLIC_KEY, RELEASES,
     VerifyError,

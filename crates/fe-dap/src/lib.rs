@@ -56,7 +56,8 @@ pub use clock::ManualClock;
 pub use clock::{Clock, SystemClock};
 pub use launcher::{
     AdapterIo, AdapterLauncher, AdapterProcess, AdapterSpec, AdapterTransport, CONNECT_RETRY,
-    CONNECT_TIMEOUT, ExitInfo, LaunchCancel, LocalLauncher, PORT_PLACEHOLDER,
+    CONNECT_TIMEOUT, Closing, Connection, ExitInfo, LaunchCancel, LocalLauncher, PORT_PLACEHOLDER,
+    STARTUP_OUTPUT_LIMIT, connect_draining, connect_within,
 };
 pub use log::{EnvExpansion, LogEntry, LogMode};
 pub use protocol::Message;

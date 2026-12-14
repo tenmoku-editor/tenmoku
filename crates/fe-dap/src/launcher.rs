@@ -379,9 +379,8 @@ impl AdapterLauncher for LocalLauncher {
                 process: Box::new(process),
             });
         };
-        let mut stdout = stdout;
-        let mut stderr = stderr;
-        let connected = self.connect(spec, port, &mut process, &mut stdout, &mut stderr, cancel);
+        let stdout = stdout.map(|s| Box::pin(s) as Output);
+        let connected = self.connect(spec, port, &mut process, stdout, stderr, cancel);
         let (stream, stdout, stderr) = match connected {
             Ok(connected) => connected,
             Err(err) => {
@@ -430,18 +429,16 @@ impl LocalLauncher {
             || false,
             || Async::<TcpStream>::connect(address),
         ))?;
-        let closed = Arc::new(Flag::default());
-        let process = Connection {
-            stream: stream.get_ref().try_clone().ok(),
-            closed: closed.clone(),
-        };
+        let socket = stream.get_ref().try_clone().ok();
+        let process = Connection::new(move || {
+            if let Some(socket) = socket {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        });
         let (output, input) = stream.split();
         Ok(AdapterIo {
             input: Box::pin(input),
-            output: Box::pin(Closing {
-                inner: output,
-                closed,
-            }),
+            output: Box::pin(process.watch(output)),
             stderr: None,
             stdout: None,
             port: Some(port),
@@ -457,41 +454,58 @@ impl LocalLauncher {
         spec: &AdapterSpec,
         port: u16,
         process: &mut LocalProcess,
-        stdout: &mut Option<async_process::ChildStdout>,
-        stderr: &mut Option<Output>,
+        stdout: Option<Output>,
+        stderr: Option<Output>,
         cancel: &LaunchCancel,
     ) -> io::Result<(Async<TcpStream>, Option<Output>, Option<Output>)> {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let (stream, stdout_kept, stderr_kept) = async_io::block_on(async {
-            let connect = connect_within(
-                &*self.clock,
-                self.connect_timeout,
-                cancel,
-                spec,
-                port,
-                || match process.child.try_status() {
-                    Ok(Some(status)) => {
-                        process.exit = Some(exit_info(status));
-                        true
-                    }
-                    _ => false,
-                },
-                || Async::<TcpStream>::connect(address),
-            );
-            let (connected, out, err) =
-                while_draining(connect, stdout.as_mut(), stderr.as_mut(), &spec.name).await;
-            connected.map(|stream| (stream, out, err))
-        })?;
-        let prefixed = |kept: Vec<u8>, rest: Option<Output>| -> Option<Output> {
-            rest.map(|rest| Box::pin(futures::io::Cursor::new(kept).chain(rest)) as Output)
-        };
-        let stdout = stdout.take().map(|s| Box::pin(s) as Output);
-        Ok((
-            stream,
-            prefixed(stdout_kept, stdout),
-            prefixed(stderr_kept, stderr.take()),
-        ))
+        let connect = connect_within(
+            &*self.clock,
+            self.connect_timeout,
+            cancel,
+            spec,
+            port,
+            || match process.child.try_status() {
+                Ok(Some(status)) => {
+                    process.exit = Some(exit_info(status));
+                    true
+                }
+                _ => false,
+            },
+            || Async::<TcpStream>::connect(address),
+        );
+        async_io::block_on(connect_draining(connect, stdout, stderr, &spec.name))
     }
+}
+
+/// Runs `connect` while draining a TCP adapter's `stdout` and `stderr`, so
+/// one that writes before it listens never blocks on a full pipe (up to
+/// [`STARTUP_OUTPUT_LIMIT`] of each is kept, the rest dropped), and returns
+/// its connection with each stream, what was read of it first put back in
+/// front. [`LocalLauncher`]'s, and a launcher's whose adapter runs
+/// elsewhere.
+#[allow(clippy::type_complexity)]
+pub async fn connect_draining<T>(
+    connect: impl Future<Output = io::Result<T>>,
+    mut stdout: Option<Pin<Box<dyn AsyncRead + Send>>>,
+    mut stderr: Option<Pin<Box<dyn AsyncRead + Send>>>,
+    name: &str,
+) -> io::Result<(
+    T,
+    Option<Pin<Box<dyn AsyncRead + Send>>>,
+    Option<Pin<Box<dyn AsyncRead + Send>>>,
+)> {
+    let (connected, stdout_kept, stderr_kept) =
+        while_draining(connect, stdout.as_mut(), stderr.as_mut(), name).await;
+    let connected = connected?;
+    let prefixed = |kept: Vec<u8>, rest: Option<Output>| -> Option<Output> {
+        rest.map(|rest| Box::pin(futures::io::Cursor::new(kept).chain(rest)) as Output)
+    };
+    Ok((
+        connected,
+        prefixed(stdout_kept, stdout),
+        prefixed(stderr_kept, stderr),
+    ))
 }
 
 /// Runs `work` while draining `stdout` and `stderr` (see [`drain`]), and
@@ -587,7 +601,7 @@ where
 /// starts no attempt and keeps no connection after that; as
 /// `ConnectionRefused` once `exited` says the adapter has gone; and as
 /// `Interrupted` when `cancel` fires.
-pub(crate) async fn connect_within<T, F>(
+pub async fn connect_within<T, F>(
     clock: &dyn Clock,
     timeout: Duration,
     cancel: &LaunchCancel,
@@ -732,19 +746,39 @@ fn exit_info(status: std::process::ExitStatus) -> ExitInfo {
     }
 }
 
-/// The handle on an [`AdapterTransport::Port`] adapter, which isn't ours:
+/// The handle on a connection to an adapter that isn't the launcher's to
+/// stop, such as an [`AdapterTransport::Port`] adapter's:
 /// [`kill`](AdapterProcess::kill) only closes the connection, and
 /// [`exited`](AdapterProcess::exited) resolves once the connection has
-/// closed, by that kill or from the adapter's end ([`Closing`]).
-struct Connection {
-    stream: Option<TcpStream>,
+/// closed, by that kill or from the adapter's end, as the output
+/// [`watch`](Self::watch) wraps finds. Dropped, it closes the connection.
+pub struct Connection {
+    /// Closes the connection; taken when it does.
+    close: Option<Box<dyn FnOnce() + Send>>,
     closed: Arc<Flag>,
 }
 
-/// A Port adapter's output, which marks its connection closed once a read
-/// finds its end or fails: the adapter has gone, as far as fe-dap can
-/// tell.
-struct Closing<R> {
+impl Connection {
+    /// The handle on a connection that `close` closes, both ways.
+    pub fn new(close: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            close: Some(Box::new(close)),
+            closed: Arc::default(),
+        }
+    }
+
+    /// The connection's `output`, which marks it closed once a read finds
+    /// its end or fails: the adapter has gone, as far as fe-dap can tell.
+    pub fn watch<R>(&self, output: R) -> Closing<R> {
+        Closing {
+            inner: output,
+            closed: self.closed.clone(),
+        }
+    }
+}
+
+/// An adapter connection's output, from [`Connection::watch`].
+pub struct Closing<R> {
     inner: R,
     closed: Arc<Flag>,
 }
@@ -782,8 +816,8 @@ impl AdapterProcess for Connection {
     }
 
     fn kill(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+        if let Some(close) = self.close.take() {
+            close();
         }
         self.closed.fire();
     }

@@ -45,6 +45,11 @@ kiln-command.workspace = true
 # to, and the threads its blocking pipes are read and written on, as
 # fe-lsp's are on Windows.
 fe-lsp.workspace = true
+# RemoteAdapterLauncher (src/dap_launcher.rs): fe-dap's launch seam, and
+# the connect retries and startup-output draining its LocalLauncher uses;
+# a TCP adapter's port is a random one of the host's.
+fe-dap.workspace = true
+rand.workspace = true
 kiln-l10n.workspace = true
 log.workspace = true
 blocking.workspace = true
@@ -58,6 +63,8 @@ thiserror.workspace = true
 [dev-dependencies]
 # The fake language server RemoteLauncher's tests run on the host.
 fe-lsp = { workspace = true, features = ["test-support"] }
+# The fake debug adapter RemoteAdapterLauncher's tests reach on the host.
+fe-dap = { workspace = true, features = ["test-support"] }
 async-io.workspace = true
 # What a local window's hosts answer, to hold the remote's replies to; with
 # `test-support`, the in-process server's trashes go to a test trash of the
