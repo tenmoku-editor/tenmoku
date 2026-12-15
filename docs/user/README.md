@@ -26,9 +26,10 @@ Headings are `#` to `######` at the start of a line, made of:
 - ASCII letters and digits, and spaces;
 - the accented and other letters of Latin-1 and Latin Extended-A (not `İ`), modern Greek (not capital `Σ`) and Cyrillic U+0400 to U+045F;
 - the punctuation `. , : ; ! ? ' " ( ) / + = * # % $ @ ^ | ~ >`, a single `-`, and `– — ‘ ’ “ ” …`;
-- `_` inside a word.
+- `_` inside a word;
+- inline code spans, delimited by single backticks, with no space just inside them. The backticks are removed and the contents are read as text, then anchored as above (`` `remote.ports` `` gives `remoteports`, `` `editor.tab_size` `` gives `editortab_size`). Inside a span `_` and `--` are literal; any other ASCII punctuation is literal and dropped too (`` `debug.adapters.<name>` `` gives `debugadaptersname`), and non-ASCII characters must still be in this list.
 
-So these are unsupported: entities (`&amp;`), backslash escapes, code spans, links, `{#id}`, HTML, `--`, `_emphasis_`, other letters and symbols, an empty heading or anchor, and numbered duplicates that collide. Also unsupported anywhere in the page: a heading in a block quote or list or an indented one, a setext (underlined) heading, a line starting with `<`, a definition list, a fence that is indented or inside a quote or list, and CR line endings or a byte order mark.
+So these are unsupported: entities (`&amp;`), backslash escapes, unbalanced or repeated backticks, links, `{#id}`, HTML, `--`, `_emphasis_`, other letters and symbols, an empty heading or anchor, and numbered duplicates that collide. Also unsupported anywhere in the page: a heading in a block quote or list or an indented one, a setext (underlined) heading, a line starting with `<`, a definition list, a fence that is indented or inside a quote or list, and CR line endings or a byte order mark.
 
 The checker reads only inline links with the destination on one line, not wrapped in `<...>`; reference-style definitions, `<...>` destinations and unclosed links and destinations containing `(` fail it, as do SUMMARY list lines other than `- [Title](path)`, and fenced code is skipped (indented code blocks are not recognised).  Every relative link in SUMMARY.md, not only chapter entries, must resolve.
 

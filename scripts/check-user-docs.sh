@@ -146,15 +146,28 @@ anchors() {
       sub(/^ +/, "", t); sub(/ +$/, "", t)
       if (t ~ /^#+$/) t = ""
       sub(/ +#+$/, "", t)
-      # "--" may become a dash under smart punctuation.
-      if (t == "" || t ~ /--/) unsupported()
-      id = ""; kinds = ""
+      if (t == "") unsupported()
+      id = ""; kinds = ""; code = 0; prev = ""
       for (i = 1; i <= length(t); i += len) {
         c = substr(t, i, 1); len = 1; kind = "p"
+        # A code span: its backticks are not text, and what is inside is
+        # literal (no emphasis, no smart punctuation). Only single-backtick
+        # delimiters with no space just inside them are computed.
+        if (c == "`") {
+          if (substr(t, i + 1, 1) == "`") unsupported()
+          if (substr(t, code ? i - 1 : i + 1, 1) == " ") unsupported()
+          code = !code; prev = ""; kinds = kinds "p"
+          continue
+        }
+        # "--" may become a dash under smart punctuation.
+        if (!code && c == "-" && prev == "-") unsupported()
+        prev = c
         if (c ~ /^[A-Za-z0-9]$/) { id = id tolower(c); kind = "a" }
-        else if (c == "_") { id = id c; kind = "_" }
+        else if (c == "_") { id = id c; kind = code ? "a" : "_" }
         else if (c == "-") id = id c
         else if (c == " ") id = id "-"
+        # In a code span all ASCII punctuation is literal text, so dropped.
+        else if (code && c ~ /^[!-~]$/) { }
         else if (index(ascii, c) == 0) {
           len = (c ~ /^[\300-\337]/) ? 2 : 3
           c = substr(t, i, len)
@@ -163,6 +176,7 @@ anchors() {
         }
         kinds = kinds kind
       }
+      if (code) unsupported()
       # Only an underscore inside a word is literal text; others may be emphasis.
       if (kinds ~ /(^|[^a_])_/ || kinds ~ /_([^a_]|$)/) unsupported()
       n = seen[id]++

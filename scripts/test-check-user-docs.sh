@@ -5,6 +5,8 @@ check=$here/check-user-docs.sh
 tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$tmp"' EXIT
 fails=0
+# Restored by hand: some shells keep "PATH=x func" set after the call.
+path=$PATH
 
 good() {
   rm -rf "$tmp/b"; mkdir -p "$tmp/b/src/reference"
@@ -58,7 +60,17 @@ good; printf '# A\n\n> Status: stub\n\n  ## Indented\n\n[x](#a)\n' > "$tmp/b/src
 good; printf '# A\n\n> Status: stub\n\nTitle\n---\n\n[x](#a)\n' > "$tmp/b/src/a.md"; expect "setext heading is unsupported" 1 "unsupported heading for the fragment check"
 good; printf '# A\n\n> Status: stub\n\n> Title\n> ===\n\n[x](#a)\n' > "$tmp/b/src/a.md"; expect "quoted setext heading is unsupported" 1 "unsupported heading for the fragment check"
 good; printf '# A\n\n> Status: stub\n\n## See [a](a.md)\n\n[x](#a)\n' > "$tmp/b/src/a.md"; expect "link in a heading is unsupported" 1 "unsupported heading for the fragment check"
-good; printf '# A\n\n> Status: stub\n\n## `code`\n\n[x](#a)\n' > "$tmp/b/src/a.md"; expect "code span is unsupported" 1 "unsupported heading for the fragment check"
+good; printf '# A\n\n> Status: stub\n\n## `remote.ports`\n\n## `editor.tab_size`\n\n## The `_a_ -- b` key\n\n[x](#remoteports) [y](#editortab_size) [z](#the-_a_----b-key)\n' > "$tmp/b/src/a.md"; expect "code-span headings anchor without backticks and links to them pass" 0
+good; printf '# A\n\n> Status: stub\n\n[x](reference/r.md#remoteports)\n' > "$tmp/b/src/a.md"; printf '# R\n\n## `remote.ports`\n' > "$tmp/b/src/reference/r.md"; expect "link to another page's code-span heading passes" 0
+good; printf '# A\n\n> Status: stub\n\n## `remote.ports`\n\n[x](#remote-ports)\n' > "$tmp/b/src/a.md"; expect "wrong fragment to a code-span heading fails" 1 "broken fragment in a.md: #remote-ports"
+good; printf '# A\n\n> Status: stub\n\n## `code\n\n[x](#code)\n' > "$tmp/b/src/a.md"; expect "unbalanced backtick is unsupported" 1 "unsupported heading for the fragment check"
+good; printf '# A\n\n> Status: stub\n\n## `a` b`\n\n[x](#a-b)\n' > "$tmp/b/src/a.md"; expect "odd backtick after a code span is unsupported" 1 "unsupported heading for the fragment check"
+good; printf '# A\n\n> Status: stub\n\n## `` a`b ``\n\n[x](#ab)\n' > "$tmp/b/src/a.md"; expect "backtick inside a code span is unsupported" 1 "unsupported heading for the fragment check"
+good; printf '# A\n\n> Status: stub\n\n## a ` b ` c\n\n[x](#a-b-c)\n' > "$tmp/b/src/a.md"; expect "space just inside a code span is unsupported" 1 "unsupported heading for the fragment check"
+good; printf '# A\n\n> Status: stub\n\n## _`a`_\n\n[x](#a)\n' > "$tmp/b/src/a.md"; expect "underscore emphasis around a code span is unsupported" 1 "unsupported heading for the fragment check"
+good; printf '# A\n\n> Status: stub\n\n## `a` -- b\n\n[x](#a----b)\n' > "$tmp/b/src/a.md"; expect "double dash outside a code span is unsupported" 1 "unsupported heading for the fragment check"
+good; printf '# A\n\n> Status: stub\n\n## `debug.adapters.<name>` `[a]{b}&\\\\c`\n\n[x](#debugadaptersname-abc)\n' > "$tmp/b/src/a.md"; expect "ASCII punctuation in a code span is dropped" 0
+good; printf '# A\n\n> Status: stub\n\n## `a \342\206\222 b`\n\n[x](#a)\n' > "$tmp/b/src/a.md"; expect "unlisted symbol in a code span is unsupported" 1 "unsupported heading for the fragment check"
 good; printf '# A\n\n> Status: stub\n\n## Custom {#my-id}\n\n[x](#a)\n' > "$tmp/b/src/a.md"; expect "heading attribute is unsupported" 1 "unsupported heading for the fragment check"
 good; printf '# A\n\n> Status: stub\n\n## a <b>b</b>\n\n[x](#a)\n' > "$tmp/b/src/a.md"; expect "HTML in a heading is unsupported" 1 "unsupported heading for the fragment check"
 good; printf '# A\n\n> Status: stub\n\n## a -- b\n\n[x](#a)\n' > "$tmp/b/src/a.md"; expect "double dash is unsupported" 1 "unsupported heading for the fragment check"
@@ -81,8 +93,8 @@ good; printf '# A\n\n> Status: stub\n\n[x](a.md#nope) [y](nope.md#r)\n' > "$tmp/
 good; printf '# Summary\n\nSee [R](reference/gone.md).\n\n- [A](a.md)\n- [R](reference/r.md)\n' > "$tmp/b/src/SUMMARY.md"; expect "non-chapter SUMMARY link is resolved" 1 "broken link in SUMMARY.md: reference/gone.md"
 good; printf '# Summary\n\nSee [R](reference/r.md) and [site](https://x.dev).\n\n- [A](a.md)\n- [R](reference/r.md)\n' > "$tmp/b/src/SUMMARY.md"; expect "valid non-chapter SUMMARY link passes" 0
 good; printf '# [Part](gone.md)\n\n- [A](a.md)\n- [R](reference/r.md)\n' > "$tmp/b/src/SUMMARY.md"; expect "SUMMARY part title link is resolved" 1 "broken link in SUMMARY.md: gone.md"
-good; mkdir "$tmp/fake"; printf '#!/bin/sh\nexit 3\n' > "$tmp/fake/awk"; chmod +x "$tmp/fake/awk"; PATH="$tmp/fake:$PATH" expect "failing utility is not success" 2
-good; mkdir -p "$tmp/fake2"; printf '#!/bin/sh\ncase "$1" in *\\./*) exit 3 ;; esac\nexec /usr/bin/env -i PATH=/usr/bin:/bin sed "$@"\n' > "$tmp/fake2/sed"; chmod +x "$tmp/fake2/sed"; PATH="$tmp/fake2:$PATH" expect "failing listing sed is not success" 2
+good; mkdir "$tmp/fake"; printf '#!/bin/sh\nexit 3\n' > "$tmp/fake/awk"; chmod +x "$tmp/fake/awk"; PATH="$tmp/fake:$PATH"; expect "failing utility is not success" 2; PATH=$path
+good; mkdir -p "$tmp/fake2"; printf '#!/bin/sh\ncase "$1" in *\\./*) exit 3 ;; esac\nexec /usr/bin/env -i PATH=/usr/bin:/bin sed "$@"\n' > "$tmp/fake2/sed"; chmod +x "$tmp/fake2/sed"; PATH="$tmp/fake2:$PATH"; expect "failing listing sed is not success" 2; PATH=$path
 good; printf 'x' > "$tmp/b/src/pic.png"; expect "unlisted non-markdown file" 1 "not in SUMMARY: pic.png"
 good; mkdir "$tmp/b/src/sub"; printf '# S\n' > "$tmp/b/src/sub/SUMMARY.md"; expect "unlisted nested SUMMARY" 1 "not in SUMMARY: sub/SUMMARY.md"
 good; printf '# A\n\n> Status: stub\n\n[r]: x.md\n' > "$tmp/b/src/a.md"; expect "reference definition fails" 1 "reference-style"
