@@ -83,6 +83,10 @@ pub struct EditorView {
     /// How many ems soft wrap leaves free at the right, beyond its usual
     /// margin, for text after a line ([`EditorView::set_wrap_reserve`]).
     pub(crate) wrap_reserve: f32,
+    /// The most digits of line numbers the gutter has reserved since the
+    /// file was opened, so that deleting rows doesn't narrow it and move the
+    /// text ([`fe_display::layout::Gutter::reserved_digits`]).
+    pub(crate) gutter_digits: u32,
     /// `editor.wrap_column` and `editor.wrap_mode`: where soft wrap wraps,
     /// when on ([`EditorView::wrap_limit`]).
     pub(crate) wrap_column: Option<u32>,
@@ -649,6 +653,7 @@ impl EditorView {
             tab_tint: None,
             tab_title: None,
             wrap_reserve: 0.,
+            gutter_digits: 0,
             wrap_column: None,
             wrap_mode: Default::default(),
             max_line_length: None,

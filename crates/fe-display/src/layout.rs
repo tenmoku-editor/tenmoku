@@ -932,6 +932,10 @@ pub struct Gutter {
     /// The side of a chevron's square box, at most
     /// [`FOLD_CHEVRON_LINE_FRACTION`] of a row's height.
     pub chevron: f32,
+    /// Digits the line numbers' column holds room for at least, such as the
+    /// most [`Gutter::reserved_digits`] has reserved for a file since it
+    /// was opened; 0 for no more than the rows need.
+    pub digits: u32,
 }
 
 impl Gutter {
@@ -947,14 +951,25 @@ impl Gutter {
             fold_column: em * FOLD_COLUMN_EMS,
             change_lane: em * CHANGE_LANE_EMS,
             chevron: em * FOLD_CHEVRON_EMS,
+            digits: 0,
         }
+    }
+
+    /// The digits of room to reserve for `buffer_rows` rows' numbers: those
+    /// of the count, and one more from 90% of its next power of ten (900
+    /// rows reserve 4), so the column is already wide when the count gains a
+    /// digit. Three at least.
+    pub fn reserved_digits(buffer_rows: u32) -> u32 {
+        let digits = buffer_rows.checked_ilog10().map_or(1, |log| log + 1);
+        let nearly_next = u64::from(buffer_rows) * 10 >= 9 * 10u64.pow(digits);
+        (digits + u32::from(nearly_next)).max(3)
     }
 
     /// The line numbers' column for `buffer_rows` rows' numbers, `em` a
     /// digit's advance.
     pub fn numbers_width(&self, buffer_rows: u32, em: f32) -> f32 {
-        let digits = buffer_rows.to_string().len() as f32;
-        self.numbers.max(digits * em + self.numbers_pad)
+        let digits = Self::reserved_digits(buffer_rows).max(self.digits);
+        self.numbers.max(digits as f32 * em + self.numbers_pad)
     }
 
     /// The whole gutter's width for `buffer_rows` rows' numbers.
@@ -2347,5 +2362,27 @@ mod no_gutter_tests {
         assert_eq!(wrap_width_without_gutter(400., 10.), 380.);
         assert_eq!(wrap_width_without_gutter(0., 10.), 10.);
         assert!(wrap_width_without_gutter(400., 10.) > wrap_width(400., 1, 10.));
+    }
+
+    #[test]
+    fn a_digit_is_reserved_from_nine_tenths_of_the_next_power_of_ten() {
+        let digits = [89, 90, 899, 900, 8999, 9000].map(Gutter::reserved_digits);
+        assert_eq!(digits, [3, 3, 3, 4, 4, 5]);
+        assert_eq!(Gutter::reserved_digits(0), 3);
+    }
+
+    #[test]
+    fn under_900_rows_the_width_is_three_digits_and_a_kept_floor_widens_it() {
+        let gutter = Gutter::ems(10.);
+        for rows in [1, 99, 100, 899] {
+            assert_eq!(gutter.numbers_width(rows, 10.), 50., "{rows} rows");
+        }
+        assert_eq!(gutter.numbers_width(900, 10.), 60.);
+        let kept = Gutter {
+            digits: 4,
+            ..gutter
+        };
+        assert_eq!(kept.numbers_width(1, 10.), 60.);
+        assert_eq!(kept.numbers_width(9000, 10.), 70.);
     }
 }

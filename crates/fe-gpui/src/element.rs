@@ -1747,13 +1747,18 @@ impl Element for EditorElement {
             }
         });
         let annotation_width = self.view.update(cx, |view, cx| {
+            // Caught up with edits made through another view of the buffer,
+            // so the gutter wraps and paints for the same rows.
+            view.model.sync_display();
             let rows = view.model.text().row_count();
+            let digits = layout::Gutter::reserved_digits(rows);
+            view.gutter_digits = view.gutter_digits.max(digits);
             let annotation_width =
                 view.annotation_width(&text_system, &font, font_id, font_size, em);
             // Less any room the view keeps for text after a line.
             let wrap = match view.gutter {
                 true => {
-                    let gutter = gutter_columns(font_size.into());
+                    let gutter = gutter_columns(font_size.into(), view.gutter_digits);
                     layout::wrap_width_with_gutter(width, rows, em, &gutter, annotation_width)
                 }
                 false => layout::wrap_width_without_gutter(width, em),
@@ -1993,7 +1998,7 @@ impl Element for EditorElement {
                 SpanStyle::plain(theme.foreground),
             )
         };
-        let columns = gutter_columns(font_size.into());
+        let columns = gutter_columns(font_size.into(), view.gutter_digits);
         // The text in its spans' faces; the rest below is in the plain one.
         let mut styled = StyledShaper::new(shaper.clone());
         let mut lay_out = |input: &FrameInput<SpanStyle>| match gutter {
@@ -3854,8 +3859,9 @@ const GUTTER_NUMBERS_PAD: f32 = 8.;
 /// [`GUTTER_DESIGN_SIZE`], scaled with the font and rounded to whole pixels.
 /// Left to right: the breakpoint lane ([`GUTTER_LANE`]), the line numbers
 /// ([`GUTTER_INSET`] and [`GUTTER_NUMBERS`]), the problem dot, the fold column, and the change
-/// lane (the bar and the gap to the code).
-pub(crate) fn gutter_columns(font_size: f32) -> layout::Gutter {
+/// lane (the bar and the gap to the code). The numbers hold `digits` digits
+/// at least ([`layout::Gutter::digits`]).
+pub(crate) fn gutter_columns(font_size: f32, digits: u32) -> layout::Gutter {
     let scaled = |width: f32| (width * font_size / GUTTER_DESIGN_SIZE).round();
     layout::Gutter {
         breakpoint_lane: scaled(GUTTER_LANE),
@@ -3865,6 +3871,7 @@ pub(crate) fn gutter_columns(font_size: f32) -> layout::Gutter {
         fold_column: scaled(GUTTER_FOLD),
         change_lane: scaled(GUTTER_BAR + GUTTER_GAP),
         chevron: scaled(GUTTER_CHEVRON),
+        digits,
     }
 }
 

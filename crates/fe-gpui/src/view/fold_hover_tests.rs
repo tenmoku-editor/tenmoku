@@ -142,8 +142,9 @@ fn open_fold_chevrons_show_only_while_the_pointer_is_in_the_gutter(cx: &mut Test
 
 #[gpui::test]
 fn the_gutter_moving_under_a_still_pointer_shows_the_chevrons(cx: &mut TestAppContext) {
-    // 9,999 rows: one more widens the line numbers' column by a digit.
-    let (view, cx) = editor_on(format!("{TEXT}{}", "\n".repeat(9990)), cx);
+    // 8,999 rows: one more reserves a fifth digit, widening the line numbers'
+    // column.
+    let (view, cx) = editor_on(format!("{TEXT}{}", "\n".repeat(8990)), cx);
     let candidates = [(0, false), (4, false)];
     let text_left = bounds_of(&view, cx, |frame| frame.text_bounds()).left();
     let pointer = point(text_left + px(2.), column_at(&view, 0, cx).y);
@@ -160,7 +161,7 @@ fn the_gutter_moving_under_a_still_pointer_shows_the_chevrons(cx: &mut TestAppCo
         });
         cx.run_until_parked();
     };
-    let len = TEXT.len() + 9990;
+    let len = TEXT.len() + 8990;
     edit(len..len, "\n", cx);
     assert_eq!(
         painted(&view, cx),
@@ -168,7 +169,11 @@ fn the_gutter_moving_under_a_still_pointer_shows_the_chevrons(cx: &mut TestAppCo
         "the gutter widened under the pointer"
     );
     edit(len..len + 1, "", cx);
-    assert_eq!(painted(&view, cx), [], "and narrowed from under it");
+    assert_eq!(
+        painted(&view, cx),
+        candidates,
+        "the reserved digit is kept, so it doesn't narrow from under it"
+    );
 }
 
 #[gpui::test]
