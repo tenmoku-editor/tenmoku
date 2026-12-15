@@ -584,6 +584,7 @@ impl Workbench {
     /// [`Self::reload_settings`] isn't told.
     pub fn settings_given(&mut self, settings: &fe_config::Settings, cx: &mut Context<Self>) {
         git_auto_fetch::settings_given(cx.weak_entity(), settings, cx);
+        crate::emmet::settings_given(&settings.emmet, cx);
     }
 
     /// The `git.auto_fetch` and `git.auto_fetch_minutes` last given the

@@ -324,6 +324,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | ID | Title | macOS | Linux and Windows |
 |---|---|---|---|
 | `emmet.expand_abbreviation` | Emmet: Expand Abbreviation | — | — |
+| `emmet.expand_or_tab` | Emmet: Expand Abbreviation or Tab | <kbd>⇥</kbd> | <kbd>Tab</kbd> |
 
 ## `find`
 

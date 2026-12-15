@@ -965,6 +965,17 @@ fn emmet_expand_abbreviation_is_cataloged_and_listed_in_editors(cx: &mut TestApp
     assert!(!listed(&workbench, cx).iter().any(|listed| listed == id));
 }
 
+/// Emmet: Expand Abbreviation or Tab, which Tab runs in an editor with the
+/// `emmet` flag, is cataloged.
+#[test]
+fn emmet_expand_or_tab_is_cataloged() {
+    let command = CommandId::parse("emmet.expand_or_tab").unwrap();
+    assert_eq!(
+        crate::command_catalog().check(&command, &Value::Null),
+        Ok(())
+    );
+}
+
 /// The notebook commands (`notebook.rs`), whose titles and contexts
 /// `typed_command_ids_tests`' `MOVED` pins.
 const NOTEBOOK_COMMANDS: &[&str] = &[

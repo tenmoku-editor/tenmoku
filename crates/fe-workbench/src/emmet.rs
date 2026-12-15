@@ -4,23 +4,153 @@
 //! JSX or CSS, or nothing, is read from where the caret is ([`syntax_at`]):
 //! CSS inside a `<style>`, HTML inside JSX's children, and nothing inside a
 //! template island, a string or a comment. `[emmet]` turns it off or
-//! chooses the languages.
+//! chooses the languages, each window by its own settings.
+//!
+//! Tab expands it too (`emmet.expand_or_tab`, with `emmet.tab` on): the
+//! keymap binds it where an editor has the `emmet` key context flag, which
+//! [`sync`] keeps on the editors whose language is in `emmet.languages`.
 
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
+use fe_command::Invocation;
 use fe_config::settings::EmmetSettings;
 use fe_editor::snippet::Snippet;
 use fe_emmet::{Options, SelfClosing, Syntax};
-use fe_gpui::EditorView;
+use fe_gpui::{EditorView, commands::RunCommand};
 use fe_syntax::InjectedNode;
 use fe_text::Text;
-use gpui::{App, Entity};
+use gpui::{App, Context, Entity, EntityId, Global, Subscription, Window};
 use kiln_l10n::tr;
 
 use crate::{
+    Workbench,
+    pane::{Pane, Tab},
     spell_ranges::{is_comment_kind, is_string_kind},
     workbench::toast::{self, Toast},
 };
+
+/// The key context flag of an editor whose Tab may expand an abbreviation.
+const FLAG: &str = "emmet";
+
+/// What's kept for the app: each window's `[emmet]`, and the editors
+/// flagged by it.
+#[derive(Default)]
+struct Emmet {
+    /// By workbench, as [`settings_given`] was told them.
+    windows: HashMap<EntityId, EmmetSettings>,
+    editors: HashMap<EntityId, Watched>,
+}
+
+impl Global for Emmet {}
+
+/// An editor whose flag follows its language and its window's settings.
+struct Watched {
+    editor: gpui::WeakEntity<EditorView>,
+    pane: EntityId,
+    workbench: Option<EntityId>,
+    _subscriptions: [Subscription; 2],
+}
+
+/// Before `pane` draws: has the flag of each of its editors followed. Cheap
+/// when they all are.
+pub(crate) fn sync(pane: &Pane, cx: &mut Context<Pane>) {
+    let id = cx.entity_id();
+    let kept = cx.try_global::<Emmet>();
+    let new: Vec<Entity<EditorView>> = (pane.tabs().iter())
+        .filter_map(Tab::editor)
+        .filter(|editor| {
+            kept.and_then(|kept| kept.editors.get(&editor.entity_id()))
+                .is_none_or(|watched| watched.pane != id || watched.workbench.is_none())
+        })
+        .cloned()
+        .collect();
+    if !new.is_empty() {
+        cx.defer(move |cx| follow(id, new, cx));
+    }
+}
+
+/// Follows `editors`, those of the pane `pane`.
+fn follow(pane: EntityId, editors: Vec<Entity<EditorView>>, cx: &mut App) {
+    let workbench = (cx.windows().into_iter())
+        .filter_map(|window| window.downcast::<Workbench>())
+        .filter_map(|window| window.entity(cx).ok())
+        .find(|workbench| {
+            (workbench.read(cx).panes(cx).iter()).any(|shown| shown.entity_id() == pane)
+        })
+        .map(|workbench| workbench.entity_id());
+    for editor in editors {
+        let id = editor.entity_id();
+        match cx.default_global::<Emmet>().editors.get_mut(&id) {
+            Some(watched) => {
+                watched.pane = pane;
+                watched.workbench = workbench;
+            }
+            None => {
+                // Its language is told by a notify: detected, chosen, or
+                // that of the name it was saved under.
+                let observed = cx.observe(&editor, |editor, cx| flag(&editor, cx));
+                let released = cx.observe_release(&editor, move |_, cx| {
+                    cx.default_global::<Emmet>().editors.remove(&id);
+                });
+                let watched = Watched {
+                    editor: editor.downgrade(),
+                    pane,
+                    workbench,
+                    _subscriptions: [observed, released],
+                };
+                cx.default_global::<Emmet>().editors.insert(id, watched);
+            }
+        }
+        flag(&editor, cx);
+    }
+}
+
+/// Sets or clears `editor`'s flag.
+fn flag(editor: &Entity<EditorView>, cx: &mut App) {
+    let workbench = (cx.try_global::<Emmet>())
+        .and_then(|kept| kept.editors.get(&editor.entity_id())?.workbench);
+    let settings = settings_of(workbench, cx);
+    let on = settings.enabled
+        && settings.tab
+        && (editor.read(cx).syntax()).is_some_and(|syntax| {
+            let language = syntax.language().name();
+            settings.languages.iter().any(|name| name == language)
+        });
+    editor.update(cx, |view, cx| view.set_key_context_flag(FLAG, on, cx));
+}
+
+/// The `[emmet]` of `workbench`'s window: the app's until it's given its
+/// root's.
+pub(crate) fn settings_of(workbench: Option<EntityId>, cx: &App) -> EmmetSettings {
+    let given = workbench.and_then(|id| cx.try_global::<Emmet>()?.windows.get(&id));
+    given.cloned().unwrap_or_else(|| {
+        (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
+            .map(|global| global.settings().emmet.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// The window's settings, as given it or reloaded: its editors' flags follow.
+pub(crate) fn settings_given(settings: &EmmetSettings, cx: &mut Context<Workbench>) {
+    let id = cx.entity_id();
+    let kept = cx.default_global::<Emmet>();
+    if kept.windows.get(&id) == Some(settings) {
+        return;
+    }
+    if kept.windows.insert(id, settings.clone()).is_none() {
+        cx.on_release(move |_, cx| {
+            cx.default_global::<Emmet>().windows.remove(&id);
+        })
+        .detach();
+    }
+    let editors: Vec<Entity<EditorView>> = (cx.global::<Emmet>().editors.values())
+        .filter(|watched| watched.workbench == Some(id))
+        .filter_map(|watched| watched.editor.upgrade())
+        .collect();
+    for editor in editors {
+        flag(&editor, cx);
+    }
+}
 
 /// A node on the way up from the caret: its kind and bytes.
 struct Up {
@@ -74,6 +204,8 @@ const HIGHLIGHT_ASKS: usize = 4;
 ///   being looked for, or where the language's HTML isn't ([`host_text`]);
 ///   otherwise the buffer's own language decides as a layer's does, any
 ///   language not named above being HTML.
+/// - PHP's HTML, which its tree leaves unparsed, is read as HTML
+///   ([`in_php_html`]).
 /// - In HTML, inside a tag: `None`.
 /// - CSS only where a declaration starts, inside a rule's block: not in a
 ///   selector or a declaration's value.
@@ -120,6 +252,7 @@ pub(crate) fn context_at(syntax: &fe_syntax::Syntax, text: &Text, offset: usize)
         // TypeScript or ERB's Ruby.
         _ if layer && language != "html" => None,
         _ if !layer && !host_text(language, &up) => None,
+        "php" if !layer => in_php_html(syntax, text, offset),
         // HTML, a template language's text, or a language the user added.
         _ => outside_tags(&up).then_some(Syntax::Html),
     }
@@ -148,6 +281,54 @@ fn host_text(language: &str, up: &[Up]) -> bool {
     };
     up.iter()
         .any(|node| text_kinds.contains(&node.kind.as_str()))
+}
+
+/// The largest PHP file whose HTML is read: it's parsed at each expansion.
+const MAX_PHP: usize = 1024 * 1024;
+
+/// [`context_at`] in the HTML of a PHP file: its `text` nodes parsed as
+/// HTML, the rest blanked, so comments, `<script>`s and `<style>`s are what
+/// they are in an HTML file.
+fn in_php_html(syntax: &fe_syntax::Syntax, text: &Text, offset: usize) -> Option<Syntax> {
+    if text.len() > MAX_PHP {
+        return None;
+    }
+    let source = text.slice_to_string(0..text.len());
+    let mut html: String = (source.chars())
+        .map(|c| match c {
+            '\n' => "\n".to_owned(),
+            c => " ".repeat(c.len_utf8()),
+        })
+        .collect();
+    let mut cursor = syntax.tree()?.walk();
+    'tree: loop {
+        let node = cursor.node();
+        if node.kind() == "text" {
+            html.replace_range(node.byte_range(), &source[node.byte_range()]);
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'tree;
+            }
+        }
+    }
+    let buffer = fe_buffer::Buffer::new(&html);
+    let language = fe_syntax::language_by_name("html")?;
+    let mut parsed = fe_syntax::Syntax::new(language, buffer.current());
+    parsed.finish(parsed.parse_job().run());
+    let context = context_at(&parsed, buffer.text(), offset);
+    // A `<style>`'s CSS not compiled yet: compiled now, and read again.
+    let missing = parsed.take_missing_languages();
+    if missing.is_empty() {
+        return context;
+    }
+    for name in missing {
+        fe_syntax::language_by_name(name);
+    }
+    context_at(&parsed, buffer.text(), offset)
 }
 
 /// The language and the nodes, innermost first, of the innermost injected
@@ -197,9 +378,10 @@ fn host_nodes(syntax: &fe_syntax::Syntax, probe: usize) -> Option<Vec<Up>> {
 /// Whether the caret, at `offset` among the CSS nodes `up`, is where a
 /// declaration starts inside a rule's block (tree-sitter-css's `block`):
 /// not in its `selectors`, nor in a `declaration`, unless the declaration
-/// is all before the caret, but for its `;`, with no space in it: an
-/// abbreviation that parses as one, as `d:f` does, not `margin:10|px;`'s
-/// value. `text` reads the buffer's bytes.
+/// is all before the caret, but for its `;`, with no space in it, and names
+/// no property in full: an abbreviation that parses as one, as `d:f` does,
+/// not `margin:10|px;`'s or `margin:10px|;`'s value. `text` reads the
+/// buffer's bytes.
 fn css_at_declaration_start(
     up: &[Up],
     text: impl Fn(Range<usize>) -> String,
@@ -212,7 +394,10 @@ fn css_at_declaration_start(
             "declaration" => {
                 let before = text(node.range.start..offset);
                 let after = text(offset..node.range.end.max(offset));
-                if before.contains(char::is_whitespace) || !matches!(after.trim(), "" | ";") {
+                if before.contains(char::is_whitespace)
+                    || !matches!(after.trim(), "" | ";")
+                    || (before.split_once(':')).is_some_and(|(name, _)| is_property(name))
+                {
                     return false;
                 }
             }
@@ -220,6 +405,71 @@ fn css_at_declaration_start(
         }
     }
     false
+}
+
+/// The CSS properties of one word. Emmet can't be asked: it takes `top` for
+/// `transition-property`, and `margin` for `margin-inline`.
+const WORD_PROPERTIES: &[&str] = &[
+    "all",
+    "animation",
+    "appearance",
+    "background",
+    "border",
+    "bottom",
+    "clear",
+    "clip",
+    "color",
+    "columns",
+    "contain",
+    "container",
+    "content",
+    "cursor",
+    "direction",
+    "display",
+    "fill",
+    "filter",
+    "flex",
+    "float",
+    "font",
+    "gap",
+    "grid",
+    "height",
+    "hyphens",
+    "inset",
+    "isolation",
+    "left",
+    "margin",
+    "mask",
+    "offset",
+    "opacity",
+    "order",
+    "orphans",
+    "outline",
+    "overflow",
+    "padding",
+    "perspective",
+    "position",
+    "quotes",
+    "resize",
+    "right",
+    "rotate",
+    "scale",
+    "src",
+    "stroke",
+    "top",
+    "transform",
+    "transition",
+    "translate",
+    "visibility",
+    "widows",
+    "width",
+    "zoom",
+];
+
+/// Whether `name` is a CSS property written in full rather than an
+/// abbreviation: no abbreviation has a `-` before its `:`.
+fn is_property(name: &str) -> bool {
+    name.contains('-') || WORD_PROPERTIES.contains(&name.to_ascii_lowercase().as_str())
 }
 
 /// Whether the JavaScript or TSX nodes `up` are in a JSX element's or
@@ -254,19 +504,46 @@ fn outside_tags(up: &[Up]) -> bool {
 /// `emmet.expand_abbreviation` in `editor`: the abbreviation before its one
 /// caret replaced by its expansion, in one undo step, the first tabstop
 /// selected. A bare word only if Emmet knows it (`div`, `lorem`, `m10`, not
-/// `hello`). `false`, saying so, with nothing to expand: more than one
-/// caret, a selection, no abbreviation or nowhere Emmet works
-/// ([`syntax_at`]); or the editor read-only.
-pub(crate) fn expand(editor: &Entity<EditorView>, cx: &mut App) -> bool {
+/// `hello`). Says so with nothing to expand: more than one caret, a
+/// selection, no abbreviation or nowhere Emmet works ([`syntax_at`]); or the
+/// editor read-only.
+pub(crate) fn expand(editor: &Entity<EditorView>, settings: &EmmetSettings, cx: &mut App) {
     if editor.read(cx).is_read_only() {
         toast::show(cx, Toast::info(tr!("workbench-editor-emmet-read-only")));
-        return false;
-    }
-    let settings = (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
-        .map(|global| global.settings().emmet.clone())
-        .unwrap_or_default();
-    let Some((range, snippet)) = expansion_at_caret(editor.read(cx), &settings) else {
+    } else if !try_expand(editor, settings, cx) {
         toast::show(cx, Toast::info(tr!("workbench-editor-emmet-nothing")));
+    }
+}
+
+/// `emmet.expand_or_tab` in `editor`: [`expand`], saying nothing, and where
+/// that has nothing to expand, or in a snippet whose stops Tab walks,
+/// `editor.tab`, run as `invocation` was.
+pub(crate) fn expand_or_tab(
+    editor: &Entity<EditorView>,
+    settings: &EmmetSettings,
+    invocation: Option<Invocation>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let view = editor.read(cx);
+    let free = !view.is_read_only() && !view.model().in_snippet();
+    if free && try_expand(editor, settings, cx) {
+        return;
+    }
+    let Ok(mut tab) = Invocation::of("editor.tab") else {
+        return;
+    };
+    if let Some(invocation) = invocation {
+        tab.actor = invocation.actor;
+        tab.source = invocation.source;
+        tab.context = invocation.context;
+    }
+    window.dispatch_action(Box::new(RunCommand(tab)), cx);
+}
+
+/// Expands the abbreviation before `editor`'s one caret; `false` with none.
+fn try_expand(editor: &Entity<EditorView>, settings: &EmmetSettings, cx: &mut App) -> bool {
+    let Some((range, snippet)) = expansion_at_caret(editor.read(cx), settings) else {
         return false;
     };
     editor.update(cx, |view, cx| {

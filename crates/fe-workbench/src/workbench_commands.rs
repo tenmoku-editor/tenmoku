@@ -2263,7 +2263,20 @@ impl Workbench {
     fn emmet_expand_abbreviation_command(&mut self, cx: &mut Cx<Self>) {
         self.in_context("editor", cx, |this, _, cx| {
             if let Some(editor) = this.active_editor(cx).cloned() {
-                crate::emmet::expand(&editor, cx);
+                let settings = crate::emmet::settings_of(Some(cx.entity_id()), cx);
+                crate::emmet::expand(&editor, &settings, cx);
+            }
+        });
+    }
+
+    /// Emmet: Expand Abbreviation or Tab
+    #[command(id = "emmet.expand_or_tab", context = "editor && emmet")]
+    fn emmet_expand_or_tab_command(&mut self, cx: &mut Cx<Self>) {
+        let invocation = kiln::current_invocation(cx.cx);
+        self.in_context("editor", cx, |this, window, cx| {
+            if let Some(editor) = this.active_editor(cx).cloned() {
+                let settings = crate::emmet::settings_of(Some(cx.entity_id()), cx);
+                crate::emmet::expand_or_tab(&editor, &settings, invocation, window, cx);
             }
         });
     }

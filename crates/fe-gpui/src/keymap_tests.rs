@@ -186,6 +186,11 @@ const OLD_TABLE: &[(&str, &str, Option<&str>)] = &[
     ),
     ("enter", "editor.newline", Some("editor && !chat_composer")),
     ("tab", "editor.tab", Some("editor")),
+    (
+        "tab",
+        "emmet.expand_or_tab",
+        Some("editor && emmet && (!vim.enabled || vim.mode == insert)"),
+    ),
     ("cmd-alt-[", "editor.fold", Some("editor")),
     ("cmd-alt-]", "editor.unfold", Some("editor")),
     (
@@ -436,8 +441,8 @@ fn default_keymap_matches_the_old_table(cx: &mut TestAppContext) {
     // are the chat's, bound in the composer, Peek Definition, Peek
     // References and the peek's, bound in `editor` and its widget, the
     // debugger's, bound in `editor` and the workbench's debug contexts, a
-    // notebook's, bound in `editor && notebook`, and a SQL editor's, bound
-    // in `editor && sql`.
+    // notebook's, bound in `editor && notebook`, a SQL editor's, bound in
+    // `editor && sql`, and Emmet's, bound in `editor && emmet`.
     let find = |binding: &&fe_keymap::Binding| {
         let command = binding.command.as_str();
         command.starts_with("find.")
@@ -455,6 +460,7 @@ fn default_keymap_matches_the_old_table(cx: &mut TestAppContext) {
             || command.starts_with("spell.")
             || command.starts_with("notebook.")
             || command.starts_with("sql.")
+            || command.starts_with("emmet.")
     };
     for binding in bindings
         .iter()

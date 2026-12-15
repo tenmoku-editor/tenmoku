@@ -233,3 +233,16 @@ fn an_edit_is_read_from_injected_layers_parsed_since() {
     assert!(!syntax.needs_parse());
     assert_eq!(context_at(&syntax, buffer.text(), carets[0] + 3), CSS);
 }
+
+/// PHP's HTML, which its tree leaves unparsed, is read as HTML.
+#[cfg(feature = "php")]
+#[gpui::test]
+fn php_html_has_its_comments_scripts_and_styles(cx: &mut TestAppContext) {
+    let marked = "<?php echo 1; ?>\n<!-- ul| -->\n<p class=\"a|\">x</p>\n\
+                  <script>\n  let a = b|;\n</script>\n\
+                  <style>\n  a {\n    m10|\n  }\n</style>\n<p>\n  ul>li|\n</p>\n";
+    assert_eq!(
+        at_carets(cx, "a.php", marked, &EmmetSettings::default()),
+        [None, None, None, CSS, HTML]
+    );
+}

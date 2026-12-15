@@ -46,11 +46,18 @@ them.
 
 ## Emmet
 
-Emmet writes markup and CSS from short abbreviations. Type one, then run
-**Emmet: Expand Abbreviation** from the command palette: the abbreviation
-before the cursor becomes what it stands for, with the cursor at the first
-place to fill in. Tab moves to the next place, as in a snippet, and one undo
-puts the abbreviation back.
+Emmet writes markup and CSS from short abbreviations. Type one, then press
+Tab, or run **Emmet: Expand Abbreviation** from the command palette: the
+abbreviation before the cursor becomes what it stands for, with the cursor at
+the first place to fill in. Tab moves to the next place, as in a snippet, and
+one undo puts the abbreviation back.
+
+Tab expands only where there is an abbreviation to expand, in the languages
+Emmet works in. Otherwise it does what it always does: it moves to a
+snippet's next place, accepts a suggestion or the completion menu's item,
+indents the selected lines or every cursor's line, or inserts an indent. In
+[vim mode](vim-mode.md) it expands in insert mode only. Set
+`emmet.tab = false` to keep Tab from expanding; the command still does.
 
 | Typed | Expands to |
 | --- | --- |
@@ -74,7 +81,7 @@ What an abbreviation expands to depends on where the cursor is:
 
 A single word expands only if Emmet knows it, as an HTML element (`div`), a
 snippet (`a:link`, `!`), `lorem` text or a CSS property (`bgc`); anything
-else, like `hello`, is left as it is, and Tenmoku says there's no
+else, like `hello`, is left as it is, and the command says there's no
 abbreviation to expand. With more than one cursor or text selected nothing
 expands.
 

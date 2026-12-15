@@ -239,6 +239,8 @@ struct Python {
 /// `editor.notebook_cells` setting, and the status bar told when its
 /// active editor changed. Cheap when nothing did.
 pub(crate) fn sync(pane: &Pane, on: bool, cx: &mut Context<Pane>) {
+    // The same editors, watched for their `emmet` key context flag.
+    crate::emmet::sync(pane, cx);
     let hub = hub(cx);
     let editors: Vec<Entity<EditorView>> = pane
         .tabs()

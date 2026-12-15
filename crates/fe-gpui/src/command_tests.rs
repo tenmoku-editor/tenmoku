@@ -143,10 +143,12 @@ fn table_is_the_only_binding_source(cx: &mut TestAppContext) {
         let keys = fe_keymap::KeySequence::parse(keys).unwrap().to_string();
         (keys, command, true)
     });
-    // A focused toast's keys (A11Y-16a), then the git keys outside
-    // `editor`: the Changes panel's, the diff view's and a commit diff's.
-    let context_free: Vec<_> = context_free
-        .into_iter()
+    // Emmet's Tab (fe-workbench's emmet.rs), in an editor with its flag,
+    // which the keymap has before the window keys; then a focused toast's
+    // keys (A11Y-16a), then the git keys outside `editor`: the Changes
+    // panel's, the diff view's and a commit diff's.
+    let context_free: Vec<_> = std::iter::once(("tab".to_string(), "emmet.expand_or_tab", false))
+        .chain(context_free)
         .chain([
             ("tab".to_string(), "toast.next_button", false),
             ("shift-tab".to_string(), "toast.previous_button", false),

@@ -180,6 +180,7 @@ mod embedded_shading;
 mod embedded_shading_setting;
 mod emmet_context;
 mod emmet_expand;
+mod emmet_tab;
 mod extension_replace_grants;
 mod file_associations_redetect;
 mod file_icon_set_surfaces;

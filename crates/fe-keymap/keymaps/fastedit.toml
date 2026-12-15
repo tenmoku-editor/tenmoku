@@ -377,6 +377,13 @@ keys = "tab"
 command = "editor.tab"
 context = "editor"
 
+# Emmet (fe-workbench's emmet.rs): Tab after an abbreviation expands it;
+# anywhere else it's editor.tab.
+[[bindings]]
+keys = "tab"
+command = "emmet.expand_or_tab"
+context = "editor && emmet && (!vim.enabled || vim.mode == insert)"
+
 [[bindings]]
 keys = { macos = "cmd-alt-[", default = "ctrl-{" }
 command = "editor.fold"

@@ -378,6 +378,11 @@ const MOVED: &[(&str, &str, &str)] = &[
         "Emmet: Expand Abbreviation",
         "editor",
     ),
+    (
+        "emmet.expand_or_tab",
+        "Emmet: Expand Abbreviation or Tab",
+        "editor && emmet",
+    ),
     ("tasks.run", "Tasks: Run Task…", "workbench"),
     ("tasks.rerun_last", "Tasks: Rerun Last Task", "workbench"),
     ("tasks.run_build", "Tasks: Run Build Task", "workbench"),

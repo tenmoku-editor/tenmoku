@@ -209,6 +209,12 @@ The default key bindings, by command, with the keys on each platform and the con
 | `editor.unfold_all` | Unfold All | <kbd>⌘K ⌘J</kbd> | <kbd>Ctrl+K Ctrl+J</kbd> | `editor` |
 | `editor.unfold_recursively` | Unfold Recursively | <kbd>⌘K ⌘&#93;</kbd> | <kbd>Ctrl+K Ctrl+&#93;</kbd> | `editor` |
 
+## `emmet`
+
+| Command | Title | macOS | Linux and Windows | Context |
+|---|---|---|---|---|
+| `emmet.expand_or_tab` | Emmet: Expand Abbreviation or Tab | <kbd>⇥</kbd> | <kbd>Tab</kbd> | `editor && emmet && (!vim.enabled \|\| vim.mode == insert)` |
+
 ## `find`
 
 | Command | Title | macOS | Linux and Windows | Context |
