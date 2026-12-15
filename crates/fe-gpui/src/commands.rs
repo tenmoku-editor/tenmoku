@@ -1032,12 +1032,15 @@ impl EditorView {
         } else {
             None
         };
+        let again = (inserting.then(|| self.completion_to_ask_again(text))).flatten();
         let invocation = Invocation::of("editor.insert")
             .expect("valid command ID")
             .args(Value::from_iter([("text", text)]))
             .source(Source::Keyboard);
         self.run_command(invocation, None, cx);
-        if inserting {
+        if let Some(again) = again {
+            self.ask_completion_again(again, cx);
+        } else if inserting {
             self.completion_typed(text, cx);
         }
         self.signature_help_typed(text, cx);

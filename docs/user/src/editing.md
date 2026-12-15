@@ -52,6 +52,13 @@ abbreviation before the cursor becomes what it stands for, with the cursor at
 the first place to fill in. Tab moves to the next place, as in a snippet, and
 one undo puts the abbreviation back.
 
+The completion menu offers the expansion too, as **Emmet Abbreviation**, with
+what it expands to beside it, whether or not a language server runs. An
+abbreviation with an operator (`ul>li*3`, `div.wrap`), or a CSS one with a
+value (`m10`), comes first; a single word such as `div` comes after the
+server's suggestions. Accept it as any other, and Tab moves through its places.
+Set `emmet.completions = false` to leave it out of the menu.
+
 Tab expands only where there is an abbreviation to expand, in the languages
 Emmet works in. Otherwise it does what it always does: it moves to a
 snippet's next place, accepts a suggestion or the completion menu's item,

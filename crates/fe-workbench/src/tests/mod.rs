@@ -178,6 +178,7 @@ mod editor_menu_context;
 mod editorconfig_clean_open;
 mod embedded_shading;
 mod embedded_shading_setting;
+mod emmet_completion;
 mod emmet_context;
 mod emmet_expand;
 mod emmet_tab;

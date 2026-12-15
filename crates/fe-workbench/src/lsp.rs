@@ -3233,11 +3233,13 @@ impl CodeActioner {
 /// Hover text, completions and signature help for an editor, from the
 /// server its buffer is open on, through whichever manager the workbench has
 /// now: none (no root, or a closed window) answers nothing. Completions
-/// add the user's and extensions' snippets ([`crate::extension_snippets`]),
-/// server or none, unless a punctuation trigger character asked. In an ignore file,
-/// completions add paths and hovers add a pattern's matches, server or none
-/// ([`crate::ignore_assist`]). In a SQL editor, completions add its
-/// connection's tables and columns ([`crate::sql_completion`]).
+/// add the user's and extensions' snippets ([`crate::extension_snippets`])
+/// and Emmet's expansion of the abbreviation before the caret
+/// ([`crate::emmet`]), server or none, unless a punctuation trigger character
+/// asked. In an ignore file, completions add paths and hovers add a pattern's
+/// matches, server or none ([`crate::ignore_assist`]). In a SQL editor,
+/// completions add its connection's tables and columns
+/// ([`crate::sql_completion`]).
 #[derive(Default)]
 pub(crate) struct LspHover {
     manager: RefCell<Weak<Mutex<LspManager>>>,
@@ -3421,11 +3423,13 @@ impl fe_gpui::CompletionProvider for LspHover {
             .map(|manager| lock(&manager).completion(buffer, version, offset, trigger));
         Box::pin(async move {
             // Read on the first poll, before the server answers.
-            let snippets = host.map_or_else(CompletionList::default, |(workbench, cx)| {
+            let (snippets, emmet) = host.map_or_else(Default::default, |(workbench, cx)| {
                 cx.update(|cx| {
-                    crate::extension_snippets::snippet_completions(
+                    let snippets = crate::extension_snippets::snippet_completions(
                         cx, &workbench, buffer, version, offset,
-                    )
+                    );
+                    let emmet = crate::emmet::completions(cx, &workbench, buffer, version, offset);
+                    (snippets, emmet)
                 })
             });
             // Read on the first poll too: it reads only what's cached.
@@ -3456,6 +3460,8 @@ impl fe_gpui::CompletionProvider for LspHover {
             };
             if snippets.items.is_empty()
                 && !snippets.is_incomplete
+                && emmet.items.is_empty()
+                && !emmet.is_incomplete
                 && paths.is_none()
                 && sql.is_none()
             {
@@ -3472,8 +3478,13 @@ impl fe_gpui::CompletionProvider for LspHover {
                 list.items.extend(sql.items);
                 list.is_incomplete |= sql.is_incomplete;
             }
+            crate::emmet::merge(&mut list, emmet);
             Some(list)
         })
+    }
+
+    fn asks_again(&self, items: &[CompletionItem], text: &str) -> bool {
+        crate::emmet::asks_again(items, text)
     }
 
     fn resolve(&self, item: CompletionItem) -> fe_gpui::ResolveFuture {
@@ -3486,7 +3497,11 @@ impl fe_gpui::CompletionProvider for LspHover {
         let reply = lock(&manager).resolve(lsp.clone());
         Box::pin(async move {
             match reply.await {
-                Ok(resolved) => completion_item(resolved),
+                // Its group as merged, which may not be the server's own.
+                Ok(resolved) => CompletionItem {
+                    group: item.group,
+                    ..completion_item(resolved)
+                },
                 Err(error) => {
                     log::debug!("not resolved: {error}");
                     item

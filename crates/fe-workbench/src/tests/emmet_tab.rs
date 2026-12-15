@@ -21,15 +21,15 @@ use super::{
 };
 use crate::Workbench;
 
-struct Opened {
+pub(super) struct Opened {
     _dir: TempDir,
-    workbench: Entity<Workbench>,
-    editor: Entity<EditorView>,
+    pub(super) workbench: Entity<Workbench>,
+    pub(super) editor: Entity<EditorView>,
 }
 
 /// `marked` opened as a file `name` and focused, a caret at each of its `|`s
 /// (none of them: at its start).
-fn opened<'a>(
+pub(super) fn opened<'a>(
     cx: &'a mut TestAppContext,
     name: &str,
     marked: &str,
@@ -62,7 +62,7 @@ fn opened<'a>(
 }
 
 /// The text with a `|` at each caret, and `[…]` round each selection.
-fn marked(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
+pub(super) fn marked(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
     editor.read_with(cx, |view, _| {
         let model = view.model();
         let mut text = model.text().to_string();
@@ -96,7 +96,7 @@ fn select_carets(view: &mut EditorView, offsets: &[usize]) {
     }));
 }
 
-fn tab(cx: &mut VisualTestContext) {
+pub(super) fn tab(cx: &mut VisualTestContext) {
     draw(cx);
     cx.simulate_keystrokes("tab");
     draw(cx);
@@ -108,7 +108,7 @@ fn type_tab(text: &str, cx: &mut VisualTestContext) {
     tab(cx);
 }
 
-fn reload(
+pub(super) fn reload(
     workbench: &Entity<Workbench>,
     change: impl FnOnce(&mut Settings),
     cx: &mut VisualTestContext,
@@ -315,7 +315,11 @@ fn the_completion_menu_s_item_wins_over_expanding(cx: &mut TestAppContext) {
     let workbench = s.workbench.clone();
     reload(
         &workbench,
-        |settings| settings.emmet.languages.push("toml".to_owned()),
+        // Its own `div` would otherwise head the menu.
+        |settings| {
+            settings.emmet.languages.push("toml".to_owned());
+            settings.emmet.completions = false;
+        },
         &mut s.cx,
     );
     open_at_end(&mut s, "a.toml", "division = 1\n", false);
@@ -356,4 +360,44 @@ fn shown_ghost_text_wins_over_expanding(cx: &mut TestAppContext) {
     });
     tab(cx);
     assert_eq!(marked(&s.editor, cx), "<p>\nul>li ghost|\n</p>\n");
+}
+
+/// In vim's insert mode the expansion is an undo step of its own, apart from
+/// what's typed before and after it, and `.` repeats only what came after.
+#[gpui::test]
+fn vim_expansion_is_its_own_undo_step_and_dot_repeats_what_follows(cx: &mut TestAppContext) {
+    let (s, cx) = opened(cx, "a.html", "<p>\n|\n</p>\n");
+    cx.update(|_, cx| set_vim_enabled(cx, true));
+    settle(cx);
+    let text = |cx: &mut VisualTestContext| marked(&s.editor, cx).replace('|', "");
+    let before = text(cx);
+
+    cx.simulate_keystrokes("i");
+    type_tab("ul>li", cx);
+    let expanded = text(cx);
+    assert!(expanded.contains("<li></li>"), "{expanded}");
+    cx.simulate_input("zz");
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    let typed = expanded.replace("<li></li>", "<li>zz</li>");
+    assert_eq!(text(cx), typed);
+
+    // `.` types `zz` again, not the expansion.
+    cx.simulate_keystrokes(".");
+    draw(cx);
+    assert_eq!(text(cx).matches("zz").count(), 2, "{}", text(cx));
+    assert_eq!(text(cx).matches("<li>").count(), 1, "{}", text(cx));
+
+    for after in [&typed, &expanded] {
+        cx.simulate_keystrokes("u");
+        draw(cx);
+        assert_eq!(&text(cx), after);
+    }
+    cx.simulate_keystrokes("u");
+    draw(cx);
+    let abbreviated = text(cx);
+    assert!(abbreviated.contains("ul>li"), "{abbreviated}");
+    cx.simulate_keystrokes("u");
+    draw(cx);
+    assert_eq!(text(cx), before);
 }

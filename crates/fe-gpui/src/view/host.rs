@@ -29,7 +29,7 @@ use std::ops::Range;
 
 use fe_buffer::Version;
 use fe_command::{Invocation, Value};
-use fe_editor::decorations::Tint;
+use fe_editor::{decorations::Tint, snippet::Snippet};
 use fe_vim::{CommandLineKind, Ex, ExCommand, Mode, Step, VimKey, VimState};
 use gpui::{Bounds, Context, EventEmitter, Pixels, SharedString, px};
 
@@ -313,6 +313,43 @@ impl EditorView {
         self.sync_completion(cx);
         self.changed(cx);
         self.model.buffer().version() != before
+    }
+
+    /// Puts `snippet` in place of `range` of the text, its tabstops' session
+    /// started ([`fe_editor::EditorModel::insert_snippet`]). In vim's insert
+    /// or replace session it splits the session, as a paste does: the snippet
+    /// is an undo step of its own, apart from what's typed before and after,
+    /// and `.` repeats what's typed after it. `false` in a read-only editor,
+    /// which refuses it.
+    pub fn insert_snippet(
+        &mut self,
+        range: Range<usize>,
+        snippet: &Snippet,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.read_only {
+            self.refuse_edit(cx);
+            return false;
+        }
+        self.model.sync_display();
+        // Anchored: ending the session may drop unused indentation above.
+        let text = self.model.snapshot();
+        let (start, end) = (
+            text.anchor_before(range.start),
+            text.anchor_before(range.end),
+        );
+        self.split_session(
+            fe_vim::Splits::Edits,
+            |model| {
+                let text = model.snapshot();
+                let range = text.resolve(&start)..text.resolve(&end);
+                model.insert_snippet(range, snippet);
+            },
+            cx,
+        );
+        self.sync_completion(cx);
+        self.changed(cx);
+        true
     }
 
     /// Where a paste puts its text: an anchor before the primary

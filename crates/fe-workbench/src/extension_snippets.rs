@@ -41,7 +41,8 @@ use fe_editor::{
     completion::{CompletionItem, CompletionList, CompletionTrigger},
     snippet::{MAX_DEPTH, Snippet},
 };
-use gpui::{App, Global, SharedString, WeakEntity};
+use fe_gpui::EditorView;
+use gpui::{App, Entity, Global, SharedString, WeakEntity};
 use kiln_l10n::tr;
 
 use crate::Workbench;
@@ -453,6 +454,32 @@ pub(crate) fn offers(cx: &mut App) -> [Rc<[Offer]>; 2] {
     [crate::user_snippets::user_offers(cx), extension_offers(cx)]
 }
 
+/// The editor of `workbench`'s that a completion asked at byte `offset` of
+/// `buffer` at its `version` is answered from: one showing that version or a
+/// later one, the text before `offset` as it was then (an edit since that
+/// reached before it, as typing at the caret doesn't, leaves none).
+pub(crate) fn editor_asked_in(
+    cx: &App,
+    workbench: &WeakEntity<Workbench>,
+    buffer: BufferId,
+    version: Version,
+    offset: usize,
+) -> Option<Entity<EditorView>> {
+    let editors = workbench.upgrade()?.read(cx).open_editors(cx);
+    let editor = editors.into_iter().find(|editor| {
+        let snapshot = editor.read(cx).model().snapshot();
+        snapshot.id() == buffer
+            && snapshot.version() >= version
+            && snapshot.oldest_version() <= version
+    })?;
+    // Then `offset`, and the text before it, are as they were.
+    (editor.read(cx).model().snapshot())
+        .edits_since(version)
+        .flat_map(|batch| batch.iter())
+        .all(|edit| edit.old.start >= offset)
+        .then_some(editor)
+}
+
 /// The snippet items to offer at byte `offset` of `buffer` at its
 /// `version`, in that version's offsets, as one of `workbench`'s editors
 /// shows it now: none if none shows that version or a later one, or if an
@@ -469,27 +496,11 @@ pub(crate) fn snippet_completions(
     if snippets.iter().all(|offers| offers.is_empty()) {
         return CompletionList::default();
     }
-    let Some(workbench) = workbench.upgrade() else {
+    let Some(editor) = editor_asked_in(cx, workbench, buffer, version, offset) else {
         return CompletionList::default();
     };
-    let editors = workbench.read(cx).open_editors(cx);
-    let view = (editors.iter().map(|editor| editor.read(cx))).find(|view| {
-        let snapshot = view.model().snapshot();
-        snapshot.id() == buffer
-            && snapshot.version() >= version
-            && snapshot.oldest_version() <= version
-    });
-    let Some(view) = view else {
-        return CompletionList::default();
-    };
+    let view = editor.read(cx);
     let snapshot = view.model().snapshot();
-    // Then `offset`, and the text before it, are as they were.
-    let untouched = (snapshot.edits_since(version))
-        .flat_map(|batch| batch.iter())
-        .all(|edit| edit.old.start >= offset);
-    if !untouched {
-        return CompletionList::default();
-    }
     let language = view.syntax().map(|syntax| syntax.language().name());
     items(
         snippets.iter().flat_map(|offers| offers.iter()),
@@ -605,7 +616,7 @@ fn item(snippet: &Offer, range: Range<usize>) -> CompletionItem {
 
 /// An item's documentation: `expanded`, the text its snippet expands to,
 /// fenced as `language`'s code; none if it's empty.
-fn documented(expanded: &str, language: Option<&str>) -> Option<String> {
+pub(crate) fn documented(expanded: &str, language: Option<&str>) -> Option<String> {
     // Longer than any run of backticks in it.
     let mut fence = 3;
     let mut run = 0;

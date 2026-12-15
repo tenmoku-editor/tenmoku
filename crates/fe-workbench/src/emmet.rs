@@ -6,24 +6,33 @@
 //! template island, a string or a comment. `[emmet]` turns it off or
 //! chooses the languages, each window by its own settings.
 //!
+//! The completion menu offers it too ([`completions`], with
+//! `emmet.completions` on).
+//!
 //! Tab expands it too (`emmet.expand_or_tab`, with `emmet.tab` on): the
 //! keymap binds it where an editor has the `emmet` key context flag, which
 //! [`sync`] keeps on the editors whose language is in `emmet.languages`.
 
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, ops::Range, rc::Rc};
 
+use fe_buffer::{BufferId, Version};
 use fe_command::Invocation;
 use fe_config::settings::EmmetSettings;
-use fe_editor::snippet::Snippet;
+use fe_editor::{
+    completion::{CompletionItem, CompletionList},
+    snippet::Snippet,
+    word_completion::is_word_char,
+};
 use fe_emmet::{Options, SelfClosing, Syntax};
 use fe_gpui::{EditorView, commands::RunCommand};
 use fe_syntax::InjectedNode;
 use fe_text::Text;
-use gpui::{App, Context, Entity, EntityId, Global, Subscription, Window};
+use gpui::{App, Context, Entity, EntityId, Global, Subscription, WeakEntity, Window};
 use kiln_l10n::tr;
 
 use crate::{
     Workbench,
+    extension_snippets::{SNIPPET_GROUP, documented, editor_asked_in},
     pane::{Pane, Tab},
     spell_ranges::{is_comment_kind, is_string_kind},
     workbench::toast::{self, Toast},
@@ -45,7 +54,7 @@ impl Global for Emmet {}
 
 /// An editor whose flag follows its language and its window's settings.
 struct Watched {
-    editor: gpui::WeakEntity<EditorView>,
+    editor: WeakEntity<EditorView>,
     pane: EntityId,
     workbench: Option<EntityId>,
     _subscriptions: [Subscription; 2],
@@ -546,11 +555,7 @@ fn try_expand(editor: &Entity<EditorView>, settings: &EmmetSettings, cx: &mut Ap
     let Some((range, snippet)) = expansion_at_caret(editor.read(cx), settings) else {
         return false;
     };
-    editor.update(cx, |view, cx| {
-        view.model_mut().insert_snippet(range, &snippet);
-        cx.notify();
-    });
-    true
+    editor.update(cx, |view, cx| view.insert_snippet(range, &snippet, cx))
 }
 
 /// The abbreviation before `view`'s one caret, and what it expands to.
@@ -568,9 +573,21 @@ fn expansion_at_caret(
     }
     let caret = selection.head();
     let syntax = syntax_at(view, caret, settings)?;
-    let text = model.text();
-    let row_start = text.row_start(text.offset_to_point(caret).row);
-    let before = text.slice_to_string(row_start..caret);
+    let (range, _, snippet) = expansion_before(view, caret, syntax)?;
+    Some((range, Snippet::parse(&snippet)))
+}
+
+/// The abbreviation ending at byte `offset` of `view`'s text, where Emmet
+/// reads `syntax`: its range, itself, and its expansion in the snippet
+/// grammar. A bare word only if Emmet knows it.
+fn expansion_before(
+    view: &EditorView,
+    offset: usize,
+    syntax: Syntax,
+) -> Option<(Range<usize>, String, String)> {
+    let text = view.model().text();
+    let row_start = text.row_start(text.offset_to_point(offset).row);
+    let before = text.slice_to_string(row_start..offset);
     let found = fe_emmet::extract(&before, syntax)?;
     let bare = (found.abbreviation.chars())
         .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '!'));
@@ -582,6 +599,122 @@ fn expansion_at_caret(
         self_closing: SelfClosing::Html,
     };
     let expansion = fe_emmet::expand(&found.abbreviation, &options).ok()?;
-    let snippet = Snippet::parse(&expansion.snippet);
-    Some((row_start + found.start..caret, snippet))
+    let range = row_start + found.start..offset;
+    Some((range, found.abbreviation, expansion.snippet))
+}
+
+/// The most of an expansion a completion item shows as its documentation.
+const MAX_DOCUMENTATION: usize = 4 * 1024;
+
+/// The completion at byte `offset` of `buffer` at its `version`: the
+/// abbreviation before it expanded, one item, where Emmet applies in one of
+/// `workbench`'s editors ([`syntax_at`], by the window's `[emmet]`) and
+/// `emmet.completions` is on. Incomplete wherever it applies, with an item or
+/// none, so that typing on asks again (`di` to `div`, `li` to `li*3`), and
+/// with a tree not yet reparsed, which may apply.
+pub(crate) fn completions(
+    cx: &mut App,
+    workbench: &WeakEntity<Workbench>,
+    buffer: BufferId,
+    version: Version,
+    offset: usize,
+) -> CompletionList {
+    let mut list = CompletionList::default();
+    let Some(editor) = editor_asked_in(cx, workbench, buffer, version, offset) else {
+        return list;
+    };
+    let settings = settings_of(Some(workbench.entity_id()), cx);
+    if !settings.completions {
+        return list;
+    }
+    let view = editor.read(cx);
+    let Some(syntax) = syntax_at(view, offset, &settings) else {
+        list.is_incomplete = settings.enabled
+            && view.syntax().is_some_and(|syntax| {
+                let language = syntax.language().name();
+                syntax.version() != view.model().snapshot().version()
+                    && settings.languages.iter().any(|name| name == language)
+            });
+        return list;
+    };
+    list.is_incomplete = true;
+    let Some((range, abbreviation, snippet)) = expansion_before(view, offset, syntax) else {
+        return list;
+    };
+    list.items
+        .push(completion_item(syntax, range, abbreviation, snippet));
+    list
+}
+
+/// What marks Emmet's item, as its `data`.
+struct Offered;
+
+/// The chars of an abbreviation that are part of no word: each ends a menu's
+/// session.
+const OPERATORS: &str = ">+*.#{}[]()^:!-@$%=";
+
+/// Whether `text`, typed with a menu on `items`, asks again
+/// ([`fe_gpui::CompletionProvider::asks_again`]): the abbreviation Emmet's
+/// item is for goes on.
+pub(crate) fn asks_again(items: &[CompletionItem], text: &str) -> bool {
+    let mut chars = text.chars();
+    let operator = chars.next().is_some_and(|c| OPERATORS.contains(c)) && chars.next().is_none();
+    operator
+        && items
+            .iter()
+            .any(|item| item.data.as_ref().is_some_and(|data| data.is::<Offered>()))
+}
+
+/// The group of an item that goes first, which [`merge`] makes its own.
+const FIRST_GROUP: u8 = 0;
+
+/// Adds `emmet`'s [`completions`] to `list`, the other sources'. The menu
+/// ranks by group before how well an item matches, and a server's items are
+/// in the first one, so with an item to go first every other drops a group.
+pub(crate) fn merge(list: &mut CompletionList, emmet: CompletionList) {
+    if emmet.items.iter().any(|item| item.group == FIRST_GROUP) {
+        for item in &mut list.items {
+            item.group = item.group.saturating_add(1);
+        }
+    }
+    list.items.extend(emmet.items);
+    list.is_incomplete |= emmet.is_incomplete;
+}
+
+/// The item replacing `range`, `abbreviation`, with `snippet`. One with an
+/// operator, or a CSS value, goes first; a bare word after a server's items,
+/// with the snippets.
+fn completion_item(
+    syntax: Syntax,
+    range: Range<usize>,
+    abbreviation: String,
+    snippet: String,
+) -> CompletionItem {
+    let operator = abbreviation.contains(['>', '+', '*', '.', '#', '{', '[', '^', '('])
+        || syntax == Syntax::Css && abbreviation.contains(|c: char| c == ':' || c.is_ascii_digit());
+    let word_len: usize = (abbreviation.chars().rev())
+        .take_while(|&c| is_word_char(c))
+        .map(char::len_utf8)
+        .sum();
+    let word = &abbreviation[abbreviation.len() - word_len..];
+    let language = match syntax {
+        Syntax::Html => "html",
+        Syntax::Jsx => "tsx",
+        Syntax::Css => "css",
+    };
+    let parsed = Snippet::parse(&snippet);
+    let expanded = parsed.text();
+    let shown = &expanded[..expanded.floor_char_boundary(MAX_DOCUMENTATION)];
+    CompletionItem {
+        filter_text: Some(word.to_owned()),
+        label: abbreviation,
+        kind: Some("snippet".to_owned()),
+        detail: Some(tr!("workbench-editor-emmet-completion").into()),
+        documentation: documented(shown, Some(language)),
+        group: if operator { FIRST_GROUP } else { SNIPPET_GROUP },
+        edit: (range, snippet),
+        snippet: true,
+        data: Some(Rc::new(Offered)),
+        ..CompletionItem::default()
+    }
 }

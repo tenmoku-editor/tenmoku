@@ -92,6 +92,15 @@ pub trait CompletionProvider {
         trigger: CompletionTrigger,
     ) -> CompletionFuture;
 
+    /// Whether `text`, about to be typed with the menu open on `items`,
+    /// asks again should it end the menu's session, as a char of no word
+    /// does: for an item made from more than the word, such as an
+    /// abbreviation with operators in it.
+    fn asks_again(&self, items: &[CompletionItem], text: &str) -> bool {
+        let _ = (items, text);
+        false
+    }
+
     /// `item` with its documentation and detail filled in.
     fn resolve(&self, item: CompletionItem) -> ResolveFuture;
 
@@ -149,6 +158,18 @@ pub(crate) struct Menu {
     /// keystroke that ran it is yet to say whether it was `enter`
     /// ([`EditorView::settle_held_accept`]).
     held: bool,
+    /// The items of the menu this one asks again for
+    /// ([`CompletionProvider::asks_again`]), while its answer is awaited:
+    /// what the next char is judged by meanwhile.
+    again: Vec<CompletionItem>,
+}
+
+/// What [`EditorView::ask_completion_again`] takes from the menu before the
+/// text that ends it is typed.
+pub(crate) struct AskAgain {
+    items: Vec<CompletionItem>,
+    auto: bool,
+    fade: Fade,
 }
 
 /// What a screen reader is told of the menu: see
@@ -212,6 +233,7 @@ impl Menu {
             auto: false,
             moved: false,
             held: false,
+            again: Vec::new(),
         }
     }
 }
@@ -270,6 +292,37 @@ impl EditorView {
             selected,
             label,
         })
+    }
+
+    /// Before `text` is typed: what to ask again with after it, if a menu
+    /// shows, or awaits its answer to asking again, and the provider says so
+    /// ([`CompletionProvider::asks_again`]).
+    pub(crate) fn completion_to_ask_again(&self, text: &str) -> Option<AskAgain> {
+        let menu = (self.completion.as_ref()).filter(|menu| menu.keyword.is_none())?;
+        let items = match menu.session.items() {
+            [] => &menu.again,
+            items => items,
+        };
+        let asks = !items.is_empty()
+            && (self.completion_provider.as_ref())
+                .is_some_and(|provider| provider.asks_again(items, text));
+        asks.then(|| AskAgain {
+            items: items.to_vec(),
+            auto: menu.auto,
+            fade: menu.fade,
+        })
+    }
+
+    /// The text of [`Self::completion_to_ask_again`] typed: a session it
+    /// didn't end goes on, and otherwise the same menu is asked again, as
+    /// the user asks.
+    pub(crate) fn ask_completion_again(&mut self, again: AskAgain, cx: &mut Context<Self>) {
+        self.close_completion(cx);
+        self.ask_completion(CompletionTrigger::Invoked, again.auto, cx);
+        if let Some(menu) = &mut self.completion {
+            menu.fade = again.fade;
+            menu.again = again.items;
+        }
     }
 
     /// Asks the provider for completions at the caret, outside vim's
@@ -397,6 +450,7 @@ impl EditorView {
             session.select(ix);
         }
         menu.session = session;
+        menu.again.clear();
         menu.top = 0;
         menu.resolved.clear();
         menu.resolving = None;

@@ -61,3 +61,8 @@ workbench-editor-menu-ask-about-line = Ask Agent About This Line
 workbench-editor-emmet-nothing = No abbreviation to expand
 # The editor can't be changed.
 workbench-editor-emmet-read-only = Can't expand an abbreviation: the editor is read-only
+
+## Emmet's item in the completion menu (emmet.rs).
+
+# Shown as the item's detail; Emmet is a product name.
+workbench-editor-emmet-completion = Emmet Abbreviation
