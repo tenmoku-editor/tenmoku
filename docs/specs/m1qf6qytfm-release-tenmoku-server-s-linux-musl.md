@@ -28,3 +28,8 @@ criteria:
 ---
 
 # Release: tenmoku-server's linux musl builds get musl-gcc, since wasmtime, tree-sitter and its grammars now compile C through fe-lsp; and a PR-time musl check
+
+## Implementation notes
+
+- C4 not run by the worker: a workflow_dispatch on a ci/ branch needs a push, which a worker may not do. A human must dispatch it and read the two archive sizes from the smoke step's `size:` line.
+- C5: these workflow edits (release.yml, ci.yml) need a human risk approval.
