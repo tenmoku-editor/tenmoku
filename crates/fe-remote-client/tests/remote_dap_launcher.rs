@@ -16,7 +16,9 @@ use fe_dap::fake::{FakeAdapter, Script, connect, serve};
 use fe_dap::protocol::{InitializeArguments, Message, RequestMessage, request};
 use fe_dap::transport::{FrameReader, FrameWriter};
 use fe_dap::{AdapterIo, AdapterLauncher, AdapterSpec, AdapterTransport, LaunchCancel};
-use fe_remote_client::{ADAPTER_PORTS, Conn, Connection, RemoteAdapterLauncher, RemoteHost};
+use fe_remote_client::{
+    ADAPTER_PORTS, Conn, Connection, LinkError, RemoteAdapterLauncher, RemoteHost,
+};
 use fe_remote_proto::testing::{self, watchdog};
 use fe_remote_proto::{
     Config as MuxConfig, ControlOp, Incoming, Link, Mux, OpenTarget, Opened, Status, chan,
@@ -388,4 +390,35 @@ fn a_port_adapters_relay_ended_cancelled_by_the_host_has_exited() {
     let read = async_io::block_on(io.output.read(&mut buf));
     assert_eq!(read.err().unwrap().kind(), io::ErrorKind::ConnectionReset);
     async_io::block_on(io.process.exited());
+}
+
+#[test]
+fn a_relayed_adapter_connection_fails_with_its_link_and_waits_for_no_resume() {
+    let _hung = watchdog();
+    let (_dir, root) = root();
+    let (launcher, host, held) = withholding();
+    let spec = spec(AdapterTransport::Port(4711), "not-a-command", &[]);
+    let launching = thread::spawn(move || launcher.launch(&spec, &root, &LaunchCancel::new()));
+    let open = held.recv().unwrap();
+    let relayed = host.stream(chan::FIRST_DYNAMIC).unwrap();
+    open.stream
+        .send(&Opened {
+            chan: chan::FIRST_DYNAMIC,
+        })
+        .unwrap();
+    open.stream.end(Status::Ok).unwrap();
+    let mut io = launching.join().unwrap().unwrap();
+    relayed.send_bytes(b"hi").unwrap();
+    assert_eq!(read(&mut io.output, 2), "hi");
+
+    host.hang_up();
+    let lost = |error: io::Error| matches!(LinkError::of(&error), Some(LinkError::Lost(_)));
+    let mut buf = [0; 16];
+    let read = async_io::block_on(io.output.read(&mut buf));
+    assert!(lost(read.err().unwrap()));
+    let wrote = async_io::block_on(async {
+        io.input.write_all(b"more").await?;
+        io.input.flush().await
+    });
+    assert!(lost(wrote.err().unwrap()));
 }

@@ -170,7 +170,7 @@ impl RemoteAdapterLauncher {
         let conn = self.host.conn().clone();
         blocking::unblock(move || {
             let (stream, attempt) = open_tcp(&conn, port)?.wait(&conn)?;
-            Ok(Arc::new(Channel::new(stream, &Arc::new(attempt))))
+            Ok(Channel::relayed(stream, &attempt))
         })
     }
 

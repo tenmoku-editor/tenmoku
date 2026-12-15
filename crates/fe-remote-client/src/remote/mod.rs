@@ -35,7 +35,6 @@ mod open;
 mod ports;
 mod process;
 mod pty;
-mod relay;
 mod search;
 mod watch;
 mod wire;
@@ -44,7 +43,7 @@ pub use conn::{Conn, LinkError};
 pub(crate) use forward::open_tcp;
 pub use forward::{BadPortSpec, Forward, ForwardSource, Forwards, PortSpec, Unbound};
 pub use open::{OpenFile, OpenRequest, Refusal};
-pub(crate) use relay::{Channel, ChildIn, ChildOut};
+pub(crate) use process::{Channel, ChildIn, ChildOut};
 
 use conn::Attempt;
 use fe_host::HostSet;

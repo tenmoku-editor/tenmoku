@@ -37,6 +37,12 @@
 //! with
 //! [`super::LinkError::Lost`]. Starting a program isn't a read, so it isn't
 //! run again on a lost link (D § 7).
+//!
+//! A debug adapter's relayed TCP connection (`RemoteAdapterLauncher`, D
+//! § 5, § 8) is read and written through the same [`Channel`], made by
+//! [`Channel::relayed`]: the host's relay holds the connection to the
+//! port only while the link it was opened on is up, so that channel isn't
+//! listed for a resume, and the link's loss fails its reads and writes.
 
 use super::conn::{Attempt, Conn, Failed, Retry};
 use super::fs::{ended, mux_failed, request};
@@ -328,21 +334,72 @@ struct On {
     lost: bool,
 }
 
-/// One of the program's channels, shared by its handles.
-struct Channel {
-    /// Taken turns at; nobody waits holding it.
-    stream: Mutex<Option<ResumableStream>>,
+/// A channel's stream.
+enum Carried {
+    /// A program's, which follows the session to its next connection.
+    Resumable(ResumableStream),
+    /// A relayed TCP connection's (D § 8), which stays on the connection it
+    /// was opened on: the host drops the relay with the link.
+    Relayed(Stream),
+}
+
+impl Carried {
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<StreamEvent>> {
+        match self {
+            Carried::Resumable(stream) => stream.poll_recv(cx),
+            Carried::Relayed(stream) => stream.poll_recv(cx).map(|event| {
+                event.map(|event| match event {
+                    Event::Data(bytes) => StreamEvent::Data(bytes),
+                    Event::End(status) => StreamEvent::End(status),
+                })
+            }),
+        }
+    }
+
+    fn poll_send(&self, bytes: &[u8], cx: &mut Context<'_>) -> Poll<Result<(), MuxError>> {
+        match self {
+            Carried::Resumable(stream) => pin!(stream.send_bytes_async(bytes)).poll(cx),
+            Carried::Relayed(stream) => pin!(stream.send_bytes_async(bytes)).poll(cx),
+        }
+    }
+
+    fn end(&self, status: Status) {
+        let _ = match self {
+            Carried::Resumable(stream) => stream.end(status),
+            Carried::Relayed(stream) => stream.end(status),
+        };
+    }
+
+    fn cancel(&self) {
+        match self {
+            Carried::Resumable(stream) => stream.cancel(),
+            Carried::Relayed(stream) => stream.cancel(),
+        }
+    }
+}
+
+/// How a resumable channel follows its session.
+struct Resume {
     handle: ResumeHandle,
     session: Session,
-    on: Mutex<On>,
     /// Its entry on the list a reconnect sends, until it's dropped.
     listed: Option<Listed>,
+    /// What the [`Conn`] tells of its connections, while this is held.
+    _follows: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// A channel's bytes, both ways, shared by its handles: one of a program's
+/// (resumable), or a relayed TCP connection's ([`Channel::relayed`]).
+pub(crate) struct Channel {
+    /// Taken turns at; nobody waits holding it.
+    stream: Mutex<Option<Carried>>,
+    /// None for a relayed connection's, which no later connection takes up.
+    resume: Option<Resume>,
+    on: Mutex<On>,
     /// Wakes a read waiting for the host's bytes.
     reading: Arc<Wakeup>,
     /// Wakes a write waiting for credit, or for the link.
     writing: Arc<Wakeup>,
-    /// What the [`Conn`] tells of its connections, while this is held.
-    _follows: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Channel {
@@ -355,38 +412,50 @@ impl Channel {
         let channel = Arc::new_cyclic(|channel: &Weak<Channel>| {
             let channel = channel.clone();
             Channel {
-                handle: stream.handle(),
-                stream: Mutex::new(Some(stream)),
-                session: session.clone(),
-                on: Mutex::new(On {
-                    attempt: Attempt {
-                        generation: attempt.generation,
-                        connection: attempt.connection.clone(),
-                    },
-                    resumes: 0,
-                    lost: false,
+                resume: Some(Resume {
+                    handle: stream.handle(),
+                    session: session.clone(),
+                    listed: Some(listed),
+                    _follows: Arc::new(move || {
+                        if let Some(channel) = channel.upgrade() {
+                            channel.follow();
+                        }
+                    }),
                 }),
-                listed: Some(listed),
+                stream: Mutex::new(Some(Carried::Resumable(stream))),
+                on: Mutex::new(On::at(attempt)),
                 reading: Arc::default(),
                 writing: Arc::default(),
-                _follows: Arc::new(move || {
-                    if let Some(channel) = channel.upgrade() {
-                        channel.follow();
-                    }
-                }),
             }
         });
-        session.conn.watch(&channel._follows);
+        if let Some(resume) = &channel.resume {
+            session.conn.watch(&resume._follows);
+        }
         // A connection put in before it was watched.
         channel.follow();
         channel
+    }
+
+    /// A relayed TCP connection's channel, `stream` on `attempt`'s link
+    /// (D § 5, § 8): bytes go both ways as they come, and the link's loss
+    /// fails the reads and writes with [`super::LinkError::Lost`]. The
+    /// connection to the port is the host's, which its relay drops with the
+    /// link, so no later connection takes it up.
+    pub(crate) fn relayed(stream: Stream, attempt: &Attempt) -> Arc<Channel> {
+        Arc::new(Channel {
+            stream: Mutex::new(Some(Carried::Relayed(stream))),
+            resume: None,
+            on: Mutex::new(On::at(attempt)),
+            reading: Arc::default(),
+            writing: Arc::default(),
+        })
     }
 
     fn on(&self) -> MutexGuard<'_, On> {
         self.on.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn with_stream<T>(&self, call: impl FnOnce(&mut ResumableStream) -> T) -> T {
+    fn with_stream<T>(&self, call: impl FnOnce(&mut Carried) -> T) -> T {
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         call(stream.as_mut().expect("held until the channel drops"))
     }
@@ -397,7 +466,7 @@ impl Channel {
         {
             let mut on = self.on();
             if !on.lost {
-                follow(&self.session, &self.handle, &mut on);
+                take_up(self.resume.as_ref(), &mut on);
             }
         }
         self.reading.wake_up();
@@ -406,7 +475,17 @@ impl Channel {
 
     /// Ends this side's direction: the program's stdin closes.
     fn end(&self) {
-        let _ = self.with_stream(|stream| stream.end(Status::Ok));
+        self.with_stream(|stream| stream.end(Status::Ok));
+    }
+
+    /// Drops it both ways: asks the host to stop sending and ends this side
+    /// `Cancelled`, which on a relayed connection drops the connection at
+    /// the host too (fe-remote-proto's `relay`).
+    pub(crate) fn close(&self) {
+        self.with_stream(|stream| {
+            stream.cancel();
+            stream.end(Status::Cancelled);
+        });
     }
 
     /// Sends `bytes`, at most a chunk, waiting for credit, or, with more
@@ -420,21 +499,19 @@ impl Channel {
             {
                 let mut on = self.on();
                 if !on.lost && on.attempt.mux().lost().is_some() {
-                    follow(&self.session, &self.handle, &mut on);
+                    take_up(self.resume.as_ref(), &mut on);
                 }
                 if on.lost {
                     return Err(on.attempt.lost());
                 }
             }
-            let sent = self.with_stream(|stream| {
-                let sent = pin!(stream.send_bytes_async(bytes));
-                sent.poll(&mut cx)
-            });
+            let sent = self.with_stream(|stream| stream.poll_send(bytes, &mut cx));
             match sent {
                 Poll::Ready(Ok(())) => return Ok(()),
                 Poll::Ready(Err(MuxError::Overflow { .. })) | Poll::Pending => {}
                 Poll::Ready(Err(MuxError::LinkLost(_))) => return Err(self.on().attempt.lost()),
-                // The program has closed its stdin, or exited.
+                // The program has closed its stdin, or exited; or the
+                // relayed connection's peer has closed its end.
                 Poll::Ready(Err(_)) => return Err(io::ErrorKind::BrokenPipe.into()),
             }
             let on = self.on();
@@ -444,6 +521,29 @@ impl Channel {
             drop(on);
             self.writing.wait(None);
         }
+    }
+}
+
+impl On {
+    fn at(attempt: &Attempt) -> On {
+        On {
+            attempt: Attempt {
+                generation: attempt.generation,
+                connection: attempt.connection.clone(),
+            },
+            resumes: 0,
+            lost: false,
+        }
+    }
+}
+
+/// Takes a channel up on the session's connection after `on`'s, if there is
+/// one: a resumable one through `resume`. A relayed one is lost with the
+/// link it's on.
+fn take_up(resume: Option<&Resume>, on: &mut On) {
+    match resume {
+        Some(resume) => follow(&resume.session, &resume.handle, on),
+        None => on.lost |= on.attempt.mux().lost().is_some(),
     }
 }
 
@@ -482,7 +582,7 @@ impl Drop for Channel {
     fn drop(&mut self) {
         let on = self.on.get_mut().unwrap_or_else(|e| e.into_inner());
         if !on.lost {
-            follow(&self.session, &self.handle, on);
+            take_up(self.resume.as_ref(), on);
         }
         let up = on.attempt.mux().lost().is_none();
         drop(
@@ -493,19 +593,15 @@ impl Drop for Channel {
         if up || on.lost {
             return;
         }
-        let (session, handle, listed) = (
-            self.session.clone(),
-            self.handle.clone(),
-            self.listed.take(),
-        );
-        let mut on = On {
-            attempt: Attempt {
-                generation: on.attempt.generation,
-                connection: on.attempt.connection.clone(),
-            },
-            resumes: 0,
-            lost: false,
+        let Some(resume) = self.resume.as_mut() else {
+            return;
         };
+        let (session, handle, listed) = (
+            resume.session.clone(),
+            resume.handle.clone(),
+            resume.listed.take(),
+        );
+        let mut on = On::at(&on.attempt);
         // Should it not start, the next resume leaves the channel out, and
         // the host closes the pipes.
         let _ = thread::Builder::new()
@@ -519,8 +615,9 @@ impl Drop for Channel {
     }
 }
 
-/// The program's stdin.
-struct ChildIn(Arc<Channel>);
+/// A channel's writer: a program's stdin, or a relayed connection's way to
+/// the host. Dropped, it ends this side's direction.
+pub(crate) struct ChildIn(pub(crate) Arc<Channel>);
 
 impl Write for ChildIn {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -544,8 +641,9 @@ impl Drop for ChildIn {
     }
 }
 
-/// The program's stdout or stderr.
-struct ChildOut {
+/// A channel's reader: a program's stdout or stderr, or a relayed
+/// connection's way from the host. Dropped, it cancels the host's direction.
+pub(crate) struct ChildOut {
     channel: Arc<Channel>,
     /// The host's last bytes, from `at` on not yet read.
     held: Vec<u8>,
@@ -563,7 +661,7 @@ struct ChildOut {
 }
 
 impl ChildOut {
-    fn new(channel: Arc<Channel>) -> ChildOut {
+    pub(crate) fn new(channel: Arc<Channel>) -> ChildOut {
         ChildOut {
             channel,
             held: Vec::new(),
