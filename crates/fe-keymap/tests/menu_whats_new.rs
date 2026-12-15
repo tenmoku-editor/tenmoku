@@ -19,10 +19,9 @@ fn check(bar: MenuBar, keymap: &Keymap, os: &str) {
     let help = bar.menus.last().unwrap();
     assert_eq!(help.title_key.as_deref(), Some("keymap-menu-help"), "{os}");
     let items: Vec<_> = (help.items.iter())
-        .map(|item| item.command().expect("a command item"))
+        .filter_map(|item| item.command())
         .collect();
-    assert_eq!(items.len(), 1, "{os}");
-    let whats_new = items[0];
+    let whats_new = *items.last().expect("an item");
     assert_eq!(whats_new.title, "What's New", "{os}");
     assert_eq!(
         whats_new.title_key.as_deref(),

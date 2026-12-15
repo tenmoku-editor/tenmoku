@@ -279,6 +279,9 @@ Window
     pane.move_tab_up = Move Tab Up
     pane.move_tab_down = Move Tab Down
 Help
+    help.open_documentation = Documentation
+    help.open_keyboard_shortcuts = Keyboard Shortcuts
+    help.report_issue = Report an Issue…
     app.show_whats_new = What's New
 ";
 
@@ -402,5 +405,8 @@ Window
     pane.move_tab_up = Move Tab Up
     pane.move_tab_down = Move Tab Down
 Help
+    help.open_documentation = Documentation
+    help.open_keyboard_shortcuts = Keyboard Shortcuts
+    help.report_issue = Report an Issue…
     app.show_whats_new = What's New
 ";

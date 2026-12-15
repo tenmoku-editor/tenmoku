@@ -170,6 +170,10 @@ command-git_panel-unstage_row = Git: Unstage Selected Row
 
 command-go_to_line-toggle = Go to Line/Column…
 
+command-help-open_documentation = Help: Documentation
+command-help-open_keyboard_shortcuts = Help: Keyboard shortcuts
+command-help-report_issue = Help: Report an issue…
+
 command-hierarchy-toggle_direction = Toggle Incoming and Outgoing Calls
 
 command-history-restore_local = Local History: Restore This Version

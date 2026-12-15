@@ -657,5 +657,20 @@ command = "pane.move_tab_down"
 title_key = "keymap-menu-help"
 
 [[menus.items]]
+title_key = "keymap-menu-documentation"
+command = "help.open_documentation"
+
+[[menus.items]]
+title_key = "keymap-menu-keyboard-shortcuts"
+command = "help.open_keyboard_shortcuts"
+
+[[menus.items]]
+title_key = "keymap-menu-report-issue"
+command = "help.report_issue"
+
+[[menus.items]]
+separator = true
+
+[[menus.items]]
 title_key = "keymap-menu-whats-new"
 command = "app.show_whats_new"

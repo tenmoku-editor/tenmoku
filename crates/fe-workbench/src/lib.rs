@@ -85,6 +85,7 @@ mod github_auth;
 mod go_to_line;
 mod grammar_prompt;
 mod harpoon;
+mod help_links;
 mod hierarchy_panel;
 mod ignore_assist;
 mod ignore_diagnostics;

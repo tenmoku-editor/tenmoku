@@ -583,6 +583,17 @@ const MOVED: &[(&str, &str, &str)] = &[
     ("app.check_for_updates", "Check for Updates…", "workbench"),
     ("app.set_up", "Set Up Tenmoku…", "workbench"),
     ("app.show_whats_new", "What's New", "workbench"),
+    (
+        "help.open_documentation",
+        "Help: Documentation",
+        "workbench",
+    ),
+    (
+        "help.open_keyboard_shortcuts",
+        "Help: Keyboard shortcuts",
+        "workbench",
+    ),
+    ("help.report_issue", "Help: Report an issue…", "workbench"),
     ("git.fetch", "Git: Fetch", "workbench"),
     ("git.pull", "Git: Pull", "workbench"),
     ("git.push", "Git: Push", "workbench"),

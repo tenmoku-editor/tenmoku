@@ -152,4 +152,6 @@ keymap-menu-move-tab-down = Move Tab Down
 ## Help
 
 keymap-menu-help = Help
+keymap-menu-documentation = Documentation
+keymap-menu-report-issue = Report an Issue…
 keymap-menu-whats-new = What's New

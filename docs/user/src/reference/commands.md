@@ -437,6 +437,14 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 |---|---|---|---|
 | `go_to_line.toggle` | Go to Line/Column… | <kbd>⌃G</kbd> | <kbd>Ctrl+G</kbd> |
 
+## `help`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `help.open_documentation` | Help: Documentation | — | — |
+| `help.open_keyboard_shortcuts` | Help: Keyboard shortcuts | — | — |
+| `help.report_issue` | Help: Report an issue… | — | — |
+
 ## `hex`
 
 | ID | Title | macOS | Linux and Windows |

@@ -22,6 +22,7 @@ use crate::{
     encoding_picker::EncodingAction,
     extensions_picker::{self, Purpose},
     git::git_conflicts::{Side, Which},
+    help_links,
     nav::NavOp,
     notebook::NotebookOp,
     open::OpenOp,
@@ -690,6 +691,28 @@ impl Workbench {
     fn show_whats_new(&mut self, cx: &mut Cx<Self>) {
         self.ran(cx);
         self.open_whats_new(cx.window, cx.cx);
+    }
+
+    /// Help: Documentation
+    #[command(id = "help.open_documentation")]
+    fn open_documentation(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        cx.cx.open_url(help_links::documentation());
+    }
+
+    /// Help: Keyboard shortcuts
+    #[command(id = "help.open_keyboard_shortcuts")]
+    fn open_help_keyboard_shortcuts(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.open_keyboard_shortcuts(cx.window, cx.cx);
+    }
+
+    /// Help: Report an issue…
+    #[command(id = "help.report_issue")]
+    fn report_issue(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        let version = crate::whats_new::running_version(cx.cx);
+        cx.cx.open_url(&help_links::report_issue(&version));
     }
 
     /// Install 'tenmoku' Command in PATH
