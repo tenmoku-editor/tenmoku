@@ -22,15 +22,16 @@ use crate::{Clock, LspEvent, LspManager, ManualClock, ServerSpec, SystemClock};
 
 const ROOT: &str = crate::fake::FAKE_ROOT;
 
-/// Waits for `reply`; panics after 10 s of real time.
+/// Waits for `reply`; panics after 60 s of real time, a bound a loaded gate
+/// machine does not reach but a server that never answers still does.
 fn answer<T>(reply: impl Future<Output = T>) -> T {
     let reply = reply.fuse();
-    let timeout = SystemClock.sleep(Duration::from_secs(10)).fuse();
+    let timeout = SystemClock.sleep(Duration::from_secs(60)).fuse();
     futures::pin_mut!(reply, timeout);
     async_io::block_on(async {
         futures::select_biased! {
             answer = reply => answer,
-            () = timeout => panic!("no answer in 10 s"),
+            () = timeout => panic!("no answer in 60 s"),
         }
     })
 }
