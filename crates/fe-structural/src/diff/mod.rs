@@ -43,7 +43,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_bytes: 256 * 1024,
-            max_vertices: 1_000_000,
+            max_vertices: 500_000,
             max_error_share: 0.2,
         }
     }

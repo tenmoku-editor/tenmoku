@@ -27,9 +27,14 @@ tree-sitter.workspace = true
 test-support = []
 
 [dev-dependencies]
+criterion.workspace = true
 # This crate's own integration tests use the hooks.
 fe-structural = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "diff"
+harness = false

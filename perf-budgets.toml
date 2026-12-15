@@ -174,3 +174,20 @@ row = "PERF.md § Code search: query, rare identifier (229 µs)"
 bench = "fe-nav/nav"
 fastest_ms = 2.6
 row = "PERF.md § Code search: query, 8 words (2.19 ms)"
+
+# Syntax diff (cargo bench -p fe-structural --bench diff).
+
+[bench."syntax diff/10k-rust 50 edits"]
+bench = "fe-structural/diff"
+fastest_ms = 64
+row = "PERF.md § Syntax diff: 10k-rust 50 edits (53.2 ms)"
+
+[bench."syntax diff/10k-rust wrap"]
+bench = "fe-structural/diff"
+fastest_ms = 56
+row = "PERF.md § Syntax diff: 10k-rust wrap (46.4 ms)"
+
+[bench."syntax diff/256k-js worst"]
+bench = "fe-structural/diff"
+fastest_ms = 199
+row = "PERF.md § Syntax diff: 256k-js worst (165.6 ms)"

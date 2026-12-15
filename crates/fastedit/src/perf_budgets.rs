@@ -111,6 +111,14 @@ pub(crate) const BENCH_CASES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "fe-structural/diff",
+        &[
+            "syntax diff/10k-rust 50 edits",
+            "syntax diff/10k-rust wrap",
+            "syntax diff/256k-js worst",
+        ],
+    ),
+    (
         "fe-nav/nav",
         &[
             "code search 10k files/build default threads",

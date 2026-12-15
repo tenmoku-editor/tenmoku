@@ -1244,6 +1244,37 @@ literal's. Other searches pick candidate lines over the whole buffer as
 before; a rerun at a load average of about 50 put both rare cases near
 450 ms, so treat the ratio as rough.
 
+## Syntax diff (sd-04) (`cargo bench -p fe-structural --bench diff`)
+
+The syntax diff runs off the main thread after every edit in a Syntax-mode
+diff view (design-structural-diff.md), so its cost decides how soon the view
+catches up and where it gives up for the line diff. Targets: `10k-rust 50
+edits` under 50 ms, and the worst case reaching its fallback under 250 ms.
+Measured 2026-12-15 (T2426) on the 14-core M3 Max at commit d3f3d75de plus
+the bench, with a load average of 15 to 27 from other lanes. The fastest
+sample (time over iterations) per case, the lowest of several runs:
+
+| Case | What it does | Fastest sample | Target |
+|---|---|---|---|
+| `syntax diff/10k-rust 50 edits` | generated 10,000-row Rust file, 50 scattered one-token edits | 53.2 ms | 50 ms |
+| `syntax diff/10k-rust reindent` | 20 blocks re-indented (the unchanged pre-pass matches them) | 48.5 ms | none |
+| `syntax diff/10k-rust wrap` | 20 blocks wrapped in `if` (graph search) | 46.4 ms | none |
+| `syntax diff/256k-js worst` | two unrelated 256 KiB JS files, time to `Fallback::GraphLimit` | 165.6 ms | 250 ms |
+| `syntax diff/parse 256k-rust` | `parse_str` alone, one side, for scale | 21.6 ms | none |
+
+**`10k-rust 50 edits` misses its 50 ms target under this load**: the first
+run, at a load average of about 7, had a mean of 49.9 ms (interval 49.7 to
+50.2 ms), but no run at the load above got a fastest sample under 53 ms.
+Two parses and lowerings of 10,000 rows are about half of it. A follow-up
+should look at lowering and the pre-pass hash; the budget below is set from
+the number here, not the target. Re-measure on a quiet Mac.
+
+**Limits defaults.** `max_bytes` stays 256 KiB: parse is 22 ms for a side,
+so the cap alone costs under 50 ms. `max_vertices` is 500,000, down from
+1,000,000: at 1,000,000 the worst case took a mean of 322 ms to reach
+`GraphLimit`, over the 250 ms target; at 500,000 it takes 166 ms. The wrap
+case, the heaviest search the bench makes, stays far under the cap.
+
 ## Navigation (`cargo bench -p fe-nav --bench nav`)
 
 The plan's target is go-to-def in under 100 ms before the language server is
