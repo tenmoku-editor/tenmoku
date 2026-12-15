@@ -71,7 +71,7 @@ fn open_picker(
     workbench: &Entity<Workbench>,
     cx: &mut VisualTestContext,
 ) -> Entity<Picker<ClipboardPicker>> {
-    keys("secondary-alt-v", cx);
+    keys("cmd-alt-v", cx);
     shown_picker(workbench, cx).expect("the picker shows")
 }
 
@@ -113,9 +113,9 @@ fn focused(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> bool {
 fn copies_cuts_and_yanks_are_listed_and_enter_pastes_at_the_carets(cx: &mut TestAppContext) {
     let (workbench, editor, cx, _dir) = opened("one\ntwo\nthree\n", cx);
     select(&editor, 0..3, cx);
-    keys("secondary-c", cx);
+    keys("cmd-c", cx);
     select(&editor, 4..7, cx);
-    keys("secondary-x", cx);
+    keys("cmd-x", cx);
     assert_eq!(text(&editor, cx), "one\n\nthree\n");
     cx.update(|_, cx| fe_gpui::set_vim_enabled(cx, true));
     select(&editor, 5..5, cx);
@@ -287,7 +287,7 @@ fn alt_p_pins_and_secondary_backspace_removes(cx: &mut TestAppContext) {
     assert_eq!(selected(&picker, cx), "a");
 
     // Secondary-Backspace removes the selected entry; the next is selected.
-    keys("secondary-backspace", cx);
+    keys("cmd-backspace", cx);
     assert_eq!(firsts(&picker, cx), ["e", "d"]);
     assert_eq!(texts(cx), ["e", "d"]);
     assert_eq!(selected(&picker, cx), "e");
