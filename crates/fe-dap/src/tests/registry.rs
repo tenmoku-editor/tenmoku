@@ -72,17 +72,19 @@ impl Fixture {
 
     /// A login shell whose `PATH` is `path`. It runs at once, so a shell
     /// starved past fe-lsp's 2 s limit on a loaded machine (which isn't
-    /// what is tested) is tried again.
+    /// what is tested) is tried again without a deadline of this
+    /// test's own, so load can't exhaust one (a shell that can never give its
+    /// `PATH` is stopped by the test runner's timeout).
     fn login_with(&self, path: &str) -> Arc<LoginPath> {
         let shell = self.dir.join("login-shell");
-        write_script(&shell, &format!("PATH='{path}' /bin/sh -c \"$3\""));
-        for _ in 0..5 {
+        // One shell, not a second one for the command: less to starve.
+        write_script(&shell, &format!("PATH='{path}'; export PATH; eval \"$3\""));
+        loop {
             let login = Arc::new(LoginPath::new(&shell));
             if login.path().is_some() {
                 return login;
             }
         }
-        panic!("the stand-in login shell never gave its PATH");
     }
 
     fn registry(&self) -> Registry {
