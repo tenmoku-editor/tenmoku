@@ -2245,7 +2245,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fastedit"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -2323,7 +2323,7 @@ dependencies = [
 
 [[package]]
 name = "fe-acp"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "agent-client-protocol",
  "async-io",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "fe-buffer"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "criterion",
  "fe-host",
@@ -2356,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "fe-chat"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-buffer",
  "futures",
@@ -2368,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "fe-chat-anthropic"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-chat",
  "fe-net",
@@ -2383,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "fe-chat-view"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-buffer",
  "fe-chat",
@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "fe-collab"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-buffer",
  "fe-host",
@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "fe-config"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "dunce",
  "ec4rs",
@@ -2439,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "fe-dap"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "async-io",
  "async-process",
@@ -2457,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "fe-db"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "async-channel",
  "futures",
@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "fe-display"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "criterion",
  "fe-buffer",
@@ -2483,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "fe-editor"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-buffer",
  "fe-display",
@@ -2507,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "fe-emmet"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-editor",
  "serde_json",
@@ -2515,7 +2515,7 @@ dependencies = [
 
 [[package]]
 name = "fe-fileview"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-text",
  "kiln-l10n",
@@ -2527,14 +2527,14 @@ dependencies = [
 
 [[package]]
 name = "fe-fonts"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "ttf-parser",
 ]
 
 [[package]]
 name = "fe-forge"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-net",
  "futures",
@@ -2549,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "fe-git"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "dunce",
  "gix",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "fe-gpui"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "accesskit_consumer",
  "criterion",
@@ -2600,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "fe-grammar-csv"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "cc",
  "tree-sitter",
@@ -2609,7 +2609,7 @@ dependencies = [
 
 [[package]]
 name = "fe-host"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "dunce",
  "kiln-core",
@@ -2619,7 +2619,7 @@ dependencies = [
 
 [[package]]
 name = "fe-keymap"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-config",
  "fe-vim",
@@ -2637,7 +2637,7 @@ dependencies = [
 
 [[package]]
 name = "fe-language-gallery"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-buffer",
  "fe-syntax",
@@ -2651,7 +2651,7 @@ dependencies = [
 
 [[package]]
 name = "fe-lsp"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "async-io",
  "async-lsp",
@@ -2676,7 +2676,7 @@ dependencies = [
 
 [[package]]
 name = "fe-markdown"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "dunce",
  "fe-buffer",
@@ -2688,7 +2688,7 @@ dependencies = [
 
 [[package]]
 name = "fe-markdown-view"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "dunce",
  "fe-config",
@@ -2711,7 +2711,7 @@ dependencies = [
 
 [[package]]
 name = "fe-nav"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "criterion",
  "dunce",
@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "fe-net"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "async-io",
  "async-net",
@@ -2749,7 +2749,7 @@ dependencies = [
 
 [[package]]
 name = "fe-plugin"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "async-io",
  "fe-buffer",
@@ -2767,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "fe-project"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "criterion",
  "dunce",
@@ -2793,7 +2793,7 @@ dependencies = [
 
 [[package]]
 name = "fe-registry"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "fe-remote-client"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "async-io",
  "base64 0.22.1",
@@ -2838,7 +2838,7 @@ dependencies = [
 
 [[package]]
 name = "fe-remote-proto"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-remote-proto",
  "futures",
@@ -2853,7 +2853,7 @@ dependencies = [
 
 [[package]]
 name = "fe-runlog"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "kiln-core",
  "serde_json",
@@ -2861,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "fe-structural"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-project",
  "fe-structural",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "fe-syntax"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "criterion",
  "fe-buffer",
@@ -2930,7 +2930,7 @@ dependencies = [
 
 [[package]]
 name = "fe-terminal"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
@@ -2945,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "fe-terminal-view"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "async-channel",
  "fe-terminal",
@@ -2956,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "fe-test-support"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "gpui-pre",
  "tempfile",
@@ -2964,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "fe-text"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "chardetng",
  "criterion",
@@ -2977,7 +2977,7 @@ dependencies = [
 
 [[package]]
 name = "fe-vim"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fe-buffer",
  "fe-editor",
@@ -2998,7 +2998,7 @@ dependencies = [
 
 [[package]]
 name = "fe-workbench"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "agent-client-protocol",
  "async-channel",
@@ -5795,7 +5795,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kiln"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
@@ -5818,7 +5818,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-command"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fluent-syntax",
  "kiln-command",
@@ -5833,7 +5833,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-core"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "apple-native-keyring-store",
  "keyring-core",
@@ -5860,7 +5860,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-l10n"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "fluent-bundle",
  "fluent-langneg",
@@ -5880,7 +5880,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-macros"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -5890,7 +5890,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-platform"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "block2 0.6.2",
  "gpui-pre",
@@ -5910,7 +5910,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-plugin"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "kiln-command",
  "kiln-core",
@@ -5930,7 +5930,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-shell"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
@@ -5946,7 +5946,7 @@ dependencies = [
 
 [[package]]
 name = "kiln-ui"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "accesskit_consumer",
  "gpui-pre",
@@ -9216,7 +9216,7 @@ dependencies = [
 
 [[package]]
 name = "tenmoku-plugin"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "dunce",
  "fe-buffer",
@@ -9230,7 +9230,7 @@ dependencies = [
 
 [[package]]
 name = "tenmoku-server"
-version = "0.4.0-preview.6"
+version = "0.4.0-preview.7"
 dependencies = [
  "alacritty_terminal",
  "fe-collab",
