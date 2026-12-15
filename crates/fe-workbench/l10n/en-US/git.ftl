@@ -238,6 +238,9 @@ workbench-git-diff-write-side = Not supported yet: writing a diff side to anothe
 workbench-git-diff-too-large = Too large to compare: { $name }
 workbench-git-diff-cant-open = Can't open { $path }: { $error }
 workbench-git-diff-no-such-file = Can't open { $path }: No such file
+# A file to compare that's a FIFO, a device or a socket, refused unread.
+# $path is its path.
+workbench-git-diff-not-a-file = Can't open { $path }: It isn't a regular file
 workbench-git-diff-saved-title = { $name } ({ $label } ↔ { $working })
 workbench-git-diff-no-longer-open = { $name } is no longer open
 

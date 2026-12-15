@@ -126,6 +126,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
+        // A remote window's tree offers no compare: it reads this machine's
+        // files. Deferred: the workbench may be under construction.
+        let tree = panel.downgrade();
+        cx.defer_in(window, move |workbench, _, cx| {
+            let offered = !workbench.is_remote(cx);
+            (tree.update(cx, |tree, _| tree.offer_compare(offered))).ok();
+        });
         cx.subscribe_in(
             panel,
             window,
@@ -163,6 +170,9 @@ impl Workbench {
                 }
                 PanelEvent::OpenTerminalIn(dir) => workbench.open_terminal_in(dir, window, cx),
                 PanelEvent::FindInFolder(dir) => workbench.find_in_folder(dir, window, cx),
+                PanelEvent::Compare { left, right } => {
+                    (workbench.open_compare(left.clone(), right.clone(), window, cx)).detach()
+                }
                 PanelEvent::Deleted(paths) => {
                     workbench.lsp_files_deleted(paths);
                     crate::pane::editorconfigs_changed(&tree_changes(paths), cx);

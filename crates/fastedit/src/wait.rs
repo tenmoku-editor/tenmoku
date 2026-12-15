@@ -13,6 +13,9 @@
 //! leaves one before it reaches the other. A quit answers every wait. A client
 //! that disconnects is forgotten; its tabs stay.
 //!
+//! `tenmoku --diff a b --wait` waits on the diff tab instead: its wait ends when
+//! no window has a tab comparing the two ([`Workbench::has_compare`]).
+//!
 //! A file that fails to open has no tab, and so holds no wait: the app has shown
 //! the error, and the client isn't left blocked on a tab that will never close.
 //! A `--wait` launch with no server to be a client of, because it serves or runs
@@ -27,24 +30,40 @@ use gpui::{App, Global, Task, WindowHandle};
 
 use crate::ipc::{self, Handoff, Request, Waiter};
 
-/// A file a request waits on: by the path it was asked for, and by any other
-/// path to the same file.
-struct Entry {
-    path: PathBuf,
-    identity: Option<PathBuf>,
+/// What a request waits on: a file, by the path it was asked for and by any
+/// other path to the same file; or the compare of two files.
+enum Entry {
+    File {
+        path: PathBuf,
+        identity: Option<PathBuf>,
+    },
+    /// `--diff`'s files, the left first.
+    Compare([PathBuf; 2]),
 }
 
 impl Entry {
     fn new(path: PathBuf) -> Self {
         let identity = file_identity(&path);
-        Self { path, identity }
+        Self::File { path, identity }
     }
 
-    fn has_tab(&self, tabs: &[PathBuf]) -> bool {
-        // The paths alone first: this runs whenever a pane changes.
-        tabs.contains(&self.path)
-            || (self.identity.is_some()
-                && (tabs.iter()).any(|tab| file_identity(tab) == self.identity))
+    /// Whether it has a tab: among `tabs`, the files of every tab, or for a
+    /// compare in any window.
+    fn has_tab(&self, tabs: &[PathBuf], cx: &App) -> bool {
+        match self {
+            // The paths alone first: this runs whenever a pane changes.
+            Entry::File { path, identity } => {
+                tabs.contains(path)
+                    || (identity.is_some()
+                        && (tabs.iter()).any(|tab| file_identity(tab) == *identity))
+            }
+            Entry::Compare([left, right]) => (cx.windows().into_iter())
+                .filter_map(|window| window.downcast::<Workbench>())
+                .any(|window| {
+                    (window.read_with(cx, |workbench, cx| workbench.has_compare(left, right, cx)))
+                        .unwrap_or(false)
+                }),
+        }
     }
 }
 
@@ -126,8 +145,11 @@ pub(crate) fn serve(
 ) {
     let request = handoff.request.clone();
     let files = files_of(&request);
+    let diff = request.diff.clone();
     let landed = ipc::route(request, cx, new_window);
-    if handoff.request.wait && !files.is_empty() {
+    if let Some(diff) = diff.filter(|_| handoff.request.wait) {
+        add_compare(handoff.hold(), diff, landed, cx);
+    } else if handoff.request.wait && !files.is_empty() {
         add(handoff.hold(), files, landed, cx);
     } else {
         handoff.answer();
@@ -149,7 +171,18 @@ fn files_of(request: &Request) -> Vec<PathBuf> {
 /// Has `waiter` told once `files` have no tab left, which are looked at once
 /// `landed` has finished opening them. With no files, that's now.
 pub(crate) fn add(waiter: Waiter, files: Vec<PathBuf>, landed: Task<()>, cx: &mut App) {
-    track(Waiting::Client(waiter), files, landed, cx);
+    track(Waiting::Client(waiter), entries(files), landed, cx);
+}
+
+/// [`add`], for the compare of `diff`'s two files: told once no window has a
+/// tab comparing them.
+pub(crate) fn add_compare(waiter: Waiter, diff: [PathBuf; 2], landed: Task<()>, cx: &mut App) {
+    track(
+        Waiting::Client(waiter),
+        vec![Entry::Compare(diff)],
+        landed,
+        cx,
+    );
 }
 
 /// [`add`], for this process's own launch: `quit` runs in place of telling a
@@ -160,11 +193,26 @@ pub(crate) fn add_own(
     landed: Task<()>,
     cx: &mut App,
 ) {
-    track(Waiting::Itself(Box::new(quit)), files, landed, cx);
+    track(Waiting::Itself(Box::new(quit)), entries(files), landed, cx);
 }
 
-fn track(waiting: Waiting, files: Vec<PathBuf>, landed: Task<()>, cx: &mut App) {
-    if files.is_empty() {
+/// [`add_compare`], for this process's own launch.
+pub(crate) fn add_own_compare(
+    quit: impl FnOnce(&mut App) + 'static,
+    diff: [PathBuf; 2],
+    landed: Task<()>,
+    cx: &mut App,
+) {
+    let entries = vec![Entry::Compare(diff)];
+    track(Waiting::Itself(Box::new(quit)), entries, landed, cx);
+}
+
+fn entries(files: Vec<PathBuf>) -> Vec<Entry> {
+    files.into_iter().map(Entry::new).collect()
+}
+
+fn track(waiting: Waiting, entries: Vec<Entry>, landed: Task<()>, cx: &mut App) {
+    if entries.is_empty() {
         waiting.over(cx);
         landed.detach();
         return;
@@ -178,7 +226,7 @@ fn track(waiting: Waiting, files: Vec<PathBuf>, landed: Task<()>, cx: &mut App) 
     }
     set.waits.push(Wait {
         id,
-        entries: files.into_iter().map(Entry::new).collect(),
+        entries,
         landed: false,
         waiting,
     });
@@ -214,9 +262,10 @@ fn look_soon(cx: &mut App) {
 fn look(cx: &mut App) {
     let tabs = open_tabs(cx);
     let waits = std::mem::take(&mut cx.global_mut::<WaitSet>().waits);
-    let (over, waits): (Vec<_>, Vec<_>) = waits
-        .into_iter()
-        .partition(|wait| wait.landed && !wait.entries.iter().any(|entry| entry.has_tab(&tabs)));
+    let app: &App = cx;
+    let (over, waits): (Vec<_>, Vec<_>) = waits.into_iter().partition(|wait| {
+        wait.landed && !(wait.entries.iter()).any(|entry| entry.has_tab(&tabs, app))
+    });
     cx.global_mut::<WaitSet>().waits = waits;
     for wait in over {
         wait.waiting.over(cx);

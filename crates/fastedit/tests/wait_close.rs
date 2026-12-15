@@ -93,6 +93,7 @@ fn serving(
         new_window: false,
         wait: false,
         cwd: root.to_owned(),
+        diff: None,
     };
     let Start::Serve(server) = ipc::start(&empty, &how(temp_dir), no_detach) else {
         panic!("this launch is the server");
@@ -110,6 +111,7 @@ fn wait_request(path: &Path) -> Request {
         new_window: false,
         wait: true,
         cwd: path.parent().unwrap().to_owned(),
+        diff: None,
     }
 }
 

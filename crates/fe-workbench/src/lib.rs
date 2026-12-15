@@ -217,7 +217,9 @@ use fe_command::{
     Value,
 };
 use fe_keymap::{CatalogError, CommandCatalog};
-use gpui::App;
+use futures::future::{FutureExt as _, Shared};
+use gpui::{App, Context, Entity, EntityId, Task, WeakEntity, Window};
+use std::path::{Path, PathBuf};
 
 pub use crash_notice::{CrashNotice, MAX_URL, OFFERED_FOR, offer_crash_report};
 pub use debug_consent::{
@@ -293,7 +295,133 @@ pub use workbench::{
 
 use chat_panel::ChatPanel;
 use hierarchy_panel::HierarchyPanel;
-use workbench::git_commands::{git_history::HistoryPanel, git_log::GitLogPanel};
+use workbench::git_commands::{GitCommand, GitOp, git_history::HistoryPanel, git_log::GitLogPanel};
+
+/// The compares [`Workbench::open_compare`] opened, by their files: what
+/// finds one again, whatever the window's root is now.
+#[derive(Default)]
+struct Compares {
+    /// Each compare tab, and its files, the left first.
+    open: Vec<(WeakEntity<fe_gpui::DiffView>, [PathBuf; 2])>,
+    /// Each compare asked for and not yet open or failed: the workbench it
+    /// opens in, its files, and what finishes once it has landed, with its
+    /// view.
+    pending: Vec<(EntityId, [PathBuf; 2], Opening)>,
+}
+
+/// A compare opening: done once it has landed, with its view if it opened.
+type Opening = Shared<Task<Option<Entity<fe_gpui::DiffView>>>>;
+
+impl gpui::Global for Compares {}
+
+/// Comparing two files, from the project tree's menu (Compare with Selected,
+/// Compare Selected) and `tenmoku --diff`.
+impl Workbench {
+    /// Opens `left`, read-only, against `right`, as `diff.compare_file`
+    /// opens a file against the active one: `right` as its open buffer, else
+    /// read from disk, editable, the tab titled as that command's is. A tab
+    /// this opened comparing them is shown instead, and a compare of them
+    /// still opening is waited for and shown if nothing was asked for,
+    /// navigated to or opened meanwhile. Done once the tab is open,
+    /// or the compare has failed, which a toast says. A remote window
+    /// refuses, saying so: the compare reads this machine's files.
+    pub fn open_compare(
+        &mut self,
+        left: PathBuf,
+        right: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        if self.is_remote(cx) {
+            let notice = kiln_l10n::tr!("workbench-project-compare-remote");
+            workbench::toast::show(cx, workbench::toast::Toast::info(notice));
+            return Task::ready(());
+        }
+        if self.show_compare(&left, &right, window, cx) {
+            return Task::ready(());
+        }
+        let me = cx.entity_id();
+        let pair = [left, right];
+        let compares = cx.default_global::<Compares>();
+        let pending = (compares.pending.iter())
+            .find(|(id, files, _)| *id == me && *files == pair)
+            .map(|(_, _, landed)| landed.clone());
+        if let Some(pending) = pending {
+            return self.show_landed(pending, window, cx);
+        }
+        let op = GitOp {
+            command: GitCommand::CompareFile,
+            args: String::new(),
+            range: None,
+            editor: None,
+            typed: false,
+        };
+        let [left, right] = pair.clone();
+        let opening = self.compare_with(left, right, op, window, cx);
+        let files = pair.clone();
+        let landed = cx
+            .spawn(async move |_, cx| {
+                let diff = opening.await;
+                cx.update(|cx| {
+                    let compares = cx.default_global::<Compares>();
+                    (compares.pending).retain(|(id, pair, _)| !(*id == me && *pair == files));
+                    if let Some(diff) = &diff {
+                        compares.open.retain(|(view, _)| view.upgrade().is_some());
+                        compares.open.push((diff.downgrade(), files));
+                    }
+                });
+                diff
+            })
+            .shared();
+        (cx.default_global::<Compares>().pending).push((me, pair, landed.clone()));
+        // It lands whether or not the caller waits.
+        let driven = landed.clone();
+        cx.spawn(async move |_, _| driven.await).detach();
+        cx.spawn(async move |_, _| {
+            landed.await;
+        })
+    }
+
+    /// Whether a tab in this window compares `left` with `right`
+    /// ([`Workbench::open_compare`]).
+    pub fn has_compare(&self, left: &Path, right: &Path, cx: &App) -> bool {
+        self.compare_tab(left, right, cx).is_some()
+    }
+
+    /// Shows the tab comparing `left` with `right`, if there's one: whether
+    /// there was.
+    fn show_compare(
+        &mut self,
+        left: &Path,
+        right: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((pane, ix)) = self.compare_tab(left, right, cx) else {
+            return false;
+        };
+        self.activate(pane.clone(), window, cx);
+        pane.update(cx, |pane, cx| pane.activate(ix, window, cx));
+        true
+    }
+
+    /// The pane and index of the tab [`Workbench::open_compare`] opened
+    /// comparing `left` with `right`.
+    fn compare_tab(&self, left: &Path, right: &Path, cx: &App) -> Option<(Entity<Pane>, usize)> {
+        let compares = cx.try_global::<Compares>()?;
+        let ours = |diff: &Entity<fe_gpui::DiffView>| {
+            (compares.open.iter()).any(|(view, [l, r])| {
+                view.entity_id() == diff.entity_id() && l == left && r == right
+            })
+        };
+        self.panes(cx).into_iter().find_map(|pane| {
+            let ix = (pane.read(cx).tabs().iter()).position(|tab| {
+                (tab.item().downcast_ref::<fe_gpui::DiffView>()).is_some_and(ours)
+            })?;
+            Some((pane, ix))
+        })
+    }
+}
 
 /// The key context the workbench's root element sets.
 pub const KEY_CONTEXT: &str = "workbench";

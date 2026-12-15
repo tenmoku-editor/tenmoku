@@ -10,12 +10,16 @@
 //! Copy Relative Path, Reveal in Finder (the File Manager elsewhere), Open in
 //! Terminal, Find in Folder | Collapse All Folders. A file's menu is the same
 //! without New File and New Folder, and starts with Open and Open to the
-//! Side; its Paste goes beside it, as the key's
-//! does. A right click on the empty space below the rows selects nothing
-//! and offers New File, New Folder | Paste | Refresh, each acting on the
-//! root. Items that would do nothing now are left out, not disabled: Paste
-//! with nothing cut or copied, or with a cut entry that would land where it
-//! is. An open menu follows: Paste goes once what it would paste is gone, and
+//! Side | Select for Compare, Compare with Selected, Compare Selected; its
+//! Paste goes beside it, as the key's does. A right click on the empty space
+//! below the rows selects nothing and offers New File, New Folder | Paste |
+//! Refresh, each acting on the root. Items that would do nothing now are
+//! left out, not disabled: Paste with nothing cut or copied, or with a cut
+//! entry that would land where it is; Select for Compare on the file it
+//! remembers; Compare with Selected with no file remembered, the one
+//! remembered gone from the tree, or on that file itself; Compare Selected
+//! unless exactly two files are selected. An open menu follows: Paste goes
+//! once what it would paste is gone, and
 //! comes once a cut's paste no longer waits. The highlight stays on its item,
 //! or goes with it.
 //!
@@ -62,13 +66,24 @@ pub(crate) enum MenuItem {
     FindInFolder,
     CollapseAll,
     Refresh,
+    SelectForCompare,
+    CompareWithSelected,
+    CompareSelected,
 }
 
 use MenuItem::*;
 
 /// A file row's menu starts with these, ahead of [`FOLDER_ITEMS`]' rows
 /// from its Rename on; `None` is a separator.
-const FILE_HEAD: &[Option<MenuItem>] = &[Some(Open), Some(OpenToSide), None];
+const FILE_HEAD: &[Option<MenuItem>] = &[
+    Some(Open),
+    Some(OpenToSide),
+    None,
+    Some(SelectForCompare),
+    Some(CompareWithSelected),
+    Some(CompareSelected),
+    None,
+];
 
 /// A folder row's menu; `None` is a separator.
 const FOLDER_ITEMS: &[Option<MenuItem>] = &[
@@ -123,6 +138,9 @@ impl MenuItem {
             FindInFolder => PanelOp::FindInFolder,
             CollapseAll => PanelOp::CollapseAll,
             Refresh => PanelOp::Refresh,
+            SelectForCompare => PanelOp::SelectForCompare,
+            CompareWithSelected => PanelOp::CompareWithSelected,
+            CompareSelected => PanelOp::CompareSelected,
         }
     }
 
@@ -146,6 +164,9 @@ impl MenuItem {
             FindInFolder => "project_panel.find_in_folder",
             CollapseAll => "project_panel.collapse_all",
             Refresh => "project_panel.refresh",
+            SelectForCompare => "project_panel.select_for_compare",
+            CompareWithSelected => "project_panel.compare_with_selected",
+            CompareSelected => "project_panel.compare_selected",
         }
     }
 
@@ -222,9 +243,25 @@ fn kept(items: &[Option<MenuItem>], keep: impl Fn(MenuItem) -> bool) -> Vec<Opti
     entries
 }
 
-/// `items` as a menu offers them: all, but Paste only if `can_paste`.
-fn offered(items: &[Option<MenuItem>], can_paste: bool) -> Vec<Option<MenuItem>> {
-    kept(items, |item| item != Paste || can_paste)
+/// Which of the items that may do nothing would do something now, on the
+/// menu's row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Offers {
+    paste: bool,
+    select_for_compare: bool,
+    compare_with_selected: bool,
+    compare_selected: bool,
+}
+
+/// `items` as a menu offers them: all, but those `offers` leaves out.
+fn offered(items: &[Option<MenuItem>], offers: Offers) -> Vec<Option<MenuItem>> {
+    kept(items, |item| match item {
+        Paste => offers.paste,
+        SelectForCompare => offers.select_for_compare,
+        CompareWithSelected => offers.compare_with_selected,
+        CompareSelected => offers.compare_selected,
+        _ => true,
+    })
 }
 
 impl ProjectPanel {
@@ -257,7 +294,7 @@ impl ProjectPanel {
         if let Some(ix) = self.selected_index() {
             self.selected_hint = ix;
         }
-        let entries = offered(&items, self.can_paste(id));
+        let entries = offered(&items, self.offers(id));
         self.new_menu = None;
         window.focus(&self.focus, cx);
         let focus_out = cx.on_focus_out(&self.focus, window, |panel, _, _, cx| {
@@ -273,6 +310,17 @@ impl ProjectPanel {
             _focus_out: focus_out,
         });
         cx.notify();
+    }
+
+    /// What the menu on row `id` (`None` for the empty space) offers of the
+    /// items that may do nothing.
+    fn offers(&self, id: Option<NodeId>) -> Offers {
+        Offers {
+            paste: self.can_paste(id),
+            select_for_compare: self.can_select_for_compare(id),
+            compare_with_selected: self.can_compare_with_selected(id),
+            compare_selected: self.can_compare_selected(),
+        }
     }
 
     /// Closes the open menu, if there's one, this one or the New menu
@@ -292,11 +340,11 @@ impl ProjectPanel {
         let Some(target) = self.menu.as_ref().map(|menu| menu.target) else {
             return;
         };
-        let can_paste = self.can_paste(target);
+        let offers = self.offers(target);
         let Some(menu) = &mut self.menu else {
             return;
         };
-        let entries = offered(&menu.items, can_paste);
+        let entries = offered(&menu.items, offers);
         if entries == menu.entries {
             return;
         }

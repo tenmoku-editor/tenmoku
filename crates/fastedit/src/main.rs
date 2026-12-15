@@ -1171,6 +1171,9 @@ fn main() {
         .and_then(|handoffs| ipc::launch_first_request(handoffs, &mut cli));
     // Each opens in a window on its host ([`fe_workbench::open_remote`]).
     let remote_targets = cli.remote_locations();
+    // `--diff`'s files: the compare opens in the first window, on the right
+    // one's folder, which a launch on that file would open.
+    let diff = cli.diff.clone();
     let plan = cli.plan();
 
     let application = kiln::application();
@@ -1246,7 +1249,8 @@ fn main() {
         // and extensions load as a folder launch's do.
         let mut windows = match &remote_launch {
             Some(remote) => launch_windows_at(remote),
-            None => launch_windows(launch.root.as_deref(), reading.is_none()),
+            // A compare restores nothing, as a launch on its file wouldn't.
+            None => launch_windows(launch.root.as_deref(), reading.is_none() && diff.is_none()),
         };
         let (root, layout, entry) = windows.remove(0);
         // A remote first window's root is its host path, and its settings
@@ -1488,12 +1492,21 @@ fn main() {
             install_a11y_dump(path, A11ySource::window(), cx);
         }
         let opened = open_files(window, files_left(files, launch_failed), cx);
+        let compare = (diff.clone()).and_then(|[left, right]| {
+            (window.update(cx, |workbench, window, cx| {
+                workbench.open_compare(left, right, window, cx)
+            }))
+            .ok()
+        });
         let (settle, settled) = async_channel::bounded::<()>(1);
         let landed = cx.spawn(async move |_| {
             if let Some(read) = launch_read {
                 read.await;
             }
             opened.await;
+            if let Some(compare) = compare {
+                compare.await;
+            }
             settle.try_send(()).ok();
         });
         // Once, for this first window, over the files the launch opens in
@@ -1511,10 +1524,12 @@ fn main() {
             fe_workbench::offer_crash_report(window, notice, cx);
         }
         let landed = ipc::while_open(window, landed, cx);
-        match waiter {
-            Some(waiter) => wait::add(waiter, waited_on, landed, cx),
-            None if waits_by_itself => wait::add_own(quit, waited_on, landed, cx),
-            None => landed.detach(),
+        match (waiter, diff) {
+            (Some(waiter), Some(diff)) => wait::add_compare(waiter, diff, landed, cx),
+            (Some(waiter), None) => wait::add(waiter, waited_on, landed, cx),
+            (None, Some(diff)) if waits_by_itself => wait::add_own_compare(quit, diff, landed, cx),
+            (None, None) if waits_by_itself => wait::add_own(quit, waited_on, landed, cx),
+            (None, _) => landed.detach(),
         }
         // The other windows restored, each on its root.
         for (root, layout, entry) in windows {

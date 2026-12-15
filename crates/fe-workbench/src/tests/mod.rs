@@ -140,6 +140,7 @@ mod closing_brace_hints;
 mod code_search;
 mod coloured_icon_surfaces;
 mod commit_diff_b3;
+mod compare_files;
 mod completion_as_you_type;
 mod completion_words;
 mod csv_records;
@@ -728,12 +729,57 @@ fn rows(panel: &Entity<ProjectPanel>, cx: &mut VisualTestContext) -> Vec<(usize,
 
 /// Clicks the row named `name` where the last frame laid it out.
 fn click_row(panel: &Entity<ProjectPanel>, name: &str, cx: &mut VisualTestContext) {
+    click_row_with(panel, name, Modifiers::none(), cx);
+}
+
+/// [`click_row`], holding `modifiers`.
+fn click_row_with(
+    panel: &Entity<ProjectPanel>,
+    name: &str,
+    modifiers: Modifiers,
+    cx: &mut VisualTestContext,
+) {
+    let center = row_center(panel, name, cx);
+    cx.simulate_click(center, modifiers);
+}
+
+/// The centre of the row named `name`, where the last frame laid it out.
+pub(crate) fn row_center(
+    panel: &Entity<ProjectPanel>,
+    name: &str,
+    cx: &mut VisualTestContext,
+) -> gpui::Point<gpui::Pixels> {
     let ix = rows(panel, cx)
         .iter()
         .position(|(_, row)| row == name)
         .unwrap_or_else(|| panic!("no row {name}"));
-    let bounds = panel.read_with(cx, |panel, _| panel.row_bounds(ix).expect("drawn"));
+    panel.read_with(cx, |panel, _| panel.row_bounds(ix).expect("drawn").center())
+}
+
+/// A right click at `at`, then a run of the executor.
+pub(crate) fn right_click_at(at: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// A right click on the row named `name`, which opens its menu, then a run
+/// of the executor.
+pub(crate) fn right_click_row(
+    panel: &Entity<ProjectPanel>,
+    name: &str,
+    cx: &mut VisualTestContext,
+) {
+    right_click_at(row_center(panel, name, cx), cx);
+}
+
+/// Clicks the open menu's item titled `title`, as drawn, then runs the
+/// executor.
+pub(crate) fn choose_menu_item(title: &str, cx: &mut VisualTestContext) {
+    let selector: &'static str = Box::leak(format!("menu-item:{title}").into_boxed_str());
+    let bounds = (cx.debug_bounds(selector)).unwrap_or_else(|| panic!("{title} is drawn"));
     cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
 }
 
 /// A remote terminal's open request whose command has gone before it's

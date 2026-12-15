@@ -79,6 +79,7 @@ fn serving(
         new_window: false,
         wait: false,
         cwd: root.to_owned(),
+        diff: None,
     };
     let Start::Serve(server) = ipc::start(&empty, &how(temp_dir), no_detach) else {
         panic!("this launch is the server");
@@ -257,6 +258,7 @@ fn new_window_opens_a_second_window_on_the_target_folder(cx: &mut TestAppContext
             new_window: true,
             wait: false,
             cwd: root.clone(),
+            diff: None,
         };
         let how = how(base.path());
         thread::spawn(move || {
@@ -318,6 +320,7 @@ fn tenmoku_no_ipc_env_skips_both_sides() {
         new_window: false,
         wait: true,
         cwd: dir.path().to_owned(),
+        diff: None,
     };
     let detach = || panic!("no detaching");
     assert!(matches!(ipc::start(&request, &how, detach), Start::Alone));

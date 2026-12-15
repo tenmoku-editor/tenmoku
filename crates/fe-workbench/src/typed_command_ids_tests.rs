@@ -1227,6 +1227,30 @@ fn the_editor_registry_lists_the_line_sort_commands() {
     }
 }
 
+/// The project panel's own registry (not a typed command's) lists the
+/// compare commands of its menu with these IDs and titles, in its context.
+#[test]
+fn the_project_panel_registry_lists_the_compare_commands() {
+    let registry = crate::project_panel::registry();
+    for (id, title) in [
+        ("project_panel.select_for_compare", "Select for Compare"),
+        (
+            "project_panel.compare_with_selected",
+            "Compare with Selected",
+        ),
+        ("project_panel.compare_selected", "Compare Selected"),
+    ] {
+        let meta = registry.commands().find(|meta| meta.id.as_str() == id);
+        let meta = meta.unwrap_or_else(|| panic!("{id} is registered"));
+        assert_eq!(meta.title, title, "{id}");
+        assert_eq!(
+            meta.context,
+            Some(ContextPredicate::identifier("project_panel")),
+            "{id}"
+        );
+    }
+}
+
 /// The editor's own registry lists the case transform commands with these IDs
 /// and titles.
 #[test]

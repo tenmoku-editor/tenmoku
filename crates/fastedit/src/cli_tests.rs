@@ -2,7 +2,7 @@ use std::{ffi::OsString, fs, path::Path};
 
 use super::{Cli, CliError, Plan, Target, parse_in};
 
-fn parse(args: &[&str], cwd: &Path) -> Result<Cli, CliError> {
+pub(super) fn parse(args: &[&str], cwd: &Path) -> Result<Cli, CliError> {
     let args = args.iter().map(OsString::from).collect();
     parse_in(args, cwd)
 }

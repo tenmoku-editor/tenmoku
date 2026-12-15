@@ -679,6 +679,8 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `project_panel.clear_filter` | Clear Filter | <kbd>⇧F</kbd> | <kbd>Shift+F</kbd> |
 | `project_panel.collapse_all` | Collapse All Folders | <kbd>⇧W</kbd> | <kbd>Shift+W</kbd> |
 | `project_panel.collapse_or_parent` | Collapse or Select Parent | <kbd>←</kbd>, <kbd>H</kbd> | <kbd>Left</kbd>, <kbd>H</kbd> |
+| `project_panel.compare_selected` | Compare Selected | — | — |
+| `project_panel.compare_with_selected` | Compare with Selected | — | — |
 | `project_panel.copy` | Copy | <kbd>⌘C</kbd>, <kbd>C</kbd> | <kbd>Ctrl+C</kbd>, <kbd>C</kbd> |
 | `project_panel.copy_path` | Copy Path | <kbd>G Y</kbd> | <kbd>G Y</kbd> |
 | `project_panel.copy_relative_path` | Copy Relative Path | <kbd>⇧Y</kbd> | <kbd>Shift+Y</kbd> |
@@ -702,6 +704,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `project_panel.reveal_active` | Reveal Active File in Project | — | — |
 | `project_panel.reveal_in_os` | Reveal in File Manager | — | — |
 | `project_panel.select_first` | Select First | <kbd>G G</kbd> | <kbd>G G</kbd> |
+| `project_panel.select_for_compare` | Select for Compare | — | — |
 | `project_panel.select_last` | Select Last | <kbd>⇧G</kbd> | <kbd>Shift+G</kbd> |
 | `project_panel.select_next` | Select Next | <kbd>↓</kbd>, <kbd>J</kbd> | <kbd>Down</kbd>, <kbd>J</kbd> |
 | `project_panel.select_prev` | Select Previous | <kbd>↑</kbd>, <kbd>K</kbd> | <kbd>Up</kbd>, <kbd>K</kbd> |

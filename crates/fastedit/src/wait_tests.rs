@@ -239,6 +239,7 @@ fn folders_and_no_targets_reply_at_once(cx: &mut TestAppContext) {
         new_window: false,
         wait: true,
         cwd: root.clone(),
+        diff: None,
     };
     let folder = crate::cli::Target {
         path: root.clone(),

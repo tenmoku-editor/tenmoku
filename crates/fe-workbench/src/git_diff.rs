@@ -77,7 +77,7 @@ use fe_gpui::{
 use fe_vim::HostCommand;
 use gpui::SharedString;
 use gpui::{
-    App, AppContext as _, Context, Entity, EntityId, Focusable as _, Global, Subscription,
+    App, AppContext as _, Context, Entity, EntityId, Focusable as _, Global, Subscription, Task,
     WeakEntity, Window,
 };
 use kiln_l10n::{Text, text, tr, verbatim};
@@ -291,6 +291,12 @@ fn too_large(path: &Path) -> String {
 /// answer if it can't be read or is too large to edit. Runs on the
 /// background executor.
 fn read_file(path: &Path) -> Result<Option<Buffer>, String> {
+    // A FIFO's read could block for ever, a device's never end: refused
+    // unread. A link to a file is the file.
+    if std::fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        let path = path.display().to_string();
+        return Err(tr!("workbench-git-diff-not-a-file", path = path).into());
+    }
     if loader::is_large(path) {
         return Err(too_large(path));
     }
@@ -1446,7 +1452,7 @@ impl Workbench {
         if !op.args.is_empty() {
             let folder = (self.root.clone()).or_else(|| path.parent().map(Path::to_owned));
             return match vim_host::resolve(&op.args, folder.as_deref()) {
-                Ok(other) => self.compare_with(other, path, op, window, cx),
+                Ok(other) => self.compare_with(other, path, op, window, cx).detach(),
                 Err(answer) => self.fail_git_op(&op, answer, cx),
             };
         }
@@ -1455,6 +1461,7 @@ impl Workbench {
             (workbench.update(cx, |workbench, cx| {
                 workbench.compare_with(other, path, op, window, cx)
             }))
+            .map(Task::detach)
             .ok();
         });
         let (root, pane) = (self.root.clone(), self.active.downgrade());
@@ -1479,15 +1486,16 @@ impl Workbench {
     /// Opens `other`, read-only, against the file at `path`: its open
     /// buffer as the read lands, else the file read from disk, which is
     /// read whether or not a buffer's open as it's asked for, as that may
-    /// close or move to another file meanwhile.
-    fn compare_with(
+    /// close or move to another file meanwhile. Done once it's open, with
+    /// its view, or has failed.
+    pub(crate) fn compare_with(
         &mut self,
         other: PathBuf,
         path: PathBuf,
         op: GitOp,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<Option<Entity<DiffView>>> {
         let landing = self.landing(&self.active.clone(), true, cx);
         let at = other.clone();
         let source = path.clone();
@@ -1513,17 +1521,27 @@ impl Workbench {
                     };
                     let (buffer, disk) = match read {
                         Ok((Some(buffer), disk)) => (buffer, disk),
-                        Ok((None, _)) => return workbench.fail_git_op(&op, missing(&other), cx),
-                        Err(answer) => return workbench.fail_git_op(&op, answer, cx),
+                        Ok((None, _)) => {
+                            workbench.fail_git_op(&op, missing(&other), cx);
+                            return None;
+                        }
+                        Err(answer) => {
+                            workbench.fail_git_op(&op, answer, cx);
+                            return None;
+                        }
                     };
                     // Not a split of a diff's side, whose comparison it'd share.
                     let model = match (workbench.file_model(&path, cx), disk) {
                         (Some(model), _) => model,
                         (None, Ok(Some(disk))) => EditorModel::new(disk, Some(path.clone())),
                         (None, Ok(None)) => {
-                            return workbench.fail_git_op(&op, missing(&path), cx);
+                            workbench.fail_git_op(&op, missing(&path), cx);
+                            return None;
                         }
-                        (None, Err(answer)) => return workbench.fail_git_op(&op, answer, cx),
+                        (None, Err(answer)) => {
+                            workbench.fail_git_op(&op, answer, cx);
+                            return None;
+                        }
                     };
                     let right = Ok((workbench.relative(&path).into(), model));
                     let left = EditorModel::new(buffer, None);
@@ -1538,10 +1556,35 @@ impl Workbench {
                     if workbench.may_show(&landing, cx) {
                         workbench.show_diff(&diff, window, cx);
                     }
+                    Some(diff)
                 })
-                .ok();
+                .ok()
+                .flatten()
         })
-        .detach();
+    }
+
+    /// A compare asked for again while `opening`, its first ask's
+    /// [`Self::compare_with`], is still reading: once it lands, its view is
+    /// shown as one asked for now would be, if nothing was asked for,
+    /// navigated to or opened since, the first ask no longer showing it.
+    pub(crate) fn show_landed(
+        &mut self,
+        opening: impl std::future::Future<Output = Option<Entity<DiffView>>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let landing = self.landing(&self.active.clone(), true, cx);
+        cx.spawn_in(window, async move |workbench, cx| {
+            let Some(diff) = opening.await else {
+                return;
+            };
+            (workbench.update_in(cx, |workbench, window, cx| {
+                if workbench.may_show(&landing, cx) {
+                    workbench.show_diff(&diff, window, cx);
+                }
+            }))
+            .ok();
+        })
     }
 
     /// A diff view of two in-memory texts, `left` and `right` as (title,

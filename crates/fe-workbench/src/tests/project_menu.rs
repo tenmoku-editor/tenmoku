@@ -6,11 +6,13 @@ use std::{fs, path::Path};
 
 use fe_gpui::set_vim_enabled;
 use gpui::{
-    Entity, Focusable as _, Modifiers, MouseButton, Pixels, Point, TestAppContext,
-    VisualTestContext, point, px,
+    Entity, Focusable as _, Modifiers, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
 
-use super::{open_root, panel, rows};
+use super::{
+    choose_menu_item as choose, open_root, panel, right_click_at, right_click_row as right_click,
+    row_center, rows,
+};
 use crate::{ProjectPanel, Workbench};
 
 /// Files at `paths` (relative), empty, in a temporary directory.
@@ -50,35 +52,10 @@ fn workbench(
     (dir, workbench, panel, cx)
 }
 
-/// Where row `name` was laid out in the last frame: its centre.
-fn row_center(
-    panel: &Entity<ProjectPanel>,
-    name: &str,
-    cx: &mut VisualTestContext,
-) -> Point<Pixels> {
-    let ix = (rows(panel, cx).iter())
-        .position(|(_, row)| row == name)
-        .unwrap_or_else(|| panic!("no row {name}"));
-    panel.read_with(cx, |panel, _| panel.row_bounds(ix).expect("drawn").center())
-}
-
 /// A point in the list below its last row.
 fn empty_space(panel: &Entity<ProjectPanel>, cx: &mut VisualTestContext) -> Point<Pixels> {
     let list = panel.read_with(cx, |panel, _| panel.list_bounds());
     point(list.center().x, list.bottom() - px(10.))
-}
-
-/// A right click at `at`, then a run of the executor.
-fn right_click_at(at: Point<Pixels>, cx: &mut VisualTestContext) {
-    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
-    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
-    cx.run_until_parked();
-}
-
-/// A right click on row `name`.
-fn right_click(panel: &Entity<ProjectPanel>, name: &str, cx: &mut VisualTestContext) {
-    let at = row_center(panel, name, cx);
-    right_click_at(at, cx);
 }
 
 /// The open menu's entries by command, `None` for a separator.
@@ -87,14 +64,6 @@ fn menu(
     cx: &mut VisualTestContext,
 ) -> Option<Vec<Option<&'static str>>> {
     panel.read_with(cx, |panel, _| panel.menu_commands())
-}
-
-/// Clicks the open menu's item titled `title`, as drawn.
-fn choose(title: &str, cx: &mut VisualTestContext) {
-    let selector: &'static str = Box::leak(format!("menu-item:{title}").into_boxed_str());
-    let bounds = (cx.debug_bounds(selector)).unwrap_or_else(|| panic!("{title} is drawn"));
-    cx.simulate_click(bounds.center(), Modifiers::none());
-    cx.run_until_parked();
 }
 
 /// The selected row's name.
@@ -260,9 +229,13 @@ fn file_menu_has_no_new_items(cx: &mut TestAppContext) {
     let (dir, _workbench, panel, cx) = workbench(cx, false);
     right_click(&panel, "a.txt", cx);
     let menu_now = menu(&panel, cx).unwrap();
+    // Select for Compare's group: nothing is remembered, nor are two
+    // files selected (`tests::compare_files`).
     let mut file_menu = vec![
         Some("project_panel.open"),
         Some("project_panel.open_to_side"),
+        None,
+        Some("project_panel.select_for_compare"),
         None,
     ];
     file_menu.extend_from_slice(&FOLDER_MENU[3..]);
@@ -450,6 +423,8 @@ fn arrows_and_enter_choose_an_item(cx: &mut TestAppContext) {
     assert_eq!(highlighted(cx), Some("project_panel.open"));
     press("down", cx);
     assert_eq!(highlighted(cx), Some("project_panel.open_to_side"));
+    press("down", cx);
+    assert_eq!(highlighted(cx), Some("project_panel.select_for_compare"));
     press("down", cx);
     assert_eq!(highlighted(cx), Some("project_panel.rename"));
     // Past the separators.

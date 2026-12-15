@@ -606,6 +606,8 @@ const LISTED_IN_THE_EDITOR: &[&str] = &[
 /// The IDs it listed at the base only with the project panel focused.
 const LISTED_IN_THE_PROJECT_PANEL: &[&str] = &[
     "project_panel.collapse_or_parent",
+    "project_panel.compare_selected",
+    "project_panel.compare_with_selected",
     "project_panel.copy_path",
     "project_panel.copy_relative_path",
     "project_panel.delete",
@@ -620,6 +622,7 @@ const LISTED_IN_THE_PROJECT_PANEL: &[&str] = &[
     "project_panel.rename",
     "project_panel.reveal_in_os",
     "project_panel.select_first",
+    "project_panel.select_for_compare",
     "project_panel.select_last",
     "project_panel.select_next",
     "project_panel.select_prev",

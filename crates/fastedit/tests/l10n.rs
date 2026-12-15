@@ -18,18 +18,22 @@ fn ui_text_is_in_the_catalogue() {
         .check();
 }
 
-/// `--help` as it was before the text moved into the catalogue.
+/// `--help` as it was before the text moved into the catalogue, with `--diff`
+/// since (T2321).
 const HELP: &str = "\
 Tenmoku, a code editor.
 
 Usage: tenmoku [options] [--] [path[:line[:column]] ...]
+       tenmoku --diff <left> <right>
 
 Each path opens as a tab, in order, the last one active; a path that doesn't
 exist is a new file, which saving creates. The first folder is the project
 root, or with no folder, the first file's folder. Lines and columns count
-from 1. A file really named a:1 opens as itself.
+from 1. A file really named a:1 opens as itself. --diff compares two files,
+the left one read-only, in the window on the right one's folder.
 
 Options:
+  -d, --diff        Compare two files
       --new-window  Open in a new window on the path's folder
       --wait        Wait until the files' tabs have closed, then exit
       --perf        Measure startup and scrolling on the file, print, and quit

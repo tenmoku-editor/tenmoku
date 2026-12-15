@@ -3,9 +3,9 @@
 
 use std::fs;
 
-use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
+use gpui::{Entity, TestAppContext, VisualTestContext};
 
-use super::{open_root, panel, rows};
+use super::{choose_menu_item as choose, open_root, panel, right_click_row as right_click, rows};
 use crate::{Direction, Pane, ProjectPanel, Workbench};
 
 fn workbench(
@@ -45,23 +45,6 @@ fn tabs(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<Vec<St
 
 fn active_pane(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Entity<Pane> {
     workbench.read_with(cx, |workbench, _| workbench.pane().clone())
-}
-
-fn right_click(panel: &Entity<ProjectPanel>, name: &str, cx: &mut VisualTestContext) {
-    let ix = (rows(panel, cx).iter())
-        .position(|(_, row)| row == name)
-        .unwrap();
-    let at = panel.read_with(cx, |panel, _| panel.row_bounds(ix).expect("drawn").center());
-    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
-    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
-    cx.run_until_parked();
-}
-
-fn choose(title: &str, cx: &mut VisualTestContext) {
-    let selector: &'static str = Box::leak(format!("menu-item:{title}").into_boxed_str());
-    let bounds = (cx.debug_bounds(selector)).unwrap_or_else(|| panic!("{title} is drawn"));
-    cx.simulate_click(bounds.center(), Modifiers::none());
-    cx.run_until_parked();
 }
 
 #[gpui::test]

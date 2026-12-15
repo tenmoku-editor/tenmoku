@@ -2,7 +2,7 @@
 //! `<temp dir>/tenmoku-<uid>/ipc.sock`.
 //!
 //! One JSON line each way: a [`Request`] (`{targets:[{path,line,col}],
-//! new_window, wait, cwd}`, where a remote folder's `path` is its `ssh://`
+//! new_window, wait, cwd, diff?}`, where a remote folder's `path` is its `ssh://`
 //! location, handed over as it was given) and a reply (`{ok}`). A request with `wait` then
 //! has the server hold the connection, and a second line, `{closed}`, comes
 //! once its files have no tab left ([`crate::wait`]): `{ok}` still comes at
@@ -10,6 +10,14 @@
 //! by itself then. [`start`] decides what a launch is: a client that hands its
 //! request over and exits, a detached server's parent, a server, or, when none
 //! of those can be, a process on its own, so that no failure here loses a file.
+//!
+//! `tenmoku --diff a b` sends `diff: [a, b]`, with no targets, and the server
+//! opens the compare ([`fe_workbench::Workbench::open_compare`]), saying so in
+//! its reply (`{ok, diff: true}`); with `wait`, `{closed}` comes once the diff
+//! tab has closed. A server too old for it ignores the field it doesn't know:
+//! it opens nothing, and its reply says `ok` without `diff`. The client takes
+//! that as a server that didn't take the request, and opens the compare in a
+//! process on its own, as when no server answers.
 //!
 //! A waiting client is a plain blocking read with the system's handling of
 //! signals: SIGINT or SIGTERM ends it as they end any command, the kernel
@@ -98,6 +106,9 @@ pub(crate) struct Request {
     /// Hold the connection until the files have no tab left.
     pub(crate) wait: bool,
     pub(crate) cwd: PathBuf,
+    /// `--diff`'s two files, the left first: the compare to open, in place
+    /// of targets.
+    pub(crate) diff: Option<[PathBuf; 2]>,
 }
 
 /// A path on the wire: a string, or its bytes where it isn't UTF-8 (Linux
@@ -144,11 +155,19 @@ struct WireRequest {
     new_window: bool,
     wait: bool,
     cwd: WirePath,
+    /// Left out unless there's one, so a request without it is what an older
+    /// server reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diff: Option<[WirePath; 2]>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Reply {
     ok: bool,
+    /// Whether the server took a request's `diff`: one too old for it
+    /// doesn't say.
+    #[serde(default)]
+    diff: bool,
 }
 
 /// What a request with `wait` is finally told.
@@ -165,6 +184,7 @@ impl Request {
             new_window: cli.new_window,
             wait: cli.wait,
             cwd,
+            diff: cli.diff.clone(),
         }
     }
 
@@ -182,6 +202,8 @@ impl Request {
             new_window: self.new_window,
             wait: self.wait,
             cwd: self.cwd.as_path().into(),
+            diff: (self.diff.as_ref())
+                .map(|diff| diff.each_ref().map(|path| path.as_path().into())),
         };
         serde_json::to_string(&wire).expect("the wire types always serialize")
     }
@@ -199,6 +221,7 @@ impl Request {
             new_window: wire.new_window,
             wait: wire.wait,
             cwd: wire.cwd.into(),
+            diff: wire.diff.map(|diff| diff.map(PathBuf::from)),
         })
     }
 }
@@ -451,8 +474,12 @@ impl Handoff {
     /// Tells the client the request is taken, keeping the connection to say
     /// when the wait is over.
     pub(crate) fn hold(mut self) -> Waiter {
+        let reply = match self.request.diff {
+            Some(_) => r#"{"ok":true,"diff":true}"#,
+            None => r#"{"ok":true}"#,
+        };
         // A client that's gone doesn't need telling.
-        write_line(&mut self.stream, r#"{"ok":true}"#).ok();
+        write_line(&mut self.stream, reply).ok();
         Waiter {
             stream: self.stream,
         }
@@ -595,9 +622,12 @@ fn hand_over(socket: &Path, request: &Request) -> Handed {
         .and_then(|()| next_line(&mut stream, &mut pending, Some(deadline)));
     match reply {
         Ok(line) => match serde_json::from_str(&line) {
-            Ok(Reply { ok: true }) if request.wait => wait_for_close(&mut stream, &mut pending),
-            Ok(Reply { ok: true }) => Handed::Taken,
-            Ok(Reply { ok: false }) => Handed::Failed(io::Error::other("the server refused")),
+            Ok(Reply { ok: true, diff }) if request.diff.is_some() && !diff => {
+                Handed::Failed(io::Error::other("the running editor is too old for --diff"))
+            }
+            Ok(Reply { ok: true, .. }) if request.wait => wait_for_close(&mut stream, &mut pending),
+            Ok(Reply { ok: true, .. }) => Handed::Taken,
+            Ok(Reply { ok: false, .. }) => Handed::Failed(io::Error::other("the server refused")),
             Err(error) => Handed::Failed(error.into()),
         },
         Err(error)
@@ -947,6 +977,7 @@ pub(crate) fn launch_first_request(
     while Instant::now() < deadline {
         if let Ok(handoff) = handoffs.try_recv() {
             cli.targets.clone_from(&handoff.request.targets);
+            cli.diff.clone_from(&handoff.request.diff);
             cli.new_window = handoff.request.new_window;
             if handoff.request.wait {
                 return Some(handoff.hold());
@@ -966,12 +997,18 @@ pub(crate) fn launch_first_request(
 /// a window on a folder. A remote location opens in a window of its own
 /// ([`fe_workbench::open_remote`]), and `ssh://` text that isn't one says so
 /// in the app; a request of nothing else opens no other window. The app is
-/// activated.
+/// activated. A request's `diff` opens as [`route_diff`] says, in place of
+/// its targets.
 pub(crate) fn route(
     request: Request,
     cx: &mut App,
     new_window: impl Fn(Option<PathBuf>, &mut App) -> Option<WindowHandle<Workbench>> + 'static,
 ) -> Task<()> {
+    if let Some(diff) = request.diff {
+        // Absolute already, as the command line makes them.
+        let diff = diff.map(|path| request.cwd.join(path));
+        return route_diff(diff, request.new_window, cx, &new_window);
+    }
     let (remote, local): (Vec<_>, Vec<_>) =
         (request.targets.into_iter()).partition(Target::is_remote);
     let had_remote = !remote.is_empty();
@@ -998,6 +1035,7 @@ pub(crate) fn route(
         new_window: request.new_window,
         wait: request.wait,
         targets,
+        diff: None,
     };
     let (window, targets) = if request.new_window {
         let plan = cli.plan();
@@ -1030,6 +1068,73 @@ fn cant_open_remote(target: &Target, cx: &mut App) {
     Workbench::notify(cx, log::Level::Error, text, Some(error));
 }
 
+/// Opens the compare of `diff`'s two files, the left read-only, in the window
+/// a plain `tenmoku <right>` would open the right one in ([`route_document`]),
+/// or with `new_window` in a new window on the right one's folder, and
+/// brings that window up. The app is activated. Done once the diff tab is
+/// open, or the compare has failed, or its window has closed.
+fn route_diff(
+    diff: [PathBuf; 2],
+    new_window: bool,
+    cx: &mut App,
+    opener: &impl Fn(Option<PathBuf>, &mut App) -> Option<WindowHandle<Workbench>>,
+) -> Task<()> {
+    let [left, right] = diff;
+    let window = if new_window {
+        opener(right.parent().map(Path::to_owned), cx)
+    } else {
+        // Local files: a remote window on the same path is the host's
+        // folder, not this one, and refuses a compare.
+        document_window(&right, true, opener, cx).map(|(window, _)| window)
+    };
+    cx.activate(true);
+    let Some(window) = window else {
+        return Task::ready(());
+    };
+    let compare = window.update(cx, |workbench, window, cx| {
+        window.activate_window();
+        workbench.open_compare(left, right, window, cx)
+    });
+    match compare {
+        Ok(compare) => while_open(window, compare, cx),
+        Err(_) => Task::ready(()),
+    }
+}
+
+/// The window [`route_document`] says `path` opens in, a new one if need be,
+/// and the file to open there, if any; among local windows only if
+/// `local_only`.
+fn document_window(
+    path: &Path,
+    local_only: bool,
+    new_window: &impl Fn(Option<PathBuf>, &mut App) -> Option<WindowHandle<Workbench>>,
+    cx: &mut App,
+) -> Option<(WindowHandle<Workbench>, Option<PathBuf>)> {
+    let remote = |window: &WindowHandle<Workbench>, cx: &App| {
+        let location = window.read_with(cx, |workbench, _| workbench.location().cloned());
+        location
+            .ok()
+            .flatten()
+            .is_some_and(|location| location.is_remote())
+    };
+    let windows: Vec<_> = (cx.windows().into_iter())
+        .filter_map(|window| window.downcast::<Workbench>())
+        .filter(|window| !(local_only && remote(window, cx)))
+        .collect();
+    let roots: Vec<_> = (windows.iter())
+        .map(|window| {
+            window
+                .read_with(cx, |workbench, _| workbench.root().map(Path::to_owned))
+                .ok()
+                .flatten()
+        })
+        .collect();
+    match route_document(path, &roots) {
+        DocumentRoute::Window { window, file } => Some((windows[window], file)),
+        DocumentRoute::NewWindow { root, file } => Some((new_window(Some(root), cx)?, file)),
+    }
+}
+
 /// Opens `target` in `window`, or where [`route_document`] says with none, and
 /// brings that window up: what's left of it is the task's.
 fn open_target(
@@ -1041,23 +1146,7 @@ fn open_target(
     let Target { path, line, col } = target;
     let (window, file) = match window {
         Some(window) => (window, Some(path)),
-        None => {
-            let windows: Vec<_> = (cx.windows().into_iter())
-                .filter_map(|window| window.downcast::<Workbench>())
-                .collect();
-            let roots: Vec<_> = (windows.iter())
-                .map(|window| {
-                    window
-                        .read_with(cx, |workbench, _| workbench.root().map(Path::to_owned))
-                        .ok()
-                        .flatten()
-                })
-                .collect();
-            match route_document(&path, &roots) {
-                DocumentRoute::Window { window, file } => (windows[window], file),
-                DocumentRoute::NewWindow { root, file } => (new_window(Some(root), cx)?, file),
-            }
-        }
+        None => document_window(&path, false, new_window, cx)?,
     };
     let landing = window
         .update(cx, |workbench, window, cx| {
@@ -1098,3 +1187,7 @@ pub(crate) fn while_open(
 #[cfg(test)]
 #[path = "ipc_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "ipc_diff_tests.rs"]
+mod diff_tests;

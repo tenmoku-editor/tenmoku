@@ -54,6 +54,7 @@ fn cli(targets: Vec<Target>) -> Cli {
         new_window: false,
         wait: false,
         targets,
+        diff: None,
     }
 }
 
@@ -110,6 +111,7 @@ fn a_remote_target_crosses_the_wire_as_its_uri() {
         new_window: false,
         wait: false,
         cwd: PathBuf::from("/home/me"),
+        diff: None,
     };
     let line = request.to_line();
     assert!(
@@ -367,6 +369,7 @@ mod handoff {
             new_window: false,
             wait: false,
             cwd: root.clone(),
+            diff: None,
         };
         let Start::Serve(server) = ipc::start(&empty, &how(base.path()), no_detach) else {
             panic!("this launch is the server");
@@ -415,6 +418,7 @@ mod handoff {
             new_window: true,
             wait: false,
             cwd: root.clone(),
+            diff: None,
         };
         assert_eq!(route(request, cx), 0, "no local window opens");
         assert_eq!(*asked.borrow(), [neon_app()], "a window on its host");

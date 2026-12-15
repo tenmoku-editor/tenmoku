@@ -2,6 +2,11 @@
 //! `:line[:column]`, made absolute against the working directory, or remote
 //! folders' `ssh://` locations, taken as they are
 //! (docs/decisions/j8wvgszah0-remote-development.md § 6).
+//!
+//! `--diff <left> <right>` (`-d`), as VS Code's `code --diff`, compares two
+//! existing local files instead, `left` read-only
+//! ([`fe_workbench::Workbench::open_compare`]): its paths take no position,
+//! and anything else, a folder included, is an error ([`DiffError`]).
 
 use fe_config::recent::{LocationError, ProjectLocation};
 use kiln_l10n::{tr, verbatim};
@@ -73,6 +78,9 @@ pub(crate) struct Cli {
     pub(crate) new_window: bool,
     pub(crate) wait: bool,
     pub(crate) targets: Vec<Target>,
+    /// `--diff`'s two files, absolute, the left first; `targets` is empty
+    /// then.
+    pub(crate) diff: Option<[PathBuf; 2]>,
 }
 
 /// `--perf`'s own options, each a path made absolute: the budgets to check
@@ -99,6 +107,38 @@ pub(crate) enum CliError {
     /// `--wait` with this remote target, whose tab's close can't be waited
     /// on yet (T2260).
     WaitOnRemote(String),
+    /// `--diff` without two existing local files.
+    Diff(DiffError),
+}
+
+/// Why `--diff`'s paths can't be compared.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DiffError {
+    /// This many paths, not two.
+    Count(usize),
+    /// This path, as given, is a remote location's `ssh://` text.
+    Remote(String),
+    /// Nothing is at this path.
+    Missing(PathBuf),
+    /// This path is a folder.
+    Folder(PathBuf),
+    /// This path is neither a file nor a folder: a FIFO, a device or a
+    /// socket, which a read could block on or never finish.
+    Special(PathBuf),
+}
+
+impl DiffError {
+    /// What's said, without the `tenmoku:` prefix.
+    fn message(&self) -> kiln_l10n::SharedString {
+        let shown = |path: &Path| path.display().to_string();
+        match self {
+            DiffError::Count(count) => tr!("fastedit-cli-diff-count", count = *count as i64),
+            DiffError::Remote(text) => tr!("fastedit-cli-diff-remote", path = text.as_str()),
+            DiffError::Missing(path) => tr!("fastedit-cli-diff-missing", path = shown(path)),
+            DiffError::Folder(path) => tr!("fastedit-cli-diff-folder", path = shown(path)),
+            DiffError::Special(path) => tr!("fastedit-cli-diff-special", path = shown(path)),
+        }
+    }
 }
 
 /// The catalogue for the system's languages, built here rather than waited
@@ -122,6 +162,7 @@ impl CliError {
     pub(crate) fn exit_code(&self) -> i32 {
         match self {
             CliError::Help | CliError::Version => 0,
+            CliError::Diff(_) => 1,
             CliError::UnknownFlag(_)
             | CliError::MissingValue(_)
             | CliError::PerfOnly(_)
@@ -163,6 +204,10 @@ impl CliError {
                 let refusal = fe_workbench::remote_wait_refusal(target);
                 format!("{}: {}\n", verbatim!("tenmoku"), plain(refusal))
             }
+            CliError::Diff(error) => {
+                system_locale();
+                format!("{}: {}\n", verbatim!("tenmoku"), plain(error.message()))
+            }
         }
     }
 
@@ -172,7 +217,8 @@ impl CliError {
             CliError::UnknownFlag(_)
             | CliError::MissingValue(_)
             | CliError::PerfOnly(_)
-            | CliError::WaitOnRemote(_) => eprint!("{}", self.text()),
+            | CliError::WaitOnRemote(_)
+            | CliError::Diff(_) => eprint!("{}", self.text()),
         }
     }
 }
@@ -199,7 +245,16 @@ impl Cli {
     /// root is the first one's parent. A remote location is left out too:
     /// it opens in a window of its own ([`Cli::remote_locations`]), or, not
     /// being one, the launching process said so ([`report_remote`]).
+    /// With `--diff`, the root is the right file's folder, as a launch on that
+    /// file would have it, and there's no file to open: the compare opens there.
     pub(crate) fn plan(self) -> Plan {
+        if let Some([_, right]) = &self.diff {
+            let root = right.parent().map(Path::to_owned);
+            return Plan {
+                root,
+                files: Vec::new(),
+            };
+        }
         let mut root = None;
         let mut files = Vec::new();
         for target in self.targets {
@@ -331,6 +386,7 @@ fn parse_in(mut args: Vec<OsString>, cwd: &Path) -> Result<Cli, CliError> {
     let perf = flag(&mut args, "--perf");
     let new_window = flag(&mut args, "--new-window");
     let wait = flag(&mut args, "--wait");
+    let diff = flag(&mut args, ["-d", "--diff"]);
     let paths = args.finish();
     // A lone `-` is no flag, here a file of that name.
     let unknown = paths
@@ -340,6 +396,16 @@ fn parse_in(mut args: Vec<OsString>, cwd: &Path) -> Result<Cli, CliError> {
         return Err(CliError::UnknownFlag(
             unknown.to_string_lossy().into_owned(),
         ));
+    }
+    if diff {
+        let paths: Vec<&OsString> = paths.iter().chain(&literal).collect();
+        return Ok(Cli {
+            perf,
+            new_window,
+            wait,
+            targets: Vec::new(),
+            diff: Some(diff_files(&paths, cwd).map_err(CliError::Diff)?),
+        });
     }
     let targets: Vec<Target> = (paths.iter().chain(&literal))
         .map(|arg| target(arg, cwd))
@@ -353,7 +419,29 @@ fn parse_in(mut args: Vec<OsString>, cwd: &Path) -> Result<Cli, CliError> {
         new_window,
         wait,
         targets,
+        diff: None,
     })
+}
+
+/// `--diff`'s `paths`, made absolute against `cwd`, if they're two existing
+/// local regular files, or links to them.
+fn diff_files(paths: &[&OsString], cwd: &Path) -> Result<[PathBuf; 2], DiffError> {
+    let [left, right] = paths[..] else {
+        return Err(DiffError::Count(paths.len()));
+    };
+    let file = |arg: &OsString| {
+        if ProjectLocation::is_remote_text(arg) {
+            return Err(DiffError::Remote(arg.to_string_lossy().into_owned()));
+        }
+        let path = absolute(arg, cwd);
+        match path.metadata() {
+            Ok(meta) if meta.is_file() => Ok(path),
+            Ok(meta) if meta.is_dir() => Err(DiffError::Folder(path)),
+            Ok(_) => Err(DiffError::Special(path)),
+            Err(_) => Err(DiffError::Missing(path)),
+        }
+    };
+    Ok([file(left)?, file(right)?])
 }
 
 /// Whether `keys` was given; each `contains` takes only one of a repeat.
@@ -421,3 +509,7 @@ fn absolute(path: &OsStr, cwd: &Path) -> PathBuf {
 #[cfg(test)]
 #[path = "cli_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cli_diff_tests.rs"]
+mod diff_tests;

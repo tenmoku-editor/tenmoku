@@ -44,7 +44,9 @@
 //! collapsing every folder, toggling ignored entries and refreshing are in
 //! [`nav`]; cutting, copying and pasting entries are in [`clipboard`];
 //! filtering the rows by name is in [`filter`]; the right-click menu that
-//! offers them is in [`menu`]; the header's New menu, with typed files and
+//! offers them is in [`menu`], with Select for Compare, Compare with Selected
+//! and Compare Selected, which have the workbench compare two files
+//! ([`PanelEvent::Compare`]); the header's New menu, with typed files and
 //! their [`templates`], is in [`new_menu`]; dragging rows onto a folder to
 //! move or copy them is in [`drag`].
 
@@ -297,6 +299,9 @@ pub enum PanelEvent {
     /// The panel moved these, each with whether it's a folder, to the
     /// Trash. Language servers are told (`workspace/didDeleteFiles`).
     Deleted(Vec<(PathBuf, bool)>),
+    /// Compare with Selected or Compare Selected: `left` is to open,
+    /// read-only, against `right` ([`crate::Workbench::open_compare`]).
+    Compare { left: PathBuf, right: PathBuf },
 }
 
 // One per panel, so its size is no concern; over the lint's limit only on
@@ -438,6 +443,16 @@ pub struct ProjectPanel {
     status: Option<Text>,
     /// The entry cut or copied, to paste.
     clipboard: clipboard::Clipboard,
+    /// The file Select for Compare remembered, by path from the root, for
+    /// Compare with Selected.
+    compare: Option<PathBuf>,
+    /// Whether the menu offers the compare items: not in a remote window,
+    /// whose files the compare can't read yet ([`Self::offer_compare`]).
+    compare_offered: bool,
+    /// The selected rows in the order they joined the selection: a row
+    /// keeps its place as the primary moves, and goes when it leaves.
+    /// Compare Selected's order. Stale entries are ignored.
+    picked: Vec<NodeId>,
     /// The file operations to undo and redo.
     history: undo::History,
     /// Each row the last frame drew dimmed as cut, by name.
@@ -572,6 +587,9 @@ impl ProjectPanel {
             expansion: None,
             status: None,
             clipboard: clipboard::Clipboard::default(),
+            compare: None,
+            compare_offered: true,
+            picked: Vec::new(),
             history: undo::History::default(),
             #[cfg(test)]
             drawn_cut: Vec::new(),
@@ -1045,6 +1063,7 @@ impl ProjectPanel {
         self.expanded.retain(live);
         self.expanding.retain(live);
         self.multi.retain(live);
+        self.picked.retain(live);
         if self.anchor.is_some_and(|id| !live(&id)) {
             self.anchor = None;
         }
@@ -1099,7 +1118,11 @@ impl ProjectPanel {
         let Some(row) = self.tree().and_then(|tree| tree.rows(ix..ix + 1).next()) else {
             return false;
         };
-        self.selected = Some(row.id);
+        let id = row.id;
+        self.selected = Some(id);
+        if !self.picked.contains(&id) {
+            self.picked.push(id);
+        }
         self.selected_hint = ix;
         self.scroll
             .scroll_to_item(self.list_pos(ix), ScrollStrategy::Nearest);
@@ -1556,6 +1579,9 @@ impl ProjectPanel {
             PanelOp::ClearFilter => self.clear_filter(window, cx),
             PanelOp::Undo => self.revert(undo::Way::Undo, window, cx),
             PanelOp::Redo => self.revert(undo::Way::Redo, window, cx),
+            PanelOp::SelectForCompare => self.select_for_compare(),
+            PanelOp::CompareWithSelected => self.compare_with_selected(cx),
+            PanelOp::CompareSelected => self.compare_selected(cx),
         }
         if matches!(op, PanelOp::NewFile | PanelOp::NewFolder | PanelOp::Rename) {
             self.scroll_to_field();
@@ -1872,6 +1898,109 @@ impl ProjectPanel {
     }
 }
 
+/// Comparing two files: Select for Compare remembers the primary's file,
+/// one at a time, and Compare with Selected compares it, read-only on the
+/// left, with another file's row; Compare Selected compares the two
+/// selected files, the one selected first on the left. Each asks the
+/// workbench ([`PanelEvent::Compare`]), and none acts on a folder. A remote
+/// window's menu offers none of them ([`Self::offer_compare`]).
+impl ProjectPanel {
+    /// Row `id`'s path from the root, if it's a file's.
+    fn file_rel(&self, id: NodeId) -> Option<PathBuf> {
+        let tree = self.tree()?;
+        if tree.row(id)?.kind == EntryKind::Dir {
+            return None;
+        }
+        let path = tree.path(id)?;
+        Some(path.strip_prefix(tree.root_path()).ok()?.to_owned())
+    }
+
+    /// The file Select for Compare remembered, by path from the root, while
+    /// the tree still has it.
+    fn remembered(&self) -> Option<&Path> {
+        let rel = self.compare.as_deref()?;
+        let tree = self.tree()?;
+        let id = tree.find(tree.root_path().join(rel))?;
+        (tree.row(id)?.kind != EntryKind::Dir).then_some(rel)
+    }
+
+    /// The path the panel hands out for `rel`, a path from the root.
+    fn handed_out(&self, rel: &Path) -> Option<PathBuf> {
+        Some(self.root.as_ref()?.join(rel))
+    }
+
+    /// Has the menu offer the compare items, or not: the workbench's call,
+    /// for a remote window's tree.
+    pub(crate) fn offer_compare(&mut self, offered: bool) {
+        self.compare_offered = offered;
+    }
+
+    /// Whether Select for Compare on row `id` would remember a file it
+    /// doesn't already.
+    pub(super) fn can_select_for_compare(&self, id: Option<NodeId>) -> bool {
+        let rel = id.and_then(|id| self.file_rel(id));
+        self.compare_offered && rel.is_some() && rel.as_deref() != self.remembered()
+    }
+
+    /// Whether Compare with Selected on row `id` would compare: it's a file
+    /// other than the one remembered, which is still there.
+    pub(super) fn can_compare_with_selected(&self, id: Option<NodeId>) -> bool {
+        let rel = id.and_then(|id| self.file_rel(id));
+        let remembered = self.remembered();
+        self.compare_offered
+            && rel.is_some()
+            && remembered.is_some()
+            && rel.as_deref() != remembered
+    }
+
+    /// The two files Compare Selected compares, as the panel hands them out,
+    /// in the order they were selected: exactly two rows are selected, both
+    /// files.
+    fn selected_pair(&self) -> Option<(PathBuf, PathBuf)> {
+        let selection = self.selection_in_order();
+        let [first, second] = selection[..] else {
+            return None;
+        };
+        let path = |id| self.handed_out(&self.file_rel(id)?);
+        Some((path(first)?, path(second)?))
+    }
+
+    /// Whether Compare Selected would compare.
+    pub(super) fn can_compare_selected(&self) -> bool {
+        self.compare_offered && self.selected_pair().is_some()
+    }
+
+    /// `project_panel.select_for_compare`: remembers the primary's file, in
+    /// place of any before it.
+    fn select_for_compare(&mut self) {
+        if let Some(rel) = self.selected.and_then(|id| self.file_rel(id)) {
+            self.compare = Some(rel);
+        }
+    }
+
+    /// `project_panel.compare_with_selected`: the file remembered against
+    /// the primary's.
+    fn compare_with_selected(&mut self, cx: &mut Context<Self>) {
+        if !self.can_compare_with_selected(self.selected) {
+            return;
+        }
+        let rel = self.selected.and_then(|id| self.file_rel(id));
+        let left = self.remembered().and_then(|rel| self.handed_out(rel));
+        let right = rel.and_then(|rel| self.handed_out(&rel));
+        if let (Some(left), Some(right)) = (left, right) {
+            cx.emit(PanelEvent::Compare { left, right });
+        }
+    }
+
+    /// `project_panel.compare_selected`: the first selected file against the
+    /// second.
+    fn compare_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some((left, right)) = self.selected_pair() {
+            cx.emit(PanelEvent::Compare { left, right });
+        }
+    }
+}
+
 /// Selecting several rows: see the module's docs.
 impl ProjectPanel {
     /// Whether several rows are selected: those of `multi`, which holds the
@@ -1884,6 +2013,27 @@ impl ProjectPanel {
     fn select_one(&mut self) {
         self.multi.clear();
         self.anchor = self.selected;
+        self.picked = self.selected.into_iter().collect();
+    }
+
+    /// [`Self::selection`]'s rows in the order they joined it: those
+    /// `picked` holds in its order, then any it doesn't in the list's.
+    fn selection_in_order(&self) -> Vec<NodeId> {
+        let rows: Vec<NodeId> = (self.selection().into_iter()).map(|(_, id)| id).collect();
+        let known = (self.picked.iter()).filter(|id| rows.contains(id)).copied();
+        let unknown: Vec<NodeId> = (rows.iter())
+            .filter(|id| !self.picked.contains(id))
+            .copied()
+            .collect();
+        known.chain(unknown).collect()
+    }
+
+    /// Brings `picked` to the selection as it is, however that was made (a
+    /// plain click on the active row, a right click): rows no longer
+    /// selected go, so one selected again joins at the end. Run before the
+    /// selection is extended or toggled.
+    fn sync_picked(&mut self) {
+        self.picked = self.selection_in_order();
     }
 
     /// The selected rows the list shows, in its order, as their tree
@@ -1921,6 +2071,7 @@ impl ProjectPanel {
     /// the rows the list shows from the anchor to it, it the primary. With
     /// no row selected it's selected alone.
     fn extend_to(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.sync_picked();
         let Some(from) = self.anchor_index() else {
             self.select_row(ix, cx);
             return self.selected_count_changed(cx);
@@ -1939,6 +2090,7 @@ impl ProjectPanel {
             return;
         }
         self.multi = multi;
+        self.picked.retain(|id| self.multi.contains(id));
         self.anchor = anchor;
         self.selected_count_changed(cx);
     }
@@ -1954,6 +2106,7 @@ impl ProjectPanel {
         else {
             return;
         };
+        self.sync_picked();
         let mut multi: HashSet<NodeId> = (self.selection().into_iter()).map(|(_, id)| id).collect();
         if multi.is_empty() {
             self.select_row(ix, cx);
@@ -1961,11 +2114,13 @@ impl ProjectPanel {
         }
         if !multi.remove(&id) {
             multi.insert(id);
+            self.picked.retain(|picked| *picked != id);
             self.make_primary(ix, cx);
             self.multi = multi;
             self.anchor = Some(id);
             return self.selected_count_changed(cx);
         }
+        self.picked.retain(|picked| *picked != id);
         if multi.is_empty() {
             self.selected = None;
             self.select_one();
@@ -2347,6 +2502,9 @@ pub(crate) enum PanelOp {
     ClearFilter,
     Undo,
     Redo,
+    SelectForCompare,
+    CompareWithSelected,
+    CompareSelected,
 }
 
 /// The [`CommandTarget`] of panel commands: the op to do.
@@ -2424,6 +2582,21 @@ pub(crate) fn registry() -> Registry<PanelCommands> {
         ("project_panel.clear_filter", KEY_CONTEXT, ClearFilter),
         ("project_panel.undo", KEY_CONTEXT, Undo),
         ("project_panel.redo", KEY_CONTEXT, Redo),
+        (
+            "project_panel.select_for_compare",
+            KEY_CONTEXT,
+            SelectForCompare,
+        ),
+        (
+            "project_panel.compare_with_selected",
+            KEY_CONTEXT,
+            CompareWithSelected,
+        ),
+        (
+            "project_panel.compare_selected",
+            KEY_CONTEXT,
+            CompareSelected,
+        ),
     ];
     let mut registry = Registry::new();
     // Undo and redo only where what goes to the Trash can be put back.

@@ -22,6 +22,7 @@ fn request(targets: Vec<Target>) -> Request {
         new_window: false,
         wait: false,
         cwd: "/work".into(),
+        diff: None,
     }
 }
 
@@ -85,6 +86,7 @@ fn request_round_trips_json_with_targets_positions_new_window_wait_cwd() {
         new_window: true,
         wait: true,
         cwd: "/work dir".into(),
+        diff: None,
     };
     let line = sent.to_line();
     assert!(!line.contains('\n'), "one line: {line}");
@@ -419,6 +421,7 @@ fn the_first_request_is_the_launch_of_a_wait_server() {
         new_window: false,
         wait: true,
         targets: vec![],
+        diff: None,
     };
     let waiter = launch_first_request(&handoffs, &mut cli).expect("it asked to wait");
     assert_eq!(cli.targets, sent.targets);
@@ -444,6 +447,7 @@ fn a_first_request_with_no_wait_leaves_no_one_waiting() {
         new_window: false,
         wait: true,
         targets: vec![],
+        diff: None,
     };
     assert!(launch_first_request(&handoffs, &mut cli).is_none());
     assert_eq!(cli.targets, sent.targets);
