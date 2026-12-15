@@ -115,7 +115,7 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libfontconfig-dev libfreetype-dev libssl-dev libx11-xcb-dev \
             libxcb1-dev libxcb-xkb-dev libasound2-dev libzstd-dev clang cmake \
-            mesa-vulkan-drivers xvfb xdotool tmux openssh-server
+            mesa-vulkan-drivers xvfb xdotool tmux openssh-server musl-tools
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -145,6 +145,12 @@ jobs:
           find target/debug/deps -maxdepth 1 -type f -perm -u+x ! -name '*.*' -delete
           du -sh target/debug/deps 2>/dev/null || true
           df -h /
+      # tenmoku-server's release builds are static musl ones that compile C (wasmtime,
+      # tree-sitter, grammars) with musl-gcc; check it here, not first at a release.
+      - name: tenmoku-server checks for musl
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl=musl-gcc cargo check --locked -p tenmoku-server --bin tenmoku-server --target x86_64-unknown-linux-musl
       # The real-ssh end-to-end test (crates/fe-remote-client/tests/real_sshd.rs,
       # docs/decisions/j8wvgszah0-remote-development.md § 13 phase 4). The run above skips it
       # for want of a destination; scripts/ci-sshd.sh starts a throwaway sshd on 127.0.0.1,

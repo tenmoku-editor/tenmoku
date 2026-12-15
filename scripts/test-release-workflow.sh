@@ -923,6 +923,13 @@ rows=$(printf '%s\n' "$server" | awk '/- asset:/ { a = $3 } /runner:/ && a { r =
 	fail "the tenmoku-server matrix is not linux-x86_64 and linux-aarch64 on musl, natively, and macos-arm64: $rows"
 printf '%s\n' "$server" | grep -q 'if:' && fail "a tenmoku-server step is conditional: every tag and dispatch builds all three"
 step tenmoku-server "Install toolchain" | grep -q -x '          rustup target add ${{ matrix.target }}' || fail "tenmoku-server does not add its target"
+musl_step=$(step tenmoku-server "Install musl-tools")
+printf '%s\n' "$musl_step" | grep -q -F 'apt-get install -y musl-tools' || fail "tenmoku-server does not install musl-tools"
+printf '%s\n' "$musl_step" | grep -q -F -- '*-linux-musl)' || fail "tenmoku-server installs musl-tools by a case on the target"
+server_build=$(step tenmoku-server "Build and pack tenmoku-server")
+for v in CC_x86_64_unknown_linux_musl CC_aarch64_unknown_linux_musl; do
+	printf '%s\n' "$server_build" | grep -q -x "          $v: musl-gcc" || fail "tenmoku-server builds without $v: musl-gcc"
+done
 step tenmoku-server "Build and pack tenmoku-server" | grep -q -x -F \
 	'        run: scripts/build-tenmoku-server.sh --target ${{ matrix.target }} --version "$VERSION" --out dist' ||
 	fail "tenmoku-server does not build and pack through build-tenmoku-server.sh"

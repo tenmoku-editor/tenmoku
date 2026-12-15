@@ -508,9 +508,20 @@ jobs:
         run: |
           rustup toolchain install
           rustup target add ${{ matrix.target }}
+      # wasmtime, tree-sitter and its grammars compile C through fe-lsp, so the musl rows need
+      # musl-gcc. A case on the target, since every step runs on every row.
+      - name: Install musl-tools for the Linux builds
+        run: |
+          case "${{ matrix.target }}" in
+            *-linux-musl) sudo apt-get update && sudo apt-get install -y musl-tools ;;
+          esac
       # No build cache: this job's output is signed or published, and whatever can write a
       # cache scope could put its own build outputs in it.
       - name: Build and pack tenmoku-server
+        # cc-rs on aarch64 tries only aarch64-linux-musl-gcc, so name musl-gcc for both.
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: scripts/build-tenmoku-server.sh --target ${{ matrix.target }} --version "$VERSION" --out dist
       # The client's handshake takes only a server of its own build, <version>+<commit>, which a
       # -dirty build never is.
