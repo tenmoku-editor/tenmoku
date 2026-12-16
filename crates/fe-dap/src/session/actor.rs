@@ -567,8 +567,16 @@ impl Actor {
                     self.writer_failed(result);
                 }
                 Input::Exited(exit) => {
-                    self.drain_after_exit(&mut reader, &mut stderr).await;
-                    let outcome = self.outcome(exit);
+                    let broke = self.drain_after_exit(&mut reader, &mut stderr).await;
+                    let mut outcome = self.outcome(exit);
+                    // A stream that failed as the adapter went (a link
+                    // lost, say) is why it went, as it is when the read
+                    // is seen first; an exit the session asked for stands.
+                    if let (Some(why), Outcome::End(EndReason::AdapterExited(_))) =
+                        (broke, &outcome)
+                    {
+                        outcome = Outcome::End(EndReason::Failed(SessionError::Transport(why)));
+                    }
                     self.end_generation();
                     return outcome;
                 }
@@ -579,12 +587,14 @@ impl Actor {
     /// The adapter has exited: what it sent before it went (its `exited`
     /// and `terminated`, a last line of stderr) is still read, to the end of
     /// each stream or until [`super::EXIT_DRAIN`] has passed for streams
-    /// that stay open.
+    /// that stay open. A read that fails is told, as the error the session
+    /// would have ended with had it been seen first.
     async fn drain_after_exit(
         &mut self,
         reader: &mut Option<FrameReader<Pin<Box<dyn AsyncRead + Send>>>>,
         stderr: &mut Option<Drain>,
-    ) {
+    ) -> Option<String> {
+        let mut broke = None;
         let mut deadline = self.clock.sleep(super::EXIT_DRAIN);
         let mut turn = false;
         while reader.is_some() || stderr.is_some() {
@@ -621,6 +631,16 @@ impl Actor {
             match input {
                 None => break,
                 Some(Ok(Ok(Some(message)))) => self.receive(message),
+                // A stream cut short is how an adapter that died ends it.
+                Some(Ok(Err(crate::TransportError::Io(error))))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    *reader = None;
+                }
+                Some(Ok(Err(error))) => {
+                    *reader = None;
+                    broke.get_or_insert_with(|| transport_error(&error));
+                }
                 Some(Ok(_)) => *reader = None,
                 Some(Err(Some(bytes))) => {
                     let at = self.elapsed();
@@ -631,6 +651,7 @@ impl Actor {
         }
         let at = self.elapsed();
         lock(&self.shared.log).stderr_end(at);
+        broke
     }
 
     /// The adapter has gone: what happens next.

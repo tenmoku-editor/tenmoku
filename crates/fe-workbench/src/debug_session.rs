@@ -1806,6 +1806,25 @@ impl Workbench {
         });
     }
 
+    /// What the window's adapters launch with: in a remote window, a
+    /// launcher over its host's link, whatever the app's host says; else
+    /// the host's.
+    pub(crate) fn adapter_launcher(
+        &self,
+        host: &DebugHost,
+        settings: &DebugSettings,
+        cx: &App,
+    ) -> Arc<dyn AdapterLauncher> {
+        #[cfg(unix)]
+        if let Some(launcher) = (self.location.as_ref()).and_then(|location| {
+            let connect = Duration::from_millis(settings.timeouts.connect.max(1));
+            crate::remote_window::adapter_launcher(location, connect, cx)
+        }) {
+            return launcher;
+        }
+        host.launcher(settings)
+    }
+
     /// Starts session `id` from `options`, a child of `parent` if it has
     /// one, counting the store's changes on from `changes`: with the exception filters chosen for its adapter, and the
     /// root's breakpoints as the store has them now and followed from now
@@ -1859,7 +1878,8 @@ impl Workbench {
                 contributed,
                 resolved: adapter.clone(),
             });
-        let launcher = crate::debug_consent::gate(cx, host.launcher(settings), held);
+        let launcher =
+            crate::debug_consent::gate(cx, self.adapter_launcher(&host, settings, cx), held);
         let session = Session::start(options, launcher, host.clock.clone(), {
             move |event| {
                 let _ = events.unbounded_send(event);
@@ -2256,9 +2276,13 @@ impl Workbench {
                     announce(cx, tr!("workbench-debug-session-ended"));
                 }
                 match &ended.reason {
-                    EndReason::Failed(error) => {
-                        self.debug_failed(&name, attach, error, adapter, host, cx)
-                    }
+                    EndReason::Failed(error) => match self.link_lost_host(error) {
+                        Some(lost) => toast::show(
+                            cx,
+                            Toast::error(tr!("workbench-debug-connection-lost", host = lost)),
+                        ),
+                        None => self.debug_failed(&name, attach, error, adapter, host, cx),
+                    },
                     EndReason::AdapterExited(_) if quiet => {}
                     EndReason::AdapterExited(_) => {
                         let message = tr!(
@@ -2272,6 +2296,23 @@ impl Workbench {
             }
             _ => {}
         }
+    }
+
+    /// The remote host this window is on, if `error` is its adapter's
+    /// stream ending with the link lost: a gap, or a relay that dropped
+    /// (D § 7, *Debug adapter*).
+    fn link_lost_host(&self, error: &SessionError) -> Option<String> {
+        #[cfg(unix)]
+        if let (
+            Some(fe_config::recent::ProjectLocation::Remote { host, .. }),
+            SessionError::Transport(why),
+        ) = (&self.location, error)
+            && why.contains(fe_remote_client::RemoteAdapterLauncher::LINK_LOST)
+        {
+            return Some(host.to_string());
+        }
+        let _ = error;
+        None
     }
 
     /// Says why the session `name` failed: in Tenmoku's words for a ptrace

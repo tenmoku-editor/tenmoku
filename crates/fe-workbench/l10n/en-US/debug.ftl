@@ -123,6 +123,9 @@ workbench-debug-adapter-not-found = { $adapter } isn't installed: { $hint }
 # A session that failed: the toast's detail says why. $name is the
 # configuration's.
 workbench-debug-session-failed = The debug session { $name } failed
+# A remote session whose adapter's stream had a gap, or whose relay dropped
+# (DAP can't resync). $host is the host as typed.
+workbench-debug-connection-lost = Debug session ended: the connection to { $host } was lost
 # The adapter, by its name, went away by itself mid-session.
 workbench-debug-adapter-exited = The debug adapter { $adapter } exited
 # Linux refused to let the debug adapter trace the program. $scope is

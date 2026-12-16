@@ -40,6 +40,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 /// Where a TCP adapter's port is picked from on the host: the dynamic
@@ -63,6 +64,10 @@ pub struct RemoteAdapterLauncher {
 }
 
 impl RemoteAdapterLauncher {
+    /// The text a session's transport error has when its adapter's stream
+    /// ended with its link lost (see [`LINK_LOST`]).
+    pub const LINK_LOST: &'static str = LINK_LOST;
+
     /// Adapters on `host`, a remote window's, given [`CONNECT_TIMEOUT`] to
     /// listen on real time.
     pub fn new(host: RemoteHost) -> Self {
@@ -295,8 +300,8 @@ impl AdapterLauncher for RemoteAdapterLauncher {
                     process,
                 } = self.start(spec, spec.args.clone(), cwd, cancel)?;
                 Ok(AdapterIo {
-                    input,
-                    output,
+                    input: Box::pin(LinkLostWrite(input, Scope::Stdio)),
+                    output: Box::pin(LinkLost(output, Scope::Stdio)),
                     stderr,
                     stdout: None,
                     port: None,
@@ -346,6 +351,89 @@ pub(crate) fn free_port(
     ))
 }
 
+/// What an adapter's stream ends with when its link to the host fails: the
+/// text of the I/O error a session reads, which a window that knows the
+/// host's name turns into "the connection to <host> was lost" (D § 7,
+/// *Debug adapter*: DAP has no resync, so a gap in the stream, or a relay
+/// that dropped, ends the session). A stream that resumed with no gap goes
+/// on.
+const LINK_LOST: &str = "the connection to the host was lost";
+
+/// An adapter's output, whose read errors are the link's loss: a gap in
+/// its stream (unwatched, the read fails and so does every one after it),
+/// a link that won't come back, or a relay the host dropped.
+struct LinkLost(Reader, Scope);
+
+impl AsyncRead for LinkLost {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        self.0
+            .as_mut()
+            .poll_read(cx, buf)
+            .map_err(|e| link_lost(e, self.1))
+    }
+}
+
+/// An adapter's input, whose write errors are the link's loss as the
+/// output's are: whichever direction fails first ends the session, and it
+/// says the same.
+struct LinkLostWrite(Writer, Scope);
+
+/// Which of a stream's errors are the link's loss.
+#[derive(Clone, Copy)]
+enum Scope {
+    /// A relayed connection: it doesn't resume, so any failure is its drop.
+    Relay,
+    /// An adapter's stdio on the host: only a gap in the stream (an unwatched
+    /// resume that lost bytes, which reads as `InvalidData`) is the link's;
+    /// a pipe the adapter closed (`BrokenPipe` as it exits) is the adapter's,
+    /// and the session reports that as its exit.
+    Stdio,
+}
+
+fn link_lost(error: io::Error, scope: Scope) -> io::Error {
+    if matches!(scope, Scope::Stdio) && error.kind() != io::ErrorKind::InvalidData {
+        return error;
+    }
+    // A lost link's own error already says so, typed (and its text starts
+    // with LINK_LOST).
+    if crate::LinkError::of(&error).is_some() {
+        return error;
+    }
+    log::debug!("a debug adapter's stream failed: {:?}", error.kind());
+    io::Error::new(io::ErrorKind::ConnectionReset, LINK_LOST)
+}
+
+impl AsyncWrite for LinkLostWrite {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.0
+            .as_mut()
+            .poll_write(cx, buf)
+            .map_err(|e| link_lost(e, self.1))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0
+            .as_mut()
+            .poll_flush(cx)
+            .map_err(|e| link_lost(e, self.1))
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0
+            .as_mut()
+            .poll_close(cx)
+            .map_err(|e| link_lost(e, self.1))
+    }
+}
+
 type Writer = Pin<Box<dyn AsyncWrite + Send>>;
 type Reader = Pin<Box<dyn AsyncRead + Send>>;
 
@@ -353,7 +441,10 @@ type Reader = Pin<Box<dyn AsyncRead + Send>>;
 fn halves(channel: Arc<Channel>) -> (Writer, Reader) {
     let input = blocking::Unblock::new(ChildIn(channel.clone()));
     let output = blocking::Unblock::new(Relayed(ChildOut::new(channel)));
-    (Box::pin(input), Box::pin(output))
+    (
+        Box::pin(LinkLostWrite(Box::pin(input), Scope::Relay)),
+        Box::pin(LinkLost(Box::pin(output), Scope::Relay)),
+    )
 }
 
 /// A relayed connection's reader. The host ends the channel `Cancelled`
@@ -411,5 +502,79 @@ impl AdapterProcess for HostAdapter {
 
     fn kill(&mut self) {
         self.0.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// A reader that fails as an unwatched gap does.
+    struct Gap;
+
+    impl AsyncRead for Gap {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "lost 9 bytes",
+            )))
+        }
+    }
+
+    /// A writer the host's cancelled relay fails.
+    struct Broken;
+
+    impl AsyncWrite for Broken {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn a_failed_read_is_a_lost_link_and_bytes_and_the_end_pass() {
+        let mut ok = LinkLost(
+            Box::pin(futures::io::Cursor::new(b"abc".to_vec())),
+            Scope::Relay,
+        );
+        let mut got = Vec::new();
+        futures::executor::block_on(ok.read_to_end(&mut got)).unwrap();
+        assert_eq!(got, b"abc");
+
+        let mut broken = LinkLostWrite(Box::pin(Broken), Scope::Relay);
+        let error = futures::executor::block_on(broken.write(b"x")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(error.to_string(), RemoteAdapterLauncher::LINK_LOST);
+
+        let mut gap = LinkLost(Box::pin(Gap), Scope::Relay);
+        let error = futures::executor::block_on(gap.read(&mut [0; 4])).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(error.to_string(), RemoteAdapterLauncher::LINK_LOST);
+    }
+
+    #[test]
+    fn an_adapter_that_exits_mid_write_is_not_a_lost_link() {
+        // Its stdin closing is the adapter's exit, not the link's.
+        let mut stdin = LinkLostWrite(Box::pin(Broken), Scope::Stdio);
+        let error = futures::executor::block_on(stdin.write(b"x")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        // A gap in its stdout still is.
+        let mut gap = LinkLost(Box::pin(Gap), Scope::Stdio);
+        let error = futures::executor::block_on(gap.read(&mut [0; 4])).unwrap_err();
+        assert_eq!(error.to_string(), RemoteAdapterLauncher::LINK_LOST);
     }
 }

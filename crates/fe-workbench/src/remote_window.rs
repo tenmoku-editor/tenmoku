@@ -1198,6 +1198,45 @@ pub(crate) fn link_of(host: &HostId, cx: &App) -> Option<Entity<RemoteLink>> {
     cx.try_global::<Links>()?.0.get(host).cloned()
 }
 
+/// What debug adapters launch with in a window on `location`, over its host's
+/// link (D § 5): `None` for a local location, or a remote one nothing has
+/// made a link for, whose adapters are the app's. A link not connected
+/// refuses the launch, so no adapter starts on this machine instead.
+#[cfg(unix)]
+pub(crate) fn adapter_launcher(
+    location: &ProjectLocation,
+    connect_timeout: Duration,
+    cx: &App,
+) -> Option<Arc<dyn fe_dap::AdapterLauncher>> {
+    let ProjectLocation::Remote { host, .. } = location else {
+        return None;
+    };
+    let link = link_of(host, cx)?;
+    Some(match link.read(cx).ready_host() {
+        Some(ready) => Arc::new(
+            fe_remote_client::RemoteAdapterLauncher::new(ready)
+                .with_connect_timeout(connect_timeout),
+        ),
+        None => Arc::new(NotConnected),
+    })
+}
+
+/// The adapter launcher of a link that isn't connected.
+#[cfg(unix)]
+struct NotConnected;
+
+#[cfg(unix)]
+impl fe_dap::AdapterLauncher for NotConnected {
+    fn launch(
+        &self,
+        _: &fe_dap::AdapterSpec,
+        _: &Path,
+        _: &fe_dap::LaunchCancel,
+    ) -> std::io::Result<fe_dap::AdapterIo> {
+        Err(fe_remote_client::LinkError::Disconnected.into())
+    }
+}
+
 /// The hosts a window on the remote `location` works through: the window's
 /// own, over its host's link, which every window on it shares. Local hosts
 /// for a local one.

@@ -305,6 +305,7 @@ mod reassigned_underline_setting;
 mod references_landing;
 mod references_panel;
 mod remote_connect_cancel;
+mod remote_debug_gap;
 #[cfg(unix)]
 mod remote_declared_ports;
 mod remote_hang_up;
