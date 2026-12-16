@@ -460,7 +460,7 @@ impl Workbench {
         self.show_snippet_modal(CONFIGURE_SNIPPETS, picker, window, cx);
     }
 
-    fn show_snippet_modal<D: PickerDelegate>(
+    pub(crate) fn show_snippet_modal<D: PickerDelegate>(
         &mut self,
         id: ModalId,
         picker: Entity<Picker<D>>,

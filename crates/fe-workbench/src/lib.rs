@@ -71,6 +71,7 @@ mod dock_layout;
 mod editor_menu;
 mod embedded_shading;
 mod emmet;
+mod emmet_wrap;
 mod encoding_picker;
 mod extension_install;
 mod extension_snippets;

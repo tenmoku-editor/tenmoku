@@ -379,6 +379,11 @@ const MOVED: &[(&str, &str, &str)] = &[
         "editor",
     ),
     (
+        "emmet.wrap_with_abbreviation",
+        "Emmet: Wrap with Abbreviation…",
+        "editor",
+    ),
+    (
         "emmet.expand_or_tab",
         "Emmet: Expand Abbreviation or Tab",
         "editor && emmet",

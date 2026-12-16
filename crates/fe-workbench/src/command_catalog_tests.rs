@@ -971,6 +971,16 @@ fn emmet_expand_abbreviation_is_cataloged_and_listed_in_editors(cx: &mut TestApp
     assert!(!listed(&workbench, cx).iter().any(|listed| listed == id));
 }
 
+/// Emmet: Wrap with Abbreviation (`emmet_wrap.rs`) is cataloged.
+#[test]
+fn emmet_wrap_with_abbreviation_is_cataloged() {
+    let command = CommandId::parse("emmet.wrap_with_abbreviation").unwrap();
+    assert_eq!(
+        crate::command_catalog().check(&command, &Value::Null),
+        Ok(())
+    );
+}
+
 /// Emmet: Expand Abbreviation or Tab, which Tab runs in an editor with the
 /// `emmet` flag, is cataloged.
 #[test]

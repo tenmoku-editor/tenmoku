@@ -6,6 +6,8 @@
 //! template island, a string or a comment. `[emmet]` turns it off or
 //! chooses the languages, each window by its own settings.
 //!
+//! Wrapping text in an abbreviation is [`crate::emmet_wrap`].
+//!
 //! The completion menu offers it too ([`completions`], with
 //! `emmet.completions` on).
 //!
@@ -188,6 +190,30 @@ pub(crate) fn syntax_at(
         return None;
     }
     context_at(syntax, view.model().text(), offset)
+}
+
+/// What Emmet writes around the bytes `range` of `view`'s text: [`syntax_at`]
+/// before it, at its end, after it, and then inside it, at the first text
+/// that follows a tag's `>` (a selection of whole elements has a tag at
+/// each end, and the byte before or after may be one too). The first
+/// answer wins.
+pub(crate) fn syntax_around(
+    view: &EditorView,
+    range: Range<usize>,
+    settings: &EmmetSettings,
+) -> Option<Syntax> {
+    let text = view.model().text();
+    let len = text.len();
+    let mut offsets = vec![range.start, range.end];
+    if range.end < len {
+        offsets.push(range.end + 1);
+    }
+    let bytes = text.slice_to_string(range.clone()).into_bytes();
+    let inside = (1..bytes.len()).find(|&at| bytes[at - 1] == b'>' && bytes[at] != b'<');
+    offsets.extend(inside.map(|at| range.start + at + 1));
+    offsets
+        .into_iter()
+        .find_map(|offset| syntax_at(view, offset, settings))
 }
 
 /// How many times [`context_at`] asks for the caret's row's highlights: a

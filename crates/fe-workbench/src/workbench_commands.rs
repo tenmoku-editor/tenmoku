@@ -2292,6 +2292,12 @@ impl Workbench {
         });
     }
 
+    /// Emmet: Wrap with Abbreviation…
+    #[command(id = "emmet.wrap_with_abbreviation", context = "editor")]
+    fn emmet_wrap_with_abbreviation_command(&mut self, cx: &mut Cx<Self>) {
+        self.in_context("editor", cx, |this, window, cx| this.emmet_wrap(window, cx));
+    }
+
     /// Emmet: Expand Abbreviation or Tab
     #[command(id = "emmet.expand_or_tab", context = "editor && emmet")]
     fn emmet_expand_or_tab_command(&mut self, cx: &mut Cx<Self>) {

@@ -92,6 +92,20 @@ else, like `hello`, is left as it is, and the command says there's no
 abbreviation to expand. With more than one cursor or text selected nothing
 expands.
 
+### Wrap with Abbreviation
+
+**Emmet: Wrap with Abbreviation…** wraps the selected text, or with nothing
+selected the cursor's line, in an abbreviation you type in a prompt. The
+prompt's status line previews the result's first line as you type (`p` shows
+`<p>…</p>`) or says why the abbreviation doesn't parse. Enter wraps, in one
+undo step, and does nothing while the abbreviation is invalid; Escape leaves
+the text alone.
+
+The text goes inside the innermost element (`div.box`). With a repeated
+element (`ul>li*`) each selected line becomes one element's content, and `$`
+numbers them. It works in HTML and JSX (`className` there), not in CSS, and
+not with more than one cursor or in a read-only editor; the command says so.
+
 Set `emmet.enabled = false` to turn Emmet off, or `emmet.languages` to
 choose the languages it works in; a language you add there is treated as
 HTML. See [the `emmet` settings](reference/settings.md#emmet).

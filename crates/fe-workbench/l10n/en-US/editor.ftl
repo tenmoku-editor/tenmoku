@@ -62,6 +62,20 @@ workbench-editor-emmet-nothing = No abbreviation to expand
 # The editor can't be changed.
 workbench-editor-emmet-read-only = Can't expand an abbreviation: the editor is read-only
 
+## Emmet: Wrap with Abbreviation (emmet_wrap.rs).
+
+# The prompt's empty field.
+workbench-editor-emmet-wrap-placeholder = Abbreviation
+workbench-editor-emmet-wrap-read-only = Can't wrap in an abbreviation: the editor is read-only
+workbench-editor-emmet-wrap-multiple = Can't wrap more than one selection in an abbreviation
+workbench-editor-emmet-wrap-nothing = Nothing to wrap: select text, or put the caret on a line with some
+# Emmet wraps in HTML and JSX, not in CSS or inside a string or a tag.
+workbench-editor-emmet-wrap-nowhere = Can't wrap in an abbreviation here: Emmet wraps markup
+# The abbreviation can't wrap the text; {$error} says why.
+workbench-editor-emmet-wrap-failed = Can't wrap in that abbreviation: { $error }
+# The text changed while the prompt was open.
+workbench-editor-emmet-wrap-stale = The text changed while the prompt was open, so nothing was wrapped
+
 ## Emmet's item in the completion menu (emmet.rs).
 
 # Shown as the item's detail; Emmet is a product name.
