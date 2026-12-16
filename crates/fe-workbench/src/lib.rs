@@ -103,6 +103,7 @@ mod language_picker;
 pub mod launch_defs;
 mod lean_goals_panel;
 mod line_ending_picker;
+mod line_marks;
 mod live_index;
 pub mod loader;
 mod lsp;

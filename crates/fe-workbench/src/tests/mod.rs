@@ -214,6 +214,7 @@ mod language_remembered;
 mod launch;
 mod launch_defs;
 mod lens_a11y;
+mod line_marks;
 mod location_title;
 pub(crate) mod lsp;
 mod lsp_add_ons;
