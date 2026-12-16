@@ -82,6 +82,11 @@ mod extensions_picker;
 pub mod external_format;
 mod find_bar;
 mod find_commands;
+#[allow(
+    dead_code,
+    reason = "Compare Folders' diff tab (T2322 part 2) calls it"
+)]
+mod folder_compare;
 mod git;
 mod git_askpass;
 mod git_panel;
