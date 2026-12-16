@@ -456,8 +456,8 @@ impl ResolvedTest {
     pub fn task(&self) -> Task {
         let (source, matcher) = match &self.framework {
             TestFramework::Cargo { .. } => (Source::Cargo, None),
-            TestFramework::GoTest { .. } => (Source::File, Some("go")),
-            TestFramework::Pytest { .. } => (Source::File, Some("python")),
+            TestFramework::GoTest { .. } => (Source::Editor, Some("go")),
+            TestFramework::Pytest { .. } => (Source::Editor, Some("python")),
         };
         let argv = std::iter::once(self.program.clone())
             .chain(self.args.iter().cloned())

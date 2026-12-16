@@ -91,6 +91,7 @@ pub(crate) fn read_tasks(root: Option<PathBuf>, cx: &App) -> gpui::Task<Listing>
 fn source_name(source: Source) -> &'static str {
     match source {
         Source::File => "tasks.toml",
+        Source::Editor => "editor",
         Source::Cargo => "cargo",
         Source::Npm => "npm",
         Source::Gradle => "gradle",

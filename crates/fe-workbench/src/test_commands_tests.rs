@@ -417,7 +417,7 @@ fn go_command_runs_one_test_by_anchored_name() {
     let task = test_command(&files, "go", &adds, Path::new(nested), Path::new("/g")).unwrap();
     assert_eq!(task.label, "Test: TestAdds");
     assert_eq!(task.problem_matcher.as_deref(), Some("go"));
-    assert_eq!(task.source, Source::File);
+    assert_eq!(task.source, Source::Editor);
 
     let error = test_command(
         &Files::default(),

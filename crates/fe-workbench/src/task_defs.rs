@@ -230,6 +230,9 @@ impl fmt::Display for Group {
 pub enum Source {
     /// The tasks file.
     File,
+    /// Resolved by the editor itself, as a Go or pytest test: no file's, so
+    /// no file's consent is asked of it.
+    Editor,
     Cargo,
     Npm,
     Gradle,

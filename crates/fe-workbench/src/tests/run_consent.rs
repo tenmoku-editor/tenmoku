@@ -11,8 +11,10 @@ use gpui::{Entity, TestAppContext};
 
 use crate::{
     Workbench, set_extension_consent_file,
+    task_commands::project_files,
     task_defs::{Group, Source, TASKS_FILE, Task, TaskCommand},
     terminal_panel::terminal_tabs_tests::{run, until},
+    test_runnables::{Runnable, RunnableKind, test_command},
     tests::{
         debug_session::{self, Debug},
         draw, toasts,
@@ -161,7 +163,7 @@ fn a_task_made_by_the_editor_is_not_taken_for_a_files(cx: &mut TestAppContext) {
         env: Default::default(),
         group: Some(Group::Test),
         default: false,
-        source: Source::File,
+        source: Source::Editor,
         problem_matcher: Some("go".to_owned()),
         ports: Vec::new(),
     };
@@ -186,6 +188,45 @@ fn a_task_made_by_the_editor_is_not_taken_for_a_files(cx: &mut TestAppContext) {
         assert!(!debug.cx.has_pending_prompt(), "{program}");
     }
     assert_eq!(started(&mut debug).last().unwrap(), "first");
+}
+
+/// Refusing a tasks file's entry doesn't refuse the Go test the editor makes
+/// that runs the same, whether or not the entry is still there.
+#[gpui::test]
+fn a_refused_file_task_does_not_hold_back_the_same_go_test(cx: &mut TestAppContext) {
+    let mut debug = project(
+        cx,
+        &[
+            (TASKS_FILE, &build_task("first")),
+            ("go.mod", "module adder\n"),
+        ],
+    );
+    let entry = "[[task]]\nlabel = \"Test: TestAdds\"\n\
+         command = [\"go\", \"test\", \"-run\", \"^TestAdds$\", \".\"]\n\
+         group = \"build\"\ndefault = true\n";
+    write(&debug.root, TASKS_FILE, entry);
+    build(&mut debug);
+    answer(&mut debug, "Don't Allow");
+    assert_eq!(started(&mut debug), Vec::<String>::new());
+
+    let adds = Runnable {
+        name: "TestAdds".to_owned(),
+        kind: RunnableKind::Test,
+        rows: 0..1,
+        selector: "TestAdds".to_owned(),
+        exact: true,
+    };
+    let files = debug.cx.update(|_, cx| project_files(cx));
+    let path = debug.root.join("adder_test.go");
+    let task = test_command(&*files, "go", &adds, &path, &debug.root).unwrap();
+    run_task(&mut debug, task.clone());
+    assert!(!debug.cx.has_pending_prompt());
+    assert_eq!(started(&mut debug), ["go"]);
+
+    fs::remove_file(debug.root.join(TASKS_FILE)).unwrap();
+    run_task(&mut debug, task);
+    assert!(!debug.cx.has_pending_prompt());
+    assert_eq!(started(&mut debug), ["go", "go"]);
 }
 
 #[gpui::test]
