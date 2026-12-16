@@ -34,28 +34,29 @@
 
 use std::{
     collections::HashMap,
-    fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use fe_buffer::{BufferId, Text, Version};
 use fe_gpui::{EditorView, LaneGlyph, LaneGlyphKind};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Global,
-    IntoElement as _, ParentElement as _, PromptButton, PromptLevel, SharedString, Styled as _,
-    Subscription, Task, WeakEntity, Window, div,
+    App, AppContext as _, Context, Entity, EntityId, EventEmitter, Global, PromptButton,
+    PromptLevel, SharedString, Subscription, Task, WeakEntity, Window,
 };
-use kiln_core::platform::{WriteOptions, write_atomic};
-use kiln_l10n::{text, tr, verbatim};
+use kiln_l10n::{text, tr};
 use kiln_shell::ModalId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
     Workbench,
-    line_marks::{LineMarkHost, LineMarks},
-    picker::{Picker, PickerDelegate},
+    line_marks::{
+        LineMarkHost, LineMarks,
+        store::{self, Handed, Writes},
+    },
+    name_prompt::{Answer, NamePrompt},
+    picker::Picker,
     workbench::toast::Toast,
 };
 
@@ -65,37 +66,14 @@ pub(crate) const NAME_PROMPT: ModalId = ModalId("bookmark-name");
 /// The state file of the project at the canonical `root`, under
 /// `state_dir`: `bookmarks/<layout_key(root)>.json`.
 pub fn state_file(state_dir: &Path, root: &Path) -> PathBuf {
-    let mut name = kiln::core::layout::layout_key(root);
-    name.push_str(verbatim!(".json"));
-    state_dir.join("bookmarks").join(name)
+    store::state_file(state_dir, "bookmarks", root)
 }
-
-/// Where the state files go, if not under the user's state directory.
-struct StateDir(Option<PathBuf>);
-
-impl Global for StateDir {}
 
 /// Keeps the state files under `dir` from now on, or nowhere for `None`.
 #[cfg(test)]
 pub(crate) fn set_state_dir(cx: &mut App, dir: Option<PathBuf>) {
-    cx.set_global(StateDir(dir));
+    store::set_state_dir::<BookmarkStore>(cx, dir);
 }
-
-/// The state directory set, or the user's. Under test, none unless set,
-/// so no test touches the user's.
-fn state_dir(cx: &App) -> Option<PathBuf> {
-    match cx.try_global::<StateDir>() {
-        Some(StateDir(dir)) => dir.clone(),
-        None if cfg!(test) => None,
-        None => fe_config::paths::state_dir(),
-    }
-}
-
-/// The stores by canonical root, kept for the app's life.
-#[derive(Default)]
-struct Stores(HashMap<PathBuf, Entity<BookmarkStore>>);
-
-impl Global for Stores {}
 
 /// A bookmark, as listed and saved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,10 +141,7 @@ pub struct BookmarkStore {
     file: Option<PathBuf>,
     /// The state file's other keys, as read.
     other: Map<String, Value>,
-    /// The number of the last write started, and of the last written: a
-    /// write older than the last written is dropped, so they land in order.
-    started: u64,
-    written: Arc<Mutex<u64>>,
+    writes: Arc<Writes>,
     /// The id of the last note made.
     notes: u64,
     /// The last write, until done: a newer one replaces it.
@@ -208,17 +183,11 @@ impl BookmarkStore {
     /// The store of the project at `root`, shared by every window on it,
     /// reading its state file the first time.
     pub fn for_root(root: &Path, cx: &mut App) -> Entity<BookmarkStore> {
-        let root = crate::disk_sync::canonicalize(root);
-        if let Some(store) = (cx.try_global::<Stores>()).and_then(|stores| stores.0.get(&root)) {
-            return store.clone();
-        }
-        let store = cx.new(|cx| BookmarkStore::load(root.clone(), cx));
-        cx.default_global::<Stores>().0.insert(root, store.clone());
-        store
+        store::for_root(root, cx, BookmarkStore::load)
     }
 
     fn load(root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let file = state_dir(cx).map(|dir| state_file(&dir, &root));
+        let file = store::state_dir::<Self>(cx).map(|dir| state_file(&dir, &root));
         let quit = cx.on_app_quit(|store, _| {
             let writing = store.writing.take();
             async move {
@@ -231,8 +200,7 @@ impl BookmarkStore {
             marks: LineMarks::new(root),
             file,
             other: Map::new(),
-            started: 0,
-            written: Arc::default(),
+            writes: Arc::default(),
             notes: 0,
             writing: None,
             _quit: quit,
@@ -240,11 +208,7 @@ impl BookmarkStore {
         // One small file, read once per root before any editor opens a
         // file in it.
         if let Some(path) = store.file.clone() {
-            let read = match fs::read(&path) {
-                Ok(bytes) => store.read(&bytes),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error.to_string()),
-            };
+            let read = store::read_state(&path, |bytes| store.read(bytes));
             if let Err(error) = read {
                 let file = path.display().to_string();
                 let message = tr!("workbench-bookmarks-unreadable", file = file, error = error);
@@ -511,21 +475,8 @@ impl BookmarkStore {
             return;
         };
         let bytes = self.contents();
-        self.started += 1;
-        let (number, written) = (self.started, self.written.clone());
-        let write = cx.background_spawn(async move {
-            let mut written = written.lock().unwrap_or_else(|e| e.into_inner());
-            if *written > number {
-                return Ok(());
-            }
-            let options = WriteOptions {
-                create_dirs: true,
-                ..WriteOptions::default()
-            };
-            write_atomic(&path, &bytes, options)?;
-            *written = number;
-            io::Result::Ok(())
-        });
+        let (writes, number) = (self.writes.clone(), self.writes.number());
+        let write = cx.background_spawn(async move { writes.write(number, &path, &bytes) });
         self.writing = Some(cx.spawn(async move |_, cx| {
             if let Err(error) = write.await {
                 let message = tr!("workbench-bookmarks-save-failed", error = error.to_string());
@@ -559,15 +510,13 @@ impl BookmarkStore {
 /// A window's bookmarks in its file editors: hands them to its root's
 /// store and shows each one's bookmarks in its gutter.
 struct BookmarkGutter {
-    root: Option<PathBuf>,
-    store: Option<Entity<BookmarkStore>>,
+    handed: Handed<BookmarkStore, Shown>,
     _store_events: Option<Subscription>,
-    editors: HashMap<EntityId, Shown>,
 }
 
-/// An editor followed.
+/// What an editor followed was last shown.
+#[derive(Default)]
 struct Shown {
-    editor: WeakEntity<EditorView>,
     /// The file and buffer it was last shown for: a Save As, or a buffer
     /// swapped in, shows it again.
     seen: Option<(PathBuf, BufferId)>,
@@ -576,7 +525,7 @@ struct Shown {
     /// store's line diff keeps a bookmark on its text: each new version is
     /// shown again from the store, which took the edit in first.
     version: Option<Version>,
-    _changes: Subscription,
+    _changes: Option<Subscription>,
 }
 
 /// Each window's, by its workbench.
@@ -587,26 +536,12 @@ impl Global for Gutters {}
 
 /// Follows each window's root and file editors.
 pub(crate) fn init(cx: &mut App) {
-    cx.observe_new(|workbench: &mut Workbench, window, cx| {
-        if window.is_none() {
-            return;
-        }
+    store::follow_workbenches(cx, |cx| {
         let gutter = cx.new(|_| BookmarkGutter {
-            root: None,
-            store: None,
+            handed: Handed::default(),
             _store_events: None,
-            editors: HashMap::new(),
         });
-        cx.observe_self({
-            let gutter = gutter.downgrade();
-            move |workbench, cx| {
-                if let Some(gutter) = gutter.upgrade() {
-                    follow(workbench, &gutter, cx);
-                }
-            }
-        })
-        .detach();
-        follow(workbench, &gutter, cx);
+        let weak = gutter.downgrade();
         let id = cx.entity_id();
         cx.default_global::<Gutters>().0.insert(id, gutter);
         cx.on_release(move |_, cx| {
@@ -615,8 +550,12 @@ pub(crate) fn init(cx: &mut App) {
             }
         })
         .detach();
-    })
-    .detach();
+        move |workbench, cx| {
+            if let Some(gutter) = weak.upgrade() {
+                follow(workbench, &gutter, cx);
+            }
+        }
+    });
 }
 
 /// The window's root and file editors as `workbench` has them now. A
@@ -627,89 +566,57 @@ fn follow(workbench: &Workbench, gutter: &Entity<BookmarkGutter>, cx: &mut Conte
         Some(_) => workbench.file_editors(cx),
         None => Vec::new(),
     };
-    let moved = gutter.read(cx).root != root;
-    let store = match (&root, moved) {
-        (Some(root), true) => Some(BookmarkStore::for_root(root, cx)),
-        _ => None,
-    };
-    gutter.update(cx, |gutter, cx| {
-        if moved {
-            gutter.let_go(&[], cx);
-            gutter.root = root;
-            gutter._store_events = (store.as_ref()).map(|store| {
-                cx.subscribe(
-                    store,
-                    |this: &mut BookmarkGutter, _, _: &BookmarkEvent, cx| {
-                        this.refresh(cx);
-                    },
-                )
-            });
-            gutter.store = store;
-        }
-        gutter.follow_editors(editors, cx);
-    });
+    gutter.update(cx, |gutter, cx| gutter.follow(root, editors, cx));
 }
 
 impl BookmarkGutter {
-    /// Lets go of every editor not in `editors`: out of the store, its
-    /// glyphs gone.
-    fn let_go(&mut self, editors: &[Entity<EditorView>], cx: &mut Context<Self>) {
-        let gone: Vec<EntityId> = (self.editors.keys())
-            .filter(|id| !editors.iter().any(|editor| editor.entity_id() == **id))
-            .copied()
-            .collect();
-        for id in gone {
-            let Some(editor) = (self.editors.remove(&id)).and_then(|shown| shown.editor.upgrade())
-            else {
-                continue;
-            };
-            if let Some(store) = &self.store {
-                store.update(cx, |store, cx| store.detach_editor(&editor, cx));
-            }
+    /// Takes in editors new to it and lets go of those gone, their glyphs
+    /// with them.
+    fn follow(
+        &mut self,
+        root: Option<PathBuf>,
+        editors: Vec<Entity<EditorView>>,
+        cx: &mut Context<Self>,
+    ) {
+        let followed = (self.handed).follow(root, editors, BookmarkStore::for_root, cx);
+        for (editor, _) in followed.gone {
             editor.update(cx, |view, cx| {
                 let version = view.model().snapshot().version();
                 view.set_lane_glyphs(version, Vec::new(), None, cx);
             });
         }
-    }
-
-    /// Takes in editors new to it and lets go of those gone.
-    fn follow_editors(&mut self, editors: Vec<Entity<EditorView>>, cx: &mut Context<Self>) {
-        self.let_go(&editors, cx);
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        for editor in editors {
+        if let Some(store) = followed.moved {
+            self._store_events = store.map(|store| {
+                cx.subscribe(
+                    &store,
+                    |this: &mut BookmarkGutter, _, _: &BookmarkEvent, cx| {
+                        this.refresh(cx);
+                    },
+                )
+            });
+        }
+        // Placed in the store first, so the glyphs are its rows.
+        for editor in followed.new {
             let id = editor.entity_id();
-            if self.editors.contains_key(&id) {
-                continue;
-            }
-            // Placed in the store first, so the glyphs are its rows.
-            store.update(cx, |store, cx| store.attach_editor(&editor, cx));
             let changes = cx.observe(&editor, |this: &mut BookmarkGutter, editor, cx| {
                 let id = editor.entity_id();
                 let now = identity(&editor, cx);
                 let version = Some(editor.read(cx).model().snapshot().version());
-                if (this.editors.get(&id))
-                    .is_some_and(|shown| shown.seen != now || shown.version != version)
+                if (this.handed.get_mut(id))
+                    .is_some_and(|(_, shown)| shown.seen != now || shown.version != version)
                 {
                     this.show(id, cx);
                 }
             });
-            let shown = Shown {
-                editor: editor.downgrade(),
-                seen: None,
-                version: None,
-                _changes: changes,
-            };
-            self.editors.insert(id, shown);
+            if let Some((_, shown)) = self.handed.get_mut(id) {
+                shown._changes = Some(changes);
+            }
             self.show(id, cx);
         }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<EntityId> = self.editors.keys().copied().collect();
-        for id in ids {
+        for id in self.handed.ids() {
             self.show(id, cx);
         }
     }
@@ -717,15 +624,16 @@ impl BookmarkGutter {
     /// Shows editor `id`'s bookmarks in its gutter, as the store has them
     /// in its buffer.
     fn show(&mut self, id: EntityId, cx: &mut Context<Self>) {
-        let Some(shown) = self.editors.get_mut(&id) else {
+        let store = self.handed.store();
+        let Some((editor, shown)) = self.handed.get_mut(id) else {
             return;
         };
-        let Some(editor) = shown.editor.upgrade() else {
+        let Some(editor) = editor.upgrade() else {
             return;
         };
         shown.seen = identity(&editor, cx);
         shown.version = Some(editor.read(cx).model().snapshot().version());
-        let glyphs: Vec<LaneGlyph> = match (&shown.seen, &self.store) {
+        let glyphs: Vec<LaneGlyph> = match (&shown.seen, &store) {
             (Some((path, buffer)), Some(store)) => (store.read(cx).bookmarks_in(path, *buffer))
                 .into_iter()
                 .map(|bookmark| LaneGlyph {
@@ -848,16 +756,15 @@ impl Workbench {
         .unwrap_or_default();
         let modals = self.shell().read(cx).modals().clone();
         modals.update(cx, |layer, cx| layer.dismiss_modal(window, cx));
-        let delegate = NamePrompt {
+        let answer = BookmarkName {
             store: target.store.downgrade(),
             path: target.path.clone(),
             buffer: target.buffer,
             row,
             text,
-            name: name.clone(),
-            previous_focus: window.focused(cx),
             _stale: None,
         };
+        let delegate = NamePrompt::asking(answer, window.focused(cx));
         let placeholder = text!("workbench-bookmarks-name-placeholder");
         let picker = cx.new(|cx| Picker::new(delegate, placeholder, fe_ui::ui_theme(cx), cx));
         picker.update(cx, |picker, cx| {
@@ -865,7 +772,7 @@ impl Workbench {
             let input = picker.input().clone();
             input.update(cx, |input, cx| input.set_text(name.clone(), cx));
             // `show` took the empty query.
-            picker.delegate.name = name;
+            picker.delegate.typed(&name);
         });
         // Its row is the buffer's at this version: the buffer changing
         // under it (a reload, another view's edit) or the editor going
@@ -887,15 +794,18 @@ impl Workbench {
                 (weak.update(cx, |picker, cx| picker.dismiss(window, cx))).ok();
             }
         });
-        picker.update(cx, |picker, _| picker.delegate._stale = Some([stale, gone]));
+        picker.update(cx, |picker, _| {
+            picker.delegate.answer._stale = Some([stale, gone])
+        });
         (self.shell().clone()).update(cx, |shell, cx| {
             shell.show_modal(NAME_PROMPT, picker, window, cx);
         });
     }
 
-    /// The project's bookmarks as a list of them shows them, sorted by path,
-    /// then line: those of the active editor's file as its buffer has them,
-    /// the rest as [`BookmarkStore::listed`] has them. Also the active
+    /// The project's bookmarks as this window would show them, sorted by
+    /// path, then line: each file's as the buffer a jump here lands in has
+    /// them ([`Workbench::buffer_here`]), else, as opening it reads the
+    /// disk, by their lines there. None is marked missing. Also the active
     /// editor's file, if it's the project's, and its primary caret's row.
     pub(crate) fn bookmarks_from_caret(
         &self,
@@ -908,25 +818,41 @@ impl Workbench {
             let path = model.path().filter(|path| store.holds(path))?;
             let text = model.text();
             let row = text.offset_to_point(model.primary_selection().head()).row;
-            Some((path.to_owned(), model.buffer().id(), row))
+            let key = crate::disk_sync::canonicalize(path);
+            Some((key, model.buffer().id(), row))
         });
-        let mut all = store.listed();
-        let mut here = None;
-        if let Some((path, buffer, row)) = active {
-            let in_buffer = store.bookmarks_in(&path, buffer);
-            let rel = (in_buffer.first())
-                .map(|bookmark| bookmark.path.clone())
-                .unwrap_or_else(|| {
-                    let canonical = crate::disk_sync::canonicalize(&path);
-                    let rel = canonical.strip_prefix(store.root()).map(Path::to_owned);
-                    rel.unwrap_or(canonical)
-                });
-            all.retain(|bookmark| bookmark.path != rel);
-            all.extend(in_buffer);
-            here = Some((rel, row + 1));
+        let editors = self.file_editors(cx);
+        let mut all = Vec::new();
+        for file in store.marks.files() {
+            let buffer = match &active {
+                Some((key, buffer, _)) if *key == file => Some(*buffer),
+                _ => Self::buffer_here(&file, &editors, cx),
+            };
+            match buffer {
+                Some(buffer) => all.extend(store.shown(&file, Some(buffer))),
+                None => all.extend(
+                    (store.marks.on_disk(&file).into_iter())
+                        .map(|(row, mark)| store.bookmark(&file, row, &mark.payload, false)),
+                ),
+            }
         }
+        let here = active.map(|(key, _, row)| {
+            let rel = key.strip_prefix(store.root()).map(Path::to_owned);
+            (rel.unwrap_or(key), row + 1)
+        });
         all.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
         (all, here)
+    }
+
+    /// The buffer opening `file` (a key) in this window shows: that of one
+    /// of its `editors`, or the one a diff view in any window keeps, which
+    /// a new tab shares.
+    fn buffer_here(file: &Path, editors: &[Entity<EditorView>], cx: &App) -> Option<BufferId> {
+        (editors.iter())
+            .filter_map(|editor| identity(editor, cx))
+            .find(|(path, _)| crate::disk_sync::canonicalize(path) == file)
+            .map(|(_, buffer)| buffer)
+            .or_else(|| Some(Self::diff_source(file, cx)?.buffer().id()))
     }
 
     /// `bookmarks.next` and `bookmarks.previous`: the caret to the next
@@ -1026,79 +952,37 @@ impl Workbench {
     }
 }
 
-/// Add Named Bookmark…'s prompt: the name as typed, and one row that names
-/// the bookmark so, or unnamed when it's empty.
-struct NamePrompt {
+/// Add Named Bookmark…'s answer: names the bookmark so, or unnamed when
+/// it's empty.
+struct BookmarkName {
     store: WeakEntity<BookmarkStore>,
     path: PathBuf,
     buffer: BufferId,
     row: u32,
     /// The row's text, for a bookmark added.
     text: String,
-    /// The query, trimmed.
-    name: String,
-    previous_focus: Option<FocusHandle>,
     /// Close it when its editor changes or goes.
     _stale: Option<[Subscription; 2]>,
 }
 
-impl NamePrompt {
-    fn label(&self) -> SharedString {
-        match self.name.is_empty() {
-            true => tr!("workbench-bookmarks-name-none"),
-            false => tr!("workbench-bookmarks-name-as", name = self.name.as_str()),
+impl Answer for BookmarkName {
+    fn id(&self) -> &'static str {
+        "bookmark-name"
+    }
+
+    fn label(&self, typed: &str) -> SharedString {
+        match typed.trim() {
+            "" => tr!("workbench-bookmarks-name-none"),
+            name => tr!("workbench-bookmarks-name-as", name = name),
         }
     }
 
-    fn restore_focus(&mut self, window: &mut Window, cx: &mut App) {
-        if let Some(focus) = self.previous_focus.take() {
-            window.focus(&focus, cx);
-        }
-    }
-}
-
-impl PickerDelegate for NamePrompt {
-    fn update_matches(&mut self, query: String, cx: &mut Context<Picker<Self>>) {
-        self.name = query.trim().to_owned();
-        cx.notify();
-        let picker = cx.entity();
-        // `Picker::matches_updated` borrows the picker, which is being
-        // updated now.
-        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
-    }
-
-    fn match_count(&self) -> usize {
-        1
-    }
-
-    fn match_id(&self, _: usize) -> SharedString {
-        "bookmark-name".into()
-    }
-
-    fn render_match(&self, _: usize, _: bool, _: &App) -> AnyElement {
-        div().truncate().child(self.label()).into_any_element()
-    }
-
-    fn match_label(&self, _: usize, _: &App) -> SharedString {
-        self.label()
-    }
-
-    fn confirm(&mut self, _: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
-        self.restore_focus(window, cx);
+    fn confirm(&mut self, typed: &str, _: &mut Window, cx: &mut Context<Picker<NamePrompt<Self>>>) {
         if let Some(store) = self.store.upgrade() {
-            let name = Some(self.name.clone()).filter(|name| !name.is_empty());
+            let name = Some(typed.trim().to_owned()).filter(|name| !name.is_empty());
             store.update(cx, |store, cx| {
                 store.name_in(&self.path, self.buffer, self.row, name, &self.text, cx);
             });
         }
-        true
-    }
-
-    fn dismissed(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        self.restore_focus(window, cx);
-    }
-
-    fn rows_fill_width(&self) -> bool {
-        true
     }
 }

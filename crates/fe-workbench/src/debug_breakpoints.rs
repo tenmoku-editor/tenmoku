@@ -38,32 +38,26 @@
 //! [`BreakpointEvent::Saved`]; the commands (D8) call the rest.
 
 use std::{
-    cell::RefCell,
-    collections::HashMap,
-    fs, io,
+    io,
     path::{Path, PathBuf},
-    rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use fe_buffer::BufferId;
 pub use fe_dap::Breakpoint;
+#[cfg(test)]
 use fe_gpui::EditorView;
-use gpui::{
-    App, AppContext as _, Context, Entity, EntityId, EventEmitter, Global, Subscription, Task,
-    WeakEntity,
-};
-use kiln_core::platform::{WriteOptions, write_atomic};
-use kiln_l10n::{tr, verbatim};
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
+use kiln_l10n::tr;
 use serde_json::{Map, Value};
 
 use crate::{
     Workbench,
-    line_marks::{LineMarkHost, LineMarks},
+    line_marks::{
+        LineMarkHost, LineMarks,
+        store::{self, Handed, Writes},
+    },
 };
 
 /// How long after the last change the state file is written.
@@ -72,47 +66,13 @@ pub const WRITE_REST: Duration = Duration::from_millis(500);
 /// The state file of the project at the canonical `root`, under
 /// `state_dir`: `debug/<layout_key(root)>.json`.
 pub fn state_file(state_dir: &Path, root: &Path) -> PathBuf {
-    let mut name = kiln::core::layout::layout_key(root);
-    name.push_str(verbatim!(".json"));
-    state_dir.join("debug").join(name)
+    store::state_file(state_dir, "debug", root)
 }
-
-/// Where the state files go, if not under the user's state directory.
-struct StateDir(Option<PathBuf>);
-
-impl Global for StateDir {}
 
 /// Keeps the state files under `dir` from now on, or nowhere for `None`.
 #[cfg(test)]
 pub(crate) fn set_state_dir(cx: &mut App, dir: Option<PathBuf>) {
-    cx.set_global(StateDir(dir));
-}
-
-/// The state directory set, or the user's. Under test, none unless set,
-/// so no test touches the user's.
-fn state_dir(cx: &App) -> Option<PathBuf> {
-    match cx.try_global::<StateDir>() {
-        Some(StateDir(dir)) => dir.clone(),
-        None if cfg!(test) => None,
-        None => fe_config::paths::state_dir(),
-    }
-}
-
-/// The stores by canonical root, kept for the app's life. The only strong
-/// handles to them are here and with callers: a window holds its store
-/// weakly, as a closure outliving the app (a test app's observers) would
-/// leak it.
-#[derive(Default)]
-struct Stores(HashMap<PathBuf, Entity<BreakpointStore>>);
-
-impl Global for Stores {}
-
-/// `path` with its symlinks resolved; for a file that's gone or not there
-/// yet, its directory's, so it keys and writes (relative to the root) as
-/// it would if it were there: a root reached through a symlink (macOS's
-/// `/var`, say) resolves to where it is, and so must its missing files.
-fn canonical(path: &Path) -> PathBuf {
-    crate::disk_sync::canonicalize(path)
+    store::set_state_dir::<BreakpointStore>(cx, dir);
 }
 
 /// A breakpoint shown in a buffer ([`BreakpointStore::placements_in`]).
@@ -176,45 +136,6 @@ impl Settings {
     }
 }
 
-/// The writes of a state file, in order: each has a number, and one
-/// older than the last written is dropped.
-#[derive(Default)]
-struct Writes {
-    next: AtomicU64,
-    written: Mutex<u64>,
-}
-
-impl Writes {
-    fn number(&self) -> u64 {
-        self.next.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    /// Writes `bytes` to `path` as write `number`, unless a later one is
-    /// already written.
-    fn write(&self, number: u64, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        if *written > number {
-            return Ok(());
-        }
-        write_atomically(path, bytes)?;
-        *written = number;
-        Ok(())
-    }
-}
-
-/// Writes `path` through a temporary file beside it, synced and then
-/// renamed over it, making its folder first.
-fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_atomic(
-        path,
-        bytes,
-        WriteOptions {
-            create_dirs: true,
-            ..WriteOptions::default()
-        },
-    )
-}
-
 /// A project's breakpoints: see the [module](self).
 pub struct BreakpointStore {
     /// Every file's breakpoints, on their lines, and the root, canonical.
@@ -263,17 +184,11 @@ impl BreakpointStore {
     /// The store of the project at `root`, shared by every window on it,
     /// reading its state file the first time.
     pub fn for_root(root: &Path, cx: &mut App) -> Entity<BreakpointStore> {
-        let root = canonical(root);
-        if let Some(store) = (cx.try_global::<Stores>()).and_then(|stores| stores.0.get(&root)) {
-            return store.clone();
-        }
-        let store = cx.new(|cx| BreakpointStore::load(root.clone(), cx));
-        cx.default_global::<Stores>().0.insert(root, store.clone());
-        store
+        store::for_root(root, cx, BreakpointStore::load)
     }
 
     fn load(root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let file = state_dir(cx).map(|dir| state_file(&dir, &root));
+        let file = store::state_dir::<Self>(cx).map(|dir| state_file(&dir, &root));
         let quit = cx.on_app_quit(|store, _| store.write_at_quit());
         let mut store = BreakpointStore {
             marks: LineMarks::new(root),
@@ -292,11 +207,7 @@ impl BreakpointStore {
         // One small file, read once per root before any editor opens a
         // file in it, so nothing done meanwhile has to be merged with it.
         if let Some(path) = store.file.clone() {
-            let read = match fs::read(&path) {
-                Ok(bytes) => store.read(&bytes),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error.to_string()),
-            };
+            let read = store::read_state(&path, |bytes| store.read(bytes));
             if let Err(error) = read {
                 let file = path.display().to_string();
                 let message = tr!(
@@ -704,11 +615,13 @@ impl BreakpointStore {
 
     /// Follows `editor`'s file from now on, placing its breakpoints in
     /// its buffer if it's the first editor of that buffer.
+    #[cfg(test)]
     pub(crate) fn attach(&mut self, editor: &Entity<EditorView>, cx: &mut Context<Self>) {
         self.attach_editor(editor, cx);
     }
 
     /// Stops following `editor`'s file.
+    #[cfg(test)]
     pub(crate) fn detach(&mut self, editor: &Entity<EditorView>, cx: &mut Context<Self>) {
         self.detach_editor(editor, cx);
     }
@@ -722,74 +635,15 @@ impl Workbench {
     }
 }
 
-/// A window's part: the root it handed editors to the store of, and the
-/// editors it handed.
-#[derive(Default)]
-struct Handed {
-    root: Option<PathBuf>,
-    store: Option<WeakEntity<BreakpointStore>>,
-    editors: HashMap<EntityId, WeakEntity<EditorView>>,
-}
-
 /// Hands each window's file editors to its root's store as they open,
 /// and takes them back as they close or the root changes.
 pub(crate) fn init(cx: &mut App) {
-    cx.observe_new(|workbench: &mut Workbench, window, cx| {
-        if window.is_none() {
-            return;
+    store::follow_workbenches(cx, |_| {
+        let mut handed = Handed::<BreakpointStore>::default();
+        move |workbench, cx| {
+            let root = workbench.root().map(Path::to_owned);
+            let editors = workbench.file_editors(cx);
+            handed.follow(root, editors, BreakpointStore::for_root, cx);
         }
-        let handed = Rc::new(RefCell::new(Handed::default()));
-        cx.observe_self({
-            let handed = handed.clone();
-            move |workbench, cx| hand(workbench, &handed, cx)
-        })
-        .detach();
-        hand(workbench, &handed, cx);
-    })
-    .detach();
-}
-
-fn hand(workbench: &mut Workbench, handed: &Rc<RefCell<Handed>>, cx: &mut Context<Workbench>) {
-    let Ok(mut handed) = handed.try_borrow_mut() else {
-        return;
-    };
-    let root = workbench.root().map(Path::to_owned);
-    if root != handed.root {
-        if let Some(store) = handed.store.take().and_then(|store| store.upgrade()) {
-            let editors = std::mem::take(&mut handed.editors);
-            for editor in editors.values().filter_map(WeakEntity::upgrade) {
-                store.update(cx, |store, cx| store.detach(&editor, cx));
-            }
-        }
-        handed.store = root
-            .as_deref()
-            .map(|root| BreakpointStore::for_root(root, cx).downgrade());
-        handed.root = root;
-    }
-    let Some(store) = handed.store.as_ref().and_then(WeakEntity::upgrade) else {
-        return;
-    };
-    let editors = workbench.file_editors(cx);
-    let gone: Vec<EntityId> = (handed.editors.keys())
-        .filter(|id| !editors.iter().any(|editor| editor.entity_id() == **id))
-        .copied()
-        .collect();
-    for id in gone {
-        if let Some(editor) = handed
-            .editors
-            .remove(&id)
-            .and_then(|editor| editor.upgrade())
-        {
-            store.update(cx, |store, cx| store.detach(&editor, cx));
-        }
-    }
-    for editor in editors {
-        if handed.editors.contains_key(&editor.entity_id()) {
-            continue;
-        }
-        handed
-            .editors
-            .insert(editor.entity_id(), editor.downgrade());
-        store.update(cx, |store, cx| store.attach(&editor, cx));
-    }
+    });
 }

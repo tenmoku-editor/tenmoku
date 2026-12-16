@@ -79,6 +79,7 @@ use crate::{
     Workbench,
     find_bar::FindOp,
     lane_worktree::MadeError,
+    name_prompt::{Answer, NamePrompt},
     pane_toolbar,
     picker::{Picker, PickerDelegate},
     task_defs::{Task, TaskCommand},
@@ -2945,12 +2946,13 @@ mod terminal_suggestion_tests;
 
 /// `terminal.rename`'s picker: the name as typed, and one row that applies
 /// it, or clears the custom name when it's empty.
-pub(crate) struct RenameTerminal {
+pub(crate) type RenameTerminal = NamePrompt<SessionName>;
+
+/// [`RenameTerminal`]'s answer.
+pub(crate) struct SessionName {
     terminal: gpui::WeakEntity<TerminalPanel>,
     /// The view id of the session it names.
     id: gpui::EntityId,
-    /// The query, trimmed.
-    name: String,
 }
 
 impl RenameTerminal {
@@ -2960,67 +2962,41 @@ impl RenameTerminal {
         id: EntityId,
         label: &str,
     ) -> Self {
-        Self {
-            terminal,
-            id,
-            name: label.to_owned(),
-        }
-    }
-
-    /// Holds `label`, trimmed, as the name typed.
-    pub(crate) fn typed(&mut self, label: &str) {
-        self.name = label.trim().to_owned();
-    }
-
-    fn label(&self) -> String {
-        if self.name.is_empty() {
-            tr!("workbench-terminal-rename-clear").to_string()
-        } else {
-            tr!("workbench-terminal-rename-to", name = &self.name).to_string()
-        }
+        let mut prompt = NamePrompt::asking(SessionName { terminal, id }, None);
+        prompt.typed(label);
+        prompt
     }
 }
 
-impl PickerDelegate for RenameTerminal {
-    fn update_matches(&mut self, query: String, cx: &mut Context<Picker<Self>>) {
-        self.name = query.trim().to_owned();
-        cx.notify();
-        let picker = cx.entity();
-        // `Picker::matches_updated` borrows the picker, which is being
-        // updated now.
-        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
-    }
-
-    fn match_count(&self) -> usize {
-        1
-    }
-
-    fn match_id(&self, _: usize) -> gpui::SharedString {
-        "rename".into()
-    }
-
-    fn render_match(&self, _: usize, _: bool, _: &App) -> gpui::AnyElement {
-        use gpui::{IntoElement as _, ParentElement as _};
-        gpui::div().child(self.label()).into_any_element()
+impl Answer for SessionName {
+    fn id(&self) -> &'static str {
+        "rename"
     }
 
     /// The row's text: the name it gives the shell.
-    fn match_label(&self, _: usize, _: &App) -> gpui::SharedString {
-        self.label().into()
+    fn label(&self, typed: &str) -> gpui::SharedString {
+        match typed.trim() {
+            "" => tr!("workbench-terminal-rename-clear"),
+            name => tr!("workbench-terminal-rename-to", name = name),
+        }
     }
 
-    fn confirm(&mut self, _: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
+    fn confirm(
+        &mut self,
+        typed: &str,
+        window: &mut Window,
+        cx: &mut Context<Picker<RenameTerminal>>,
+    ) {
         if let Some(terminal) = self.terminal.upgrade() {
-            let (id, name) = (self.id, self.name.clone());
+            let (id, name) = (self.id, typed.trim().to_owned());
             terminal.update(cx, |terminal, cx| {
                 terminal.set_name(id, &name, cx);
                 terminal.focus_session(id, window, cx);
             });
         }
-        true
     }
 
-    fn dismissed(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+    fn dismissed(&mut self, window: &mut Window, cx: &mut App) {
         if let Some(terminal) = self.terminal.upgrade() {
             let id = self.id;
             terminal.update(cx, |terminal, cx| terminal.focus_session(id, window, cx));
@@ -3029,6 +3005,10 @@ impl PickerDelegate for RenameTerminal {
 
     fn status(&self) -> Option<gpui::SharedString> {
         Some(tr!("workbench-terminal-rename-status"))
+    }
+
+    fn fills_width(&self) -> bool {
+        false
     }
 }
 

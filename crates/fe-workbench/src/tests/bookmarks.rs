@@ -501,3 +501,63 @@ fn vim_marks_are_untouched(cx: &mut TestAppContext) {
     assert_eq!(glyphs(&o.editor, o.cx), [(3, "Bookmark".to_owned())]);
     assert_eq!(listed(&o.store, o.cx), [("a.txt".to_owned(), 4, None)]);
 }
+
+/// Another window of the app on `root`, with no file open.
+fn another_window(
+    root: &Path,
+    cx: &mut VisualTestContext,
+) -> (Entity<Workbench>, VisualTestContext) {
+    let launch = Launch {
+        root: Some(root.to_owned()),
+        file: None,
+    };
+    let window = cx.add_window(move |window, cx| {
+        let theme = EditorTheme::default_dark(cx);
+        Workbench::new(launch, theme, EditorSettings::default(), window, cx)
+    });
+    let workbench = window.root(cx).unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.focus(&workbench.focus_handle(cx), cx);
+    });
+    draw(&mut cx);
+    (workbench, cx)
+}
+
+#[gpui::test]
+fn another_window_goes_to_the_line_in_its_own_buffer(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    let o = opened(cx, state.path());
+    caret_to(&o.editor, 3, o.cx);
+    run_command("bookmarks.toggle", o.cx);
+    // Unsaved lines above it, in this window's buffer alone.
+    o.editor.update(o.cx, |editor, cx| {
+        editor.model_mut().set_cursor(0);
+        editor.model_mut().insert("new\nnewer\n");
+        cx.notify();
+    });
+    draw(o.cx);
+    assert_eq!(glyphs(&o.editor, o.cx), [(5, "Bookmark".to_owned())]);
+
+    for by_picker in [false, true] {
+        let (workbench, mut cx) = another_window(&o.root, o.cx);
+        match by_picker {
+            false => run_command("bookmarks.next", &mut cx),
+            true => {
+                run_command("bookmarks.list", &mut cx);
+                cx.simulate_keystrokes("enter");
+                draw(&mut cx);
+            }
+        }
+        let editor = workbench
+            .read_with(&cx, |workbench, cx| workbench.active_editor(cx).cloned())
+            .expect("opened");
+        let row = editor.read_with(&cx, |editor, _| {
+            let model = editor.model();
+            let head = model.primary_selection().head();
+            model.text().offset_to_point(head).row
+        });
+        assert_eq!(row, 3, "by picker: {by_picker}");
+    }
+}

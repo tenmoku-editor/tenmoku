@@ -39,6 +39,8 @@
 //! Untitled editors join once saved; an editor saved under a new path
 //! leaves the old path's marks where they are and takes the new path's.
 
+pub(crate) mod store;
+
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs, io,

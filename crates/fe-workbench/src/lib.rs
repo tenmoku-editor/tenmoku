@@ -116,6 +116,7 @@ mod lsp_consent_prompt;
 mod lsp_format;
 mod lsp_rename;
 pub mod memory_report;
+mod name_prompt;
 mod nav;
 mod nav_picker;
 mod notebook;

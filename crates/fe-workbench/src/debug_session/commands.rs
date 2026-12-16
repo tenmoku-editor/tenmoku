@@ -43,6 +43,7 @@ use kiln_shell::{ModalId, picker::joined_label};
 use super::{Debugger, OneShot, SentThen, canonical};
 use crate::{
     Workbench,
+    name_prompt::{Answer, NamePrompt},
     picker::{Picker, PickerDelegate},
     workbench::toast::{self, Toast},
 };
@@ -293,12 +294,10 @@ impl Workbench {
     pub(crate) fn debug_start_with_args(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let modals = self.shell().read(cx).modals().clone();
         modals.update(cx, |layer, cx| layer.dismiss_modal(window, cx));
-        let delegate = ArgsPrompt {
+        let answer = StartArgs {
             workbench: cx.entity().downgrade(),
-            previous_focus: window.focused(cx),
-            args: Ok(Vec::new()),
-            query: String::new(),
         };
+        let delegate = NamePrompt::asking(answer, window.focused(cx));
         let placeholder = text!("workbench-debug-args-placeholder");
         let picker = cx.new(|cx| Picker::new(delegate, placeholder, fe_ui::ui_theme(cx), cx));
         picker.update(cx, |picker, cx| picker.show(window, cx));
@@ -545,70 +544,37 @@ pub(crate) fn split_args(text: &str) -> Result<Vec<String>, Incomplete> {
 
 /// `debug.start_with_args`' prompt: its one row starts with the arguments
 /// typed, or says what they lack.
-struct ArgsPrompt {
+type ArgsPrompt = NamePrompt<StartArgs>;
+
+/// [`ArgsPrompt`]'s answer.
+struct StartArgs {
     workbench: WeakEntity<Workbench>,
-    previous_focus: Option<FocusHandle>,
-    /// The arguments typed, or what they lack.
-    args: Result<Vec<String>, Incomplete>,
-    query: String,
 }
 
-impl ArgsPrompt {
-    fn label(&self) -> SharedString {
-        match &self.args {
+impl Answer for StartArgs {
+    fn id(&self) -> &'static str {
+        "debug-args"
+    }
+
+    fn label(&self, typed: &str) -> SharedString {
+        match split_args(typed) {
             Err(Incomplete::Quote) => tr!("workbench-debug-args-unclosed"),
             Err(Incomplete::Escape) => tr!("workbench-debug-args-trailing-escape"),
             Ok(args) if args.is_empty() => tr!("workbench-debug-args-none"),
-            Ok(_) => tr!("workbench-debug-args-start", args = self.query.trim()),
+            Ok(_) => tr!("workbench-debug-args-start", args = typed.trim()),
         }
     }
 
-    fn restore_focus(&mut self, window: &mut Window, cx: &mut App) {
-        if let Some(focus) = self.previous_focus.take() {
-            window.focus(&focus, cx);
-        }
-    }
-}
-
-impl PickerDelegate for ArgsPrompt {
-    fn update_matches(&mut self, query: String, cx: &mut Context<Picker<Self>>) {
-        self.args = split_args(&query);
-        self.query = query;
-        cx.notify();
-        let picker = cx.entity();
-        // `Picker::matches_updated` borrows the picker, which is being
-        // updated now.
-        cx.defer(move |cx| picker.update(cx, |picker, cx| picker.matches_updated(true, cx)));
+    /// Not while a quote is open.
+    fn accepts(&self, typed: &str) -> bool {
+        split_args(typed).is_ok()
     }
 
-    fn match_count(&self) -> usize {
-        1
-    }
-
-    fn match_id(&self, _: usize) -> SharedString {
-        "debug-args".into()
-    }
-
-    fn render_match(&self, _: usize, _: bool, cx: &App) -> AnyElement {
-        let line = div().truncate().child(self.label());
-        match &self.args {
-            Ok(_) => line,
-            Err(_) => line.text_color(fe_ui::ui_theme(cx).muted_text),
-        }
-        .into_any_element()
-    }
-
-    fn match_label(&self, _: usize, _: &App) -> SharedString {
-        self.label()
-    }
-
-    /// Takes the arguments, unless a quote is open, and shows the
-    /// configurations to start with them.
-    fn confirm(&mut self, _: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
-        let Ok(args) = self.args.clone() else {
-            return false;
+    /// Takes the arguments and shows the configurations to start with them.
+    fn confirm(&mut self, typed: &str, window: &mut Window, cx: &mut Context<Picker<ArgsPrompt>>) {
+        let Ok(args) = split_args(typed) else {
+            return;
         };
-        self.restore_focus(window, cx);
         if let Some(workbench) = self.workbench.upgrade() {
             // The configuration picker replaces this one in the modal
             // layer, so it shows once this one has gone.
@@ -616,15 +582,6 @@ impl PickerDelegate for ArgsPrompt {
                 workbench.update(cx, |workbench, cx| workbench.start_with(args, window, cx));
             });
         }
-        true
-    }
-
-    fn dismissed(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        self.restore_focus(window, cx);
-    }
-
-    fn rows_fill_width(&self) -> bool {
-        true
     }
 }
 
