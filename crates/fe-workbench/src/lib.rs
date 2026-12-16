@@ -211,6 +211,7 @@ mod title_bar;
 pub mod todo_comments;
 mod toolbar_picker;
 mod trust;
+mod undo_tree_panel;
 pub mod update_check;
 mod user_snippets;
 mod whats_new;

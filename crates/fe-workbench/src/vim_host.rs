@@ -182,6 +182,18 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The Undo Tree panel's, from any editor: a tab's, a diff side or
+        // the commit box.
+        if let HostCommand::User {
+            name,
+            bang,
+            range,
+            args,
+        } = &command
+            && self.undotree_ex(name, *bang, range.is_some(), args, window, cx)
+        {
+            return;
+        }
         if self.tab_of(&editor, cx).is_none() {
             return git_commands::owned_host_command(self, editor, command, window, cx);
         }

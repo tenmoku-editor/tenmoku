@@ -953,6 +953,13 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `todo.next` | Next TODO Comment | — | — |
 | `todo.previous` | Previous TODO Comment | — | — |
 
+## `undo_tree`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `undo_tree.show` | Show Undo Tree | — | — |
+| `undo_tree.toggle` | Toggle Undo Tree | — | — |
+
 ## `view`
 
 | ID | Title | macOS | Linux and Windows |

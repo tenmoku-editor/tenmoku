@@ -413,7 +413,7 @@ const MIN_LANES: usize = 3;
 
 /// How many lanes `row`'s graph cell is wide: [`MIN_LANES`], or the more it
 /// reaches across, which pushes its own summary out and no other row's.
-fn cell_lanes(row: &GraphRow) -> usize {
+pub(crate) fn cell_lanes(row: &GraphRow) -> usize {
     lanes(row).max(MIN_LANES)
 }
 
@@ -2816,8 +2816,10 @@ mod rail_hooks {
 }
 
 /// What the tests see of the rows drawn, by the row's index in the list.
+/// Another list drawing [`graph_cell`]s (the Undo Tree panel's) passes the
+/// default, whose notes no test reads.
 #[derive(Clone, Default)]
-struct RowsProbe(#[cfg(test)] Rc<RefCell<RowsSeen>>);
+pub(crate) struct RowsProbe(#[cfg(test)] Rc<RefCell<RowsSeen>>);
 
 #[cfg(test)]
 #[derive(Default)]
@@ -2969,7 +2971,7 @@ fn rail_cell(
 
 /// A commit's graph cell, [`LANE_WIDTH`] per lane of `lanes`: its row's
 /// lines and its dot, a ring for a merge.
-fn graph_cell(
+pub(crate) fn graph_cell(
     row: GraphRow,
     graph: GraphColors,
     merge: bool,
@@ -2990,7 +2992,7 @@ fn graph_cell(
 /// to the middle and of its bottom half from the middle to the bottom
 /// edge, then the commit's dot. A merge's is a ring the lines meeting it
 /// stop at, so the row's background, selected or hovered, shows inside.
-fn paint_graph(
+pub(crate) fn paint_graph(
     bounds: Bounds<Pixels>,
     row: &GraphRow,
     graph: &GraphColors,

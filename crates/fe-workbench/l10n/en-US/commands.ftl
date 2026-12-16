@@ -443,6 +443,9 @@ command-todo-list = Search TODO Comments
 command-todo-next = Next TODO Comment
 command-todo-previous = Previous TODO Comment
 
+command-undo_tree-show = Show Undo Tree
+command-undo_tree-toggle = Toggle Undo Tree
+
 command-view-toggle_breadcrumbs = Toggle Breadcrumbs
 command-view-toggle_status_bar = Toggle Status Bar
 

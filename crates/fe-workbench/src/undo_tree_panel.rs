@@ -1,0 +1,520 @@
+//! The Undo Tree panel: the active editor's undo history as a tree, as
+//! nvim's undotree plugin shows it (`Buffer::undo_tree`, T2387). Each
+//! change made after an undo starts a branch, and the redos it would once
+//! have discarded stay as another.
+//!
+//! - **Where.** In the sidebar, made the first time `undo_tree.show` or
+//!   `undo_tree.toggle` runs, and on the rail from its first showing.
+//!   Showing it focuses it; `undo_tree.toggle` hides it again, focusing
+//!   the editor. With vim on, `:UndotreeToggle`, `:UndotreeShow`,
+//!   `:UndotreeHide` and `:UndotreeFocus` do the same
+//!   ([`Workbench::undotree_ex`]).
+//! - **What.** One row per state, the newest change first and "Original",
+//!   the text before the first change kept, last. A row has its lane in
+//!   the tree ([`graph_rows`]: the git Graph's layout, drawn by its
+//!   painter), its change number, how long ago it was made, the bytes it
+//!   inserted and removed, a mark if it was saved, and a mark on the
+//!   current state. The rows are a kiln-ui [`List`].
+//! - **Following.** It shows the active editor's tree for the edits made
+//!   in that editor, the user's ([`Origin::User`]). The Workbench tells it
+//!   what to follow each frame ([`Workbench::follow_undo_tree`]), as it
+//!   tells Lean Goals: the tree is read again when another buffer is
+//!   active, or its history ([`fe_buffer::Buffer::history_revision`])
+//!   changes, or it's saved, which the buffer's [`BufferEvent::Saved`]
+//!   tells, as a save doesn't change the revision. Hidden, it reads
+//!   nothing. With no text editor
+//!   active, an empty state says to open one.
+
+use std::time::{Duration, SystemTime};
+
+use fe_buffer::{BufferEvent, BufferId, Origin, Subscription, UndoTree};
+use fe_git::graph::{GraphLayout, GraphRow};
+use fe_ui::{EmptyState, Icon, List, ListRow, OwnedRows, RowState, RowsOwner};
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Window, div, px, svg,
+};
+use kiln_l10n::{tr, verbatim};
+
+use crate::{
+    DockPanel, Workbench,
+    dock::{DockOp, SidebarPanel},
+    workbench::git_commands::git_log::{GraphColors, RowsProbe, cell_lanes, graph_cell},
+    workbench_commands::local_history_view::{stamp, when},
+};
+
+/// The panel in the sidebar: on the rail once it has shown; focused when
+/// shown.
+pub(crate) const SIDEBAR: SidebarPanel = SidebarPanel {
+    panel: crate::DockPanel::new("undo_tree"),
+    name: verbatim!("Undo Tree"),
+    icon: Icon::Undo,
+    show_command: "undo_tree.show",
+    show_op: DockOp::ShowUndoTree,
+    order: 120,
+    always_on_rail: false,
+    focus_on_show: true,
+};
+
+/// The lanes of `tree`'s rows, one per state as the panel lists them: its
+/// nodes newest first, then the root. Each node goes to the git Graph's
+/// layout as a commit whose one parent is the state it was made from, so a
+/// branch is laid out as a git branch is; the root has no parent.
+pub(crate) fn graph_rows(tree: &UndoTree) -> Vec<GraphRow> {
+    let mut layout = GraphLayout::new();
+    let nodes = tree.nodes.iter().rev();
+    let mut rows: Vec<GraphRow> = nodes
+        .map(|node| layout.push(&node.seq.to_string(), &[node.parent.to_string()]))
+        .collect();
+    rows.push(layout.push(&0.to_string(), &[]));
+    rows
+}
+
+/// One state of the tree, as its row shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Row {
+    /// Its change number; 0 for the root, "Original".
+    pub(crate) seq: u64,
+    /// When the change was made; none for the root.
+    pub(crate) at: Option<SystemTime>,
+    pub(crate) inserted: usize,
+    pub(crate) removed: usize,
+    /// A save was made at this state.
+    pub(crate) saved: bool,
+    /// It's the current state.
+    pub(crate) current: bool,
+}
+
+/// The rows of `tree`, in the order [`graph_rows`] lays them out.
+fn rows(tree: &UndoTree) -> Vec<Row> {
+    let nodes = tree.nodes.iter().rev().map(|node| Row {
+        seq: node.seq,
+        at: Some(SystemTime::UNIX_EPOCH + Duration::from_millis(node.at_unix_ms)),
+        inserted: node.inserted,
+        removed: node.removed,
+        saved: !node.saves.is_empty(),
+        current: tree.current == node.seq,
+    });
+    let root = Row {
+        seq: 0,
+        at: None,
+        inserted: 0,
+        removed: 0,
+        saved: !tree.root_saves.is_empty(),
+        current: tree.current == 0,
+    };
+    nodes.chain([root]).collect()
+}
+
+impl Row {
+    /// Its first text: "Change 3", or "Original" for the root.
+    fn change(&self) -> SharedString {
+        match self.seq {
+            0 => tr!("workbench-undo-tree-original"),
+            seq => tr!("workbench-undo-tree-change", seq = seq),
+        }
+    }
+
+    /// Its number as the row shows it: "3", or "Original" for the root.
+    pub(crate) fn number(&self) -> SharedString {
+        match self.seq {
+            0 => tr!("workbench-undo-tree-original"),
+            seq => seq.to_string().into(),
+        }
+    }
+
+    /// How long before `now` it was made: under a day, how long ago, else
+    /// when ([`when`] and [`stamp`], as Local History says it). Nothing for
+    /// the root.
+    pub(crate) fn time(&self, now: SystemTime) -> Option<SharedString> {
+        let at = self.at?;
+        let (ago, count) = when(at, now);
+        Some(tr!(
+            "workbench-undo-tree-time",
+            ago = ago,
+            count = count,
+            stamp = stamp(at)
+        ))
+    }
+
+    /// `+inserted −removed`; nothing for the root.
+    pub(crate) fn size(&self) -> Option<SharedString> {
+        self.at.map(|_| {
+            tr!(
+                "workbench-undo-tree-size",
+                inserted = self.inserted as u64,
+                removed = self.removed as u64
+            )
+        })
+    }
+
+    /// What a screen reader says of it at `now`: its change number, time
+    /// and size, and whether it was saved and is current, in words.
+    pub(crate) fn name(&self, now: SystemTime) -> SharedString {
+        let yes = |on: bool| if on { "yes" } else { "no" };
+        match self.time(now) {
+            Some(time) => tr!(
+                "workbench-undo-tree-row",
+                change = self.change(),
+                time = time,
+                inserted = self.inserted as u64,
+                removed = self.removed as u64,
+                saved = yes(self.saved),
+                current = yes(self.current)
+            ),
+            None => tr!(
+                "workbench-undo-tree-row-original",
+                saved = yes(self.saved),
+                current = yes(self.current)
+            ),
+        }
+    }
+}
+
+/// What the panel was last told to follow: whether it shows, and the
+/// active editor's buffer, if one is active, as of its last history change
+/// and save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Followed {
+    visible: bool,
+    at: Option<At>,
+}
+
+/// A buffer as of its last history change ([`At::revision`]) and its last
+/// save, by how many saves the panel has seen of it: a save doesn't change
+/// the revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct At {
+    buffer: BufferId,
+    revision: u64,
+    saves: u64,
+}
+
+/// The active buffer's events, for its saves, and how many it has seen.
+struct Saves {
+    buffer: BufferId,
+    events: Subscription,
+    count: u64,
+}
+
+pub(crate) struct UndoTreePanel {
+    /// What it was last told to follow; none before the first follow.
+    followed: Option<Followed>,
+    /// The active buffer's saves; none with no text editor active.
+    saves: Option<Saves>,
+    /// Whether a text editor was active when the tree was last read.
+    editor: bool,
+    rows: Vec<Row>,
+    graph: Vec<GraphRow>,
+    /// The graph cell's width in lanes: the widest row's.
+    lanes: usize,
+    /// How many trees it has read, the rows' ids' part.
+    read: u64,
+    /// The rows: their selection, keys and scrolling.
+    list: Entity<List<OwnedRows<Self>>>,
+    /// The list's.
+    focus: FocusHandle,
+}
+
+impl UndoTreePanel {
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        let rows = OwnedRows::new(cx.weak_entity());
+        let list = cx.new(|cx| List::new(rows, cx));
+        let focus = list.focus_handle(cx);
+        Self {
+            followed: None,
+            saves: None,
+            editor: false,
+            rows: Vec::new(),
+            graph: Vec::new(),
+            lanes: 0,
+            read: 0,
+            list,
+            focus,
+        }
+    }
+
+    pub(crate) fn title(&self, _: &App) -> SharedString {
+        tr!("workbench-undo-tree-title")
+    }
+
+    /// The buffer whose saves it counts.
+    fn saves_of(&self) -> Option<BufferId> {
+        self.saves.as_ref().map(|saves| saves.buffer)
+    }
+
+    /// Counts the saves of `buffer`, from its `events`, in place of
+    /// another's.
+    fn count_saves(&mut self, buffer: Option<(BufferId, Subscription)>) {
+        self.saves = buffer.map(|(buffer, events)| Saves {
+            buffer,
+            events,
+            count: 0,
+        });
+    }
+
+    /// How many saves it has seen of the buffer it counts, counting those
+    /// since it last looked.
+    fn saves(&mut self) -> u64 {
+        let Some(saves) = self.saves.as_mut() else {
+            return 0;
+        };
+        let events = saves.events.drain();
+        let saved = |event: &&BufferEvent| matches!(event, BufferEvent::Saved { .. });
+        saves.count += events.iter().filter(saved).count() as u64;
+        saves.count
+    }
+
+    /// Whether `followed` is what it was last told to follow.
+    fn follows(&self, followed: Followed) -> bool {
+        self.followed == Some(followed)
+    }
+
+    /// Shows `tree`, the active editor's, or the empty state if there's
+    /// none, following `followed`. `tree` is read only while the panel
+    /// shows: hidden, it keeps the rows it has.
+    fn follow(
+        &mut self,
+        followed: Followed,
+        tree: Option<Option<UndoTree>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.followed = Some(followed);
+        let Some(tree) = tree else {
+            return;
+        };
+        self.editor = tree.is_some();
+        (self.rows, self.graph) = match tree {
+            Some(tree) => (rows(&tree), graph_rows(&tree)),
+            None => Default::default(),
+        };
+        self.lanes = self.graph.iter().map(cell_lanes).max().unwrap_or(0);
+        self.read += 1;
+        let (count, read) = (self.rows.len(), self.read);
+        let id = SharedString::from(format!("{}{read}", verbatim!("undo-tree-")));
+        self.list.update(cx, |list, cx| {
+            list.delegate_mut().set_rows(count, id, read);
+            list.rows_changed(cx);
+        });
+        cx.notify();
+    }
+
+    fn empty_state(&self) -> EmptyState {
+        EmptyState::new()
+            .icon(Icon::Undo)
+            .heading(tr!("workbench-undo-tree-empty"))
+            .track_focus(&self.focus)
+    }
+}
+
+impl RowsOwner for UndoTreePanel {
+    fn render_list_row(
+        &mut self,
+        ix: usize,
+        state: RowState,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (Some(row), Some(graph)) = (self.rows.get(ix), self.graph.get(ix)) else {
+            return div().into_any_element();
+        };
+        let ui = fe_ui::ui_theme(cx);
+        let colors = GraphColors::new(cx);
+        let now = SystemTime::now();
+        let cell = graph_cell(
+            graph.clone(),
+            colors,
+            false,
+            self.lanes,
+            ix,
+            RowsProbe::default(),
+        );
+        let mark = |icon: Icon, color| {
+            svg()
+                .path(icon.path())
+                .size(px(12.))
+                .flex_none()
+                .text_color(color)
+        };
+        let muted = |text: SharedString| div().flex_none().text_color(ui.muted_text).child(text);
+        ListRow::new(state)
+            .px_2()
+            .gap_2()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(cell)
+            .child(div().flex_none().child(row.number()))
+            .children(row.time(now).map(muted))
+            .children(row.size().map(muted))
+            .child(div().flex_1())
+            .children(row.saved.then(|| mark(Icon::Save, ui.muted_text)))
+            .children(row.current.then(|| mark(Icon::CircleDot, ui.accent)))
+            .into_any_element()
+    }
+
+    /// Nothing yet: going to a state is part 2's.
+    fn list_row_confirmed(&mut self, _: usize, _: u64, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn list_name(&self, _: &App) -> SharedString {
+        tr!("workbench-undo-tree-list")
+    }
+
+    fn list_row_name(&self, ix: usize, _: &App) -> SharedString {
+        (self.rows.get(ix)).map_or_else(SharedString::default, |row| row.name(SystemTime::now()))
+    }
+
+    fn list_vim_keys(&self, cx: &App) -> bool {
+        fe_gpui::vim_enabled(cx)
+    }
+}
+
+impl Focusable for UndoTreePanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for UndoTreePanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui = fe_ui::ui_theme(cx);
+        let body = match self.editor {
+            true => (div().flex_1().min_h_0())
+                .child(self.list.clone())
+                .into_any_element(),
+            false => self.empty_state().into_any_element(),
+        };
+        div()
+            .debug_selector(|| "sidebar-panel".into())
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(ui.border)
+            .bg(ui.panel_background)
+            .text_color(ui.text)
+            .text_size(px(12.))
+            .child(body)
+    }
+}
+
+impl Workbench {
+    /// `undo_tree.show`: shows the Undo Tree panel, focused, made now if it
+    /// hasn't been.
+    pub(crate) fn show_undo_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock().read(cx).undo_tree().is_none() {
+            let panel = cx.new(UndoTreePanel::new);
+            self.dock()
+                .update(cx, |dock, cx| dock.set_undo_tree(panel.clone(), cx));
+        }
+        self.run_dock_op(DockOp::ShowUndoTree, window, cx);
+        // Its rows as of now, before the frame draws it.
+        self.follow_undo_tree(cx);
+    }
+
+    /// Hides the Undo Tree panel if it shows; focus in it goes to the
+    /// active editor.
+    pub(crate) fn hide_undo_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_bottom_tool(DockPanel::UndoTree.id(), window, cx);
+    }
+
+    /// `undo_tree.toggle`: hides the panel if it shows, else shows it as
+    /// `undo_tree.show` does.
+    pub(crate) fn toggle_undo_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tool_shown(DockPanel::UndoTree.id(), cx) {
+            self.hide_undo_tree(window, cx);
+        } else {
+            self.show_undo_tree(window, cx);
+        }
+    }
+
+    /// The undotree plugin's ex command `name`, typed with `bang`, a range
+    /// or `args`, if it's one this panel takes: `:UndotreeToggle`,
+    /// `:UndotreeShow`, `:UndotreeHide` and `:UndotreeFocus`, with nothing
+    /// more. False, doing nothing, for any other, which is answered as
+    /// any unknown command is.
+    pub(crate) fn undotree_ex(
+        &mut self,
+        name: &str,
+        bang: bool,
+        range: bool,
+        args: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if bang || range || !args.trim().is_empty() {
+            return false;
+        }
+        match name {
+            "UndotreeToggle" => self.toggle_undo_tree(window, cx),
+            "UndotreeShow" | "UndotreeFocus" => self.show_undo_tree(window, cx),
+            "UndotreeHide" => self.hide_undo_tree(window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Tells the Undo Tree panel, if it has been made, which editor is
+    /// active and whether the panel shows: called as the workbench renders,
+    /// so an edit, an undo, a save or another tab reaches it by the next
+    /// frame. It reads the tree again only when that has changed.
+    pub(crate) fn follow_undo_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.dock().read(cx).undo_tree().cloned() else {
+            return;
+        };
+        let visible = self.tool_shown(DockPanel::UndoTree.id(), cx);
+        let editor = self.active_editor(cx).cloned();
+        let buffer = editor
+            .as_ref()
+            .map(|editor| editor.read(cx).model().buffer().id());
+        if panel.read(cx).saves_of() != buffer {
+            let events = (editor.as_ref()).map(|editor| {
+                editor.update(cx, |view, _| view.model_mut().buffer_mut().subscribe())
+            });
+            panel.update(cx, |panel, _| panel.count_saves(buffer.zip(events)));
+        }
+        let saves = panel.update(cx, |panel, _| panel.saves());
+        let at = editor.as_ref().map(|editor| {
+            let buffer = editor.read(cx).model().buffer();
+            At {
+                buffer: buffer.id(),
+                revision: buffer.history_revision(),
+                saves,
+            }
+        });
+        let followed = Followed { visible, at };
+        if panel.read(cx).follows(followed) {
+            return;
+        }
+        // The editor's own edits are the user's.
+        let tree = visible.then(|| {
+            (editor.as_ref())
+                .map(|editor| editor.read(cx).model().buffer().undo_tree(&Origin::User))
+        });
+        panel.update(cx, |panel, cx| panel.follow(followed, tree, cx));
+    }
+}
+
+#[cfg(test)]
+impl UndoTreePanel {
+    /// The rows it lists, or none with the empty state.
+    pub(crate) fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    /// The lanes of its rows.
+    pub(crate) fn graph(&self) -> &[GraphRow] {
+        &self.graph
+    }
+
+    /// Whether it shows the empty state.
+    pub(crate) fn is_empty_state(&self) -> bool {
+        !self.editor
+    }
+}
+
+#[cfg(test)]
+#[path = "undo_tree_panel_tests.rs"]
+mod undo_tree_panel_tests;

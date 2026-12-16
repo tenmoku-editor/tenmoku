@@ -55,7 +55,7 @@ mod compare_saved;
 mod compare_saved_tests;
 
 #[path = "local_history_view.rs"]
-mod local_history_view;
+pub(crate) mod local_history_view;
 
 #[cfg(test)]
 #[path = "local_history_view_tests.rs"]
@@ -1631,6 +1631,20 @@ impl Workbench {
     fn show_lean_goals_command(&mut self, cx: &mut Cx<Self>) {
         self.ran(cx);
         self.show_lean_goals(cx.window, cx.cx);
+    }
+
+    /// Toggle Undo Tree
+    #[command(id = "undo_tree.toggle")]
+    fn toggle_undo_tree_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.toggle_undo_tree(cx.window, cx.cx);
+    }
+
+    /// Show Undo Tree
+    #[command(id = "undo_tree.show")]
+    fn show_undo_tree_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.show_undo_tree(cx.window, cx.cx);
     }
 
     // The Databases panel's (databases_panel.rs). Not offered in a remote

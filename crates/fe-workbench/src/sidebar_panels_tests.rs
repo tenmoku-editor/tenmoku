@@ -25,7 +25,7 @@ fn base() -> [(
     Icon,
     &'static str,
     DockOp,
-); 12] {
+); 13] {
     [
         (
             DockPanel::Explorer,
@@ -122,6 +122,14 @@ fn base() -> [(
             Icon::Database,
             "database.show",
             DockOp::ShowDatabases,
+        ),
+        (
+            DockPanel::UndoTree,
+            "Undo Tree",
+            "undo_tree",
+            Icon::Undo,
+            "undo_tree.show",
+            DockOp::ShowUndoTree,
         ),
     ]
 }
@@ -271,6 +279,7 @@ fn the_rail_always_has_the_base_five() {
             DockPanel::CallHierarchy,
             DockPanel::Quickfix,
             DockPanel::Databases,
+            DockPanel::UndoTree,
         ]
     );
 }
@@ -343,6 +352,7 @@ fn each_panels_show_command_shows_it(cx: &mut TestAppContext) {
         DockPanel::Quickfix,
         DockPanel::LeanGoals,
         DockPanel::Databases,
+        DockPanel::UndoTree,
     ];
     for panel in order {
         dispatch(panel.show_command(), cx);

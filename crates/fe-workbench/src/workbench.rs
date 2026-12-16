@@ -1374,6 +1374,7 @@ impl Render for Workbench {
         window.set_window_title(&self.active.read(cx).title(cx));
         let followed = self.follow_active_editor(window, cx);
         self.follow_lean_goals(cx);
+        self.follow_undo_tree(cx);
         self.follow_sql(cx);
         self.land_problem(window, cx);
         // Once the frame says what's in view.

@@ -46,7 +46,7 @@ const LOCAL_HISTORY_PICKER: ModalId = ModalId("local_history");
 const RELATIVE_UNDER: u64 = 24 * 60 * 60;
 
 /// `time` in local time: `2026-11-01 14:05`.
-pub(super) fn stamp(time: SystemTime) -> String {
+pub(crate) fn stamp(time: SystemTime) -> String {
     // A time before the epoch reads as the epoch.
     local(unix_seconds(time).max(0)).map_or_else(
         || String::from("1970-01-01 00:00"),
@@ -63,7 +63,7 @@ pub(super) fn stamp(time: SystemTime) -> String {
 /// arguments: how long ago under a day (`now`, or a count of `minutes` or
 /// `hours`), else `stamp`, its [`stamp`] shown, as for one from the
 /// future, the clock having moved back.
-fn when(time: SystemTime, now: SystemTime) -> (&'static str, u64) {
+pub(crate) fn when(time: SystemTime, now: SystemTime) -> (&'static str, u64) {
     let Some(seconds) = (now.duration_since(time).ok())
         .map(|ago| ago.as_secs())
         .filter(|seconds| *seconds < RELATIVE_UNDER)
@@ -107,7 +107,7 @@ fn diff_label(entry: &Entry) -> String {
 /// The replacements turning `old` into `new`, ascending and disjoint, as a
 /// buffer's edit takes them: each run of rows that differs, without the bytes
 /// it starts and ends with in common.
-pub(super) fn restore_edits(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
+pub(crate) fn restore_edits(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
     let mut input = InternedInput::default();
     input.update_before(old.split_inclusive('\n'));
     input.update_after(new.split_inclusive('\n'));
