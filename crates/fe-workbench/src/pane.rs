@@ -1388,9 +1388,22 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_serial += 1;
+        self.land_open(path, reveal, preview, window, cx);
+    }
+
+    /// What [`Pane::open_tab`] does under the serial it takes: also how an
+    /// open that waited for a Save As goes on, as the same open still.
+    fn land_open(
+        &mut self,
+        path: PathBuf,
+        reveal: Option<Reveal>,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.keep_focus = None;
         self.reveal = None;
-        self.open_serial += 1;
         // Where the tab goes, if it's placed ([`Pane::open_after`]): kept
         // below by an open that waits, and dropped by any other.
         let place = self.place_after.remove(&path);
@@ -1518,7 +1531,7 @@ impl Pane {
                         pane.place_after
                             .extend(place.map(|after| (path.clone(), after)));
                         let preview = intent == Some(Intent::Preview);
-                        pane.open_tab(path, reveal, preview, window, cx);
+                        pane.land_open(path, reveal, preview, window, cx);
                     } else {
                         pane.restores.remove(&path);
                     }

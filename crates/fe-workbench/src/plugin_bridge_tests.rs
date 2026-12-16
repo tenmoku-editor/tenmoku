@@ -887,3 +887,29 @@ fn bridge_open_keeps_a_later_selection_over_a_pending_range(cx: &mut TestAppCont
     let others = selected.iter().filter(|shown| **shown == ranged).count();
     assert_eq!(others, 1, "{selected:?}");
 }
+
+#[gpui::test]
+fn bridge_open_selects_a_range_after_waiting_behind_a_save_as(cx: &mut TestAppContext) {
+    let dir = start(cx, "alpha\n", false);
+    let root = dir.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("a.txt");
+    fs::write(&path, "eta theta\niota kappa\n").unwrap();
+    let window = trusted_window(cx, &root);
+    let destination = Destination {
+        root: root.clone(),
+        path: path.clone(),
+        start: Position { line: 0, byte: 4 },
+        end: Position { line: 1, byte: 4 },
+    };
+
+    let identity = crate::open::file_identity(&path);
+    let saving = crate::open::reserve(fe_buffer::Buffer::new("").id(), path.clone(), identity);
+    cx.update(|cx| super::open(destination, cx)).unwrap();
+    draw(cx, window);
+    assert!(editors(cx, window).is_empty(), "waiting");
+
+    drop(saving);
+    draw(cx, window);
+    assert_eq!(shown(cx, window), (path, "theta\niota".to_owned(), true));
+}
