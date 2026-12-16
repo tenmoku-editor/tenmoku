@@ -433,3 +433,41 @@ fn a_special_file_is_refused_unread(cx: &mut TestAppContext) {
     }
     assert_eq!(diffs(&workbench, cx), Vec::<Entity<DiffView>>::new());
 }
+
+#[gpui::test]
+fn range_rows_join_in_order_from_the_anchor(cx: &mut TestAppContext) {
+    let (_dir, _root, workbench, panel, cx) = workbench(cx);
+    let cmd = Modifiers::secondary_key();
+
+    // a.txt to c.txt joins a, b, c: a.txt leaving leaves b.txt first.
+    click_row(&panel, "a.txt", cx);
+    click_row_with(&panel, "c.txt", Modifiers::shift(), cx);
+    click_row_with(&panel, "a.txt", cmd, cx);
+    compare_selected(&panel, "b.txt", cx);
+    assert_eq!(active_title(&workbench, cx), "c.txt (b.txt ↔ c.txt)");
+
+    // A range up from c.txt joins c, b, a: c.txt leaving leaves b.txt first.
+    click_row(&panel, "c.txt", cx);
+    click_row_with(&panel, "a.txt", Modifiers::shift(), cx);
+    click_row_with(&panel, "c.txt", cmd, cx);
+    compare_selected(&panel, "a.txt", cx);
+    assert_eq!(active_title(&workbench, cx), "a.txt (b.txt ↔ a.txt)");
+
+    // Extending a range keeps the rows it had: a, b, then c.
+    click_row(&panel, "a.txt", cx);
+    click_row_with(&panel, "b.txt", Modifiers::shift(), cx);
+    click_row_with(&panel, "c.txt", Modifiers::shift(), cx);
+    click_row_with(&panel, "a.txt", cmd, cx);
+    compare_selected(&panel, "b.txt", cx);
+    assert_eq!(active_title(&workbench, cx), "c.txt (b.txt ↔ c.txt)");
+
+    // A row deselected and selected again goes to the end: b, c, a, then
+    // c.txt leaves.
+    click_row(&panel, "a.txt", cx);
+    click_row_with(&panel, "c.txt", Modifiers::shift(), cx);
+    click_row_with(&panel, "a.txt", cmd, cx);
+    click_row_with(&panel, "a.txt", cmd, cx);
+    click_row_with(&panel, "c.txt", cmd, cx);
+    compare_selected(&panel, "b.txt", cx);
+    assert_eq!(active_title(&workbench, cx), "a.txt (b.txt ↔ a.txt)");
+}

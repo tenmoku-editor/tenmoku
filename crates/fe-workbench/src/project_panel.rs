@@ -2081,16 +2081,27 @@ impl ProjectPanel {
         };
         let anchor = tree.rows(from..from + 1).next().map(|row| row.id);
         let (low, high) = (from.min(ix), from.max(ix));
-        let rows = self.list_rows(0..self.list_count());
-        let multi = (rows.into_iter())
+        let mut range: Vec<usize> = (self.list_rows(0..self.list_count()).into_iter())
             .filter(|row| (low..=high).contains(row))
+            .collect();
+        // The rows join in the order the range reaches them: outwards from
+        // the anchor.
+        range.sort_by_key(|row| row.abs_diff(from));
+        let range: Vec<NodeId> = (range.into_iter())
             .filter_map(|row| Some(tree.rows(row..row + 1).next()?.id))
             .collect();
+        let multi: HashSet<NodeId> = range.iter().copied().collect();
+        let mut picked = self.picked.clone();
         if !self.make_primary(ix, cx) {
             return;
         }
+        picked.retain(|id| multi.contains(id));
+        let joined: Vec<NodeId> = (range.into_iter())
+            .filter(|id| !picked.contains(id))
+            .collect();
+        picked.extend(joined);
+        self.picked = picked;
         self.multi = multi;
-        self.picked.retain(|id| self.multi.contains(id));
         self.anchor = anchor;
         self.selected_count_changed(cx);
     }
