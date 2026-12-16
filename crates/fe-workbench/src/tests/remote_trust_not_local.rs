@@ -7,7 +7,7 @@ use fe_config::recent::ProjectLocation;
 use fe_gpui::{EditorSettings, EditorTheme};
 use gpui::{Entity, TestAppContext};
 
-use super::draw;
+use super::{draw, ssh};
 use crate::{Launch, Workbench};
 
 /// A window on a temporary folder whose local trust is decided as trusted,
@@ -16,7 +16,7 @@ fn opened(cx: &mut TestAppContext, remote: bool) -> (Entity<Workbench>, tempfile
     let dir = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(dir.path()).unwrap();
     let location = match remote {
-        true => ProjectLocation::parse(&format!("ssh://neon{}", root.display())).unwrap(),
+        true => ssh(&root),
         false => ProjectLocation::Local(root.clone()),
     };
     cx.update(|cx| {
@@ -53,7 +53,7 @@ fn trust_this_folder_in_a_remote_window_decides_on_its_host(cx: &mut TestAppCont
     workbench.update(cx, |w, cx| w.set_root_trust(true, cx));
     cx.run_until_parked();
     assert!(workbench.read_with(cx, |w, _| w.root_trusted()));
-    let uri = kiln::core::layout::LocationKey::Remote(format!("ssh://neon{}", root.display()));
+    let uri = kiln::core::layout::LocationKey::Remote(ssh(&root).to_string());
     cx.update(|cx| {
         assert_eq!(
             kiln_shell::trust::decided_location_itself(&uri, cx),

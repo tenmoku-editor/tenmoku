@@ -381,6 +381,7 @@ mod workspace_focus_split;
 
 use std::{cell::Cell, path::Path, rc::Rc};
 
+use fe_config::recent::ProjectLocation;
 use fe_gpui::{EditorSettings, EditorTheme};
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use kiln_shell::PanelId;
@@ -400,6 +401,18 @@ impl crate::task_defs::ProjectFiles for Disk {
     fn exists(&self, path: &Path) -> bool {
         path.is_file()
     }
+}
+
+/// `root` on the ssh host `neon`.
+pub(crate) fn ssh(root: &Path) -> ProjectLocation {
+    // The path part is POSIX: on Windows `/C:/Users/...`, not `C:\Users\...`.
+    let root = root.to_string_lossy().replace('\\', "/");
+    let root = if root.starts_with('/') {
+        root
+    } else {
+        format!("/{root}")
+    };
+    ProjectLocation::parse(&format!("ssh://neon{root}")).unwrap()
 }
 
 /// A workbench for `launch` in a headless window, run until parked, and how

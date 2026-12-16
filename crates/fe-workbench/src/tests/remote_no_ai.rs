@@ -7,8 +7,6 @@
 //! The remote window is a workbench given a remote location over this
 //! machine's hosts: no connection is made.
 
-use std::path::Path;
-
 use fe_buffer::Buffer;
 use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_config::recent::ProjectLocation;
@@ -41,7 +39,7 @@ pub(super) fn opened(
     let path = root.join("a.rs");
     std::fs::write(&path, "fn a() {}\n").unwrap();
     let location = match remote {
-        true => ssh(&root),
+        true => super::ssh(&root),
         false => ProjectLocation::Local(root.clone()),
     };
     cx.update(|cx| {
@@ -65,18 +63,6 @@ pub(super) fn opened(
     });
     draw(cx);
     (workbench, cx, dir)
-}
-
-/// `root` on the ssh host `neon`.
-fn ssh(root: &Path) -> ProjectLocation {
-    // The path part is POSIX: on Windows `/C:/Users/...`, not `C:\Users\...`.
-    let root = root.to_string_lossy().replace('\\', "/");
-    let root = if root.starts_with('/') {
-        root
-    } else {
-        format!("/{root}")
-    };
-    ProjectLocation::parse(&format!("ssh://neon{root}")).unwrap()
 }
 
 /// The ids of the commands the palette lists, opened where focus is.
