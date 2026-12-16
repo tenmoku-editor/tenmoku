@@ -3284,8 +3284,13 @@ impl Render for Pane {
                             }
                         },
                     ))
+                    .when_some(
+                        crate::workbench_commands::reading_mode::key_listener(self, cx),
+                        |body, keys| body.capture_key_down(keys),
+                    )
                     .child(self.state.record_content_bounds())
                     .child(body)
+                    .children(crate::workbench_commands::reading_mode::layer(self, cx))
                     .children(crate::peek::layer(self))
                     .children(crate::notebook_images::layer(self))
                     .children(drop_layer),

@@ -297,8 +297,9 @@ impl MarkdownPreview {
 
 /// The preview's style: the font and metrics of `editor`, the source's
 /// theme, in the editor colours of the active theme where the host has set
-/// them ([`fe_gpui::set_editor_palette`]), and the chrome's.
-fn style(editor: &EditorTheme, cx: &App) -> MarkdownStyle {
+/// them ([`fe_gpui::set_editor_palette`]), and the chrome's. Reading
+/// mode's rendered doc comments are drawn in it too.
+pub(crate) fn style(editor: &EditorTheme, cx: &App) -> MarkdownStyle {
     let ui = ui_theme(cx);
     match cx.try_global::<ActivePalette>() {
         Some(ActivePalette(palette)) => {
@@ -315,7 +316,7 @@ const UNTITLED: &str = verbatim!("Untitled");
 
 /// The file links resolve against: the source's, or an untitled one in
 /// the root folder.
-fn doc_path(path: Option<&Path>, root: Option<&Path>) -> PathBuf {
+pub(crate) fn doc_path(path: Option<&Path>, root: Option<&Path>) -> PathBuf {
     match (path, root) {
         (Some(path), _) => path.to_owned(),
         (None, Some(root)) => root.join(UNTITLED),
@@ -514,13 +515,19 @@ impl Workbench {
         if pane != *self.pane() {
             self.activate(pane.clone(), window, cx);
         }
-        let reveal = line.map(|row| Reveal {
-            row,
-            columns: 0..0,
-            within_row: true,
-        });
+        let reveal = line_reveal(line);
         pane.update(cx, |pane, cx| pane.open_at(path, reveal, window, cx));
     }
+}
+
+/// Where a link to a file puts the caret: the start of the `#L12` line it
+/// names, if it names one.
+pub(crate) fn line_reveal(line: Option<u32>) -> Option<Reveal> {
+    line.map(|row| Reveal {
+        row,
+        columns: 0..0,
+        within_row: true,
+    })
 }
 
 /// Whether `editor` shows Markdown: by its syntax, or, while its language

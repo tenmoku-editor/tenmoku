@@ -477,6 +477,10 @@ command = "window.toggle_fullscreen"
 title_key = "keymap-menu-toggle-zen-mode"
 command = "workbench.toggle_zen_mode"
 
+[[menus.items]]
+title_key = "keymap-menu-toggle-reading-mode"
+command = "editor.toggle_reading_mode"
+
 [[menus]]
 title_key = "keymap-menu-go"
 

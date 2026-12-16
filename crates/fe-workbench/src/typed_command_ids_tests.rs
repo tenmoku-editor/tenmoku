@@ -687,6 +687,11 @@ const MOVED: &[(&str, &str, &str)] = &[
     ),
     ("editor.peek_definition", "Peek Definition", "editor"),
     ("editor.peek_references", "Peek References", "editor"),
+    (
+        "editor.toggle_reading_mode",
+        "Toggle Reading Mode",
+        "editor || ImageViewer || HexViewer",
+    ),
     ("peek.close", "Close Peek", "peek || peek_shown"),
     ("peek.open", "Open Peeked Definition", "peek"),
     (

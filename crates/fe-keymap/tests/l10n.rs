@@ -240,6 +240,7 @@ View
     diff.toggle_inline = Toggle Inline Diff
     window.toggle_fullscreen = Toggle Full Screen
     workbench.toggle_zen_mode = Toggle Zen Mode
+    editor.toggle_reading_mode = Toggle Reading Mode
 Go
     nav.back = Back
     nav.forward = Forward
@@ -368,6 +369,7 @@ View
     diff.toggle_inline = Toggle Inline Diff
     window.toggle_fullscreen = Toggle Full Screen
     workbench.toggle_zen_mode = Toggle Zen Mode
+    editor.toggle_reading_mode = Toggle Reading Mode
 Go
     nav.back = Back
     nav.forward = Forward

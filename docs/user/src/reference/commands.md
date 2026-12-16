@@ -322,6 +322,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `editor.toggle_block_comment` | Toggle Block Comment | <kbd>⌥⇧A</kbd> | <kbd>Alt+Shift+A</kbd> |
 | `editor.toggle_comment` | Toggle Line Comment | <kbd>⌘/</kbd> | <kbd>Ctrl+/</kbd> |
 | `editor.toggle_provenance` | Toggle Edit Provenance | — | — |
+| `editor.toggle_reading_mode` | Toggle Reading Mode | — | — |
 | `editor.toggle_soft_wrap` | Toggle Soft Wrap | <kbd>⌥Z</kbd> | <kbd>Alt+Z</kbd> |
 | `editor.transform_lowercase` | Transform to Lowercase | — | — |
 | `editor.transform_titlecase` | Transform to Title Case | — | — |

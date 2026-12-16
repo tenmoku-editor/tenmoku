@@ -104,6 +104,7 @@ keymap-menu-toggle-blame-annotations = Toggle Blame Annotations
 keymap-menu-toggle-inline-diff = Toggle Inline Diff
 keymap-menu-toggle-full-screen = Toggle Full Screen
 keymap-menu-toggle-zen-mode = Toggle Zen Mode
+keymap-menu-toggle-reading-mode = Toggle Reading Mode
 
 ## Go
 

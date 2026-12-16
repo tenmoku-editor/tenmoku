@@ -43,3 +43,24 @@ workbench-status-operations-title = Background operations
 # own name: a task run, or other background work.
 workbench-status-operation-source-run = Task
 workbench-status-operation-source-other = Background
+
+## Reading mode (reading_mode.rs)
+
+# On the left while the active editor is in reading mode; a click leaves it.
+workbench-status-reading = Reading
+# The same, for a file too long to parse whole: nothing renders or folds.
+workbench-status-reading-too-long = Reading: too long to render doc comments
+# The first key typed while reading, which edits nothing. $key is the key
+# that runs Toggle Reading Mode, as this platform prints it, such as "⌘R".
+workbench-status-reading-keys = Reading mode: press { $key } to edit
+# The same, with no key bound to Toggle Reading Mode.
+workbench-status-reading-keys-unbound = Reading mode: run Toggle Reading Mode to edit
+# Under a rendered doc comment cut short: a click shows it whole.
+workbench-status-reading-more = … more
+# Toasts for Toggle Reading Mode where it doesn't apply.
+workbench-status-reading-not-markdown = Reading mode doesn't apply to Markdown: use Markdown: Toggle Preview
+workbench-status-reading-not-diff = Reading mode isn't available in a diff
+workbench-status-reading-not-peek = Reading mode isn't available in a peek
+workbench-status-reading-not-hex = Reading mode isn't available in the hex viewer
+workbench-status-reading-not-image = Reading mode isn't available in the image viewer
+workbench-status-reading-not-large-file = Reading mode isn't available for a file too large to edit

@@ -103,6 +103,7 @@ command-editor-open_link = Open Link
 command-editor-peek_definition = Peek Definition
 command-editor-peek_references = Peek References
 command-editor-toggle_provenance = Toggle Edit Provenance
+command-editor-toggle_reading_mode = Toggle Reading Mode
 
 command-emmet-expand_abbreviation = Emmet: Expand Abbreviation
 command-emmet-expand_or_tab = Emmet: Expand Abbreviation or Tab

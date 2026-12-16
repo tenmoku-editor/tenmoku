@@ -93,6 +93,13 @@ mod focus_group;
 #[path = "focus_group_tests.rs"]
 mod focus_group_tests;
 
+#[path = "reading_mode.rs"]
+pub(crate) mod reading_mode;
+
+#[cfg(test)]
+#[path = "reading_mode_tests.rs"]
+mod reading_mode_tests;
+
 #[kiln::command(context = "workbench")]
 impl Workbench {
     /// Close Tab
@@ -1569,6 +1576,23 @@ impl Workbench {
     #[command(id = "notebook.trust_folder", context = "editor && notebook")]
     fn notebook_trust_folder_command(&mut self, cx: &mut Cx<Self>) {
         self.in_editor(cx, Self::notebook_trust_folder);
+    }
+
+    /// Toggle Reading Mode
+    ///
+    /// In a hex or image viewer, it says why it doesn't apply there.
+    #[command(
+        id = "editor.toggle_reading_mode",
+        context = "editor || ImageViewer || HexViewer"
+    )]
+    fn toggle_reading_mode_command(&mut self, cx: &mut Cx<Self>) {
+        let peek = ContextPredicate::identifier(crate::peek::KEY_CONTEXT);
+        let in_peek = kiln::current_invocation(cx.cx)
+            .is_some_and(|invocation| peek.eval(&invocation.context));
+        let context = verbatim!("editor || ImageViewer || HexViewer");
+        self.in_context(context, cx, move |this, window, cx| {
+            this.toggle_reading_mode(in_peek, window, cx)
+        });
     }
 
     /// Close Peek

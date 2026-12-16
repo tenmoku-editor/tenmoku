@@ -1249,8 +1249,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from = self.pane().read(cx).active_editor().cloned();
         let new =
             (self.workspace).update(cx, |workspace, cx| workspace.split(direction, window, cx));
+        let copy = new.read(cx).active_editor().cloned();
+        if let (Some(from), Some(copy)) = (from, copy) {
+            crate::workbench_commands::reading_mode::split_off(&from, &copy, cx);
+        }
         self.activate(new, window, cx);
         self.track_editors(cx);
     }
