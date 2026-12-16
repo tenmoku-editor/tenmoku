@@ -128,6 +128,32 @@ pub fn set_dialer(cx: &mut App, dialer: Dialer) {
     cx.set_global(DialerGlobal(dialer));
 }
 
+/// Has each dial run on a thread of its own, so that one waiting on a
+/// sign-in prompt leaves the test's thread free to answer it. The window's
+/// reads fail instead of waiting on such a connect.
+#[cfg(all(test, unix))]
+pub(crate) fn dial_on_a_thread(cx: &mut App) {
+    cx.set_global(DialOnAThread);
+}
+
+#[cfg(all(test, unix))]
+struct DialOnAThread;
+
+#[cfg(all(test, unix))]
+impl Global for DialOnAThread {}
+
+/// Runs `dial` off the main thread.
+fn run_dial(dialer: Dialer, dial: Dial, cx: &App) -> Task<Result<Connection, Failed>> {
+    #[cfg(all(test, unix))]
+    if cx.has_global::<DialOnAThread>() {
+        let (ended, ending) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || ended.send(dialer(dial)).ok());
+        return (cx.background_executor())
+            .spawn(async move { ending.await.expect("the dial's thread ends it") });
+    }
+    cx.background_executor().spawn(async move { dialer(dial) })
+}
+
 fn dialer(cx: &App) -> Dialer {
     match cx.try_global::<DialerGlobal>() {
         Some(DialerGlobal(dialer)) => dialer.clone(),
@@ -466,6 +492,12 @@ impl RemoteLink {
         #[cfg(unix)]
         self.pending.wait();
         self.dial(None, prompting, cx);
+        // As `stall_dial` does: the test's thread runs the window's reads,
+        // and one waiting on the connect would leave no one to answer it.
+        #[cfg(all(test, unix))]
+        if cx.has_global::<DialOnAThread>() {
+            self.pending.failed();
+        }
     }
 
     /// Starts a connect, asking to resume `resume` if given, with ssh's
@@ -507,8 +539,7 @@ impl RemoteLink {
             cancel,
             resume,
         };
-        let dialer = dialer(cx);
-        let connecting = cx.background_spawn(async move { dialer(dial) });
+        let connecting = run_dial(dialer(cx), dial, cx);
         let attempt = self.attempt;
         self._dial = Some(cx.spawn(async move |link, cx| {
             use futures::FutureExt as _;
@@ -547,7 +578,8 @@ impl RemoteLink {
         let workbench = (self.windows.iter())
             .find(|(w, _)| *w == window)
             .map(|(_, workbench)| workbench.clone())?;
-        let prompter = crate::git_askpass::prompter(workbench, window, cx)?;
+        let asker = crate::git_askpass::Asker::Ssh;
+        let prompter = crate::git_askpass::prompter(asker, workbench, window, cx)?;
         Some(fe_remote_client::SignIn {
             helper: prompter.helper,
             dir: prompter.dir,

@@ -147,6 +147,14 @@ workbench-git-remote-cant =
 workbench-git-askpass-title = Sign in to { $remote }
 # Under the masked field, whose placeholder is what git or ssh asked.
 workbench-git-askpass-status = { $remote } asks for this. Enter sends it to git, Escape cancels; it isn't saved.
+# A remote window's connect asks through the same prompt. $remote is the
+# host's name, as neon.
+workbench-git-askpass-ssh-status = { $remote } asks for this. Enter sends it to ssh, Escape cancels; it isn't saved.
+workbench-git-askpass-unknown-host-title = Unknown host: { $remote }
+# The name to a screen reader of what ssh says about a host it doesn't know.
+workbench-git-askpass-ssh-message = ssh's message
+workbench-git-askpass-ok = OK
+workbench-git-askpass-connect = Connect
 
 ## The branches menu (git_branch_menu.rs), from the title bar's branch widget
 

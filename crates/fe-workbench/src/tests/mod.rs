@@ -337,6 +337,7 @@ mod splits_followups;
 mod sql_history;
 mod sql_run;
 mod sql_safety;
+mod ssh_sign_in;
 mod status_bar;
 mod status_bar_b3;
 mod status_bar_go_to_line;

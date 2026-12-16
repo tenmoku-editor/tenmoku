@@ -20,6 +20,14 @@
 //! waiting. A prompt git or ssh no longer waits for (its helper stopped,
 //! or the command ended) is dropped, or closes if it shows.
 //!
+//! A remote window's connect asks through the same prompt ([`Asker::Ssh`],
+//! remote-development design § 2.5): titled with the host, ssh's text shown
+//! verbatim, with buttons for the mouse. A passphrase or password has the
+//! masked field, OK and Cancel. An unknown host has ssh's whole text,
+//! selectable so the fingerprint can be compared, Connect (answering `yes`)
+//! and Cancel; Enter alone accepts nothing. Tab moves among them. It stays
+//! drawn while its window's inactive.
+//!
 //! What's typed is sent to git and dropped: it's never logged, shown, or
 //! written anywhere.
 
@@ -37,14 +45,18 @@ use std::{
     time::Duration,
 };
 
+use fe_buffer::Buffer;
+use fe_editor::EditorModel;
 use fe_git::{Askpass, AskpassRequest, askpass::Withdrawn};
+use fe_gpui::{EditorSettings, EditorTheme, EditorView};
 use futures::StreamExt as _;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, Global, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, Styled as _, Subscription, WeakEntity, Window, WindowId, div,
+    FocusHandle, Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, KeyDownEvent,
+    Keystroke, Modifiers, MouseButton, ParentElement as _, Render, Styled as _, Subscription,
+    WeakEntity, Window, WindowId, div, px,
 };
-use kiln_l10n::tr;
+use kiln_l10n::{text, tr, verbatim};
 use kiln_shell::ModalId;
 
 use crate::Workbench;
@@ -96,11 +108,21 @@ enum Event {
     Withdrawn(u64),
 }
 
+/// Who a prompt is from, which decides how it reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asker {
+    /// A fetch, pull or push: git, or the ssh it runs.
+    Git,
+    /// A remote window's connect: ssh, `remote` naming the host.
+    Ssh,
+}
+
 /// Where a command's prompts show: its window and its workbench.
 #[derive(Clone)]
 struct Origin {
     window: AnyWindowHandle,
     workbench: WeakEntity<Workbench>,
+    asker: Asker,
 }
 
 /// The prompt showing, or hidden while its window's inactive, and those
@@ -125,7 +147,7 @@ pub(crate) fn askpass(
         helper,
         dir,
         answer,
-    } = prompter(workbench, window, cx)?;
+    } = prompter(Asker::Git, workbench, window, cx)?;
     Some(Askpass::new(helper, dir, move |request, withdrawn| {
         answer(request, withdrawn)
     }))
@@ -145,15 +167,20 @@ pub(crate) struct Prompter {
 pub(crate) type Answer = Arc<dyn Fn(&AskpassRequest, &Withdrawn) -> Option<String> + Send + Sync>;
 
 /// [`askpass`]'s parts, for `workbench`'s `window`; none without
-/// [`set_git_askpass`].
+/// [`set_git_askpass`], its prompts read as `asker`'s.
 pub(crate) fn prompter(
+    asker: Asker,
     workbench: WeakEntity<Workbench>,
     window: AnyWindowHandle,
     cx: &mut App,
 ) -> Option<Prompter> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let helper = cx.try_global::<Helper>()?.clone();
-    let origin = Origin { window, workbench };
+    let origin = Origin {
+        window,
+        workbench,
+        asker,
+    };
     let (send, mut events) = futures::channel::mpsc::unbounded::<Event>();
     // Its prompts, waiting or showing, go with its window, and any asked
     // after it's gone are cancelled as they come.
@@ -248,7 +275,8 @@ fn show_next(cx: &mut App) {
         // Dropping the reply, if the window's gone, cancels.
         let shown = cx.update_window(window, |_, window, cx| {
             let workbench = origin.workbench.upgrade()?;
-            let prompt = cx.new(|cx| CredentialPrompt::new(asked, &workbench, window, cx));
+            let asker = origin.asker;
+            let prompt = cx.new(|cx| CredentialPrompt::new(asker, asked, &workbench, window, cx));
             cx.default_global::<Prompts>().current = Some(prompt.clone());
             show(&prompt, window, cx);
             Some(())
@@ -283,13 +311,46 @@ fn show(prompt: &Entity<CredentialPrompt>, window: &mut Window, cx: &mut App) {
     if shown != Some(prompt.entity_id()) {
         let prompt = prompt.clone();
         layer.update(cx, |layer, cx| {
-            layer.show_modal(GIT_ASKPASS, prompt, window, cx)
+            layer.show_modal(GIT_ASKPASS, prompt.clone(), window, cx)
         });
+        // Off `within`, which the layer focused, before it's drawn.
+        let first = prompt.read(cx).stops(cx).into_iter().next();
+        if let Some(first) = first {
+            window.focus(&first, cx);
+        }
     }
 }
 
-/// The masked field a prompt is answered in, over the window, naming the
-/// remote and saying what git or ssh asked.
+/// What ssh asks of a host it doesn't know ends with this.
+const UNKNOWN_HOST: &str = verbatim!("Are you sure you want to continue connecting");
+
+/// ssh's text is in small code, in a box as tall as its rows, up to
+/// [`MESSAGE_ROWS`], past which it scrolls.
+const MESSAGE_SIZE: f32 = 12.;
+const MESSAGE_ROWS: usize = 12;
+/// About as many characters of it as the frame fits across.
+const MESSAGE_COLUMNS: usize = 72;
+
+/// How a prompt reads and is answered.
+enum Kind {
+    /// Git's: the masked field, what was asked as its placeholder.
+    Git,
+    /// ssh's passphrase, password or code: what it asked over the masked
+    /// field.
+    Secret { buttons: [FocusHandle; 2] },
+    /// ssh's question about a host it doesn't know: its text in a
+    /// read-only editor, so it can be selected.
+    UnknownHost {
+        text: Entity<EditorView>,
+        /// The frame's own focus, having no field to take it.
+        focus: FocusHandle,
+        buttons: [FocusHandle; 2],
+    },
+}
+
+/// The prompt over the window, naming the remote or the host and saying
+/// what git or ssh asked: answered in a masked field, or, for an unknown
+/// host, by its buttons.
 pub(crate) struct CredentialPrompt {
     id: u64,
     /// The window it shows in.
@@ -298,15 +359,23 @@ pub(crate) struct CredentialPrompt {
     /// Taken once it's answered or cancelled.
     reply: Option<mpsc::Sender<Option<String>>>,
     field: Entity<fe_ui::TextField>,
+    kind: Kind,
+    /// Around all of an ssh prompt, and its modal's focus: focus leaving
+    /// it cancels. Never focused itself: the layer hides a modal whose own
+    /// handle loses focus, even to one inside it.
+    within: FocusHandle,
     workbench: WeakEntity<Workbench>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 5],
 }
 
 impl EventEmitter<DismissEvent> for CredentialPrompt {}
 
 impl Focusable for CredentialPrompt {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.field.focus_handle(cx)
+        match &self.kind {
+            Kind::Git => self.field.focus_handle(cx),
+            Kind::Secret { .. } | Kind::UnknownHost { .. } => self.within.clone(),
+        }
     }
 }
 
@@ -319,6 +388,7 @@ impl kiln_shell::ModalView for CredentialPrompt {
 
 impl CredentialPrompt {
     fn new(
+        asker: Asker,
         asked: Asked,
         workbench: &Entity<Workbench>,
         window: &mut Window,
@@ -326,11 +396,27 @@ impl CredentialPrompt {
     ) -> Self {
         let prompt = asked.request.prompt.trim().to_owned();
         let field = cx.new(|cx| {
-            fe_ui::TextField::new(window, cx)
-                .placeholder(kiln_l10n::Text::verbatim(prompt.clone()))
-                .name(prompt)
-                .masked(true)
+            let field = fe_ui::TextField::new(window, cx)
+                .name(prompt.clone())
+                .masked(true);
+            // ssh's own text is over the field instead.
+            match asker {
+                Asker::Git => field.placeholder(kiln_l10n::Text::verbatim(prompt.clone())),
+                Asker::Ssh => field,
+            }
         });
+        let within = cx.focus_handle();
+        let kind = match asker {
+            Asker::Git => Kind::Git,
+            Asker::Ssh if prompt.contains(UNKNOWN_HOST) => Kind::UnknownHost {
+                text: message(&prompt, cx),
+                focus: cx.focus_handle(),
+                buttons: [cx.focus_handle(), cx.focus_handle()],
+            },
+            Asker::Ssh => Kind::Secret {
+                buttons: [cx.focus_handle(), cx.focus_handle()],
+            },
+        };
         let events = cx.subscribe_in(&field, window, |this, field, event, window, cx| {
             match event {
                 fe_ui::TextFieldEvent::Submitted => {
@@ -338,15 +424,35 @@ impl CredentialPrompt {
                     this.answer(Some(answer), cx);
                 }
                 // Focus gone elsewhere in the window. Still in the field,
-                // the window went inactive, and the prompt stays.
+                // the window went inactive, and the prompt stays. ssh's
+                // has buttons to go to: `left` watches the whole of it.
                 fe_ui::TextFieldEvent::Blurred
-                    if !field.focus_handle(cx).is_focused(window) && this.reply.is_some() =>
+                    if matches!(this.kind, Kind::Git)
+                        && !field.focus_handle(cx).is_focused(window)
+                        && this.reply.is_some() =>
                 {
                     this.answer(None, cx);
                 }
                 _ => {}
             }
         });
+        let left = cx.on_focus_out(&within, window, |this, _, window, cx| {
+            // Still within it, the window went inactive.
+            if !this.within.contains_focused(window, cx) {
+                this.answer(None, cx);
+            }
+        });
+        // Before any binding: the read-only editor binds Escape and Tab.
+        let keys = {
+            let this = cx.weak_entity();
+            let shown_in = window.window_handle().window_id();
+            cx.intercept_keystrokes(move |event, window, cx| {
+                if window.window_handle().window_id() == shown_in {
+                    this.update(cx, |this, cx| this.on_ssh_key(&event.keystroke, window, cx))
+                        .ok();
+                }
+            })
+        };
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() && this.reply.is_some() {
                 // The layer reads it as it shows it.
@@ -361,8 +467,10 @@ impl CredentialPrompt {
             request: asked.request,
             reply: Some(asked.reply),
             field,
+            kind,
+            within,
             workbench: workbench.downgrade(),
-            _subscriptions: [events, activation, closed],
+            _subscriptions: [events, left, keys, activation, closed],
         }
     }
 
@@ -378,7 +486,47 @@ impl CredentialPrompt {
         finished(&cx.entity(), cx);
     }
 
-    /// Escape cancels.
+    /// What an ssh prompt's focus goes among, where it starts first; none
+    /// for git's, whose field the layer focuses.
+    fn stops(&self, cx: &App) -> Vec<FocusHandle> {
+        let (first, buttons) = match &self.kind {
+            Kind::Git => return Vec::new(),
+            Kind::Secret { buttons } => (self.field.focus_handle(cx), buttons),
+            Kind::UnknownHost { focus, buttons, .. } => (focus.clone(), buttons),
+        };
+        [first].into_iter().chain(buttons.iter().cloned()).collect()
+    }
+
+    /// An ssh prompt: its `title` as a heading, which the frame's name
+    /// doesn't draw, then `body` and `footer`, within its focus.
+    fn around(
+        &self,
+        title: String,
+        body: impl IntoElement,
+        footer: impl IntoElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> gpui::Div {
+        let heading = div()
+            .id("ssh-sign-in-title")
+            .debug_selector(|| "ssh-sign-in-title".into());
+        let heading = fe_ui::node(heading, window, cx, fe_ui::Role::Heading, title.clone());
+        div()
+            .track_focus(&self.within)
+            // A press on nothing in it doesn't focus `within`.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .child(
+                heading
+                    .px_3()
+                    .pt_2()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(body)
+            .child(footer)
+    }
+
+    /// Escape cancels git's prompt.
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
@@ -386,16 +534,158 @@ impl CredentialPrompt {
             cx.stop_propagation();
         }
     }
+
+    /// Escape cancels an ssh prompt; Tab moves among its stops.
+    fn on_ssh_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reply.is_none() || !self.within.contains_focused(window, cx) {
+            return;
+        }
+        let modified = keystroke.modifiers.modified();
+        let shift_alone = keystroke.modifiers == Modifiers::shift();
+        if keystroke.key == "escape" && !modified {
+            self.answer(None, cx);
+        } else if keystroke.key == "tab" && (!modified || shift_alone) {
+            self.tab(shift_alone, window, cx);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+    }
+
+    /// Focuses the next of an ssh prompt's stops, or with `back` the one
+    /// before: the window's own tab order would leave the prompt.
+    fn tab(&self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let stops = self.stops(cx);
+        let len = stops.len();
+        let next = match stops.iter().position(|stop| stop.is_focused(window)) {
+            Some(at) if back => (at + len - 1) % len,
+            Some(at) => (at + 1) % len,
+            None if back => len - 1,
+            None => 0,
+        };
+        window.focus(&stops[next], cx);
+    }
+
+    /// The row under an ssh prompt: `status`, then Cancel and the button
+    /// that answers, `confirm`.
+    fn footer(
+        &self,
+        status: Option<String>,
+        [cancel, accept]: &[FocusHandle; 2],
+        confirm: fe_ui::Button,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let muted = fe_ui::ui_theme(cx).muted_text;
+        let cancel = fe_ui::Button::new(
+            verbatim!("ssh-sign-in-cancel"),
+            text!("workbench-git-cancel"),
+        )
+        .small()
+        .focus_handle(cancel)
+        .on_click(cx.listener(|this, _, _, cx| this.answer(None, cx)));
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .child(div().flex_1().min_w_0().text_color(muted).children(status))
+            .child(
+                div()
+                    .debug_selector(|| "ssh-sign-in-cancel".into())
+                    .child(cancel),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "ssh-sign-in-confirm".into())
+                    .child(confirm.small().focus_handle(accept)),
+            )
+    }
+}
+
+/// ssh's `text` in a read-only editor, to be read and selected.
+fn message(text: &str, cx: &mut Context<CredentialPrompt>) -> Entity<EditorView> {
+    let palette = fe_gpui::editor_palette(cx);
+    let mut theme = EditorTheme::from_palette(&palette, &EditorSettings::default(), cx);
+    theme.font_size = px(MESSAGE_SIZE);
+    cx.new(|cx| {
+        let mut model = EditorModel::new(Buffer::new(text), None);
+        model.set_soft_wrap(true);
+        model.set_cursor_line(false);
+        let mut view = EditorView::new(model, theme, cx);
+        view.set_read_only(true, cx);
+        view.set_gutter(false, cx);
+        view.set_vim_off(true, cx);
+        view
+    })
 }
 
 impl Render for CredentialPrompt {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = fe_ui::ui_theme(cx);
-        let remote = self.request.remote.as_str();
-        let frame = fe_ui::PaletteFrame::new(&ui)
-            .name(tr!("workbench-git-askpass-title", remote = remote))
-            .input(div().px_3().py_2().child(self.field.clone()))
-            .status(tr!("workbench-git-askpass-status", remote = remote));
+        let remote = self.request.remote.clone();
+        let remote = remote.as_str();
+        let prompt = self.request.prompt.trim().to_owned();
+        let frame = fe_ui::PaletteFrame::new(&ui);
+        let field = || div().px_3().py_2().child(self.field.clone());
+        let frame = match &self.kind {
+            Kind::Git => frame
+                .name(tr!("workbench-git-askpass-title", remote = remote))
+                .input(field())
+                .status(tr!("workbench-git-askpass-status", remote = remote)),
+            Kind::Secret { buttons } => {
+                let status = tr!("workbench-git-askpass-ssh-status", remote = remote);
+                let ok = fe_ui::Button::new(
+                    verbatim!("ssh-sign-in-ok"),
+                    text!("workbench-git-askpass-ok"),
+                )
+                .primary()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let answer = this.field.read(cx).value().to_owned();
+                    this.answer(Some(answer), cx);
+                }));
+                let label = div().id("ssh-sign-in-prompt");
+                let label = fe_ui::node(label, window, cx, fe_ui::Role::Label, prompt.clone());
+                let title = tr!("workbench-git-askpass-title", remote = remote).to_string();
+                let body = div()
+                    .child(label.px_3().pt_2().child(prompt))
+                    .child(field());
+                let footer = self.footer(Some(status.to_string()), buttons, ok, cx);
+                frame
+                    .name(title.clone())
+                    .input(self.around(title, body, footer, window, cx))
+            }
+            Kind::UnknownHost {
+                text,
+                focus,
+                buttons,
+            } => {
+                let connect = fe_ui::Button::new(
+                    verbatim!("ssh-sign-in-connect"),
+                    text!("workbench-git-askpass-connect"),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.answer(Some("yes".into()), cx)));
+                let rows: usize = (prompt.lines())
+                    .map(|line| line.chars().count().div_ceil(MESSAGE_COLUMNS).max(1))
+                    .sum();
+                let row = text.read(cx).theme().line_height * MESSAGE_SIZE;
+                let height = px(row * (rows.min(MESSAGE_ROWS) + 1) as f32);
+                let name = tr!("workbench-git-askpass-ssh-message");
+                let boxed = div()
+                    .id("ssh-sign-in-message")
+                    .debug_selector(|| "ssh-sign-in-message".into());
+                let boxed = fe_ui::node(boxed, window, cx, fe_ui::Role::Label, name);
+                let title =
+                    tr!("workbench-git-askpass-unknown-host-title", remote = remote).to_string();
+                let body = div()
+                    .track_focus(focus)
+                    .child(boxed.px_1().py_1().h(height).child(text.clone()));
+                let footer = self.footer(None, buttons, connect, cx);
+                frame
+                    .name(title.clone())
+                    .input(self.around(title, body, footer, window, cx))
+            }
+        };
         div()
             .on_key_down(cx.listener(Self::on_key_down))
             .absolute()
@@ -418,6 +708,16 @@ impl CredentialPrompt {
 
     pub(crate) fn is_masked(&self, cx: &App) -> bool {
         self.field.read(cx).is_masked()
+    }
+
+    /// The text of an unknown host's message, as its editor has it.
+    pub(crate) fn host_text(&self, cx: &App) -> Option<String> {
+        match &self.kind {
+            Kind::UnknownHost { text, .. } => {
+                Some(text.read(cx).model().buffer().text().to_string())
+            }
+            Kind::Git | Kind::Secret { .. } => None,
+        }
     }
 
     /// What's typed in it.
