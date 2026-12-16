@@ -247,6 +247,10 @@ impl FsHost for LocalProjectFs {
         self.inner.stat(path)
     }
 
+    fn ignores_case(&self, root: &Path) -> Option<bool> {
+        self.inner.ignores_case(root)
+    }
+
     fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
         self.inner.list_dir(path)
     }

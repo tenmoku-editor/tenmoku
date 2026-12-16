@@ -167,8 +167,11 @@ pub struct FileTree {
     global: Arc<Gitignore>,
     /// Whether the root's volume matches names regardless of case (APFS's
     /// default), so that a case-only rename can leave an old spelling in the
-    /// tree. Checked once, when the tree is opened.
+    /// tree. Asked when the tree is opened; `true` while `case_unknown`.
     pub(crate) ignores_case: bool,
+    /// Set while the host couldn't say and no listing has found out:
+    /// listings run on the host then probe for it ([`Listing::run_on`]).
+    case_unknown: bool,
     /// Ticks at each observation `apply` makes and at the start and end of
     /// each listing's run, shared with [`Listing`]s so they can run on other
     /// threads. Observations are timed after they are made, so a listing that
@@ -208,82 +211,13 @@ fn not_a_directory(root: &Path) -> io::Error {
     )
 }
 
-/// Whether names on `host` match regardless of case in `root`, a canonical
-/// directory. A root this machine has too, the same file, is asked of
-/// this machine's file system, as [`FileTree::open`] asks it
-/// ([`local_ignores_case`]). Elsewhere it's probed in the root's own file
-/// system: whether its first entry whose name has a letter is found again,
-/// the same entry, under that name with its letters' case swapped. Not,
-/// where no entry's name has a letter.
-pub(crate) fn host_ignores_case(root: &Path, host: &dyn FsHost) -> bool {
-    let there = host.stat(root).ok().flatten();
-    if let (Ok(here), Some(there)) = (fs::metadata(root), &there)
-        && same_file(&here, there)
-    {
-        return local_ignores_case(root).unwrap_or(false);
-    }
-    let Ok(entries) = host.list_dir(root) else {
-        return false;
-    };
-    let Some((name, swapped)) = (entries.iter()).find_map(|entry| {
-        let name = entry.name.to_str()?;
-        Some((name, swap_case(name)?))
-    }) else {
-        return false;
-    };
-    let (Ok(Some(found)), Ok(Some(again))) =
-        (host.stat(&root.join(name)), host.stat(&root.join(swapped)))
-    else {
-        return false;
-    };
-    same_stat(&found, &again)
-}
-
-/// Whether `here`, this machine's, is the file `there` is.
-fn same_file(here: &fs::Metadata, there: &fe_host::Stat) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        (here.dev(), here.ino()) == (there.stamp.dev, there.stamp.ino)
-    }
-    #[cfg(not(unix))]
-    {
-        // Only this machine's host opens a tree here.
-        let _ = (here, there);
-        true
-    }
-}
-
-/// Whether two stats are of the same entry.
-fn same_stat(found: &fe_host::Stat, again: &fe_host::Stat) -> bool {
-    #[cfg(unix)]
-    {
-        (found.stamp.dev, found.stamp.ino) == (again.stamp.dev, again.stamp.ino)
-    }
-    #[cfg(not(unix))]
-    {
-        found.kind == again.kind
-    }
-}
-
 /// Whether this machine's file system matches names regardless of case in
 /// `root`, a canonical directory, as it says itself.
-fn local_ignores_case(root: &Path) -> io::Result<bool> {
+pub(crate) fn local_ignores_case(root: &Path) -> io::Result<bool> {
     Ok(listing::open_dirs(root, Access::Search)
         .map_err(|unreached| unreached.err)?
         .last()
         .is_some_and(listing::ignores_case))
-}
-
-/// `name` with each letter's case swapped, if it has one that has a case.
-fn swap_case(name: &str) -> Option<String> {
-    let swapped: String = (name.chars())
-        .map(|c| match c.is_uppercase() {
-            true => c.to_lowercase().next().unwrap_or(c),
-            false => c.to_uppercase().next().unwrap_or(c),
-        })
-        .collect();
-    (swapped != name).then_some(swapped)
 }
 
 impl FileTree {
@@ -307,8 +241,9 @@ impl FileTree {
     /// canonicalized, checked and listed there ([`FsHost::list_tree`]), so a
     /// remote window's tree is its host's folder, never one of this
     /// machine's at the same path. Whether names there match regardless of
-    /// case is asked as [`host_ignores_case`] says: of this machine's file
-    /// system, as [`FileTree::open`] asks, for a root it shares.
+    /// case is the host's to say ([`FsHost::ignores_case`]). Where it can't,
+    /// the tree takes it that they do, until a listing run there finds out
+    /// ([`Listing::run_on`]).
     pub fn open_on(
         root: impl AsRef<Path>,
         options: TreeOptions,
@@ -321,8 +256,9 @@ impl FileTree {
             Some(_) => return Err(not_a_directory(&root)),
             None => return Err(io::ErrorKind::NotFound.into()),
         }
-        let ignores_case = host_ignores_case(&root, host);
-        let mut tree = FileTree::unlisted(given_root, root, ignores_case, options);
+        let known = host.ignores_case(&root);
+        let mut tree = FileTree::unlisted(given_root, root, known.unwrap_or(true), options);
+        tree.case_unknown = known.is_none();
         let listing = tree.listing(tree.root_id).expect("the root is unlisted");
         let mut listed = listing.run_on(host);
         listed.result = Ok(listed.result?);
@@ -350,6 +286,7 @@ impl FileTree {
                 Gitignore::global().0
             }),
             ignores_case,
+            case_unknown: false,
             root,
             given_root,
             options,
@@ -392,6 +329,7 @@ impl FileTree {
 
     /// Whether names in the tree match regardless of case, as its file
     /// system has them: a rename that changes only case is then one entry's.
+    /// `true` too while a host hasn't been able to tell.
     pub fn ignores_case(&self) -> bool {
         self.ignores_case
     }
@@ -530,6 +468,13 @@ impl FileTree {
         // Whatever becomes of the result.
         if listed.lost == Some(Lost::Root) {
             self.cut_off(listed.done);
+        }
+        // The file system's, so good however old the listing is.
+        if let Some(ignores_case) = listed.ignores_case
+            && self.case_unknown
+        {
+            self.ignores_case = ignores_case;
+            self.case_unknown = false;
         }
         let Some(node) = self.get(id).filter(|node| node.kind == EntryKind::Dir) else {
             return;
@@ -1155,6 +1100,7 @@ impl FileTree {
             ids,
             clock: self.clock.clone(),
             global: self.global.clone(),
+            probe_case: self.case_unknown,
         }
     }
 

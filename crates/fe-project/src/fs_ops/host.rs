@@ -68,6 +68,10 @@ impl FsHost for LocalTreeFs {
         LocalFs.stat(path)
     }
 
+    fn ignores_case(&self, root: &Path) -> Option<bool> {
+        crate::tree::local_ignores_case(root).ok()
+    }
+
     fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
         LocalFs.list_dir(path)
     }

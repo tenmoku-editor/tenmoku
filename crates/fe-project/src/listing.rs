@@ -39,6 +39,71 @@ use ignore::{
 
 pub use fe_host::{Entry, EntryKind};
 
+/// How many entries one listing tries to probe: each costs the host calls,
+/// which may all fail.
+const PROBES: usize = 16;
+
+/// Whether names on `host` match regardless of case in `dir`, going by
+/// `entries`, listed there: whether one whose name has a cased letter is
+/// found again under that name with its letters' case swapped. `None` when
+/// there's no entry to tell by (none so named, or none the host can stat, as
+/// a dangling link), or `dir` is on another volume than `root`, whose rule
+/// is the one wanted.
+fn probe_case(root: &Path, dir: &Path, entries: &[Entry], host: &dyn FsHost) -> Option<bool> {
+    let mut candidates = (entries.iter())
+        .filter_map(|entry| {
+            let name = entry.name.to_str()?;
+            Some((name, swap_case(name)?))
+        })
+        .take(PROBES)
+        .peekable();
+    candidates.peek()?;
+    #[cfg(unix)]
+    if dir != root {
+        let volume = |path| Some(host.stat(path).ok()??.stamp.dev);
+        if volume(dir)? != volume(root)? {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    candidates.find_map(|(name, swapped)| {
+        // Both there as entries of their own: names tell case apart.
+        if entries.iter().any(|entry| entry.name == swapped.as_str()) {
+            return Some(false);
+        }
+        let found = host.stat(&dir.join(name)).ok()??;
+        match host.stat(&dir.join(swapped)) {
+            Ok(Some(again)) => Some(same_stat(&found, &again)),
+            Ok(None) => Some(false),
+            Err(_) => None,
+        }
+    })
+}
+
+/// `name` with each letter's case swapped, if it has one that has a case.
+fn swap_case(name: &str) -> Option<String> {
+    let swapped: String = (name.chars())
+        .map(|c| match c.is_uppercase() {
+            true => c.to_lowercase().next().unwrap_or(c),
+            false => c.to_uppercase().next().unwrap_or(c),
+        })
+        .collect();
+    (swapped != name).then_some(swapped)
+}
+
+/// Whether two stats are of the same entry.
+fn same_stat(found: &fe_host::Stat, again: &fe_host::Stat) -> bool {
+    #[cfg(unix)]
+    {
+        (found.stamp.dev, found.stamp.ino) == (again.stamp.dev, again.stamp.ino)
+    }
+    #[cfg(not(unix))]
+    {
+        found.kind == again.kind
+    }
+}
+
 /// A directory's device and inode, as `stat` reports them. Tells a directory
 /// from another one later put at its path. (A `readdir` entry's inode can
 /// differ: at a mount point or macOS firmlink it is the covered directory's.)
@@ -63,6 +128,9 @@ pub struct Listing {
     pub(crate) clock: Arc<AtomicU64>,
     /// git's global excludes (`core.excludesFile`).
     pub(crate) global: Arc<Gitignore>,
+    /// Whether the tree doesn't know yet if names match regardless of case,
+    /// for [`Listing::run_on`] to find out.
+    pub(crate) probe_case: bool,
 }
 
 /// The result of [`Listing::run`], for [`crate::FileTree::fill`].
@@ -80,6 +148,9 @@ pub struct Listed {
     /// The ignore flag the run inherited from the directory, as the tree had
     /// it when the listing was made: stale if the tree's flag has changed.
     pub(crate) parent_ignored: bool,
+    /// Whether names match regardless of case, if the run was to find out
+    /// and could.
+    pub(crate) ignores_case: Option<bool>,
 }
 
 /// Why a path no longer leads to the directory a listing was for.
@@ -118,12 +189,19 @@ impl Listing {
     /// ([`FsHost::list_tree`]), with the global excludes the tree read when
     /// it opened (a remote host has its own), and the run is timed on the
     /// tree's clock here, so it started before the host read and ended
-    /// after.
+    /// after. While the tree doesn't know whether names there match
+    /// regardless of case, the entries read are probed for it too.
     pub fn run_on(&self, host: &dyn FsHost) -> Listed {
         let seq = tick(&self.clock);
         let reply = host.list_tree(&self.request());
         let done = tick(&self.clock);
-        self.listed(reply, seq, done)
+        let mut listed = self.listed(reply, seq, done);
+        if self.probe_case
+            && let Ok(entries) = &listed.result
+        {
+            listed.ignores_case = probe_case(&self.root, &self.dir(), entries, host);
+        }
+        listed
     }
 
     /// What [`FsHost::list_tree`] needs to read the directory.
@@ -149,6 +227,7 @@ impl Listing {
             ids: request.ids.clone(),
             clock: Arc::default(),
             global,
+            probe_case: false,
         }
     }
 
@@ -178,6 +257,7 @@ impl Listing {
             id: reply.id,
             lost: reply.lost,
             parent_ignored: self.parent_ignored,
+            ignores_case: None,
         }
     }
 

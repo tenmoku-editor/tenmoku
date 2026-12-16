@@ -336,6 +336,14 @@ pub trait FsHost: Send + Sync {
         Err(tree::unsupported())
     }
 
+    /// Whether names in `root`, a canonical directory, match regardless of
+    /// case, as the host's own file system says. `None` when the host can't
+    /// say, as here: the caller then probes it.
+    fn ignores_case(&self, root: &Path) -> Option<bool> {
+        let _ = root;
+        None
+    }
+
     /// The entries of the directory at `path`, in no order.
     fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>>;
 
