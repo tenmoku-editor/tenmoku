@@ -2276,6 +2276,7 @@ dependencies = [
  "objc2-foundation 0.2.2",
  "pico-args",
  "ring",
+ "roxmltree 0.21.1",
  "schemars 1.2.2",
  "serde",
  "serde_json",

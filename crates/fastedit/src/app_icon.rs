@@ -36,21 +36,36 @@ pub(crate) fn should_set_icon(exe: &std::path::Path) -> bool {
     !(is_app && bundle_icon)
 }
 
-/// The `CFBundleIconFile` value of an XML `Info.plist`, ignoring comments.
+/// The root dictionary's `CFBundleIconFile` string in an XML `Info.plist`,
+/// decoded and otherwise as written.
 fn icon_file_name(plist: &str) -> Option<String> {
-    let mut text = String::new();
-    let mut rest = plist;
-    while let Some(start) = rest.find("<!--") {
-        text.push_str(&rest[..start]);
-        rest = &rest[start..];
-        rest = &rest[rest.find("-->").map_or(rest.len(), |end| end + 3)..];
+    let options = roxmltree::ParsingOptions {
+        // Every plist macOS writes has a DOCTYPE.
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let document = roxmltree::Document::parse_with_options(plist, options).ok()?;
+    let dict = document
+        .root_element()
+        .first_element_child()
+        .filter(|node| node.has_tag_name("dict"))?;
+    // A dictionary is its keys and values in turn.
+    let mut entries = dict.children().filter(|node| node.is_element());
+    while let (Some(key), Some(value)) = (entries.next(), entries.next()) {
+        if key.has_tag_name("key") && key.text() == Some(verbatim!("CFBundleIconFile")) {
+            if !value.has_tag_name("string") {
+                return None;
+            }
+            // A comment splits the text into several nodes.
+            let name: String = value
+                .children()
+                .filter(|node| node.is_text())
+                .filter_map(|node| node.text())
+                .collect();
+            return (!name.is_empty()).then_some(name);
+        }
     }
-    text.push_str(rest);
-    let after =
-        &text[text.find("<key>CFBundleIconFile</key>")? + "<key>CFBundleIconFile</key>".len()..];
-    let value = after.trim_start().strip_prefix("<string>")?;
-    let name = value[..value.find("</string>")?].trim();
-    (!name.is_empty()).then(|| name.to_owned())
+    None
 }
 
 /// Whether the icon `name` (with or without `.icns`) is a file in `resources`.

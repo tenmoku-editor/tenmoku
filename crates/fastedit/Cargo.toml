@@ -45,6 +45,8 @@ libc.workspace = true
 log.workspace = true
 pico-args.workspace = true
 ring.workspace = true
+# The bundle's Info.plist (app_icon); already in the lock through usvg.
+roxmltree = "0.21"
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

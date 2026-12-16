@@ -66,3 +66,39 @@ fn an_unrelated_app_directory_gets_the_icon() {
     assert!(should_set_icon(&not_app));
     assert!(should_set_icon(Path::new("/usr/local/bin/tenmoku")));
 }
+
+#[test]
+fn a_nested_icon_key_is_not_the_bundle_icon() {
+    let nested = "<plist><dict>\
+        <key>Metadata</key>\
+        <dict><key>CFBundleIconFile</key><string>Tenmoku</string></dict>\
+        <key>CFBundleIconFile</key><string>MissingIcon</string>\
+        </dict></plist>";
+    let exe = layout("nested", "Tenmoku.app", Some(nested), true);
+    assert!(should_set_icon(&exe));
+}
+
+#[test]
+fn whitespace_in_the_icon_name_is_part_of_it() {
+    let spaced =
+        "<plist><dict><key>CFBundleIconFile</key><string> Tenmoku </string></dict></plist>";
+    let exe = layout("spaced", "Tenmoku.app", Some(spaced), true);
+    assert!(should_set_icon(&exe));
+    let icns = exe.parent().unwrap().join("../Resources/ Tenmoku .icns");
+    std::fs::write(icns, b"icns").unwrap();
+    assert!(!should_set_icon(&exe));
+}
+
+#[test]
+fn xml_entities_in_the_icon_name_are_decoded() {
+    // With the header a real bundle's plist has.
+    let escaped = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+        <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+        \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+        <plist version=\"1.0\"><dict>\
+        <key>CFBundleIconFile</key><string>Ten&amp;moku</string></dict></plist>";
+    let exe = layout("entity", "Tenmoku.app", Some(escaped), false);
+    let icns = exe.parent().unwrap().join("../Resources/Ten&moku.icns");
+    std::fs::write(icns, b"icns").unwrap();
+    assert!(!should_set_icon(&exe));
+}
