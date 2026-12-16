@@ -1,9 +1,11 @@
-//! The Explorer: one rail button for a view container of two views, the
+//! The Explorer: one rail button for a view container of three views, the
 //! project tree (Folders), its lead, without a header and never collapsed,
-//! over Structure, the outline, collapsed at first; `dock.show_project`
-//! shows it with the tree, `outline.show` with the outline, expanded; the
-//! views' collapse is saved with the layout, and a layout saved before the
-//! Explorer, which has none, loads with the views as built.
+//! over Structure, the outline, collapsed at first, over Bookmarks,
+//! collapsed at first too; `dock.show_project` shows it with the tree,
+//! `outline.show` with the outline, expanded; the views' collapse is saved
+//! with the layout, and a layout saved before the Explorer, which has none,
+//! loads with the views as built, as one saved before Bookmarks loads with
+//! Bookmarks.
 
 use std::fs;
 
@@ -17,7 +19,8 @@ use serde_json::json;
 
 use super::DockPanel;
 use crate::{
-    Launch, Workbench, outline_panel::VIEW as OUTLINE, project_panel::FOLDERS, tests::open,
+    Launch, Workbench, bookmarks_view::VIEW as BOOKMARKS, outline_panel::VIEW as OUTLINE,
+    project_panel::FOLDERS, tests::open,
 };
 
 /// A workbench on a folder of `a.rs`, showing it, focused as the app
@@ -66,13 +69,13 @@ fn shown(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> (bool, Do
     })
 }
 
-/// Whether each of the Explorer's views, Folders then Outline, is
-/// collapsed.
-fn collapsed(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> [Option<bool>; 2] {
+/// Whether each of the Explorer's views, Folders, Outline then Bookmarks,
+/// is collapsed.
+fn collapsed(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> [Option<bool>; 3] {
     workbench.read_with(cx, |workbench, cx| {
         let explorer = workbench.dock().read(cx).explorer().read(cx);
         let stack = explorer.stack().read(cx);
-        [stack.is_collapsed(FOLDERS), stack.is_collapsed(OUTLINE)]
+        [FOLDERS, OUTLINE, BOOKMARKS].map(|view| stack.is_collapsed(view))
     })
 }
 
@@ -139,21 +142,31 @@ fn the_rail_has_one_explorer_of_folders_over_the_outline(cx: &mut TestAppContext
     );
 
     // Its views: the tree, drawn in its body without a header, over the
-    // outline, collapsed.
+    // outline, collapsed, over Bookmarks, collapsed, at the foot.
     let (views, titles) = workbench.read_with(cx, |workbench, cx| {
         let explorer = workbench.dock().read(cx).explorer().read(cx);
         let stack = explorer.stack().read(cx);
-        let headers = [FOLDERS, OUTLINE].map(|view| stack.header_bounds(view));
-        let bodies = [FOLDERS, OUTLINE].map(|view| stack.body_bounds(view));
+        let views = [FOLDERS, OUTLINE, BOOKMARKS];
+        let headers = views.map(|view| stack.header_bounds(view));
+        let bodies = views.map(|view| stack.body_bounds(view));
         (explorer.view_ids(cx), (headers, bodies))
     });
-    assert_eq!(views, [FOLDERS, OUTLINE]);
-    assert_eq!(collapsed(&workbench, cx), [Some(false), Some(true)]);
-    let ([folders, outline], [tree, no_outline]) = titles;
+    assert_eq!(views, [FOLDERS, OUTLINE, BOOKMARKS]);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(true), Some(true)]
+    );
+    let ([folders, outline, bookmarks], [tree, no_outline, no_bookmarks]) = titles;
     assert_eq!(folders, None);
-    let (outline, tree) = (outline.unwrap(), tree.unwrap());
+    let (outline, bookmarks, tree) = (outline.unwrap(), bookmarks.unwrap(), tree.unwrap());
     assert!(tree.bottom() <= outline.top());
-    assert_eq!(no_outline, None);
+    assert!(outline.bottom() <= bookmarks.top());
+    assert_eq!((no_outline, no_bookmarks), (None, None));
+    let title = workbench.read_with(cx, |workbench, cx| {
+        let explorer = workbench.dock().read(cx).explorer().read(cx);
+        explorer.stack().read(cx).title(BOOKMARKS)
+    });
+    assert_eq!(title.as_deref(), Some("Bookmarks"));
     let drawn = cx.debug_bounds("sidebar-panel").expect("the tree drawn");
     assert_eq!(drawn, tree);
 
@@ -161,7 +174,10 @@ fn the_rail_has_one_explorer_of_folders_over_the_outline(cx: &mut TestAppContext
     // layout keeps it.
     cx.simulate_click(outline.center(), Modifiers::none());
     draw(cx);
-    assert_eq!(collapsed(&workbench, cx), [Some(false), Some(false)]);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(false), Some(true)]
+    );
     assert_eq!(saved_views(&workbench, cx)["outline"]["collapsed"], false);
     let outline_body = workbench.read_with(cx, |workbench, cx| {
         let explorer = workbench.dock().read(cx).explorer().read(cx);
@@ -182,8 +198,11 @@ fn the_rail_has_one_explorer_of_folders_over_the_outline(cx: &mut TestAppContext
         (dock.project().clone() == *workbench.panel(), views)
     });
     assert!(panel);
-    assert_eq!(folders_view, [FOLDERS, OUTLINE]);
-    assert_eq!(collapsed(&workbench, cx), [Some(false), Some(false)]);
+    assert_eq!(folders_view, [FOLDERS, OUTLINE, BOOKMARKS]);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(false), Some(true)]
+    );
 }
 
 #[gpui::test]
@@ -202,7 +221,10 @@ fn show_project_and_outline_show_show_the_explorer(cx: &mut TestAppContext) {
         shown(&workbench, cx),
         (true, DockPanel::Explorer, "Project".to_owned())
     );
-    assert_eq!(collapsed(&workbench, cx), [Some(false), Some(false)]);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(false), Some(true)]
+    );
     assert!(cx.update(|window, _| outline.is_focused(window)));
     assert!(!editor_focused(&workbench, cx));
 
@@ -210,7 +232,10 @@ fn show_project_and_outline_show_show_the_explorer(cx: &mut TestAppContext) {
     // the dock hidden, it shows the outline again.
     set_collapsed(&workbench, FOLDERS, true, cx);
     set_collapsed(&workbench, OUTLINE, true, cx);
-    assert_eq!(collapsed(&workbench, cx), [Some(false), Some(true)]);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(true), Some(true)]
+    );
     dispatch("dock.toggle", cx);
     assert!(!shown(&workbench, cx).0);
     dispatch("outline.show", cx);
@@ -218,7 +243,10 @@ fn show_project_and_outline_show_show_the_explorer(cx: &mut TestAppContext) {
         shown(&workbench, cx),
         (true, DockPanel::Explorer, "Project".to_owned())
     );
-    assert_eq!(collapsed(&workbench, cx), [Some(false), Some(false)]);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(false), Some(true)]
+    );
     assert!(cx.update(|window, _| outline.is_focused(window)));
     assert!(!editor_focused(&workbench, cx));
 
@@ -230,11 +258,17 @@ fn show_project_and_outline_show_show_the_explorer(cx: &mut TestAppContext) {
         shown(&workbench, cx),
         (true, DockPanel::Explorer, "Project".to_owned())
     );
-    assert_eq!(collapsed(&workbench, cx), [Some(false), Some(false)]);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(false), Some(true)]
+    );
     assert!(tree_focused(&workbench, cx));
     set_collapsed(&workbench, OUTLINE, true, cx);
     dispatch("dock.show_project", cx);
-    assert_eq!(collapsed(&workbench, cx), [Some(false), Some(true)]);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(true), Some(true)]
+    );
 
     // The Explorer's button does as dock.show_project does.
     dispatch("search.show", cx);
@@ -245,7 +279,10 @@ fn show_project_and_outline_show_show_the_explorer(cx: &mut TestAppContext) {
     cx.simulate_click(button.center(), Modifiers::none());
     draw(cx);
     assert_eq!(shown(&workbench, cx).1, DockPanel::Explorer);
-    assert_eq!(collapsed(&workbench, cx), [Some(false), Some(true)]);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(true), Some(true)]
+    );
     assert!(tree_focused(&workbench, cx));
 }
 
@@ -283,7 +320,10 @@ fn a_layout_saved_with_the_project_panel_loads_the_explorer_as_built(cx: &mut Te
         shown(&workbench, cx),
         (true, DockPanel::Explorer, "Project".to_owned())
     );
-    assert_eq!(collapsed(&workbench, cx), [Some(false), Some(true)]);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(true), Some(true)]
+    );
     let size = workbench.read_with(cx, |workbench, cx| {
         workbench.dock().read(cx).state().current_size()
     });
@@ -294,6 +334,7 @@ fn a_layout_saved_with_the_project_panel_loads_the_explorer_as_built(cx: &mut Te
         json!({
             "folders": {"collapsed": false, "weight": 1.0},
             "outline": {"collapsed": true, "weight": 1.0},
+            "bookmarks": {"collapsed": true, "weight": 1.0},
         })
     );
 }
@@ -311,7 +352,10 @@ fn a_layout_saved_with_the_outline_panel_loads_the_explorer_then_views_as_saved(
         shown(&workbench, cx),
         (true, DockPanel::Explorer, "Project".to_owned())
     );
-    assert_eq!(collapsed(&workbench, cx), [Some(false), Some(true)]);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(true), Some(true)]
+    );
 
     // Saved since, the views come back as they were saved, a view the
     // Explorer doesn't have ignored, the tree expanded whatever was saved.
@@ -325,9 +369,51 @@ fn a_layout_saved_with_the_outline_panel_loads_the_explorer_then_views_as_saved(
         }}},
     });
     restore(&workbench, &entry(views), cx);
-    assert_eq!(collapsed(&workbench, cx), [Some(false), Some(false)]);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(false), Some(true)]
+    );
     let saved = saved_views(&workbench, cx);
     assert_eq!(saved["outline"]["weight"], 2.0);
     assert_eq!(saved["folders"]["collapsed"], false);
     assert_eq!(saved.get("timeline"), None);
+}
+
+#[gpui::test]
+fn a_layout_saved_with_two_views_loads_bookmarks_collapsed(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) = opened(cx);
+    // Saved before Bookmarks, with Folders and Structure, expanded: those
+    // come back as saved, and Bookmarks as built, collapsed.
+    let views = json!({
+        "visible": true,
+        "active": "project",
+        "panels": {"project": {"views": {
+            "folders": {"collapsed": false, "weight": 1.0},
+            "outline": {"collapsed": false, "weight": 2.0},
+        }}},
+    });
+    restore(&workbench, &entry(views), cx);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(false), Some(true)]
+    );
+    let saved = saved_views(&workbench, cx);
+    assert_eq!(saved["outline"]["weight"], 2.0);
+    assert_eq!(
+        saved["bookmarks"],
+        json!({"collapsed": true, "weight": 1.0})
+    );
+
+    // Expanded, its collapse is saved, and a layout saying so restores it.
+    set_collapsed(&workbench, BOOKMARKS, false, cx);
+    let saved = saved_views(&workbench, cx);
+    assert_eq!(saved["bookmarks"]["collapsed"], false);
+    set_collapsed(&workbench, BOOKMARKS, true, cx);
+    let views =
+        json!({"visible": true, "active": "project", "panels": {"project": {"views": saved}}});
+    restore(&workbench, &entry(views), cx);
+    assert_eq!(
+        collapsed(&workbench, cx),
+        [Some(false), Some(false), Some(false)]
+    );
 }

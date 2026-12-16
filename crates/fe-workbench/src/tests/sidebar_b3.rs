@@ -23,7 +23,10 @@ use kiln_shell::{
 };
 
 use super::open;
-use crate::{Dock, Launch, Workbench, outline_panel::VIEW as STRUCTURE, project_panel::FOLDERS};
+use crate::{
+    Dock, Launch, Workbench, bookmarks_view::VIEW as BOOKMARKS, outline_panel::VIEW as STRUCTURE,
+    project_panel::FOLDERS,
+};
 
 /// Yohen, Tenmoku's dark theme, whose accent (hare's fur) and
 /// `vcs.modified` (ruri) differ, unlike kiln's own dark theme's.
@@ -366,16 +369,19 @@ fn structure_shows_the_caret_symbol_when_collapsed(cx: &mut TestAppContext) {
     let (views, collapsed) = stack.read_with(cx, |stack, _| {
         (stack.view_ids(), stack.is_collapsed(STRUCTURE))
     });
-    // Structure, the outline, at the foot of Project, collapsed.
-    assert_eq!(views, [FOLDERS, STRUCTURE]);
+    // Structure, the outline, collapsed near the foot of Project, just
+    // above Bookmarks, collapsed at the foot.
+    assert_eq!(views, [FOLDERS, STRUCTURE, BOOKMARKS]);
     assert_eq!(collapsed, Some(true));
-    let header = stack.read_with(cx, |stack, _| {
-        stack.header_bounds(STRUCTURE).expect("drawn")
+    let (header, bookmarks) = stack.read_with(cx, |stack, _| {
+        let header = |view| stack.header_bounds(view).expect("drawn");
+        (header(STRUCTURE), header(BOOKMARKS))
     });
     let column = workbench.read_with(cx, |workbench, cx| {
         workbench.dock().read(cx).column_bounds().expect("drawn")
     });
-    assert_eq!(header.bottom(), column.bottom(), "at the foot");
+    assert_eq!(header.bottom(), bookmarks.top(), "above Bookmarks");
+    assert_eq!(bookmarks.bottom(), column.bottom(), "Bookmarks at the foot");
     let title = workbench.read_with(cx, |workbench, cx| {
         let explorer = workbench.dock().read(cx).explorer().read(cx);
         explorer.stack().read(cx).is_headless(STRUCTURE)

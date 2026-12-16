@@ -299,6 +299,7 @@ fn todays_entry_restores_and_saves_the_same(cx: &mut TestAppContext) {
         "project": {"views": {
             "folders": {"collapsed": false, "weight": 1.0},
             "outline": {"collapsed": true, "weight": 1.0},
+            "bookmarks": {"collapsed": true, "weight": 1.0},
         }},
         // Changes alone: the Git log is the bottom panel's (T1548).
         "scm": {"views": {

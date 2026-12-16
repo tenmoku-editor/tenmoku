@@ -125,6 +125,7 @@ mod agent_command_env;
 mod agent_command_tree;
 mod ask_picker;
 mod bookmarks;
+mod bookmarks_view;
 mod bottom_panel_b3;
 mod bottom_panel_groups;
 mod breadcrumb_symbol_icons;
@@ -638,6 +639,24 @@ pub(crate) fn committed_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
     git(root, &["add", "."]);
     git(root, &["commit", "-q", "-m", "init"]);
     dir
+}
+
+/// Opens `path` in `workbench`'s pane, its editor focused.
+pub(crate) fn open_file(
+    workbench: &Entity<Workbench>,
+    path: &Path,
+    cx: &mut VisualTestContext,
+) -> Entity<fe_gpui::EditorView> {
+    let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
+    let opened = path.to_owned();
+    cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(opened, window, cx)));
+    draw(cx);
+    let editor = workbench
+        .read_with(cx, |workbench, cx| workbench.active_editor(cx).cloned())
+        .expect("a tab is shown");
+    cx.update(|window, cx| window.focus(&gpui::Focusable::focus_handle(&editor, cx), cx));
+    draw(cx);
+    editor
 }
 
 /// The path of the active tab's file in `workbench`'s pane, if it has one.

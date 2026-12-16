@@ -15,13 +15,14 @@
 //! files ([`Dock::set_changed_files`]), Agents' the lanes working or to
 //! review ([`Dock::follow_agents`]), Problems' has a dot while there
 //! are errors ([`Dock::set_errors`]). The Explorer is a
-//! [`ViewContainer`] of two views, the project tree (Folders), its lead,
+//! [`ViewContainer`] of three views, the project tree (Folders), its lead,
 //! which the dock's header names ("Project") and carries the actions of,
-//! over Structure, the outline (collapsed at the foot until shown or
-//! expanded, its header then showing the symbol under the caret), whose
-//! collapse and weights the dock's saved state keeps; `dock.show_project`
-//! shows it, and `outline.show` shows it with Structure expanded and
-//! focused. The header's ⋯ menu moves the sidebar to the other side
+//! over Structure, the outline (collapsed until shown or expanded, its
+//! header then showing the symbol under the caret), over Bookmarks
+//! ([`bookmarks_view`], collapsed at the foot until shown or expanded, and
+//! not in a remote window), whose collapse and weights the dock's saved
+//! state keeps; `dock.show_project` shows it, `outline.show` shows it with
+//! Structure expanded and focused, and `bookmarks.show` with Bookmarks. The header's ⋯ menu moves the sidebar to the other side
 //! ([`dock_menu`]); its — runs `dock.toggle`. Source
 //! Control is another, of the git changes alone ([`source_control`]):
 //! `git.show_changes` shows it. The References,
@@ -54,8 +55,8 @@ use gpui::{
 use kiln_l10n::tr;
 use kiln_platform::locale::ActiveLocale;
 use kiln_shell::{
-    DockItem, DockMenuItem, DockPosition, DockState, DockView, PanelId, RailAction, ViewContainer,
-    ViewSpec,
+    DockItem, DockMenuItem, DockPosition, DockState, DockView, PanelId, RailAction, StackedView,
+    ViewContainer, ViewSpec,
     dock::{DockDrop, DockedPanel, RailBadge},
 };
 
@@ -64,6 +65,7 @@ use crate::{
     ProjectPanel, ReferencesPanel,
     agents_panel::{self, AgentsPanel},
     ai_changes_panel::AiChangesPanel,
+    bookmarks_view::{self, BookmarksHeader, BookmarksView},
     databases_panel::DatabasesPanel,
     debug_panel::{self, DebugPanel},
     lean_goals_panel::LeanGoalsPanel,
@@ -422,7 +424,7 @@ pub(crate) fn movable(id: &str) -> Option<PanelId> {
 /// The sidebar panel a dock op shows, if it shows one.
 pub(crate) fn shown_by(op: DockOp) -> Option<PanelId> {
     let shown = match op {
-        DockOp::ShowOutline => DockPanel::Explorer,
+        DockOp::ShowOutline | DockOp::ShowBookmarks => DockPanel::Explorer,
         DockOp::ShowReplace => DockPanel::Search,
         _ => PANELS.iter().find(|sidebar| sidebar.show_op == op)?.panel,
     };
@@ -744,6 +746,9 @@ pub struct Dock {
     project: Entity<ProjectPanel>,
     search: Entity<SearchPanel>,
     outline: Entity<OutlinePanel>,
+    /// The Explorer's Bookmarks view and its header's actions; none in a
+    /// remote window.
+    bookmarks: Option<Bookmarks>,
     /// What Structure's header shows while it's collapsed, which the
     /// Explorer draws: the tests' to read.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -833,12 +838,54 @@ pub(crate) const LAZY_TOOLS: [DockPanel; 6] = [
     DockPanel::Databases,
 ];
 
+/// The Explorer's Bookmarks view, and its header's actions.
+#[derive(Clone)]
+pub(crate) struct Bookmarks {
+    view: Entity<BookmarksView>,
+    header: Entity<BookmarksHeader>,
+}
+
+impl Bookmarks {
+    fn new(cx: &mut App) -> Self {
+        let view = cx.new(BookmarksView::new);
+        let header = cx.new(|cx| BookmarksHeader::new(&view, cx));
+        Self { view, header }
+    }
+
+    /// Adds the view to `explorer` after Structure, collapsed at first, or
+    /// puts it in the place of the one there, keeping its collapse. The
+    /// container takes actions only for its lead, so the view goes in again
+    /// through its stack, with them.
+    fn add_to(&self, explorer: &mut ViewContainer, cx: &mut Context<ViewContainer>) {
+        let (id, title) = (bookmarks_view::VIEW, tr!("workbench-dock-bookmarks"));
+        explorer.add_view(
+            ViewSpec {
+                id,
+                title: title.clone(),
+                order: 30,
+                default_collapsed: true,
+                view: self.view.clone().into(),
+            },
+            cx,
+        );
+        let view = StackedView::new(id, title, self.view.clone())
+            .collapsed(true)
+            .header_actions(self.header.clone());
+        (explorer.stack().clone()).update(cx, |stack, cx| {
+            let ix = (stack.view_ids().iter()).position(|view| *view == id);
+            stack.insert(ix.unwrap_or(usize::MAX), view, cx);
+        });
+    }
+}
+
 /// The Explorer: `project`'s tree, its lead, over `outline`, collapsed at
-/// first, its header showing `caret_symbol`.
+/// first, its header showing `caret_symbol`, over `bookmarks`' view, also
+/// collapsed at first.
 fn explorer(
     project: &Entity<ProjectPanel>,
     outline: &Entity<OutlinePanel>,
     caret_symbol: &Entity<CaretSymbol>,
+    bookmarks: Option<&Bookmarks>,
     cx: &mut Context<Dock>,
 ) -> Entity<ViewContainer> {
     let sidebar = crate::project_panel::SIDEBAR;
@@ -854,6 +901,9 @@ fn explorer(
         explorer.set_detail(view, caret_symbol.clone().into(), cx);
         let outline = outline_view(outline, cx);
         explorer.add_view(outline, cx);
+        if let Some(bookmarks) = bookmarks {
+            bookmarks.add_to(&mut explorer, cx);
+        }
         explorer
     })
 }
@@ -937,7 +987,9 @@ impl Dock {
             .transfer_group(TOOL_WINDOWS);
         state.set_menu(dock_menu(position));
         let caret_symbol = cx.new(|cx| CaretSymbol::new(&outline, cx));
-        let explorer = explorer(&project, &outline, &caret_symbol, cx);
+        // A remote window's files aren't bookmarked.
+        let bookmarks = ai.is_some().then(|| Bookmarks::new(cx));
+        let explorer = explorer(&project, &outline, &caret_symbol, bookmarks.as_ref(), cx);
         let explorer_changed = cx.observe(&explorer, |_, _, cx| cx.notify());
         state.add_panel(explorer.clone(), cx);
         state.add_panel(search.clone(), cx);
@@ -963,6 +1015,7 @@ impl Dock {
             project,
             search,
             outline,
+            bookmarks,
             caret_symbol,
             menu_side: position,
             source_control,
@@ -1014,11 +1067,15 @@ impl Dock {
         let outline = outline_view(&self.outline, cx);
         let folders = folders(&self.project);
         let actions = crate::project_panel::pane_actions(&self.project);
+        let bookmarks = self.bookmarks.clone();
         (self.explorer).update(cx, |explorer, cx| {
             explorer.set_title(tr!("workbench-project-title"), cx);
             explorer.add_view(folders, cx);
             explorer.set_actions(crate::project_panel::FOLDERS, actions, cx);
             explorer.add_view(outline, cx);
+            if let Some(bookmarks) = &bookmarks {
+                bookmarks.add_to(explorer, cx);
+            }
         });
         source_control::follow_locale(&self.source_control, &self.changes, cx);
         let (changed_files, errors) = (self.changed_files, self.errors);
@@ -1051,6 +1108,11 @@ impl Dock {
 
     pub fn outline(&self) -> &Entity<OutlinePanel> {
         &self.outline
+    }
+
+    /// The Explorer's Bookmarks view; none in a remote window.
+    pub(crate) fn bookmarks(&self) -> Option<&Entity<BookmarksView>> {
+        self.bookmarks.as_ref().map(|bookmarks| &bookmarks.view)
     }
 
     /// What Structure's header shows while it's collapsed.
@@ -1618,6 +1680,15 @@ impl Dock {
                 (self.outline).update(cx, |outline, cx| outline.focus_from_show(window, cx));
                 true
             }
+            DockOp::ShowBookmarks => {
+                let Some(view) = self.bookmarks().cloned() else {
+                    return false;
+                };
+                self.show(DockPanel::Explorer, window, cx);
+                Self::set_collapsed(&self.explorer, bookmarks_view::VIEW, false, cx);
+                view.update(cx, |view, cx| view.focus_from_show(window, cx));
+                true
+            }
             // The bottom dock's, which the workbench does.
             DockOp::ShowGitLog | DockOp::ShowRuns | DockOp::Problems(_) => false,
             DockOp::RefreshChanges => {
@@ -1764,13 +1835,16 @@ impl Dock {
     /// collapsed.
     pub(crate) fn panel_focus(&self, panel: DockPanel, cx: &App) -> Option<FocusHandle> {
         let (container, views) = match panel {
-            DockPanel::Explorer => (
-                &self.explorer,
-                vec![
+            DockPanel::Explorer => {
+                let mut views = vec![
                     (crate::project_panel::FOLDERS, self.project.focus_handle(cx)),
                     (crate::outline_panel::VIEW, self.outline.focus_handle(cx)),
-                ],
-            ),
+                ];
+                if let Some(view) = self.bookmarks() {
+                    views.push((bookmarks_view::VIEW, view.focus_handle(cx)));
+                }
+                (&self.explorer, views)
+            }
             DockPanel::SourceControl => {
                 let changes = (source_control::CHANGES, self.changes.focus_handle(cx));
                 (&self.source_control, vec![changes])
@@ -1933,6 +2007,9 @@ pub(crate) enum DockOp {
     /// `outline.show`: shows the Explorer with its outline expanded and
     /// focused.
     ShowOutline,
+    /// `bookmarks.show`: shows the Explorer with its Bookmarks view
+    /// expanded and focused; nothing in a remote window, which hasn't it.
+    ShowBookmarks,
     /// The References button: shows the last results, finding none.
     ShowReferences,
     /// `git.show_changes`: shows Source Control with Changes expanded and

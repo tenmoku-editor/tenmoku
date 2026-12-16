@@ -27,3 +27,37 @@ workbench-bookmarks-clear-all-button = Clear All
 workbench-bookmarks-unreadable = Can't read the bookmarks in { $file }: { $error }
 workbench-bookmarks-not-an-object = not a JSON object
 workbench-bookmarks-save-failed = Can't save the bookmarks: { $error }
+
+## The Explorer's Bookmarks view (bookmarks_view.rs, T2325)
+
+# In place of the rows: in a window with no project folder, and with no
+# bookmarks yet.
+workbench-bookmarks-view-no-root = Open a folder to keep bookmarks
+workbench-bookmarks-view-none = No bookmarks
+workbench-bookmarks-view-none-hint = Toggle Bookmark marks the caret's line
+# In place of the rows when the filter matches none.
+workbench-bookmarks-view-no-matches = No bookmarks match
+# The filter's placeholder, while typing filters the rows.
+workbench-bookmarks-view-filter = Filter bookmarks
+# After a deleted file's name in its group's row.
+workbench-bookmarks-view-deleted = (deleted)
+# A group's accessible name: $file is the file's path, $count how many
+# bookmarks it has.
+workbench-bookmarks-view-group = { $count ->
+    [one] { $file }, { $count } bookmark
+   *[other] { $file }, { $count } bookmarks
+}
+# A bookmark row's accessible name: $label is its name, or its line's
+# text, $file its file's path and $line its line.
+workbench-bookmarks-view-row = { $label }, { $file } line { $line }
+# The header's count's accessible name ($count is how many there are), and
+# its Collapse All button.
+workbench-bookmarks-view-count = { $count ->
+    [one] { $count } bookmark
+   *[other] { $count } bookmarks
+}
+workbench-bookmarks-view-collapse-all = Collapse All
+# A bookmark's right-click menu.
+workbench-bookmarks-view-rename = Rename
+workbench-bookmarks-view-remove = Remove
+workbench-bookmarks-view-copy = Copy Path:Line

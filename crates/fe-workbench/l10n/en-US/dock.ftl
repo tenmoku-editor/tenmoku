@@ -7,6 +7,9 @@
 workbench-dock-folders = Folders
 # The outline's view, collapsed at the foot of Project (T1541).
 workbench-dock-structure = Structure
+# The bookmarks' view, collapsed at the foot of Project, after Structure
+# (T2325).
+workbench-dock-bookmarks = Bookmarks
 
 ## The rail's actions, at its foot: their tooltips and accessible names
 

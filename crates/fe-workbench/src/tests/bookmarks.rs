@@ -16,7 +16,7 @@ use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 use kiln_l10n::tr;
 use serde_json::{Value, json};
 
-use super::{draw, open_root, run_command, toasts};
+use super::{draw, open_file, open_root, run_command, toasts};
 use crate::{
     Launch, Workbench,
     bookmarks::{BookmarkStore, NAME_PROMPT, set_state_dir, state_file},
@@ -72,24 +72,6 @@ fn open_window<'a>(
     let (workbench, cx) = open_root(cx, root);
     let editor = open_file(&workbench, path, cx);
     (workbench, editor, cx)
-}
-
-/// Opens `path` in `workbench`'s pane, focused.
-fn open_file(
-    workbench: &Entity<Workbench>,
-    path: &Path,
-    cx: &mut VisualTestContext,
-) -> Entity<EditorView> {
-    let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
-    let opened = path.to_owned();
-    cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(opened, window, cx)));
-    draw(cx);
-    let editor = workbench
-        .read_with(cx, |workbench, cx| workbench.active_editor(cx).cloned())
-        .expect("a tab is shown");
-    cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
-    draw(cx);
-    editor
 }
 
 /// The editor's lane glyphs, as (row, label), each a Bookmark.

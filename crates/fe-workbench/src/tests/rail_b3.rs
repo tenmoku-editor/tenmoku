@@ -388,7 +388,8 @@ fn a_new_language_keeps_the_rail_as_it_was(cx: &mut TestAppContext) {
     let before = rail(cx);
     assert_eq!(before.1, [PROJECT, TERMINAL]);
     assert_eq!(before.2.len(), 1);
-    assert_eq!(before.3, [Some(false), Some(false)]);
+    // Folders and Structure expanded, Bookmarks collapsed.
+    assert_eq!(before.3, [Some(false), Some(false), Some(true)]);
 
     // The catalogue's English again, as a language the app ships: the
     // dock takes its text anew and keeps the rest.

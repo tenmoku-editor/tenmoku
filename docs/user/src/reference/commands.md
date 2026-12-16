@@ -57,6 +57,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `bookmarks.add_named` | Bookmarks: Add Named Bookmark… | — | — |
 | `bookmarks.clear_all` | Bookmarks: Clear All Bookmarks | — | — |
 | `bookmarks.clear_file` | Bookmarks: Clear Bookmarks in File | — | — |
+| `bookmarks.show` | Bookmarks: Show Bookmarks | — | — |
 | `bookmarks.toggle` | Bookmarks: Toggle Bookmark | — | — |
 
 ## `buffers`

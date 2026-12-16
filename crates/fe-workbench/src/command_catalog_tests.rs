@@ -240,6 +240,7 @@ const LISTED_ANYWHERE: &[&str] = &[
     "bookmarks.add_named",
     "bookmarks.clear_all",
     "bookmarks.clear_file",
+    "bookmarks.show",
     "bookmarks.toggle",
     "chat.review_latest_changes",
     "clipboard.clear_history",

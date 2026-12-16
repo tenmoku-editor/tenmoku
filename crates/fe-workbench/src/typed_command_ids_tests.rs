@@ -443,6 +443,11 @@ const MOVED: &[(&str, &str, &str)] = &[
         "Bookmarks: Clear All Bookmarks",
         "workbench && !remote",
     ),
+    (
+        "bookmarks.show",
+        "Bookmarks: Show Bookmarks",
+        "workbench && !remote",
+    ),
     ("debug.frame_up", "Debug: Select Caller Frame", "workbench"),
     (
         "debug.frame_down",

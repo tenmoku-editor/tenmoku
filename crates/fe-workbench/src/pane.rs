@@ -1287,6 +1287,18 @@ impl Pane {
         self.open_tab(path, None, true, window, cx);
     }
 
+    /// [`Pane::open_preview`], then reveals `reveal` as [`Pane::open_at`]
+    /// does, the tab kept a preview.
+    pub(crate) fn open_preview_at(
+        &mut self,
+        path: PathBuf,
+        reveal: Option<Reveal>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_tab(path, reveal, true, window, cx);
+    }
+
     /// [`Pane::open`], then selects `reveal` in the file's editor, or puts a
     /// viewer's caret at its start: at once if it's open, else once it's
     /// read, if it's still the file opened last. A file of

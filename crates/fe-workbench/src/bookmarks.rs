@@ -108,6 +108,11 @@ pub struct Bookmark {
     /// Whether its file is gone from the disk. Not saved.
     #[serde(skip)]
     pub missing: bool,
+    /// Which bookmark it is, while the app runs, wherever its line moves:
+    /// what [`BookmarkStore::rename`] and [`BookmarkStore::remove`] take.
+    /// Not saved.
+    #[serde(skip)]
+    pub id: u64,
 }
 
 impl Bookmark {
@@ -133,6 +138,8 @@ pub enum BookmarkEvent {
 /// A bookmark's name and text, kept on its line by [`LineMarks`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Note {
+    /// The store's, distinct among its notes.
+    id: u64,
     name: Option<String>,
     text: String,
 }
@@ -156,6 +163,8 @@ pub struct BookmarkStore {
     /// write older than the last written is dropped, so they land in order.
     started: u64,
     written: Arc<Mutex<u64>>,
+    /// The id of the last note made.
+    notes: u64,
     /// The last write, until done: a newer one replaces it.
     writing: Option<Task<()>>,
     _quit: Subscription,
@@ -220,6 +229,7 @@ impl BookmarkStore {
             other: Map::new(),
             started: 0,
             written: Arc::default(),
+            notes: 0,
             writing: None,
             _quit: quit,
         };
@@ -254,10 +264,7 @@ impl BookmarkStore {
         for value in bookmarks {
             match serde_json::from_value::<Bookmark>(value) {
                 Ok(bookmark) if bookmark.line > 0 => {
-                    let note = Note {
-                        name: bookmark.name,
-                        text: bookmark.text,
-                    };
+                    let note = self.note(bookmark.name, &bookmark.text);
                     self.marks
                         .add_on_disk(&bookmark.path, bookmark.line - 1, note);
                 }
@@ -266,6 +273,16 @@ impl BookmarkStore {
             }
         }
         Ok(())
+    }
+
+    /// A new note of `name` and `text`, trimmed, with an id of its own.
+    fn note(&mut self, name: Option<String>, text: &str) -> Note {
+        self.notes += 1;
+        Note {
+            id: self.notes,
+            name,
+            text: text.trim().to_owned(),
+        }
     }
 
     /// Takes the texts of the lines of the file at `path` on disk, as its
@@ -303,6 +320,7 @@ impl BookmarkStore {
             name: note.name.clone(),
             text: note.text.clone(),
             missing,
+            id: note.id,
         }
     }
 
@@ -317,6 +335,67 @@ impl BookmarkStore {
             }
         }
         all
+    }
+
+    /// Every bookmark, by file and by line as the file's first open buffer
+    /// has it (on disk if it isn't open), as a list of them shows them.
+    /// None is marked missing: it's read as typing moves the lines, so it
+    /// leaves the disk alone, for the caller to look at when it needs to.
+    pub fn listed(&self) -> Vec<Bookmark> {
+        let mut all = Vec::new();
+        for path in self.marks.files() {
+            for (row, mark) in self.marks.shown(&path, None) {
+                all.push(self.bookmark(&path, row, &mark.payload, false));
+            }
+        }
+        all
+    }
+
+    /// The row (from 0) of bookmark `id` of the file at `path`, as
+    /// [`BookmarkStore::listed`] has it, if it's still there.
+    fn row_of(&self, path: &Path, id: u64) -> Option<u32> {
+        (self.marks.shown(path, None).into_iter())
+            .find(|(_, mark)| mark.payload.id == id)
+            .map(|(row, _)| row)
+    }
+
+    /// Names bookmark `id` ([`Bookmark::id`]) of the file at `path` `name`,
+    /// or unnames it for `None`, wherever its line has moved. Returns
+    /// whether it's still there.
+    pub fn rename(
+        &mut self,
+        path: &Path,
+        id: u64,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let path = self.marks.key(path);
+        let Some(row) = self.row_of(&path, id) else {
+            return false;
+        };
+        let changed = self.marks.change_on(&path, None, row, |note| {
+            let changed = note.name != name;
+            note.name = name.clone();
+            changed
+        });
+        if changed {
+            self.changed(path, cx);
+        }
+        true
+    }
+
+    /// Removes bookmark `id` ([`Bookmark::id`]) of the file at `path`,
+    /// wherever its line has moved. Returns whether it was still there.
+    pub fn remove(&mut self, path: &Path, id: u64, cx: &mut Context<Self>) -> bool {
+        let path = self.marks.key(path);
+        let Some(row) = self.row_of(&path, id) else {
+            return false;
+        };
+        if !self.marks.remove_on(&path, None, row) {
+            return false;
+        }
+        self.changed(path, cx);
+        true
     }
 
     /// The bookmarks of the file at `path` in its first open buffer, by
@@ -359,11 +438,8 @@ impl BookmarkStore {
         cx: &mut Context<Self>,
     ) -> bool {
         let path = self.marks.key(path);
-        let note = || Note {
-            name: None,
-            text: text.trim().to_owned(),
-        };
-        let added = self.marks.toggle(&path, Some(buffer), row, note);
+        let note = self.note(None, text);
+        let added = self.marks.toggle(&path, Some(buffer), row, || note);
         self.changed(path, cx);
         added
     }
@@ -393,11 +469,8 @@ impl BookmarkStore {
             }
             return;
         }
-        let note = || Note {
-            name,
-            text: text.trim().to_owned(),
-        };
-        self.marks.toggle(&path, Some(buffer), row, note);
+        let note = self.note(name, text);
+        self.marks.toggle(&path, Some(buffer), row, || note);
         self.changed(path, cx);
     }
 
@@ -698,7 +771,7 @@ impl Workbench {
 
     /// Says, in this window, that only files in the project folder can be
     /// bookmarked.
-    fn say_outside(&self, cx: &mut Context<Self>) {
+    pub(crate) fn say_outside(&self, cx: &mut Context<Self>) {
         let notice = Toast::info(tr!("workbench-bookmarks-outside"));
         self.toasts.update(cx, |layer, cx| layer.push(notice, cx));
     }
@@ -832,6 +905,17 @@ impl Workbench {
         let Some(Target { store, .. }) = self.bookmark_target(cx) else {
             return;
         };
+        Self::ask_to_clear_bookmarks(store, window, cx);
+    }
+
+    /// Clears every bookmark of `store`, once the user says so; nothing if
+    /// it has none. Clear All Bookmarks' question, from the command or the
+    /// Bookmarks view's header.
+    pub(crate) fn ask_to_clear_bookmarks(
+        store: Entity<BookmarkStore>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let count = store.read(cx).all().len();
         if count == 0 {
             return;
@@ -843,7 +927,7 @@ impl Workbench {
             PromptButton::Other(tr!("workbench-bookmarks-clear-all-button")),
         ];
         let answer = window.prompt(PromptLevel::Warning, &question, None, &buttons, cx);
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |cx| {
             if answer.await == Ok(1) {
                 store.update(cx, |store, cx| store.clear_all(cx));
             }

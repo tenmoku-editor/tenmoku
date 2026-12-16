@@ -34,6 +34,7 @@ mod ai_changes_panel;
 mod ask_picker;
 mod auto_save;
 pub mod bookmarks;
+mod bookmarks_view;
 mod build_runner;
 mod build_timeline_view;
 mod chat_onboarding;
@@ -465,6 +466,7 @@ pub fn init(cx: &mut App) {
     rainbow_variables::init(cx);
     debug_breakpoints::init(cx);
     bookmarks::init(cx);
+    bookmarks_view::init(cx);
     debug_session::init(cx);
     run_consent::init(cx);
     debug_runs::init(cx);
