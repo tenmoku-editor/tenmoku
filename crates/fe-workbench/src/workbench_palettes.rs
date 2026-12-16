@@ -451,10 +451,12 @@ pub(crate) enum Palette {
     Ask,
     /// `clipboard.show_history`'s entries.
     ClipboardHistory,
+    /// `bookmarks.list`'s bookmarks of the project.
+    Bookmarks,
 }
 
 impl Palette {
-    const ALL: [Palette; 23] = [
+    const ALL: [Palette; 24] = [
         Palette::QuickOpen,
         Palette::Language,
         Palette::Toolbar,
@@ -478,6 +480,7 @@ impl Palette {
         Palette::Todos,
         Palette::Ask,
         Palette::ClipboardHistory,
+        Palette::Bookmarks,
     ];
 
     /// Its id in the modal layer.
@@ -506,6 +509,7 @@ impl Palette {
             Palette::Todos => "todos",
             Palette::Ask => "ask",
             Palette::ClipboardHistory => "clipboard_history",
+            Palette::Bookmarks => "bookmarks",
         })
     }
 

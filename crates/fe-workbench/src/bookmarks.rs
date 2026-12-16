@@ -23,6 +23,10 @@
 //!   File, and Clear All Bookmarks, which asks first. Only a file in the
 //!   project folder can be bookmarked: untitled files, files outside the
 //!   root, windows with no root and remote windows get a message instead.
+//!   Next Bookmark and Previous Bookmark go from the caret's line to the
+//!   next or previous bookmark in path then line order, wrapping, opening
+//!   a file that isn't open and passing over one gone from the disk (T2522);
+//!   Go to Bookmark… is [`crate::bookmarks_picker`].
 //! - **The gutter.** Each file editor shows its buffer's bookmarks as
 //!   [`LaneGlyphKind::Bookmark`] glyphs in the breakpoint lane, labelled
 //!   "Bookmark: <name>" or "Bookmark", with no click action: a click there
@@ -887,6 +891,92 @@ impl Workbench {
         (self.shell().clone()).update(cx, |shell, cx| {
             shell.show_modal(NAME_PROMPT, picker, window, cx);
         });
+    }
+
+    /// The project's bookmarks as a list of them shows them, sorted by path,
+    /// then line: those of the active editor's file as its buffer has them,
+    /// the rest as [`BookmarkStore::listed`] has them. Also the active
+    /// editor's file, if it's the project's, and its primary caret's row.
+    pub(crate) fn bookmarks_from_caret(
+        &self,
+        store: &Entity<BookmarkStore>,
+        cx: &App,
+    ) -> (Vec<Bookmark>, Option<(PathBuf, u32)>) {
+        let store = store.read(cx);
+        let active = self.active_editor(cx).and_then(|editor| {
+            let model = editor.read(cx).model();
+            let path = model.path().filter(|path| store.holds(path))?;
+            let text = model.text();
+            let row = text.offset_to_point(model.primary_selection().head()).row;
+            Some((path.to_owned(), model.buffer().id(), row))
+        });
+        let mut all = store.listed();
+        let mut here = None;
+        if let Some((path, buffer, row)) = active {
+            let in_buffer = store.bookmarks_in(&path, buffer);
+            let rel = (in_buffer.first())
+                .map(|bookmark| bookmark.path.clone())
+                .unwrap_or_else(|| {
+                    let canonical = crate::disk_sync::canonicalize(&path);
+                    let rel = canonical.strip_prefix(store.root()).map(Path::to_owned);
+                    rel.unwrap_or(canonical)
+                });
+            all.retain(|bookmark| bookmark.path != rel);
+            all.extend(in_buffer);
+            here = Some((rel, row + 1));
+        }
+        all.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+        (all, here)
+    }
+
+    /// `bookmarks.next` and `bookmarks.previous`: the caret to the next
+    /// bookmark after the caret's line, or the previous one before it, in
+    /// path then line order, wrapping past the last or first. A file that
+    /// isn't open opens; one gone from the disk is passed over. A jump that
+    /// back returns from.
+    pub(crate) fn go_to_next_bookmark(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let found = self.bookmark_store(cx).and_then(|store| {
+            let (all, here) = self.bookmarks_from_caret(&store, cx);
+            let root = store.read(cx).root().to_owned();
+            let at = |bookmark: &Bookmark| (bookmark.path.clone(), bookmark.line);
+            // The first one past the caret, either way, then the rest in
+            // turn, wrapping.
+            let count = all.len();
+            let start = match (&here, forward) {
+                (None, true) => 0,
+                (None, false) => count.checked_sub(1)?,
+                (Some(here), true) => (all.iter())
+                    .position(|bookmark| at(bookmark) > *here)
+                    .unwrap_or(0),
+                (Some(here), false) => (all.iter())
+                    .rposition(|bookmark| at(bookmark) < *here)
+                    .unwrap_or(count.checked_sub(1)?),
+            };
+            let mut gone: HashMap<&Path, bool> = HashMap::new();
+            (0..count)
+                .map(|step| match forward {
+                    true => (start + step) % count,
+                    false => (start + count - step) % count,
+                })
+                .map(|ix| &all[ix])
+                .find(|bookmark| {
+                    let path = bookmark.path.as_path();
+                    !*(gone.entry(path)).or_insert_with(|| !root.join(path).exists())
+                })
+                .map(|bookmark| (root.join(&bookmark.path), bookmark.line))
+        });
+        let Some((path, line)) = found else {
+            let notice = Toast::info(tr!("workbench-bookmarks-none-to-go-to"));
+            self.toasts.update(cx, |layer, cx| layer.push(notice, cx));
+            return;
+        };
+        self.open_document_at(path, Some(line), None, window, cx)
+            .detach();
     }
 
     /// `bookmarks.clear_file`: the active file's bookmarks.

@@ -28,6 +28,16 @@ workbench-bookmarks-unreadable = Can't read the bookmarks in { $file }: { $error
 workbench-bookmarks-not-an-object = not a JSON object
 workbench-bookmarks-save-failed = Can't save the bookmarks: { $error }
 
+## Going to bookmarks (bookmarks.rs and bookmarks_picker.rs, T2522)
+
+# Next Bookmark or Previous Bookmark with no bookmark to go to: none, or
+# only those of files gone from the disk.
+workbench-bookmarks-none-to-go-to = No bookmarks to go to
+# Go to Bookmark…'s placeholder.
+workbench-bookmarks-picker-placeholder = Go to bookmark
+# A pick whose file is gone from the disk ($file is its path).
+workbench-bookmarks-picker-gone = { $file } is gone from the disk
+
 ## The Explorer's Bookmarks view (bookmarks_view.rs, T2325)
 
 # In place of the rows: in a window with no project folder, and with no

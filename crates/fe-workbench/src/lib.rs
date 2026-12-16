@@ -34,6 +34,7 @@ mod ai_changes_panel;
 mod ask_picker;
 mod auto_save;
 pub mod bookmarks;
+mod bookmarks_picker;
 mod bookmarks_view;
 mod build_runner;
 mod build_timeline_view;

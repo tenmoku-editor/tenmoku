@@ -124,6 +124,7 @@ mod after_frame;
 mod agent_command_env;
 mod agent_command_tree;
 mod ask_picker;
+mod bookmark_navigation;
 mod bookmarks;
 mod bookmarks_view;
 mod bottom_panel_b3;

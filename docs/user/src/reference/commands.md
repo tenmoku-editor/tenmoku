@@ -57,8 +57,11 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `bookmarks.add_named` | Bookmarks: Add Named Bookmark… | — | — |
 | `bookmarks.clear_all` | Bookmarks: Clear All Bookmarks | — | — |
 | `bookmarks.clear_file` | Bookmarks: Clear Bookmarks in File | — | — |
+| `bookmarks.list` | Bookmarks: Go to Bookmark… | — | — |
+| `bookmarks.next` | Bookmarks: Next Bookmark | <kbd>⌥⌘L</kbd> | <kbd>Ctrl+Alt+L</kbd> |
+| `bookmarks.previous` | Bookmarks: Previous Bookmark | <kbd>⌥⌘J</kbd> | <kbd>Ctrl+Alt+J</kbd> |
 | `bookmarks.show` | Bookmarks: Show Bookmarks | — | — |
-| `bookmarks.toggle` | Bookmarks: Toggle Bookmark | — | — |
+| `bookmarks.toggle` | Bookmarks: Toggle Bookmark | <kbd>⌥⌘K</kbd> | <kbd>Ctrl+Alt+K</kbd> |
 
 ## `buffers`
 

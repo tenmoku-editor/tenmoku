@@ -26,6 +26,9 @@ command-app-uninstall_shell_command = Uninstall 'tenmoku' Command from PATH
 command-bookmarks-add_named = Bookmarks: Add Named Bookmark…
 command-bookmarks-clear_all = Bookmarks: Clear All Bookmarks
 command-bookmarks-clear_file = Bookmarks: Clear Bookmarks in File
+command-bookmarks-list = Bookmarks: Go to Bookmark…
+command-bookmarks-next = Bookmarks: Next Bookmark
+command-bookmarks-previous = Bookmarks: Previous Bookmark
 command-bookmarks-show = Bookmarks: Show Bookmarks
 command-bookmarks-toggle = Bookmarks: Toggle Bookmark
 

@@ -1,5 +1,6 @@
 //! Find in Selection's key, VS Code's: alt-cmd-l on macOS and alt-l elsewhere,
-//! in the find bar, its replace input too, and nowhere else.
+//! in the find bar, its replace input too, and not in an editor, where
+//! macOS's alt-cmd-l is Next Bookmark, as VS Code's Bookmarks binds it.
 
 use std::path::Path;
 
@@ -53,6 +54,7 @@ fn resolves_in_the_find_bar() {
                 "{os:?}"
             );
         }
-        assert_eq!(run(&keymap, keys, &editor), None, "{os:?}");
+        let in_editor = (os == Os::MacOs).then_some("bookmarks.next");
+        assert_eq!(run(&keymap, keys, &editor).as_deref(), in_editor, "{os:?}");
     }
 }

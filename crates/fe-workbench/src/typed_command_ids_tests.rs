@@ -444,6 +444,21 @@ const MOVED: &[(&str, &str, &str)] = &[
         "workbench && !remote",
     ),
     (
+        "bookmarks.next",
+        "Bookmarks: Next Bookmark",
+        "workbench && !remote",
+    ),
+    (
+        "bookmarks.previous",
+        "Bookmarks: Previous Bookmark",
+        "workbench && !remote",
+    ),
+    (
+        "bookmarks.list",
+        "Bookmarks: Go to Bookmark…",
+        "workbench && !remote",
+    ),
+    (
         "bookmarks.show",
         "Bookmarks: Show Bookmarks",
         "workbench && !remote",

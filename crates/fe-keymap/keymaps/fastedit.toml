@@ -3050,6 +3050,25 @@ keys = "secondary-enter"
 command = "sql.run"
 context = "editor && sql"
 
+# Bookmarks (fe-workbench's bookmarks.rs), as VS Code's Bookmarks extension
+# binds them: Toggle, Previous and Next, alt-cmd-k, -j and -l on macOS and
+# ctrl-alt-k, -j and -l elsewhere, in an editor. alt-cmd-l is Find in
+# Selection only in the find bar. Go to Bookmark… has no key: the palette.
+[[bindings]]
+keys = { macos = "alt-cmd-k", default = "ctrl-alt-k" }
+command = "bookmarks.toggle"
+context = "editor"
+
+[[bindings]]
+keys = { macos = "alt-cmd-j", default = "ctrl-alt-j" }
+command = "bookmarks.previous"
+context = "editor"
+
+[[bindings]]
+keys = { macos = "alt-cmd-l", default = "ctrl-alt-l" }
+command = "bookmarks.next"
+context = "editor"
+
 # Clipboard history (fe-workbench's clipboard_picker.rs): Paste from History
 # anywhere in the window, and in its picker, Shift-Enter pastes the entry as
 # plain text, Alt-P pins or unpins it and Secondary-Backspace removes it.

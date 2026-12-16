@@ -273,6 +273,11 @@ const DEDICATED: &[&str] = &[
     "alt-f12",
     "shift-f12",
     "f9",
+    // bookmarks.toggle, previous and next: fe-keymap's bookmark_keys, and
+    // fe-workbench's tests::bookmark_navigation.
+    "alt-cmd-k",
+    "alt-cmd-j",
+    "alt-cmd-l",
 ];
 
 fn run_case(case: &Case) {

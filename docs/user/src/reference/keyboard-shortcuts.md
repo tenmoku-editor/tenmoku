@@ -20,6 +20,14 @@ The default key bindings, by command, with the keys on each platform and the con
 | `app.hide_others` | Hide Others | <kbd>⌥⌘H</kbd> | — | everywhere |
 | `app.quit` | Quit | <kbd>⌘Q</kbd> | <kbd>Ctrl+Q</kbd> | everywhere |
 
+## `bookmarks`
+
+| Command | Title | macOS | Linux and Windows | Context |
+|---|---|---|---|---|
+| `bookmarks.next` | Bookmarks: Next Bookmark | <kbd>⌥⌘L</kbd> | <kbd>Ctrl+Alt+L</kbd> | `editor` |
+| `bookmarks.previous` | Bookmarks: Previous Bookmark | <kbd>⌥⌘J</kbd> | <kbd>Ctrl+Alt+J</kbd> | `editor` |
+| `bookmarks.toggle` | Bookmarks: Toggle Bookmark | <kbd>⌥⌘K</kbd> | <kbd>Ctrl+Alt+K</kbd> | `editor` |
+
 ## `chat`
 
 | Command | Title | macOS | Linux and Windows | Context |

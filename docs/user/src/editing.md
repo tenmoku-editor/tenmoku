@@ -4,6 +4,33 @@
 
 Everyday editing: tabs and splits, search and replace, multiple cursors, and navigation.
 
+## Bookmarks
+
+A bookmark marks a line of a file in the project folder so you can come back
+to it. **Bookmarks: Toggle Bookmark** (Cmd-Alt-K on macOS, Ctrl-Alt-K
+elsewhere) adds one on the cursor's line, or removes the one there; a
+bookmark glyph shows in the gutter. **Bookmarks: Add Named Bookmark…** gives
+the line's bookmark a name. Bookmarks stay on their text as you edit above
+them, and are saved with the project, so they're there next time.
+
+- **Bookmarks: Next Bookmark** (Cmd-Alt-L, Ctrl-Alt-L elsewhere) and
+  **Bookmarks: Previous Bookmark** (Cmd-Alt-J, Ctrl-Alt-J elsewhere) move the
+  cursor to the next or previous bookmark after the cursor's line, going
+  through the files in path order and then by line, and wrapping round at
+  the end. A file that isn't open opens; a file that's been deleted is
+  skipped.
+- **Bookmarks: Go to Bookmark…** lists every bookmark: its name, or its
+  line's text, then the file and line. Type to filter by name, file or text.
+  Moving to a bookmark in the file you're in scrolls there; Enter opens the
+  file at the line, and Escape puts the view back.
+- **Bookmarks: Show Bookmarks** opens the Bookmarks view in the Explorer,
+  where you can rename and remove them. **Bookmarks: Clear Bookmarks in
+  File** and **Bookmarks: Clear All Bookmarks** remove them in bulk.
+
+Bookmarks aren't vim's marks, and leave `m`, `'` and `:marks` alone. They
+have no letters, can have names, are saved with the project, show in the
+gutter, and work with vim mode off too.
+
 ## Clipboard history
 
 Tenmoku keeps a history of the text you put on the clipboard: what you copy

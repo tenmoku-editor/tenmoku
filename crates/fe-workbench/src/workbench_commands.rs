@@ -2127,7 +2127,9 @@ impl Workbench {
 
     // Bookmarks (bookmarks.rs). Not offered in a remote window; run there,
     // with no root, or on a file outside it, they say only files in the
-    // project folder can be bookmarked.
+    // project folder can be bookmarked. Next and Previous say there's no
+    // bookmark to go to; Go to Bookmark… (bookmarks_picker.rs) says to open
+    // a folder.
 
     /// Bookmarks: Toggle Bookmark
     #[command(id = "bookmarks.toggle", context = "workbench && !remote")]
@@ -2151,6 +2153,24 @@ impl Workbench {
     #[command(id = "bookmarks.clear_all", context = "workbench && !remote")]
     fn clear_all_bookmarks_command(&mut self, cx: &mut Cx<Self>) {
         self.clear_all_bookmarks(cx.window, cx.cx);
+    }
+
+    /// Bookmarks: Next Bookmark
+    #[command(id = "bookmarks.next", context = "workbench && !remote")]
+    fn next_bookmark_command(&mut self, cx: &mut Cx<Self>) {
+        self.go_to_next_bookmark(true, cx.window, cx.cx);
+    }
+
+    /// Bookmarks: Previous Bookmark
+    #[command(id = "bookmarks.previous", context = "workbench && !remote")]
+    fn previous_bookmark_command(&mut self, cx: &mut Cx<Self>) {
+        self.go_to_next_bookmark(false, cx.window, cx.cx);
+    }
+
+    /// Bookmarks: Go to Bookmark…
+    #[command(id = "bookmarks.list", context = "workbench && !remote")]
+    fn list_bookmarks_command(&mut self, cx: &mut Cx<Self>) {
+        self.show_bookmarks_picker(cx.window, cx.cx);
     }
 
     /// Debug: Select Caller Frame

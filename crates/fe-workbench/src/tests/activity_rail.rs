@@ -230,7 +230,7 @@ fn tooltips_show_name_and_shortcut(cx: &mut TestAppContext) {
     let moved = keymap(
         r#"
         [[bindings]]
-        keys = "alt-cmd-j"
+        keys = "alt-cmd-u"
         command = "search.show"
         context = "workbench"
         "#,
@@ -238,7 +238,7 @@ fn tooltips_show_name_and_shortcut(cx: &mut TestAppContext) {
     cx.update(|_, cx| fe_gpui::set_user_keymap(cx, moved));
     assert_eq!(
         hover(DockPanel::Search, cx),
-        shown("Search ⌥⌘J", "Search Alt+Super+J")
+        shown("Search ⌥⌘U", "Search Alt+Super+U")
     );
 
     let unbound = keymap(
