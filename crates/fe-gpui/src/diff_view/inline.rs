@@ -3,6 +3,8 @@
 //! right row that takes their place, their changed words highlighted. Switching modes keeps the right side's
 //! caret, selection and top row.
 
+use std::ops::Range;
+
 use fe_editor::{
     decorations::Tint,
     text_diff::{Side, TextDiff},
@@ -61,15 +63,21 @@ const SPLIT_IDS: u64 = 1 << 31;
 /// among its rows: one after left rows inside a hunk splits the hunk's
 /// removed rows there, so it sits beside the row it follows; the others
 /// follow the removed rows of the hunk they come after, or are placed as
-/// the rows they map to ([`left_block_row`]).
+/// the rows they map to ([`left_block_row`]). A removed block is split too
+/// where its rows go from `tinted`, the left rows the diff shown tints, to
+/// not: a row that isn't, one whose tokens the syntax diff matched all of,
+/// is drawn on no band ([`Tint::DiffUnchanged`]), not a removed one, and has
+/// no `−`.
 pub(super) fn with_left_blocks(
     diff: &TextDiff,
     removed: Vec<HostBlock>,
     left: Vec<HostBlock>,
+    tinted: &[Range<u32>],
 ) -> Vec<HostBlock> {
-    if left.is_empty() {
-        return removed;
-    }
+    let is_tinted = |row: u32| {
+        let at = tinted.partition_point(|rows| rows.end <= row);
+        tinted.get(at).is_some_and(|rows| rows.contains(&row))
+    };
     let ranges: Vec<_> = diff
         .removed_above()
         .into_iter()
@@ -78,16 +86,32 @@ pub(super) fn with_left_blocks(
     let mut used = vec![false; left.len()];
     let (mut out, mut splits) = (Vec::new(), 0);
     for (block, range) in removed.into_iter().zip(ranges) {
-        let mut inside: Vec<usize> = (0..left.len())
-            .filter(|&n| range.start < left[n].above && left[n].above < range.end)
-            .collect();
-        inside.sort_by_key(|&n| left[n].above);
         let HostBlockKind::Lines { lines, tint, words } = &block.kind else {
             out.push(block);
             continue;
         };
-        if inside.is_empty() {
-            out.push(block);
+        let tint_at = |at: usize| match is_tinted(range.start + at as u32) {
+            true => *tint,
+            false => Tint::DiffUnchanged,
+        };
+        let mut inside: Vec<usize> = (0..left.len())
+            .filter(|&n| range.start < left[n].above && left[n].above < range.end)
+            .collect();
+        inside.sort_by_key(|&n| left[n].above);
+        // Where a piece ends: before a host's block, or where the tint changes.
+        let mut cuts: Vec<usize> = (inside.iter())
+            .map(|&n| (left[n].above - range.start) as usize)
+            .chain((1..lines.len()).filter(|&at| tint_at(at) != tint_at(at - 1)))
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        if cuts.is_empty() {
+            let kind = HostBlockKind::Lines {
+                lines: lines.clone(),
+                tint: tint_at(0),
+                words: words.clone(),
+            };
+            out.push(HostBlock { kind, ..block });
             continue;
         }
         let piece = |from: usize, to: usize, id: u64| HostBlock {
@@ -95,7 +119,7 @@ pub(super) fn with_left_blocks(
             rows: (to - from) as u32,
             kind: HostBlockKind::Lines {
                 lines: lines[from..to].to_vec(),
-                tint: *tint,
+                tint: tint_at(from),
                 words: words
                     .get(from.min(words.len())..to.min(words.len()))
                     .unwrap_or_default()
@@ -103,27 +127,25 @@ pub(super) fn with_left_blocks(
             },
             id,
         };
+        let mut hosts = inside.into_iter().peekable();
         let mut cursor = 0;
-        for n in inside {
-            used[n] = true;
-            let at = (left[n].above - range.start) as usize;
-            if at > cursor {
-                let id = if cursor == 0 {
-                    block.id
-                } else {
-                    splits += 1;
-                    SPLIT_IDS + splits
-                };
-                out.push(piece(cursor, at, id));
-                cursor = at;
+        for at in cuts.into_iter().chain([lines.len()]) {
+            let id = if cursor == 0 {
+                block.id
+            } else {
+                splits += 1;
+                SPLIT_IDS + splits
+            };
+            out.push(piece(cursor, at, id));
+            cursor = at;
+            while let Some(n) = hosts.next_if(|&n| (left[n].above - range.start) as usize == at) {
+                used[n] = true;
+                out.push(HostBlock {
+                    above: block.above,
+                    ..left[n].clone()
+                });
             }
-            out.push(HostBlock {
-                above: block.above,
-                ..left[n].clone()
-            });
         }
-        splits += 1;
-        out.push(piece(cursor, lines.len(), SPLIT_IDS + splits));
     }
     for (block, used) in left.into_iter().zip(used) {
         if !used {

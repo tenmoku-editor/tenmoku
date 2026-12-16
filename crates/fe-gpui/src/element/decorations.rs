@@ -88,7 +88,7 @@ pub(super) fn tint_color(theme: &EditorTheme, tint: Tint) -> Hsla {
         Tint::Information => theme.information,
         Tint::Added | Tint::DiffAdded => theme.change_added,
         Tint::Modified => theme.change_modified,
-        Tint::Removed | Tint::DiffRemoved => theme.change_deleted,
+        Tint::Removed | Tint::DiffRemoved | Tint::DiffUnchanged => theme.change_deleted,
         Tint::Hint => theme.hint,
         Tint::Accent => theme.cursor,
         Tint::Yank => theme.vim_yank_highlight,
@@ -104,13 +104,17 @@ pub(super) fn tint_color(theme: &EditorTheme, tint: Tint) -> Hsla {
 /// A diff tint's own colour as a row's band or a word's highlight, painted
 /// as the theme has it, unfaded: the words' over their row's are what set
 /// them apart. So is the agent's band, its soft ground (`agent_row`), the
-/// debugger's two, opaque, and embedded code's ground, band or highlight. `None` for any other tint or kind.
+/// debugger's two, opaque, and embedded code's ground, band or highlight;
+/// and an unchanged diff row's band, none. `None` for any other tint or kind.
 pub(super) fn diff_color(theme: &EditorTheme, tint: Tint, kind: &DecorationKind) -> Option<Hsla> {
     match (tint, kind) {
         (Tint::DiffAdded, DecorationKind::RowBackground) => Some(theme.diff_added_row),
         (Tint::DiffRemoved, DecorationKind::RowBackground) => Some(theme.diff_removed_row),
         (Tint::DiffAdded, DecorationKind::Highlight) => Some(theme.diff_added_word),
         (Tint::DiffRemoved, DecorationKind::Highlight) => Some(theme.diff_removed_word),
+        // No band: the row is the text as the other side has it.
+        (Tint::DiffUnchanged, DecorationKind::RowBackground) => Some(gpui::transparent_black()),
+        (Tint::DiffUnchanged, DecorationKind::Highlight) => Some(theme.diff_removed_word),
         (Tint::Yank, DecorationKind::Highlight) => Some(theme.vim_yank_highlight),
         (Tint::Agent, DecorationKind::RowBackground) => Some(theme.agent_row),
         // The debugger's bands are opaque, in place of the cursor line.

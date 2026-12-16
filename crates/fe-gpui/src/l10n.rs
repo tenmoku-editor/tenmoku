@@ -49,7 +49,7 @@ mod tests {
                 .collect::<Vec<_>>()
         }));
         ids.extend(crate::view::proposal_registry().commands().map(of));
-        assert_eq!(ids.len(), 38, "{ids:?}");
+        assert_eq!(ids.len(), 39, "{ids:?}");
         let errors = fe_command::l10n::check_command_keys(&super::RESOURCES, ids);
         assert!(errors.is_empty(), "{}", errors.join("\n"));
     }

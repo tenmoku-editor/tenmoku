@@ -610,13 +610,20 @@ impl DiffView {
 
     /// What hunk `n`'s header says: the symbols around it and how many rows
     /// it removes and adds, `impl MinimapTile › render · 4 changes`, or the
-    /// count alone with no symbol around it. `None` past the last hunk.
+    /// count alone with no symbol around it; for a hunk the syntax diff
+    /// shown finds only layout changed in, `impl MinimapTile › render ·
+    /// Formatting only`. `None` past the last hunk.
     pub fn hunk_header(&self, n: usize, cx: &App) -> Option<SharedString> {
         let hunk = self.diff.hunks().get(n)?;
         let count = hunk.left.len() + hunk.right.len();
-        Some(match self.hunk_symbol(n, cx) {
-            Some(symbol) => kiln_l10n::tr!("gpui-diff-hunk-header", symbol = symbol, count = count),
-            None => kiln_l10n::tr!("gpui-diff-hunk-changes", count = count),
+        let symbol = self.hunk_symbol(n, cx);
+        Some(match (self.layout_only(n), symbol) {
+            (true, Some(symbol)) => kiln_l10n::tr!("gpui-diff-hunk-formatting", symbol = symbol),
+            (true, None) => kiln_l10n::tr!("gpui-diff-formatting-only"),
+            (false, Some(symbol)) => {
+                kiln_l10n::tr!("gpui-diff-hunk-header", symbol = symbol, count = count)
+            }
+            (false, None) => kiln_l10n::tr!("gpui-diff-hunk-changes", count = count),
         })
     }
 
@@ -903,9 +910,11 @@ impl Glyph {
 
 /// The marks side `ix` of `diff` shows in its gutter as its last frame laid
 /// it out, each where it goes, at the gutter's left edge, and the side's
-/// bounds, which clip it: `−` on the left's rows in a hunk, `+` on the
-/// right's, and inline `−` on each row of a removed block in view. None
-/// without a gutter.
+/// bounds, which clip it: `−` on the left's rows tinted, `+` on the
+/// right's (a hunk's rows; in Syntax mode, those with a novel token), and
+/// inline `−` on each row in view of a removed block drawn removed, not
+/// unchanged ([`inline::with_left_blocks`](super::inline::with_left_blocks)).
+/// None without a gutter.
 pub(super) fn glyphs(
     diff: &DiffView,
     ix: usize,
@@ -942,7 +951,8 @@ pub(super) fn glyphs(
         Side::Left => Glyph::Removed,
         Side::Right => Glyph::Added,
     };
-    let hunks = diff.diff.hunks();
+    let tints = diff.tints[ix].borrow();
+    let tinted = &tints.rows;
     let mut out = Vec::new();
     let mut previous = None;
     for row in &frame.rows {
@@ -951,10 +961,10 @@ pub(super) fn glyphs(
             continue;
         }
         previous = Some(row.buffer_row);
-        let at = hunks.partition_point(|hunk| hunk.range(side).end <= row.buffer_row);
-        if hunks
+        let at = tinted.partition_point(|rows| rows.end <= row.buffer_row);
+        if tinted
             .get(at)
-            .is_some_and(|hunk| hunk.range(side).contains(&row.buffer_row))
+            .is_some_and(|rows| rows.contains(&row.buffer_row))
         {
             out.push((glyph, cell(frame.row_top(row.row)), clip));
         }
@@ -964,7 +974,14 @@ pub(super) fn glyphs(
         let line_height = frame.line_height;
         for laid in &frame.blocks {
             let removed = (blocks.get(laid.id as usize)).is_some_and(|block| {
-                block.id < HEADER_IDS && matches!(block.kind, HostBlockKind::Lines { .. })
+                block.id < HEADER_IDS
+                    && matches!(
+                        block.kind,
+                        HostBlockKind::Lines {
+                            tint: Tint::DiffRemoved,
+                            ..
+                        }
+                    )
             });
             if !removed || line_height <= 0. {
                 continue;

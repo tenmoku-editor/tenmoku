@@ -191,6 +191,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `diff.previous_change` | Go to Previous Difference | <kbd>⇧F7</kbd>, <kbd>⌥⇧F5</kbd> | <kbd>Shift+F7</kbd>, <kbd>Alt+Shift+F5</kbd> |
 | `diff.toggle_folding` | Toggle Unchanged Regions | — | — |
 | `diff.toggle_inline` | Toggle Inline Diff | — | — |
+| `diff.toggle_syntax` | Toggle Syntax-Aware Diff | — | — |
 
 ## `dock`
 

@@ -18,7 +18,10 @@
 //! `diff.toggle_inline` shows the right side alone instead, the removed
 //! rows as blocks above their place ([`inline`]). Unchanged rows away from
 //! the hunks are hidden on both sides behind `36 hidden lines` rows
-//! ([`fold`]), until `diff.toggle_folding` shows them.
+//! ([`fold`]), until `diff.toggle_folding` shows them. `diff.toggle_syntax`,
+//! or the header's Lines | Syntax switch, shows the syntax diff inside the
+//! hunks instead: only the tokens that changed highlighted, rows lined up
+//! by the tokens they share ([`syntax`]).
 //!
 //! The diff is redone when either side's buffer moves on, at most once a
 //! frame (on render), off the main thread when a side is over
@@ -60,8 +63,10 @@ use kiln_shell::{CloseAnswer, PaneItem};
 #[path = "diff_fold.rs"]
 mod fold;
 mod inline;
+mod syntax;
 
 pub use fold::{CONTEXT_ROWS, EXPAND_ROWS, Expand, Glyph, HiddenBlock, crumb};
+pub use syntax::{TOGGLE_SYNTAX, syntax_unavailable};
 
 use crate::{
     EditorView,
@@ -167,11 +172,17 @@ impl CommandTarget for DiffCommands {
     type Target<'a> = ();
 }
 
-/// [`NEXT_CHANGE`], [`PREVIOUS_CHANGE`], [`TOGGLE_INLINE`] and
-/// [`TOGGLE_FOLDING`], in the [`KEY_CONTEXT`] context. Their handlers do
-/// nothing: the view runs them.
+/// [`NEXT_CHANGE`], [`PREVIOUS_CHANGE`], [`TOGGLE_INLINE`],
+/// [`TOGGLE_FOLDING`] and [`TOGGLE_SYNTAX`], in the [`KEY_CONTEXT`] context.
+/// Their handlers do nothing: the view runs them.
 pub(crate) fn registry() -> Registry<DiffCommands> {
-    let commands = [NEXT_CHANGE, PREVIOUS_CHANGE, TOGGLE_INLINE, TOGGLE_FOLDING];
+    let commands = [
+        NEXT_CHANGE,
+        PREVIOUS_CHANGE,
+        TOGGLE_INLINE,
+        TOGGLE_FOLDING,
+        TOGGLE_SYNTAX,
+    ];
     let mut registry = Registry::new();
     for id in commands {
         let title = crate::l10n::command_title(id);
@@ -309,6 +320,13 @@ pub struct DiffView {
     rows: [u32; 2],
     /// Each side's changed words in the diff shown.
     words: [Arc<Words>; 2],
+    /// Each side's changed words in the line diff, which Syntax mode's
+    /// replace while it shows.
+    line_words: [Arc<Words>; 2],
+    /// The buffer versions of the diff shown.
+    versions: [Version; 2],
+    /// Syntax mode, and the syntax diff it shows.
+    syntax: syntax::SyntaxMode,
     /// Whether unchanged rows away from the hunks are hidden.
     folding: bool,
     /// The left rows shown of those folding would hide, sorted and apart.
@@ -449,6 +467,9 @@ impl DiffView {
             texts: [Arc::from(""), Arc::from("")],
             rows: [1, 1],
             words: Default::default(),
+            line_words: Default::default(),
+            versions: Default::default(),
+            syntax: Default::default(),
             folding: true,
             revealed: Vec::new(),
             hidden: Vec::new(),
@@ -601,6 +622,8 @@ impl DiffView {
             cx.defer(|cx| cx.refresh_windows());
         }
         self.diffed = Some(versions);
+        // Of the diff going.
+        self.drop_syntax_job();
         let [left, right] =
             (self.views.each_ref()).map(|view| view.read(cx).model().buffer().text().clone());
         if !Diffed::is_large(&left, &right) {
@@ -634,21 +657,13 @@ impl DiffView {
         self.texts = texts;
         self.rows = rows;
         self.words = words.map(Arc::new);
+        self.line_words = self.words.clone();
+        self.versions = versions;
         self.prune_side_blocks(cx);
-        for (ix, side) in [(0, Side::Left), (1, Side::Right)] {
-            let mut tints = self.tints[ix].borrow_mut();
-            tints.rows = tinted_rows(&self.diff, side);
-            tints.words = self.words[ix].clone();
-            drop(tints);
-            let base = self.texts[1 - ix].clone();
-            let changes = row_changes(&self.diff, side);
-            self.views[ix].update(cx, |view, cx| {
-                view.model_mut()
-                    .supply_row_changes(base, versions[ix], changes);
-                // The tints changed.
-                cx.notify();
-            });
-        }
+        let tinted = [Side::Left, Side::Right].map(|side| tinted_rows(&self.diff, side));
+        let changes = [Side::Left, Side::Right].map(|side| row_changes(&self.diff, side));
+        self.paint_sides(tinted, changes, cx);
+        self.syntax_after_land(cx);
         self.refold(cx);
         self.show_glyph_column(cx);
         self.go_on_revealing(cx);
@@ -656,6 +671,30 @@ impl DiffView {
         self.say(None);
         self.visited = None;
         cx.notify();
+    }
+
+    /// Tints each side's `tinted` rows, highlights its [`DiffView::words`],
+    /// and gives its model `changes`, against the other side's text, for the
+    /// version of its text diffed.
+    fn paint_sides(
+        &mut self,
+        tinted: [Vec<Range<u32>>; 2],
+        changes: [Arc<[RowChange]>; 2],
+        cx: &mut Context<Self>,
+    ) {
+        for (ix, (rows, changes)) in tinted.into_iter().zip(changes).enumerate() {
+            let mut tints = self.tints[ix].borrow_mut();
+            tints.rows = rows;
+            tints.words = self.words[ix].clone();
+            drop(tints);
+            let base = self.texts[1 - ix].clone();
+            let version = self.versions[ix];
+            self.views[ix].update(cx, |view, cx| {
+                view.model_mut().supply_row_changes(base, version, changes);
+                // The tints changed.
+                cx.notify();
+            });
+        }
     }
 
     /// Places each side's blocks.
@@ -680,6 +719,7 @@ impl DiffView {
                 &self.diff,
                 inline::removed_blocks(&self.diff, &self.texts[0], &self.words[0]),
                 self.own_host_blocks(0),
+                &self.tints[0].borrow().rows,
             )),
             false => blocks.extend((self.diff.fillers(side).into_iter().enumerate()).map(
                 |(id, (above, rows))| HostBlock {
@@ -867,12 +907,29 @@ impl DiffView {
     }
 
     /// What the right header says beside its title: what navigation last
-    /// said, or that the texts are too large to compare.
+    /// said, or that the texts are too large to compare; and in Syntax mode,
+    /// beside what navigation said, why the syntax diff isn't shown.
     fn status(&self) -> Option<SharedString> {
-        match self.diff.too_large() {
-            true => Some(too_large()),
-            false => self.message.map(Said::text),
+        if self.diff.too_large() {
+            return Some(too_large());
         }
+        match (self.message.map(Said::text), self.syntax_status()) {
+            (Some(said), Some(syntax)) => Some(tr!(
+                "gpui-diff-status-and-syntax",
+                said = said,
+                syntax = syntax
+            )),
+            (said, syntax) => said.or(syntax),
+        }
+    }
+
+    /// The header's Lines | Syntax switch.
+    fn mode_switch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        fe_ui::SegmentedControl::new("diff-mode", tr!("gpui-diff-mode"))
+            .segments([tr!("gpui-diff-mode-lines"), tr!("gpui-diff-mode-syntax")])
+            .selected(usize::from(self.syntax.on))
+            .small()
+            .on_change(cx.listener(|this, ix: &usize, _, cx| this.set_syntax(*ix == 1, cx)))
     }
 
     /// The hunk the focused side's caret is at, as the one last moved to
@@ -961,6 +1018,7 @@ impl DiffView {
         match run.0.command.as_str() {
             TOGGLE_INLINE => self.toggle_inline(window, cx),
             TOGGLE_FOLDING => self.toggle_folding(cx),
+            TOGGLE_SYNTAX => self.toggle_syntax(cx),
             NEXT_CHANGE => self.next_change(window, cx),
             PREVIOUS_CHANGE => self.previous_change(window, cx),
             _ => cx.propagate(),
@@ -1243,6 +1301,7 @@ impl Render for DiffView {
         self.start_narrow(window, cx);
         self.keep_aligned(cx);
         self.sync_buffers(cx);
+        self.sync_syntax_language(cx);
         self.sync_outlines(cx);
         self.show_glyph_column(cx);
         // The sides' theme, as the host last set it.
@@ -1277,6 +1336,12 @@ impl Render for DiffView {
                 .children(message.map(|message| div().flex_none().child(message)))
         };
         let buttons = self.change_buttons(window, cx);
+        let mode = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(4.))
+            .child(self.mode_switch(cx));
         // Inline, the left side isn't shown.
         let labels = [0, 1].map(|ix| (!self.inline || ix == 1).then(|| self.label_layer(ix, cx)));
         let labels = labels.map(Option::flatten);
@@ -1320,6 +1385,7 @@ impl Render for DiffView {
                         self.status(),
                         "diff-header-right",
                     ))
+                    .child(mode)
                     .child(buttons),
             )
             .child(
@@ -1459,6 +1525,10 @@ mod diff_view_change_buttons_tests;
 #[cfg(test)]
 #[path = "diff_view_toolbar_tests.rs"]
 mod diff_view_toolbar_tests;
+
+#[cfg(test)]
+#[path = "diff_view_syntax_tests.rs"]
+mod diff_view_syntax_tests;
 
 #[cfg(test)]
 #[path = "diff_fold_tests.rs"]

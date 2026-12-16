@@ -42,6 +42,10 @@ pub enum Tint {
     DiffAdded,
     /// A diff view's removed text, as [`Tint::DiffAdded`].
     DiffRemoved,
+    /// A diff view's text the other side has every token of, laid out
+    /// differently (a re-indented or re-wrapped row): as a row's band, none,
+    /// the editor's own background; as a highlight, a removed word's.
+    DiffUnchanged,
     /// The flash over text a vim yank took, in a colour of its own.
     Yank,
     /// A `PERF` comment badge: a colour of its own, not the cursor's like

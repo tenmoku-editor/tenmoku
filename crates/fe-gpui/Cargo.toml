@@ -16,6 +16,8 @@ fe-display.workspace = true
 fe-editor.workspace = true
 fe-fileview.workspace = true
 fe-keymap.workspace = true
+# The diff view's Syntax mode (diff_view/syntax.rs).
+fe-structural.workspace = true
 fe-syntax.workspace = true
 fe-text.workspace = true
 # The diff view's change buttons (diff_view.rs).

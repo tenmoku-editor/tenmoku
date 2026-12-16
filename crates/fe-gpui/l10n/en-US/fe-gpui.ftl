@@ -239,6 +239,7 @@ command-diff-next_change = Go to Next Difference
 command-diff-previous_change = Go to Previous Difference
 command-diff-toggle_inline = Toggle Inline Diff
 command-diff-toggle_folding = Toggle Unchanged Regions
+command-diff-toggle_syntax = Toggle Syntax-Aware Diff
 command-proposal-next_hunk = Next Proposed Change
 command-proposal-previous_hunk = Previous Proposed Change
 command-proposal-accept_hunk = Accept Proposed Change
