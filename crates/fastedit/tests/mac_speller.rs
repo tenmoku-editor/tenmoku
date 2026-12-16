@@ -19,6 +19,7 @@ mod mac_speller {
     use fe_workbench::spell::Speller;
     use objc2_app_kit::NSSpellChecker;
     use objc2_foundation::{MainThreadMarker, NSNotFound, NSString};
+    use std::time::{Duration, Instant};
 
     /// The speller, or a printed reason to skip: only when the system itself
     /// lists no English dictionary, asked without the code under test.
@@ -34,6 +35,7 @@ mod mac_speller {
             eprintln!("skipped: the system spell server lists no English dictionary");
             return None;
         }
+        warm_up();
         Some(MacSpeller::new())
     }
 
@@ -55,6 +57,20 @@ mod mac_speller {
                 )
         };
         range.location != NSNotFound as usize
+    }
+
+    /// Waits for the system's spell server to answer. Under load a call can
+    /// time out ("NSSpellServer findMisspelledWordInString timed out"), which
+    /// reports the word as right, so "teh" is asked until it is flagged.
+    fn warm_up() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !native_misspelled("teh", "en_US") {
+            assert!(
+                Instant::now() < deadline,
+                "the system spell server never flagged \"teh\" in en_US within 60 s"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// What `speller` says about a few words and a misspelling: the two
@@ -155,14 +171,15 @@ mod mac_speller {
         if speller().is_none() {
             return;
         }
-        let expected = &answers(&MacSpeller::new());
+        // Known, not taken from a first run: that one could have timed out.
+        let expected = (true, false, true);
         std::thread::scope(|scope| {
             let threads: Vec<_> = (0..8)
                 .map(|i| {
                     scope.spawn(move || {
                         let speller = MacSpeller::new();
                         for _ in 0..20 {
-                            assert_eq!(&answers(&speller), expected);
+                            assert_eq!(answers(&speller), expected);
                             // Alternating languages changes the checker's
                             // shared state between calls.
                             let _ = speller
