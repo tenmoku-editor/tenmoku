@@ -3,8 +3,10 @@
 //! peer that speaks raw frames, and a small service to run a mux against.
 
 mod delayed;
+mod raw_server;
 
 pub use delayed::{Cut, Direction, Latency, cut, delayed};
+pub use raw_server::{lost_over, raw_server};
 
 use crate::{CHUNK, Event, Incoming};
 use crate::{

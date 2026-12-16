@@ -2,29 +2,20 @@
 //! to a total of bytes: past either, the link is lost (security review 2,
 //! R2).
 
-use fe_remote_proto::testing::{self, RawPeer};
+use fe_remote_proto::testing::{self, RawPeer, lost_over, raw_server};
 use fe_remote_proto::window::INITIAL_WINDOW;
-use fe_remote_proto::{
-    BUILD, Config, FsOp, Kind, Link, Lost, Mux, PathBytes, SERVER_ORIGINATED, chan,
-};
+use fe_remote_proto::{BUILD, Config, FsOp, Kind, Link, Mux, PathBytes, SERVER_ORIGINATED, chan};
 use std::thread;
 
 /// A client that lets `accept_cap` requests wait, and the raw server it
 /// handshook with.
-fn raw_server(accept_cap: usize) -> (Mux, RawPeer) {
-    let (ours, theirs) = Link::pipe().unwrap();
-    let raw = thread::spawn(move || {
-        let mut raw = RawPeer::new(theirs);
-        raw.welcome(BUILD, INITIAL_WINDOW);
-        raw
-    });
+fn capped_client(accept_cap: usize) -> (Mux, RawPeer) {
     let config = Config {
         accept_cap,
         heartbeat: None,
         ..Config::default()
     };
-    let (client, _) = Mux::client(ours, config, testing::location(), None).unwrap();
-    (client, raw.join().unwrap())
+    raw_server(config, INITIAL_WINDOW)
 }
 
 /// A request with a body of `path_len` bytes and a little over.
@@ -35,16 +26,9 @@ fn request(raw: &mut RawPeer, n: u32, path_len: usize) {
     raw.send(Kind::Request, chan::FS, SERVER_ORIGINATED | n, &op);
 }
 
-fn lost_over(mux: &Mux, what: &str) {
-    match mux.wait_lost() {
-        Lost::Protocol(why) => assert!(why.contains(what), "{why}"),
-        lost => panic!("not a protocol error: {lost}"),
-    }
-}
-
 #[test]
 fn a_client_that_takes_no_requests_loses_the_link_over_the_first() {
-    let (client, mut raw) = raw_server(0);
+    let (client, mut raw) = capped_client(0);
     raw.barrier(1);
     assert_eq!(client.lost(), None);
     request(&mut raw, 1, 1);
@@ -55,7 +39,7 @@ fn a_client_that_takes_no_requests_loses_the_link_over_the_first() {
 #[test]
 fn requests_queue_up_to_the_cap_and_one_more_loses_the_link() {
     const CAP: usize = 64;
-    let (client, mut raw) = raw_server(CAP);
+    let (client, mut raw) = capped_client(CAP);
     for n in 0..CAP as u32 {
         request(&mut raw, n, 1);
     }
@@ -75,7 +59,7 @@ fn requests_queue_up_to_the_cap_and_one_more_loses_the_link() {
 #[test]
 fn requests_waiting_past_the_bytes_allowed_lose_the_link() {
     const PATH: usize = 1 << 19;
-    let (client, mut raw) = raw_server(Mux::ACCEPT_CAP);
+    let (client, mut raw) = capped_client(Mux::ACCEPT_CAP);
     let fits = (Mux::ACCEPT_BYTES / (PATH + 16)) as u32;
     for n in 0..fits {
         request(&mut raw, n, PATH);

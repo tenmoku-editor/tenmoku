@@ -2,7 +2,7 @@
 //! returned a quarter at a time as the consumer takes data; cancel bounded
 //! by the window; urgent frames first, then the channels round robin.
 
-use fe_remote_proto::testing::{self, RawPeer};
+use fe_remote_proto::testing::{self, RawPeer, lost_over, raw_server};
 use fe_remote_proto::window::{INITIAL_WINDOW, MAX_DATA, MIN_WINDOW};
 use fe_remote_proto::{
     CHUNK, Config, Credit, Event, FsChange, FsData, FsOp, HandshakeError, Header, Hello, Kind,
@@ -233,21 +233,9 @@ fn an_upload_is_held_to_the_servers_window() {
     stream.try_send_bytes(&[2; CHUNK]).unwrap();
 }
 
-/// A client mux, and the raw server it handshook with.
-fn raw_server(window: u32) -> (Mux, RawPeer) {
-    let (ours, theirs) = Link::pipe().unwrap();
-    let raw = thread::spawn(move || {
-        let mut raw = RawPeer::new(theirs);
-        raw.welcome(fe_remote_proto::BUILD, window);
-        raw
-    });
-    let (client, _) = Mux::client(ours, quiet(), testing::location(), None).unwrap();
-    (client, raw.join().unwrap())
-}
-
 #[test]
 fn credit_comes_back_a_quarter_window_at_a_time_and_at_the_end() {
-    let (client, mut raw) = raw_server(INITIAL_WINDOW);
+    let (client, mut raw) = raw_server(quiet(), INITIAL_WINDOW);
     let mut read = client
         .request(chan::FS, &FsOp::Read { path: path(b"f") })
         .unwrap();
@@ -283,7 +271,7 @@ fn credit_comes_back_a_quarter_window_at_a_time_and_at_the_end() {
 
 #[test]
 fn data_past_the_credit_granted_loses_the_link() {
-    let (client, mut raw) = raw_server(INITIAL_WINDOW);
+    let (client, mut raw) = raw_server(quiet(), INITIAL_WINDOW);
     let mut read = client
         .request(chan::FS, &FsOp::Read { path: path(b"f") })
         .unwrap();
@@ -293,7 +281,7 @@ fn data_past_the_credit_granted_loses_the_link() {
     for _ in 0..=fits {
         raw.send(Kind::Data, chan::FS, req.0.id, &chunk);
     }
-    assert!(matches!(client.wait_lost(), Lost::Protocol(why) if why.contains("past the credit")));
+    lost_over(&client, "past the credit");
     let mut got = 0;
     while let Some(Event::Data(_)) = read.recv() {
         got += 1;
@@ -551,7 +539,7 @@ fn frames_before_request(raw: &mut RawPeer, id: u32) -> Vec<Header> {
 /// Cancels (or drops) a read still queued behind a stuck upload: it must
 /// end here, and the server must never see it.
 fn cancel_before_sending(drop_it: bool) {
-    let (client, mut raw) = raw_server(INITIAL_WINDOW);
+    let (client, mut raw) = raw_server(quiet(), INITIAL_WINDOW);
     let upload = stuck_upload(&client, &mut raw);
     let mut read = client
         .request(chan::FS, &FsOp::Read { path: path(b"x") })
@@ -605,7 +593,7 @@ fn a_stream_cancelled_before_the_peer_claims_it_stays_cancelled() {
 
 #[test]
 fn an_end_from_the_peer_wakes_a_blocked_upload() {
-    let (client, mut raw) = raw_server(INITIAL_WINDOW);
+    let (client, mut raw) = raw_server(quiet(), INITIAL_WINDOW);
     let upload = stuck_upload(&client, &mut raw);
     let chunk = FsData::Bytes(vec![1; CHUNK]);
     thread::scope(|s| {
@@ -628,7 +616,7 @@ fn exhausted_stream(client: &Mux) -> Stream {
 
 #[test]
 fn ending_a_stream_wakes_its_blocked_send() {
-    let (client, _raw) = raw_server(INITIAL_WINDOW);
+    let (client, _raw) = raw_server(quiet(), INITIAL_WINDOW);
     let s = exhausted_stream(&client);
     thread::scope(|scope| {
         let blocked = scope.spawn(|| s.send_bytes(&[3; CHUNK]));
@@ -639,7 +627,7 @@ fn ending_a_stream_wakes_its_blocked_send() {
 
 #[test]
 fn hanging_up_wakes_a_blocked_send() {
-    let (client, _raw) = raw_server(INITIAL_WINDOW);
+    let (client, _raw) = raw_server(quiet(), INITIAL_WINDOW);
     let s = exhausted_stream(&client);
     thread::scope(|scope| {
         let blocked = scope.spawn(|| s.send_bytes(&[3; CHUNK]));
@@ -678,7 +666,7 @@ fn a_stream_channel_carries_one_stream_for_the_life_of_the_link() {
 
 #[test]
 fn data_on_a_stream_channel_after_its_end_loses_the_link() {
-    let (client, mut raw) = raw_server(INITIAL_WINDOW);
+    let (client, mut raw) = raw_server(quiet(), INITIAL_WINDOW);
     let s = client.stream(64).unwrap();
     raw.send(Kind::End, 64, 0, &Status::Ok);
     drop(s);
@@ -686,16 +674,12 @@ fn data_on_a_stream_channel_after_its_end_loses_the_link() {
     let ((end, _), _) = raw.recv_kind(Kind::End);
     assert_eq!(end.chan, 64);
     raw.send_raw(Kind::Data, 64, 0, b"late");
-    assert!(
-        matches!(client.wait_lost(), Lost::Protocol(why) if why.contains("has ended")),
-        "{:?}",
-        client.lost()
-    );
+    lost_over(&client, "has ended");
 }
 
 #[test]
 fn an_end_too_long_to_send_is_refused_and_leaves_the_stream_open() {
-    let (client, mut raw) = raw_server(INITIAL_WINDOW);
+    let (client, mut raw) = raw_server(quiet(), INITIAL_WINDOW);
     let s = client.stream(64).unwrap();
     let huge = Status::Error(fe_remote_proto::IoError {
         kind: fe_remote_proto::IoKind::Other,
@@ -715,7 +699,7 @@ fn an_end_too_long_to_send_is_refused_and_leaves_the_stream_open() {
 
 #[test]
 fn an_empty_write_sends_nothing() {
-    let (client, mut raw) = raw_server(INITIAL_WINDOW);
+    let (client, mut raw) = raw_server(quiet(), INITIAL_WINDOW);
     let s = client.stream(64).unwrap();
     for _ in 0..1000 {
         s.send_bytes(&[]).unwrap();
@@ -727,7 +711,7 @@ fn an_empty_write_sends_nothing() {
 
 #[test]
 fn empty_data_from_the_peer_is_dropped() {
-    let (client, mut raw) = raw_server(INITIAL_WINDOW);
+    let (client, mut raw) = raw_server(quiet(), INITIAL_WINDOW);
     let mut s = client.stream(64).unwrap();
     for _ in 0..1000 {
         raw.send_raw(Kind::Data, 64, 0, &[]);
