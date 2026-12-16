@@ -50,6 +50,15 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `app.show_whats_new` | What's New | — | — |
 | `app.uninstall_shell_command` | Uninstall 'tenmoku' Command from PATH | — | — |
 
+## `bookmarks`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `bookmarks.add_named` | Bookmarks: Add Named Bookmark… | — | — |
+| `bookmarks.clear_all` | Bookmarks: Clear All Bookmarks | — | — |
+| `bookmarks.clear_file` | Bookmarks: Clear Bookmarks in File | — | — |
+| `bookmarks.toggle` | Bookmarks: Toggle Bookmark | — | — |
+
 ## `buffers`
 
 | ID | Title | macOS | Linux and Windows |

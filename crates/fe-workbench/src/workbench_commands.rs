@@ -2125,6 +2125,34 @@ impl Workbench {
         self.debug_remove_all_breakpoints(cx.cx);
     }
 
+    // Bookmarks (bookmarks.rs). Not offered in a remote window; run there,
+    // with no root, or on a file outside it, they say only files in the
+    // project folder can be bookmarked.
+
+    /// Bookmarks: Toggle Bookmark
+    #[command(id = "bookmarks.toggle", context = "workbench && !remote")]
+    fn toggle_bookmark_command(&mut self, cx: &mut Cx<Self>) {
+        self.toggle_bookmark(cx.cx);
+    }
+
+    /// Bookmarks: Add Named Bookmark…
+    #[command(id = "bookmarks.add_named", context = "workbench && !remote")]
+    fn add_named_bookmark_command(&mut self, cx: &mut Cx<Self>) {
+        self.add_named_bookmark(cx.window, cx.cx);
+    }
+
+    /// Bookmarks: Clear Bookmarks in File
+    #[command(id = "bookmarks.clear_file", context = "workbench && !remote")]
+    fn clear_file_bookmarks_command(&mut self, cx: &mut Cx<Self>) {
+        self.clear_file_bookmarks(cx.cx);
+    }
+
+    /// Bookmarks: Clear All Bookmarks
+    #[command(id = "bookmarks.clear_all", context = "workbench && !remote")]
+    fn clear_all_bookmarks_command(&mut self, cx: &mut Cx<Self>) {
+        self.clear_all_bookmarks(cx.window, cx.cx);
+    }
+
     /// Debug: Select Caller Frame
     #[command(id = "debug.frame_up")]
     fn debug_frame_up_command(&mut self, cx: &mut Cx<Self>) {

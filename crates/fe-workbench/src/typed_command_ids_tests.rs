@@ -423,6 +423,26 @@ const MOVED: &[(&str, &str, &str)] = &[
         "Debug: Remove All Breakpoints",
         "workbench",
     ),
+    (
+        "bookmarks.toggle",
+        "Bookmarks: Toggle Bookmark",
+        "workbench && !remote",
+    ),
+    (
+        "bookmarks.add_named",
+        "Bookmarks: Add Named Bookmark…",
+        "workbench && !remote",
+    ),
+    (
+        "bookmarks.clear_file",
+        "Bookmarks: Clear Bookmarks in File",
+        "workbench && !remote",
+    ),
+    (
+        "bookmarks.clear_all",
+        "Bookmarks: Clear All Bookmarks",
+        "workbench && !remote",
+    ),
     ("debug.frame_up", "Debug: Select Caller Frame", "workbench"),
     (
         "debug.frame_down",

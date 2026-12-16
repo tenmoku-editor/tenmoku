@@ -124,6 +124,7 @@ mod after_frame;
 mod agent_command_env;
 mod agent_command_tree;
 mod ask_picker;
+mod bookmarks;
 mod bottom_panel_b3;
 mod bottom_panel_groups;
 mod breadcrumb_symbol_icons;

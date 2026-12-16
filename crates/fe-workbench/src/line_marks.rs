@@ -1,4 +1,4 @@
-//! Line marks: things the user set on lines of files (breakpoints, later
+//! Line marks: things the user set on lines of files (breakpoints and
 //! bookmarks), kept on their code as the user edits, whatever each one
 //! holds (its payload). A store keeps a [`LineMarks`] and hands it its
 //! file editors ([`LineMarkHost::attach_editor`]); it keeps its own
@@ -400,6 +400,8 @@ struct Synced {
     moved: bool,
     /// The lines on disk changed.
     saved: bool,
+    /// A save or reload made the file on disk the buffer's text.
+    taken: bool,
 }
 
 /// The marks of a project's files, each with a payload `T`: see the
@@ -597,6 +599,37 @@ impl<T: Clone + PartialEq> LineMarks<T> {
         paths
     }
 
+    /// Removes the marks of the file at `path`. Returns whether it had any.
+    pub(crate) fn clear_file(&mut self, path: &Path) -> bool {
+        let Some(file) = self.files.get_mut(&self.key(path)) else {
+            return false;
+        };
+        let had = !file.marks.is_empty();
+        file.marks.clear();
+        for open in &mut file.open {
+            open.placed.clear();
+        }
+        had
+    }
+
+    /// The text of the file at `path` on disk as its open buffers last
+    /// read or saved it, if one is open and knows it.
+    pub(crate) fn disk_text(&self, path: &Path) -> Option<&Text> {
+        let file = self.files.get(&self.key(path))?;
+        (file.open.iter()).find_map(|open| open.disk.as_ref())
+    }
+
+    /// Calls `change` on the payload of each mark of the file at `path`,
+    /// with its line on disk (a row from 0).
+    pub(crate) fn update_on_disk(&mut self, path: &Path, mut change: impl FnMut(u32, &mut T)) {
+        let path = self.key(path);
+        if let Some(file) = self.files.get_mut(&path) {
+            for mark in &mut file.marks {
+                change(mark.disk, &mut mark.payload);
+            }
+        }
+    }
+
     /// Drops what's kept of the file at `path`, a key, if it has no marks
     /// and no buffer open.
     pub(crate) fn forget_unused(&mut self, path: &Path) {
@@ -625,6 +658,7 @@ impl<T: Clone + PartialEq> LineMarks<T> {
         Synced {
             moved: file.rows() != before,
             saved: false,
+            taken: false,
         }
     }
 
@@ -709,6 +743,7 @@ impl<T: Clone + PartialEq> LineMarks<T> {
         Synced {
             moved: rows_after != rows_before || file.rows() != shown,
             saved: on_disk,
+            taken: saved.is_some(),
         }
     }
 
@@ -859,6 +894,11 @@ pub(crate) trait LineMarkHost: Sized + 'static {
     /// on disk.
     fn marks_saved(&mut self, path: PathBuf, cx: &mut Context<Self>);
 
+    /// A save or a reload of the file at `path` (a key) made the file on
+    /// disk a buffer's text ([`LineMarks::disk_text`]) without moving its
+    /// lines on disk, which [`LineMarkHost::marks_saved`] tells instead.
+    fn disk_taken(&mut self, _path: PathBuf, _cx: &mut Context<Self>) {}
+
     /// Follows `editor`'s file from now on, placing its marks in its
     /// buffer if it's the first editor of that buffer.
     fn attach_editor(&mut self, editor: &Entity<EditorView>, cx: &mut Context<Self>) {
@@ -918,6 +958,8 @@ fn tell<H: LineMarkHost>(host: &mut H, path: PathBuf, synced: Synced, cx: &mut C
     }
     if synced.saved {
         host.marks_saved(path, cx);
+    } else if synced.taken {
+        host.disk_taken(path, cx);
     }
 }
 
