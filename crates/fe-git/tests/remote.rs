@@ -5,11 +5,11 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use fe_git::{GitError, PullMode, RemoteError, Repo};
 
@@ -354,10 +354,9 @@ fn publish_and_errors() {
         other => panic!("expected a git error, got {other:?}"),
     }
 
-    // Nothing listens on these ports.
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = free.local_addr().unwrap().port();
-    drop(free);
+    // A server that hangs up at once. It keeps its port, so nothing else can
+    // take it and leave git waiting for an answer.
+    let port = serve(drop);
     for url in [
         format!("ssh://git@127.0.0.1:{port}/x.git"),
         format!("http://127.0.0.1:{port}/x.git"),
@@ -371,24 +370,19 @@ fn publish_and_errors() {
     }
 
     // A server that wants credentials: with no helper and no prompt, git gives up.
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = server.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for stream in server.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let mut request = Vec::new();
-            let mut buf = [0; 1024];
-            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                match stream.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => request.extend_from_slice(&buf[..n]),
-                }
+    let port = serve(|mut stream| {
+        let mut request = Vec::new();
+        let mut buf = [0; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => request.extend_from_slice(&buf[..n]),
             }
-            let _ = stream.write_all(
-                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
-                  Content-Length: 0\r\nConnection: close\r\n\r\n",
-            );
         }
+        let _ = stream.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
+              Content-Length: 0\r\nConnection: close\r\n\r\n",
+        );
     });
     match fetch_from(&format!("http://127.0.0.1:{port}/x.git")) {
         Err(RemoteError::Auth { output }) => {
@@ -398,24 +392,30 @@ fn publish_and_errors() {
     }
 }
 
+/// Serves a local port for the rest of the process, handing each connection to
+/// `handle` in turn, and returns the port.
+fn serve(handle: impl Fn(TcpStream) + Send + 'static) -> u16 {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || server.incoming().flatten().for_each(handle));
+    port
+}
+
 /// Fetches into a fresh repository whose `origin` is `url`, failing the test
-/// if that takes 10 s or more. Git's stdin is null, so a prompt can't wait on
-/// it.
+/// if git never finishes. The deadline is far beyond what a loaded machine
+/// needs. Git's stdin is null, so a prompt can't wait on it.
 fn fetch_from(url: &str) -> Result<(), RemoteError> {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q"]);
     git(dir.path(), &["remote", "add", "origin", url]);
     let repo = open(dir.path());
     let (send, receive) = mpsc::channel();
-    let start = Instant::now();
     std::thread::spawn(move || {
         let _ = send.send(repo.fetch(false));
     });
-    let result = receive
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap_or_else(|_| panic!("fetch from {url} still running after 10 s"));
-    assert!(start.elapsed() < Duration::from_secs(10));
-    result
+    receive
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| panic!("fetch from {url} still running after 60 s"))
 }
 
 #[test]
