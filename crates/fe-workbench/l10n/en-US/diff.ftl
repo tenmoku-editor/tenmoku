@@ -37,6 +37,10 @@ workbench-diff-refresh = Refresh
 
 ## A file's section.
 
+# Two folders': a section header's menu, by name, and its item, which
+# opens the file's two sides as a compare of their own.
+workbench-diff-section-menu = Section Actions
+workbench-diff-open-changes = Open Changes
 # Why a section shows no diff, after its path.
 workbench-diff-binary-not-shown = Binary file not shown
 workbench-diff-large-not-shown = Large file not shown

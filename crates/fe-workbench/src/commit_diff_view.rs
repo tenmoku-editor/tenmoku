@@ -56,7 +56,10 @@
 //! folder's name relative to the root when inside it, with a line under
 //! the toolbar counting them (`4 modified, 2 added, 1 deleted, 130
 //! identical`) and Refresh in the toolbar, which walks the folders again,
-//! the sections collapsed staying so. The folders aren't watched.
+//! the sections collapsed staying so. The folders aren't watched. A right
+//! click on a section's header there offers Open Changes, which opens that
+//! pair of files as a two-file compare ([`Workbench::open_compare`]), its
+//! right side editable; a file in one folder only has it disabled.
 
 #[cfg(test)]
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
@@ -69,14 +72,16 @@ use std::{
 
 use fe_git::{ChangeKind, LogCommit, Repo};
 use fe_gpui::{EditorTheme, commands::RunCommand};
-use fe_ui::{Icon, IconButton, IconRef, ROW_HEIGHT, file_icon_ref};
+use fe_ui::{
+    Icon, IconButton, IconRef, MenuEntry, MenuInput, PopupMenu, ROW_HEIGHT, Role, file_icon_ref,
+};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, FocusHandle, Focusable,
-    FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyContext,
-    ParentElement as _, Pixels, Render, ScrollStrategy, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledText, Subscription,
-    UniformListScrollHandle, WeakEntity, Window, div, font, pattern_slash,
-    prelude::FluentBuilder as _, px, svg, uniform_list,
+    Anchor as Corner, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
+    KeyContext, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render,
+    ScrollStrategy, ScrollWheelEvent, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledText, Subscription, UniformListScrollHandle, WeakEntity, Window, anchored, deferred, div,
+    font, pattern_slash, prelude::FluentBuilder as _, px, svg, uniform_list,
 };
 use kiln_l10n::{tr, verbatim};
 use kiln_shell::{PaneItem, PaneView as _};
@@ -100,6 +105,15 @@ const CODE_SMALL: f32 = 12. / 13.;
 /// How wide a changed row's `+` or `−` is, after its line number, in
 /// characters.
 const GLYPH_EMS: f32 = 1.5;
+
+/// A folder compare's section header menu, while open.
+struct SectionMenu {
+    menu: PopupMenu,
+    /// The section's file, relative to both folders.
+    path: PathBuf,
+    /// Where it was asked for.
+    at: Point<Pixels>,
+}
 
 /// A row of the view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +278,7 @@ pub(crate) struct CommitDiffView {
     widths: Vec<(PathBuf, (SharedString, Pixels), Pixels)>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
+    menu: Option<SectionMenu>,
     _diff: Subscription,
     #[cfg(test)]
     seen: Rc<RefCell<Seen>>,
@@ -298,6 +313,7 @@ impl CommitDiffView {
             widths: Vec::new(),
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
+            menu: None,
             _diff: subscription,
             #[cfg(test)]
             seen: Rc::default(),
@@ -329,6 +345,8 @@ impl CommitDiffView {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.let_go();
         self.at = None;
+        // The files may have changed, and so their widest rows.
+        self.widths.clear();
         (self.diff).update(cx, |diff, cx| diff.reload(cx));
         self.relayout(cx);
         cx.notify();
@@ -655,6 +673,110 @@ impl CommitDiffView {
         cx.notify();
     }
 
+    /// Opens the menu of a folder compare's section `section` at `at`, in
+    /// place of one open. Open Changes is disabled for a file only one
+    /// folder has, there being no pair to compare.
+    fn open_menu(
+        &mut self,
+        section: usize,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_menu(window, cx);
+        let Some(section) = self.section(section, cx) else {
+            return;
+        };
+        let one_sided = matches!(section.kind, ChangeKind::Added | ChangeKind::Deleted);
+        let path = section.path.clone();
+        let entries = vec![MenuEntry::Item {
+            title: tr!("workbench-diff-open-changes"),
+            shortcut: None,
+        }];
+        let menu = PopupMenu::new(entries)
+            .disabled(one_sided.then_some(0))
+            .item_nodes()
+            .take_focus(
+                &self.focus,
+                verbatim!("commit_diff_menu"),
+                window,
+                cx,
+                |view, _, cx| {
+                    view.menu = None;
+                    cx.notify();
+                },
+            );
+        self.menu = Some(SectionMenu { menu, path, at });
+        cx.notify();
+    }
+
+    /// Closes the menu, if it's open, its focus going back to the view.
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.menu.take() {
+            open.menu.close(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// What the open menu's keys and pointer ask.
+    fn on_menu_input(&mut self, input: MenuInput, window: &mut Window, cx: &mut Context<Self>) {
+        match input {
+            MenuInput::Handled => cx.notify(),
+            MenuInput::Chosen(_) => {
+                let path = self.menu.as_ref().map(|open| open.path.clone());
+                self.close_menu(window, cx);
+                if let Some(path) = path {
+                    self.open_changes(&path, window, cx);
+                }
+            }
+            MenuInput::Escape | MenuInput::PressedOutside(_) => self.close_menu(window, cx),
+        }
+    }
+
+    /// Opens the two folders' files at `path` as a two-file compare.
+    fn open_changes(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some([left, right]) = self.diff.read(cx).folders_of() else {
+            return;
+        };
+        let (left, right) = (left.join(path), right.join(path));
+        let workbench = self.workbench.clone();
+        // Once this view's update is over: opening may read it.
+        window.defer(cx, move |window, cx| {
+            (workbench.update(cx, |workbench, cx| {
+                workbench.open_compare(left, right, window, cx).detach();
+            }))
+            .ok();
+        });
+    }
+
+    fn render_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open = self.menu.as_ref()?;
+        let menu = open.menu.render(
+            "commit-diff-menu-panel",
+            cx,
+            |view| Some(&mut view.menu.as_mut()?.menu),
+            Self::on_menu_input,
+        );
+        let menu = fe_ui::node(
+            menu,
+            window,
+            cx,
+            Role::Menu,
+            tr!("workbench-diff-section-menu"),
+        );
+        Some(
+            deferred(
+                anchored()
+                    .position(open.at)
+                    .anchor(Corner::TopLeft)
+                    .snap_to_window_with_margin(px(4.))
+                    .child(menu),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
     /// Collapses section `section`, or expands it.
     fn toggle(&mut self, section: usize, cx: &mut Context<Self>) {
         self.let_go();
@@ -963,6 +1085,17 @@ impl CommitDiffView {
                         .text_color(ui.text)
                         .hover(move |row| row.bg(ui.row_hover))
                         .on_click(cx.listener(move |view, _, _, cx| view.toggle(at, cx)))
+                        .when(diff.folders_of().is_some(), |row| {
+                            row.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                                    // The view would take focus from the menu.
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    view.open_menu(at, event.position, window, cx);
+                                }),
+                            )
+                        })
                         .children(header)
                         .into_any_element()
                 }
@@ -1506,7 +1639,7 @@ impl CommitDiffView {
 }
 
 impl Render for CommitDiffView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             let mut seen = self.seen.borrow_mut();
@@ -1560,6 +1693,7 @@ impl Render for CommitDiffView {
             .child(toolbar)
             .children(summary)
             .child(body)
+            .children(self.render_menu(window, cx))
     }
 }
 

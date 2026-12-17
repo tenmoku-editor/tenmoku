@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-fn write(path: &Path, bytes: &[u8]) {
+pub(super) fn write(path: &Path, bytes: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, bytes).unwrap();
 }
@@ -28,7 +28,7 @@ fn write(path: &Path, bytes: &[u8]) {
 /// Part 1's folders, `l` and `r`, under a root ignoring `target/`:
 /// `same.txt` the same, `changed.txt` and a binary `img.bin` different,
 /// `only_l.txt` and `only_r.txt`, and an ignored `target/x` on both sides.
-fn folders() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+pub(super) fn folders() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(dir.path()).unwrap();
     let (left, right) = (root.join("l"), root.join("r"));
@@ -47,7 +47,7 @@ fn folders() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
 }
 
 /// A workbench on `root`, in an active window.
-fn workbench<'a>(
+pub(super) fn workbench<'a>(
     cx: &'a mut TestAppContext,
     root: &Path,
 ) -> (Entity<Workbench>, &'a mut VisualTestContext) {
@@ -57,7 +57,7 @@ fn workbench<'a>(
     (workbench, cx)
 }
 
-fn open_folders(
+pub(super) fn open_folders(
     workbench: &Entity<Workbench>,
     left: &Path,
     right: &Path,
@@ -73,7 +73,7 @@ fn open_folders(
 }
 
 /// Lets the listing and the texts near the rows shown land, and draws them.
-fn settle(cx: &mut VisualTestContext) {
+pub(super) fn settle(cx: &mut VisualTestContext) {
     for _ in 0..3 {
         draw(cx);
     }
@@ -90,7 +90,7 @@ fn views(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<Entit
 }
 
 /// The active tab's multi-file diff view, if it's one.
-fn active_view(
+pub(super) fn active_view(
     workbench: &Entity<Workbench>,
     cx: &mut VisualTestContext,
 ) -> Option<Entity<CommitDiffView>> {
