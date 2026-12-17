@@ -33,14 +33,28 @@
 //! collapsed is kept by path, through [`CommitDiff::reload`] and showing the
 //! same commit again ([`CommitDiff::show`]).
 //!
+//! Its source may instead be two folders ([`CommitDiff::folders`]): then the
+//! sections are their differing files, as [`compare_folders`] lists them on
+//! the background executor (over [`MAX_FILES`] in a folder, an error and no
+//! sections), each path relative to both, and their texts are read from
+//! disk, each section's lines added and removed counted from its diff once
+//! read. The listing also counts the identical files ([`CommitDiff::summary`]).
+//!
+//! [`compare_folders`]: crate::folder_compare::compare_folders
+//! [`MAX_FILES`]: crate::folder_compare::MAX_FILES
+//!
 //! [`Workbench::open_commit_diff`]: crate::Workbench::open_commit_diff
 //! [`commit_diff_view`]: super::commit_diff_view
 
 use std::{
     collections::{HashMap, HashSet},
+    io::Read as _,
     ops::Range,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -53,7 +67,11 @@ use fe_gpui::diff_view::{CONTEXT_ROWS, crumb};
 use gpui::{AppContext as _, Context, SharedString};
 use kiln_l10n::tr;
 
-use crate::{git::GitTrust, workbench::git_commands::git_untrusted};
+use crate::{
+    folder_compare::{self, CompareError, Comparison},
+    git::GitTrust,
+    workbench::git_commands::git_untrusted,
+};
 
 /// The sections' texts read at once.
 pub(crate) const READS: usize = 4;
@@ -203,6 +221,15 @@ impl Diffed {
             words,
             symbols,
         }
+    }
+
+    /// Its lines added and removed.
+    fn counts(&self) -> (u32, u32) {
+        let count = |changed: fn(&Line) -> bool| self.lines.iter().filter(|l| changed(l)).count();
+        (
+            count(|line| matches!(line, Line::Added(_))) as u32,
+            count(|line| matches!(line, Line::Removed(_))) as u32,
+        )
     }
 
     /// Line `line`'s text: a row's, or how many rows it hides.
@@ -369,7 +396,7 @@ pub(crate) enum Texts {
 #[derive(Debug)]
 pub(crate) struct Section {
     /// Absolute: the file's path in the commit (for a deletion, the path it
-    /// had).
+    /// had). Two folders': relative to both.
     pub(crate) path: PathBuf,
     /// Absolute: its path in the first parent, when the commit renamed it.
     pub(crate) from: Option<PathBuf>,
@@ -407,10 +434,40 @@ enum Read {
     NotShown(NotShown),
 }
 
-/// A commit's multi-file diff: see the module docs.
+/// What a diff's files and texts are read from.
+enum Source {
+    /// A commit, read from `repo` while `trust` holds: the root's trust as
+    /// the diff opened. Once it's revoked, or with none, nothing more is
+    /// read, git being the folder's own program.
+    Commit {
+        repo: Arc<Repo>,
+        commit: LogCommit,
+        trust: Option<GitTrust>,
+    },
+    /// Two folders, left then right, as asked for, read from disk.
+    Folders {
+        folders: [PathBuf; 2],
+        /// As the last listing resolved them, the texts read under them.
+        roots: Option<Arc<[PathBuf; 2]>>,
+        /// The identical files the last listing found.
+        identical: usize,
+        /// Set to stop the listing under way.
+        cancel: Arc<AtomicBool>,
+    },
+}
+
+/// Two folders' differing files by kind, and their identical files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Summary {
+    pub(crate) modified: usize,
+    pub(crate) added: usize,
+    pub(crate) deleted: usize,
+    pub(crate) identical: usize,
+}
+
+/// A commit's multi-file diff, or two folders': see the module docs.
 pub(crate) struct CommitDiff {
-    repo: Arc<Repo>,
-    commit: LogCommit,
+    source: Source,
     listing: Listing,
     sections: Vec<Section>,
     /// The collapsed sections' paths.
@@ -425,9 +482,6 @@ pub(crate) struct CommitDiff {
     reading: usize,
     /// The last read's number: only the one a `Loading` names lands.
     requests: u64,
-    /// The root's trust as the diff opened: once it's revoked, or with
-    /// none, nothing more is read, git being the folder's own program.
-    trust: Option<GitTrust>,
     /// The sections whose reads were started, in order.
     #[cfg(test)]
     started: Vec<usize>,
@@ -447,9 +501,28 @@ impl CommitDiff {
         trust: Option<GitTrust>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut diff = Self {
+        let source = Source::Commit {
             repo,
             commit,
+            trust,
+        };
+        Self::of(source, cx)
+    }
+
+    /// The diff of folder `left` with folder `right`, read from disk.
+    pub(crate) fn folders(left: PathBuf, right: PathBuf, cx: &mut Context<Self>) -> Self {
+        let source = Source::Folders {
+            folders: [left, right],
+            roots: None,
+            identical: 0,
+            cancel: Arc::default(),
+        };
+        Self::of(source, cx)
+    }
+
+    fn of(source: Source, cx: &mut Context<Self>) -> Self {
+        let mut diff = Self {
+            source,
             listing: Listing::Read,
             sections: Vec::new(),
             collapsed: HashSet::new(),
@@ -458,7 +531,6 @@ impl CommitDiff {
             viewport: 0..0,
             reading: 0,
             requests: 0,
-            trust,
             #[cfg(test)]
             started: Vec::new(),
         };
@@ -466,23 +538,30 @@ impl CommitDiff {
         diff
     }
 
-    /// Whether git may still be read: the root's trust holds.
+    /// Whether its texts may still be read: a commit's while the root's
+    /// trust holds, git being the folder's own program.
     fn trusted_now(&self) -> bool {
-        self.trust.as_ref().is_some_and(GitTrust::is_live)
+        match &self.source {
+            Source::Commit { trust, .. } => trust.as_ref().is_some_and(GitTrust::is_live),
+            Source::Folders { .. } => true,
+        }
     }
 
     /// Shows `commit` instead, read again; the sections collapsed stay so
-    /// if it's the same commit.
+    /// if it's the same commit. Not for two folders'.
     pub(crate) fn show(&mut self, commit: LogCommit, cx: &mut Context<Self>) {
-        if commit.commit.id != self.commit.commit.id {
+        let Source::Commit { commit: shown, .. } = &mut self.source else {
+            return;
+        };
+        if commit.commit.id != shown.commit.id {
             self.collapsed.clear();
         }
-        self.commit = commit;
+        *shown = commit;
         self.load(cx);
     }
 
-    /// Reads the commit's files and texts again, the sections collapsed
-    /// staying so.
+    /// Reads the files and texts again, the sections collapsed staying so:
+    /// two folders are walked again.
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         self.load(cx);
     }
@@ -493,12 +572,18 @@ impl CommitDiff {
         self.listing = Listing::Loading(request);
         self.sections.clear();
         self.relayout();
+        let (repo, id, trust) = match &self.source {
+            Source::Commit {
+                repo,
+                commit,
+                trust,
+            } => (repo.clone(), commit.commit.id.clone(), trust.clone()),
+            Source::Folders { .. } => return self.load_folders(request, cx),
+        };
         if !self.trusted_now() {
             self.listing = Listing::Failed(git_untrusted());
             return cx.notify();
         }
-        let (repo, id) = (self.repo.clone(), self.commit.commit.id.clone());
-        let trust = self.trust.clone();
         #[cfg(test)]
         let gate = crate::workbench::git_stage::test_gate(cx);
         let read = cx.background_spawn(async move {
@@ -515,6 +600,73 @@ impl CommitDiff {
             (diff.update(cx, |diff, cx| diff.land_files(request, files, stats, cx))).ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Walks the two folders for request `request` on the background
+    /// executor, stopping the walk of an earlier one.
+    fn load_folders(&mut self, request: u64, cx: &mut Context<Self>) {
+        let Source::Folders {
+            folders, cancel, ..
+        } = &mut self.source
+        else {
+            return;
+        };
+        cancel.store(true, Ordering::Relaxed);
+        *cancel = Arc::default();
+        let (cancel, [left, right]) = (cancel.clone(), folders.clone());
+        let read =
+            cx.background_spawn(
+                async move { folder_compare::compare_folders(&left, &right, &cancel) },
+            );
+        cx.spawn(async move |diff, cx| {
+            let listed = read.await;
+            (diff.update(cx, |diff, cx| diff.land_folders(request, listed, cx))).ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Makes a section of each differing file request `request` listed, if
+    /// it's still the last.
+    fn land_folders(
+        &mut self,
+        request: u64,
+        listed: Result<Comparison, CompareError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.listing != Listing::Loading(request) {
+            return;
+        }
+        let Source::Folders {
+            roots, identical, ..
+        } = &mut self.source
+        else {
+            return;
+        };
+        let comparison = match listed {
+            Ok(comparison) => comparison,
+            // A later load's, which lands instead.
+            Err(CompareError::Cancelled) => return,
+            Err(CompareError::TooManyFiles) => {
+                self.listing = Listing::Failed(tr!("workbench-diff-too-many-files").to_string());
+                return cx.notify();
+            }
+        };
+        *roots = Some(Arc::new(comparison.roots));
+        *identical = comparison.identical;
+        self.sections = (comparison.entries.into_iter())
+            .map(|entry| Section {
+                path: entry.path,
+                from: None,
+                kind: entry.kind,
+                counts: None,
+                texts: Texts::Unread,
+            })
+            .collect();
+        self.listing = Listing::Read;
+        self.relayout();
+        self.schedule(cx);
         cx.notify();
     }
 
@@ -614,20 +766,33 @@ impl CommitDiff {
             from: section.from.clone(),
             kind: section.kind,
         };
-        let repo = self.repo.clone();
-        let id = self.commit.commit.id.clone();
-        let parent = self.commit.parents.first().cloned();
-        let trust = self.trust.clone();
-        #[cfg(test)]
-        let gate = crate::workbench::git_stage::test_gate(cx);
-        let read = cx.background_spawn(async move {
-            #[cfg(test)]
-            gate.await;
-            if !trust.as_ref().is_some_and(GitTrust::is_live) {
-                return Err(git_untrusted());
+        let read = match &self.source {
+            Source::Commit {
+                repo,
+                commit,
+                trust,
+            } => {
+                let repo = repo.clone();
+                let id = commit.commit.id.clone();
+                let parent = commit.parents.first().cloned();
+                let trust = trust.clone();
+                #[cfg(test)]
+                let gate = crate::workbench::git_stage::test_gate(cx);
+                cx.background_spawn(async move {
+                    #[cfg(test)]
+                    gate.await;
+                    if !trust.as_ref().is_some_and(GitTrust::is_live) {
+                        return Err(git_untrusted());
+                    }
+                    read(&repo, &id, parent.as_deref(), &file)
+                })
             }
-            read(&repo, &id, parent.as_deref(), &file)
-        });
+            Source::Folders { roots, .. } => {
+                // Listed, so walked.
+                let roots = roots.clone().expect("the folders are walked");
+                cx.background_spawn(async move { read_folders(&roots, &file) })
+            }
+        };
         cx.spawn(async move |diff, cx| {
             let read = read.await;
             (diff.update(cx, |diff, cx| diff.land_texts(ix, request, read, cx))).ok();
@@ -652,7 +817,12 @@ impl CommitDiff {
         if !current {
             return self.schedule(cx);
         }
+        let folders = matches!(self.source, Source::Folders { .. });
         let section = &mut self.sections[ix];
+        if let (Ok(Read::Texts(diffed)), true) = (&read, folders) {
+            // A folder has no stats: its counts are its diff's.
+            section.counts = Some(diffed.counts());
+        }
         section.texts = match read {
             Ok(Read::Texts(diffed)) => Texts::Read(Arc::from(diffed)),
             Ok(Read::NotShown(why)) => Texts::NotShown(why),
@@ -725,13 +895,56 @@ impl CommitDiff {
         (self.sections.get(ix)).is_some_and(|section| self.collapsed.contains(&section.path))
     }
 
-    /// The working tree of the repository it's read from.
-    pub(crate) fn workdir(&self) -> &Path {
-        self.repo.workdir()
+    /// The commit it's of and the working tree of the repository it's
+    /// read from: `None` for two folders'.
+    pub(crate) fn of_commit(&self) -> Option<(&LogCommit, &Path)> {
+        match &self.source {
+            Source::Commit { repo, commit, .. } => Some((commit, repo.workdir())),
+            Source::Folders { .. } => None,
+        }
     }
 
+    /// The folders it compares, left then right, as asked for: `None` for
+    /// a commit's.
+    pub(crate) fn folders_of(&self) -> Option<&[PathBuf; 2]> {
+        match &self.source {
+            Source::Folders { folders, .. } => Some(folders),
+            Source::Commit { .. } => None,
+        }
+    }
+
+    /// Two folders' differing files by kind and their identical files, once
+    /// listed: `None` for a commit's.
+    pub(crate) fn summary(&self) -> Option<Summary> {
+        let Source::Folders { identical, .. } = &self.source else {
+            return None;
+        };
+        if self.listing != Listing::Read {
+            return None;
+        }
+        let mut summary = Summary {
+            identical: *identical,
+            ..Summary::default()
+        };
+        for section in &self.sections {
+            match section.kind {
+                ChangeKind::Added => summary.added += 1,
+                ChangeKind::Deleted => summary.deleted += 1,
+                _ => summary.modified += 1,
+            }
+        }
+        Some(summary)
+    }
+
+    /// The working tree of the repository a commit's is read from.
+    #[cfg(test)]
+    pub(crate) fn workdir(&self) -> &Path {
+        self.of_commit().expect("a commit's diff").1
+    }
+
+    #[cfg(test)]
     pub(crate) fn commit(&self) -> &LogCommit {
-        &self.commit
+        self.of_commit().expect("a commit's diff").0
     }
 
     pub(crate) fn sections(&self) -> &[Section] {
@@ -752,9 +965,13 @@ impl CommitDiff {
         }
     }
 
-    /// `path` from the repository's working tree.
+    /// `path` from the repository's working tree; two folders' as it is,
+    /// relative to both.
     pub(crate) fn display_path(&self, path: &Path) -> String {
-        let relative = path.strip_prefix(self.repo.workdir()).unwrap_or(path);
+        let relative = match &self.source {
+            Source::Commit { repo, .. } => path.strip_prefix(repo.workdir()).unwrap_or(path),
+            Source::Folders { .. } => path,
+        };
         relative.display().to_string()
     }
 
@@ -793,6 +1010,67 @@ impl CommitDiff {
     #[cfg(test)]
     pub(crate) fn started(&self) -> &[usize] {
         &self.started
+    }
+}
+
+impl Drop for CommitDiff {
+    fn drop(&mut self) {
+        // A walk no one will see.
+        if let Source::Folders { cancel, .. } = &self.source {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// How much of a file is looked at for a NUL, as git looks, to take it for
+/// binary.
+const BINARY_PROBE: usize = 8000;
+
+/// What a side of a folders' section reads as.
+enum OnDisk {
+    Text(String),
+    NotShown(NotShown),
+}
+
+/// The text of file `path` under `root`, resolved, read as git reads a
+/// blob: binary with a NUL in its first [`BINARY_PROBE`] bytes, else lossy
+/// UTF-8 less a leading BOM. One over [`MAX_DIFF_BYTES`] isn't read.
+fn read_on_disk(root: &Path, path: &Path) -> Result<OnDisk, String> {
+    let error = |error: std::io::Error| error.to_string();
+    let file = folder_compare::open_under(root, path).map_err(error)?;
+    let limit = MAX_DIFF_BYTES as u64;
+    if file.metadata().map_err(error)?.len() > limit {
+        return Ok(OnDisk::NotShown(NotShown::TooLarge));
+    }
+    let mut bytes = Vec::new();
+    // It may have grown since.
+    (file.take(limit + 1).read_to_end(&mut bytes)).map_err(error)?;
+    if bytes.len() > MAX_DIFF_BYTES {
+        return Ok(OnDisk::NotShown(NotShown::TooLarge));
+    }
+    if bytes[..bytes.len().min(BINARY_PROBE)].contains(&0) {
+        return Ok(OnDisk::NotShown(NotShown::Binary));
+    }
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    Ok(OnDisk::Text(String::from_utf8_lossy(bytes).into_owned()))
+}
+
+/// `file`'s texts under the two folders `roots`, resolved, left then
+/// right, and their diff, or why they aren't shown: binary if a side is,
+/// else too large if a side is. Runs on the background executor.
+fn read_folders(roots: &[PathBuf; 2], file: &CommitFile) -> Result<Read, String> {
+    let side = |ix: usize, missing: ChangeKind| match file.kind == missing {
+        true => Ok(OnDisk::Text(String::new())),
+        false => read_on_disk(&roots[ix], &file.path),
+    };
+    match (side(0, ChangeKind::Added)?, side(1, ChangeKind::Deleted)?) {
+        (OnDisk::Text(left), OnDisk::Text(right)) => {
+            Ok(Read::Texts(Box::new(Diffed::new(left, right, &file.path))))
+        }
+        (OnDisk::NotShown(NotShown::Binary), _) | (_, OnDisk::NotShown(NotShown::Binary)) => {
+            Ok(Read::NotShown(NotShown::Binary))
+        }
+        _ => Ok(Read::NotShown(NotShown::TooLarge)),
     }
 }
 

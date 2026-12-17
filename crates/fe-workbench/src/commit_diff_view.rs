@@ -50,6 +50,13 @@
 //! collapsed or expanded, which also cancels a landing still waiting for
 //! a section's texts. A tab is a commit's as read from one working
 //! tree: the same commit from another worktree is another tab.
+//!
+//! Two folders show the same way ([`Workbench::open_folder_compare`]), the
+//! left folder's files on the left: titled `left ↔ right (N files)`, each
+//! folder's name relative to the root when inside it, with a line under
+//! the toolbar counting them (`4 modified, 2 added, 1 deleted, 130
+//! identical`) and Refresh in the toolbar, which walks the folders again,
+//! the sections collapsed staying so. The folders aren't watched.
 
 #[cfg(test)]
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
@@ -76,7 +83,7 @@ use kiln_shell::{PaneItem, PaneView as _};
 
 use super::{
     FileColors, LETTER_WIDTH,
-    commit_diff::{CommitDiff, Diffed, Line, Row, Section, Texts},
+    commit_diff::{CommitDiff, Diffed, Line, Row, Section, Summary, Texts},
     muted,
 };
 use crate::{Pane, Workbench};
@@ -170,6 +177,8 @@ pub(crate) struct Seen {
     /// The room past the end of each side's text (0 the left, 1 the right)
     /// in its clip, by row, as last drawn: negative where it's cut off.
     pub(crate) room: BTreeMap<(usize, usize), Pixels>,
+    /// Two folders' line under the toolbar, as last drawn.
+    pub(crate) summary: Option<String>,
 }
 
 /// A row as last drawn.
@@ -225,6 +234,8 @@ pub(crate) struct CellSeen {
 pub(crate) struct CommitDiffView {
     workbench: WeakEntity<Workbench>,
     diff: Entity<CommitDiff>,
+    /// Two folders' names in the title, left then right.
+    names: Option<[String; 2]>,
     rows: Vec<ViewRow>,
     /// The model row each row starts at.
     model_rows: Vec<usize>,
@@ -271,6 +282,7 @@ impl CommitDiffView {
         let mut view = Self {
             workbench,
             diff,
+            names: None,
             rows: Vec::new(),
             model_rows: Vec::new(),
             headers: Vec::new(),
@@ -294,11 +306,32 @@ impl CommitDiffView {
         view
     }
 
+    /// Two folders' view, titled with their names `names`, left then right.
+    fn named(mut self, names: [String; 2]) -> Self {
+        self.names = Some(names);
+        self
+    }
+
     /// Whether it's of commit `id` read from the repository whose working
     /// tree is `workdir`.
     pub(crate) fn is_of(&self, id: &str, workdir: &Path, cx: &App) -> bool {
-        let diff = self.diff.read(cx);
-        diff.commit().commit.id == id && diff.workdir() == workdir
+        let of = self.diff.read(cx).of_commit();
+        of.is_some_and(|(commit, at)| commit.commit.id == id && at == workdir)
+    }
+
+    /// Whether it compares folder `left` with folder `right`, as asked for.
+    pub(crate) fn is_of_folders(&self, left: &Path, right: &Path, cx: &App) -> bool {
+        let folders = self.diff.read(cx).folders_of();
+        folders.is_some_and(|[l, r]| l == left && r == right)
+    }
+
+    /// Two folders': walks them again, the sections collapsed staying so.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.let_go();
+        self.at = None;
+        (self.diff).update(cx, |diff, cx| diff.reload(cx));
+        self.relayout(cx);
+        cx.notify();
     }
 
     /// Lays the model's rows out, goes on from a landing that waited for
@@ -766,16 +799,21 @@ impl CommitDiffView {
         found.map(|(_, font, _)| font.clone())
     }
 
-    /// The tab's title: `<short> - <summary> (N files)`, the count once the
-    /// files are read.
+    /// The tab's title: `<short> - <summary> (N files)`, or two folders'
+    /// `left ↔ right (N files)`, the count once the files are read.
     fn title(&self, cx: &App) -> String {
         let diff = self.diff.read(cx);
-        let commit = &diff.commit().commit;
-        let head = tr!(
-            "workbench-diff-title",
-            short = commit.short.as_str(),
-            summary = commit.summary.as_str()
-        );
+        let head = match (diff.of_commit(), &self.names) {
+            (Some((commit, _)), _) => tr!(
+                "workbench-diff-title",
+                short = commit.commit.short.as_str(),
+                summary = commit.commit.summary.as_str()
+            ),
+            (None, names) => {
+                let [left, right] = names.clone().unwrap_or_default();
+                tr!("workbench-diff-folders-title", left = left, right = right)
+            }
+        };
         match (diff.message(), diff.sections().len()) {
             (Some(_), _) => head.to_string(),
             (None, files) => {
@@ -793,7 +831,20 @@ impl CommitDiffView {
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let ui = fe_ui::ui_theme(cx);
-        let commit = self.diff.read(cx).commit().commit.clone();
+        // A commit's short id and summary; two folders' names.
+        let (short, summary): (Option<SharedString>, SharedString) =
+            match (self.diff.read(cx).of_commit(), &self.names) {
+                (Some((commit, _)), _) => (
+                    Some(commit.commit.short.clone().into()),
+                    commit.commit.summary.clone().into(),
+                ),
+                (None, names) => {
+                    let [left, right] = names.clone().unwrap_or_default();
+                    let names = tr!("workbench-diff-folders-title", left = left, right = right);
+                    (None, names)
+                }
+            };
+        let folders = self.diff.read(cx).folders_of().is_some();
         let none = self.stops.is_empty();
         let button = |id: &'static str, icon, key: &'static str| {
             IconButton::new(id, icon, tr!(key), &ui).tooltip(fe_ui::tooltip_text(tr!(key)))
@@ -824,6 +875,14 @@ impl CommitDiffView {
             "workbench-diff-expand-all",
         )
         .on_click(cx.listener(|view, _, _, cx| view.expand_all(cx)));
+        let refresh = folders.then(|| {
+            button(
+                "commit-diff-refresh",
+                Icon::RefreshCw,
+                "workbench-diff-refresh",
+            )
+            .on_click(cx.listener(|view, _, _, cx| view.refresh(cx)))
+        });
         (div()
             .flex_none()
             .h(ROW_HEIGHT)
@@ -836,17 +895,13 @@ impl CommitDiffView {
         .bg(ui.panel_background)
         .text_color(ui.text)
         .whitespace_nowrap()
-        .child(
-            div()
-                .flex_none()
-                .text_color(ui.muted_text)
-                .child(commit.short.clone()),
-        )
+        .children(short.map(|short| div().flex_none().text_color(ui.muted_text).child(short)))
         .child(
             (div().flex_1().min_w_0().overflow_hidden())
                 .text_ellipsis()
-                .child(commit.summary.clone()),
+                .child(summary),
         )
+        .children(refresh)
         .child(previous)
         .child(next)
         .child(collapse)
@@ -1463,6 +1518,21 @@ impl Render for CommitDiffView {
         let mut key_context = KeyContext::default();
         key_context.add(KEY_CONTEXT);
         let toolbar = self.toolbar(cx);
+        let summary = self.diff.read(cx).summary().map(summary_text);
+        #[cfg(test)]
+        {
+            self.seen.borrow_mut().summary = summary.as_ref().map(ToString::to_string);
+        }
+        let summary = summary.map(|summary| {
+            (div().flex_none().h(ROW_HEIGHT).px_2().flex().items_center())
+                .border_b_1()
+                .border_color(ui.border)
+                .text_color(ui.muted_text)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(summary)
+        });
         let body = match self.diff.read(cx).message() {
             Some(message) => (div().flex_1().p_4().text_color(ui.muted_text))
                 .child(message)
@@ -1488,8 +1558,21 @@ impl Render for CommitDiffView {
             .bg(theme.background)
             .text_color(ui.text)
             .child(toolbar)
+            .children(summary)
             .child(body)
     }
+}
+
+/// Two folders' line under the toolbar: `4 modified, 2 added, 1 deleted,
+/// 130 identical`.
+fn summary_text(summary: Summary) -> SharedString {
+    tr!(
+        "workbench-diff-folders-summary",
+        modified = summary.modified,
+        added = summary.added,
+        deleted = summary.deleted,
+        identical = summary.identical
+    )
 }
 
 impl Focusable for CommitDiffView {
@@ -1552,13 +1635,64 @@ impl Workbench {
         workdir: &Path,
         cx: &App,
     ) -> Option<(Entity<CommitDiffView>, Entity<Pane>, usize)> {
+        self.find_commit_diff_tab(|view, cx| view.is_of(id, workdir, cx), cx)
+    }
+
+    /// This window's view comparing folder `left` with folder `right`, as
+    /// asked for, if one is open: it, its pane and its tab's index there.
+    pub(crate) fn folder_compare_tab(
+        &self,
+        left: &Path,
+        right: &Path,
+        cx: &App,
+    ) -> Option<(Entity<CommitDiffView>, Entity<Pane>, usize)> {
+        self.find_commit_diff_tab(|view, cx| view.is_of_folders(left, right, cx), cx)
+    }
+
+    /// This window's first multi-file diff view that `is` says is the one:
+    /// it, its pane and its tab's index there.
+    fn find_commit_diff_tab(
+        &self,
+        is: impl Fn(&CommitDiffView, &App) -> bool,
+        cx: &App,
+    ) -> Option<(Entity<CommitDiffView>, Entity<Pane>, usize)> {
         self.panes(cx).into_iter().find_map(|pane| {
             let tabs = pane.read(cx).tabs();
             tabs.iter().enumerate().find_map(|(ix, tab)| {
                 let view = tab.item().downcast_ref::<CommitDiffView>()?.clone();
-                (view.read(cx).is_of(id, workdir, cx)).then(|| (view, pane.clone(), ix))
+                is(view.read(cx), cx).then(|| (view, pane.clone(), ix))
             })
         })
+    }
+
+    /// Opens folder `left` against folder `right`, their differing files
+    /// as one multi-file diff, in a tab of the active pane, focused, or
+    /// shows the one open of the pair. A remote window refuses, saying so,
+    /// as [`Workbench::open_compare`] does: the compare reads this
+    /// machine's folders.
+    pub fn open_folder_compare(
+        &mut self,
+        left: PathBuf,
+        right: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuses_compare(cx) {
+            return;
+        }
+        if let Some((_, pane, ix)) = self.folder_compare_tab(&left, &right, cx) {
+            return self.show_commit_diff_tab(pane, ix, window, cx);
+        }
+        let name = |path: &Path| {
+            let inside = (self.root()).and_then(|root| path.strip_prefix(root).ok());
+            let inside = inside.filter(|relative| !relative.as_os_str().is_empty());
+            inside.unwrap_or(path).display().to_string()
+        };
+        let names = [name(&left), name(&right)];
+        let workbench = cx.weak_entity();
+        let diff = cx.new(|cx| CommitDiff::folders(left, right, cx));
+        let view = cx.new(|cx| CommitDiffView::new(workbench, diff, cx).named(names));
+        self.push_commit_diff_tab(view, window, cx);
     }
 
     /// Opens `commit`'s change to all its files, read from `repo`, in a tab
@@ -1579,15 +1713,25 @@ impl Workbench {
         let trust = self.git_trust(cx);
         let diff = cx.new(|cx| CommitDiff::trusted(repo, commit, trust, cx));
         let view = cx.new(|cx| CommitDiffView::new(workbench, diff, cx));
+        self.push_commit_diff_tab(view.clone(), window, cx);
+        view
+    }
+
+    /// Puts `view` in a tab of the active pane, shown and focused.
+    fn push_commit_diff_tab(
+        &mut self,
+        view: Entity<CommitDiffView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let pane = self.active.clone();
         let ix = pane.update(cx, |pane, cx| {
-            let ix = pane.pane_mut().push(Box::new(view.clone()), cx);
+            let ix = pane.pane_mut().push(Box::new(view), cx);
             pane.items_changed(cx);
             cx.notify();
             ix
         });
         self.show_commit_diff_tab(pane, ix, window, cx);
-        view
     }
 
     /// Shows the view of commit `id` read from the repository whose working

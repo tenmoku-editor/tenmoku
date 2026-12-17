@@ -144,6 +144,7 @@ mod code_search;
 mod coloured_icon_surfaces;
 mod commit_diff_b3;
 mod compare_files;
+mod compare_folders;
 mod completion_as_you_type;
 mod completion_words;
 mod csv_records;

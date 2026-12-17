@@ -344,9 +344,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<()> {
-        if self.is_remote(cx) {
-            let notice = kiln_l10n::tr!("workbench-project-compare-remote");
-            workbench::toast::show(cx, workbench::toast::Toast::info(notice));
+        if self.refuses_compare(cx) {
+            return Task::ready(());
+        }
+        // Two folders: their multi-file diff.
+        if left.is_dir() && right.is_dir() {
+            self.open_folder_compare(left, right, window, cx);
             return Task::ready(());
         }
         if self.show_compare(&left, &right, window, cx) {
@@ -395,9 +398,22 @@ impl Workbench {
     }
 
     /// Whether a tab in this window compares `left` with `right`
-    /// ([`Workbench::open_compare`]).
+    /// ([`Workbench::open_compare`]): two files, or two folders
+    /// ([`Workbench::open_folder_compare`]).
     pub fn has_compare(&self, left: &Path, right: &Path, cx: &App) -> bool {
         self.compare_tab(left, right, cx).is_some()
+            || self.folder_compare_tab(left, right, cx).is_some()
+    }
+
+    /// In a remote window, says a compare isn't available: whether it is.
+    /// The compares read this machine's files.
+    pub(crate) fn refuses_compare(&self, cx: &mut Context<Self>) -> bool {
+        if !self.is_remote(cx) {
+            return false;
+        }
+        let notice = kiln_l10n::tr!("workbench-project-compare-remote");
+        workbench::toast::show(cx, workbench::toast::Toast::info(notice));
+        true
     }
 
     /// Shows the tab comparing `left` with `right`, if there's one: whether

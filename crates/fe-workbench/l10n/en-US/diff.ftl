@@ -13,6 +13,15 @@ workbench-diff-title-files =
         [one] { $title } (1 file)
        *[other] { $title } ({ $count } files)
     }
+# Two folders' tab's title before their files are listed: each folder's
+# name, relative to the window's root when inside it. Once they are, the
+# count follows it as above.
+workbench-diff-folders-title = { $left } ↔ { $right }
+# The line under two folders' toolbar: their differing files by kind, then
+# the files the same in both.
+workbench-diff-folders-summary = { $modified } modified, { $added } added, { $deleted } deleted, { $identical } identical
+# Two folders, either holding more files than a compare takes (20,000).
+workbench-diff-too-many-files = Too many files to compare (over 20,000)
 # The window's title while the tab is active.
 workbench-diff-window-title = { $title } — { $app }
 workbench-diff-loading = Loading…
@@ -23,6 +32,8 @@ workbench-diff-previous-change = Previous Change
 workbench-diff-next-change = Next Change
 workbench-diff-collapse-all = Collapse All
 workbench-diff-expand-all = Expand All
+# Two folders': walks them again.
+workbench-diff-refresh = Refresh
 
 ## A file's section.
 

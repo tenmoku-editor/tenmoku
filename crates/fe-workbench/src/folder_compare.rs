@@ -5,6 +5,7 @@
 
 use std::{
     collections::BTreeSet,
+    fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{
@@ -17,9 +18,8 @@ use std::{
 };
 
 use fe_git::ChangeKind;
-use fe_project::FinderIndex;
-
-use crate::quickfix_fill::open_regular_match;
+use fe_project::{FinderIndex, open_file_under};
+use kiln_l10n::verbatim;
 
 /// The most files either folder may hold.
 pub(crate) const MAX_FILES: usize = 20_000;
@@ -46,6 +46,9 @@ pub(crate) struct Comparison {
     pub(crate) entries: Vec<Entry>,
     /// The files on both sides with the same bytes.
     pub(crate) identical: usize,
+    /// The folders walked, left then right, as [`resolve`] resolved them:
+    /// what their files are read under again ([`open_under`]).
+    pub(crate) roots: [PathBuf; 2],
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -67,13 +70,13 @@ pub(crate) fn compare_folders(
     cancel: &AtomicBool,
 ) -> Result<Comparison, CompareError> {
     // Resolved once, so that the files read are under the folders walked.
-    let resolve = |root: &Path| dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let (left, right) = (resolve(left), resolve(right));
     let before = files(&left, cancel)?;
     let after = files(&right, cancel)?;
     let mut comparison = Comparison {
         entries: Vec::new(),
         identical: 0,
+        roots: [left.clone(), right.clone()],
     };
     for path in before.union(&after) {
         check(cancel)?;
@@ -97,6 +100,24 @@ pub(crate) fn compare_folders(
         });
     }
     Ok(comparison)
+}
+
+/// `root` with its symlinks resolved, once: the files read under it
+/// ([`open_under`]) are then under the folder walked, though it, or a folder
+/// above it, is swapped for a symlink since.
+pub(crate) fn resolve(root: &Path) -> PathBuf {
+    dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// Opens file `path`, relative, under `root`, resolved ([`resolve`]), as
+/// search opens a file: no symlink on the way from `/` followed, and one
+/// since swapped for a FIFO not waited on. Not a regular file is an error.
+pub(crate) fn open_under(root: &Path, path: &Path) -> io::Result<File> {
+    let file = open_file_under(root, path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(verbatim!("not a regular file")));
+    }
+    Ok(file)
 }
 
 fn check(cancel: &AtomicBool) -> Result<(), CompareError> {
@@ -147,14 +168,12 @@ fn forwarding(cancel: &AtomicBool, stop: &AtomicBool, work: impl FnOnce()) {
     });
 }
 
-/// Whether the files at `path` under both roots hold the same bytes: by
-/// length, then a chunk of each at a time. `false` once `cancel` is set.
-///
-/// Each is opened as search opens a file, so that one since swapped for a
-/// FIFO isn't waited on, nor a symlink on the way to it followed.
+/// Whether the files at `path` under both roots, resolved, hold the same
+/// bytes: by length, then a chunk of each at a time. `false` once `cancel`
+/// is set. Each is opened with [`open_under`].
 fn same_bytes((left, right): (&Path, &Path), path: &Path, cancel: &AtomicBool) -> io::Result<bool> {
-    let mut left = open_regular_match(left, &left.join(path))?;
-    let mut right = open_regular_match(right, &right.join(path))?;
+    let mut left = open_under(left, path)?;
+    let mut right = open_under(right, path)?;
     if left.metadata()?.len() != right.metadata()?.len() {
         return Ok(false);
     }
