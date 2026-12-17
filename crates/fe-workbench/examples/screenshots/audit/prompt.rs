@@ -26,7 +26,7 @@ pub(crate) const SURFACE: Surface = Surface {
 
 const PROBES: &[Probe] = &[
     // The dialog, left of its buttons.
-    probe(330., 395., "surface.panel"),
+    probe(330., 395., "surface.raised"),
     // Trust Folder, the primary button, left of its label.
     probe(497., 407., "accent.base"),
     // The scrim over the editor, below the code.

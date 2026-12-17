@@ -8,7 +8,9 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 
-use crate::{ActiveTheme as _, Role, States, UiTheme, a11y::node_with, controls::Control};
+use crate::{
+    ActiveTheme as _, FloatSurface as _, Role, States, UiTheme, a11y::node_with, controls::Control,
+};
 
 /// The menu bar's height.
 pub const MENU_BAR_HEIGHT: Pixels = px(28.);
@@ -275,11 +277,8 @@ impl RenderOnce for MenuPanel {
             .flex()
             .flex_col()
             .p_1()
-            .bg(colors.surface.panel)
-            .border_1()
-            .border_color(border)
+            .float_surface("menu-panel", &colors)
             .rounded_md()
-            .shadow_lg()
             .text_color(colors.text.primary)
             .children(rows)
     }

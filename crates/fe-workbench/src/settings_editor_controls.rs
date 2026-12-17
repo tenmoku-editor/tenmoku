@@ -57,7 +57,9 @@ use fe_config::{
     EnumVariant, Layer, SettingEditError, SettingEntry, SettingKind, SettingScope, SettingValue,
     parse_layer, reset_setting, set_setting, settings_schema,
 };
-use fe_ui::{Button, Icon, Switch, TextInput, TextInputEvent, ui_theme};
+use fe_ui::{
+    ActiveTheme as _, Button, FloatSurface as _, Icon, Switch, TextInput, TextInputEvent, ui_theme,
+};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, ScrollHandle, SharedString,
@@ -767,10 +769,7 @@ impl SettingsEditor {
                 .track_scroll(&select.scroll)
                 .py_1()
                 .rounded_md()
-                .border_1()
-                .border_color(ui.border)
-                .bg(ui.panel_background)
-                .shadow_md()
+                .float_surface("settings-select-menu", &cx.theme().colors)
                 .text_size(px(12.))
                 .children(options)
                 .children(other)

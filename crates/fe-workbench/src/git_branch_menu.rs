@@ -53,8 +53,8 @@ use std::{cell::Cell, collections::HashSet, path::Path, rc::Rc};
 
 use fe_git::{Branch, BranchError, BranchRef, Grant, MergeError, Repo, Tag, Upstream};
 use fe_ui::{
-    ActiveTheme as _, Icon, MenuEntry, MenuInput, MenuModifiers, PopupMenu, Role, States,
-    TextInput, TextInputEvent,
+    ActiveTheme as _, FloatSurface as _, Icon, MenuEntry, MenuInput, MenuModifiers, PopupMenu,
+    Role, States, TextInput, TextInputEvent,
 };
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, DismissEvent, Entity, EventEmitter,
@@ -1666,11 +1666,8 @@ impl Render for BranchMenu {
             .flex()
             .flex_col()
             .p_1()
-            .bg(colors.surface.panel)
-            .border_1()
-            .border_color(colors.border.default)
+            .float_surface("branches-menu", &colors)
             .rounded_md()
-            .shadow_lg()
             .text_color(colors.text.primary)
             .child(self.render_search(cx))
             .child(rows)

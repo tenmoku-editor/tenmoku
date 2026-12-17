@@ -9,7 +9,7 @@ use gpui::{
 
 use kiln_l10n::tr;
 
-use crate::ActiveTheme as _;
+use crate::{ActiveTheme as _, FloatSurface as _};
 
 /// The prompt box's width, or the window's less a margin if that's
 /// narrower. The message and detail wrap to it.
@@ -202,11 +202,8 @@ impl Render for Prompt {
             .flex_col()
             .gap_2()
             .p_4()
-            .bg(colors.surface.panel)
-            .border_1()
-            .border_color(colors.border.default)
+            .float_surface("prompt", &colors)
             .rounded_md()
-            .shadow_lg()
             .text_color(colors.text.primary)
             .text_size(px(13.))
             .child(

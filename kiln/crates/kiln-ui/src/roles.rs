@@ -4,7 +4,9 @@
 //! (`docs/design/design-system.md#type-spacing-and-sizes`). Nothing adopts
 //! them yet; widgets switch over one card at a time.
 
-use gpui::{App, Global, Pixels, SharedString, px};
+use gpui::{App, BoxShadow, Global, Hsla, Pixels, SharedString, Styled, point, px};
+
+use crate::Tokens;
 
 /// Which of [`FontFamilies`]' families a [`TextRole`] is set in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +206,67 @@ pub const SHADOW_FLOAT: Shadow = Shadow {
     strong: 0.55,
     weak: 0.14,
 };
+
+/// The float shadow under a surface filled `fill`: [`SHADOW_FLOAT`], its
+/// darker opacity on a dark fill and its lighter on a light one.
+pub fn float_shadow(fill: Hsla) -> BoxShadow {
+    let alpha = if fill.l > 0.5 {
+        SHADOW_FLOAT.weak
+    } else {
+        SHADOW_FLOAT.strong
+    };
+    BoxShadow {
+        color: gpui::hsla(0., 0., 0., alpha),
+        offset: point(px(0.), SHADOW_FLOAT.y),
+        blur_radius: SHADOW_FLOAT.blur,
+        spread_radius: px(0.),
+        inset: false,
+    }
+}
+
+/// The design's look for what floats over content (menus, palettes,
+/// prompts, popovers): the overlay fill, `surface.raised`, a 1 px edge in
+/// `border.control` and [`float_shadow`]. Increase Contrast lifts
+/// `border.control`, so the edge strengthens with it. Radii, padding and
+/// layout stay the caller's.
+///
+/// ```ignore
+/// div().float_surface("palette-frame", &cx.theme().colors).rounded_md()
+/// ```
+pub trait FloatSurface: Styled + Sized {
+    /// The fill, the edge and the float shadow. `who` names the surface,
+    /// in kebab-case, in kiln-ui's own tests' records and nowhere else.
+    fn float_surface(self, who: &'static str, colors: &Tokens<Hsla>) -> Self {
+        let shadows = vec![float_shadow(colors.surface.raised)];
+        float_look(self, who, colors, shadows)
+    }
+
+    /// The fill and the edge with no shadow, for something as small as a
+    /// tooltip, which a 32 px shadow would swamp.
+    fn float_surface_flat(self, who: &'static str, colors: &Tokens<Hsla>) -> Self {
+        float_look(self, who, colors, Vec::new())
+    }
+}
+
+impl<E: Styled> FloatSurface for E {}
+
+fn float_look<E: Styled>(
+    element: E,
+    who: &'static str,
+    colors: &Tokens<Hsla>,
+    shadows: Vec<BoxShadow>,
+) -> E {
+    let (fill, edge) = (colors.surface.raised, colors.border.control);
+    #[cfg(test)]
+    crate::tests::record_float(who, fill, edge, shadows.clone());
+    #[cfg(not(test))]
+    let _ = who;
+    let element = element.bg(fill).border_1().border_color(edge);
+    match shadows.is_empty() {
+        true => element,
+        false => element.shadow(shadows),
+    }
+}
 
 /// A focus ring: stroke width and gap from the element.
 #[derive(Clone, Copy, Debug, PartialEq)]

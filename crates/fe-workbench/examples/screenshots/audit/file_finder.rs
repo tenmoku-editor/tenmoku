@@ -16,5 +16,5 @@ const PROBES: &[Probe] = &[
     // The selected first file, right of its name.
     probe(240., 118., "list.row_selected"),
     // The picker, right of the files.
-    probe(600., 200., "surface.panel"),
+    probe(600., 200., "surface.raised"),
 ];

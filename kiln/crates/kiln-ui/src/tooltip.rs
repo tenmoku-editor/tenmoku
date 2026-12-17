@@ -7,7 +7,7 @@ use gpui::{
 
 use kiln_l10n::tr;
 
-use crate::{ActiveTheme as _, UiTheme};
+use crate::{ActiveTheme as _, FloatSurface as _, UiTheme};
 
 /// A small label shown on hover, and a muted shortcut after it if there is
 /// one, such as `Search ⇧⌘F`. Built by GPUI's `.tooltip(…)`, which shows it
@@ -99,9 +99,7 @@ impl Render for Tooltip {
             .px_2()
             .py_1()
             .rounded_sm()
-            .bg(colors.surface.panel)
-            .border_1()
-            .border_color(colors.border.default)
+            .float_surface_flat("tooltip", colors)
             .text_size(px(12.))
             .text_color(colors.tab.active_text)
             .child(self.label.clone())

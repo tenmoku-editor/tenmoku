@@ -18,6 +18,7 @@ mod data_table_editing;
 mod empty_state;
 mod file_icon_set;
 mod file_icons;
+mod float_surfaces;
 mod icon_stroke;
 mod layout;
 mod list;
@@ -58,4 +59,28 @@ fn draw(cx: &mut VisualTestContext) {
 fn press(keys: &str, cx: &mut VisualTestContext) {
     cx.simulate_keystrokes(keys);
     draw(cx);
+}
+
+/// A floating surface's look as drawn: who drew it, its fill, its edge and
+/// its shadows.
+pub(crate) type FloatLook = (&'static str, gpui::Hsla, gpui::Hsla, Vec<gpui::BoxShadow>);
+
+thread_local! {
+    static FLOATS: std::cell::RefCell<Vec<FloatLook>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records one floating surface's look: `FloatSurface` calls it as it
+/// styles an element.
+pub(crate) fn record_float(
+    who: &'static str,
+    fill: gpui::Hsla,
+    edge: gpui::Hsla,
+    shadows: Vec<gpui::BoxShadow>,
+) {
+    FLOATS.with(|floats| floats.borrow_mut().push((who, fill, edge, shadows)));
+}
+
+/// The floating surfaces' looks recorded since the last call, oldest first.
+fn take_floats() -> Vec<FloatLook> {
+    FLOATS.with(|floats| std::mem::take(&mut *floats.borrow_mut()))
 }

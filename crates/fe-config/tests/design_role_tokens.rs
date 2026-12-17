@@ -41,7 +41,9 @@ const NEW: &[(&str, Option<Rule>)] = &[
 ];
 
 /// Every theme's tokens as they resolved before this card: its name, then
-/// an indented line per token. Written from the task base (3f2869279).
+/// an indented line per token. Written from the task base (3f2869279),
+/// but for VS Code Dark Modern's `surface.raised`, lifted from #202020 to
+/// #262626 so its popups stand off the editor (T2547).
 const BEFORE: &str = "
 Kiln Dark
     surface.background #16181d
@@ -497,7 +499,7 @@ VS Code Light 2026
 VS Code Dark Modern
     surface.background #1f1f1f
     surface.panel #181818
-    surface.raised #202020
+    surface.raised #262626
     surface.overlay #00000080
     text.primary #cccccc
     text.muted #9d9d9d

@@ -31,9 +31,9 @@ pub(crate) const SURFACE: Surface = Surface {
 const PROBES: &[Probe] = &[
     // The menu, right of Update Project's title, over the editor; Update
     // Project is its first row, under the search field.
-    probe(450., 81., "list.row_selected"),
+    probe(450., 102., "list.row_selected"),
     // The menu, right of Commit…'s title, the row below.
-    probe(450., 105., "surface.panel"),
+    probe(450., 125., "surface.raised"),
 ];
 
 /// Presses `keys` in the focused element: the menu's search field.

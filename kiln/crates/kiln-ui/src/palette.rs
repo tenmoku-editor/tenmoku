@@ -5,7 +5,7 @@ use gpui::{
     RenderOnce, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
-use crate::{ActiveTheme as _, ROW_HEIGHT, Role, UiTheme, node};
+use crate::{ActiveTheme as _, FloatSurface as _, ROW_HEIGHT, Role, UiTheme, node};
 
 /// The palette's width, or the window's less a margin if that's narrower.
 pub const PALETTE_WIDTH: gpui::Pixels = px(600.);
@@ -104,11 +104,8 @@ impl RenderOnce for PaletteFrame {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(colors.surface.panel)
-            .border_1()
-            .border_color(border)
+            .float_surface("palette-frame", &colors)
             .rounded_md()
-            .shadow_lg()
             .text_color(colors.text.primary)
             .text_size(px(12.))
             .when_some(self.input, |palette, input| {

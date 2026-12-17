@@ -25,14 +25,16 @@ const READS: &[Read] = &[
         now: |c| c.surface.background,
     },
     Read {
-        what: "panel_background: ActivityRail, MenuPanel, PaletteFrame, Prompt, StatusBarFrame, \
-               TabBar, Tooltip",
+        // The overlays (MenuPanel, PaletteFrame, Prompt, Tooltip) draw
+        // surface.raised with a border.control edge instead (T2547), which
+        // no UiTheme field names.
+        what: "panel_background: ActivityRail, StatusBarFrame, TabBar",
         before: |ui| ui.panel_background,
         now: |c| c.surface.panel,
     },
     Read {
-        what: "border: ActivityRail, MenuPanel, PaletteFrame, Prompt, SplitPane, StatusBarFrame, \
-               TabBar, Tab, TextField, Tooltip",
+        what: "border: ActivityRail, MenuPanel's separators, PaletteFrame's dividers, Prompt's \
+               buttons, SplitPane, StatusBarFrame, TabBar, Tab, TextField",
         before: |ui| ui.border,
         now: |c| c.border.default,
     },

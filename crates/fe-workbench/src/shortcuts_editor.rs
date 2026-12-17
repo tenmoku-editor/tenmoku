@@ -59,7 +59,7 @@ use fe_keymap::{
     KEYMAP_HEADER, Keymap, KeymapEdit, KeymapIssue, KeymapLayer, ShortcutBinding, ShortcutIssue,
     ShortcutRow, ShortcutSource, ShortcutsModel,
 };
-use fe_ui::{ActiveTheme as _, Icon, TextInput, TextInputEvent, step_wrapping};
+use fe_ui::{ActiveTheme as _, FloatSurface as _, Icon, TextInput, TextInputEvent, step_wrapping};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -1101,11 +1101,8 @@ impl ShortcutsEditor {
             .flex()
             .flex_col()
             .p_1()
-            .bg(colors.surface.panel)
-            .border_1()
-            .border_color(colors.border.default)
+            .float_surface("shortcuts-menu", &colors)
             .rounded_md()
-            .shadow_lg()
             .text_color(colors.text.primary)
             .children(rows);
         Some(

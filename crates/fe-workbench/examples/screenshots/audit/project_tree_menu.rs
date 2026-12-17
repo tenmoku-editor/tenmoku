@@ -34,7 +34,7 @@ const SRC_ROW: Point<Pixels> = point(px(200.), px(108.));
 
 const PROBES: &[Probe] = &[
     // The menu, right of its items' titles, over the editor.
-    probe(330., 125., "surface.panel"),
+    probe(330., 125., "surface.raised"),
     // Rename…, highlighted, right of its title.
     probe(330., 182., "list.row_selected"),
 ];

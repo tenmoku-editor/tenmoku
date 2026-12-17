@@ -80,7 +80,12 @@ scrim behind a modal, not a surface.
 | `border.default` | Lines between regions | Root |
 | `border.subtle` | Separators inside a panel | `border.default` 50% towards `surface.background` |
 | `border.focused` | Around the control that has focus | Same as `accent.base` |
-| `border.control` | Around an input or a secondary button | Same as `border.default` |
+| `border.control` | Around an input or a secondary button, and the edge of what floats (`FloatSurface`) | Same as `border.default` |
+
+Floating surfaces (the palette, prompts, menus and tooltips) take
+`border.control` as their 1 px edge, not `border.default`: the hairline is
+near invisible on `surface.raised` in a dark theme (Yohen's is 1.05:1), and
+Increase Contrast lifts `border.control`, so the edge strengthens with it.
 
 ### accent
 
@@ -434,8 +439,14 @@ GPUI's `rounded_sm` is a quarter rem, 4 px, and `rounded_md` is 6 px
 | 3 | `rounded(px(3.))` 3 | See [Gaps](#gaps) |
 | Full | `rounded_full` 5 | Avatars, dots, a switch's knob |
 
-Shadows are `shadow_lg` on the palette, prompts, the menu panel and the shortcuts
-dialog, and `shadow_md` on the settings select's menu. Toasts and the Git log's commit card are floating surfaces in the design's look: `roles::radius::FLOAT` (10) and a float shadow (`crates/fe-workbench/src/git_log.rs:float_shadow`), through `crates/fe-workbench/src/toast.rs:card_look`. Sticky scroll's
+What floats takes the design's float look through kiln-ui's `FloatSurface`
+(`kiln/crates/kiln-ui/src/roles.rs`): `surface.raised`, a 1 px
+`border.control` edge and the float shadow (`float_shadow`, `SHADOW_FLOAT`:
+0 12 32 at 55% black on a dark fill, 14% on a light one). The palette and
+every picker on it, prompts, the menu panel behind `PopupMenu` and the menu
+bar, and the hand-built popups (the branches menu, the settings select's
+menu and the shortcuts editor's menu) take all three; tooltips take the
+fill and edge with no shadow. The setup wizard's card keeps `shadow_lg`. Toasts and the Git log's commit card are floating surfaces in the design's look: `roles::radius::FLOAT` (10) and the same float shadow (`crates/fe-workbench/src/git_log.rs:float_shadow` re-exports kiln-ui's), through `crates/fe-workbench/src/toast.rs:card_look`; the editor's hover card casts it too. Sticky scroll's
 is a gradient 3 px high (`crates/fe-gpui/src/element/sticky_scroll.rs:SHADOW_HEIGHT`),
 in the theme's `sticky_scroll_shadow`.
 

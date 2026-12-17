@@ -51,7 +51,9 @@ appearance = "dark"
 [surface]
 background = "#1F1F1F"
 panel = "#181818"
-raised = "#202020"
+# Upstream's editorWidget.background is #202020, 1.01:1 against the
+# editor: lifted to #262626 so popups stand off the editor (T2547).
+raised = "#262626"
 overlay = "#00000080"
 
 [text]
@@ -120,7 +122,9 @@ error = "#F14C4C"
 warning = "#CCA700"
 information = "#59A4F9"
 hint = "#EEEEEEB2"
-popover_background = "#202020"
+# #262626, as surface.raised: upstream's #202020 merges with the editor
+# (T2547).
+popover_background = "#262626"
 popover_border = "#313131"
 jump_label = "#C586C0"
 jump_label_preview = "#4EC9B0"

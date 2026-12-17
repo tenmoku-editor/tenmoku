@@ -63,13 +63,13 @@ fn add_test(parent: &Path) {
 const STARTING_PROBES: &[Probe] = &[
     // The menu, between Go to Definition's title and its key, and between
     // Cut's and Copy's rows.
-    probe(870., 246., "surface.panel"),
-    probe(870., 432., "surface.panel"),
+    probe(870., 246., "surface.raised"),
+    probe(870., 432., "surface.raised"),
 ];
 
 const CONTEXT_PROBES: &[Probe] = &[
     // The menu, right of Cut's title, between its row and Copy's.
-    probe(620., 432., "surface.panel"),
+    probe(620., 432., "surface.raised"),
     // Run Test, highlighted, right of its title.
     probe(620., 511., "list.row_selected"),
 ];

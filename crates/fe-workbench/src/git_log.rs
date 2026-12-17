@@ -106,17 +106,17 @@ use fe_git::{
 };
 use fe_gpui::commands::RunCommand;
 use fe_ui::{
-    ActiveTheme as _, FamilySlot, FontFamilies, Icon, IconButton, ROW_HEIGHT, SHADOW_FLOAT,
-    TextInput, TextInputEvent, UiTheme, file_icon_ref,
+    ActiveTheme as _, FamilySlot, FontFamilies, Icon, IconButton, ROW_HEIGHT, TextInput,
+    TextInputEvent, UiTheme, file_icon_ref,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, BorderStyle, Bounds, BoxShadow, ClickEvent, ClipboardItem,
-    Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, PathBuilder, Pixels, Point, Render, ScrollHandle, ScrollStrategy,
-    ScrollWheelEvent, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Subscription, UniformListScrollHandle, WeakEntity, Window, anchored, canvas, deferred, div,
-    point, prelude::FluentBuilder as _, px, quad, rgba, size, svg, transparent_black, uniform_list,
+    AnyElement, App, AppContext as _, BorderStyle, Bounds, ClickEvent, ClipboardItem, Context, Div,
+    ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _,
+    PathBuilder, Pixels, Point, Render, ScrollHandle, ScrollStrategy, ScrollWheelEvent,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription,
+    UniformListScrollHandle, WeakEntity, Window, anchored, canvas, deferred, div, point,
+    prelude::FluentBuilder as _, px, quad, rgba, size, svg, transparent_black, uniform_list,
 };
 use kiln_l10n::{text, tr};
 
@@ -341,22 +341,9 @@ pub(crate) fn rgb_distance(a: Hsla, b: Hsla) -> f32 {
     ((a.r - b.r).powi(2) + (a.g - b.g).powi(2) + (a.b - b.b).powi(2)).sqrt()
 }
 
-/// The float shadow under a card on `raised`: `SHADOW_FLOAT`, its darker
-/// opacity on a dark surface and its lighter on a light one.
-pub(crate) fn float_shadow(raised: Hsla) -> BoxShadow {
-    let alpha = if raised.l > 0.5 {
-        SHADOW_FLOAT.weak
-    } else {
-        SHADOW_FLOAT.strong
-    };
-    BoxShadow {
-        color: gpui::hsla(0., 0., 0., alpha),
-        offset: point(px(0.), SHADOW_FLOAT.y),
-        blur_radius: SHADOW_FLOAT.blur,
-        spread_radius: px(0.),
-        inset: false,
-    }
-}
+/// The float shadow under a card on `raised`: kiln-ui's, which every
+/// floating surface casts.
+pub(crate) use fe_ui::float_shadow;
 
 /// Whether `message` credits an agent: it ends in a trailer block, as `git
 /// interpret-trailers` reads one (a last paragraph, after the subject, of
@@ -758,7 +745,7 @@ pub(crate) struct CardProbe {
     pub(crate) avatar: Option<Hsla>,
     /// The ground it's drawn on and the shadow under it.
     pub(crate) background: Option<Hsla>,
-    pub(crate) shadow: Vec<BoxShadow>,
+    pub(crate) shadow: Vec<gpui::BoxShadow>,
     pub(crate) border: Option<Hsla>,
     pub(crate) author: String,
     pub(crate) dates: String,

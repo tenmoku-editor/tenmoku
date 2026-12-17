@@ -25,7 +25,7 @@ const PROBES: &[Probe] = &[
     // The agent's row, left of its icon: the agent's tint.
     probe_over(621., 310., "agent.soft", "surface.raised"),
     // The task's row, left of its icon: the selected surface.
-    probe_over(621., 403., "state.selected", "surface.raised"),
+    probe_over(621., 360., "state.selected", "surface.raised"),
     // The keyboard's row, the agent's: its focus ring, the popup's one
     // accent. The bell's dot is `accent.base` too, but the popup's float
     // shadow falls over the whole status bar under it.

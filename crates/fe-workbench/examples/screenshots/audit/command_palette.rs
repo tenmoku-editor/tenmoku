@@ -16,7 +16,7 @@ const PROBES: &[Probe] = &[
     // The selected first row, left of its name.
     probe(206., 84., "list.row_selected"),
     // The palette, right of the rows.
-    probe(600., 300., "surface.panel"),
+    probe(600., 300., "surface.raised"),
     // The input, right of its placeholder.
-    probe(600., 64., "surface.panel"),
+    probe(600., 64., "surface.raised"),
 ];

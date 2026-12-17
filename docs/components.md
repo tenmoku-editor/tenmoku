@@ -20,6 +20,7 @@ repo root.
 | `EmptyState` | `kiln/crates/kiln-ui/src/empty_state.rs` | The icon, heading and hint of a list or panel with nothing in it | A centred text block per panel |
 | `MenuPanel` | `kiln/crates/kiln-ui/src/menu_bar.rs` | A menu's items with shortcuts, disabled items and a11y nodes | A list of rows styled as a menu |
 | `PopupMenu` | `kiln/crates/kiln-ui/src/popup_menu.rs` | A context or dropdown menu that returns focus to its opener | An absolutely positioned menu |
+| `FloatSurface`, `float_shadow` | `kiln/crates/kiln-ui/src/roles.rs` | What floats over content: `.float_surface(…)` gives `surface.raised`, a 1 px `border.control` edge and the float shadow (`.float_surface_flat(…)` without the shadow, for a tooltip) | `.bg(surface.panel)` with `shadow_lg()`, or a `BoxShadow` of your own |
 | `Spinner` | `kiln/crates/kiln-ui/src/spinner.rs` | A turning `Icon::LoaderCircle`, paced together with the others | Your own rotate animation or ticker |
 
 ## Chrome (kiln-shell)

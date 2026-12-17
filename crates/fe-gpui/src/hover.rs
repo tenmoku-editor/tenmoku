@@ -55,10 +55,10 @@ use fe_editor::{
 use fe_syntax::{HighlightSpan, Syntax, fence_language, language_by_name};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, BoxShadow, ClipboardItem, Context, Div, Font,
-    FontWeight, Global, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Point, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, StyledText,
-    Subscription, Task, TextRun, Window, anchored, canvas, deferred, div, font, hsla, point, px,
+    AnyElement, App, AvailableSpace, Bounds, ClipboardItem, Context, Div, Font, FontWeight, Global,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled, StyledText, Subscription, Task, TextRun,
+    Window, anchored, canvas, deferred, div, font, px,
 };
 use kiln_l10n::tr;
 
@@ -1434,7 +1434,7 @@ impl EditorView {
             .border_1()
             .border_color(theme.popover_border)
             .rounded(CARD_RADIUS)
-            .shadow(vec![float_shadow(theme)])
+            .shadow(vec![fe_ui::float_shadow(theme.popover_background)])
             .text_color(theme.foreground)
             .text_size(theme.font_size)
             .child(content)
@@ -1515,14 +1515,6 @@ const POPOVER_WIDTH: Pixels = px(560.);
 /// The card's corner radius: the design's for menus and cards.
 pub(crate) const CARD_RADIUS: Pixels = px(6.);
 
-/// The design's float shadow: 0 12 32, at 55% black on a dark surface and
-/// 14% on a light one (kiln-ui's `SHADOW_FLOAT`, which fe-gpui doesn't
-/// depend on).
-const SHADOW_Y: Pixels = px(12.);
-const SHADOW_BLUR: Pixels = px(32.);
-const SHADOW_DARK: f32 = 0.55;
-const SHADOW_LIGHT: f32 = 0.14;
-
 /// The footer's line height, as a multiple of its text size: the design's
 /// UI small, 11 / 14.
 const FOOTER_LINE_HEIGHT: f32 = 14. / 11.;
@@ -1559,21 +1551,6 @@ pub(crate) fn faded<E: Styled>(element: E, opacity: f32) -> E {
     match opacity < 1. {
         true => element.opacity(opacity),
         false => element,
-    }
-}
-
-/// The float shadow under a card on `theme`'s popover surface.
-pub(crate) fn float_shadow(theme: &EditorTheme) -> BoxShadow {
-    let alpha = match theme.popover_background.l > 0.5 {
-        true => SHADOW_LIGHT,
-        false => SHADOW_DARK,
-    };
-    BoxShadow {
-        color: hsla(0., 0., 0., alpha),
-        offset: point(px(0.), SHADOW_Y),
-        blur_radius: SHADOW_BLUR,
-        spread_radius: px(0.),
-        inset: false,
     }
 }
 
