@@ -198,7 +198,7 @@ pub(crate) struct Diffed {
 impl Diffed {
     /// The diff of `left` and `right`, the texts of the file at `path`
     /// before and after.
-    fn new(left: String, right: String, path: &Path) -> Self {
+    pub(crate) fn new(left: String, right: String, path: &Path) -> Self {
         let rows = [left.as_str(), right.as_str()].map(|text| SideText::new(text.to_owned()));
         // Diff the physical rows alone: TextDiff's synthetic row after a last
         // line break (or in an empty text) could match a real blank row and

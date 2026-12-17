@@ -15,6 +15,12 @@
 //!   painter), its change number, how long ago it was made, the bytes it
 //!   inserted and removed, a mark if it was saved, and a mark on the
 //!   current state. The rows are a kiln-ui [`List`].
+//! - **Previewing.** Under the list, the selected state's text diffed
+//!   against the current text, which is the old side: `−` rows go to reach
+//!   the state, `+` rows come. The rows are the commit diff's ([`Diffed`]),
+//!   made on the background executor; at most [`PREVIEW_ROWS`], then how
+//!   many more there are. The current state says so instead, and a state
+//!   [`fe_buffer::Buffer::text_at`] can't reach shows its error.
 //! - **Acting.** Confirming a row (Enter, a click, or `o` with vim on) goes
 //!   to its state as nvim's `:undo N` does ([`EditorModel::undo_to`]), so
 //!   undo then follows its branch; a walk that would clobber a later edit
@@ -31,17 +37,22 @@
 //!   nothing. With no text editor
 //!   active, an empty state says to open one.
 
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use fe_buffer::{BufferEvent, BufferId, Origin, Subscription, UndoTree};
-use fe_editor::EditorModel;
+use fe_editor::{EditorModel, text_diff::MAX_DIFF_BYTES};
 use fe_git::graph::{GraphLayout, GraphRow};
-use fe_gpui::{EditorView, pane_item::file_name};
-use fe_ui::{EmptyState, Icon, List, ListRow, OwnedRows, RowState, RowsOwner};
+use fe_gpui::{EditorTheme, EditorView, pane_item::file_name};
+use fe_ui::{
+    CODE_SMALL, EmptyState, FamilySlot, FontFamilies, Icon, List, ListRow, OwnedRows, RowState,
+    RowsOwner,
+};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    Styled as _, WeakEntity, Window, div, px, svg,
+    Styled as _, Task, WeakEntity, Window, div, px, svg, uniform_list,
 };
 use kiln_l10n::{tr, verbatim};
 
@@ -49,7 +60,11 @@ use crate::{
     DockPanel, Workbench,
     dock::{DockOp, SidebarPanel},
     workbench::{
-        git_commands::git_log::{GraphColors, RowsProbe, cell_lanes, graph_cell},
+        git_commands::git_log::{
+            GraphColors, RowsProbe, cell_lanes,
+            commit_diff::{Diffed, Line, NotShown, loading},
+            graph_cell,
+        },
         toast::{self, Toast},
     },
     workbench_commands::local_history_view::{restore_edits, stamp, when},
@@ -183,6 +198,66 @@ impl Row {
     }
 }
 
+/// The most diff rows the preview lists, before saying how many more there
+/// are.
+pub(crate) const PREVIEW_ROWS: usize = 1000;
+
+/// The most characters of a row the preview draws: the panel is far
+/// narrower.
+const PREVIEW_CHARS: usize = 500;
+
+/// What a preview is of: the buffer as of its history revision, and the
+/// selected state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviewOf {
+    buffer: BufferId,
+    revision: u64,
+    seq: u64,
+}
+
+/// What's under the list.
+#[derive(Clone, Default)]
+enum Preview {
+    /// No row is selected: nothing.
+    #[default]
+    None,
+    /// The current state is.
+    Current,
+    Loading,
+    Diff(Arc<Diffed>),
+    /// Why there's no diff.
+    Message(SharedString),
+}
+
+/// How many rows the preview of `diffed` lists, the one saying how many
+/// more there are included.
+fn preview_len(diffed: &Diffed) -> usize {
+    let len = diffed.lines.len();
+    len.min(PREVIEW_ROWS) + usize::from(len > PREVIEW_ROWS)
+}
+
+/// Row `ix` of the preview of `diffed`: its line, none for the row saying
+/// how many more there are, and its text.
+fn preview_row(diffed: &Diffed, ix: usize) -> (Option<&Line>, String) {
+    match diffed.lines.get(ix).filter(|_| ix < PREVIEW_ROWS) {
+        Some(line) => (Some(line), diffed.line_text(line)),
+        None => {
+            let more = diffed.lines.len().saturating_sub(PREVIEW_ROWS);
+            let more = tr!("workbench-lens-notebook-more", count = more);
+            (None, more.to_string())
+        }
+    }
+}
+
+/// The mark before a preview row, so colour is never the only cue.
+fn glyph(line: Option<&Line>) -> Option<SharedString> {
+    match line? {
+        Line::Removed(_) => Some(verbatim!("\u{2212}").into()),
+        Line::Added(_) => Some(verbatim!("+").into()),
+        Line::Same { .. } | Line::Hidden { .. } => None,
+    }
+}
+
 /// Ends `editor`'s pending vim command, visual mode and insert session, as
 /// an edit of its host's does, dropping any unused autoindent now rather than
 /// under a walk or a restore. It scrolls the caret into view on the next
@@ -242,6 +317,11 @@ pub(crate) struct UndoTreePanel {
     list: Entity<List<OwnedRows<Self>>>,
     /// The list's.
     focus: FocusHandle,
+    /// What the preview is of; none with no row selected.
+    previewed: Option<PreviewOf>,
+    preview: Preview,
+    /// The diff being made for it: replacing it drops the one before.
+    diffing: Option<Task<()>>,
 }
 
 impl UndoTreePanel {
@@ -249,6 +329,9 @@ impl UndoTreePanel {
         let rows = OwnedRows::new(cx.weak_entity()).confirm_on_click(true);
         let list = cx.new(|cx| List::new(rows, cx));
         let focus = list.focus_handle(cx);
+        // A moved selection ([`Self::follow`] sees to new rows under it).
+        cx.observe(&list, |panel, _, cx| panel.update_preview(cx))
+            .detach();
         Self {
             workbench,
             followed: None,
@@ -260,6 +343,9 @@ impl UndoTreePanel {
             read: 0,
             list,
             focus,
+            previewed: None,
+            preview: Preview::None,
+            diffing: None,
         }
     }
 
@@ -300,6 +386,146 @@ impl UndoTreePanel {
             return;
         };
         self.list.update(cx, |list, cx| list.select(ix, cx));
+    }
+
+    /// Previews the selected state, unless the preview is of it already, or
+    /// the panel is hidden.
+    fn update_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(followed) = self.followed.filter(|followed| followed.visible) else {
+            return;
+        };
+        let selected = self.list.read(cx).selected();
+        let row = selected.and_then(|ix| self.rows.get(ix));
+        let of = followed.at.zip(row).map(|(at, row)| PreviewOf {
+            buffer: at.buffer,
+            revision: at.revision,
+            seq: row.seq,
+        });
+        if of == self.previewed {
+            return;
+        }
+        let current = row.is_some_and(|row| row.current);
+        self.previewed = of;
+        self.diffing = None;
+        self.preview = match of {
+            None => Preview::None,
+            Some(_) if current => Preview::Current,
+            Some(of) => self.diff(of, cx),
+        };
+        cx.notify();
+    }
+
+    /// Starts diffing `of`'s state against the current text, off the main
+    /// thread: what to show until it lands.
+    fn diff(&mut self, of: PreviewOf, cx: &mut Context<Self>) -> Preview {
+        let editor = (self.workbench.upgrade())
+            .and_then(|workbench| workbench.read(cx).undo_tree_editor(of.buffer, cx));
+        let Some(editor) = editor else {
+            return Preview::None;
+        };
+        let (current, state) = {
+            let buffer = editor.read(cx).model().buffer();
+            let state = buffer.text_at(&Origin::User, of.seq);
+            (buffer.text().clone(), state)
+        };
+        let state = match state {
+            Ok(Some(state)) => state,
+            Ok(None) => return Preview::None,
+            Err(error) => return Preview::Message(error.to_string().into()),
+        };
+        let diffed = cx.background_spawn(async move {
+            let (current, state) = (current.to_string(), state.to_string());
+            if current.len().max(state.len()) > MAX_DIFF_BYTES {
+                return Err(NotShown::TooLarge);
+            }
+            // No path: the preview names no symbols, so nothing is parsed.
+            Ok(Diffed::new(current, state, Path::new("")))
+        });
+        self.diffing = Some(cx.spawn(async move |panel, cx| {
+            let diffed = diffed.await;
+            panel
+                .update(cx, |panel, cx| {
+                    // An edit not yet followed: the next follow diffs again.
+                    let revision = editor.read(cx).model().buffer().history_revision();
+                    if panel.previewed != Some(of) || revision != of.revision {
+                        return;
+                    }
+                    panel.preview = match diffed {
+                        Ok(diffed) => Preview::Diff(Arc::new(diffed)),
+                        Err(why) => Preview::Message(why.text()),
+                    };
+                    cx.notify();
+                })
+                .ok();
+        }));
+        Preview::Loading
+    }
+
+    /// What's under the list: the preview, if a row is selected.
+    fn render_preview(&self, cx: &App) -> Option<AnyElement> {
+        let ui = fe_ui::ui_theme(cx);
+        let message = |text: SharedString| {
+            (div().p_2().text_color(ui.muted_text).child(text)).into_any_element()
+        };
+        let body = match &self.preview {
+            Preview::None => return None,
+            Preview::Current => message(tr!("workbench-undo-tree-current-state")),
+            Preview::Loading => message(loading()),
+            Preview::Message(text) => message(text.clone()),
+            Preview::Diff(diffed) => self.render_diff(diffed.clone(), cx),
+        };
+        let preview = div()
+            .debug_selector(|| "undo-tree-preview".into())
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(ui.border)
+            .child(body);
+        Some(preview.into_any_element())
+    }
+
+    fn render_diff(&self, diffed: Arc<Diffed>, cx: &App) -> AnyElement {
+        // The colours the diff views are drawn in: the editors'.
+        let theme = match self.workbench.upgrade() {
+            Some(workbench) => workbench.read(cx).pane().read(cx).theme().clone(),
+            None => EditorTheme::default_dark(cx),
+        };
+        let (removed, added) = (theme.diff_removed_row, theme.diff_added_row);
+        let (deleted, inserted) = (theme.change_deleted, theme.change_added);
+        let muted = fe_ui::ui_theme(cx).muted_text;
+        let code = (cx.try_global::<FontFamilies>().cloned().unwrap_or_default())
+            .family(FamilySlot::Code, cx);
+        let count = preview_len(&diffed);
+        uniform_list("undo-tree-preview-rows", count, move |range, _, _| {
+            range
+                .map(|ix| {
+                    let (line, text) = preview_row(&diffed, ix);
+                    let text: String = text.chars().take(PREVIEW_CHARS).collect();
+                    let row = div()
+                        .h(CODE_SMALL.line_height)
+                        .w_full()
+                        .flex()
+                        .overflow_hidden()
+                        .whitespace_nowrap();
+                    let (row, color) = match line {
+                        Some(Line::Removed(_)) => (row.bg(removed), deleted),
+                        Some(Line::Added(_)) => (row.bg(added), inserted),
+                        Some(Line::Same { .. }) => (row, muted),
+                        Some(Line::Hidden { .. }) | None => (row.text_color(muted), muted),
+                    };
+                    let mark = div().flex_none().w(px(16.)).text_center();
+                    row.child(mark.text_color(color).children(glyph(line)))
+                        .child(text.replace('\t', "    "))
+                })
+                .collect()
+        })
+        .flex_1()
+        .font_family(code)
+        .text_size(CODE_SMALL.size)
+        .line_height(CODE_SMALL.line_height)
+        .into_any_element()
     }
 
     /// Does `act` to the state of row `ix`, once the list is free to be
@@ -380,6 +606,12 @@ impl UndoTreePanel {
             list.rows_changed(cx);
         });
         cx.notify();
+        // This runs as the workbench draws: the list's notify doesn't reach
+        // the observer then, and the workbench can't be read until after.
+        let panel = cx.weak_entity();
+        cx.defer(move |cx| {
+            panel.update(cx, |panel, cx| panel.update_preview(cx)).ok();
+        });
     }
 
     fn empty_state(&self) -> EmptyState {
@@ -469,11 +701,14 @@ impl Focusable for UndoTreePanel {
 impl Render for UndoTreePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = fe_ui::ui_theme(cx);
-        let body = match self.editor {
-            true => (div().flex_1().min_h_0())
-                .child(self.list.clone())
-                .into_any_element(),
-            false => self.empty_state().into_any_element(),
+        let (body, preview) = match self.editor {
+            true => (
+                (div().flex_1().min_h_0())
+                    .child(self.list.clone())
+                    .into_any_element(),
+                self.render_preview(cx),
+            ),
+            false => (self.empty_state().into_any_element(), None),
         };
         div()
             .debug_selector(|| "sidebar-panel".into())
@@ -489,6 +724,7 @@ impl Render for UndoTreePanel {
             .text_color(ui.text)
             .text_size(px(12.))
             .child(body)
+            .children(preview)
     }
 }
 
@@ -724,6 +960,24 @@ impl UndoTreePanel {
     pub(crate) fn is_empty_state(&self) -> bool {
         !self.editor
     }
+
+    /// The preview's rows as it draws them, `−`, `+` or a space before each
+    /// diff row's text; its one message else; nothing with none.
+    pub(crate) fn preview(&self) -> Vec<String> {
+        match &self.preview {
+            Preview::None => Vec::new(),
+            Preview::Current => vec![tr!("workbench-undo-tree-current-state").into()],
+            Preview::Loading => vec![loading().into()],
+            Preview::Message(text) => vec![text.to_string()],
+            Preview::Diff(diffed) => (0..preview_len(diffed))
+                .map(|ix| {
+                    let (line, text) = preview_row(diffed, ix);
+                    let mark = glyph(line).unwrap_or_else(|| " ".into());
+                    format!("{mark}{text}")
+                })
+                .collect(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -733,3 +987,7 @@ mod undo_tree_panel_tests;
 #[cfg(test)]
 #[path = "undo_tree_actions_tests.rs"]
 mod undo_tree_actions_tests;
+
+#[cfg(test)]
+#[path = "undo_tree_preview_tests.rs"]
+mod undo_tree_preview_tests;

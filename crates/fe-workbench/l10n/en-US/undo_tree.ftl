@@ -7,6 +7,9 @@ workbench-undo-tree-title = Undo Tree
 workbench-undo-tree-list = Undo history
 # Shown when the active tab isn't a text editor.
 workbench-undo-tree-empty = Open a text file to see its undo tree
+# Under the list, in place of a diff, when the selected row is the current
+# state's.
+workbench-undo-tree-current-state = Current state
 # The root's row: the text before the first change kept.
 workbench-undo-tree-original = Original
 # A change's row: $seq is its change number, counting from 1.
