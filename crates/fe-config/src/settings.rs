@@ -1458,6 +1458,10 @@ pub struct EditorSettings {
     pub rainbow_variables: bool,
     /// CSV and TSV files open as a table. Off, they open as text.
     pub open_csv_as_table: bool,
+    /// How diff views compare a file's versions when they open: `lines` by row
+    /// and word, `syntax` by the language's syntax tree, highlighting only
+    /// tokens that changed. Each view's header switches its own.
+    pub diff_mode: DiffMode,
     /// The minimap: the whole file drawn small beside the text, VS Code's
     /// `editor.minimap.*`.
     pub minimap: MinimapSettings,
@@ -1605,6 +1609,17 @@ pub enum LineNumbersSetting {
     Relative,
     /// Relative, with the caret's row showing its number.
     Hybrid,
+}
+
+/// `editor.diff_mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffMode {
+    /// By row and word.
+    #[default]
+    Lines,
+    /// By the language's syntax tree.
+    Syntax,
 }
 
 /// `editor.render_whitespace`.
@@ -1876,6 +1891,7 @@ impl Default for EditorSettings {
             shade_embedded: false,
             rainbow_variables: false,
             open_csv_as_table: true,
+            diff_mode: DiffMode::default(),
             minimap: MinimapSettings::default(),
             sticky_scroll: StickyScrollSettings::default(),
             completion: CompletionSettings::default(),

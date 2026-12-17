@@ -129,6 +129,10 @@ settings-template-editor-rainbow_variables = Colour each local variable and para
 
 settings-template-editor-open_csv_as_table = CSV and TSV files open as a table. Off, they open as text.
 
+settings-template-editor-diff_mode =
+    How diff views compare versions when they open: "lines" (by row and word) or
+    "syntax" (only changed tokens). Each view's header switches its own.
+
 settings-template-editor-render_whitespace =
     Which spaces and tabs show a mark, in the theme's whitespace colour: "none",
     "boundary" (all but a single space between words), "selection" (only those

@@ -449,6 +449,16 @@ Where colour squares come from: `"auto"` finds colours itself (CSS colours, and 
   - `"always"`: Tenmoku's own squares only; the server isn't asked for colours.
   - `"never"`: The language server's squares only.
 
+### `editor.diff_mode`
+
+How diff views compare a file's versions when they open: `lines` by row and word, `syntax` by the language's syntax tree, highlighting only tokens that changed. Each view's header switches its own.
+
+- Type: string
+- Default: `"lines"`
+- Values:
+  - `"lines"`: By row and word.
+  - `"syntax"`: By the language's syntax tree.
+
 ### `editor.font_family`
 
 The font family. Unset, Spline Sans Mono, which Tenmoku bundles, or else the first installed of JetBrains Mono, SF Mono, Menlo, DejaVu Sans Mono, Ubuntu Mono, Liberation Mono and Noto Sans Mono.

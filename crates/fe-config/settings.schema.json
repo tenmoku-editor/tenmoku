@@ -615,6 +615,21 @@
         }
       ]
     },
+    "DiffMode": {
+      "description": "`editor.diff_mode`.",
+      "oneOf": [
+        {
+          "const": "lines",
+          "description": "By row and word.",
+          "type": "string"
+        },
+        {
+          "const": "syntax",
+          "description": "By the language's syntax tree.",
+          "type": "string"
+        }
+      ]
+    },
     "EditorSettings": {
       "description": "Settings for the text editor.",
       "properties": {
@@ -701,6 +716,11 @@
           "$ref": "#/$defs/DefaultColorDecorators",
           "default": "auto",
           "description": "Where colour squares come from: `\"auto\"` finds colours itself (CSS\ncolours, and `#rrggbb` in other languages' strings) unless the\nlanguage server finds some, `\"always\"` finds them itself and never\nasks the server, `\"never\"` shows only the server's."
+        },
+        "diff_mode": {
+          "$ref": "#/$defs/DiffMode",
+          "default": "lines",
+          "description": "How diff views compare a file's versions when they open: `lines` by row\nand word, `syntax` by the language's syntax tree, highlighting only\ntokens that changed. Each view's header switches its own."
         },
         "font_family": {
           "description": "The font family. Unset, Spline Sans Mono, which Tenmoku bundles, or\nelse the first installed of JetBrains Mono, SF Mono, Menlo, DejaVu Sans\nMono, Ubuntu Mono, Liberation Mono and Noto Sans Mono.",
@@ -2608,6 +2628,7 @@
         "cursor_line": true,
         "cursor_surrounding_lines": 3,
         "default_color_decorators": "auto",
+        "diff_mode": "lines",
         "font_ligatures": false,
         "font_size": 13.0,
         "format_on_paste": false,

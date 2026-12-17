@@ -43,6 +43,7 @@ use std::{
 
 use fe_buffer::{Bias, BufferSnapshot, Text, Version};
 use fe_command::{Actor, CommandTarget, ContextPredicate, Dispatched, Effect, Registry, Value};
+use fe_config::DiffMode;
 use fe_editor::{
     EditorModel,
     decorations::{Decoration, DecorationKind, DecorationProvider, Tint, overlaps},
@@ -487,6 +488,7 @@ impl DiffView {
             scroll_sets: [0; 2],
         };
         this.sync_buffers(cx);
+        this.set_syntax(settings.diff_mode == DiffMode::Syntax, cx);
         this
     }
 
@@ -1529,6 +1531,10 @@ mod diff_view_toolbar_tests;
 #[cfg(test)]
 #[path = "diff_view_syntax_tests.rs"]
 mod diff_view_syntax_tests;
+
+#[cfg(test)]
+#[path = "diff_view_syntax_setting_tests.rs"]
+mod diff_view_syntax_setting_tests;
 
 #[cfg(test)]
 #[path = "diff_fold_tests.rs"]

@@ -52,14 +52,14 @@ pub use paths::{
 };
 pub use recent::{RecentList, recent_path};
 pub use settings::{
-    ChatEffort, ChatSettings, EditorSettings, ExtensionsSettings, FilesSettings, FormatterPrefer,
-    FormatterSettings, LocaleChoice, LocaleSetting, NotificationLevel, PROJECT_CHAT,
-    PROJECT_EXTENSIONS, PROJECT_FORMATTERS, PROJECT_TERMINAL_SHELL, PROJECT_VIM_USER_ONLY,
-    PluginSettingsSchema, Settings, SettingsEvent, SettingsStore, StickyScrollModel,
-    StickyScrollSettings, TerminalClipboardWrite, TerminalProfileSettings, TerminalSettings,
-    ThemeModeSetting, ThemeSettings, TreeSettings, VimJumpStyle, VimPreset, VimRemap, VimRemapMode,
-    VimRemapModes, VimSettings, VimWhichKeyGroup, plugin_settings_problems, set_plugin_schemas,
-    settings_schema,
+    ChatEffort, ChatSettings, DiffMode, EditorSettings, ExtensionsSettings, FilesSettings,
+    FormatterPrefer, FormatterSettings, LocaleChoice, LocaleSetting, NotificationLevel,
+    PROJECT_CHAT, PROJECT_EXTENSIONS, PROJECT_FORMATTERS, PROJECT_TERMINAL_SHELL,
+    PROJECT_VIM_USER_ONLY, PluginSettingsSchema, Settings, SettingsEvent, SettingsStore,
+    StickyScrollModel, StickyScrollSettings, TerminalClipboardWrite, TerminalProfileSettings,
+    TerminalSettings, ThemeModeSetting, ThemeSettings, TreeSettings, VimJumpStyle, VimPreset,
+    VimRemap, VimRemapMode, VimRemapModes, VimSettings, VimWhichKeyGroup, plugin_settings_problems,
+    set_plugin_schemas, settings_schema,
 };
 pub use settings_edit::{SettingEditError, SettingScope, reset_setting, set_setting};
 pub use settings_model::{

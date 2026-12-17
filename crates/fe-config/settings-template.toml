@@ -134,6 +134,10 @@
 # CSV and TSV files open as a table. Off, they open as text.
 # open_csv_as_table = true
 
+# How diff views compare versions when they open: "lines" (by row and word) or
+# "syntax" (only changed tokens). Each view's header switches its own.
+# diff_mode = "lines"
+
 # Which spaces and tabs show a mark, in the theme's whitespace colour: "none",
 # "boundary" (all but a single space between words), "selection" (only those
 # selected), "trailing" (only those after a row's last other character) or

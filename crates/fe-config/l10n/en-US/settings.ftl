@@ -284,6 +284,13 @@ settings-editor-default_color_decorators =
     .always = Tenmoku's own squares only; the server isn't asked for colours.
     .never = The language server's squares only.
 
+settings-editor-diff_mode =
+    How diff views compare a file's versions when they open: `lines` by row
+    and word, `syntax` by the language's syntax tree, highlighting only
+    tokens that changed. Each view's header switches its own.
+    .lines = By row and word.
+    .syntax = By the language's syntax tree.
+
 settings-editor-font_family =
     The font family. Unset, Spline Sans Mono, which Tenmoku bundles, or
     else the first installed of JetBrains Mono, SF Mono, Menlo, DejaVu Sans
