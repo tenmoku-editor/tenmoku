@@ -308,6 +308,7 @@ mod reassigned_underline;
 mod reassigned_underline_setting;
 mod references_landing;
 mod references_panel;
+mod remote_connect;
 mod remote_connect_cancel;
 mod remote_connect_hosts;
 #[cfg(unix)]

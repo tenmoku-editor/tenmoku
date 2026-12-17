@@ -1,0 +1,63 @@
+# fe-workbench's Open Remote sheet (remote_connect.rs, T2538):
+# `workbench-remote-connect-…`. docs/designs/remote-development.md § 2 and
+# design-system.md "The Open Remote sheet" word it.
+
+## The sheet
+
+# The sheet's heading on the Host step, and its name to a screen reader.
+workbench-remote-connect-title = Open Remote
+# The heading while connecting. $host is the host as typed.
+workbench-remote-connect-title-connecting = Connecting to { $host }
+# The buttons. Connect is the Host step's default; Back returns a step.
+workbench-remote-connect-connect = Connect
+workbench-remote-connect-cancel = Cancel
+workbench-remote-connect-back = Back
+workbench-remote-connect-show-log = Show Log
+
+## The Host step
+
+# The field's label, and its placeholder: the forms an ssh host takes.
+workbench-remote-connect-host = Host
+workbench-remote-connect-host-placeholder = ssh alias, user@host or user@host:port
+# Under the field after Connect, while its value isn't an ssh host (a space,
+# or a scheme other than ssh://), until it changes.
+workbench-remote-connect-not-host = Not an ssh host
+# The completion list's name to a screen reader.
+workbench-remote-connect-hosts = Hosts
+# Where a suggestion came from, at the right of its row: Open Recent, the
+# user's ~/.ssh/config, or a host typed here before.
+workbench-remote-connect-source-recent = recent
+workbench-remote-connect-source-ssh-config = ssh config
+workbench-remote-connect-source-typed = typed
+
+## The Connecting step's status line. $host is the host as typed.
+
+# ssh is starting.
+workbench-remote-connect-connecting = Connecting to { $host }…
+# An ssh sign-in prompt is up.
+workbench-remote-connect-signing-in = Waiting for you to sign in to { $host }
+# The bootstrap's probe: the host's OS, architecture and installed server.
+workbench-remote-connect-checking = Checking { $host }…
+# The server's release downloading into this machine's cache. $version is
+# the release's, $asset the build's platform (linux-x86_64), $percent how
+# much has come; the first is shown while the size isn't known.
+workbench-remote-connect-downloading = Downloading tenmoku-server { $version } for { $asset }…
+workbench-remote-connect-downloading-percent = Downloading tenmoku-server { $version } for { $asset }… { $percent }%
+# The download's signature and checksum being checked.
+workbench-remote-connect-verifying = Verifying…
+# The server going up to the host. $percent is how much has gone.
+workbench-remote-connect-installing = Installing on { $host }…
+workbench-remote-connect-installing-percent = Installing on { $host }… { $percent }%
+# The host's server refused the handshake once, so it's installed again.
+# $theirs is its build, or why it refused.
+workbench-remote-connect-reinstalling = tenmoku-server on { $host } is a different build ({ $theirs }). Reinstalling…
+# The server is starting, until its handshake.
+workbench-remote-connect-starting = Starting tenmoku-server…
+# Connected: the sheet waits for the Folder step.
+workbench-remote-connect-connected = Connected to { $host }
+
+## The footnote, on a first connect to a host
+
+workbench-remote-connect-footnote = Tenmoku installs its server in ~/.cache/tenmoku-server on { $host }. It runs only while you're connected.
+# The link after the footnote, to the documentation.
+workbench-remote-connect-learn-more = Learn more

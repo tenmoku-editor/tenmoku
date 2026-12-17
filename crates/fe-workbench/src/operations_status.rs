@@ -46,6 +46,35 @@ const BAR_HEIGHT: f32 = 4.;
 const LIST_WIDTH: f32 = 360.;
 const LIST_MAX_HEIGHT: f32 = 280.;
 
+/// The operation in progress's bar (design system, "Operation in
+/// progress"): 72 × 4 px, `fraction` filled, the track in the border
+/// colour and the fill in the accent. `selectors` are the bar's and the
+/// fill's debug selectors, for tests. The status bar's item and the Open
+/// Remote sheet's Connecting step ([`crate::remote_connect`]) draw it.
+pub(crate) fn progress_bar(
+    fraction: f32,
+    selectors: [&'static str; 2],
+    cx: &gpui::App,
+) -> gpui::Div {
+    let colors = cx.theme().colors;
+    let [bar, fill] = selectors;
+    div()
+        .debug_selector(move || bar.to_owned())
+        .flex_none()
+        .w(px(BAR_WIDTH))
+        .h(px(BAR_HEIGHT))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(colors.border.default)
+        .child(
+            div()
+                .debug_selector(move || fill.to_owned())
+                .h_full()
+                .w(gpui::relative(fraction.clamp(0., 1.)))
+                .bg(colors.accent.base),
+        )
+}
+
 /// The list's key context.
 const KEY_CONTEXT: &str = "operations_status";
 
@@ -271,22 +300,14 @@ impl OperationsStatus {
 
     /// The bar, `fraction` filled.
     fn bar(&self, fraction: f32, cx: &gpui::App) -> impl IntoElement {
-        let colors = cx.theme().colors;
-        div()
-            .debug_selector(|| verbatim!("status-operation-bar").to_owned())
-            .flex_none()
-            .w(px(BAR_WIDTH))
-            .h(px(BAR_HEIGHT))
-            .rounded_full()
-            .overflow_hidden()
-            .bg(colors.border.default)
-            .child(
-                div()
-                    .debug_selector(|| verbatim!("status-operation-fill").to_owned())
-                    .h_full()
-                    .w(gpui::relative(fraction.clamp(0., 1.)))
-                    .bg(colors.accent.base),
-            )
+        progress_bar(
+            fraction,
+            [
+                verbatim!("status-operation-bar"),
+                verbatim!("status-operation-fill"),
+            ],
+            cx,
+        )
     }
 
     fn list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {

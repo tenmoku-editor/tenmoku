@@ -168,6 +168,8 @@ mod rainbow_variables;
 mod reassigned_underline;
 mod references_panel;
 #[cfg(any(unix, test))]
+mod remote_connect;
+#[cfg(any(unix, test))]
 mod remote_connect_hosts;
 mod remote_pill;
 mod remote_ports;
@@ -289,9 +291,9 @@ pub use quick_open::QuickOpen;
 pub use references_panel::ReferencesPanel;
 pub use remote_pill::{Pill, PillAction, PillState};
 pub use remote_window::{
-    Dial, Dialer, attach_remote, open_remote, pill_state_of, remote_hosts, remote_wait_refusal,
-    root_path, set_dialer, set_remote_window_opener, show_remote_ports, show_remote_state,
-    ssh_dialer,
+    ConnectStep, Dial, Dialer, attach_remote, open_remote, pill_state_of, remote_hosts,
+    remote_wait_refusal, root_path, set_dialer, set_remote_window_opener, show_remote_ports,
+    show_remote_state, ssh_dialer,
 };
 pub use search_panel::SearchPanel;
 pub use setup_launch::{SetupLaunch, begin_setup, offer_setup, offer_whats_new};

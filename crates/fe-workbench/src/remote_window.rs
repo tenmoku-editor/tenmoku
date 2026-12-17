@@ -47,6 +47,11 @@
 //!   folder above it on that host, else in a new window on its folder,
 //!   and the window opened for it closes; with the host connected
 //!   already, that's asked before any window opens.
+//! - **The Open Remote sheet** (`remote_connect.rs`) connects a
+//!   host's link before any window is on it ([`connect_for_sheet`]), ssh's
+//!   prompts in the sheet's window, and following the connect's finer
+//!   steps ([`ConnectStep`]); a link the sheet leaves that no window uses
+//!   goes ([`leave_from_sheet`]).
 //! - **A remote terminal's `tenmoku file.rs`** (phase 7, [`opens`]) is a
 //!   request from the host over the connection, which the link takes: the
 //!   files open in the window the terminal is in, which each window's ptys
@@ -102,6 +107,10 @@ pub struct Dial {
     pub reconnect_grace: u32,
     /// Told each step, from the connect's threads.
     pub on_state: Arc<dyn Fn(PillState) + Send + Sync>,
+    /// Told each finer step, as the Open Remote sheet's status line says
+    /// it ([`ConnectStep`]), from the connect's threads: a dialer tells it
+    /// as well as `on_state`, which the pill shows.
+    pub on_step: Arc<dyn Fn(ConnectStep) + Send + Sync>,
     /// Cancelled by the pill's Cancel, or as the link goes: the connect
     /// then stops what it's doing (ssh, a sign-in prompt, the server's
     /// download or upload) and fails soon after.
@@ -112,6 +121,44 @@ pub struct Dial {
     /// The connect's log, read live by Show Log while it runs: a dialer
     /// writes it, or hands it to the connector.
     pub log: fe_remote_client::Log,
+}
+
+/// A connect's step as the Open Remote sheet tells it (design § 2.2),
+/// finer than the pill's [`PillState`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectStep {
+    /// The connect's own state: ssh starting, a sign-in prompt, the probe,
+    /// the upload, a refused handshake's reinstall, the server starting.
+    State(State),
+    /// The server's release being fetched for `asset`: `version` is the
+    /// release's.
+    Fetching {
+        version: String,
+        asset: fe_remote_client::Asset,
+        fetching: fe_remote_client::Fetching,
+    },
+}
+
+impl ConnectStep {
+    /// Whether the step installs the server, as only a first connect to a
+    /// host for this version does (design § 3): the probe finding none,
+    /// the download, or the upload.
+    pub fn installs(&self) -> bool {
+        match self {
+            ConnectStep::State(State::Probing(probe)) => !probe.present,
+            ConnectStep::State(State::Uploading { .. }) | ConnectStep::Fetching { .. } => true,
+            ConnectStep::State(_) => false,
+        }
+    }
+}
+
+/// What a connect's threads tell the link, in the order they told it.
+enum Report {
+    Pill(PillState),
+    Step(ConnectStep),
+    /// The user cancelled a sign-in prompt (Esc, or focus leaving it), as
+    /// opposed to the connect withdrawing it.
+    SignInCancelled,
 }
 
 /// Connects to a host, blocking until connected or failed: ssh
@@ -142,16 +189,48 @@ struct DialOnAThread;
 #[cfg(all(test, unix))]
 impl Global for DialOnAThread {}
 
-/// Runs `dial` off the main thread.
+/// Has each connect's dialer run on a thread of its own, as a test's that
+/// holds at each step must: a test's background work runs on the test's
+/// thread, which a dialer waiting there would stall.
+#[cfg(test)]
+pub(crate) fn dial_on_threads(cx: &mut App) {
+    cx.set_global(DialOnThreads);
+}
+
+#[cfg(test)]
+struct DialOnThreads;
+
+#[cfg(test)]
+impl Global for DialOnThreads {}
+
+/// Runs `dialer` on `dial` off the UI thread.
 fn run_dial(dialer: Dialer, dial: Dial, cx: &App) -> Task<Result<Connection, Failed>> {
-    #[cfg(all(test, unix))]
-    if cx.has_global::<DialOnAThread>() {
-        let (ended, ending) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || ended.send(dialer(dial)).ok());
-        return (cx.background_executor())
-            .spawn(async move { ending.await.expect("the dial's thread ends it") });
+    #[cfg(test)]
+    if cx.has_global::<DialOnThreads>() || dial_on_a_thread_set(cx) {
+        let (sent, ended) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(dialer(dial));
+        });
+        return cx.background_spawn(async move { ended.await.expect("the dial's thread ended") });
     }
-    cx.background_executor().spawn(async move { dialer(dial) })
+    cx.background_spawn(async move { dialer(dial) })
+}
+
+#[cfg(all(test, unix))]
+fn dial_on_a_thread_set(cx: &App) -> bool {
+    cx.has_global::<DialOnAThread>()
+}
+
+#[cfg(all(test, not(unix)))]
+fn dial_on_a_thread_set(_: &App) -> bool {
+    false
+}
+
+/// The dialer remote windows connect through, for a test's dialer to
+/// wrap.
+#[cfg(test)]
+pub(crate) fn current_dialer(cx: &App) -> Dialer {
+    dialer(cx)
 }
 
 fn dialer(cx: &App) -> Dialer {
@@ -194,7 +273,7 @@ pub fn pill_state_of(state: &State) -> Option<PillState> {
 }
 
 /// `done` of `total` as a whole percentage, if `total` is known.
-fn percent(done: u64, total: Option<u64>) -> Option<u8> {
+pub(crate) fn percent(done: u64, total: Option<u64>) -> Option<u8> {
     let total = total.filter(|&total| total > 0)?;
     Some((done.min(total) * 100 / total) as u8)
 }
@@ -295,6 +374,18 @@ pub(crate) struct RemoteLink {
     windows: Vec<(AnyWindowHandle, WeakEntity<Workbench>)>,
     /// The window whose askpass the connect asks through.
     prompting: Option<AnyWindowHandle>,
+    /// The windows whose Open Remote sheets use it ([`connect_for_sheet`]),
+    /// none of them on the host: one's askpass may be the connect's, and
+    /// the link stays while any does.
+    sheets: Vec<(AnyWindowHandle, WeakEntity<Workbench>)>,
+    /// The user cancelled a sign-in prompt of the connect in progress.
+    sign_in_cancelled: bool,
+    /// The connect's latest finer step, for the sheet's status line; none
+    /// before the connect tells one.
+    connect_step: Option<ConnectStep>,
+    /// The connect is installing the server: a first connect to the host
+    /// for this version (design § 3).
+    installs: bool,
     /// What runs once it's connected: the checks of roots that may be
     /// files.
     on_connected: Vec<Then>,
@@ -344,6 +435,10 @@ impl RemoteLink {
             opening: Rc::default(),
             windows: Vec::new(),
             prompting: None,
+            sheets: Vec::new(),
+            sign_in_cancelled: false,
+            connect_step: None,
+            installs: false,
             on_connected: Vec::new(),
             session: None,
             reconnecting: None,
@@ -425,6 +520,29 @@ impl RemoteLink {
     #[cfg(all(test, unix))]
     pub(crate) fn prompting(&self) -> Option<AnyWindowHandle> {
         self.prompting
+    }
+
+    /// The connect's latest finer step ([`ConnectStep`]), if it has told
+    /// one.
+    pub(crate) fn connect_step(&self) -> Option<&ConnectStep> {
+        self.connect_step.as_ref()
+    }
+
+    /// Whether the connect, or the last, installs the server: a first
+    /// connect to the host for this version.
+    pub(crate) fn installs(&self) -> bool {
+        self.installs
+    }
+
+    /// Whether a connect is under way.
+    pub(crate) fn is_dialing(&self) -> bool {
+        self.dialing
+    }
+
+    /// Whether the user cancelled a sign-in prompt of the connect in
+    /// progress, or the last.
+    pub(crate) fn sign_in_cancelled(&self) -> bool {
+        self.sign_in_cancelled
     }
 
     /// The connection its windows call over, once there's been one.
@@ -513,11 +631,39 @@ impl RemoteLink {
         self.cancelled = None;
         cx.notify();
         cx.refresh_windows();
-        let (states, stepped) = async_channel::unbounded();
-        let on_state: Arc<dyn Fn(PillState) + Send + Sync> = Arc::new(move |state| {
-            states.try_send(state).ok();
+        self.connect_step = None;
+        self.installs = false;
+        self.sign_in_cancelled = false;
+        let (reports, stepped) = async_channel::unbounded();
+        let on_state: Arc<dyn Fn(PillState) + Send + Sync> = Arc::new({
+            let reports = reports.clone();
+            move |state| {
+                reports.try_send(Report::Pill(state)).ok();
+            }
         });
-        let sign_in = prompting.and_then(|window| self.sign_in(window, on_state.clone(), cx));
+        let on_step: Arc<dyn Fn(ConnectStep) + Send + Sync> = Arc::new({
+            let reports = reports.clone();
+            move |step| {
+                reports.try_send(Report::Step(step)).ok();
+            }
+        });
+        let sign_in = prompting
+            .and_then(|window| self.sign_in(window, on_state.clone(), cx))
+            .map(|sign_in| {
+                // A prompt the user cancelled, rather than one the connect
+                // withdrew, is told: the Open Remote sheet takes it as Esc.
+                let answer = sign_in.answer;
+                fe_remote_client::SignIn {
+                    answer: Arc::new(move |request, withdrawn| {
+                        let answered = answer(request, withdrawn);
+                        if answered.is_none() && !withdrawn.is_withdrawn() {
+                            reports.try_send(Report::SignInCancelled).ok();
+                        }
+                        answered
+                    }),
+                    ..sign_in
+                }
+            });
         let dev_server = (cx.try_global::<kiln::GlobalSettings<fe_config::Settings>>())
             .and_then(|settings| settings.settings().remote.dev_server.clone());
         let reconnect_grace = reconnect_grace(cx);
@@ -536,6 +682,7 @@ impl RemoteLink {
             dev_server,
             reconnect_grace,
             on_state,
+            on_step,
             cancel,
             resume,
         };
@@ -547,9 +694,9 @@ impl RemoteLink {
             let ended = loop {
                 futures::select_biased! {
                     ended = connecting => break ended,
-                    state = stepped.recv().fuse() => match state {
-                        Ok(state) => {
-                            let stepped = |link: &mut Self, cx: &mut Context<Self>| link.step(attempt, state, cx);
+                    report = stepped.recv().fuse() => match report {
+                        Ok(report) => {
+                            let stepped = |link: &mut Self, cx: &mut Context<Self>| link.report(attempt, report, cx);
                             if link.update(cx, stepped).is_err() {
                                 return;
                             }
@@ -560,8 +707,8 @@ impl RemoteLink {
                 }
             };
             // The steps it reported first.
-            while let Ok(state) = stepped.try_recv() {
-                (link.update(cx, |link, cx| link.step(attempt, state, cx))).ok();
+            while let Ok(report) = stepped.try_recv() {
+                (link.update(cx, |link, cx| link.report(attempt, report, cx))).ok();
             }
             (link.update(cx, |link, cx| link.ended(attempt, ended, cx))).ok();
         }));
@@ -575,7 +722,7 @@ impl RemoteLink {
         on_state: Arc<dyn Fn(PillState) + Send + Sync>,
         cx: &mut App,
     ) -> Option<fe_remote_client::SignIn> {
-        let workbench = (self.windows.iter())
+        let workbench = (self.windows.iter().chain(&self.sheets))
             .find(|(w, _)| *w == window)
             .map(|(_, workbench)| workbench.clone())?;
         let asker = crate::git_askpass::Asker::Ssh;
@@ -589,6 +736,27 @@ impl RemoteLink {
 
     fn is_connected(&self) -> bool {
         matches!(self.state, PillState::Connected { .. })
+    }
+
+    /// What connect `attempt` told, if it's still the one running.
+    fn report(&mut self, attempt: u64, report: Report, cx: &mut Context<Self>) {
+        match report {
+            Report::Pill(state) => self.step(attempt, state, cx),
+            Report::Step(step) => {
+                if attempt != self.attempt || !self.dialing {
+                    return;
+                }
+                self.installs |= step.installs();
+                self.connect_step = Some(step);
+                cx.notify();
+            }
+            Report::SignInCancelled => {
+                if attempt == self.attempt && self.dialing {
+                    self.sign_in_cancelled = true;
+                    cx.notify();
+                }
+            }
+        }
     }
 
     /// A step of connect `attempt`, if it's still the one running.
@@ -1032,10 +1200,12 @@ impl RemoteLink {
         #[cfg(not(unix))]
         let streams = Vec::new();
         let resume = (self.session).map(|session| fe_remote_proto::Resume { session, streams });
-        // Sign In brings forward the window the prompt is in.
+        // Sign In brings forward the window the prompt is in: one of the
+        // link's windows, or of the Open Remote sheets using it.
+        let users = || self.windows.iter().chain(&self.sheets);
         self.prompting = (self.prompting)
-            .filter(|window| self.windows.iter().any(|(w, _)| w == window))
-            .or_else(|| self.windows.first().map(|(window, _)| *window));
+            .filter(|window| users().any(|(w, _)| w == window))
+            .or_else(|| users().next().map(|(window, _)| *window));
         self.dial(resume, self.prompting, cx);
     }
 
@@ -1198,6 +1368,59 @@ pub(crate) fn link_of(host: &HostId, cx: &App) -> Option<Entity<RemoteLink>> {
     cx.try_global::<Links>()?.0.get(host).cloned()
 }
 
+/// Connects `host`'s link for the Open Remote sheet in `workbench`'s
+/// `window`, a window not on the host, whose askpass takes ssh's prompts:
+/// the link is made, naming `path` in the handshake, if no window is on
+/// the host. A link connected or connecting already goes on as it is; one
+/// waiting to reconnect tries now, resuming its session (D § 7).
+pub(crate) fn connect_for_sheet(
+    host: &HostId,
+    path: &RemotePath,
+    workbench: WeakEntity<Workbench>,
+    window: AnyWindowHandle,
+    cx: &mut App,
+) -> Entity<RemoteLink> {
+    let link = link_for(host, path, cx);
+    link.update(cx, |link, cx| {
+        if !link.sheets.iter().any(|(w, _)| *w == window) {
+            link.sheets.push((window, workbench));
+        }
+        match link.reconnecting.is_some() {
+            true => link.reconnect_now(cx),
+            false => link.connect(Some(window), cx),
+        }
+    });
+    link
+}
+
+/// The Open Remote sheet in `window` is done with `link`. With `cancel`
+/// (its Esc, Back or Cancel) the connect under way is cancelled, whoever
+/// else uses the link, which stays for them. With no window on the host
+/// and no other sheet using it, the connection is closed and the link
+/// goes.
+pub(crate) fn leave_from_sheet(
+    link: &Entity<RemoteLink>,
+    window: AnyWindowHandle,
+    cancel: bool,
+    cx: &mut App,
+) {
+    let unused = link.update(cx, |link, cx| {
+        link.sheets.retain(|(w, _)| *w != window);
+        let unused = link.windows.is_empty() && link.sheets.is_empty();
+        if unused || (cancel && link.dialing) {
+            link.disconnect(cx);
+        }
+        unused
+    });
+    if unused {
+        let host = link.read(cx).host.clone();
+        let links = cx.default_global::<Links>();
+        if links.0.get(&host) == Some(link) {
+            links.0.remove(&host);
+        }
+    }
+}
+
 /// What debug adapters launch with in a window on `location`, over its host's
 /// link (D § 5): `None` for a local location, or a remote one nothing has
 /// made a link for, whose adapters are the app's. A link not connected
@@ -1324,7 +1547,8 @@ pub fn attach_remote(workbench: &Entity<Workbench>, window: &mut Window, cx: &mu
         }
         let last = link.update(cx, |link, cx| {
             link.windows.retain(|(w, _)| *w != handle);
-            if link.windows.is_empty() {
+            // An Open Remote sheet using it keeps it.
+            if link.windows.is_empty() && link.sheets.is_empty() {
                 link.disconnect(cx);
                 return true;
             }
@@ -1848,18 +2072,24 @@ fn ssh_dial(dial: Dial) -> Result<Connection, Failed> {
     let cache = fe_config::paths::app_paths()
         .cache_dir()
         .map_or_else(std::env::temp_dir, Path::to_path_buf);
-    let on_state = dial.on_state.clone();
-    let release =
-        Download::new(BUILD, cache).release_until(dial.cancel.clone(), move |_, fetching| {
-            let percent = match fetching {
-                fe_remote_client::Fetching::Downloading { received, total } => {
-                    percent(*received, *total)
-                }
-                fe_remote_client::Fetching::Verifying => None,
-            };
-            on_state(PillState::Installing { percent });
+    let (on_state, on_step) = (dial.on_state.clone(), dial.on_step.clone());
+    let download = Download::new(BUILD, cache);
+    let version = download.version().to_owned();
+    let release = download.release_until(dial.cancel.clone(), move |asset, fetching| {
+        let percent = match fetching {
+            fe_remote_client::Fetching::Downloading { received, total } => {
+                percent(*received, *total)
+            }
+            fe_remote_client::Fetching::Verifying => None,
+        };
+        on_step(ConnectStep::Fetching {
+            version: version.clone(),
+            asset,
+            fetching: fetching.clone(),
         });
-    let on_state = dial.on_state.clone();
+        on_state(PillState::Installing { percent });
+    });
+    let (on_state, on_step) = (dial.on_state.clone(), dial.on_step.clone());
     let connector = Connector {
         transport: Arc::new(ssh),
         host: host.clone(),
@@ -1879,6 +2109,7 @@ fn ssh_dial(dial: Dial) -> Result<Connection, Failed> {
         }),
     };
     connector.connect_resuming(dial.resume, &dial.cancel, dial.log.clone(), move |state| {
+        on_step(ConnectStep::State(state.clone()));
         if let Some(state) = pill_state_of(state) {
             on_state(state);
         }
