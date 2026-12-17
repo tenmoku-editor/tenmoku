@@ -57,7 +57,8 @@ command-commit_diff-previous_change = Commit Diff: Previous Change
 command-commit_diff-toggle_section = Commit Diff: Toggle Section
 
 command-csv-show_table_to_side = CSV: Open Table View to the Side
-command-csv-toggle_table_mode = CSV: Toggle Table Mode
+command-csv-toggle_table = CSV: Toggle Table
+command-csv-toggle_table_mode = CSV: Toggle Aligned Columns
 
 command-database-add_sqlite = Database: Add SQLite Database…
 command-database-copy_name = Database: Copy Name

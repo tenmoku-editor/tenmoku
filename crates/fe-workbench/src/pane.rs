@@ -42,7 +42,10 @@ use kiln_shell::{ItemHandle, ItemId, PaneState, PaneView};
 
 use crate::{
     closed_editors::{ClosedEditor, SharedClosedEditors, ViewState},
+    csv_table::Kind,
+    csv_table_view::{CSV_TABLE_CONTEXT, CsvTableView, SHOW_TABLE_TO_SIDE, TOGGLE_TABLE},
     find_bar::{FindBar, FindOp},
+    in_place::{self, InPlaceKind, InPlaceView},
     loader::{self, Opened},
     nav::Place,
     open::WindowFile,
@@ -52,7 +55,7 @@ use crate::{
     tab_switcher::Mru,
     workbench::toast::{self, Toast},
     workbench_commands::markdown_preview::{
-        self, MARKDOWN_PREVIEW_CONTEXT, MarkdownPreview, TOGGLE_PREVIEW, is_markdown,
+        MARKDOWN_PREVIEW_CONTEXT, MarkdownPreview, TOGGLE_PREVIEW, is_markdown,
     },
 };
 
@@ -69,29 +72,40 @@ pub struct Tab {
     /// `None` for a buffer that was never saved, such as the welcome text.
     pub path: Option<PathBuf>,
     item: Box<dyn ItemHandle>,
-    /// The editor's Markdown preview, while it's shown in the editor's
-    /// place: `markdown.toggle_preview`. The editor stays the tab's item,
-    /// so its title, saves, closes and saved layouts are the editor's, and
-    /// the preview isn't kept in a layout. A copy of what
-    /// [`markdown_preview::in_place`] holds for the editor, which keeps it
-    /// as the tab moves to another pane.
-    preview: Option<Entity<MarkdownPreview>>,
+    /// The editor's Markdown preview or CSV table, while it's shown in the
+    /// editor's place: `markdown.toggle_preview`, `csv.toggle_table`. The
+    /// editor stays the tab's item, so its title, saves, closes and saved
+    /// layouts are the editor's, and the view isn't kept in a layout. A
+    /// copy of what [`in_place::in_place`] holds for the editor, which
+    /// keeps it as the tab moves to another pane.
+    in_place: Option<InPlaceView>,
 }
 
 impl Tab {
-    /// The tab for `item`, its path and in-place preview as they are now.
+    /// The tab for `item`, its path and in-place view as they are now.
     fn of(item: &dyn ItemHandle, cx: &App) -> Self {
         let editor = item.downcast_ref::<EditorView>();
         Self {
             path: item.path(cx),
             item: item.boxed_clone(),
-            preview: editor.and_then(|editor| markdown_preview::in_place(editor, cx).cloned()),
+            in_place: editor.and_then(|editor| in_place::in_place(editor, cx).cloned()),
         }
+    }
+
+    /// The view shown in the editor's place: its Markdown preview or CSV
+    /// table.
+    pub(crate) fn in_place(&self) -> Option<&InPlaceView> {
+        self.in_place.as_ref()
     }
 
     /// The editor's Markdown preview, while it's shown in its place.
     pub(crate) fn preview(&self) -> Option<&Entity<MarkdownPreview>> {
-        self.preview.as_ref()
+        self.in_place.as_ref()?.markdown()
+    }
+
+    /// The editor's CSV table, while it's shown in its place.
+    pub(crate) fn table(&self) -> Option<&Entity<CsvTableView>> {
+        self.in_place.as_ref()?.table()
     }
 
     pub(crate) fn id(&self) -> TabId {
@@ -205,7 +219,7 @@ pub struct Pane {
     /// request to edit its file prompts in.
     window: Option<AnyWindowHandle>,
     this: WeakEntity<Pane>,
-    /// The keys typed in a Markdown preview shown in a tab, toward a Save.
+    /// The keys typed in a view shown in an editor's place, toward a Save.
     save_keys: Rc<RefCell<SaveKeys>>,
     /// Hears each viewer tab's [`FileViewerEvent::EditRequested`], and
     /// each hex viewer tab's [`HexViewerEvent::CopyTooLarge`].
@@ -260,7 +274,7 @@ pub struct Pane {
     last_tooltip: Rc<std::cell::RefCell<Option<String>>>,
 }
 
-/// Saves the file, in the editor and in its preview shown in its place.
+/// Saves the file, in the editor and in the view shown in its place.
 const SAVE: &str = "editor.save";
 
 /// Where focus goes back to once a file opened from a panel lands.
@@ -270,7 +284,7 @@ struct KeepFocus {
     current: Box<dyn Fn(&App) -> bool>,
 }
 
-/// The keys typed in a Markdown preview shown in an editor's place,
+/// The keys typed in a view shown in an editor's place,
 /// matched as the workbench's editor would match them, with the keymap
 /// they're matched against: for [`SaveKeys::saves`].
 #[derive(Default)]
@@ -279,7 +293,7 @@ struct SaveKeys(Option<(Arc<Keymap>, Matcher)>);
 impl SaveKeys {
     /// Whether `keystroke` ends a key or chord that runs [`SAVE`] in the
     /// workbench's editor, as the keymap has it now. No binding names the
-    /// preview, so its keys go on unmatched to its key listener; any other
+    /// view, so its keys go on unmatched to its key listener; any other
     /// command they'd run in the editor doesn't apply.
     fn saves(&mut self, keystroke: &gpui::Keystroke, cx: &App) -> bool {
         let keymap = fe_gpui::current_keymap(cx);
@@ -305,27 +319,90 @@ impl SaveKeys {
     }
 }
 
-/// What a Markdown tab shows: see [`Pane::markdown_shown`].
+/// What a Markdown, csv or tsv tab shows, its text or the view in the
+/// text's place, and which kind of view that is: see [`Pane::shown`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MarkdownShown {
-    Source,
-    Preview,
+enum Shown {
+    Source(InPlaceKind),
+    Rendered(InPlaceKind),
 }
 
 /// Dispatches `command` as [`pane_toolbar::dispatch`] does, from the mouse,
 /// but invoked in `frame` within the workbench.
-fn dispatch_in(command: &str, frame: &str, window: &mut Window, cx: &mut App) {
+fn dispatch_in(command: &str, frame: ContextFrame, window: &mut Window, cx: &mut App) {
     let Ok(invocation) = Invocation::of(command) else {
         return;
     };
-    let context = [
-        ContextFrame::new(crate::KEY_CONTEXT),
-        ContextFrame::new(frame),
-    ]
-    .into_iter()
-    .collect();
+    let context = [ContextFrame::new(crate::KEY_CONTEXT), frame]
+        .into_iter()
+        .collect();
     let invocation = invocation.source(Source::Mouse).context(context);
     window.dispatch_action(Box::new(RunCommand(invocation)), cx);
+}
+
+/// A tab bar button: its ID, icon, title, command and the frame it's
+/// invoked in.
+type InPlaceButton = (&'static str, Icon, &'static str, &'static str, ContextFrame);
+
+/// The toggle and the to-the-side button for a tab that shows `shown`, the
+/// side one only while the text shows: a Markdown tab's preview buttons,
+/// or a csv or tsv tab's table buttons.
+fn in_place_buttons(shown: Shown) -> (InPlaceButton, Option<InPlaceButton>) {
+    let editor = |kind| {
+        let frame = ContextFrame::new(fe_editor::commands::CONTEXT);
+        match kind {
+            InPlaceKind::Markdown => frame,
+            InPlaceKind::Table => frame.flag(crate::csv_table::FLAG),
+        }
+    };
+    let toggle = match shown {
+        Shown::Source(InPlaceKind::Markdown) => (
+            "markdown-toggle",
+            Icon::Eye,
+            "workbench-pane-open-preview",
+            TOGGLE_PREVIEW,
+            editor(InPlaceKind::Markdown),
+        ),
+        Shown::Rendered(InPlaceKind::Markdown) => (
+            "markdown-toggle",
+            Icon::Code,
+            "workbench-pane-show-source",
+            TOGGLE_PREVIEW,
+            ContextFrame::new(MARKDOWN_PREVIEW_CONTEXT),
+        ),
+        Shown::Source(InPlaceKind::Table) => (
+            "csv-toggle",
+            Icon::Table,
+            "workbench-pane-show-table",
+            TOGGLE_TABLE,
+            editor(InPlaceKind::Table),
+        ),
+        Shown::Rendered(InPlaceKind::Table) => (
+            "csv-toggle",
+            Icon::Code,
+            "workbench-pane-show-text",
+            TOGGLE_TABLE,
+            ContextFrame::new(CSV_TABLE_CONTEXT),
+        ),
+    };
+    let side = match shown {
+        Shown::Source(kind @ InPlaceKind::Markdown) => Some((
+            "markdown-side",
+            Icon::PanelRightOpen,
+            "workbench-pane-open-preview-to-side",
+            "markdown.show_preview_to_side",
+            editor(kind),
+        )),
+        Shown::Source(kind @ InPlaceKind::Table) => Some((
+            "csv-side",
+            Icon::PanelRightOpen,
+            "workbench-pane-open-table-to-side",
+            SHOW_TABLE_TO_SIDE,
+            editor(kind),
+        )),
+        Shown::Rendered(_) => None,
+    };
+    (toggle, side)
 }
 
 /// Why a file being read was opened: see [`Pane::open_preview`].
@@ -554,31 +631,35 @@ impl Pane {
         self.tabs.iter().find(|tab| tab.id() == id)
     }
 
-    /// The Markdown preview shown in the active tab's place, unless a file
-    /// being opened or a read error shows.
-    pub(crate) fn shown_preview(&self) -> Option<&Entity<MarkdownPreview>> {
+    /// The Markdown preview or CSV table shown in the active tab's place,
+    /// unless a file being opened or a read error shows.
+    pub(crate) fn shown_preview(&self) -> Option<&InPlaceView> {
         self.active_item()?;
-        self.active_tab()?.preview()
+        self.active_tab()?.in_place()
     }
 
-    /// Whether the active tab is a Markdown editor's showing its text, or
-    /// its preview in the text's place; `None` for any other tab, or while
-    /// a file being opened or a read error shows.
-    fn markdown_shown(&self, cx: &App) -> Option<MarkdownShown> {
+    /// Whether the active tab is a Markdown, csv or tsv editor's showing
+    /// its text, or its preview or table in the text's place; `None` for
+    /// any other tab, or while a file being opened or a read error shows.
+    fn shown(&self, cx: &App) -> Option<Shown> {
         self.active_item()?;
         let tab = self.active_tab()?;
-        if tab.preview.is_some() {
-            return Some(MarkdownShown::Preview);
+        if let Some(view) = &tab.in_place {
+            return Some(Shown::Rendered(view.kind()));
         }
-        is_markdown(tab.editor()?.read(cx)).then_some(MarkdownShown::Source)
+        let editor = tab.editor()?.read(cx);
+        if is_markdown(editor) {
+            return Some(Shown::Source(InPlaceKind::Markdown));
+        }
+        Kind::of(editor).map(|_| Shown::Source(InPlaceKind::Table))
     }
 
-    /// Shows `preview` in the place of tab `ix`'s editor, focused if the
-    /// tab is active; with `None`, the editor again, focused if the tab is.
+    /// Shows `view` in the place of tab `ix`'s editor, focused if the tab
+    /// is active; with `None`, the editor again, focused if the tab is.
     pub(crate) fn show_in_place(
         &mut self,
         ix: usize,
-        preview: Option<Entity<MarkdownPreview>>,
+        view: Option<InPlaceView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -588,11 +669,11 @@ impl Pane {
         let Some(editor) = tab.editor().cloned() else {
             return;
         };
-        tab.preview = preview.clone();
-        markdown_preview::set_in_place(&editor, preview.clone(), cx);
+        tab.in_place = view.clone();
+        in_place::set_in_place(&editor, view.clone(), cx);
         if self.state.active() == Some(ix) {
-            let focus = match &preview {
-                Some(preview) => preview.focus_handle(cx),
+            let focus = match &view {
+                Some(view) => view.focus_handle(cx),
                 None => editor.focus_handle(cx),
             };
             window.focus(&focus, cx);
@@ -1700,9 +1781,9 @@ impl Pane {
             return;
         };
         // A place in the text shows the text.
-        if let Some(preview) = self.tabs[ix].preview.take() {
-            markdown_preview::set_in_place(&editor, None, cx);
-            if preview.focus_handle(cx).contains_focused(window, cx) {
+        if let Some(view) = self.tabs[ix].in_place.take() {
+            in_place::set_in_place(&editor, None, cx);
+            if view.focus_handle(cx).contains_focused(window, cx) {
                 window.focus(&editor.focus_handle(cx), cx);
             }
             cx.notify(self.this.entity_id());
@@ -2887,24 +2968,24 @@ impl PaneView for Pane {
     }
 
     /// None while a file is being read in, or its read failed: the pane
-    /// shows that over its tab. A Markdown preview shown in its tab's
-    /// place is shown, and a split copies it.
+    /// shows that over its tab. A Markdown preview or CSV table shown in
+    /// its tab's place is shown, and a split copies it.
     fn shown_item(&self) -> Option<&dyn ItemHandle> {
         let item = self.active_item()?;
-        match self.active_tab().and_then(Tab::preview) {
-            Some(preview) => Some(preview),
+        match self.active_tab().and_then(Tab::in_place) {
+            Some(view) => Some(view.item()),
             None => Some(item),
         }
     }
 
-    /// Focus goes to a Markdown preview shown in the tab's place, not to
-    /// its hidden editor. Read by the item: the tabs may not be in step
+    /// Focus goes to a Markdown preview or CSV table shown in the tab's
+    /// place, not to its hidden editor. Read by the item: the tabs may not be in step
     /// with the items yet, as for an item moved in.
     fn activated(&mut self, ix: usize, window: &mut Window, cx: &mut App) {
         let editor =
             (self.state.items().get(ix)).and_then(|item| item.downcast_ref::<EditorView>());
-        if let Some(preview) = editor.and_then(|editor| markdown_preview::in_place(editor, cx)) {
-            window.focus(&preview.focus_handle(cx), cx);
+        if let Some(view) = editor.and_then(|editor| in_place::in_place(editor, cx)) {
+            window.focus(&view.focus_handle(cx), cx);
         }
         self.note_activation(ix, cx);
         if !self.landing {
@@ -2960,15 +3041,15 @@ impl Render for Pane {
             )
         } else if let Some((_, error)) = &self.error {
             self.message(error.resolve(), cx)
-        } else if let Some((tab, preview)) =
-            (self.active_tab()).and_then(|tab| Some((tab, tab.preview()?)))
+        } else if let Some((tab, view)) =
+            (self.active_tab()).and_then(|tab| Some((tab, tab.in_place()?)))
         {
             // Saving saves the file, from the keys that save in the editor
             // and from the menu; the editor's other commands don't apply.
             let editor = tab.editor().cloned();
             let (saver, keys) = (editor.clone(), self.save_keys.clone());
             div()
-                .key_context(MARKDOWN_PREVIEW_CONTEXT)
+                .key_context(view.key_context())
                 .on_key_down(move |event: &KeyDownEvent, window, cx| {
                     if let Some(editor) = &saver
                         && keys.borrow_mut().saves(&event.keystroke, cx)
@@ -2984,7 +3065,7 @@ impl Render for Pane {
                     _ => cx.propagate(),
                 })
                 .size_full()
-                .child(preview.clone())
+                .child(view.view())
                 .into_any_element()
         } else if let Some(tab) = self.active_tab() {
             tab.item().to_any_view().into_any_element()
@@ -3036,8 +3117,9 @@ impl Render for Pane {
                     // before the editor takes the press.
                     .capture_any_mouse_down(cx.listener(
                         |pane, event: &MouseDownEvent, window, cx| {
-                            let shown =
-                                pane.active_tab().is_some_and(|tab| tab.preview().is_none());
+                            let shown = pane
+                                .active_tab()
+                                .is_some_and(|tab| tab.in_place().is_none());
                             if event.button == MouseButton::Left
                                 && shown
                                 && let Some(editor) = pane.active_editor().cloned()
@@ -3150,60 +3232,37 @@ impl Pane {
 
 /// The tab bar's buttons and the toolbar: see [`crate::pane_toolbar`].
 impl Pane {
-    /// The tab bar, then a Markdown tab's preview buttons, the tab list,
+    /// The tab bar, then a Markdown tab's preview buttons or a csv or tsv
+    /// tab's table buttons ([`in_place_buttons`]), the tab list,
     /// split right and "…", which stay put as the tabs scroll, drawn as
     /// one bar on the window's chrome
     /// (`docs/design/design-system.md#workbench-anatomy`).
     fn tab_row(&mut self, tab_bar: TabBar, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = fe_ui::ui_theme(cx);
         let chrome = cx.theme().colors.surface.chrome;
-        let markdown = self.markdown_shown(cx);
-        // Invoked in the editor, or in the preview shown in its place,
-        // which their handlers check.
-        let markdown_button = |id, icon, title, command: &'static str, frame: &'static str| {
-            self.button(id, icon, title, Some(command), &ui)
-                .on_click(move |_, window, cx| dispatch_in(command, frame, window, cx))
+        let (toggle, side) = match self.shown(cx).map(in_place_buttons) {
+            Some((toggle, side)) => (Some(toggle), side),
+            None => (None, None),
         };
-        let toggle = markdown.map(|shown| {
-            let (icon, title, frame) = match shown {
-                MarkdownShown::Source => (
-                    Icon::Eye,
-                    "workbench-pane-open-preview",
-                    fe_editor::commands::CONTEXT,
-                ),
-                MarkdownShown::Preview => (
-                    Icon::Code,
-                    "workbench-pane-show-source",
-                    MARKDOWN_PREVIEW_CONTEXT,
-                ),
-            };
-            markdown_button("markdown-toggle", icon, title, TOGGLE_PREVIEW, frame)
-        });
-        let side = (markdown == Some(MarkdownShown::Source)).then(|| {
-            markdown_button(
-                "markdown-side",
-                Icon::PanelRightOpen,
-                "workbench-pane-open-preview-to-side",
-                "markdown.show_preview_to_side",
-                fe_editor::commands::CONTEXT,
-            )
-        });
         #[cfg(test)]
         {
-            self.drawn_actions = match markdown {
-                Some(MarkdownShown::Source) => vec![
-                    ("markdown-toggle", Icon::Eye),
-                    ("markdown-side", Icon::PanelRightOpen),
-                ],
-                Some(MarkdownShown::Preview) => vec![("markdown-toggle", Icon::Code)],
-                None => Vec::new(),
-            };
+            self.drawn_actions = (toggle.iter().chain(&side))
+                .map(|(id, icon, ..)| (*id, *icon))
+                .collect();
             self.drawn_actions.extend([
                 ("tab-list", Icon::ChevronDown),
                 ("split-right", Icon::Columns2),
                 ("pane-menu", Icon::Ellipsis),
             ]);
         }
+        // Invoked in the editor, or in the view shown in its place, which
+        // their handlers check.
+        let in_place_button = |(id, icon, title, command, frame): InPlaceButton| {
+            self.button(id, icon, title, Some(command), &ui)
+                .on_click(move |_, window, cx| dispatch_in(command, frame.clone(), window, cx))
+        };
+        let toggle = toggle.map(&in_place_button);
+        let side = side.map(&in_place_button);
         let tab_list = self
             .button(
                 "tab-list",

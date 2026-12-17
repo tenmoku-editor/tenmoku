@@ -8,6 +8,12 @@
 //!   the grid. A view of the same source already there is shown instead.
 //!   It follows only its own source and keeps its last table once the
 //!   source closes. It has no path and isn't kept in saved layouts.
+//! - **In the editor's place.** `csv.toggle_table`, and the tab bar's
+//!   button for it, shows the view in the source's own tab, in the
+//!   editor's place, and the text again, as the Markdown preview toggles
+//!   ([`crate::in_place`]). The tab stays the editor's: its title, dirty
+//!   mark, saves and closes. Showing the text selects the focused cell's
+//!   field.
 //! - **Reading.** The records are read with [`csv_records::records`] on
 //!   the background executor, at once, and again once the source's edits
 //!   have been quiet for [`DELAY`], or at once when the source turns from
@@ -30,8 +36,8 @@
 //!   filter outlast the source's edits. secondary-f focuses it.
 //! - **Back to the text.** A double click on a cell, or Enter on the
 //!   focused one, selects its field in the source editor, scrolled to and
-//!   focused: where the field is now, if the text has changed since the
-//!   table was read.
+//!   focused, showing the text if the table shows in its place: where the
+//!   field is now, if the text has changed since the table was read.
 //!
 //! [`MAX_RECORDS`]: crate::csv_table::MAX_RECORDS
 
@@ -62,6 +68,7 @@ use kiln_shell::{PaneItem, PaneView as _};
 use crate::{
     Direction, Pane, Workbench, csv_records,
     csv_table::{Kind, MAX_RECORDS},
+    in_place::InPlaceView,
     pane::file_name,
     pane_group::Destination,
     test_commands::on_workbench,
@@ -83,6 +90,16 @@ const RAINBOW: [&str; 8] = [
     verbatim!("property"),
     verbatim!("variable.parameter"),
 ];
+
+/// The key context of a table shown in its editor's place, where
+/// [`TOGGLE_TABLE`] applies as it does in a csv or tsv editor.
+pub(crate) const CSV_TABLE_CONTEXT: &str = verbatim!("csv_table");
+
+/// Shows a csv or tsv tab's table in its editor's place, or its text.
+pub(crate) const TOGGLE_TABLE: &str = verbatim!("csv.toggle_table");
+
+/// Opens a csv or tsv editor's table in the pane to its right.
+pub(crate) const SHOW_TABLE_TO_SIDE: &str = verbatim!("csv.show_table_to_side");
 
 /// How many columns take a [`RAINBOW`] colour.
 const RAINBOW_COLUMNS: usize = 16;
@@ -547,6 +564,28 @@ impl CsvTableView {
         self.refresh(true, cx);
     }
 
+    /// The bytes of the field of `record`, column `column`, in the text
+    /// the sheet was read from, and that text's version.
+    fn field(&self, record: usize, column: usize) -> Option<(Range<usize>, Version)> {
+        let (read, _) = self.shown?;
+        let record = self.sheet.records.get(record)?;
+        let range = (record.fields.get(column).cloned()).or_else(|| {
+            // A cell past a short record's last field: where it ends.
+            let end = record.fields.last()?.end;
+            Some(end..end)
+        })?;
+        Some((range, read))
+    }
+
+    /// The focused cell's field in the source's text now, carried over the
+    /// edits made since the sheet was read; `None` with no cell focused, or
+    /// if the edits took it.
+    pub(crate) fn focused_field(&self, cx: &App) -> Option<Range<usize>> {
+        let (row, column) = self.table.read(cx).focused_cell()?;
+        let (range, read) = self.field(*self.rows.get(row)?, column)?;
+        carried(&self.source.upgrade()?, range, read, cx)
+    }
+
     /// Selects the field of `record`, column `column`, in the source
     /// editor, scrolled to and focused: carried over the edits made since
     /// the sheet was read, or nothing if they took it.
@@ -561,17 +600,7 @@ impl CsvTableView {
             log::info!("the table's source is closed");
             return;
         };
-        let Some((read, _)) = self.shown else {
-            return;
-        };
-        let range = (self.sheet.records.get(record))
-            .and_then(|record| record.fields.get(column).cloned())
-            .or_else(|| {
-                // A cell past a short record's last field: where it ends.
-                let end = self.sheet.records.get(record)?.fields.last()?.end;
-                Some(end..end)
-            });
-        let Some(range) = range else {
+        let Some((range, read)) = self.field(record, column) else {
             return;
         };
         let workbench = self.workbench.clone();
@@ -1019,6 +1048,40 @@ impl Workbench {
         window.focus(&view.focus_handle(cx), cx);
     }
 
+    /// `csv.toggle_table`: shows the active csv or tsv tab's table in its
+    /// editor's place, focused, or, if it shows, the text again, focused,
+    /// with the focused cell's field selected. Any other tab is left alone,
+    /// with a note in the log.
+    pub(crate) fn toggle_csv_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane().clone();
+        let Some(ix) = pane.read(cx).active() else {
+            log::info!("no tab to show as a table");
+            return;
+        };
+        let tab = &pane.read(cx).tabs()[ix];
+        if let Some((table, source)) = tab.table().cloned().zip(tab.editor().cloned()) {
+            let field = table.read(cx).focused_field(cx);
+            pane.update(cx, |pane, cx| pane.show_in_place(ix, None, window, cx));
+            if let Some(field) = field {
+                source.update(cx, |view, cx| view.select_and_reveal(field, cx));
+            }
+            return;
+        }
+        let Some(source) = pane.read(cx).active_editor().cloned() else {
+            log::info!("no editor to show as a table");
+            return;
+        };
+        let Some(kind) = Kind::of(source.read(cx)) else {
+            log::info!("the active editor isn't csv or tsv, so has no table");
+            return;
+        };
+        let view = self.new_csv_table(&source, kind, window, cx);
+        pane.update(cx, |pane, cx| {
+            pane.show_in_place(ix, Some(InPlaceView::Table(view)), window, cx)
+        });
+    }
+
+    /// A table view of `source`: to the side, or in its place.
     fn new_csv_table(
         &self,
         source: &Entity<EditorView>,
@@ -1041,7 +1104,7 @@ impl Workbench {
     }
 
     /// Selects `range` in `source`, in the pane showing it, scrolled to and
-    /// focused.
+    /// focused, its text shown if its table shows in its place.
     fn reveal_csv_field(
         &mut self,
         source: &Entity<EditorView>,
@@ -1057,7 +1120,12 @@ impl Workbench {
             log::info!("the table's source isn't in a pane");
             return;
         };
-        pane.update(cx, |pane, cx| pane.activate(ix, window, cx));
+        pane.update(cx, |pane, cx| {
+            pane.activate(ix, window, cx);
+            if pane.tabs()[ix].table().is_some() {
+                pane.show_in_place(ix, None, window, cx);
+            }
+        });
         self.activate(pane, window, cx);
         source.update(cx, |view, cx| view.select_and_reveal(range, cx));
         window.focus(&source.focus_handle(cx), cx);

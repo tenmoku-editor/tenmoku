@@ -59,6 +59,10 @@ workbench-pane-split-right = Split Right
 workbench-pane-open-preview = Open Preview
 workbench-pane-show-source = Show Source
 workbench-pane-open-preview-to-side = Open Preview to the Side
+# A csv or tsv file's.
+workbench-pane-show-table = Show Table
+workbench-pane-show-text = Show Text
+workbench-pane-open-table-to-side = Open Table to the Side
 # Lists the pane's actions.
 workbench-pane-more-actions = More Actions
 

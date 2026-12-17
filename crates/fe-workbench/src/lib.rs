@@ -98,6 +98,7 @@ mod help_links;
 mod hierarchy_panel;
 mod ignore_assist;
 mod ignore_diagnostics;
+mod in_place;
 mod inline_edit;
 mod keychain;
 pub mod l10n;
@@ -699,7 +700,7 @@ pub fn command_list() -> Vec<CommandMeta> {
         .cloned()
         .collect();
     list.extend(fe_gpui::commands::command_list());
-    list.extend(workbench_commands::markdown_preview::palette_commands());
+    list.extend(in_place::palette_commands());
     list
 }
 

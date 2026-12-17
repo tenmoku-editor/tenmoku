@@ -41,7 +41,7 @@ pub(crate) mod markdown_preview;
 
 #[cfg(test)]
 #[path = "markdown_preview_buttons_tests.rs"]
-mod markdown_preview_buttons_tests;
+pub(crate) mod markdown_preview_buttons_tests;
 
 #[cfg(test)]
 #[path = "close_many_tests.rs"]
@@ -1456,7 +1456,7 @@ impl Workbench {
         self.in_editor(cx, Self::peek_references);
     }
 
-    /// CSV: Toggle Table Mode
+    /// CSV: Toggle Aligned Columns
     ///
     /// Turns the active csv or tsv editor's aligned columns and pinned
     /// header off, or back on (`csv_table.rs`).
@@ -2521,6 +2521,19 @@ impl Workbench {
             verbatim!("editor || markdown_preview"),
             cx,
             |this, window, cx| this.toggle_markdown_preview(window, cx),
+        );
+    }
+
+    /// CSV: Toggle Table
+    ///
+    /// Shows the active csv or tsv file's table in its editor's place, in
+    /// the same tab, or its text again (`csv_table_view.rs`).
+    #[command(id = "csv.toggle_table", context = "(editor && csv) || csv_table")]
+    fn toggle_csv_table_command(&mut self, cx: &mut Cx<Self>) {
+        self.in_context(
+            verbatim!("(editor && csv) || csv_table"),
+            cx,
+            |this, window, cx| this.toggle_csv_table(window, cx),
         );
     }
 

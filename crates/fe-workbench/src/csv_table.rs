@@ -53,7 +53,7 @@ pub(crate) const MAX_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const MAX_WIDTH: usize = 40;
 
 /// The key context flag of a csv or tsv editor.
-const FLAG: &str = verbatim!("csv");
+pub(crate) const FLAG: &str = verbatim!("csv");
 
 /// The languages' names.
 const CSV: &str = verbatim!("csv");

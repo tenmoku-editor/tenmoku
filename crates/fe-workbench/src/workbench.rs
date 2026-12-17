@@ -1351,7 +1351,7 @@ impl Workbench {
 
 impl Focusable for Workbench {
     /// The active editor's (a diff view's focused side), or the Markdown
-    /// preview shown in its place, or else the active viewer's, or else the
+    /// preview or CSV table shown in its place, or else the active viewer's, or else the
     /// pane's, so the workbench's commands apply.
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         if let Some(setup) = &self.setup {

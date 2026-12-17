@@ -25,7 +25,7 @@ use crate::{
     workbench_commands::markdown_preview::{DELAY, MarkdownPreview},
 };
 
-const STANDARD: [&str; 3] = ["tab-list", "split-right", "pane-menu"];
+pub(crate) const STANDARD: [&str; 3] = ["tab-list", "split-right", "pane-menu"];
 
 /// Forty paragraphs under a heading, so the editor has rows to scroll.
 fn readme() -> String {
@@ -38,7 +38,7 @@ fn readme() -> String {
 
 /// A workbench rooted at a folder of `files`, with each opened in turn in
 /// its pane, the last active and focused.
-fn opened<'a>(
+pub(crate) fn opened<'a>(
     files: &[(&str, &str)],
     cx: &'a mut TestAppContext,
 ) -> (
@@ -89,11 +89,14 @@ fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-fn pane(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Entity<Pane> {
+pub(crate) fn pane(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Entity<Pane> {
     workbench.read_with(cx, |workbench, _| workbench.pane().clone())
 }
 
-fn panes(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<Entity<Pane>> {
+pub(crate) fn panes(
+    workbench: &Entity<Workbench>,
+    cx: &mut VisualTestContext,
+) -> Vec<Entity<Pane>> {
     workbench.read_with(cx, |workbench, cx| {
         (workbench.pane_group(cx).panes().into_iter())
             .cloned()
@@ -101,12 +104,15 @@ fn panes(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<Entit
     })
 }
 
-fn activate(pane: &Entity<Pane>, ix: usize, cx: &mut VisualTestContext) {
+pub(crate) fn activate(pane: &Entity<Pane>, ix: usize, cx: &mut VisualTestContext) {
     cx.update(|window, cx| pane.update(cx, |pane, cx| pane.activate(ix, window, cx)));
     draw(cx);
 }
 
-fn active_editor(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Entity<EditorView> {
+pub(crate) fn active_editor(
+    workbench: &Entity<Workbench>,
+    cx: &mut VisualTestContext,
+) -> Entity<EditorView> {
     workbench.read_with(cx, |workbench, cx| {
         workbench.active_editor(cx).expect("an editor").clone()
     })
@@ -150,18 +156,18 @@ fn preview_tabs(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> us
         .sum()
 }
 
-fn is_focused(handle: &impl gpui::Focusable, cx: &mut VisualTestContext) -> bool {
+pub(crate) fn is_focused(handle: &impl gpui::Focusable, cx: &mut VisualTestContext) -> bool {
     cx.update(|window, cx| handle.focus_handle(cx).is_focused(window))
 }
 
 /// The IDs of the tab bar's buttons `pane` drew, in order.
-fn strip(pane: &Entity<Pane>, cx: &mut VisualTestContext) -> Vec<&'static str> {
+pub(crate) fn strip(pane: &Entity<Pane>, cx: &mut VisualTestContext) -> Vec<&'static str> {
     pane.read_with(cx, |pane, _| {
         pane.drawn_actions().iter().map(|(id, _)| *id).collect()
     })
 }
 
-fn icon(pane: &Entity<Pane>, id: &str, cx: &mut VisualTestContext) -> Option<Icon> {
+pub(crate) fn icon(pane: &Entity<Pane>, id: &str, cx: &mut VisualTestContext) -> Option<Icon> {
     pane.read_with(cx, |pane, _| {
         (pane.drawn_actions().iter())
             .find(|(drawn, _)| *drawn == id)
@@ -169,12 +175,12 @@ fn icon(pane: &Entity<Pane>, id: &str, cx: &mut VisualTestContext) -> Option<Ico
     })
 }
 
-fn button(id: &str, cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
+pub(crate) fn button(id: &str, cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
     // `debug_bounds` takes a `&'static str`.
     cx.debug_bounds(format!("icon-button:{id}").leak())
 }
 
-fn click(id: &str, cx: &mut VisualTestContext) {
+pub(crate) fn click(id: &str, cx: &mut VisualTestContext) {
     let at = button(id, cx).unwrap_or_else(|| panic!("{id} is drawn"));
     cx.simulate_click(at.center(), Modifiers::none());
     draw(cx);
@@ -182,7 +188,7 @@ fn click(id: &str, cx: &mut VisualTestContext) {
 }
 
 /// The tooltip of button `id` of `pane`, once hovered.
-fn tooltip(pane: &Entity<Pane>, id: &str, cx: &mut VisualTestContext) -> Option<String> {
+pub(crate) fn tooltip(pane: &Entity<Pane>, id: &str, cx: &mut VisualTestContext) -> Option<String> {
     let at = button(id, cx).expect("drawn");
     cx.simulate_mouse_move(at.center(), None, Modifiers::none());
     cx.executor().advance_clock(Duration::from_millis(500));
@@ -196,7 +202,7 @@ fn tooltip(pane: &Entity<Pane>, id: &str, cx: &mut VisualTestContext) -> Option<
 }
 
 /// Runs `command` as a key in `frames` within the workbench would.
-fn run_in(command: &str, frames: &[&str], cx: &mut VisualTestContext) {
+pub(crate) fn run_in(command: &str, frames: &[&str], cx: &mut VisualTestContext) {
     let context: ContextStack = (["workbench"].iter().chain(frames))
         .map(|frame| ContextFrame::new(*frame))
         .collect();
@@ -235,7 +241,10 @@ fn palette_titles(
     })
 }
 
-fn last_run(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> (String, Source) {
+pub(crate) fn last_run(
+    workbench: &Entity<Workbench>,
+    cx: &mut VisualTestContext,
+) -> (String, Source) {
     workbench.read_with(cx, |workbench, _| {
         let run = workbench.commands_run.last().expect("a command ran");
         (run.command.to_string(), run.source)

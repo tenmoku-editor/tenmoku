@@ -42,9 +42,12 @@ impl Place {
         let tab = pane.tabs()[ix].clone();
         if let Some(editor) = tab.editor() {
             let offset = self.offset(editor.read(cx).model().text());
-            if tab.preview().is_some() {
+            if tab.in_place().is_some() {
                 // The pane knows a place in the text shows the text.
-                let path = tab.path.clone().expect("an editor in preview has a file");
+                let path = tab
+                    .path
+                    .clone()
+                    .expect("an editor with a view in its place has a file");
                 let reveal = Some(Reveal::bytes(offset..offset));
                 pane.open_at(path, reveal, window, cx);
             } else {

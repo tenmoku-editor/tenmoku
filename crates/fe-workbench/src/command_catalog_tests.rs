@@ -929,9 +929,13 @@ fn the_panel_reach_commands_are_cataloged_for_their_panels(cx: &mut TestAppConte
     }
 }
 
-/// The csv commands: `csv.toggle_table_mode` (`csv_table.rs`) and
-/// `csv.show_table_to_side` (`csv_table_view.rs`).
-const CSV_COMMANDS: &[&str] = &["csv.toggle_table_mode", "csv.show_table_to_side"];
+/// The csv commands: `csv.toggle_table_mode` (`csv_table.rs`),
+/// `csv.show_table_to_side` and `csv.toggle_table` (`csv_table_view.rs`).
+const CSV_COMMANDS: &[&str] = &[
+    "csv.toggle_table_mode",
+    "csv.show_table_to_side",
+    "csv.toggle_table",
+];
 
 /// The csv commands are cataloged, and the palette lists them with a csv
 /// editor focused, never a plain text one.

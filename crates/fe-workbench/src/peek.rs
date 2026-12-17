@@ -193,10 +193,12 @@ impl Placement {
 }
 
 /// Whether `pane` shows `editor`: its active item, not a Markdown preview
-/// in its place.
+/// or CSV table in its place.
 fn shows(pane: &Pane, editor: &Entity<EditorView>) -> bool {
-    let preview = pane.active_tab().is_some_and(|tab| tab.preview().is_some());
-    pane.active_editor() == Some(editor) && !preview
+    let in_place = pane
+        .active_tab()
+        .is_some_and(|tab| tab.in_place().is_some());
+    pane.active_editor() == Some(editor) && !in_place
 }
 
 /// How many rows the peek takes in a view showing `shown`: [`ROWS`], or

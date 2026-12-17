@@ -151,6 +151,7 @@ mod completion_as_you_type;
 mod completion_words;
 mod csv_records;
 mod csv_table;
+mod csv_table_in_place;
 mod csv_table_view;
 mod databases_panel;
 mod debug_attach;
