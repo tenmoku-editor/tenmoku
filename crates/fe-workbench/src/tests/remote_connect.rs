@@ -288,14 +288,14 @@ fn host_step(cx: &mut TestAppContext) {
     assert_eq!(shown(cx), []);
     assert!(cx.debug_bounds("remote-connect-hosts").is_none());
     // Tab with nothing selected takes the first.
-    press("ctrl-a backspace", cx);
+    press("cmd-a backspace", cx);
     type_text("ne", cx);
     press("tab", cx);
     assert_eq!(text(cx), "neon");
 
     // A malformed value: Connect shows Not an ssh host, and connects
     // nothing, until the field changes.
-    press("ctrl-a backspace", cx);
+    press("cmd-a backspace", cx);
     type_text("ne on", cx);
     press("enter", cx);
     let not_host =
