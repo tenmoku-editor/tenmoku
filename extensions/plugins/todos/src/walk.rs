@@ -9,11 +9,13 @@ use std::io::Read as _;
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use crate::todos_core::{FileKey, Globs, Hit, Keywords, MAX_ITEMS};
+use fe_text::Text;
+
+use super::todos_core::{FileKey, Globs, Hit, Keywords, MAX_ITEMS};
 
 /// The largest file read: a bigger one is generated, or data.
 const MAX_FILE_BYTES: u64 = 2 << 20;
-/// How much of a file is looked at for a NUL, which says it isn't text.
+/// How much of a file is looked at for a NUL, which says it isn't text, as in the editor.
 const BINARY_PREFIX: usize = 8 << 10;
 
 /// What a project's settings say.
@@ -98,7 +100,8 @@ pub fn walk(
 }
 
 /// Looks in the one file at `path` under `root`, which has none when it is gone, left out, or not
-/// a file the walk reaches.
+/// a file the walk reaches. It always says what the file now has, cut to the room there is, and
+/// breaks only when cancelled: the other saved files still have to be looked in.
 pub fn one(root: &str, path: &str, wanted: &Wanted, found: &mut Found, job: &mut dyn Job) -> Flow {
     if job.cancelled() {
         return Flow::Break(());
@@ -106,7 +109,8 @@ pub fn one(root: &str, path: &str, wanted: &Wanted, found: &mut Found, job: &mut
     let reached = !wanted.exclude.excludes(path) && is_plain(root, path);
     let before = found.files.len();
     if reached {
-        file(root, path.to_owned(), &join(root, path), wanted, found, job)?;
+        // Past [`MAX_ITEMS`] is `truncated`, not a reason to stop.
+        let _ = file(root, path.to_owned(), &join(root, path), wanted, found, job);
     }
     if found.files.len() == before {
         let key = FileKey {
@@ -168,17 +172,22 @@ fn read(path: &Path) -> Option<String> {
         return None;
     }
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    let prefix = &bytes[..bytes.len().min(BINARY_PREFIX)];
-    if bytes.len() as u64 > MAX_FILE_BYTES || prefix.contains(&0) {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
         return None;
     }
-    let text = String::from_utf8(bytes)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-    // The editor's first line starts after the mark.
-    Some(match text.strip_prefix('\u{feff}') {
-        Some(rest) => rest.to_owned(),
-        None => text,
-    })
+    decode(&bytes)
+}
+
+/// `bytes` as the editor's buffer holds them, so lines and columns are its own: the encoding it
+/// detects, without a byte order mark, every line ending `\n`. None for what it opens as binary.
+fn decode(bytes: &[u8]) -> Option<String> {
+    let marked = [&[0xFF, 0xFE][..], &[0xFE, 0xFF]]
+        .iter()
+        .any(|mark| bytes.starts_with(mark));
+    if !marked && bytes[..bytes.len().min(BINARY_PREFIX)].contains(&0) {
+        return None;
+    }
+    Some(Text::from_reader_detecting(bytes).ok()?.text.to_string())
 }
 
 fn join(root: &str, path: &str) -> String {

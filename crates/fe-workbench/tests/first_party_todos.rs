@@ -643,3 +643,101 @@ fn first_party_todos_respects_job_cancel(cx: &mut TestAppContext) {
         idle(view) && status(view) == "4 TODOs in 3 files."
     });
 }
+
+#[gpui::test]
+fn first_party_todos_opens_places_as_the_editor_decodes_them(cx: &mut TestAppContext) {
+    let app = app(cx, "", |root| {
+        write(root, "mac.txt", "x\rTODO: lone\r");
+        // Windows-1252.
+        write(
+            root,
+            "latin.txt",
+            b"un caf\xe9, d\xe9j\xe0 vu\n\xe9 FIXME: legacy\n",
+        );
+        let wide: Vec<u8> = ([0xfeff].into_iter())
+            .chain("é\n\u{e9} HACK: wide\n".encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        write(root, "wide.txt", wide);
+    });
+    let panel = app.open(cx);
+    until_view(cx, &panel, "the scan", |view| {
+        idle(view) && status(view) == "3 TODOs in 3 files."
+    });
+    for (file, label, keyword) in [
+        ("mac.txt", "TODO: lone", "TODO"),
+        ("latin.txt", "FIXME: legacy", "FIXME"),
+        ("wide.txt", "HACK: wide", "HACK"),
+    ] {
+        let view = until_view(cx, &panel, "the file", |_| true);
+        app.click(cx, &row_id(&view, file), 2);
+        let view = until_view(cx, &panel, "its item", |view| {
+            rows(view).iter().any(|row| row.0 == format!("  {label}"))
+        });
+        assert!(rows(&view).contains(&(format!("  {label}"), "line 2".to_owned())));
+        app.click(cx, &row_id(&view, label), 2);
+        let path = app.root.join(file);
+        until(cx, "the place", |cx| {
+            app.opened(cx) == Some((path.clone(), keyword.to_owned()))
+        });
+    }
+}
+
+#[gpui::test]
+fn first_party_todos_recovers_a_cancelled_settings_scan(cx: &mut TestAppContext) {
+    const BIG: usize = 1_000;
+    let settings = |keywords: &str, exclude: &str| {
+        format!("[plugins.\"tenmoku.todos\"]\nkeywords = [{keywords}]\nexclude = [{exclude}]\n")
+    };
+    let app = app(cx, &settings("\"TODO\"", "\"huge\""), |root| {
+        write(root, "a.rs", "// TODO: old\n// MINE: new\n");
+        write(root, "b.rs", "// TODO: old\n");
+        let line = "let todo = not_one(of, the, keywords); // nothing here\n";
+        write(root, "huge/0.rs", line.repeat((2 << 20) / line.len() - 1));
+        for link in 1..BIG {
+            fs::hard_link(root.join("huge/0.rs"), root.join(format!("huge/{link}.rs"))).unwrap();
+        }
+    });
+    let panel = app.open(cx);
+    until_view(cx, &panel, "the scan", |view| {
+        idle(view) && status(view) == "2 TODOs in 2 files."
+    });
+    app.set_settings(cx, &settings("\"MINE\"", ""));
+    until_view(cx, &panel, "the settings' scan", |view| {
+        status(view).starts_with("Scanning") && node(view, "cancel").is_some()
+    });
+    app.press_button(cx, &panel);
+    let cancelled = "Scan cancelled. 2 TODOs in 2 files.";
+    until_view(cx, &panel, "the cancelled scan", |view| {
+        idle(view) && status(view) == cancelled
+    });
+    app.click_rail(cx);
+    app.click_rail(cx);
+    std::thread::sleep(Duration::from_millis(100));
+    let view = until_view(cx, &panel, "the panel again", |_| true);
+    assert_eq!(status(&view), cancelled);
+
+    // A save resumes it, and it is every file again, under the new settings.
+    fs::remove_dir_all(app.root.join("huge")).unwrap();
+    let file = app.root.join("b.rs");
+    cx.update_window(app.window, |_, window, cx| {
+        let pane = app.workbench.read(cx).pane().clone();
+        pane.update(cx, |pane, cx| pane.open(file.clone(), window, cx))
+    })
+    .unwrap();
+    until(cx, "the file to open", |cx| {
+        app.opened(cx).is_some_and(|(path, _)| path == file)
+    });
+    let saving = cx.update_window(app.window, |_, window, cx| {
+        let editor = app.workbench.read(cx).active_editor(cx).unwrap().clone();
+        editor.update(cx, |editor, cx| {
+            (editor.model_mut().buffer_mut()).edit([(0..0, "\n")], Origin::User);
+            editor.save(window, cx)
+        })
+    });
+    draw(cx, &app);
+    drop(saving);
+    until_view(cx, &panel, "the whole scan", |view| {
+        idle(view) && status(view) == "1 TODO in 1 file."
+    });
+}

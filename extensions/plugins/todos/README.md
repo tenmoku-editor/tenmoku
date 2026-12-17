@@ -10,7 +10,9 @@ each file. Expand a file to see its items, and double-click one, or press
 Enter on it, to open its line. **Refresh** scans again.
 
 A saved file is looked in again by itself: at once while the panel is shown,
-and when it is next shown otherwise.
+and when it is next shown otherwise. A scan cancelled or failed isn't started
+again by showing the panel: **Refresh**, the next save or a change of settings
+does.
 
 ## Capabilities
 
@@ -42,6 +44,8 @@ Changing either scans again.
 ## Limits
 
 - Files over 2 MiB, files that aren't text, and links are left out.
+- A file is read in the encoding the editor would detect, with its line endings,
+  so an item opens at its place.
 - It lists at most 1,000 items of a file and 10,000 in all, and shows at most
   3,000 rows at once.
 - It doesn't know a language's comments: a keyword in a string counts too. Nor

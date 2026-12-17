@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use todos_core::{FileKey, Globs, Hit, Keywords, Results};
+use todos_core::{FileKey, Globs, Hit, Keywords, Pending, Results};
 use view::Bar;
 use walk::{Found, Wanted};
 
@@ -52,8 +52,6 @@ use kiln::extension::settings;
 const PANEL: &str = "todos";
 /// The one job: what it scans is in its args.
 const SCAN: &str = "scan";
-/// The saved files kept to look in again: more, and everything is.
-const MAX_SAVED: usize = 500;
 /// How often a job shows its progress.
 const REPORT_EVERY: Duration = Duration::from_millis(250);
 
@@ -142,35 +140,9 @@ struct Running {
     job: JobId,
     /// The files it looks in; none for all.
     files: Option<BTreeSet<String>>,
+    /// The settings it was started under, if it looks in every file.
+    settings: Option<Vec<String>>,
     cancelling: bool,
-}
-
-/// What changed since the last scan.
-#[derive(Default)]
-struct Pending {
-    all: bool,
-    files: BTreeSet<String>,
-}
-
-impl Pending {
-    fn is_empty(&self) -> bool {
-        !self.all && self.files.is_empty()
-    }
-
-    fn add(&mut self, files: impl IntoIterator<Item = String>) {
-        self.files.extend(files);
-        if self.files.len() > MAX_SAVED {
-            self.all = true;
-        }
-        if self.all {
-            self.files.clear();
-        }
-    }
-
-    fn add_all(&mut self) {
-        self.all = true;
-        self.files.clear();
-    }
 }
 
 /// How the last scan went wrong, if it did.
@@ -191,8 +163,11 @@ struct Todos {
     ended: Option<Ended>,
     /// Why the last item asked for didn't open.
     note: Option<String>,
-    /// The settings of the last full scan, to tell when they change.
+    /// The settings of the full scan the results are from, to tell when they change.
     settings: Vec<String>,
+    /// The settings of a full scan the user cancelled: a reload that changes nothing since
+    /// doesn't start it again.
+    declined: Option<Vec<String>>,
 }
 
 impl Todos {
@@ -244,18 +219,20 @@ impl Todos {
 
     /// Starts a scan of what changed, if the panel shows and none runs. Returns whether it did.
     fn scan(&mut self) -> bool {
-        if self.running.is_some() || self.shown == 0 || self.pending.is_empty() {
+        if self.running.is_some() || self.shown == 0 || !self.pending.is_ready() {
             return false;
         }
         let roots = roots();
         if roots.is_empty() {
             return false;
         }
-        let pending = std::mem::take(&mut self.pending);
         // With nothing listed yet, one file isn't what there is.
-        let files = (!pending.all && self.results.is_some()).then_some(pending.files);
-        if files.is_none() {
-            self.settings = roots.iter().map(|root| settings_text(root)).collect();
+        let files = (self.pending.take()).filter(|_| self.results.is_some());
+        let settings: Option<Vec<String>> = files
+            .is_none()
+            .then(|| roots.iter().map(|root| settings_text(root)).collect());
+        if settings.is_some() {
+            self.declined = None;
         }
         let args = wire::Args {
             files: files.as_ref().map(|files| files.iter().cloned().collect()),
@@ -276,11 +253,12 @@ impl Todos {
                 self.running = Some(Running {
                     job,
                     files,
+                    settings,
                     cancelling: false,
                 });
             }
             Err(error) => {
-                self.pending.add(files.into_iter().flatten());
+                self.pending.hold(files);
                 self.ended = Some(Ended::Failed(format!("{error:?}")));
             }
         }
@@ -306,20 +284,24 @@ impl Todos {
                     None => results.replace(found, truncated),
                     Some(_) => {
                         results.truncated |= truncated;
-                        for (key, hits) in found {
-                            results.set(key, hits);
-                        }
+                        results.update(found);
                     }
+                }
+                if let Some(settings) = running.settings {
+                    self.settings = settings;
                 }
                 // What is still listed stays expanded.
                 let listed: BTreeSet<u64> = results.files().map(|(_, file)| file.id).collect();
                 self.expanded.retain(|id| listed.contains(id));
                 self.scan();
             }
-            // Not started again by itself: Refresh does, and the next save for saved files.
+            // Not started again by itself: Refresh does, and the next change.
             Err(ended) => {
+                if matches!(ended, Ended::Cancelled) && running.settings.is_some() {
+                    self.declined = running.settings;
+                }
                 self.ended = Some(ended);
-                self.pending.add(running.files.into_iter().flatten());
+                self.pending.hold(running.files);
             }
         }
         self.show();
@@ -371,14 +353,11 @@ impl Todos {
         match event {
             PanelEvent::Shown => {
                 self.shown += 1;
-                // The first time, everything; a scan that failed or was cancelled waits for the
-                // user.
+                // The first time, everything; a scan that failed or was cancelled is held.
                 if self.results.is_none() && self.ended.is_none() {
                     self.pending.add_all();
                 }
-                if self.results.is_some() || self.ended.is_none() {
-                    self.scan();
-                }
+                self.scan();
             }
             PanelEvent::Hidden => {
                 self.shown = self.shown.saturating_sub(1);
@@ -416,15 +395,17 @@ impl Todos {
             Event::Lagged(_) => self.pending.add_all(),
             Event::ConfigReloaded => {
                 let now: Vec<String> = roots().iter().map(|root| settings_text(root)).collect();
-                if self.settings.is_empty() || now == self.settings {
+                let running = self.running.as_ref().and_then(|r| r.settings.as_ref());
+                let last = running.or(self.declined.as_ref()).unwrap_or(&self.settings);
+                if last.is_empty() || now == *last {
                     return false;
                 }
                 self.pending.add_all();
             }
             _ => return false,
         }
-        // Before the first scan there is nothing to bring up to date.
-        self.results.is_some() && self.scan()
+        // Before the panel first shows, `shown` is 0 and nothing starts.
+        self.scan()
     }
 }
 

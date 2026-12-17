@@ -3,7 +3,7 @@
 //! What the plugin does with text, and needs no host for: finding the keywords in a file,
 //! matching the excluded globs, and the results the panel lists.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// The most items listed, over every file.
 pub const MAX_ITEMS: usize = 10_000;
@@ -11,6 +11,59 @@ pub const MAX_ITEMS: usize = 10_000;
 pub const MAX_FILE_ITEMS: usize = 1_000;
 /// The most characters of an item's text listed.
 pub const MAX_LABEL_CHARS: usize = 200;
+
+/// The saved files kept to look in again: more, and everything is.
+pub const MAX_SAVED: usize = 500;
+
+/// What changed since the last scan.
+#[derive(Debug, Default)]
+pub struct Pending {
+    all: bool,
+    files: BTreeSet<String>,
+    /// A scan of these was cancelled or failed: they wait for Refresh or the next change.
+    held: bool,
+}
+
+impl Pending {
+    /// Whether there is something a scan should start for by itself.
+    pub fn is_ready(&self) -> bool {
+        !self.held && (self.all || !self.files.is_empty())
+    }
+
+    /// `files` changed, which releases what was held.
+    pub fn add(&mut self, files: impl IntoIterator<Item = String>) {
+        self.held = false;
+        self.files.extend(files);
+        if self.files.len() > MAX_SAVED {
+            self.all = true;
+        }
+        if self.all {
+            self.files.clear();
+        }
+    }
+
+    /// Anything may have changed, which releases what was held.
+    pub fn add_all(&mut self) {
+        self.held = false;
+        self.all = true;
+        self.files.clear();
+    }
+
+    /// Takes back what a scan of `files`, or of every file, didn't do, and holds it all.
+    pub fn hold(&mut self, files: Option<BTreeSet<String>>) {
+        match files {
+            Some(files) => self.add(files),
+            None => self.add_all(),
+        }
+        self.held = true;
+    }
+
+    /// Takes what there is to scan: the files, or none for every file.
+    pub fn take(&mut self) -> Option<BTreeSet<String>> {
+        let taken = std::mem::take(self);
+        (!taken.all).then_some(taken.files)
+    }
+}
 
 /// One keyword found: where it is, and the text listed for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,11 +410,19 @@ impl Results {
         }
     }
 
-    /// Has `key`'s items be `hits`: no hits, and it isn't listed.
-    pub fn set(&mut self, key: FileKey, hits: Vec<Hit>) {
-        let before = self.files.remove(&key);
-        self.items -= before.as_ref().map_or(0, |file| file.items.len());
-        self.insert(key, hits, before);
+    /// Has each of `found`'s files list its hits: no hits, and it isn't listed. All their old
+    /// items make room before any new one is kept.
+    pub fn update(&mut self, found: Vec<(FileKey, Vec<Hit>)>) {
+        let found: Vec<_> = (found.into_iter())
+            .map(|(key, hits)| {
+                let before = self.files.remove(&key);
+                self.items -= before.as_ref().map_or(0, |file| file.items.len());
+                (key, hits, before)
+            })
+            .collect();
+        for (key, hits, before) in found {
+            self.insert(key, hits, before);
+        }
     }
 
     fn insert(&mut self, key: FileKey, mut hits: Vec<Hit>, before: Option<FileItems>) {
