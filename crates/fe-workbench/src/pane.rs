@@ -31,9 +31,10 @@ use fe_ui::{
 };
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, DragMoveEvent, Entity, EntityId,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement as _, Pixels, PromptLevel, Render, SharedString,
-    Styled as _, Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder as _,
+    EventEmitter, FocusHandle, Focusable, Global, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Pixels, PromptLevel, Render,
+    SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div,
+    prelude::FluentBuilder as _,
 };
 use kiln::ViewCommands as _;
 use kiln_l10n::{Text, text, tr};
@@ -41,9 +42,12 @@ pub use kiln_shell::PaneEvent;
 use kiln_shell::{ItemHandle, ItemId, PaneState, PaneView};
 
 use crate::{
+    Workbench,
     closed_editors::{ClosedEditor, SharedClosedEditors, ViewState},
-    csv_table::Kind,
-    csv_table_view::{CSV_TABLE_CONTEXT, CsvTableView, SHOW_TABLE_TO_SIDE, TOGGLE_TABLE},
+    csv_table::{Kind, MAX_BYTES},
+    csv_table_view::{
+        CSV_TABLE_CONTEXT, CsvTableView, SHOW_TABLE_TO_SIDE, TOGGLE_TABLE, new_table,
+    },
     find_bar::{FindBar, FindOp},
     in_place::{self, InPlaceKind, InPlaceView},
     loader::{self, Opened},
@@ -272,6 +276,27 @@ pub struct Pane {
     crumb_icon_colors: Vec<Option<gpui::Hsla>>,
     #[cfg(test)]
     last_tooltip: Rc<std::cell::RefCell<Option<String>>>,
+}
+
+/// The editors whose tabs have settled whether they open as a table
+/// ([`Pane::open_tables`]): each once, so a tab keeps what it shows as it
+/// moves to another pane or the setting changes.
+#[derive(Default)]
+struct Settled(HashMap<EntityId, Subscription>);
+
+impl Global for Settled {}
+
+/// Settles what `editor`'s tab shows. Whether it wasn't settled already.
+fn settle(editor: &Entity<EditorView>, cx: &mut App) -> bool {
+    let id = editor.entity_id();
+    if cx.default_global::<Settled>().0.contains_key(&id) {
+        return false;
+    }
+    let released = cx.observe_release(editor, move |_, cx| {
+        cx.default_global::<Settled>().0.remove(&id);
+    });
+    cx.default_global::<Settled>().0.insert(id, released);
+    true
 }
 
 /// Saves the file, in the editor and in the view shown in its place.
@@ -679,6 +704,43 @@ impl Pane {
             window.focus(&focus, cx);
         }
         cx.notify();
+    }
+
+    /// Shows each new csv or tsv tab's table in its editor's place, focused
+    /// if the editor is, as `editor.open_csv_as_table` says. An untitled
+    /// editor and a file over [`MAX_BYTES`] stay text. A tab whose language
+    /// is still loading waits for it.
+    fn open_tables(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workbench) = window.root::<Workbench>().flatten() else {
+            return;
+        };
+        for tab in &mut self.tabs {
+            let Some(editor) = tab.editor().cloned() else {
+                continue;
+            };
+            if editor.read(cx).is_loading_language() || !settle(&editor, cx) {
+                continue;
+            }
+            let view = editor.read(cx);
+            if !self.settings.open_csv_as_table
+                || tab.in_place.is_some()
+                || view.model().path().is_none()
+                || view.model().text().len() > MAX_BYTES
+            {
+                continue;
+            }
+            let Some(kind) = Kind::of(view) else {
+                continue;
+            };
+            let focused = editor.focus_handle(cx).is_focused(window);
+            let table = InPlaceView::Table(new_table(&editor, kind, &workbench, window, cx));
+            if focused {
+                window.focus(&table.focus_handle(cx), cx);
+            }
+            in_place::set_in_place(&editor, Some(table.clone()), cx);
+            tab.in_place = Some(table);
+            cx.notify();
+        }
     }
 
     /// The active tab's editor, unless a file being opened or a read error
@@ -1528,6 +1590,7 @@ impl Pane {
                 self.add(model, cx);
                 self.tabs.len() - 1
             };
+            self.open_tables(window, cx);
             let ix = match place {
                 Some(after) if !preview => {
                     self.reorder_item(ix, Some(after), window, cx);
@@ -1712,6 +1775,7 @@ impl Pane {
                     self.sync_tabs(cx);
                     ix
                 });
+                self.open_tables(window, cx);
                 if intent == Some(Intent::Keep) {
                     self.pin_item(ix, cx);
                 }
@@ -1781,6 +1845,7 @@ impl Pane {
             return;
         };
         // A place in the text shows the text.
+        settle(&editor, cx);
         if let Some(view) = self.tabs[ix].in_place.take() {
             in_place::set_in_place(&editor, None, cx);
             if view.focus_handle(cx).contains_focused(window, cx) {
@@ -2290,6 +2355,14 @@ impl Pane {
         model.set_scroll_off(self.settings.cursor_surrounding_lines);
         model.set_cursor_line(self.settings.cursor_line);
         model.set_auto_close(self.settings.auto_close_pairs);
+        // A language not used yet loads in the background. A csv or tsv
+        // file's table needs it as its tab lands, before any place shows.
+        if self.settings.open_csv_as_table
+            && let Some(name) = model.path().and_then(fe_syntax::language_name_for_path)
+            && matches!(name, "csv" | "tsv")
+        {
+            fe_syntax::language_by_name(name);
+        }
         let theme = self.theme.clone();
         let settings = self.settings.clone();
         cx.new(|cx| {
@@ -3030,6 +3103,7 @@ impl PaneView for Pane {
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window = Some(window.window_handle());
+        self.open_tables(window, cx);
         crate::peek::sync(self, cx);
         crate::notebook::sync(self, self.settings.notebook_cells, cx);
         self.state.end_hover(cx);

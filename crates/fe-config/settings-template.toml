@@ -131,6 +131,9 @@
 # Colour each local variable and parameter by a hash of its name.
 # rainbow_variables = false
 
+# CSV and TSV files open as a table. Off, they open as text.
+# open_csv_as_table = true
+
 # Which spaces and tabs show a mark, in the theme's whitespace colour: "none",
 # "boundary" (all but a single space between words), "selection" (only those
 # selected), "trailing" (only those after a row's last other character) or

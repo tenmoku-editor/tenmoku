@@ -6,8 +6,17 @@ use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_gpui::{EditorView, commands::RunCommand};
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
 
-use super::reassigned_underline::{open, settle, workbench, write};
+use super::csv_opens_as_table::set_open_as_table;
+use super::reassigned_underline::{open, settle, write};
 use super::{draw, toasts};
+use crate::Workbench;
+
+/// [`super::reassigned_underline::workbench`], csv files opening as text.
+fn workbench(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext) {
+    let (workbench, cx) = super::reassigned_underline::workbench(cx);
+    set_open_as_table(&workbench, false, cx);
+    (workbench, cx)
+}
 
 /// Where the last frame drew the caret at `offset`, from the left.
 fn x(editor: &Entity<EditorView>, offset: usize, cx: &mut VisualTestContext) -> f32 {

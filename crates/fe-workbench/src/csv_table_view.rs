@@ -992,6 +992,28 @@ impl PaneItem for CsvTableView {
     }
 }
 
+/// A table view of `source`, which `workbench` shows: to the side, or in
+/// the editor's place.
+pub(crate) fn new_table(
+    source: &Entity<EditorView>,
+    kind: Kind,
+    workbench: &Entity<Workbench>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<CsvTableView> {
+    let editor = source.read(cx);
+    let start = Start {
+        source: source.downgrade(),
+        path: editor.model().path().map(Path::to_owned),
+        separator: kind.separator(),
+        theme: editor.theme().clone(),
+        sheet: Arc::default(),
+        shown: None,
+        header: true,
+    };
+    cx.new(|cx| CsvTableView::new(start, workbench, window, cx))
+}
+
 impl Workbench {
     /// `csv.show_table_to_side`: opens the active csv or tsv editor's table
     /// view in the pane to its right, split off if there's none, and
@@ -1081,7 +1103,7 @@ impl Workbench {
         });
     }
 
-    /// A table view of `source`: to the side, or in its place.
+    /// [`new_table`] for this workbench.
     fn new_csv_table(
         &self,
         source: &Entity<EditorView>,
@@ -1089,18 +1111,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<CsvTableView> {
-        let editor = source.read(cx);
-        let start = Start {
-            source: source.downgrade(),
-            path: editor.model().path().map(Path::to_owned),
-            separator: kind.separator(),
-            theme: editor.theme().clone(),
-            sheet: Arc::default(),
-            shown: None,
-            header: true,
-        };
-        let workbench = cx.entity();
-        cx.new(|cx| CsvTableView::new(start, &workbench, window, cx))
+        new_table(source, kind, &cx.entity(), window, cx)
     }
 
     /// Selects `range` in `source`, in the pane showing it, scrolled to and
@@ -1237,6 +1248,7 @@ mod tests {
             file: None,
         };
         let (workbench, cx, _) = crate::tests::open(cx, launch);
+        crate::tests::csv_opens_as_table::set_open_as_table(&workbench, false, cx);
         let pane = workbench.read_with(cx, |workbench, _| workbench.pane().clone());
         cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(path, window, cx)));
         settle(cx);

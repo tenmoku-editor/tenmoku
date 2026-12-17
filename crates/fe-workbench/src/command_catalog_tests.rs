@@ -950,6 +950,7 @@ fn the_csv_command_is_cataloged_and_listed_in_csv_editors(cx: &mut TestAppContex
         );
     }
     let (dir, workbench, cx) = opened(cx);
+    crate::tests::csv_opens_as_table::set_open_as_table(&workbench, false, cx);
     let in_text = listed(&workbench, cx);
     for id in CSV_COMMANDS {
         assert!(!in_text.iter().any(|listed| listed == id), "{id}");

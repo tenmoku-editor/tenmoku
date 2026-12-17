@@ -571,6 +571,13 @@ Run a Python file's `# %%` cells as a notebook's: a Run Cell and Run Below heade
 - Type: boolean
 - Default: `true`
 
+### `editor.open_csv_as_table`
+
+CSV and TSV files open as a table. Off, they open as text.
+
+- Type: boolean
+- Default: `true`
+
 ### `editor.persistent_undo`
 
 Keep each file's undo history on disk when it's saved or closed, so `u` and `<C-r>` reach edits made before it was last closed, as nvim's `undofile`. History is kept only while the file's text is what it was left at; one changed outside the editor starts with none. Off, none is read or written, and none kept is removed.

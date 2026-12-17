@@ -1456,6 +1456,8 @@ pub struct EditorSettings {
     /// same name is the same colour everywhere (JetBrains' semantic
     /// highlighting). Off by default.
     pub rainbow_variables: bool,
+    /// CSV and TSV files open as a table. Off, they open as text.
+    pub open_csv_as_table: bool,
     /// The minimap: the whole file drawn small beside the text, VS Code's
     /// `editor.minimap.*`.
     pub minimap: MinimapSettings,
@@ -1873,6 +1875,7 @@ impl Default for EditorSettings {
             underline_reassigned: true,
             shade_embedded: false,
             rainbow_variables: false,
+            open_csv_as_table: true,
             minimap: MinimapSettings::default(),
             sticky_scroll: StickyScrollSettings::default(),
             completion: CompletionSettings::default(),

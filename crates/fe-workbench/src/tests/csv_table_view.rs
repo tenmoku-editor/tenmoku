@@ -10,6 +10,7 @@ use gpui::{
     VisualTestContext,
 };
 
+use super::csv_opens_as_table::set_open_as_table;
 use super::draw;
 use super::reassigned_underline::{open, workbench, write};
 use crate::{
@@ -63,6 +64,7 @@ fn opened<'a>(
     let dir = tempfile::tempdir().unwrap();
     let path = write(&dir, name, text);
     let (workbench, cx) = workbench(cx);
+    set_open_as_table(&workbench, false, cx);
     let editor = open(&workbench, &path, cx);
     show_table(cx);
     let view = table(&workbench, cx);

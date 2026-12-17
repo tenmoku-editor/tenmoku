@@ -127,6 +127,8 @@ settings-template-editor-shade_embedded = Shade code in another language than th
 
 settings-template-editor-rainbow_variables = Colour each local variable and parameter by a hash of its name.
 
+settings-template-editor-open_csv_as_table = CSV and TSV files open as a table. Off, they open as text.
+
 settings-template-editor-render_whitespace =
     Which spaces and tabs show a mark, in the theme's whitespace colour: "none",
     "boundary" (all but a single space between words), "selection" (only those

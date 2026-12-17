@@ -149,6 +149,7 @@ mod compare_folders_entry;
 mod compare_folders_open_changes;
 mod completion_as_you_type;
 mod completion_words;
+pub(crate) mod csv_opens_as_table;
 mod csv_records;
 mod csv_table;
 mod csv_table_in_place;

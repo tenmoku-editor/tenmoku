@@ -10,15 +10,15 @@ use std::{fs, path::Path};
 use fe_command::{ContextFrame, ContextStack, Invocation, Source};
 use fe_gpui::{EditorView, commands::RunCommand};
 use fe_ui::Icon;
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 
-use super::{draw, reassigned_underline::settle};
+use super::{csv_opens_as_table::set_open_as_table, draw, reassigned_underline::settle};
 use crate::{
     Pane, Workbench,
     csv_table_view::CsvTableView,
     workbench_commands::markdown_preview_buttons_tests::{
-        STANDARD, activate, active_editor, button, click, icon, is_focused, last_run, opened, pane,
-        panes, run_in, strip, tooltip,
+        STANDARD, activate, active_editor, button, click, icon, is_focused, last_run, pane, panes,
+        run_in, strip, tooltip,
     },
 };
 
@@ -26,6 +26,33 @@ use crate::{
 const PEOPLE: &str = "name,age\nAlice,30\nBob,10\n";
 
 const TABLE: [&str; 2] = ["csv-toggle", "csv-side"];
+
+/// [`markdown_preview_buttons_tests::opened`], with csv and tsv files
+/// opening as text.
+///
+/// [`markdown_preview_buttons_tests::opened`]: crate::workbench_commands::markdown_preview_buttons_tests::opened
+fn opened<'a>(
+    files: &[(&str, &str)],
+    cx: &'a mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    Entity<Workbench>,
+    &'a mut VisualTestContext,
+) {
+    let (dir, workbench, cx) =
+        crate::workbench_commands::markdown_preview_buttons_tests::opened(&[], cx);
+    set_open_as_table(&workbench, false, cx);
+    let pane = pane(&workbench, cx);
+    for (name, text) in files {
+        fs::write(dir.path().join(name), text).unwrap();
+        let path = root(&workbench, cx).join(name);
+        cx.update(|window, cx| pane.update(cx, |pane, cx| pane.open(path, window, cx)));
+        draw(cx);
+    }
+    cx.update(|window, cx| window.focus(&workbench.focus_handle(cx), cx));
+    draw(cx);
+    (dir, workbench, cx)
+}
 
 /// The table view shown in the place of `pane`'s active tab's editor.
 fn in_place(pane: &Entity<Pane>, cx: &mut VisualTestContext) -> Option<Entity<CsvTableView>> {

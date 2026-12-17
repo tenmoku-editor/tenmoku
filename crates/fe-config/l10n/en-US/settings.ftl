@@ -394,6 +394,8 @@ settings-editor-notebook_cells =
     Below header above each cell marker, shift-enter to run a cell, and
     its output under it.
 
+settings-editor-open_csv_as_table = CSV and TSV files open as a table. Off, they open as text.
+
 settings-editor-persistent_undo =
     Keep each file's undo history on disk when it's saved or closed, so
     `u` and `<C-r>` reach edits made before it was last closed, as nvim's
