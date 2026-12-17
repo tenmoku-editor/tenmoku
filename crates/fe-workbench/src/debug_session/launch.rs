@@ -132,10 +132,24 @@ pub(crate) fn session_options_with(
 /// was handed it (its command, arguments and environment, without the
 /// user's overrides), which the session's launcher holds its every launch
 /// to ([`crate::debug_consent::gate`]).
+#[cfg(test)]
 pub(crate) fn session_options_from(
     resolve: Resolve,
     extension: &HandedAdapters,
     java: Option<JavaLaunch>,
+) -> Result<(SessionOptions, Option<AdapterSpec>), String> {
+    session_options_on(resolve, extension, java, false)
+}
+
+/// As [`session_options_from`], for a remote window if `remote`: adapter
+/// commands are the host's to find, so they're left as written, not
+/// looked up or rewritten to a path of this machine's, and an adapter only
+/// the host has is accepted.
+pub(crate) fn session_options_on(
+    resolve: Resolve,
+    extension: &HandedAdapters,
+    java: Option<JavaLaunch>,
+    remote: bool,
 ) -> Result<(SessionOptions, Option<AdapterSpec>), String> {
     let Resolve {
         config,
@@ -166,7 +180,10 @@ pub(crate) fn session_options_from(
             })?
         }
     };
-    let registry = registry_with(&specs, extension, &settings, login);
+    let mut registry = registry_with(&specs, extension, &settings, login);
+    if remote {
+        registry = registry.on_remote_host();
+    }
     // Project-specific adapter resources (a root `.venv`, the toolchain
     // `rustc` runs in) are the workspace's, wherever the program runs.
     let context = AdapterContext::new(&root);

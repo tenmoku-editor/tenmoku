@@ -1706,12 +1706,16 @@ impl Workbench {
             // Taken just before the launch.
             breakpoints: BTreeMap::new(),
         };
+        let remote = matches!(
+            self.location,
+            Some(fe_config::recent::ProjectLocation::Remote { .. })
+        );
         let resolving = cx.background_spawn(async move {
             let java = match java {
                 Some(java) => Some(java.run().await?),
                 None => None,
             };
-            launch::session_options_from(resolve, &extension, java)
+            launch::session_options_on(resolve, &extension, java, remote)
         });
         let attach = match config.request {
             Request::Attach(Some(Pid::Id(pid))) => Some(pid),

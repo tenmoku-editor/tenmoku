@@ -334,6 +334,8 @@ pub struct Registry {
     login: Arc<LoginPath>,
     runner: Arc<dyn Runner>,
     os: HostOs,
+    /// Programs are the remote host's to find: see [`Registry::on_remote_host`].
+    remote: bool,
 }
 
 impl std::fmt::Debug for Registry {
@@ -360,7 +362,17 @@ impl Registry {
             login,
             runner: Arc::new(SystemRunner::new()),
             os: HostOs::current(),
+            remote: false,
         }
+    }
+
+    /// For a remote window: each adapter's command is left as written, to be
+    /// found on the host by its launcher (its `which` and login `PATH`),
+    /// and is accepted without a lookup on this machine, which has neither
+    /// the host's programs nor its toolchain.
+    pub fn on_remote_host(mut self) -> Self {
+        self.remote = true;
+        self
     }
 
     /// Running `rustc` and `xcrun` through `runner`.
@@ -555,6 +567,7 @@ impl Registry {
             };
         }
         let found = match program {
+            _ if self.remote => Some(spec.command.clone()),
             Program::Command => self.lookup(&spec, &search, &context.root),
             Program::Python => {
                 spec.command =
@@ -593,7 +606,7 @@ impl Registry {
             };
         }
         spec.command = found;
-        if rust_formatters && context.language.as_deref() == Some("rust") {
+        if rust_formatters && !self.remote && context.language.as_deref() == Some("rust") {
             spec.init_commands.extend(self.rust_init_commands(context));
         }
         Adapter {
