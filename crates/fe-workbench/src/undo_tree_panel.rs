@@ -15,6 +15,12 @@
 //!   painter), its change number, how long ago it was made, the bytes it
 //!   inserted and removed, a mark if it was saved, and a mark on the
 //!   current state. The rows are a kiln-ui [`List`].
+//! - **Acting.** Confirming a row (Enter, a click, or `o` with vim on) goes
+//!   to its state as nvim's `:undo N` does ([`EditorModel::undo_to`]), so
+//!   undo then follows its branch; a walk that would clobber a later edit
+//!   changes nothing and says so. Shift-Enter restores the state's text as
+//!   one new edit. `q` with vim on, or Escape, hides the panel and focuses
+//!   the editor.
 //! - **Following.** It shows the active editor's tree for the edits made
 //!   in that editor, the user's ([`Origin::User`]). The Workbench tells it
 //!   what to follow each frame ([`Workbench::follow_undo_tree`]), as it
@@ -28,20 +34,25 @@
 use std::time::{Duration, SystemTime};
 
 use fe_buffer::{BufferEvent, BufferId, Origin, Subscription, UndoTree};
+use fe_editor::EditorModel;
 use fe_git::graph::{GraphLayout, GraphRow};
+use fe_gpui::{EditorView, pane_item::file_name};
 use fe_ui::{EmptyState, Icon, List, ListRow, OwnedRows, RowState, RowsOwner};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Window, div, px, svg,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    Styled as _, WeakEntity, Window, div, px, svg,
 };
 use kiln_l10n::{tr, verbatim};
 
 use crate::{
     DockPanel, Workbench,
     dock::{DockOp, SidebarPanel},
-    workbench::git_commands::git_log::{GraphColors, RowsProbe, cell_lanes, graph_cell},
-    workbench_commands::local_history_view::{stamp, when},
+    workbench::{
+        git_commands::git_log::{GraphColors, RowsProbe, cell_lanes, graph_cell},
+        toast::{self, Toast},
+    },
+    workbench_commands::local_history_view::{restore_edits, stamp, when},
 };
 
 /// The panel in the sidebar: on the rail once it has shown; focused when
@@ -172,6 +183,21 @@ impl Row {
     }
 }
 
+/// Ends `editor`'s pending vim command, visual mode and insert session, as
+/// an edit of its host's does, dropping any unused autoindent now rather than
+/// under a walk or a restore. It scrolls the caret into view on the next
+/// frame.
+fn settle(editor: &mut EditorView, cx: &mut Context<EditorView>) {
+    editor.edit_and_reveal(|_| Vec::new(), cx);
+}
+
+/// What the panel does to a row's state.
+#[derive(Clone, Copy)]
+enum Act {
+    GoTo,
+    Restore,
+}
+
 /// What the panel was last told to follow: whether it shows, and the
 /// active editor's buffer, if one is active, as of its last history change
 /// and save.
@@ -199,6 +225,7 @@ struct Saves {
 }
 
 pub(crate) struct UndoTreePanel {
+    workbench: WeakEntity<Workbench>,
     /// What it was last told to follow; none before the first follow.
     followed: Option<Followed>,
     /// The active buffer's saves; none with no text editor active.
@@ -218,11 +245,12 @@ pub(crate) struct UndoTreePanel {
 }
 
 impl UndoTreePanel {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        let rows = OwnedRows::new(cx.weak_entity());
+    pub(crate) fn new(workbench: WeakEntity<Workbench>, cx: &mut Context<Self>) -> Self {
+        let rows = OwnedRows::new(cx.weak_entity()).confirm_on_click(true);
         let list = cx.new(|cx| List::new(rows, cx));
         let focus = list.focus_handle(cx);
         Self {
+            workbench,
             followed: None,
             saves: None,
             editor: false,
@@ -264,6 +292,60 @@ impl UndoTreePanel {
         let saved = |event: &&BufferEvent| matches!(event, BufferEvent::Saved { .. });
         saves.count += events.iter().filter(saved).count() as u64;
         saves.count
+    }
+
+    /// Selects the current state's row.
+    fn select_current(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.rows.iter().position(|row| row.current) else {
+            return;
+        };
+        self.list.update(cx, |list, cx| list.select(ix, cx));
+    }
+
+    /// Does `act` to the state of row `ix`, once the list is free to be
+    /// read and updated.
+    fn act(&self, ix: usize, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(seq) = self.rows.get(ix).map(|row| row.seq) else {
+            return;
+        };
+        let Some(buffer) = self.followed.and_then(|followed| followed.at) else {
+            return;
+        };
+        let (workbench, buffer) = (self.workbench.clone(), buffer.buffer);
+        window.defer(cx, move |window, cx| {
+            workbench
+                .update(cx, |workbench, cx| match act {
+                    Act::GoTo => workbench.go_to_undo_state(buffer, seq, cx),
+                    Act::Restore => workbench.restore_undo_state(buffer, seq, window, cx),
+                })
+                .ok();
+        });
+    }
+
+    /// Shift-Enter restores the selected state, and `q` with vim on, or
+    /// Escape, hides the panel. Every other key is the list's.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        match keystroke.key.as_str() {
+            "enter" if modifiers == gpui::Modifiers::shift() => {
+                if let Some(ix) = self.list.read(cx).selected() {
+                    self.act(ix, Act::Restore, window, cx);
+                }
+            }
+            key if !modifiers.modified()
+                && (key == "escape" || key == "q" && fe_gpui::vim_enabled(cx)) =>
+            {
+                let workbench = self.workbench.clone();
+                window.defer(cx, move |window, cx| {
+                    workbench
+                        .update(cx, |workbench, cx| workbench.hide_undo_tree(window, cx))
+                        .ok();
+                });
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     /// Whether `followed` is what it was last told to follow.
@@ -353,8 +435,17 @@ impl RowsOwner for UndoTreePanel {
             .into_any_element()
     }
 
-    /// Nothing yet: going to a state is part 2's.
-    fn list_row_confirmed(&mut self, _: usize, _: u64, _: &mut Window, _: &mut Context<Self>) {}
+    fn list_row_confirmed(
+        &mut self,
+        ix: usize,
+        stamp: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if stamp == self.read {
+            self.act(ix, Act::GoTo, window, cx);
+        }
+    }
 
     fn list_name(&self, _: &App) -> SharedString {
         tr!("workbench-undo-tree-list")
@@ -386,6 +477,7 @@ impl Render for UndoTreePanel {
         };
         div()
             .debug_selector(|| "sidebar-panel".into())
+            .on_key_down(cx.listener(Self::on_key_down))
             .flex_1()
             .min_w_0()
             .h_full()
@@ -405,7 +497,8 @@ impl Workbench {
     /// hasn't been.
     pub(crate) fn show_undo_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dock().read(cx).undo_tree().is_none() {
-            let panel = cx.new(UndoTreePanel::new);
+            let workbench = cx.weak_entity();
+            let panel = cx.new(|cx| UndoTreePanel::new(workbench, cx));
             self.dock()
                 .update(cx, |dock, cx| dock.set_undo_tree(panel.clone(), cx));
         }
@@ -427,6 +520,124 @@ impl Workbench {
             self.hide_undo_tree(window, cx);
         } else {
             self.show_undo_tree(window, cx);
+        }
+    }
+
+    /// The active editor, if its buffer is `buffer`, the one the panel's
+    /// rows are of.
+    fn undo_tree_editor(&self, buffer: BufferId, cx: &App) -> Option<gpui::Entity<EditorView>> {
+        let editor = self.active_editor(cx)?;
+        (editor.read(cx).model().buffer().id() == buffer).then(|| editor.clone())
+    }
+
+    /// Takes `buffer` to its state `seq`, as [`EditorModel::undo_to`] does:
+    /// tree navigation, not a new edit. The current state is left alone.
+    fn go_to_undo_state(&mut self, buffer: BufferId, seq: u64, cx: &mut Context<Self>) {
+        let Some(editor) = self.undo_tree_editor(buffer, cx) else {
+            return;
+        };
+        let conflict = {
+            let buffer = editor.read(cx).model().buffer();
+            if buffer.undo_tree(&Origin::User).current == seq {
+                return;
+            }
+            // A walk that would be refused leaves the vim session alone too.
+            buffer.text_at(&Origin::User, seq).err()
+        };
+        if let Some(error) = conflict {
+            return toast::show(cx, Toast::info(error.to_string()));
+        }
+        let walked = editor.update(cx, |editor, cx| {
+            settle(editor, cx);
+            editor.model_mut().undo_to(seq)
+        });
+        if let Err(error) = walked {
+            return toast::show(cx, Toast::info(error.to_string()));
+        }
+        self.reselect_undo_state(buffer, cx);
+    }
+
+    /// Turns `buffer`'s text into that of its state `seq` as one new edit of
+    /// only what differs ([`restore_edits`], diffed off the main thread). If
+    /// the buffer changes meanwhile, nothing is restored and a toast says
+    /// so. Focus stays wherever it is by then.
+    fn restore_undo_state(
+        &mut self,
+        buffer: BufferId,
+        seq: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.undo_tree_editor(buffer, cx) else {
+            return;
+        };
+        // A restore that would be refused leaves the vim session alone.
+        let conflict = (editor.read(cx).model().buffer())
+            .text_at(&Origin::User, seq)
+            .err();
+        if let Some(error) = conflict {
+            return toast::show(cx, Toast::info(error.to_string()));
+        }
+        // Before the text is read, so applying the edits changes nothing
+        // under them.
+        editor.update(cx, settle);
+        let (current, state, version) = {
+            let buffer = editor.read(cx).model().buffer();
+            let state = buffer.text_at(&Origin::User, seq);
+            (buffer.text().clone(), state, buffer.version())
+        };
+        let state = match state {
+            Ok(Some(state)) => state,
+            Ok(None) => return,
+            Err(error) => return toast::show(cx, Toast::info(error.to_string())),
+        };
+        let edits =
+            cx.background_spawn(
+                async move { restore_edits(&current.to_string(), &state.to_string()) },
+            );
+        cx.spawn_in(window, async move |workbench, cx| {
+            let edits = edits.await;
+            workbench
+                .update(cx, |workbench, cx| {
+                    // Checked first, as even an empty edit ends the vim
+                    // session; and again after that, for the edits' offsets.
+                    let mut moved = editor.read(cx).model().buffer().version() != version;
+                    if !moved {
+                        editor.update(cx, |editor, cx| {
+                            let plan = |model: &EditorModel| {
+                                moved = model.buffer().version() != version;
+                                if moved { Vec::new() } else { edits }
+                            };
+                            editor.edit_and_reveal(plan, cx)
+                        });
+                    }
+                    if moved {
+                        let name = file_name(editor.read(cx).model().path());
+                        let message = tr!(
+                            "workbench-navigation-local-history-restore-moved",
+                            name = name
+                        );
+                        let detail = tr!("workbench-navigation-local-history-restore-moved-detail");
+                        let toast = Toast::info(message.to_string()).detail(detail.to_string());
+                        return toast::show(cx, toast);
+                    }
+                    workbench.reselect_undo_state(buffer, cx);
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the tree again now and selects its current state, if the panel
+    /// still shows `buffer`'s.
+    fn reselect_undo_state(&mut self, buffer: BufferId, cx: &mut Context<Self>) {
+        let shown = self.tool_shown(DockPanel::UndoTree.id(), cx);
+        if !shown || self.undo_tree_editor(buffer, cx).is_none() {
+            return;
+        }
+        self.follow_undo_tree(cx);
+        if let Some(panel) = self.dock().read(cx).undo_tree().cloned() {
+            panel.update(cx, |panel, cx| panel.select_current(cx));
         }
     }
 
@@ -518,3 +729,7 @@ impl UndoTreePanel {
 #[cfg(test)]
 #[path = "undo_tree_panel_tests.rs"]
 mod undo_tree_panel_tests;
+
+#[cfg(test)]
+#[path = "undo_tree_actions_tests.rs"]
+mod undo_tree_actions_tests;

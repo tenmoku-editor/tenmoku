@@ -22,7 +22,10 @@ const TEXT: &str = "one\n";
 
 /// A window on `root` holding `a.txt` and `b.txt`, with `a.txt` open and
 /// focused.
-fn window(cx: &mut TestAppContext, root: &Path) -> (Entity<Workbench>, VisualTestContext) {
+pub(super) fn window(
+    cx: &mut TestAppContext,
+    root: &Path,
+) -> (Entity<Workbench>, VisualTestContext) {
     for name in ["a.txt", "b.txt"] {
         std::fs::write(root.join(name), TEXT).unwrap();
     }
@@ -57,7 +60,7 @@ fn open(workbench: &Entity<Workbench>, path: &Path, cx: &mut VisualTestContext) 
 }
 
 /// Runs the typed command `id`.
-fn run(id: &str, cx: &mut VisualTestContext) {
+pub(super) fn run(id: &str, cx: &mut VisualTestContext) {
     let run = RunCommand(
         Invocation::of(id)
             .unwrap()
@@ -75,19 +78,25 @@ fn ex(line: &str, cx: &mut VisualTestContext) {
     draw(cx);
 }
 
-fn editor(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Entity<EditorView> {
+pub(super) fn editor(
+    workbench: &Entity<Workbench>,
+    cx: &mut VisualTestContext,
+) -> Entity<EditorView> {
     (workbench.read_with(cx, |workbench, cx| workbench.active_editor(cx).cloned()))
         .expect("an editor is shown")
 }
 
-fn panel(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Entity<UndoTreePanel> {
+pub(super) fn panel(
+    workbench: &Entity<Workbench>,
+    cx: &mut VisualTestContext,
+) -> Entity<UndoTreePanel> {
     workbench.read_with(cx, |workbench, cx| {
         (workbench.dock().read(cx).undo_tree().cloned()).expect("the panel was made")
     })
 }
 
 /// Whether the panel shows, and whether it has focus.
-fn shown(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> (bool, bool) {
+pub(super) fn shown(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> (bool, bool) {
     let visible = workbench.read_with(cx, |workbench, cx| {
         workbench.tool_shown(DockPanel::UndoTree.id(), cx)
     });
@@ -96,12 +105,12 @@ fn shown(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> (bool, bo
     (visible, focused)
 }
 
-fn editor_focused(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> bool {
+pub(super) fn editor_focused(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> bool {
     let editor = editor(workbench, cx);
     cx.update(|window, cx| editor.focus_handle(cx).contains_focused(window, cx))
 }
 
-fn focus_editor(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) {
+pub(super) fn focus_editor(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) {
     let editor = editor(workbench, cx);
     focus(&editor, cx);
 }
@@ -128,7 +137,7 @@ fn message(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> Option<St
 
 /// Does `change` to the active editor's buffer, without telling anything
 /// to draw: the next frame shows it.
-fn change(
+pub(super) fn change(
     workbench: &Entity<Workbench>,
     cx: &mut VisualTestContext,
     change: impl FnOnce(&mut Buffer),
@@ -139,16 +148,19 @@ fn change(
     });
 }
 
-fn edit(buffer: &mut Buffer, at: usize, text: &str) {
+pub(super) fn edit(buffer: &mut Buffer, at: usize, text: &str) {
     buffer.edit([(at..at, text)], Origin::User).unwrap();
 }
 
-fn undo(buffer: &mut Buffer) {
+pub(super) fn undo(buffer: &mut Buffer) {
     buffer.undo(|origin| *origin == Origin::User).unwrap();
 }
 
 /// Each row's change number, and whether it's saved and current.
-fn marks(panel: &Entity<UndoTreePanel>, cx: &mut VisualTestContext) -> Vec<(u64, bool, bool)> {
+pub(super) fn marks(
+    panel: &Entity<UndoTreePanel>,
+    cx: &mut VisualTestContext,
+) -> Vec<(u64, bool, bool)> {
     panel.read_with(cx, |panel, _| {
         (panel.rows().iter())
             .map(|row| (row.seq, row.saved, row.current))
