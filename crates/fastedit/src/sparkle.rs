@@ -119,6 +119,18 @@ fn is_https_url(url: &str) -> bool {
         && !url.contains(char::is_whitespace)
 }
 
+/// Whether a bundled build is Off for lack of feed keys alone, which is worth a
+/// warning: perf, wait and test launches are Off on purpose.
+fn feed_keys_missing(
+    bundled_framework: bool,
+    has_feed_keys: bool,
+    perf: bool,
+    wait_launch: bool,
+    under_test: bool,
+) -> bool {
+    bundled_framework && !has_feed_keys && !(perf || wait_launch || under_test)
+}
+
 /// Starts Sparkle as [`Policy::decide`] says, on the main thread. A symlink's
 /// launch counts as its bundle's: 'tenmoku' in PATH is one.
 pub(crate) fn start(
@@ -132,14 +144,27 @@ pub(crate) fn start(
         .and_then(std::fs::canonicalize)
         .ok()
         .and_then(|exe| framework_path(&exe));
+    let feed_keys = framework.is_some() && platform::has_feed_keys();
     let policy = Policy::decide(
         framework.is_some(),
-        framework.is_some() && platform::has_feed_keys(),
+        feed_keys,
         perf,
         wait_launch,
         under_test,
         automatic_checks,
     );
+    if feed_keys_missing(
+        framework.is_some(),
+        feed_keys,
+        perf,
+        wait_launch,
+        under_test,
+    ) {
+        log::warn!(
+            target: "fastedit",
+            "Sparkle is off: the main bundle has no SUFeedURL or SUPublicEDKey, so Check for Updates… asks GitHub"
+        );
+    }
     if let (Some(framework), Policy::Manual | Policy::Scheduled) = (framework, policy) {
         platform::start(&framework, policy == Policy::Scheduled, cx);
     }
@@ -459,5 +484,22 @@ mod platform {
             }
         })
         .detach();
+    }
+}
+
+// Inline, not in `sparkle_tests.rs`: the regression stage overlays test files
+// onto the base, which has no `feed_keys_missing`.
+#[cfg(test)]
+mod feed_keys_tests {
+    use super::feed_keys_missing;
+
+    #[test]
+    fn missing_feed_keys_warn_only_for_a_plain_bundled_launch() {
+        assert!(feed_keys_missing(true, false, false, false, false));
+        assert!(!feed_keys_missing(false, false, false, false, false));
+        assert!(!feed_keys_missing(true, true, false, false, false));
+        assert!(!feed_keys_missing(true, false, true, false, false));
+        assert!(!feed_keys_missing(true, false, false, true, false));
+        assert!(!feed_keys_missing(true, false, false, false, true));
     }
 }

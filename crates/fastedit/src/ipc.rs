@@ -869,7 +869,10 @@ fn try_server(socket: &Path, request: &Request, deadline: Instant) -> Option<Sta
 /// arguments, in its own process group, with no terminal. With `parent_carries`,
 /// this process stays as the client of it, and has the request.
 pub(crate) fn detach(parent_carries: bool) -> io::Result<()> {
-    let exe = std::env::current_exe()?;
+    // Canonical: on macOS `current_exe` is the path as run, and a server run
+    // through a symlink (`tenmoku` in PATH) has a main bundle that isn't the
+    // .app, so it has no Sparkle feed.
+    let exe = std::fs::canonicalize(std::env::current_exe()?)?;
     detached_command(&exe, std::env::args_os().skip(1), parent_carries)
         .spawn()
         .map(drop)
