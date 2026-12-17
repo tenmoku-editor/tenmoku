@@ -17,9 +17,9 @@ use super::{
 };
 use crate::{ProjectPanel, Workbench, workbench::git_diff::git_diff_tests::sides};
 
-const SELECT: &str = "project_panel.select_for_compare";
-const WITH_SELECTED: &str = "project_panel.compare_with_selected";
-const SELECTED: &str = "project_panel.compare_selected";
+pub(super) const SELECT: &str = "project_panel.select_for_compare";
+pub(super) const WITH_SELECTED: &str = "project_panel.compare_with_selected";
+pub(super) const SELECTED: &str = "project_panel.compare_selected";
 
 /// A workbench on a folder of `a.txt`, `b.txt` (its second row changed),
 /// `c.txt` and a folder `d`, in an active window; its panel and root.
@@ -48,7 +48,10 @@ fn workbench(
 }
 
 /// Which of the compare items the open menu offers.
-fn offered(panel: &Entity<ProjectPanel>, cx: &mut VisualTestContext) -> Vec<&'static str> {
+pub(super) fn offered(
+    panel: &Entity<ProjectPanel>,
+    cx: &mut VisualTestContext,
+) -> Vec<&'static str> {
     let menu = panel.read_with(cx, |panel, _| panel.menu_commands());
     let menu = menu.expect("the menu is open");
     [SELECT, WITH_SELECTED, SELECTED]

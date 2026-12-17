@@ -75,6 +75,7 @@ command-diagnostics-search_document = Search Diagnostics in File
 command-diagnostics-search_workspace = Search Diagnostics in Workspace
 
 command-diff-compare_file = Compare Active File With…
+command-diff-compare_folders = Compare Folders…
 command-diff-compare_saved = Compare Active File with Saved
 
 command-dock-focus_down = Focus Below Dock

@@ -6,19 +6,21 @@
 //!
 //! A right click on a row selects it (it doesn't open a file or toggle a
 //! folder, as a left click does) and offers, on a folder: New File, New
-//! Folder | Rename, Duplicate, Move to Trash | Cut, Copy, Paste | Copy Path,
-//! Copy Relative Path, Reveal in Finder (the File Manager elsewhere), Open in
+//! Folder | Select for Compare, Compare with Selected, Compare Selected |
+//! Rename, Duplicate, Move to Trash | Cut, Copy, Paste | Copy Path, Copy
+//! Relative Path, Reveal in Finder (the File Manager elsewhere), Open in
 //! Terminal, Find in Folder | Collapse All Folders. A file's menu is the same
-//! without New File and New Folder, and starts with Open and Open to the
-//! Side | Select for Compare, Compare with Selected, Compare Selected; its
+//! with Open and Open to the Side in place of New File and New Folder; its
 //! Paste goes beside it, as the key's does. A right click on the empty space
 //! below the rows selects nothing and offers New File, New Folder | Paste |
 //! Refresh, each acting on the root. Items that would do nothing now are
 //! left out, not disabled: Paste with nothing cut or copied, or with a cut
-//! entry that would land where it is; Select for Compare on the file it
-//! remembers; Compare with Selected with no file remembered, the one
-//! remembered gone from the tree, or on that file itself; Compare Selected
-//! unless exactly two files are selected. An open menu follows: Paste goes
+//! entry that would land where it is; Select for Compare on the entry it
+//! remembers, or on a folder while the tree shows no other; Compare with
+//! Selected with nothing remembered, the one remembered gone from the tree,
+//! on that entry itself or on one of the other kind (a file pairs only with
+//! a file, a folder with a folder); Compare Selected unless exactly two
+//! files, or two folders, are selected. An open menu follows: Paste goes
 //! once what it would paste is gone, and
 //! comes once a cut's paste no longer waits. The highlight stays on its item,
 //! or goes with it.
@@ -74,21 +76,17 @@ pub(crate) enum MenuItem {
 use MenuItem::*;
 
 /// A file row's menu starts with these, ahead of [`FOLDER_ITEMS`]' rows
-/// from its Rename on; `None` is a separator.
-const FILE_HEAD: &[Option<MenuItem>] = &[
-    Some(Open),
-    Some(OpenToSide),
-    None,
-    Some(SelectForCompare),
-    Some(CompareWithSelected),
-    Some(CompareSelected),
-    None,
-];
+/// from its compare items on; `None` is a separator.
+const FILE_HEAD: &[Option<MenuItem>] = &[Some(Open), Some(OpenToSide), None];
 
 /// A folder row's menu; `None` is a separator.
 const FOLDER_ITEMS: &[Option<MenuItem>] = &[
     Some(NewFile),
     Some(NewFolder),
+    None,
+    Some(SelectForCompare),
+    Some(CompareWithSelected),
+    Some(CompareSelected),
     None,
     Some(Rename),
     Some(Duplicate),

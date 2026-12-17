@@ -544,6 +544,11 @@ const MOVED: &[(&str, &str, &str)] = &[
         "editor",
     ),
     (
+        "diff.compare_folders",
+        "Compare Folders…",
+        "workbench && !remote",
+    ),
+    (
         "timeline.restore",
         "File: Restore Timeline Version",
         "DiffView",

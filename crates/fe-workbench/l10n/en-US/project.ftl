@@ -9,6 +9,10 @@ workbench-project-title = Project
 # A toast for Compare with Selected, Compare Selected or `tenmoku --diff`
 # in a remote window, whose files aren't this machine's.
 workbench-project-compare-remote = Comparing files isn't available in remote windows yet
+# The open panel's button for Compare Folders…' first folder, the left
+# side, then for its second, the right.
+workbench-project-compare-left = Compare as Left
+workbench-project-compare-right = Compare as Right
 # A toast when the project's folder can't be opened. $path is the folder.
 workbench-project-cant-open-folder = Can't open folder { $path }
 # In place of the tree. $path is the folder, $error why it failed.

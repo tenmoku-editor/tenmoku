@@ -19,7 +19,17 @@ use std::{
 
 use fe_git::ChangeKind;
 use fe_project::{FinderIndex, open_file_under};
-use kiln_l10n::verbatim;
+use gpui::{AsyncWindowContext, Context, PathPromptOptions, SharedString, Window};
+use kiln_l10n::{tr, verbatim};
+
+use crate::{
+    Workbench,
+    open::OpenOp,
+    workbench::{
+        open_panel_failed,
+        toast::{self, Toast},
+    },
+};
 
 /// The most files either folder may hold.
 pub(crate) const MAX_FILES: usize = 20_000;
@@ -191,6 +201,52 @@ fn same_bytes((left, right): (&Path, &Path), path: &Path, cancel: &AtomicBool) -
         }
     }
     Ok(false)
+}
+
+impl Workbench {
+    /// `diff.compare_folders`: the open panel asks for the left folder, then
+    /// the right, as Open Folder asks for one, and the two are compared
+    /// ([`Workbench::open_folder_compare`]). Cancelling either compares
+    /// nothing. In a remote window it says a compare isn't available.
+    pub(crate) fn pick_folders_to_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuses_compare(cx) {
+            return;
+        }
+        cx.spawn_in(window, async move |workbench, cx| {
+            let Some(left) = pick_folder(tr!("workbench-project-compare-left"), cx).await else {
+                return;
+            };
+            let Some(right) = pick_folder(tr!("workbench-project-compare-right"), cx).await else {
+                return;
+            };
+            (workbench.update_in(cx, |workbench, window, cx| {
+                workbench.open_folder_compare(left, right, window, cx)
+            }))
+            .ok();
+        })
+        .detach();
+    }
+}
+
+/// One folder from the open panel, its button titled `button`: `None` if
+/// it's cancelled, or fails, which an error toast says as Open Folder's does.
+async fn pick_folder(button: SharedString, cx: &mut AsyncWindowContext) -> Option<PathBuf> {
+    let options = PathPromptOptions {
+        prompt: Some(button),
+        ..OpenOp::Folder.prompt()
+    };
+    let answer = cx.update(|_, cx| cx.prompt_for_paths(options)).ok()?;
+    match answer.await {
+        Ok(Ok(paths)) => paths?.into_iter().next(),
+        Ok(Err(error)) => {
+            log::warn!("the open panel failed: {error}");
+            let (message, detail) = open_panel_failed(&error.to_string());
+            cx.update(|_, cx| toast::show(cx, Toast::error(message).detail(detail)))
+                .ok();
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 #[cfg(test)]

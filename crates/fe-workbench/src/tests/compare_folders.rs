@@ -80,7 +80,10 @@ pub(super) fn settle(cx: &mut VisualTestContext) {
 }
 
 /// Every multi-file diff view open in the workbench's panes.
-fn views(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<Entity<CommitDiffView>> {
+pub(super) fn views(
+    workbench: &Entity<Workbench>,
+    cx: &mut VisualTestContext,
+) -> Vec<Entity<CommitDiffView>> {
     workbench.read_with(cx, |workbench, cx| {
         (workbench.panes(cx).iter())
             .flat_map(|pane| pane.read(cx).tabs().to_vec())
@@ -146,7 +149,7 @@ fn rows_under(view: &Entity<CommitDiffView>, name: &str, cx: &mut VisualTestCont
         .collect()
 }
 
-fn title(view: &Entity<CommitDiffView>, cx: &mut VisualTestContext) -> String {
+pub(super) fn title(view: &Entity<CommitDiffView>, cx: &mut VisualTestContext) -> String {
     view.read_with(cx, |view, cx| view.tab_title(cx).to_string())
 }
 

@@ -145,6 +145,7 @@ mod coloured_icon_surfaces;
 mod commit_diff_b3;
 mod compare_files;
 mod compare_folders;
+mod compare_folders_entry;
 mod compare_folders_open_changes;
 mod completion_as_you_type;
 mod completion_words;

@@ -376,6 +376,16 @@ impl Workbench {
         self.compare_saved(cx.window, cx.cx);
     }
 
+    /// Compare Folders…
+    ///
+    /// Two folders picked, left then right, compared (folder_compare.rs).
+    /// Not offered in a remote window, whose folders aren't this machine's.
+    #[command(id = "diff.compare_folders", context = "workbench && !remote")]
+    fn diff_compare_folders(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        self.pick_folders_to_compare(cx.window, cx.cx);
+    }
+
     /// Local History: Show History
     #[command(id = "history.show_local", context = "editor")]
     fn history_show_local(&mut self, cx: &mut Cx<Self>) {

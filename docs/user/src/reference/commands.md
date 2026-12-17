@@ -184,6 +184,7 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | ID | Title | macOS | Linux and Windows |
 |---|---|---|---|
 | `diff.compare_file` | Compare Active File With… | — | — |
+| `diff.compare_folders` | Compare Folders… | — | — |
 | `diff.compare_saved` | Compare Active File with Saved | <kbd>⌘K D</kbd> | <kbd>Ctrl+K D</kbd> |
 | `diff.next_change` | Go to Next Difference | <kbd>F7</kbd>, <kbd>⌥F5</kbd> | <kbd>F7</kbd>, <kbd>Alt+F5</kbd> |
 | `diff.previous_change` | Go to Previous Difference | <kbd>⇧F7</kbd>, <kbd>⌥⇧F5</kbd> | <kbd>Shift+F7</kbd>, <kbd>Alt+Shift+F5</kbd> |

@@ -283,6 +283,7 @@ const LISTED_ANYWHERE: &[&str] = &[
     "diagnostics.next",
     "diagnostics.previous",
     "diff.compare_file",
+    "diff.compare_folders",
     "dock.focus_next_panel_group",
     "dock.grow",
     "dock.join_panel_groups",
