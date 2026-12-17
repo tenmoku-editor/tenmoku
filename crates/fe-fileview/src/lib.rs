@@ -17,18 +17,24 @@
 //! thread while the first screen is already showing. A [`FileText`] joins the
 //! two into a `fe_text::TextSource`.
 //!
+//! A file that only grows, like a log being written, can be followed:
+//! [`FileView::check_growth`] tells an append from any other change,
+//! [`FileView::grow`] extends the view over the appended bytes, and
+//! [`LineIndex::extend`] indexes them.
+//!
 //! It must never depend on GPUI.
 
 use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use find::{Direction, FIND_BLOCK, FindOutcome, FindQuery, find, find_bytes};
 pub use index::{IndexState, LineIndex, Progress, STRIDE, Step};
 pub use source::FileText;
-use stamp::Stamp;
+use stamp::{Kept, Stamp};
 
 mod find;
 mod index;
@@ -48,9 +54,10 @@ const MAX_SNAP_BACK: u64 = 3;
 /// Why a read failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
-    /// The file no longer holds what was recorded at open: a read came back
-    /// short of the recorded length, or hit end of file inside it. Reopen the
-    /// file to see its current contents.
+    /// The file no longer holds what was recorded at open (or at the last
+    /// [`FileView::grow`]): a read came back short of the recorded length,
+    /// or hit end of file inside it, or a grow found the file rewritten.
+    /// Reopen the file to see its current contents.
     #[error("{}", kiln_l10n::tr!("fileview-changed"))]
     Changed,
     /// Any other I/O failure.
@@ -82,6 +89,20 @@ pub enum Freshness {
     Changed,
 }
 
+/// What [`FileView::check_growth`] found.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Growth {
+    /// The file looks as the view recorded it.
+    Unchanged,
+    /// The same file is now `len` bytes long, longer than the view, and the
+    /// bytes kept from both ends of the view are still there: an append.
+    /// [`FileView::grow`] extends the view to it.
+    Grew { len: u64 },
+    /// Anything else: the file shrank, was replaced at its path, was
+    /// rewritten, or can't be stated or read. A rotation, for a log.
+    Changed,
+}
+
 /// Lines read by [`FileView::rows_from`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rows {
@@ -98,13 +119,28 @@ pub struct Rows {
 pub struct FileView {
     path: PathBuf,
     file: File,
-    stamp: Stamp,
+    /// The view's length: the file's at open, or at the last
+    /// [`grow`](Self::grow). It only grows.
+    len: AtomicU64,
+    /// What the checks compare the file with.
+    recorded: Mutex<Recorded>,
     cache: Mutex<Cache>,
 }
 
+/// The file as the view last recorded it.
+#[derive(Debug)]
+struct Recorded {
+    /// Its length is the view's.
+    stamp: Stamp,
+    /// `None` if the file was already shorter than its stat when its ends
+    /// were read, so nothing counts as an append.
+    kept: Option<Kept>,
+}
+
 impl FileView {
-    /// Opens `path` read-only and records its length, mtime and identity.
-    /// Nothing is read until the first read.
+    /// Opens `path` read-only and records its length, mtime and identity,
+    /// and the first and last 4 KiB for [`check_growth`](Self::check_growth).
+    /// Nothing else is read until the first read.
     pub fn open(path: impl AsRef<Path>) -> io::Result<FileView> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path)?;
@@ -115,10 +151,12 @@ impl FileView {
             ));
         }
         let stamp = Stamp::of_file(&file)?;
+        let kept = Kept::read(&file, stamp.len).ok();
         Ok(FileView {
             path,
             file,
-            stamp,
+            len: AtomicU64::new(stamp.len),
+            recorded: Mutex::new(Recorded { stamp, kept }),
             cache: Mutex::new(Cache::default()),
         })
     }
@@ -128,13 +166,14 @@ impl FileView {
         &self.path
     }
 
-    /// The file's length when it was opened. Reads never go past it.
+    /// The view's length: the file's when it was opened, or the length
+    /// given to the last [`grow`](Self::grow). Reads never go past it.
     pub fn len(&self) -> u64 {
-        self.stamp.len
+        self.len.load(Ordering::Acquire)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.stamp.len == 0
+        self.len() == 0
     }
 
     /// The bytes held by the chunk cache, at most
@@ -193,8 +232,11 @@ impl FileView {
         let mut lines = Vec::new();
         let mut line = Vec::new();
         while lines.len() < count && at < len {
-            let chunk = self.chunk(at / CHUNK_BYTES)?;
-            let rest = &chunk[(at % CHUNK_BYTES) as usize..];
+            let index = at / CHUNK_BYTES;
+            let chunk = self.chunk(index)?;
+            // A view grown since `len` was read has a longer chunk.
+            let end = (len - index * CHUNK_BYTES).min(chunk.len() as u64) as usize;
+            let rest = &chunk[(at % CHUNK_BYTES) as usize..end];
             match rest.iter().position(|&b| b == b'\n') {
                 Some(newline) => {
                     line.extend_from_slice(&rest[..newline]);
@@ -220,7 +262,9 @@ impl FileView {
 
     /// Re-stats the path and compares its length, mtime and identity (device
     /// and inode, or on Windows volume and file ID) with what was recorded at
-    /// open. A path that can't be stated counts as changed.
+    /// open, or at the last [`grow`](Self::grow). A path that can't be stated
+    /// counts as changed, and so does an append: only a caller that grows the
+    /// view calls [`check_growth`](Self::check_growth) instead.
     ///
     /// This is a UX signal for a "file changed, reload" prompt, not a safety
     /// mechanism: the file can change between this check and the next read
@@ -229,9 +273,89 @@ impl FileView {
     /// [`ReadError::Changed`].
     pub fn check(&self) -> Freshness {
         match Stamp::of_path(&self.path) {
-            Ok(stamp) if stamp == self.stamp => Freshness::Unchanged,
+            Ok(stamp) if stamp == self.recorded().stamp => Freshness::Unchanged,
             _ => Freshness::Changed,
         }
+    }
+
+    /// Like [`check`](Self::check), but tells an append from any other
+    /// change. The path is re-stated, and if it is the same file (same
+    /// identity) and longer than the view, the first 4 KiB of the file and
+    /// the last 4 KiB before the view's end are read again and compared with
+    /// the bytes kept from when the view was opened or last grown. All equal
+    /// is [`Growth::Grew`].
+    ///
+    /// Anything else that differs is [`Growth::Changed`]: a shorter file, a
+    /// different file at the path (a rename-and-create rotation), a compare
+    /// that failed (`copytruncate`, a rewrite in place), or the same length
+    /// with a new mtime, which only a rewrite gives. Like `check`, it is a UX
+    /// signal, not a safety one: a rewrite that keeps the length and the
+    /// mtime, or that misses both ends, isn't seen.
+    pub fn check_growth(&self) -> Growth {
+        let Ok(now) = Stamp::of_path(&self.path) else {
+            return Growth::Changed;
+        };
+        let recorded = self.recorded();
+        let old = recorded.stamp.len;
+        if now == recorded.stamp {
+            return Growth::Unchanged;
+        }
+        // Reads go through the view's own descriptor: with the identity
+        // unchanged, that is the file at the path.
+        let appended = now.len > old
+            && now.same_file(&recorded.stamp)
+            && recorded
+                .kept
+                .as_ref()
+                .is_some_and(|kept| kept.matches(&self.file, old));
+        if appended {
+            Growth::Grew { len: now.len }
+        } else {
+            Growth::Changed
+        }
+    }
+
+    /// Extends the view to `new_len`, the length a
+    /// [`check_growth`](Self::check_growth) answered with, so reads reach
+    /// the appended bytes. A `new_len` no longer than the view does nothing.
+    ///
+    /// The kept ends are compared again first, since the file may have been
+    /// rotated since the check, and then kept anew for the new length. Any
+    /// mismatch, or a file now shorter than `new_len`, is
+    /// [`ReadError::Changed`] and leaves the view as it was. A cached last
+    /// chunk shorter than [`CHUNK_BYTES`] is dropped, since it is now
+    /// stale-short. Reads may run on other threads meanwhile: a read sees the
+    /// old length or the new one.
+    ///
+    /// A [`LineIndex`] over the view doesn't follow by itself: call
+    /// [`LineIndex::extend`] after this.
+    pub fn grow(&self, new_len: u64) -> Result<(), ReadError> {
+        let mut recorded = self.recorded();
+        let old = recorded.stamp.len;
+        if new_len <= old {
+            return Ok(());
+        }
+        let still = recorded
+            .kept
+            .as_ref()
+            .is_some_and(|kept| kept.matches(&self.file, old));
+        if !still {
+            return Err(ReadError::Changed);
+        }
+        let kept = Kept::read(&self.file, new_len)?;
+        let now = Stamp::of_file(&self.file)?;
+        if now.len < new_len {
+            return Err(ReadError::Changed);
+        }
+        recorded.stamp = recorded.stamp.grown(new_len, &now);
+        recorded.kept = Some(kept);
+        // Only the last chunk can be short. A read that loaded the old length
+        // may still cache one after this; `chunk` reads it again.
+        self.lock()
+            .chunks
+            .retain(|slot| slot.data.len() as u64 == CHUNK_BYTES);
+        self.len.store(new_len, Ordering::Release);
+        Ok(())
     }
 
     /// The raw bytes in `range`, clamped to the recorded length, through
@@ -267,12 +391,17 @@ impl FileView {
 
     /// Chunk `index`, from the cache or read from disk. The lock is not held
     /// while reading, so a slow disk doesn't block cache hits on other threads.
+    ///
+    /// A cached chunk shorter than the view now has at `index` was read
+    /// before a [`grow`](Self::grow), and is read again.
     fn chunk(&self, index: u64) -> Result<Arc<Vec<u8>>, ReadError> {
-        if let Some(data) = self.lock().get(index) {
-            return Ok(data);
-        }
         let start = index * CHUNK_BYTES;
         let want = CHUNK_BYTES.min(self.len().saturating_sub(start)) as usize;
+        if let Some(data) = self.lock().get(index)
+            && data.len() >= want
+        {
+            return Ok(data);
+        }
         let mut data = vec![0; want];
         fill(&mut data, |buf| read_at(&self.file, buf, start))?;
         Ok(self.lock().insert(index, Arc::new(data)))
@@ -282,6 +411,15 @@ impl FileView {
         // Nothing panics while holding the lock, but a poisoned cache is
         // still a consistent one.
         self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Taken before [`lock`](Self::lock)'s when both are held, never after.
+    fn recorded(&self) -> MutexGuard<'_, Recorded> {
+        // Nothing panics while holding the lock: `grow` assigns only once
+        // every read has succeeded.
+        self.recorded
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -344,11 +482,15 @@ impl Cache {
         Some(Arc::clone(&slot.data))
     }
 
-    /// Caches `data` as chunk `index`, unless another thread read it first,
-    /// and returns the cached copy.
+    /// Caches `data` as chunk `index`, unless another thread read at least
+    /// as much of it first, and returns the cached copy. A shorter copy, read
+    /// before the view grew, is replaced.
     fn insert(&mut self, index: u64, data: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
         if let Some(cached) = self.get(index) {
-            return cached;
+            if cached.len() >= data.len() {
+                return cached;
+            }
+            self.chunks.retain(|slot| slot.index != index);
         }
         if self.chunks.len() >= CACHE_CHUNKS
             && let Some(oldest) = (0..self.chunks.len()).min_by_key(|&ix| self.chunks[ix].used)

@@ -18,6 +18,10 @@
 //! Queries never wait for the scan: they answer from what it has found so far
 //! and return `None` for what it hasn't reached. Callers poll
 //! [`LineIndex::progress`]; there is no callback.
+//!
+//! After [`FileView::grow`], [`LineIndex::extend`] resumes a complete scan
+//! from where it stopped, on a new thread of the same kind, so an append is
+//! indexed without scanning the file again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -37,7 +41,9 @@ const MAX_BREAKS: u32 = u32::MAX - 1;
 pub enum IndexState {
     /// The scan is still running.
     Building,
-    /// The whole recorded length was scanned.
+    /// The view was scanned to its length when the scan ended. A view grown
+    /// since stays `Complete` up to [`Progress::scanned`] until
+    /// [`LineIndex::extend`] takes it back to `Building`.
     Complete,
     /// A read came back short of the recorded length, or hit end of file
     /// inside it: the file changed on disk since the view was opened.
@@ -52,8 +58,8 @@ pub enum IndexState {
 /// What [`LineIndex::progress`] reports.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Progress {
-    /// The line breaks found so far. Once `Complete`, the file has `rows + 1`
-    /// rows.
+    /// The line breaks found so far. Once `Complete`, the bytes scanned
+    /// have `rows + 1` rows.
     pub rows: u32,
     /// The bytes scanned so far, from offset 0.
     pub scanned: u64,
@@ -65,6 +71,9 @@ pub struct Progress {
 ///
 /// Dropping it cancels the scan: the thread checks between chunks, so it exits
 /// after at most one more chunk. The drop doesn't wait for that.
+///
+/// A scan that is still running when the view grows goes on to the new
+/// length by itself. One that has ended needs [`LineIndex::extend`].
 #[derive(Debug)]
 pub struct LineIndex {
     view: Arc<FileView>,
@@ -110,12 +119,15 @@ struct Gate {
 struct Turns {
     /// Chunks the stepper has allowed.
     granted: u64,
-    /// Chunks the thread has finished.
+    /// Chunks the threads have finished.
     done: u64,
     /// The stepper is gone, so every chunk is allowed.
     open: bool,
-    /// The thread has returned.
-    exited: bool,
+    /// Scan threads started and not yet returned. A thread that has
+    /// published its final state may still be returning when
+    /// [`LineIndex::extend`] starts the next, so this counts rather than
+    /// flags.
+    running: u32,
 }
 
 impl LineIndex {
@@ -138,38 +150,67 @@ impl LineIndex {
 
     fn start(view: Arc<FileView>, gate: Option<Gate>) -> LineIndex {
         let empty = view.is_empty();
-        let shared = Arc::new(Shared {
-            cancel: AtomicBool::new(false),
-            scan: Mutex::new(Scan {
-                rows: 0,
-                scanned: 0,
-                state: if empty {
-                    IndexState::Complete
-                } else {
-                    IndexState::Building
-                },
-                last_newline: None,
-                checkpoints: vec![0],
+        let index = LineIndex {
+            view,
+            shared: Arc::new(Shared {
+                cancel: AtomicBool::new(false),
+                scan: Mutex::new(Scan {
+                    rows: 0,
+                    scanned: 0,
+                    state: if empty {
+                        IndexState::Complete
+                    } else {
+                        IndexState::Building
+                    },
+                    last_newline: None,
+                    checkpoints: vec![0],
+                }),
+                gate,
             }),
-            gate,
-        });
-        let spawned = if empty {
-            // No thread to wait for: it has "exited" from the start.
-            shared.exit();
-            Ok(())
-        } else {
-            let (view, shared) = (Arc::clone(&view), Arc::clone(&shared));
-            thread::Builder::new()
-                .name("line index".into())
-                .spawn(move || run(&view, &shared))
-                .map(drop)
         };
+        // An empty view has no thread to wait for.
+        if !empty {
+            index.spawn(&mut index.shared.lock());
+        }
+        index
+    }
+
+    /// Resumes a `Complete` scan over the bytes the view has grown by since
+    /// it ended (see [`FileView::grow`]), on a new `"line index"` thread, and
+    /// returns at once. The state goes back to `Building` until the new end
+    /// is reached. Queries answer from what has been found, as during a
+    /// build: rows already found keep their starts, so a [`FileText`]
+    /// snapshot taken before still reads as it did.
+    ///
+    /// Does nothing while a scan is still running (it reaches the new length
+    /// by itself), when the view hasn't grown, or once the scan stopped for
+    /// any reason but completion.
+    ///
+    /// [`FileText`]: crate::FileText
+    pub fn extend(&self) {
+        let mut scan = self.shared.lock();
+        // The scan's thread decides `Complete` under this lock, against the
+        // view's length then, so a grow it missed is seen here.
+        if scan.state == IndexState::Complete && scan.scanned < self.view.len() {
+            scan.state = IndexState::Building;
+            self.spawn(&mut scan);
+        }
+    }
+
+    /// Starts a scan thread from where `scan` stopped. `scan` is the locked
+    /// state, `Building`.
+    fn spawn(&self, scan: &mut Scan) {
+        // Counted before the thread can return, so a stepper sees it.
+        self.shared.started();
+        let (view, shared) = (Arc::clone(&self.view), Arc::clone(&self.shared));
+        let spawned = thread::Builder::new()
+            .name("line index".into())
+            .spawn(move || run(&view, &shared));
         if spawned.is_err() {
             // No thread: nothing will scan, and a stepper must not wait.
-            shared.lock().state = IndexState::Failed;
-            shared.exit();
+            scan.state = IndexState::Failed;
+            self.shared.exit();
         }
-        LineIndex { view, shared }
     }
 
     /// How far the scan has got.
@@ -205,7 +246,8 @@ impl LineIndex {
     /// to the row it ends.
     ///
     /// Until the scan is `Complete`, an offset after the last `\n` found is
-    /// `None`, and so is every offset while none has been found.
+    /// `None`, and so is every offset while none has been found. So is an
+    /// offset past [`Progress::scanned`] in a view grown since.
     ///
     /// Binary-searches the checkpoints, then counts the line breaks between
     /// the nearest one and `offset` through the view's cached reads, so it
@@ -216,7 +258,8 @@ impl LineIndex {
             let scan = self.shared.lock();
             let after_last = scan.last_newline.is_none_or(|newline| offset > newline);
             if after_last {
-                return Ok((scan.state == IndexState::Complete).then_some(scan.rows));
+                let found = scan.state == IndexState::Complete && offset <= scan.scanned;
+                return Ok(found.then_some(scan.rows));
             }
             let k = scan.checkpoints.partition_point(|&start| start <= offset) - 1;
             (k, scan.checkpoints[k])
@@ -296,15 +339,15 @@ impl Drop for LineIndex {
 }
 
 impl Step {
-    /// Waits up to `timeout` for the thread to return, and says whether it
-    /// has.
+    /// Waits up to `timeout` for every scan thread to return, and says
+    /// whether they have.
     pub fn exited_within(&self, timeout: Duration) -> bool {
         let Some(gate) = &self.shared.gate else {
             return true;
         };
         let deadline = Instant::now() + timeout;
         let mut turns = gate.lock();
-        while !turns.exited {
+        while turns.running > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
@@ -332,7 +375,7 @@ impl Iterator for Step {
         turns.granted += 1;
         gate.changed.notify_all();
         while turns.done < turns.granted {
-            if turns.exited {
+            if turns.running == 0 {
                 // Cancelled before scanning this chunk.
                 return None;
             }
@@ -389,9 +432,15 @@ impl Shared {
         }
     }
 
+    fn started(&self) {
+        if let Some(gate) = &self.gate {
+            gate.lock().running += 1;
+        }
+    }
+
     fn exit(&self) {
         if let Some(gate) = &self.gate {
-            gate.lock().exited = true;
+            gate.lock().running -= 1;
             gate.changed.notify_all();
         }
     }
@@ -424,42 +473,57 @@ impl Drop for Exit<'_> {
     }
 }
 
-/// The scan thread.
+/// The scan thread: from where the scan stopped (offset 0 for a build) to
+/// the view's length, which it reads again after each chunk, so growth while
+/// it runs is scanned too. It is the only writer while the state is
+/// `Building`, and is started only while the view is longer than the scan.
 fn run(view: &FileView, shared: &Shared) {
     let _exit = Exit(shared);
-    let len = view.len();
-    let mut buf = vec![0; CHUNK_BYTES.min(len) as usize];
-    let mut counter = Counter::default();
+    let (mut at, mut counter) = {
+        let scan = shared.lock();
+        let counter = Counter {
+            rows: scan.rows,
+            last_newline: scan.last_newline,
+        };
+        (scan.scanned, counter)
+    };
+    let mut buf = Vec::new();
     let mut checkpoints = Vec::new();
-    let mut at = 0;
-    while at < len {
+    loop {
         if !shared.wait_turn() {
             return;
         }
-        let want = CHUNK_BYTES.min(len - at) as usize;
+        let want = CHUNK_BYTES.min(view.len().saturating_sub(at)) as usize;
+        if buf.len() < want {
+            buf.resize(want, 0);
+        }
         let state = match view.read_uncached(&mut buf[..want], at) {
             Ok(()) => {
                 let counted = counter.count(at, &buf[..want], &mut checkpoints);
                 at += want as u64;
-                if !counted {
-                    IndexState::TooManyRows
-                } else if at == len {
-                    IndexState::Complete
-                } else {
+                if counted {
                     IndexState::Building
+                } else {
+                    IndexState::TooManyRows
                 }
             }
             Err(ReadError::Changed) => IndexState::Changed,
             Err(ReadError::Io(_)) => IndexState::Failed,
         };
-        {
+        let state = {
             let mut scan = shared.lock();
             scan.rows = counter.rows;
             scan.scanned = at;
             scan.last_newline = counter.last_newline;
             scan.checkpoints.append(&mut checkpoints);
-            scan.state = state;
-        }
+            // Decided under the lock `extend` takes, against the length now:
+            // either this sees a grow, or `extend` sees `Complete`.
+            scan.state = match state {
+                IndexState::Building if at >= view.len() => IndexState::Complete,
+                state => state,
+            };
+            scan.state
+        };
         shared.chunk_done();
         if state != IndexState::Building {
             return;

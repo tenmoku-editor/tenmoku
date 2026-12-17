@@ -1798,6 +1798,49 @@ scan through a mapping took 7.8 s and 4.3 GB resident on 4 GB. Three runs at `49
 | 1 GiB, warm | open + first 60 rows | 0.18 to 0.32 ms | 0.02 to 0.31 MB | 100 ms, 100 MB |
 | 1 GiB, warm | full line index | 0.24 to 0.27 s | 3.3 to 4.3 MB | 2 s, 50 MB |
 
+### Appends (`cargo run --release -p fe-fileview --example append_check`, T555)
+
+The append check of the log viewer design (`docs/decisions/ywp7wcc7qq-log-viewer.md`,
+§5): `FileView::check_growth` stats the path and, once the file has grown,
+reads the first 4 KiB and the 4 KiB before the view's old end and compares them
+with the bytes the view kept. The example writes a 400 MiB file of 68-byte log
+lines to `$TMPDIR` (tmpfs here, so every read is from memory), builds its index,
+then times 100,000 calls each of a bare `stat`, `check` and `check_growth` on
+the unchanged file, and of `check_growth` after one line was appended (the
+view not grown, so every call compares). Then it appends 4 KiB 200 times and
+1 MiB 50 times, timing `grow` and then `LineIndex::extend` until the state is
+`Complete` again, polled with `yield_now`. Each row gives the median over the
+calls, as the range over three runs.
+
+- **Machine:** argon (Linux x86_64, Intel Xeon E-2386G, 6 cores / 12
+  threads), release build, kernel 7.0.
+- **Commit:** `b0e8b0c` plus the example. **Date:** 2026-12-17.
+- **Load average** (1 minute): 17.0 before the first run, 17.0 after the last,
+  so more runnable threads than hardware threads throughout.
+
+| Measured | Median, three runs | Design's figure |
+|---|---|---|
+| `stat` alone | 0.79 to 1.50 µs | 0.4 µs |
+| `check`, unchanged | 0.90 to 1.45 µs | |
+| `check_growth`, unchanged (a `stat`) | 0.85 to 1.41 µs | |
+| `check_growth` after an append (`stat`, two 4 KiB `pread`s, compare) | 1.81 to 3.54 µs | 1.6 µs |
+| `grow` after 4 KiB (the compare again, two `pread`s for the new ends, `fstat`) | 3.6 to 7.0 µs | |
+| `grow` after 1 MiB | 5.6 to 7.4 µs | |
+| `extend` to `Complete`, 4 KiB | 28 µs to 0.98 ms | microseconds |
+| `extend` to `Complete`, 1 MiB | 1.15 to 2.07 ms | about 0.3 ms |
+
+- **The checks are a few microseconds**, as the design measured, with the
+  compare adding about 1 to 2 µs to the `stat`. The slowest single calls
+  (up to 3 ms) are the box's load, and show in a bare `stat` as much.
+- **`extend` is dominated by starting its thread**, not by scanning. Each
+  call starts a `"line index"` thread, and on this box, with every hardware
+  thread busy, it waits about 1 ms for a core: one run of 4 KiB appends, which
+  happened to find idle cores, took a median of 28 µs. The full index of the
+  same 400 MiB file took 166 to 276 ms in these runs (1.5 to 2.5 GB/s), so
+  1 MiB is 0.4 to 0.7 ms of scanning, and the rest of the 1 MiB figure is the
+  start. It is off the UI thread either way: the design's budget for an
+  append is the UI thread's frame, not this.
+
 ## Config reload (M5) (`cargo test --release -p fastedit --test config_reload_latency -- --ignored --nocapture --test-threads=1`)
 
 M5's exit criterion is "TOML edits apply < 200 ms". `crates/fastedit/tests/config_reload_latency.rs`

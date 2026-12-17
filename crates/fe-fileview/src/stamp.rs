@@ -1,10 +1,17 @@
 //! What [`FileView::check`](crate::FileView::check) compares: a file's length,
-//! mtime and identity.
+//! mtime and identity. And what
+//! [`FileView::check_growth`](crate::FileView::check_growth) compares besides:
+//! the file's first and last [`KEPT_BYTES`], kept as bytes.
 
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 use std::time::SystemTime;
+
+use crate::{ReadError, fill, read_at};
+
+/// How many bytes [`Kept`] holds at each end of the file.
+pub(crate) const KEPT_BYTES: u64 = 4096;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp {
@@ -23,6 +30,71 @@ impl Stamp {
             modified: metadata.modified().ok(),
             id,
         }
+    }
+
+    /// Whether `other` has this stamp's identity: the same file, whatever
+    /// its length and mtime.
+    pub(crate) fn same_file(&self, other: &Stamp) -> bool {
+        self.id == other.id
+    }
+
+    /// This stamp's file grown to `len`, with the mtime `now` saw.
+    pub(crate) fn grown(&self, len: u64, now: &Stamp) -> Stamp {
+        Stamp {
+            len,
+            modified: now.modified,
+            id: self.id,
+        }
+    }
+}
+
+/// The first [`KEPT_BYTES`] of a file and the last `KEPT_BYTES` before its
+/// recorded length (all of it, twice, in a file that short). Comparing them
+/// with the file tells an append from a rewrite: the tail catches a file
+/// rewritten in place, and the head catches a `copytruncate` followed by
+/// growth past the old length, where the tail could by chance look the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Kept {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+impl Kept {
+    /// Reads the ends of `file` as if it were `len` bytes long. A file now
+    /// shorter than that is [`ReadError::Changed`].
+    pub(crate) fn read(file: &File, len: u64) -> Result<Kept, ReadError> {
+        let (head, tail) = Kept::ranges(len);
+        let mut kept = Kept {
+            head: vec![0; head.1],
+            tail: vec![0; tail.1],
+        };
+        fill(&mut kept.head, |buf| read_at(file, buf, head.0))?;
+        fill(&mut kept.tail, |buf| read_at(file, buf, tail.0))?;
+        Ok(kept)
+    }
+
+    /// Whether `file`, read as if it were `len` bytes long, still has these
+    /// ends. A read that fails or comes back short doesn't match. Reads into
+    /// the stack, so a check allocates nothing.
+    pub(crate) fn matches(&self, file: &File, len: u64) -> bool {
+        let (head, tail) = Kept::ranges(len);
+        if (head.1, tail.1) != (self.head.len(), self.tail.len()) {
+            return false;
+        }
+        let mut buf = [0; KEPT_BYTES as usize];
+        [(head.0, &self.head), (tail.0, &self.tail)]
+            .into_iter()
+            .all(|(at, kept)| {
+                let buf = &mut buf[..kept.len()];
+                fill(buf, |buf| read_at(file, buf, at)).is_ok() && buf == &kept[..]
+            })
+    }
+
+    /// The start and length of the head and the tail of a file `len` bytes
+    /// long.
+    fn ranges(len: u64) -> ((u64, usize), (u64, usize)) {
+        let n = KEPT_BYTES.min(len);
+        ((0, n as usize), (len - n, n as usize))
     }
 }
 

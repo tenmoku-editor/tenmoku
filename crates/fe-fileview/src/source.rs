@@ -33,8 +33,10 @@ const CONTEXT: u64 = MAX_SNAP_BACK;
 ///
 /// It reads as the file's prefix through the last `\n` the index had found
 /// when it was taken, so while the index is building its last row is empty.
-/// Once the index is `Complete`, it reads as the whole file. Take a new one to
-/// see the rows found since.
+/// Once the index is `Complete`, it reads as the whole file as far as it was
+/// scanned. Take a new one to see the rows found since, and after
+/// [`FileView::grow`] and [`LineIndex::extend`], the bytes appended: a last
+/// row without a `\n` then reads to the new end.
 ///
 /// Offsets are file byte offsets, and a row excludes its `\n` and a `\r` just
 /// before it. Each byte of invalid UTF-8 reads as `?`, so within a row the
@@ -50,7 +52,8 @@ pub struct FileText {
     last_row: u32,
     /// The start of the last row.
     last_start: u64,
-    /// The whole file once the index is complete, else `last_start`.
+    /// The bytes scanned once the index is complete (the whole view, unless
+    /// it has grown since), else `last_start`.
     len: u64,
     /// The first read error, shared by clones.
     error: Arc<OnceLock<ReadErrorKind>>,
@@ -81,7 +84,7 @@ impl FileText {
             text.last_row = progress.rows;
             text.last_start = start;
             text.len = if progress.state == IndexState::Complete {
-                text.view.len()
+                progress.scanned
             } else {
                 start
             };
