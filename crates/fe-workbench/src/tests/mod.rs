@@ -151,7 +151,9 @@ mod completion_as_you_type;
 mod completion_words;
 pub(crate) mod csv_opens_as_table;
 mod csv_records;
+mod csv_records_quote;
 mod csv_table;
+mod csv_table_editing;
 mod csv_table_in_place;
 mod csv_table_view;
 mod databases_panel;
@@ -589,8 +591,36 @@ pub(crate) fn run_command(id: &str, cx: &mut VisualTestContext) {
 /// [`run_command`], invoked in `frames`' key contexts, outermost first (as
 /// `["workbench", "editor"]`).
 pub(crate) fn run_command_in(id: &str, frames: &[&str], cx: &mut VisualTestContext) {
-    let context = (frames.iter()).fold(fe_command::ContextStack::new(), |stack, name| {
-        stack.with(fe_command::ContextFrame::new(*name))
+    let frames = frames
+        .iter()
+        .map(|name| fe_command::ContextFrame::new(*name));
+    run_command_in_frames(id, frames, cx);
+}
+
+/// Reloads `workbench`'s settings as `settings`, as a change to the
+/// settings file does, from the defaults.
+pub(crate) fn reload_settings(
+    workbench: &Entity<Workbench>,
+    settings: fe_config::Settings,
+    cx: &mut VisualTestContext,
+) {
+    let event = fe_config::SettingsEvent {
+        settings: std::sync::Arc::new(settings),
+        previous: Default::default(),
+        diagnostics: Vec::new(),
+    };
+    workbench.update(cx, |workbench, cx| workbench.reload_settings(&event, cx));
+    draw(cx);
+}
+
+/// [`run_command_in`], in `frames` as given: with their flags.
+pub(crate) fn run_command_in_frames(
+    id: &str,
+    frames: impl IntoIterator<Item = fe_command::ContextFrame>,
+    cx: &mut VisualTestContext,
+) {
+    let context = (frames.into_iter()).fold(fe_command::ContextStack::new(), |stack, frame| {
+        stack.with(frame)
     });
     let run =
         fe_gpui::commands::RunCommand(fe_command::Invocation::of(id).unwrap().context(context));

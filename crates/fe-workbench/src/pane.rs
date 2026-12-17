@@ -223,7 +223,8 @@ pub struct Pane {
     /// request to edit its file prompts in.
     window: Option<AnyWindowHandle>,
     this: WeakEntity<Pane>,
-    /// The keys typed in a view shown in an editor's place, toward a Save.
+    /// The keys typed in a view shown in an editor's place, toward a Save,
+    /// or a table's undo or redo.
     save_keys: Rc<RefCell<SaveKeys>>,
     /// Hears each viewer tab's [`FileViewerEvent::EditRequested`], and
     /// each hex viewer tab's [`HexViewerEvent::CopyTooLarge`].
@@ -278,29 +279,75 @@ pub struct Pane {
     last_tooltip: Rc<std::cell::RefCell<Option<String>>>,
 }
 
-/// The editors whose tabs have settled whether they open as a table
-/// ([`Pane::open_tables`]): each once, so a tab keeps what it shows as it
-/// moves to another pane or the setting changes.
+/// What [`Pane::open_tables`] has done for an editor's tab, each once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Mark {
+    /// Settled whether it opens as a table, so a tab keeps what it shows
+    /// as it moves to another pane or the setting changes.
+    Settled,
+    /// Had its csv or tsv language loaded at once, while its own load ran.
+    Hurried,
+}
+
+/// The editors [`Mark`]ed, until they're released.
 #[derive(Default)]
-struct Settled(HashMap<EntityId, Subscription>);
+struct Marked(HashMap<(EntityId, Mark), Subscription>);
 
-impl Global for Settled {}
+impl Global for Marked {}
 
-/// Settles what `editor`'s tab shows. Whether it wasn't settled already.
-fn settle(editor: &Entity<EditorView>, cx: &mut App) -> bool {
-    let id = editor.entity_id();
-    if cx.default_global::<Settled>().0.contains_key(&id) {
+/// Whether `editor` is marked `mark`.
+fn is_marked(editor: &Entity<EditorView>, mark: Mark, cx: &App) -> bool {
+    (cx.try_global::<Marked>())
+        .is_some_and(|marked| marked.0.contains_key(&(editor.entity_id(), mark)))
+}
+
+/// Marks `editor` `mark`. Whether it wasn't marked so already.
+fn mark(editor: &Entity<EditorView>, mark: Mark, cx: &mut App) -> bool {
+    let key = (editor.entity_id(), mark);
+    if cx.default_global::<Marked>().0.contains_key(&key) {
         return false;
     }
     let released = cx.observe_release(editor, move |_, cx| {
-        cx.default_global::<Settled>().0.remove(&id);
+        cx.default_global::<Marked>().0.remove(&key);
     });
-    cx.default_global::<Settled>().0.insert(id, released);
+    cx.default_global::<Marked>().0.insert(key, released);
     true
+}
+
+/// Settles what `editor`'s tab shows. Whether it wasn't settled already.
+fn settle(editor: &Entity<EditorView>, cx: &mut App) -> bool {
+    mark(editor, Mark::Settled, cx)
 }
 
 /// Saves the file, in the editor and in the view shown in its place.
 const SAVE: &str = "editor.save";
+
+/// Undo and redo, in the editor and in its table shown in its place.
+const UNDO: &str = "editor.undo";
+const REDO: &str = "editor.redo";
+
+/// Runs `command`, one [`SaveKeys::runs`] forwards from the view shown in
+/// `editor`'s place, on `editor`. Undo and redo are refused in a read-only
+/// editor, as its own are, and end a vim session first.
+fn run_forwarded(editor: &Entity<EditorView>, command: &str, window: &mut Window, cx: &mut App) {
+    editor.update(cx, |editor, cx| {
+        if command == SAVE {
+            return editor.save_from_command(window, cx);
+        }
+        if editor.is_read_only() {
+            return;
+        }
+        editor.edit_and_reveal(|_| Vec::new(), cx);
+        let stepped = match command == REDO {
+            true => editor.model_mut().redo(),
+            false => editor.model_mut().undo(),
+        };
+        if let Err(error) = stepped {
+            log::info!("{command} from the table: {error}");
+        }
+        cx.notify();
+    });
+}
 
 /// Where focus goes back to once a file opened from a panel lands.
 struct KeepFocus {
@@ -311,16 +358,22 @@ struct KeepFocus {
 
 /// The keys typed in a view shown in an editor's place,
 /// matched as the workbench's editor would match them, with the keymap
-/// they're matched against: for [`SaveKeys::saves`].
+/// they're matched against: for [`SaveKeys::runs`].
 #[derive(Default)]
 struct SaveKeys(Option<(Arc<Keymap>, Matcher)>);
 
 impl SaveKeys {
-    /// Whether `keystroke` ends a key or chord that runs [`SAVE`] in the
-    /// workbench's editor, as the keymap has it now. No binding names the
-    /// view, so its keys go on unmatched to its key listener; any other
-    /// command they'd run in the editor doesn't apply.
-    fn saves(&mut self, keystroke: &gpui::Keystroke, cx: &App) -> bool {
+    /// Which of `commands` `keystroke` ends a key or chord that runs in the
+    /// workbench's editor, as the keymap has it now: [`SAVE`], and for a
+    /// table [`UNDO`] and [`REDO`]. No binding names the view, so its keys
+    /// go on unmatched to its key listener; any other command they'd run in
+    /// the editor doesn't apply.
+    fn runs(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        commands: &[&'static str],
+        cx: &App,
+    ) -> Option<&'static str> {
         let keymap = fe_gpui::current_keymap(cx);
         if (self.0.as_ref()).is_none_or(|(matched, _)| !Arc::ptr_eq(matched, &keymap)) {
             self.0 = Some((keymap.clone(), Matcher::new(keymap)));
@@ -328,7 +381,7 @@ impl SaveKeys {
         let (_, matcher) = self.0.as_mut().expect("just made");
         let Some(keystroke) = kiln_platform::keys::keystroke(keystroke) else {
             matcher.flush();
-            return false;
+            return None;
         };
         let in_editor: ContextStack = [crate::KEY_CONTEXT, fe_editor::commands::CONTEXT]
             .into_iter()
@@ -340,7 +393,12 @@ impl SaveKeys {
         if matches!(&outcome, KeyOutcome::Unmatched(keys) if keys.len() > 1) {
             outcome = matcher.push(keystroke, &in_editor);
         }
-        matches!(outcome, KeyOutcome::Dispatch(run) | KeyOutcome::DispatchPending(run) if run.command.as_str() == SAVE)
+        match outcome {
+            KeyOutcome::Dispatch(run) | KeyOutcome::DispatchPending(run) => (commands.iter())
+                .find(|&&command| run.command.as_str() == command)
+                .copied(),
+            _ => None,
+        }
     }
 }
 
@@ -709,7 +767,9 @@ impl Pane {
     /// Shows each new csv or tsv tab's table in its editor's place, focused
     /// if the editor is, as `editor.open_csv_as_table` says. An untitled
     /// editor and a file over [`MAX_BYTES`] stay text. A tab whose language
-    /// is still loading waits for it.
+    /// is still loading waits for it, but a csv or tsv file's is loaded at
+    /// once, so its table shows from its first frame: for an editor
+    /// restored, made without [`Pane::new_editor`]'s preload.
     fn open_tables(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workbench) = window.root::<Workbench>().flatten() else {
             return;
@@ -718,6 +778,21 @@ impl Pane {
             let Some(editor) = tab.editor().cloned() else {
                 continue;
             };
+            // Once: a csv file may be associated with tsv, or the reverse,
+            // so both load. Still loading after, its language is another,
+            // which it waits for.
+            if self.settings.open_csv_as_table
+                && editor.read(cx).is_loading_language()
+                && !is_marked(&editor, Mark::Settled, cx)
+                && mark(&editor, Mark::Hurried, cx)
+                && (editor.read(cx).model().path())
+                    .and_then(fe_syntax::language_name_for_path)
+                    .is_some_and(|name| matches!(name, "csv" | "tsv"))
+            {
+                fe_syntax::language_by_name("csv");
+                fe_syntax::language_by_name("tsv");
+                editor.update(cx, |editor, cx| editor.resolve_language(cx));
+            }
             if editor.read(cx).is_loading_language() || !settle(&editor, cx) {
                 continue;
             }
@@ -733,7 +808,7 @@ impl Pane {
                 continue;
             };
             let focused = editor.focus_handle(cx).is_focused(window);
-            let table = InPlaceView::Table(new_table(&editor, kind, &workbench, window, cx));
+            let table = InPlaceView::Table(new_table(&editor, kind, true, &workbench, window, cx));
             if focused {
                 window.focus(&table.focus_handle(cx), cx);
             }
@@ -3119,22 +3194,28 @@ impl Render for Pane {
             (self.active_tab()).and_then(|tab| Some((tab, tab.in_place()?)))
         {
             // Saving saves the file, from the keys that save in the editor
-            // and from the menu; the editor's other commands don't apply.
+            // and from the menu, and a table's undo and redo undo and redo
+            // the text; the editor's other commands don't apply.
             let editor = tab.editor().cloned();
+            let commands: &[&'static str] = match view.table() {
+                Some(_) => &[SAVE, UNDO, REDO],
+                None => &[SAVE],
+            };
             let (saver, keys) = (editor.clone(), self.save_keys.clone());
             div()
                 .key_context(view.key_context())
                 .on_key_down(move |event: &KeyDownEvent, window, cx| {
                     if let Some(editor) = &saver
-                        && keys.borrow_mut().saves(&event.keystroke, cx)
+                        && let Some(command) =
+                            keys.borrow_mut().runs(&event.keystroke, commands, cx)
                     {
-                        editor.update(cx, |editor, cx| editor.save_from_command(window, cx));
+                        run_forwarded(editor, command, window, cx);
                         cx.stop_propagation();
                     }
                 })
                 .on_action(move |run: &RunCommand, window, cx| match &editor {
-                    Some(editor) if run.0.command.as_str() == SAVE => {
-                        editor.update(cx, |editor, cx| editor.save_from_command(window, cx))
+                    Some(editor) if commands.contains(&run.0.command.as_str()) => {
+                        run_forwarded(editor, run.0.command.as_str(), window, cx)
                     }
                     _ => cx.propagate(),
                 })

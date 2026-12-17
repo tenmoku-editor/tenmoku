@@ -25,3 +25,9 @@ workbench-csv-table-rows =
 workbench-csv-table-capped = Showing the first { $shown } of { $total } records
 # The heading of the column of line numbers.
 workbench-csv-table-line = Line
+# The toolbar's note on a table shown in its file's place whose file is
+# read-only, so its cells can't be edited.
+workbench-csv-table-read-only = Read-only
+# Said on the status bar when a cell's edit is refused: edits in the text
+# since the table was read removed the cell's field.
+workbench-csv-table-field-changed = The field changed in the text; edit it again

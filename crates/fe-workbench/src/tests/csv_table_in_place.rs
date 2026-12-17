@@ -7,12 +7,17 @@
 
 use std::{fs, path::Path};
 
-use fe_command::{ContextFrame, ContextStack, Invocation, Source};
-use fe_gpui::{EditorView, commands::RunCommand};
+use fe_command::{ContextFrame, Source};
+use fe_editor::EditorModel;
+use fe_gpui::{EditorTheme, EditorView};
 use fe_ui::Icon;
-use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
+use gpui::{AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
+use kiln_shell::PaneView as _;
 
-use super::{csv_opens_as_table::set_open_as_table, draw, reassigned_underline::settle};
+use super::{
+    csv_opens_as_table::set_open_as_table, draw, reassigned_underline::settle, reload_settings,
+    run_command_in_frames,
+};
 use crate::{
     Pane, Workbench,
     csv_table_view::CsvTableView,
@@ -84,11 +89,8 @@ fn selected(editor: &Entity<EditorView>, cx: &mut VisualTestContext) -> std::ops
 /// Runs `csv.toggle_table` as a key would in `frame` within the
 /// workbench.
 fn toggle_in(frame: ContextFrame, cx: &mut VisualTestContext) {
-    let context = ContextStack::new()
-        .with(ContextFrame::new("workbench"))
-        .with(frame);
-    let run = RunCommand(Invocation::of("csv.toggle_table").unwrap().context(context));
-    cx.update(|window, cx| window.dispatch_action(Box::new(run), cx));
+    let frames = [ContextFrame::new("workbench"), frame];
+    run_command_in_frames("csv.toggle_table", frames, cx);
     settle(cx);
 }
 
@@ -291,6 +293,8 @@ fn enter_on_a_cell_shows_its_field_in_the_text(cx: &mut TestAppContext) {
     settle(cx);
     let pane = pane(&workbench, cx);
     let editor = active_editor(&workbench, cx);
+    // Read-only, so its cells aren't edited: Enter shows them in the text.
+    editor.update(cx, |editor, cx| editor.set_read_only(true, cx));
     click_toggle(cx);
     let table = in_place(&pane, cx).expect("shown");
     let grid = table.read_with(cx, |table, _| table.table().clone());
@@ -315,6 +319,108 @@ fn enter_on_a_cell_shows_its_field_in_the_text(cx: &mut TestAppContext) {
     assert!(is_focused(&editor, cx));
     let alice = PEOPLE.find("Alice").unwrap();
     assert_eq!(selected(&editor, cx), alice..alice + "Alice".len());
+}
+
+/// Makes an editor of `name` holding `text` in the workbench's root as a
+/// restore makes it, not as the pane does, so its language loads in the
+/// background, and lands it in the pane before that's done: a restore's own
+/// tasks under the test scheduler finish the load first. Then draws the
+/// tab's first frame, before anything else runs. The table it showed, the
+/// text not drawn then, and the editor.
+fn first_frame(
+    workbench: &Entity<Workbench>,
+    name: &str,
+    text: &str,
+    cx: &mut VisualTestContext,
+) -> (Option<Entity<CsvTableView>>, Entity<EditorView>) {
+    let path = root(workbench, cx).join(name);
+    fs::write(&path, text).unwrap();
+    let pane = pane(workbench, cx);
+    let editor = cx.update(|window, cx| {
+        let model = EditorModel::open(&path).unwrap();
+        let editor = cx.new(|cx| EditorView::new(model, EditorTheme::default_dark(cx), cx));
+        pane.update(cx, |pane, cx| {
+            pane.insert_item(Box::new(editor.clone()), None, window, cx)
+        });
+        window.draw(cx).clear(cx);
+        editor
+    });
+    let drawn = editor.read_with(cx, |editor, _| editor.viewport_rows());
+    let table = in_place(&pane, cx);
+    assert_eq!(drawn.is_none(), table.is_some(), "the table, or the text");
+    assert_eq!(active_editor(workbench, cx), editor);
+    (table, editor)
+}
+
+/// Whether no file has loaded `language` yet. Each test is a process of
+/// its own under nextest, where this holds at a test's start.
+fn cold(language: &str) -> bool {
+    std::env::var_os("NEXTEST").is_none() || fe_syntax::loaded_language(language).is_none()
+}
+
+/// Settings associating files matching `pattern` with `language`.
+fn associating(pattern: &str, language: &str) -> fe_config::Settings {
+    let mut settings = fe_config::Settings::default();
+    (settings.files.associations).insert(pattern.to_owned(), language.to_owned());
+    settings.files.user_entries = vec![[pattern.to_owned(), language.to_owned()]];
+    settings
+}
+
+#[gpui::test]
+fn a_restored_csv_tab_shows_its_table_from_its_first_frame(cx: &mut TestAppContext) {
+    // Tables open as the setting has it by default.
+    let (_dir, workbench, cx) =
+        crate::workbench_commands::markdown_preview_buttons_tests::opened(&[], cx);
+    assert!(cold("csv"));
+    let (table, _) = first_frame(&workbench, "a.csv", PEOPLE, cx);
+    let table = table.expect("the table shows in the first frame");
+    settle(cx);
+    assert_eq!(in_place(&pane(&workbench, cx), cx), Some(table.clone()));
+    let rows = table.read_with(cx, |table, _| table.shown_rows());
+    assert_eq!(rows.len(), 2);
+}
+
+#[gpui::test]
+fn a_csv_file_associated_with_tsv_shows_its_table_from_its_first_frame(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) =
+        crate::workbench_commands::markdown_preview_buttons_tests::opened(&[], cx);
+    reload_settings(&workbench, associating("*.csv", "tsv"), cx);
+    assert!(cold("tsv"));
+    let (table, _) = first_frame(&workbench, "a.csv", "a\tb,c\n1\t2,3\n", cx);
+    let table = table.expect("the table shows in the first frame");
+    settle(cx);
+    let names = table.read_with(cx, |table, _| table.column_names());
+    assert_eq!(names, ["a", "b,c"], "split on tabs");
+}
+
+#[gpui::test]
+fn a_tsv_file_associated_with_csv_shows_its_table_from_its_first_frame(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) =
+        crate::workbench_commands::markdown_preview_buttons_tests::opened(&[], cx);
+    reload_settings(&workbench, associating("*.tsv", "csv"), cx);
+    assert!(cold("csv"));
+    let (table, _) = first_frame(&workbench, "a.tsv", "a\tb,c\n1\t2,3\n", cx);
+    let table = table.expect("the table shows in the first frame");
+    settle(cx);
+    let names = table.read_with(cx, |table, _| table.column_names());
+    assert_eq!(names, ["a\tb", "c"], "split on commas");
+}
+
+#[gpui::test]
+fn a_csv_file_associated_with_another_language_stays_text(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) =
+        crate::workbench_commands::markdown_preview_buttons_tests::opened(&[], cx);
+    reload_settings(&workbench, associating("*.csv", "json"), cx);
+    let (table, editor) = first_frame(&workbench, "a.csv", "[1, 2]\n", cx);
+    assert_eq!(table, None);
+    settle(cx);
+    assert_eq!(
+        in_place(&pane(&workbench, cx), cx),
+        None,
+        "its own language loaded"
+    );
+    let language = editor.read_with(cx, |editor, _| editor.syntax().map(|s| s.language().name()));
+    assert_eq!(language, Some("json"));
 }
 
 /// Opens `path` at `line` and `column`, from 1, as a go to does.

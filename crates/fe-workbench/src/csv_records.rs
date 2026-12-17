@@ -95,6 +95,23 @@ pub fn unquote(field: &str) -> Cow<'_, str> {
     Cow::Owned(value)
 }
 
+/// The text of a field holding `value`, split on `separator`, which
+/// [`records`] then [`unquote`] read back as `value`: quoted, each quote
+/// doubled, if it holds the separator, a quote, a CR or an LF, or if
+/// `quoted` (the field it replaces was quoted); else `value` as it is. A tsv
+/// field is quoted the same way, as [`records`] reads quotes there too.
+pub fn quote(value: &str, separator: u8, quoted: bool) -> Cow<'_, str> {
+    let special = |byte: u8| byte == separator || matches!(byte, b'"' | b'\r' | b'\n');
+    if !quoted && !value.bytes().any(special) {
+        return Cow::Borrowed(value);
+    }
+    let mut field = String::with_capacity(value.len() + 2);
+    field.push('"');
+    field.push_str(&value.replace('"', "\"\""));
+    field.push('"');
+    Cow::Owned(field)
+}
+
 /// The columns `field` takes on screen, wide characters counting 2. A field
 /// over several lines is as wide as its widest line.
 pub fn display_width(field: &str) -> usize {

@@ -1,7 +1,8 @@
-//! The CSV and TSV table view: a read-only grid of a csv or tsv editor's
-//! records, sortable and filterable, beside the file, as the Markdown
-//! preview sits beside its source. Sorting and filtering happen here, never
-//! in the text, which stays as it is.
+//! The CSV and TSV table view: a grid of a csv or tsv editor's records,
+//! sortable and filterable, beside the file, as the Markdown preview sits
+//! beside its source, or in its place, where its cells can be edited.
+//! Sorting and filtering happen here, never in the text, which stays as it
+//! is.
 //!
 //! - **Opening.** `csv.show_table_to_side` opens it in the pane to the
 //!   right of a csv or tsv editor's, split off if there's none, focusing
@@ -13,7 +14,8 @@
 //!   editor's place, and the text again, as the Markdown preview toggles
 //!   ([`crate::in_place`]). The tab stays the editor's: its title, dirty
 //!   mark, saves and closes. Showing the text selects the focused cell's
-//!   field.
+//!   field. The editor's undo and redo keys undo and redo there too
+//!   (`pane.rs`).
 //! - **Reading.** The records are read with [`csv_records::records`] on
 //!   the background executor, at once, and again once the source's edits
 //!   have been quiet for [`DELAY`], or at once when the source turns from
@@ -38,6 +40,16 @@
 //!   focused one, selects its field in the source editor, scrolled to and
 //!   focused, showing the text if the table shows in its place: where the
 //!   field is now, if the text has changed since the table was read.
+//! - **Editing**, in the editor's place only: the side view is read-only.
+//!   A shown record's cell can be edited ([`CsvRows::editable`]) unless the
+//!   source is read-only (the toolbar says so) or its value has a line
+//!   break; such a cell's Enter shows its field in the text. An edit
+//!   replaces the field's bytes where they are now, quoted as needed
+//!   ([`csv_records::quote`]), or adds a short record's missing fields, as
+//!   one user edit of the source ([`EditorView::edit_and_reveal`]): undone,
+//!   saved and marking the tab dirty as typing does. The table is then read
+//!   again at once. A field edits since removed isn't written, with a note
+//!   on the status bar.
 //!
 //! [`MAX_RECORDS`]: crate::csv_table::MAX_RECORDS
 
@@ -49,7 +61,7 @@ use std::{
     time::Duration,
 };
 
-use fe_buffer::{Bias, Version};
+use fe_buffer::{Bias, BufferSnapshot, Version};
 use fe_gpui::{ActivePalette, EditorTheme, EditorView};
 use fe_syntax::Highlight;
 use fe_ui::{
@@ -57,9 +69,9 @@ use fe_ui::{
     TextFieldEvent,
 };
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString, Styled as _, Subscription,
-    Task, WeakEntity, Window, div, px,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    Styled as _, Subscription, Task, WeakEntity, Window, div, px,
 };
 use kiln::Cx;
 use kiln_l10n::{text, tr, verbatim};
@@ -152,6 +164,8 @@ struct Record {
     cells: Vec<SharedString>,
     /// Each field's bytes in the text it was read from.
     fields: Vec<Range<usize>>,
+    /// Its bytes in that text, its line ending included.
+    span: Range<usize>,
     /// Its cells lowercased, each after a NUL, for the filter: a typed
     /// filter has no NUL, so never matches across two cells.
     haystack: String,
@@ -163,8 +177,13 @@ impl Sheet {
         let found = csv_records::records(text, separator);
         let total = found.len();
         let mut columns = 0;
-        let records = (found.into_iter().take(MAX_RECORDS + 1))
-            .map(|record| {
+        // Each record ends where the next starts.
+        let ends: Vec<usize> = (found.iter().skip(1).take(MAX_RECORDS + 1))
+            .map(|record| record.fields[0].start)
+            .chain([text.len()])
+            .collect();
+        let records = (found.into_iter().take(MAX_RECORDS + 1).zip(ends))
+            .map(|(record, end)| {
                 let cells: Vec<SharedString> = (record.fields.iter())
                     .map(|field| {
                         csv_records::unquote(&text[field.clone()])
@@ -180,6 +199,7 @@ impl Sheet {
                 }
                 Record {
                     line: record.rows.start + 1,
+                    span: record.fields[0].start..end,
                     cells,
                     fields: record.fields,
                     haystack,
@@ -208,6 +228,16 @@ impl Sheet {
 /// separator it was split on.
 type Read = (Version, u8);
 
+/// A read, done.
+struct Landed {
+    read: Read,
+    sheet: Arc<Sheet>,
+    /// The buffer at `read`, to follow the focused record into the sheet.
+    snapshot: BufferSnapshot,
+    /// Whether it reads a cell's edit.
+    edited: bool,
+}
+
 /// The grid's rows: the records shown, as the view's [`DataTable`] draws
 /// them.
 pub(crate) struct CsvRows {
@@ -220,6 +250,9 @@ pub(crate) struct CsvRows {
     colors: Arc<[Hsla]>,
     /// The table's name: the tab's title.
     title: SharedString,
+    /// Whether its cells can be edited: shown in the source's place, and
+    /// the source not read-only.
+    editable: bool,
 }
 
 impl TableModel for CsvRows {
@@ -265,6 +298,17 @@ impl TableModel for CsvRows {
     fn accessible_name(&self, _: &App) -> SharedString {
         self.title.clone()
     }
+
+    /// A shown record's cell, past its last field too, with no line break:
+    /// a field holding one is edited in the text.
+    fn editable(&self, row: usize, column: usize) -> bool {
+        let record = (self.rows.get(row)).and_then(|&ix| self.sheet.records.get(ix));
+        let Some(record) = record.filter(|_| self.editable) else {
+            return false;
+        };
+        let value = record.cells.get(column).map_or("", |cell| cell.as_ref());
+        !value.contains(['\n', '\r'])
+    }
 }
 
 /// The table view of a csv or tsv editor, as a pane item. See the module's
@@ -285,6 +329,19 @@ pub(crate) struct CsvTableView {
     sheet: Arc<Sheet>,
     /// The text being read, or shown once read.
     version: Option<Read>,
+    /// The source's version after a cell's edit, until the read of it
+    /// shows: the focus then stays on its row if its record is hidden.
+    edited: Option<Version>,
+    /// Whether this view shows in the source's place, where its cells can
+    /// be edited.
+    in_place: bool,
+    /// Whether the source is read-only, as of its last change.
+    read_only: bool,
+    /// A read done while a cell may be edited, shown once it isn't
+    /// ([`CsvTableView::land`]).
+    held: Option<Landed>,
+    /// The window the view was last drawn in.
+    window: AnyWindowHandle,
     /// The text the sheet is of.
     shown: Option<Read>,
     /// The wait for edits to settle and the read after it.
@@ -309,6 +366,8 @@ struct Start {
     /// The text `sheet` is of; `None` to read it.
     shown: Option<Read>,
     header: bool,
+    /// Shown in the source's place.
+    in_place: bool,
 }
 
 impl CsvTableView {
@@ -326,6 +385,7 @@ impl CsvTableView {
             sheet,
             shown,
             header,
+            in_place,
         } = start;
         let filter = cx.new(|cx| {
             TextField::new(window, cx)
@@ -339,6 +399,7 @@ impl CsvTableView {
             header,
             colors: rainbow(&shown_theme),
             title: SharedString::default(),
+            editable: false,
         };
         let table = cx.new(|cx| {
             let mut table = DataTable::new(verbatim!("csv-table"), model, cx);
@@ -359,7 +420,9 @@ impl CsvTableView {
         ];
         let open = source.upgrade();
         if let Some(open) = &open {
-            subscriptions.push(cx.observe(open, Self::source_changed));
+            subscriptions.push(cx.observe(open, |this, source, cx| {
+                this.source_changed(source, false, cx)
+            }));
         }
         let mut this = Self {
             source,
@@ -370,6 +433,11 @@ impl CsvTableView {
             source_theme: theme,
             sheet,
             version: shown,
+            edited: None,
+            in_place,
+            read_only: false,
+            held: None,
+            window: window.window_handle(),
             shown,
             read: Task::ready(()),
             header,
@@ -381,23 +449,27 @@ impl CsvTableView {
         };
         this.refresh(true, cx);
         if let Some(open) = open {
-            this.source_changed(open, cx);
+            this.source_changed(open, false, cx);
         }
         this
     }
 
-    /// Follows the source's file, theme and kind, and reads its records
-    /// again [`DELAY`] after its buffer last changed, at once the first
-    /// time or when its separator changed.
-    fn source_changed(&mut self, source: Entity<EditorView>, cx: &mut Context<Self>) {
+    /// Follows the source's file, theme, kind and read-only state, and
+    /// reads its records again [`DELAY`] after its buffer last changed, at
+    /// once the first time, when its separator changed or if `at_once`.
+    fn source_changed(
+        &mut self,
+        source: Entity<EditorView>,
+        at_once: bool,
+        cx: &mut Context<Self>,
+    ) {
         let editor = source.read(cx);
         let path = editor.model().path().map(Path::to_owned);
         let kind = Kind::of(editor);
+        let read_only = editor.is_read_only();
         let theme = (*editor.theme() != self.source_theme).then(|| editor.theme().clone());
-        let (version, text) = {
-            let buffer = editor.model().buffer();
-            (buffer.version(), buffer.text().clone())
-        };
+        let snapshot = editor.model().buffer().snapshot();
+        let (version, text) = (snapshot.version(), snapshot.text().clone());
         if let Some(kind) = kind {
             self.separator = kind.separator();
         }
@@ -406,8 +478,9 @@ impl CsvTableView {
             self.source_theme = theme;
             self.restyle(cx);
         }
-        if path != self.path {
+        if path != self.path || read_only != self.read_only {
             self.path = path;
+            self.read_only = read_only;
             self.refresh(false, cx);
         }
         let read = (version, self.separator);
@@ -416,7 +489,7 @@ impl CsvTableView {
         }
         // Waits for edits to settle; a new separator alone is read at once.
         let delay = match self.version {
-            Some((was, _)) if was != version => DELAY,
+            Some((was, _)) if was != version && !at_once => DELAY,
             _ => Duration::ZERO,
         };
         self.version = Some(read);
@@ -430,13 +503,85 @@ impl CsvTableView {
             let sheet = Arc::new(sheet.await);
             this.update(cx, |this, cx| {
                 if this.version == Some(read) {
-                    this.shown = Some(read);
-                    this.sheet = sheet;
-                    this.refresh(true, cx);
+                    let landed = Landed {
+                        read,
+                        sheet,
+                        snapshot,
+                        edited: this.edited.take().is_some(),
+                    };
+                    this.land(landed, cx);
                 }
             })
             .ok();
         });
+    }
+
+    /// Shows `landed`'s sheet, the focus on the record it was on, where
+    /// that is in the new text ([`CsvTableView::followed`]), or on its row
+    /// if a cell's edit is read ([`CsvTableView::refresh_with`]).
+    fn show(&mut self, landed: Landed, cx: &mut Context<Self>) {
+        let followed = self.followed(&landed, cx);
+        self.held = None;
+        self.shown = Some(landed.read);
+        self.sheet = landed.sheet;
+        self.refresh_with(true, landed.edited, Some(followed), cx);
+    }
+
+    /// The focused cell's record in `landed`'s sheet: by where it starts,
+    /// carried over the edits since the sheet shown was read.
+    fn followed(&self, landed: &Landed, cx: &App) -> Option<usize> {
+        let (row, _) = self.table.read(cx).focused_cell()?;
+        let record = self.sheet.records.get(*self.rows.get(row)?)?;
+        let ((from, _), snapshot) = (self.shown?, &landed.snapshot);
+        let at = match snapshot.version() == from {
+            true => record.span.start,
+            false if from < snapshot.oldest_version() || from > snapshot.version() => {
+                return None;
+            }
+            false => snapshot.map_offset(record.span.start, Bias::Right, from),
+        };
+        (landed.sheet.records)
+            .binary_search_by_key(&at, |record| record.span.start)
+            .ok()
+    }
+
+    /// Shows `landed` if no cell is being edited, else holds it until
+    /// none is. A new sheet would drop the edit ([`DataTable::set_model`]),
+    /// and its rows may have moved. Focused, the grid edits nothing, so
+    /// `landed` shows at once. Focused elsewhere, the focus may be a cell's
+    /// field just opened, which isn't in the frame drawn yet, where focus
+    /// is looked for: it's held, and looked at again just after the next
+    /// draw ([`CsvTableView::held_drawn`]).
+    fn land(&mut self, landed: Landed, cx: &mut Context<Self>) {
+        let grid = self.table.focus_handle(cx);
+        // In an update of the window already, it's held too.
+        let at_once = (self.window)
+            .update(cx, |_, window, _| grid.is_focused(window))
+            .unwrap_or(false);
+        match at_once {
+            true => self.show(landed, cx),
+            false => {
+                self.held = Some(landed);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Just after a draw: the read held shows unless the focus is in a
+    /// cell's field in the frame just drawn, or a newer read is on its way.
+    /// A header's button, focused, holds it too.
+    fn held_drawn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(landed) = self.held.take() else {
+            return;
+        };
+        if self.version != Some(landed.read) {
+            return;
+        }
+        let grid = self.table.focus_handle(cx);
+        match grid.contains_focused(window, cx) && !grid.is_focused(window) {
+            true => self.held = Some(landed),
+            false => self.show(landed, cx),
+        }
     }
 
     /// The records the grid has, by index in the sheet: all but a header,
@@ -450,6 +595,20 @@ impl CsvTableView {
     /// gives them to the grid: its widths measured afresh if `remeasure`
     /// (for a new sheet or header). The focused cell stays on its record.
     fn refresh(&mut self, remeasure: bool, cx: &mut Context<Self>) {
+        self.refresh_with(remeasure, false, None, cx);
+    }
+
+    /// [`CsvTableView::refresh`]. With a new sheet, `followed` is the
+    /// focused cell's record in it, if it's still there. The focused cell
+    /// stays on its row if its record is no longer shown and `keep_row`:
+    /// for the read after a cell's edit, which the filter may hide.
+    fn refresh_with(
+        &mut self,
+        remeasure: bool,
+        keep_row: bool,
+        followed: Option<Option<usize>>,
+        cx: &mut Context<Self>,
+    ) {
         let needle = self.filter.read(cx).value().to_lowercase();
         let records = &self.sheet.records;
         let mut rows: Vec<usize> = (self.body())
@@ -488,9 +647,11 @@ impl CsvTableView {
         self.table.update(cx, |table, cx| {
             let was = table.model().rows.clone();
             let focused = (table.focused_cell()).and_then(|(row, column)| {
-                let record = was.get(row)?;
-                let row = model.rows.iter().position(|ix| ix == record)?;
-                Some((row, column))
+                let record = followed.unwrap_or_else(|| was.get(row).copied());
+                let now = record.and_then(|record| model.rows.iter().position(|&ix| ix == record));
+                let kept =
+                    (keep_row && !model.rows.is_empty()).then(|| row.min(model.rows.len() - 1));
+                Some((now.or(kept)?, column))
             });
             if remeasure {
                 table.set_model(model, cx);
@@ -511,6 +672,7 @@ impl CsvTableView {
             header: self.header,
             colors: rainbow(&self.theme),
             title: self.tab_title(cx),
+            editable: self.in_place && !self.read_only,
         }
     }
 
@@ -541,8 +703,72 @@ impl CsvTableView {
                 }
             }
             DataTableEvent::FocusMoved { .. } | DataTableEvent::NearEnd => {}
-            DataTableEvent::CellEdited { .. } => {}
+            DataTableEvent::CellEdited {
+                row,
+                column,
+                ref text,
+            } => {
+                if let Some(&record) = self.rows.get(row) {
+                    self.write_field(record, column, text, cx);
+                }
+            }
         }
+    }
+
+    /// Writes `value` as the field of `record`, column `column`, into the
+    /// source's text where the field is now, quoted as needed, as one user
+    /// edit; past the record's last field, after the separators it needs.
+    /// Then reads the table again at once. A field edits have since taken
+    /// or changed isn't written: the status bar says so ([`planned`]).
+    fn write_field(&mut self, record: usize, column: usize, value: &str, cx: &mut Context<Self>) {
+        let Some(source) = self.source.upgrade() else {
+            log::info!("the table's source is closed");
+            return;
+        };
+        // edit_and_reveal doesn't check.
+        if !self.in_place || source.read(cx).is_read_only() {
+            log::info!("the table's source can't be edited here");
+            return;
+        }
+        let (Some(read), Some(record)) = (self.shown, self.sheet.records.get(record)) else {
+            return;
+        };
+        let edited = source.update(cx, |view, cx| {
+            view.edit_and_reveal(
+                |model| {
+                    let snapshot = model.buffer().snapshot();
+                    planned(&snapshot, read, record, column, value)
+                        .into_iter()
+                        .collect()
+                },
+                cx,
+            )
+        });
+        if !edited {
+            log::info!("the field has since been edited");
+            self.say(tr!("workbench-csv-table-field-changed"), cx);
+            return;
+        }
+        self.edited = Some(source.read(cx).model().buffer().version());
+        self.source_changed(source, true, cx);
+    }
+
+    /// Shows `text` on the status bar for a while.
+    fn say(&self, text: SharedString, cx: &mut Context<Self>) {
+        let item = crate::StatusItem {
+            id: verbatim!("csv_table").into(),
+            side: crate::StatusSide::Left,
+            priority: 100,
+            text,
+            command: None,
+        };
+        (self.workbench)
+            .update(cx, |workbench, cx| {
+                workbench.status_bar().update(cx, |bar, cx| {
+                    bar.show_expiring(item.into(), crate::nav::SOURCE_SHOWN, cx)
+                })
+            })
+            .ok();
     }
 
     /// Sorts by `column` ascending, then descending, then not.
@@ -683,6 +909,12 @@ impl CsvTableView {
                     .text_color(ui.muted_text)
                     .child(note)
             }))
+            .children((self.in_place && self.read_only).then(|| {
+                div()
+                    .debug_selector(|| "csv-table-read-only".into())
+                    .text_color(ui.muted_text)
+                    .child(tr!("workbench-csv-table-read-only"))
+            }))
     }
 
     #[cfg(test)]
@@ -706,6 +938,28 @@ impl CsvTableView {
         (0..self.sheet.columns)
             .map(|k| self.sheet.column_name(self.header, k).to_string())
             .collect()
+    }
+
+    /// Does the read on its way now, in the same update as the caller's
+    /// input: in a test, a read landing later would land after a draw.
+    #[cfg(test)]
+    pub(crate) fn read_now(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.source.upgrade() else {
+            return;
+        };
+        let snapshot = source.read(cx).model().buffer().snapshot();
+        let read = (snapshot.version(), self.separator);
+        assert_eq!(self.version, Some(read), "a read on its way");
+        self.read = Task::ready(());
+        let sheet = Arc::new(Sheet::read(&snapshot.text().to_string(), self.separator));
+        let edited = self.edited.take().is_some();
+        let landed = Landed {
+            read,
+            sheet,
+            snapshot,
+            edited,
+        };
+        self.land(landed, cx);
     }
 
     /// Each row shown, in order: its line and its cells.
@@ -736,14 +990,101 @@ fn carried(
     from: Version,
     cx: &App,
 ) -> Option<Range<usize>> {
-    let snapshot = source.read(cx).model().buffer().snapshot();
+    carried_in(&source.read(cx).model().buffer().snapshot(), range, from)
+}
+
+/// The edit writing `value` as `record`'s field `column`, read from the
+/// text at `read`, into `snapshot`'s text: `None` if edits since took or
+/// changed it. The record must still be there, one whole record from a
+/// line's start to its line ending (or the text's end), and read now
+/// ([`csv_records::records`]) the field must be where it's carried to; a
+/// cell past its last field must be past the last field it has now, whose
+/// separators then lead up to it.
+fn planned(
+    snapshot: &BufferSnapshot,
+    (read, separator): Read,
+    record: &Record,
+    column: usize,
+    value: &str,
+) -> Option<(Range<usize>, String)> {
+    let text = snapshot.text();
+    let span = &record.span;
+    let last = record.fields.last()?;
+    if snapshot.version() != read
+        && (read < snapshot.oldest_version() || !snapshot.survives(span.clone(), read))
+    {
+        return None;
+    }
+    // Text typed at the record's start or end isn't in it, but the last
+    // record's end, with no line ending, takes what's typed after it.
+    let start = snapshot.map_offset(span.start, Bias::Right, read);
+    let end_bias = match span.end == last.end {
+        true => Bias::Right,
+        false => Bias::Left,
+    };
+    let end = snapshot.map_offset(span.end, end_bias, read).max(start);
+    if start > 0
+        && !text
+            .slice_to_string(text.clip_offset(start - 1, Bias::Left)..start)
+            .ends_with('\n')
+    {
+        return None;
+    }
+    // Still one whole record: its line ending ends the span, or the text
+    // does. Not one merged with the next, or split.
+    let now = text.slice_to_string(start..end);
+    let [current] = csv_records::records(&now, separator).try_into().ok()?;
+    let ending = &now[current.fields.last()?.end..];
+    let whole = match ending {
+        "\n" | "\r\n" => true,
+        "" => end == text.len(),
+        _ => false,
+    };
+    if !whole {
+        return None;
+    }
+    let fields: Vec<Range<usize>> = (current.fields.iter())
+        .map(|field| start + field.start..start + field.end)
+        .collect();
+    let separator_text = char::from(separator).to_string();
+    match record.fields.get(column) {
+        Some(field) => {
+            let field = carried_in(snapshot, field.clone(), read)?;
+            if fields.get(column) != Some(&field) {
+                return None;
+            }
+            let quoted = text.slice_to_string(field.clone()).starts_with('"');
+            let written = csv_records::quote(value, separator, quoted).into_owned();
+            Some((field, written))
+        }
+        None if column < fields.len() => None,
+        None => {
+            let at = fields.last()?.end;
+            let mut written = separator_text.repeat(column + 1 - fields.len());
+            written.push_str(&csv_records::quote(value, separator, false));
+            Some((at..at, written))
+        }
+    }
+}
+
+/// [`carried`], in `snapshot`'s text. An empty range, an empty field's, is
+/// taken with the text on both sides of it.
+fn carried_in(
+    snapshot: &BufferSnapshot,
+    range: Range<usize>,
+    from: Version,
+) -> Option<Range<usize>> {
     if snapshot.version() == from {
         return Some(range);
     }
     if from < snapshot.oldest_version() || from > snapshot.version() {
         return None;
     }
-    if !range.is_empty() && !snapshot.survives(range.clone(), from) {
+    let taken = match range.is_empty() {
+        true => snapshot.swallowed(range.start, Bias::Right, from),
+        false => !snapshot.survives(range.clone(), from),
+    };
+    if taken {
         return None;
     }
     // Text typed at either end of the field stays outside it.
@@ -933,7 +1274,12 @@ impl Focusable for CsvTableView {
 }
 
 impl Render for CsvTableView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window = window.window_handle();
+        // The frame drawn now has the focus as it is.
+        if self.held.is_some() {
+            cx.defer_in(window, Self::held_drawn);
+        }
         let toolbar = self.toolbar(cx);
         let ui = fe_ui::ui_theme(cx);
         div()
@@ -976,7 +1322,7 @@ impl PaneItem for CsvTableView {
     }
 
     /// A second view of the same source, or of the same last table once
-    /// the source has closed.
+    /// the source has closed: beside it, so read-only.
     fn split(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<Self>> {
         let workbench = self.workbench.upgrade()?;
         let start = Start {
@@ -987,16 +1333,18 @@ impl PaneItem for CsvTableView {
             sheet: self.sheet.clone(),
             shown: self.shown,
             header: self.header,
+            in_place: false,
         };
         Some(cx.new(|cx| CsvTableView::new(start, &workbench, window, cx)))
     }
 }
 
-/// A table view of `source`, which `workbench` shows: to the side, or in
-/// the editor's place.
+/// A table view of `source`, which `workbench` shows: to the side, or, if
+/// `in_place`, in the editor's place, where its cells can be edited.
 pub(crate) fn new_table(
     source: &Entity<EditorView>,
     kind: Kind,
+    in_place: bool,
     workbench: &Entity<Workbench>,
     window: &mut Window,
     cx: &mut App,
@@ -1010,6 +1358,7 @@ pub(crate) fn new_table(
         sheet: Arc::default(),
         shown: None,
         header: true,
+        in_place,
     };
     cx.new(|cx| CsvTableView::new(start, workbench, window, cx))
 }
@@ -1037,7 +1386,7 @@ impl Workbench {
                     (side, view)
                 }
                 None => {
-                    let view = self.new_csv_table(&source, kind, window, cx);
+                    let view = self.new_csv_table(&source, kind, false, window, cx);
                     side.update(cx, |side, cx| {
                         side.insert_item(Box::new(view.clone()), None, window, cx);
                         cx.notify();
@@ -1048,7 +1397,7 @@ impl Workbench {
             None => {
                 // Into the source's pane unshown, then split off with it, as
                 // a tab moved right is.
-                let view = self.new_csv_table(&source, kind, window, cx);
+                let view = self.new_csv_table(&source, kind, false, window, cx);
                 let id = kiln_shell::ItemId(view.entity_id());
                 pane.update(cx, |pane, cx| {
                     pane.pane_mut().push(Box::new(view.clone()), cx);
@@ -1097,7 +1446,7 @@ impl Workbench {
             log::info!("the active editor isn't csv or tsv, so has no table");
             return;
         };
-        let view = self.new_csv_table(&source, kind, window, cx);
+        let view = self.new_csv_table(&source, kind, true, window, cx);
         pane.update(cx, |pane, cx| {
             pane.show_in_place(ix, Some(InPlaceView::Table(view)), window, cx)
         });
@@ -1108,10 +1457,11 @@ impl Workbench {
         &self,
         source: &Entity<EditorView>,
         kind: Kind,
+        in_place: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<CsvTableView> {
-        new_table(source, kind, &cx.entity(), window, cx)
+        new_table(source, kind, in_place, &cx.entity(), window, cx)
     }
 
     /// Selects `range` in `source`, in the pane showing it, scrolled to and
@@ -1207,6 +1557,7 @@ mod tests {
             header: true,
             colors: Arc::from([]),
             title: SharedString::default(),
+            editable: false,
         };
         // Eleven 👩‍💻, two columns each.
         assert_eq!(rows.text_width(&"👩\u{200d}💻".repeat(11)), 22);
