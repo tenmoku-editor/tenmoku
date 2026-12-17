@@ -524,6 +524,7 @@ impl CsvTableView {
                 }
             }
             DataTableEvent::FocusMoved { .. } | DataTableEvent::NearEnd => {}
+            DataTableEvent::CellEdited { .. } => {}
         }
     }
 

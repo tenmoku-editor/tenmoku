@@ -14,6 +14,7 @@ repo root.
 | `List` | `kiln/crates/kiln-ui/src/list.rs` | Rows from a `ListDelegate` over `uniform_list`, with selection and confirm | Your own selection state and scroll handling |
 | `nav_key`, `step_wrapping` | `kiln/crates/kiln-ui/src/nav.rs` | Turning a key into "select row N" / confirm, and stepping a selection with wrap | A match on up/down/home/end per list |
 | `Tree` | `kiln/crates/kiln-ui/src/tree.rs` | Expandable nodes from a `TreeModel`, chevrons and keys included | A flat `List` with hand-made indentation |
+| `DataTable`, `TableModel` | `kiln/crates/kiln-ui/src/data_table.rs` | A virtualised grid of a `TableModel`, sortable headers, cell focus, copy and in-place cell editing | A grid of divs over `uniform_list`, or a cell editor of your own |
 | `TextField` | `kiln/crates/kiln-ui/src/text_field.rs` | A single-line input, optionally masked | A key handler that edits a `String` |
 | `Tooltip` | `kiln/crates/kiln-ui/src/tooltip.rs` | A hover label with a muted shortcut, via GPUI's `.tooltip(…)` | A hover-positioned div |
 | `EmptyState` | `kiln/crates/kiln-ui/src/empty_state.rs` | The icon, heading and hint of a list or panel with nothing in it | A centred text block per panel |

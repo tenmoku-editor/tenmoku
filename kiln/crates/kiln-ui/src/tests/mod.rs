@@ -14,6 +14,7 @@ mod coloured_icon_set;
 mod coloured_icons;
 mod controls;
 mod data_table;
+mod data_table_editing;
 mod empty_state;
 mod file_icon_set;
 mod file_icons;
@@ -44,3 +45,17 @@ mod tree_row;
 mod tree_row_icon_color;
 mod tree_row_status;
 mod ui_theme_compat;
+
+use gpui::VisualTestContext;
+
+/// Draws a frame, once whatever's pending has run.
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+/// Presses `keys`, then draws.
+fn press(keys: &str, cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes(keys);
+    draw(cx);
+}

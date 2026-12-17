@@ -2,7 +2,8 @@
 
 //! DataTable: a stand-in model's 3 columns and 10,000 rows, drawn a screen
 //! at a time, moved through by key, sorted by its host, paged, its focused
-//! cell put on the clipboard, and named for a screen reader.
+//! cell put on the clipboard, and named for a screen reader. The stand-in
+//! and its host serve the editing tests (`data_table_editing.rs`) too.
 
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, IntoElement, KeyUpEvent, Keystroke,
@@ -10,6 +11,7 @@ use gpui::{
     Styled as _, Subscription, TestAppContext, VisualTestContext, Window, div, point, px,
 };
 
+use super::{draw, press};
 use crate::{
     DataTable, DataTableEvent, Role, SortState, TableCell, TableModel,
     clipboard::{ClipboardLog, Limits, OriginKind, history},
@@ -19,22 +21,28 @@ use crate::{
 
 /// `r<row>c<column>` in each cell, under `id`, `name` and `score`; rows
 /// labelled from 1.
-struct Numbers {
-    rows: usize,
-    columns: usize,
+pub(super) struct Numbers {
+    pub(super) rows: usize,
+    pub(super) columns: usize,
     /// Column 1's header, in place of `name`.
     long_header: bool,
-    /// Cells of `wide` chars in place of `r<row>c<column>`.
-    wide: Option<usize>,
+    /// Cells of `wide` chars in place of `r<row>c<column>`, in rows from
+    /// `wide_from`.
+    pub(super) wide: Option<usize>,
+    wide_from: usize,
+    /// The column whose cells can be edited.
+    pub(super) editable: Option<usize>,
 }
 
 impl Numbers {
-    fn new(rows: usize) -> Self {
+    pub(super) fn new(rows: usize) -> Self {
         Self {
             rows,
             columns: 3,
             long_header: false,
             wide: None,
+            wide_from: 0,
+            editable: None,
         }
     }
 }
@@ -56,7 +64,7 @@ impl TableModel for Numbers {
     }
 
     fn cell(&self, row: usize, column: usize) -> TableCell {
-        match self.wide {
+        match self.wide.filter(|_| row >= self.wide_from) {
             Some(chars) => TableCell::new("w".repeat(chars)),
             None => TableCell::new(format!("r{row}c{column}")),
         }
@@ -73,9 +81,13 @@ impl TableModel for Numbers {
     fn accessible_name(&self, _: &gpui::App) -> SharedString {
         "Numbers".into()
     }
+
+    fn editable(&self, _: usize, column: usize) -> bool {
+        self.editable == Some(column)
+    }
 }
 
-struct Host {
+pub(super) struct Host {
     table: Entity<DataTable<Numbers>>,
     width: Pixels,
     events: Vec<DataTableEvent>,
@@ -90,7 +102,7 @@ impl Render for Host {
     }
 }
 
-fn host_of(
+pub(super) fn host_of(
     model: Numbers,
     width: Pixels,
     cx: &mut TestAppContext,
@@ -115,46 +127,36 @@ fn host(cx: &mut TestAppContext) -> (Entity<Host>, &mut VisualTestContext) {
     host_of(Numbers::new(10_000), px(600.), cx)
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-}
-
-fn table(host: &Entity<Host>, cx: &mut VisualTestContext) -> Entity<DataTable<Numbers>> {
+pub(super) fn table(host: &Entity<Host>, cx: &mut VisualTestContext) -> Entity<DataTable<Numbers>> {
     host.read_with(cx, |host, _| host.table.clone())
 }
 
-fn take_events(host: &Entity<Host>, cx: &mut VisualTestContext) -> Vec<DataTableEvent> {
+pub(super) fn take_events(host: &Entity<Host>, cx: &mut VisualTestContext) -> Vec<DataTableEvent> {
     host.update(cx, |host, _| std::mem::take(&mut host.events))
 }
 
-fn focus(host: &Entity<Host>, cx: &mut VisualTestContext) {
+pub(super) fn focus(host: &Entity<Host>, cx: &mut VisualTestContext) {
     let table = table(host, cx);
     cx.update(|window, cx| window.focus(&table.focus_handle(cx), cx));
     draw(cx);
 }
 
-fn press(keys: &str, cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes(keys);
-    draw(cx);
-}
-
-fn focused(host: &Entity<Host>, cx: &mut VisualTestContext) -> Option<(usize, usize)> {
+pub(super) fn focused(host: &Entity<Host>, cx: &mut VisualTestContext) -> Option<(usize, usize)> {
     table(host, cx).read_with(cx, |table, _| table.focused_cell())
 }
 
-fn drawn(selector: &str, cx: &mut VisualTestContext) -> bool {
+pub(super) fn drawn(selector: &str, cx: &mut VisualTestContext) -> bool {
     let selector: &'static str = selector.to_owned().leak();
     cx.debug_bounds(selector).is_some()
 }
 
-fn left(selector: &str, cx: &mut VisualTestContext) -> Pixels {
+pub(super) fn left(selector: &str, cx: &mut VisualTestContext) -> Pixels {
     let selector: &'static str = selector.to_owned().leak();
     cx.debug_bounds(selector).expect(selector).left()
 }
 
 /// The a11y nodes of `role` drawn last, by label.
-fn named(role: Role, cx: &mut VisualTestContext) -> Vec<crate::Node> {
+pub(super) fn named(role: Role, cx: &mut VisualTestContext) -> Vec<crate::Node> {
     cx.update(|window, cx| {
         (nodes(window, cx).into_iter())
             .filter(|node| node.role == role)
@@ -436,4 +438,27 @@ fn data_table_clips_between_graphemes() {
     );
     // Line breaks show as spaces.
     assert_eq!(clipped("a\r\nb", wide), ("a b".into(), false));
+}
+
+/// A row past the first measured that widens a column, drawn after a
+/// scroll, brings a frame of its own: the header and the cells line up
+/// again with nothing else to draw one.
+#[gpui::test]
+fn data_table_widths_grown_while_drawing_draw_again(cx: &mut TestAppContext) {
+    let mut model = Numbers::new(3_000);
+    model.wide = Some(30);
+    model.wide_from = 2_500;
+    let (host, cx) = host_of(model, px(2_000.), cx);
+    table(&host, cx).update(cx, |table, _| table.scroll_to(2_600));
+    // One frame, then only what it leaves pending.
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+    let row = (2_500..2_700)
+        .find(|row| drawn(&format!("t-cell-{row}-0"), cx))
+        .expect("a wide row is drawn");
+    for column in 0..3 {
+        let header = left(&format!("t-header-{column}"), cx);
+        let cell = left(&format!("t-cell-{row}-{column}"), cx);
+        assert_eq!(header, cell, "column {column}");
+    }
 }

@@ -19,12 +19,24 @@
 //!   Home and End to its row's ends, Page Up and Down a page, Enter
 //!   activates it ([`DataTableEvent::CellActivated`], as a double click
 //!   does) and secondary-c copies its text ([`crate::clipboard::write_text`]).
+//! - **Editing**, of the cells [`TableModel::editable`] allows (none by
+//!   default). Enter, F2 or a double-click on one opens a [`TextField`] over
+//!   it with [`TableModel::edit_text`] in it (all selected, or the caret at
+//!   the click), and a typed character opens it with that character in
+//!   place of the text; there Enter and a double-click don't activate.
+//!   Enter commits and moves down, Tab right and shift-Tab left (wrapping
+//!   at the row's ends), and focus leaving the field commits; a commit that
+//!   changed the text sends [`DataTableEvent::CellEdited`], for the host to
+//!   apply to its model. Escape cancels, back on the cell. Scrolling the
+//!   row away keeps the edit.
 //! - **Paging.** [`DataTableEvent::NearEnd`] is sent once a row within
 //!   [`NEAR_END`] of the last is drawn, and again after the row count grows.
 //! - **Assistive technology.** A `Table` named by
 //!   [`TableModel::accessible_name`], of `Row`s of `Cell`s, each cell named
-//!   `<header>: <text>, row <label>`; a column header's name says how it
-//!   sorts.
+//!   `<header>: <text>, row <label>`, one that can be edited described so
+//!   and opening its editor when pressed; a column header's name says how
+//!   it sorts. An open editor is a text field in its cell's node, named
+//!   `<header>, row <label>`.
 //!
 //! The ids a test finds things by start with the id given to
 //! [`DataTable::new`]: `<id>-header-<column>`, `<id>-cell-<row>-<column>`.
@@ -36,22 +48,23 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, AnyView, App, Bounds, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
-    Focusable, Font, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ListHorizontalSizingBehavior, MouseButton, ParentElement as _, Pixels, Point, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
-    UniformListDecoration, UniformListScrollHandle, Window, div, font, prelude::FluentBuilder as _,
-    px, uniform_list,
+    AnyElement, AnyView, App, AppContext as _, Bounds, ClickEvent, Context, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, Font, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, ParentElement as _,
+    Pixels, Point, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TextRun, UniformListDecoration, UniformListScrollHandle, Window,
+    accesskit, div, font, prelude::FluentBuilder as _, px, uniform_list,
 };
 use kiln_l10n::{Text, tr, verbatim};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::{
-    ActiveTheme as _, Button, CODE, FamilySlot, FontFamilies, Role, RowState, States,
+    ActiveTheme as _, Button, CODE, FamilySlot, FontFamilies, Role, RowState, States, TextField,
+    TextFieldEvent,
     clipboard::{self, Origin, OriginKind},
     nav::{NavKey, nav_key, page_rows},
-    node, node_with,
-    scroll_area::scrollbar,
+    node, node_with, on_action,
+    scroll_area::{SCROLLBAR_WIDTH, scrollbar},
     tooltip_text,
 };
 
@@ -64,6 +77,13 @@ pub(crate) const MEASURED_ROWS: usize = 2_000;
 
 /// How close to the last row a drawn row sends [`DataTableEvent::NearEnd`].
 pub(crate) const NEAR_END: usize = 100;
+
+/// A cell's text's inset from its sides.
+const CELL_PADDING: Pixels = px(4.);
+
+/// What a [`TextField`] adds to its text's width: its padding and border,
+/// and room for the caret.
+const FIELD_CHROME: Pixels = px(20.);
 
 /// What a [`DataTable`] shows: its columns' headers and its rows' cells,
 /// by position.
@@ -106,6 +126,18 @@ pub trait TableModel: 'static {
     fn accessible_name(&self, _cx: &App) -> SharedString {
         SharedString::default()
     }
+
+    /// Whether the cell at `row`, `column` can be edited. None can by
+    /// default.
+    fn editable(&self, _row: usize, _column: usize) -> bool {
+        false
+    }
+
+    /// The text an edit of the cell starts from: its cell's text by
+    /// default.
+    fn edit_text(&self, row: usize, column: usize) -> SharedString {
+        self.cell(row, column).text
+    }
 }
 
 /// One cell's text and how it's drawn.
@@ -147,8 +179,16 @@ pub enum SortState {
 pub enum DataTableEvent {
     /// Column `0`'s header was clicked, or pressed from the keyboard.
     HeaderClicked(usize),
-    /// A cell was double-clicked, or Enter was pressed on the focused one.
+    /// A cell that can't be edited was double-clicked, or Enter was
+    /// pressed on the focused one.
     CellActivated { row: usize, column: usize },
+    /// An edit of the cell was committed with `text`, which differs from
+    /// its [`TableModel::edit_text`]: the host's to apply to its model.
+    CellEdited {
+        row: usize,
+        column: usize,
+        text: SharedString,
+    },
     /// A click or a key moved the focused cell.
     FocusMoved { row: usize, column: usize },
     /// A row near the last was drawn: time to load more.
@@ -214,6 +254,40 @@ pub struct DataTable<M: TableModel> {
     near_end_sent: bool,
     /// The font's advance, as of the last frame.
     advance: Pixels,
+    /// The open cell editor.
+    editor: Option<CellEditor>,
+    /// Whether the table takes focus back at the next frame: an edit was
+    /// dropped with the model.
+    refocus: bool,
+}
+
+/// An open edit of the cell at `row`, `column`.
+struct CellEditor {
+    row: usize,
+    column: usize,
+    field: Entity<TextField>,
+    /// The field's text as the edit began: a commit leaving it so sends
+    /// nothing.
+    start: String,
+    _subscriptions: [Subscription; 2],
+}
+
+/// How an edit begins.
+enum EditStart {
+    /// With all the text selected: Enter or F2.
+    SelectAll,
+    /// With this typed text in place of the cell's.
+    Typed(String),
+    /// With the caret nearest window x: a double-click.
+    CaretAt(Pixels),
+}
+
+/// Where a commit moves the focused cell.
+#[derive(Clone, Copy)]
+enum Step {
+    Down,
+    /// Right, or with `false` left, wrapping at the row's ends.
+    Across(bool),
 }
 
 impl<M: TableModel> EventEmitter<DataTableEvent> for DataTable<M> {}
@@ -238,6 +312,8 @@ impl<M: TableModel> DataTable<M> {
             rows: 0,
             near_end_sent: false,
             advance: px(8.),
+            editor: None,
+            refocus: false,
         };
         table.set_model_quietly();
         table
@@ -266,12 +342,23 @@ impl<M: TableModel> DataTable<M> {
         self.measured = self.measured.min(count);
         self.measure_first_rows();
         self.clamp_focus();
+        let columns = self.model.column_count();
+        if (self.editor.as_ref())
+            .is_some_and(|editor| editor.row >= count || editor.column >= columns)
+        {
+            self.editor = None;
+            self.refocus = true;
+        }
         cx.notify();
     }
 
-    /// Shows `model` in place of the last, its widths measured afresh.
+    /// Shows `model` in place of the last, its widths measured afresh. An
+    /// open edit is dropped, sending nothing.
     pub fn set_model(&mut self, model: M, cx: &mut Context<Self>) {
         self.model = model;
+        if self.editor.take().is_some() {
+            self.refocus = true;
+        }
         self.set_model_quietly();
         cx.notify();
     }
@@ -331,6 +418,12 @@ impl<M: TableModel> DataTable<M> {
         self.focused = cell;
         self.clamp_focus();
         cx.notify();
+    }
+
+    /// The open editor's cell and field.
+    #[cfg(test)]
+    pub(crate) fn editor(&self) -> Option<((usize, usize), Entity<TextField>)> {
+        (self.editor.as_ref()).map(|editor| ((editor.row, editor.column), editor.field.clone()))
     }
 
     /// Scrolls row `row` into view.
@@ -428,8 +521,7 @@ impl<M: TableModel> DataTable<M> {
         if shown <= Pixels::ZERO {
             return;
         }
-        let left = self.gutter_width().unwrap_or_default()
-            + (0..column).map(|k| self.column_width(k)).sum::<Pixels>();
+        let left = self.column_offset(column);
         let right = left + self.column_width(column);
         let offset = handle.offset();
         let mut x = -offset.x;
@@ -442,13 +534,282 @@ impl<M: TableModel> DataTable<M> {
         handle.set_offset(Point::new(-x, offset.y));
     }
 
+    /// Whether the cell at `row`, `column` is there and can be edited.
+    fn editable(&self, row: usize, column: usize) -> bool {
+        row < self.model.row_count()
+            && column < self.model.column_count()
+            && self.model.editable(row, column)
+    }
+
+    /// The cell at `row`, `column`'s editor, if it's open.
+    fn editor_at(&self, row: usize, column: usize) -> Option<&CellEditor> {
+        (self.editor.as_ref()).filter(|editor| (editor.row, editor.column) == (row, column))
+    }
+
+    /// Row `row` as a screen reader hears it: its label, or its number
+    /// from 1.
+    fn said_row(&self, row: usize) -> SharedString {
+        (self.model.row_label(row)).unwrap_or_else(|| (row + 1).to_string().into())
+    }
+
+    /// Opens an editor over the cell at `row`, `column`, focused, as
+    /// `start` says; one already open is committed first.
+    fn open_editor(
+        &mut self,
+        row: usize,
+        column: usize,
+        start: EditStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_editor(true, cx);
+        self.scroll_to(row);
+        self.reveal_column(column);
+        let text = self.model.edit_text(row, column);
+        let name = tr!(
+            "kiln-ui-data-table-cell-editor",
+            header = self.model.header(column),
+            row = self.said_row(row)
+        );
+        let font_size = self.look.font_size;
+        let field = cx.new(|cx| {
+            let mut field = TextField::new(window, cx).name(name).text(&text);
+            field.set_font_size(font_size, cx);
+            field
+        });
+        // As the field holds it: on one line.
+        let shown = field.read(cx).value().to_string();
+        let caret = match start {
+            EditStart::SelectAll => Some((0, shown.len())),
+            EditStart::Typed(typed) => {
+                field.update(cx, |field, cx| field.set_value(&typed, cx));
+                None
+            }
+            EditStart::CaretAt(x) => {
+                let at = self.offset_at(column, &shown, x, row, window);
+                Some((at, at))
+            }
+        };
+        if let Some((anchor, head)) = caret {
+            field.update(cx, |field, cx| field.set_selection(anchor, head, cx));
+        }
+        let focus = field.focus_handle(cx);
+        let subscriptions = [
+            cx.subscribe_in(&field, window, |this, _, event, window, cx| match event {
+                // The field may need to widen.
+                TextFieldEvent::Changed => cx.notify(),
+                TextFieldEvent::Submitted => this.commit_and_step(Step::Down, window, cx),
+                TextFieldEvent::Focused | TextFieldEvent::Blurred => {}
+            }),
+            cx.on_blur(&focus, window, |this, window, cx| {
+                // Still focused, the field's row was scrolled away (and
+                // isn't drawn) or the window went inactive: the edit stays.
+                let field = this
+                    .editor
+                    .as_ref()
+                    .map(|editor| editor.field.focus_handle(cx));
+                if field.is_some_and(|field| !field.is_focused(window)) {
+                    this.close_editor(true, cx);
+                }
+            }),
+        ];
+        self.editor = Some(CellEditor {
+            row,
+            column,
+            field,
+            start: shown,
+            _subscriptions: subscriptions,
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Closes the editor, if one's open, sending
+    /// [`DataTableEvent::CellEdited`] if `commit` and its text changed: the
+    /// cell it edited.
+    fn close_editor(&mut self, commit: bool, cx: &mut Context<Self>) -> Option<(usize, usize)> {
+        let editor = self.editor.take()?;
+        let text = editor.field.read(cx).value();
+        if commit && text != editor.start {
+            cx.emit(DataTableEvent::CellEdited {
+                row: editor.row,
+                column: editor.column,
+                text: SharedString::from(text.to_string()),
+            });
+        }
+        cx.notify();
+        Some((editor.row, editor.column))
+    }
+
+    /// Commits the edit and focuses the cell `step` from it.
+    fn commit_and_step(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row, column)) = self.close_editor(true, cx) else {
+            return;
+        };
+        window.focus(&self.focus, cx);
+        let (rows, columns) = (self.model.row_count(), self.model.column_count());
+        let (row, column) = match step {
+            Step::Down => ((row + 1).min(rows.saturating_sub(1)), column),
+            Step::Across(right) => {
+                let at = row * columns + column;
+                let to = match right {
+                    true => (at + 1).min((rows * columns).saturating_sub(1)),
+                    false => at.saturating_sub(1),
+                };
+                (to / columns.max(1), to % columns.max(1))
+            }
+        };
+        self.focus_cell(row, column, cx);
+    }
+
+    /// Cancels the edit, back on its cell.
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_editor(false, cx).is_some() {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// A screen reader's press on the cell at `row`, `column`: focuses it
+    /// and opens its editor, all selected.
+    fn edit_from_a11y(
+        &mut self,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editable(row, column) && self.editor_at(row, column).is_none() {
+            self.focus_cell(row, column, cx);
+            self.open_editor(row, column, EditStart::SelectAll, window, cx);
+        }
+    }
+
+    /// The open editor's keys: Enter, Tab and shift-Tab commit and move,
+    /// Escape cancels. Whether it took `event`.
+    fn on_editor_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = &self.editor else {
+            return false;
+        };
+        let field = editor.field.read(cx);
+        // An input method's keys are its own while it composes.
+        if !field.focus_handle(cx).is_focused(window) || field.model().marked_range().is_some() {
+            return false;
+        }
+        let keystroke = &event.keystroke;
+        let m = keystroke.modifiers;
+        let plain = !m.modified();
+        let tab = !(m.control || m.alt || m.platform || m.function);
+        match keystroke.key.as_str() {
+            // Where the field's own Submit isn't bound.
+            "enter" if plain => self.commit_and_step(Step::Down, window, cx),
+            "tab" if tab => self.commit_and_step(Step::Across(!m.shift), window, cx),
+            "escape" if plain => self.cancel_edit(window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The byte of `text`, as the cell at `row`, `column` would draw it,
+    /// nearest window x `x`, as of the last frame's layout.
+    fn offset_at(
+        &self,
+        column: usize,
+        text: &str,
+        x: Pixels,
+        row: usize,
+        window: &Window,
+    ) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        let run = TextRun {
+            len: text.len(),
+            font: self.look.font.clone(),
+            color: self.look.text,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = (window.text_system()).shape_line(
+            SharedString::from(text.to_string()),
+            self.look.font_size,
+            &[run],
+            None,
+        );
+        let left = self.cell_left(column);
+        let start = match self.model.cell(row, column).style {
+            CellStyle::Number => left + self.column_width(column) - CELL_PADDING - line.width(),
+            CellStyle::Normal | CellStyle::Muted => left + CELL_PADDING,
+        };
+        line.closest_index_for_x(x - start)
+    }
+
+    /// Column `column`'s left edge in the window, as of the last frame's
+    /// layout.
+    fn cell_left(&self, column: usize) -> Pixels {
+        let state = self.scroll.0.borrow();
+        let handle = &state.base_handle;
+        handle.bounds().left() + handle.offset().x + self.column_offset(column)
+    }
+
+    /// Column `column`'s left edge in a row.
+    fn column_offset(&self, column: usize) -> Pixels {
+        self.gutter_width().unwrap_or_default()
+            + (0..column).map(|k| self.column_width(k)).sum::<Pixels>()
+    }
+
+    /// The open editor's width: its column's, or wider for its text, but
+    /// no further right than the rows show (left of the scrollbar), as of
+    /// the last frame's layout, so the field's caret stays in view.
+    fn editor_width(&self, editor: &CellEditor, cx: &App) -> Pixels {
+        let column = self.column_width(editor.column);
+        let text = self.model.text_width(editor.field.read(cx).value());
+        let wanted = (self.advance * text as f32 + FIELD_CHROME).max(column);
+        let state = self.scroll.0.borrow();
+        let handle = &state.base_handle;
+        let shown = handle.bounds().size.width;
+        if shown <= Pixels::ZERO {
+            return wanted;
+        }
+        // From the cell's left, as scrolled, to the right of the rows shown.
+        let left = self.column_offset(editor.column) + handle.offset().x;
+        let room = shown - SCROLLBAR_WIDTH - left.max(Pixels::ZERO);
+        wanted.min(room.max(self.advance * 4.))
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.on_editor_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // A header's button, focused within the table, takes its own keys.
         if !self.focus.is_focused(window) {
             return;
         }
         let keystroke = &event.keystroke;
         let m = keystroke.modifiers;
+        if let Some((row, column)) = self
+            .focused
+            .filter(|&(row, column)| self.editable(row, column))
+        {
+            let typed = (keystroke.key_char.as_ref())
+                .filter(|_| !(m.control || m.platform || m.function))
+                .filter(|typed| !typed.is_empty() && !typed.chars().any(char::is_control));
+            let start = match keystroke.key.as_str() {
+                "enter" | "f2" if !m.modified() => Some(EditStart::SelectAll),
+                _ => typed.map(|typed| EditStart::Typed(typed.clone())),
+            };
+            if let Some(start) = start {
+                self.open_editor(row, column, start, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         if m.secondary() && !m.alt && !m.shift && keystroke.key == "c" {
             if let Some((row, column)) = self.focused {
                 let text = self.model.cell(row, column).text.to_string();
@@ -496,10 +857,25 @@ impl<M: TableModel> DataTable<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The editor takes its own clicks, over the cells it covers too.
+        if let Some(editor) = self.editor.as_ref().filter(|editor| editor.row == row) {
+            let left = self.cell_left(editor.column);
+            let x = event.position().x;
+            if x >= left && x < left + self.editor_width(editor, cx) {
+                return;
+            }
+        }
+        // A click elsewhere commits the edit, before the focus moves.
+        self.close_editor(true, cx);
         window.focus(&self.focus, cx);
         self.focus_cell(row, column, cx);
         if event.click_count() == 2 {
-            cx.emit(DataTableEvent::CellActivated { row, column });
+            if self.editable(row, column) {
+                let start = EditStart::CaretAt(event.position().x);
+                self.open_editor(row, column, start, window, cx);
+            } else {
+                cx.emit(DataTableEvent::CellActivated { row, column });
+            }
         }
     }
 
@@ -607,26 +983,46 @@ impl<M: TableModel> DataTable<M> {
             widened |= self.measure_row(row);
         }
         if widened {
-            // Rows drawn before were narrower: draw again at the new widths.
-            cx.notify();
+            // The header, and rows drawn before, were narrower: draw again
+            // at the new widths. Notified now, while the frame is drawn, no
+            // frame would follow.
+            cx.defer_in(window, |_, _, cx| cx.notify());
         }
         let count = self.model.row_count();
         if !self.near_end_sent && rows.end > 0 && rows.end + NEAR_END >= count {
             self.near_end_sent = true;
             cx.emit(DataTableEvent::NearEnd);
         }
+        // An editor whose row is scrolled away is still drawn, unseen, in
+        // the first row, so it keeps the focus and the edit goes on.
+        let mut unseen = (self.editor.as_ref())
+            .filter(|editor| !rows.contains(&editor.row))
+            .map(|editor| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_0()
+                    .overflow_hidden()
+                    .child(editor.field.clone())
+                    .into_any_element()
+            });
         let header = (range.start < first).then(|| self.header_row(window, cx));
         header
             .into_iter()
-            .chain(rows.map(|row| self.render_row(row, count, window, cx)))
+            .chain(rows.map(|row| {
+                let unseen = unseen.take();
+                self.render_row(row, count, unseen, window, cx)
+            }))
             .collect()
     }
 
-    /// Row `row` of `count`.
+    /// Row `row` of `count`, with `unseen` in it, if given.
     fn render_row(
         &mut self,
         row: usize,
         count: usize,
+        unseen: Option<AnyElement>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -639,9 +1035,15 @@ impl<M: TableModel> DataTable<M> {
         .colors(&cx.theme().colors)
         .0;
         let label = self.model.row_label(row);
-        let said = label
-            .clone()
-            .unwrap_or_else(|| (row + 1).to_string().into());
+        let said = self.said_row(row);
+        // The open editor in this row, and how far right it reaches: the
+        // cells it covers draw nothing and take no clicks.
+        let editor = (self.editor.as_ref())
+            .filter(|editor| editor.row == row)
+            .map(|editor| {
+                let left = self.column_offset(editor.column);
+                (editor, left + self.editor_width(editor, cx))
+            });
         let mut element = div()
             .id(("data-table-row", row))
             .flex()
@@ -658,7 +1060,13 @@ impl<M: TableModel> DataTable<M> {
         let columns = self.model.column_count();
         for column in 0..columns {
             let cell = self.model.cell(row, column);
+            let field = (editor.filter(|(editor, _)| editor.column == column))
+                .map(|(editor, reach)| (editor.field.clone(), reach - self.column_offset(column)));
+            let covered = editor.is_some_and(|(editor, reach)| {
+                column > editor.column && self.column_offset(column) < reach
+            });
             let (shown, clipped) = self.clipped(&cell.text);
+            let clipped = clipped && field.is_none() && !covered;
             let name = tr!(
                 "kiln-ui-data-table-cell",
                 header = self.model.header(column),
@@ -674,10 +1082,9 @@ impl<M: TableModel> DataTable<M> {
                 .flex_none()
                 .w(self.column_width(column))
                 .h_full()
-                .px_1()
+                .px(CELL_PADDING)
                 .flex()
                 .items_center()
-                .overflow_hidden()
                 .whitespace_nowrap()
                 .text_color(match cell.style {
                     CellStyle::Muted => self.look.muted,
@@ -689,13 +1096,56 @@ impl<M: TableModel> DataTable<M> {
                 })
                 .when(clipped, |element| {
                     element.tooltip(full_text_tooltip(cell.text.clone()))
-                })
-                .child(shown)
-                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    this.on_cell_click(row, column, event, window, cx)
-                }));
+                });
+            // AccessKit's read-only state isn't one a cell has: a cell that
+            // can be edited says so in its description, and a screen
+            // reader's press opens its editor.
+            let editable = self.model.editable(row, column);
+            let element_cell = if editable {
+                let table = cx.entity().downgrade();
+                on_action(
+                    element_cell,
+                    window,
+                    cx,
+                    accesskit::Action::Click,
+                    move |_, window, cx| {
+                        (table.update(cx, |table, cx| {
+                            table.edit_from_a11y(row, column, window, cx)
+                        }))
+                        .ok();
+                    },
+                )
+            } else {
+                element_cell
+            };
+            let element_cell = match field {
+                // Over the cell, as wide as its text wants, its clicks its
+                // own: the table doesn't take the focus back. The cells it
+                // covers come after it, so their clicks inside it are
+                // passed over (`on_cell_click`).
+                Some((field, width)) => element_cell.relative().child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(width)
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(field),
+                ),
+                // Drawn over the field, its text would hide the field's.
+                None => element_cell
+                    .overflow_hidden()
+                    .when(!covered, |element| element.child(shown))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        this.on_cell_click(row, column, event, window, cx)
+                    })),
+            };
             let states = States {
                 selected: Some(is_focused),
+                description: editable.then(|| tr!("kiln-ui-data-table-editable")),
                 ..States::default()
             };
             element = element.child(node_with(
@@ -707,6 +1157,7 @@ impl<M: TableModel> DataTable<M> {
                 states,
             ));
         }
+        let element = element.children(unseen);
         let states = States {
             position_in_set: Some(row + 1),
             size_of_set: Some(count),
@@ -822,6 +1273,9 @@ impl<M: TableModel> Focusable for DataTable<M> {
 
 impl<M: TableModel> Render for DataTable<M> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.refocus) {
+            window.focus(&self.focus, cx);
+        }
         self.advance = self.measure_advance(window);
         let pinned = self.header_pinned;
         let count = self.model.row_count();

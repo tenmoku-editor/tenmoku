@@ -52,3 +52,7 @@ kiln-ui-data-table-unsorted = { $name }, not sorted
 kiln-ui-data-table-row = Row { $row }
 # A cell's name: its column's name, its text and its row's label.
 kiln-ui-data-table-cell = { $header }: { $text }, row { $row }
+# What a screen reader says after a cell that can be edited.
+kiln-ui-data-table-editable = editable
+# An open cell editor's name: its column's name and its row's label.
+kiln-ui-data-table-cell-editor = { $header }, row { $row }

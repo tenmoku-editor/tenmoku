@@ -1120,6 +1120,7 @@ impl QueryResultsView {
             DataTableEvent::HeaderClicked(column) => self.cycle_sort(column, cx),
             DataTableEvent::NearEnd => self.fetch(cx),
             DataTableEvent::CellActivated { .. } | DataTableEvent::FocusMoved { .. } => {}
+            DataTableEvent::CellEdited { .. } => {}
         }
     }
 
