@@ -787,6 +787,12 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `references_panel.select_next` | Select Next Reference | <kbd>↓</kbd>, <kbd>J</kbd> | <kbd>Down</kbd>, <kbd>J</kbd> |
 | `references_panel.select_prev` | Select Previous Reference | <kbd>↑</kbd>, <kbd>K</kbd> | <kbd>Up</kbd>, <kbd>K</kbd> |
 
+## `remote`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `remote.open` | Open Remote… | — | — |
+
 ## `results`
 
 | ID | Title | macOS | Linux and Windows |

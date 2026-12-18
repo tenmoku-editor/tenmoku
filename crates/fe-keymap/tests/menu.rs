@@ -336,13 +336,13 @@ fn hosts_extend_and_replace() {
             "workbench.new_file",
             "-",
             "workbench.open_folder",
+            "remote.open",
             "workbench.open_file",
             "workbench.open_recent",
             "workbench.trust_folder",
             "workbench.untrust_folder",
             "-",
-            "editor.save",
-            "workbench.save_as"
+            "editor.save"
         ]
     );
     assert_eq!(item(&bar, "File", "editor.save").title, "Save File");

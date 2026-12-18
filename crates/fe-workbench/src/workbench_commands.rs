@@ -2652,6 +2652,21 @@ impl Workbench {
         self.open_command(OpenOp::Folder, cx);
     }
 
+    /// Open Remote…
+    ///
+    /// Opens the Open Remote sheet over this window: connects to an ssh
+    /// host, then opens a folder on it, in this window if it's empty, else
+    /// in a new one.
+    #[command(id = "remote.open")]
+    fn open_remote_command(&mut self, cx: &mut Cx<Self>) {
+        self.ran(cx);
+        let workbench = cx.cx.entity();
+        // The sheet reads the workbench, which this update holds.
+        cx.window.defer(cx.cx, move |window, cx| {
+            crate::remote_connect::open_connect_sheet(&workbench, window, cx);
+        });
+    }
+
     /// Close Folder
     ///
     /// Closes every tab, asking about unsaved ones as Close All Editors

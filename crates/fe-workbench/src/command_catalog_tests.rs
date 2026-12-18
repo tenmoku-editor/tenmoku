@@ -390,6 +390,7 @@ const LISTED_ANYWHERE: &[&str] = &[
     "problems.show",
     "project_panel.reveal_active",
     "quick_open.toggle",
+    "remote.open",
     "results.copy_rows_csv",
     "results.copy_rows_json",
     "results.copy_rows_tsv",

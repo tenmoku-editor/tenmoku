@@ -98,6 +98,12 @@ impl Workbench {
         self.layout_keys_changed(cx);
     }
 
+    /// Whether the window is empty: no root and no tabs. The Open Remote
+    /// sheet's Open uses such a window for the remote folder.
+    pub(crate) fn is_empty(&self, cx: &App) -> bool {
+        self.root.is_none() && (self.panes(cx).iter()).all(|pane| pane.read(cx).tabs().is_empty())
+    }
+
     /// Where the workbench's root is, if it has one.
     pub fn location(&self) -> Option<&ProjectLocation> {
         self.location.as_ref()

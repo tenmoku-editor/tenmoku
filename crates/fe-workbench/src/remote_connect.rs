@@ -13,11 +13,27 @@
 //!   there's a fraction ([`progress_bar`]), and on a first connect the
 //!   footnote saying what's installed. The connect is the host's link's
 //!   ([`remote_window::connect_for_sheet`]), ssh's prompts in this window.
-//!   Once connected, the sheet waits for the Folder step (part 5).
+//!   Once connected, the sheet goes on to Folder.
+//! - **Folder** ([`Folder`]): a path field, starting at the folder of a
+//!   pasted `ssh://host/path` or else the host's home folder, over a list
+//!   of the field's folder: its folders, then its files dimmed and not
+//!   choosable, the field's last segment narrowing them, and hidden ones
+//!   only once that segment starts with a `.`. A pause of [`PAUSE`] in the
+//!   typing, or Tab, completes the segment from the folder's folders,
+//!   listing the folder first if it hasn't been: one request to the host
+//!   for each folder, off the UI thread, through the link's connection.
+//!   The field's spinner shows for a listing out longer than [`PAUSE`], and
+//!   a failed one shows its error in the list's place. → or a double click
+//!   enters a folder; ← or Backspace with nothing after the last `/` goes
+//!   up. Open opens the field's folder on the link
+//!   ([`remote_window::open_from_sheet`]), with no second connect: the
+//!   remote window takes this window's place if it's empty, or else opens
+//!   beside it.
 //!
 //! Esc cancels whatever is in flight and closes the sheet, and Back
 //! returns a step: from Connecting, it cancels the connect and goes back to
-//! Host with the field as it was. A link no window uses closes with the
+//! Host with the field as it was; from Folder, it goes back to Host too.
+//! Cancel closes the connection unless a window uses it. A link no window uses closes with the
 //! sheet's leaving it ([`remote_window::leave_from_sheet`]). A connect that
 //! fails shows the error step in the status line's place ([`Failure`]): the
 //! cause's icon and message, and its actions, the first the default (Enter),
@@ -33,23 +49,31 @@
 //! the field while the list shows, which a `List`, focusing itself on a
 //! click, wouldn't leave it (kiln-shell's `Picker` keeps its rows so for the
 //! same reason).
+//!
+//! The Folder step's rows are a [`fe_ui::List`] ([`FolderRows`]), which
+//! takes the clicks and double clicks and keeps the selection; the sheet
+//! moves that from the field's keys, and gives focus back to the field
+//! whenever a click puts it in the list.
 
-// Part 5's `remote.open` command opens it; until then only tests do.
-#![allow(dead_code)]
+use std::{
+    collections::HashMap,
+    ops::Range,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use std::{collections::HashMap, ops::Range, path::PathBuf};
-
-use fe_host::{HostId, RemotePath};
+use fe_host::{FileKind, FsHost, HostId, ProcSpec, ProcStdio, ProcessHost, RemotePath};
 use fe_remote_client::{ConnectError, FetchError, Fetching, State};
 use fe_ui::{
-    ActiveTheme as _, Button, CODE_SMALL, FamilySlot, FontFamilies, Icon, IconRef, ListRow, NavKey,
-    Role, RowState, Spinner, TextField, TextFieldEvent, UI_BODY, UI_HEADING, UI_SMALL, height,
-    nav_key, node, radius,
+    ActiveTheme as _, Button, CODE_SMALL, FamilySlot, FontFamilies, Icon, IconRef, List,
+    ListDelegate, ListEvent, ListRow, NavKey, Role, RowState, Spinner, TextField, TextFieldEvent,
+    UI_BODY, UI_HEADING, UI_SMALL, file_icon_ref, folder_icon_ref, height, nav_key, node, radius,
+    text_field,
 };
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, Global, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Pixels, Render, ScrollStrategy, SharedString,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, DismissEvent, Entity,
+    EntityInputHandler as _, EventEmitter, FocusHandle, Focusable, Global, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
     WeakEntity, Window, WindowId, div, prelude::FluentBuilder as _, px, uniform_list,
 };
@@ -76,8 +100,16 @@ const MAX_ROWS: usize = 8;
 /// The spinner's side, before the status line.
 const SPINNER: Pixels = px(16.);
 
-/// The server glyph's side, in a completion row.
+/// The server glyph's side, in a completion row; a folder's or a file's,
+/// in a Folder row.
 const GLYPH: Pixels = px(16.);
+
+/// How long the Folder step's typing pauses before the field completes,
+/// and how long a listing is out before the field's spinner shows.
+pub(crate) const PAUSE: Duration = Duration::from_millis(150);
+
+/// The Folder step's list, in rows: 240 px.
+const FOLDER_ROWS: usize = 10;
 
 /// Where the Host field's suggestions are read from, past Open Recent's
 /// (`recent_picker`'s file).
@@ -187,6 +219,18 @@ fn show(sheet: &Entity<ConnectSheet>, window: &mut Window, cx: &mut App) {
 enum Step {
     Host,
     Connecting(Connecting),
+    Folder(Box<Folder>),
+}
+
+impl Step {
+    /// The connect the step follows: Connecting's, or Folder's, connected.
+    fn on(&self) -> Option<&Connecting> {
+        match self {
+            Step::Host => None,
+            Step::Connecting(connecting) => Some(connecting),
+            Step::Folder(folder) => Some(&folder.on),
+        }
+    }
 }
 
 /// What a failed connect's error step has an action for.
@@ -199,6 +243,8 @@ pub(crate) enum ErrorAction {
 }
 
 impl ErrorAction {
+    /// Its label, as tests read it; drawn from [`Self::text`].
+    #[cfg(all(test, unix))]
     fn label(self) -> SharedString {
         match self {
             ErrorAction::Retry => tr!("workbench-remote-connect-retry"),
@@ -367,11 +413,299 @@ struct Connecting {
     link: Entity<RemoteLink>,
     /// What it dials, for Retry.
     target: Box<(HostId, RemotePath)>,
+    /// The folder of a pasted `ssh://host/path`, where Folder starts.
+    remembered: Option<String>,
     /// Why it failed, once it has: the error step replaces the status.
     failure: Option<Failure>,
     /// The host as typed, as the lines name it.
     host: String,
     _changed: Subscription,
+}
+
+/// An entry of a folder the Folder step listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    /// Its name, a name that isn't UTF-8 as U+FFFD.
+    name: String,
+    /// A folder, or a symlink to one, with a UTF-8 name: choosable. A
+    /// file isn't.
+    folder: bool,
+}
+
+/// A folder's entries as the Folder step lists them, folders first, each
+/// kind by name whatever its case; or why the host couldn't list it.
+type Listing = Result<Vec<Entry>, String>;
+
+/// What the Folder step does with the field once its folder is listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Complete {
+    /// Nothing: the typing that paused deleted.
+    List,
+    /// Completes the segment inline after a pause: the folders' longest
+    /// common start, the part not typed selected, so typing goes on over
+    /// it.
+    Inline,
+    /// Tab: enters the selected row's folder, or the one folder the
+    /// segment names and no other starts; else completes the folders'
+    /// common start, the caret after it.
+    Take,
+}
+
+/// The Folder step (design § 2.3): see the module docs.
+struct Folder {
+    /// The connected link, as Connecting had it.
+    on: Connecting,
+    /// The folders listed so far, by path (ending in `/`).
+    listed: HashMap<String, Listing>,
+    /// The listings out, by folder: one request each, however the field
+    /// moves among them meanwhile.
+    out: HashMap<String, Out>,
+    /// What to do once the listing of the folder named lands, if it's
+    /// still the field's.
+    when_listed: Option<(String, Complete)>,
+    /// The change to the field coming is a deletion, an undo or a redo:
+    /// its pause only lists.
+    deleting: bool,
+    /// The value the sheet itself last put in the field, an edit whose
+    /// change isn't the user's typing.
+    own: Option<String>,
+    /// How many listings it has asked the host for.
+    requests: usize,
+    /// The pause after typing, before completing.
+    _pause: Task<()>,
+    /// Reads the host's home folder, for the field to start at.
+    _home: Task<()>,
+}
+
+/// A listing out.
+struct Out {
+    /// It has been out for longer than [`PAUSE`]: the field's spinner
+    /// shows while the field is on its folder.
+    slow: bool,
+    /// Lands it.
+    _listing: Task<()>,
+    /// Marks it slow.
+    _slow: Task<()>,
+}
+
+impl Folder {
+    fn new(on: Connecting) -> Self {
+        Self {
+            on,
+            listed: HashMap::new(),
+            out: HashMap::new(),
+            when_listed: None,
+            deleting: false,
+            own: None,
+            requests: 0,
+            _pause: Task::ready(()),
+            _home: Task::ready(()),
+        }
+    }
+}
+
+/// The debug selector of the Folder step's row of the entry `name`.
+pub(crate) fn entry_selector(name: &str) -> String {
+    format!("{ENTRY_SELECTOR}:{name}")
+}
+
+const ENTRY_SELECTOR: &str = "remote-connect-entry";
+
+/// The Folder step's rows, as kiln-ui's [`List`] shows them: the entries
+/// of the field's folder that its segment shows, folders first and only
+/// they selectable. Focus stays in the path field, whose keys move the
+/// list's selection.
+struct FolderRows {
+    /// The folder they're of, ending in `/`.
+    dir: String,
+    entries: Vec<Entry>,
+}
+
+impl FolderRows {
+    /// How many of the rows are folders: they come first.
+    fn folders(&self) -> usize {
+        (self.entries.iter())
+            .take_while(|entry| entry.folder)
+            .count()
+    }
+}
+
+impl ListDelegate for FolderRows {
+    fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn render_row(
+        &mut self,
+        ix: usize,
+        state: RowState,
+        _: &mut Window,
+        cx: &mut Context<List<Self>>,
+    ) -> AnyElement {
+        let entry = &self.entries[ix];
+        let colors = cx.theme().colors;
+        let ui = fe_ui::ui_theme(cx);
+        let (icon, tint, ink) = match entry.folder {
+            true => (folder_icon_ref(false), ui.folder_icon, colors.text.primary),
+            false => (
+                file_icon_ref(&entry.name),
+                colors.text.muted,
+                colors.text.muted,
+            ),
+        };
+        // A file isn't choosable: no hover.
+        let state = RowState {
+            hovered: state.hovered && entry.folder,
+            ..state
+        };
+        let name = entry.name.clone();
+        let row = ListRow::new(state)
+            .px_2()
+            .gap_2()
+            .when(entry.folder, |row| row.cursor_pointer())
+            .child(icon.element(GLYPH, tint))
+            .child(
+                div()
+                    .font_family(code_family(cx))
+                    .text_size(CODE_SMALL.size)
+                    .text_color(ink)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(entry.name.clone()),
+            );
+        div()
+            .debug_selector(move || entry_selector(&name))
+            .w_full()
+            .child(row)
+            .into_any_element()
+    }
+
+    fn accessible_name(&self, _: &App) -> SharedString {
+        tr!("workbench-remote-connect-entries")
+    }
+
+    fn row_name(&self, ix: usize, _: &App) -> SharedString {
+        self.entries[ix].name.clone().into()
+    }
+
+    fn selectable(&self, ix: usize) -> bool {
+        self.entries.get(ix).is_some_and(|entry| entry.folder)
+    }
+
+    fn row_id(&self, ix: usize) -> gpui::ElementId {
+        let path = format!("{}{}", self.dir, self.entries[ix].name);
+        (SharedString::from(path), ix).into()
+    }
+}
+
+/// `value` as its folder, up to and with its last `/`, and the segment
+/// after that: none for a path that isn't absolute.
+fn split(value: &str) -> Option<(&str, &str)> {
+    if !value.starts_with('/') {
+        return None;
+    }
+    let cut = value.rfind('/')? + 1;
+    Some((&value[..cut], &value[cut..]))
+}
+
+/// Whether the entry `name` shows for `segment`: it starts so, and it's
+/// hidden only if the segment is.
+fn shows(name: &str, segment: &str) -> bool {
+    name.starts_with(segment) && (!name.starts_with('.') || segment.starts_with('.'))
+}
+
+/// The longest start `names` share.
+fn common_start<'a>(names: &[&'a str]) -> &'a str {
+    let Some((first, rest)) = names.split_first() else {
+        return "";
+    };
+    let mut end = first.len();
+    for name in rest {
+        end = (first.char_indices())
+            .zip(name.chars())
+            .take_while(|((_, a), b)| a == b)
+            .last()
+            .map_or(0, |((ix, c), _)| ix + c.len_utf8())
+            .min(end);
+    }
+    &first[..end]
+}
+
+/// The folder `dir` above: `/a/b/` for `/a/b/c/`; none for `/`.
+fn parent_of(dir: &str) -> Option<&str> {
+    let trimmed = dir.strip_suffix('/')?;
+    let cut = trimmed.rfind('/')? + 1;
+    Some(&dir[..cut])
+}
+
+/// Lists `dir` on `host`: one listing, and a stat for each symlink, to
+/// tell one to a folder.
+fn list(host: &dyn FsHost, dir: &Path) -> Listing {
+    let listed = host.list_dir(dir).map_err(|error| error.to_string())?;
+    let mut entries: Vec<Entry> = (listed.into_iter())
+        .map(|entry| {
+            let (name, utf8) = match entry.name.into_string() {
+                Ok(name) => (name, true),
+                Err(name) => (name.to_string_lossy().into_owned(), false),
+            };
+            let folder = utf8
+                && match entry.kind {
+                    FileKind::Dir => true,
+                    FileKind::Symlink => matches!(
+                        host.stat(&dir.join(&name)),
+                        Ok(Some(stat)) if stat.kind == FileKind::Dir
+                    ),
+                    FileKind::File | FileKind::Other => false,
+                };
+            Entry { name, folder }
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        (b.folder.cmp(&a.folder))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(entries)
+}
+
+/// The home folder of `host`'s user, as its shell has `$HOME`: none if it
+/// can't be read or isn't absolute.
+fn home_of(host: &dyn ProcessHost) -> Option<String> {
+    let spec = ProcSpec {
+        program: verbatim!("/bin/sh").into(),
+        args: vec![
+            verbatim!("-c").into(),
+            verbatim!("printf %s \"$HOME\"").into(),
+        ],
+        env: Vec::new(),
+        cwd: PathBuf::from("/"),
+        stdio: ProcStdio {
+            stdout: fe_host::Pipe::Piped,
+            ..ProcStdio::default()
+        },
+    };
+    let output = host.spawn(spec).ok()?.output().ok()?;
+    let home = String::from_utf8(output.stdout).ok()?;
+    (output.status.success() && home.starts_with('/')).then_some(home)
+}
+
+/// The connected `link`'s host, as its files and its programs.
+#[cfg(unix)]
+fn hosts_of(
+    link: &Entity<RemoteLink>,
+    cx: &App,
+) -> Option<(std::sync::Arc<dyn FsHost>, std::sync::Arc<dyn ProcessHost>)> {
+    let host = link.read(cx).ready_host()?;
+    Some((std::sync::Arc::new(host.clone()), std::sync::Arc::new(host)))
+}
+
+/// No remote host connects here.
+#[cfg(not(unix))]
+fn hosts_of(
+    _: &Entity<RemoteLink>,
+    _: &App,
+) -> Option<(std::sync::Arc<dyn FsHost>, std::sync::Arc<dyn ProcessHost>)> {
+    None
 }
 
 /// The status line of the Connecting step, from the link's connect.
@@ -507,6 +841,10 @@ pub(crate) struct ConnectSheet {
     /// The footnote's Learn more.
     learn_more: FocusHandle,
     field: Entity<TextField>,
+    /// The Folder step's path field.
+    path: Entity<TextField>,
+    /// The Folder step's rows, under its field.
+    entries: Entity<List<FolderRows>>,
     /// Every suggestion, once read.
     suggestions: Vec<Suggestion>,
     /// The suggestions matching the field, as indices into `suggestions`.
@@ -559,11 +897,35 @@ impl ConnectSheet {
                 .placeholder(text!("workbench-remote-connect-host-placeholder"))
                 .name(tr!("workbench-remote-connect-host"))
         });
+        let path =
+            cx.new(|cx| TextField::new(window, cx).name(tr!("workbench-remote-connect-folder")));
+        let rows = FolderRows {
+            dir: String::new(),
+            entries: Vec::new(),
+        };
+        let entries = cx.new(|cx| List::new(rows, cx));
+        let entries_focus = entries.focus_handle(cx);
         let mut subscriptions = vec![
             cx.subscribe_in(&field, window, |sheet, _, event, window, cx| match event {
                 TextFieldEvent::Changed => sheet.field_changed(cx),
                 TextFieldEvent::Submitted => sheet.submitted(window, cx),
                 _ => {}
+            }),
+            cx.subscribe_in(&path, window, |sheet, _, event, window, cx| match event {
+                TextFieldEvent::Changed => sheet.path_changed(window, cx),
+                TextFieldEvent::Submitted => sheet.path_submitted(window, cx),
+                _ => {}
+            }),
+            // A double click on a folder enters it.
+            cx.subscribe_in(&entries, window, |sheet, _, event, window, cx| {
+                if let ListEvent::Confirmed(ix) = *event {
+                    sheet.enter_row(ix, window, cx);
+                }
+            }),
+            // A click on the rows leaves focus in the field, whose keys
+            // move the selection.
+            cx.on_focus_in(&entries_focus, window, |sheet, window, cx| {
+                window.focus(&sheet.path.focus_handle(cx), cx);
             }),
             cx.observe_window_activation(window, |sheet, window, cx| {
                 if window.is_window_active() {
@@ -592,6 +954,8 @@ impl ConnectSheet {
             body: cx.focus_handle(),
             learn_more: cx.focus_handle(),
             field,
+            path,
+            entries,
             suggestions: Vec::new(),
             rows: Vec::new(),
             selected: None,
@@ -639,6 +1003,7 @@ impl ConnectSheet {
         match self.step {
             Step::Host => self.field.focus_handle(cx),
             Step::Connecting(_) => self.body.clone(),
+            Step::Folder(_) => self.path.focus_handle(cx),
         }
     }
 
@@ -752,9 +1117,12 @@ impl ConnectSheet {
         if !self.taken {
             self.record_typed(&entered.host, cx);
         }
-        // The handshake names the folder of an `ssh://` form; the Folder
-        // step (part 5) picks the folder otherwise.
-        let path = (entered.folder.as_deref())
+        // The handshake names the folder of an `ssh://` form, where the
+        // Folder step starts; `/` otherwise, which it doesn't.
+        let remembered = (entered.folder.as_deref())
+            .filter(|folder| RemotePath::new(folder.as_bytes()).is_some())
+            .map(str::to_owned);
+        let path = (remembered.as_deref())
             .and_then(|folder| RemotePath::new(folder.as_bytes()))
             .unwrap_or_else(|| RemotePath::new(*b"/").expect("/ is a remote path"));
         let label = host.destination();
@@ -764,12 +1132,15 @@ impl ConnectSheet {
         self.step = Step::Connecting(Connecting {
             link,
             target: Box::new((host, path)),
+            remembered,
             failure: None,
             host: label,
             _changed: changed,
         });
         self.list_open = false;
-        window.focus(&self.body, cx);
+        // A link a window has connected already says nothing more.
+        self.folder_if_connected(cx);
+        window.focus(&self.step_focus(cx), cx);
         cx.notify();
     }
 
@@ -788,20 +1159,40 @@ impl ConnectSheet {
     }
 
     /// The link moved on: a sign-in prompt the user cancelled cancels the
-    /// connect and closes the sheet, as Esc does; a connect that ended
-    /// without connecting goes back to Host, focus in the field, its notice
-    /// saying why.
+    /// connect and closes the sheet, as Esc does; a connect that connected
+    /// goes on to Folder; a connect that ended without connecting shows
+    /// why on the error step, or else goes back to Host, focus in the
+    /// field, its notice saying why. A link lost on Folder is the same.
+    /// An error shown goes once the link dials again or connects, whoever
+    /// asked it to: another sheet's Retry, or a window's Reconnect.
     fn link_changed(&mut self, link: &Entity<RemoteLink>, cx: &mut Context<Self>) {
-        let (cancelled, failed) = {
+        let (cancelled, dialing, connected, failed) = {
             let link = link.read(cx);
+            let pill = link.pill_state();
             (
                 link.sign_in_cancelled(),
-                !link.is_dialing() && link.pill_state() == PillState::Disconnected,
+                link.is_dialing(),
+                matches!(pill, PillState::Connected { .. }),
+                !link.is_dialing() && pill == PillState::Disconnected,
             )
         };
+        if let Step::Connecting(connecting) = &mut self.step
+            && connecting.failure.is_some()
+            && (dialing || connected)
+        {
+            connecting.failure = None;
+            self.focus_body(cx);
+        }
         if cancelled {
             self.close_sheet(cx);
+        } else if connected {
+            self.folder_if_connected(cx);
         } else if failed {
+            if matches!(self.step, Step::Folder(_))
+                && let Step::Folder(folder) = std::mem::replace(&mut self.step, Step::Host)
+            {
+                self.step = Step::Connecting(folder.on);
+            }
             let shown = link.read(cx).failure().and_then(Failure::of);
             if let (Some(failure), Step::Connecting(connecting)) = (shown, &mut self.step) {
                 connecting.failure = Some(failure);
@@ -851,7 +1242,8 @@ impl ConnectSheet {
                     self.window,
                     cx,
                 );
-                window.focus(&self.body, cx);
+                self.folder_if_connected(cx);
+                window.focus(&self.step_focus(cx), cx);
                 cx.notify();
             }
             ErrorAction::OpenSettings => {
@@ -867,28 +1259,32 @@ impl ConnectSheet {
     fn default_action(&self) -> Option<ErrorAction> {
         match &self.step {
             Step::Connecting(connecting) => connecting.failure.as_ref()?.actions.first().copied(),
-            Step::Host => None,
+            Step::Host | Step::Folder(_) => None,
         }
     }
 
     /// Back to the Host step, leaving the link, the field as it was. With
-    /// `cancel` (Esc, Back, Cancel) the connect under way is cancelled,
-    /// whoever else uses the link; without (the connect ended, the window
-    /// went) it goes on for them. A link no one else uses closes.
+    /// `cancel` (Esc, Back, Cancel) from Connecting, the connect under way
+    /// is cancelled, whoever else uses the link; without (the connect
+    /// ended, the window went), or from Folder, whose link connected and
+    /// may be reconnecting for a window, it goes on for them. A link no one
+    /// else uses closes.
     fn return_to_host(&mut self, cancel: bool, cx: &mut Context<Self>) {
         let step = std::mem::replace(&mut self.step, Step::Host);
-        if let Step::Connecting(connecting) = step {
-            let link = connecting.link.clone();
-            // Dropped first, so the cancel isn't taken for a failure.
-            drop(connecting);
+        let cancel = cancel && matches!(step, Step::Connecting(_));
+        let link = step.on().map(|on| on.link.clone());
+        // Dropped first, so the cancel isn't taken for a failure.
+        drop(step);
+        if let Some(link) = link {
             remote_window::leave_from_sheet(&link, self.window, cancel, cx);
         }
         cx.notify();
     }
 
-    /// Back: from Connecting, cancels the connect and returns to Host.
+    /// Back: from Connecting, cancels the connect and returns to Host; from
+    /// Folder, returns to Host.
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.step, Step::Connecting(_)) {
+        if self.step.on().is_some() {
             self.return_to_host(true, cx);
             window.focus(&self.field.focus_handle(cx), cx);
         }
@@ -926,10 +1322,10 @@ impl ConnectSheet {
     /// Opens the connection log in a tab, as the pill's Show Log does: under
     /// the sheet, which stays, and keeps focus.
     fn show_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Step::Connecting(connecting) = &self.step else {
+        let Some(on) = self.step.on() else {
             return;
         };
-        let link = connecting.link.clone();
+        let link = on.link.clone();
         remote_window::run_action(
             &link,
             crate::PillAction::ShowLog,
@@ -940,12 +1336,571 @@ impl ConnectSheet {
         window.focus(&self.step_focus(cx), cx);
     }
 
+    /// Goes on from Connecting to Folder once the link is connected: the
+    /// field at the remembered folder, or else the host's home folder once
+    /// it's read. Focus goes to the field from a window's update.
+    fn folder_if_connected(&mut self, cx: &mut Context<Self>) {
+        let connected = match &self.step {
+            Step::Connecting(connecting) => matches!(
+                connecting.link.read(cx).pill_state(),
+                PillState::Connected { .. }
+            ),
+            Step::Host | Step::Folder(_) => false,
+        };
+        if !connected {
+            return;
+        }
+        let Step::Connecting(on) = std::mem::replace(&mut self.step, Step::Host) else {
+            return;
+        };
+        let remembered = on.remembered.clone();
+        self.step = Step::Folder(Box::new(Folder::new(on)));
+        self.path.update(cx, |path, cx| path.set_value("", cx));
+        self.unselect(cx);
+        self.filter_folder(cx);
+        match remembered {
+            Some(folder) => self.start_at(&folder, cx),
+            None => self.read_home(cx),
+        }
+        let path = self.path.focus_handle(cx);
+        (self
+            .window
+            .update(cx, |_, window, cx| window.focus(&path, cx)))
+        .ok();
+        cx.notify();
+    }
+
+    /// Starts the field at `folder`, and lists it: a fresh field, with no
+    /// history to undo.
+    fn start_at(&mut self, folder: &str, cx: &mut Context<Self>) {
+        let mut value = folder.to_owned();
+        if !value.ends_with('/') {
+            value.push('/');
+        }
+        self.path.update(cx, |path, cx| path.set_value(&value, cx));
+        self.path_set(cx);
+        self.list_field_folder(cx);
+    }
+
+    /// Reads the host's home folder off the UI thread, and starts the field
+    /// there, unless something was typed meanwhile; at `/` if it can't be
+    /// read.
+    fn read_home(&mut self, cx: &mut Context<Self>) {
+        let Step::Folder(folder) = &mut self.step else {
+            return;
+        };
+        let Some((_, process)) = hosts_of(&folder.on.link, cx) else {
+            return;
+        };
+        let home = cx.background_spawn(async move { home_of(&*process) });
+        folder._home = cx.spawn(async move |sheet, cx| {
+            let home = home.await;
+            (sheet.update(cx, |sheet, cx| {
+                if matches!(sheet.step, Step::Folder(_)) && sheet.path_value(cx).is_empty() {
+                    sheet.start_at(home.as_deref().unwrap_or("/"), cx);
+                }
+            }))
+            .ok();
+        });
+    }
+
+    /// What the path field holds.
+    fn path_value(&self, cx: &App) -> String {
+        self.path.read(cx).value().to_owned()
+    }
+
+    /// What the path field holds as typed: without an inline completion,
+    /// the selected part up to its end.
+    fn typed(&self, cx: &App) -> String {
+        let path = self.path.read(cx);
+        let (value, selected) = (path.value(), path.selected_range());
+        match !selected.is_empty() && selected.end == value.len() {
+            true => value[..selected.start].to_owned(),
+            false => value.to_owned(),
+        }
+    }
+
+    /// Puts `value` in the path field, the caret at its end, or with
+    /// `completed_from..` selected, an inline completion; the rows follow.
+    /// It's an edit of the field's, one step its undo takes back, and the
+    /// typing before it stays undoable; a value the field already holds
+    /// only moves the selection, as Tab taking an inline completion does.
+    fn set_path(
+        &mut self,
+        value: String,
+        completed_from: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Step::Folder(folder) = &mut self.step else {
+            return;
+        };
+        let end = value.len();
+        let edits = self.path.read(cx).value() != value;
+        if edits {
+            folder.own = Some(value.clone());
+        }
+        self.path.update(cx, |path, cx| {
+            if edits {
+                let all = 0..path.model().len_utf16();
+                path.replace_text_in_range(Some(all), &value, window, cx);
+            }
+            path.set_selection(completed_from.unwrap_or(end), end, cx);
+        });
+        self.path_set(cx);
+    }
+
+    /// The sheet set the path field: nothing waits on what it held, and the
+    /// rows follow.
+    fn path_set(&mut self, cx: &mut Context<Self>) {
+        let Step::Folder(folder) = &mut self.step else {
+            return;
+        };
+        folder.when_listed = None;
+        folder._pause = Task::ready(());
+        self.unselect(cx);
+        self.filter_folder(cx);
+    }
+
+    /// Clears the rows' selection.
+    fn unselect(&self, cx: &mut Context<Self>) {
+        self.entries
+            .update(cx, |list, cx| list.set_selected(None, cx));
+    }
+
+    /// The selected row, a folder's.
+    fn selected_folder(&self, cx: &App) -> Option<usize> {
+        self.entries.read(cx).selected()
+    }
+
+    /// The user changed the path field: the rows follow it, and after a
+    /// pause the segment completes, the folder listed first if it hasn't
+    /// been; after a deletion, an undo or a redo, the folder is only
+    /// listed. The sheet's own edit ([`Self::set_path`]) has been dealt with.
+    fn path_changed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let value = self.path_value(cx);
+        let handle = self.window;
+        let Step::Folder(folder) = &mut self.step else {
+            return;
+        };
+        if folder.own.take().is_some_and(|own| own == value) {
+            return;
+        }
+        let how = match std::mem::take(&mut folder.deleting) {
+            true => Complete::List,
+            false => Complete::Inline,
+        };
+        folder.when_listed = None;
+        folder._pause = cx.spawn(async move |sheet, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            (cx.update_window(handle, |_, window, cx| {
+                sheet.update(cx, |sheet, cx| sheet.complete(how, window, cx))
+            }))
+            .ok();
+        });
+        self.unselect(cx);
+        self.filter_folder(cx);
+    }
+
+    /// The rows: the entries of the field's folder, as listed, that its
+    /// segment as typed starts.
+    fn filter_folder(&mut self, cx: &mut Context<Self>) {
+        let typed = self.typed(cx);
+        let Step::Folder(folder) = &self.step else {
+            return;
+        };
+        let rows = match split(&typed) {
+            Some((dir, segment)) => FolderRows {
+                dir: dir.to_owned(),
+                entries: match folder.listed.get(dir) {
+                    Some(Ok(entries)) => (entries.iter())
+                        .filter(|entry| shows(&entry.name, segment))
+                        .cloned()
+                        .collect(),
+                    _ => Vec::new(),
+                },
+            },
+            None => FolderRows {
+                dir: String::new(),
+                entries: Vec::new(),
+            },
+        };
+        self.entries.update(cx, |list, cx| {
+            let choosable = rows.folders();
+            *list.delegate_mut() = rows;
+            list.rows_changed(cx);
+            if list.selected().is_some_and(|ix| ix >= choosable) {
+                list.set_selected(None, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Lists the field's folder now, if it hasn't been.
+    fn list_field_folder(&mut self, cx: &mut Context<Self>) {
+        let value = self.path_value(cx);
+        if let Some((dir, _)) = split(&value) {
+            self.request_listing(dir.to_owned(), cx);
+        }
+    }
+
+    /// Asks the host for `dir`'s entries, off the UI thread, unless they're
+    /// listed or being: one request. The field's spinner shows if it's out
+    /// longer than [`PAUSE`].
+    fn request_listing(&mut self, dir: String, cx: &mut Context<Self>) {
+        let Step::Folder(folder) = &mut self.step else {
+            return;
+        };
+        if folder.out.contains_key(&dir) || matches!(folder.listed.get(&dir), Some(Ok(_))) {
+            return;
+        }
+        let Some((fs, _)) = hosts_of(&folder.on.link, cx) else {
+            let error = std::io::Error::from(std::io::ErrorKind::NotConnected);
+            folder.listed.insert(dir, Err(error.to_string()));
+            return self.filter_folder(cx);
+        };
+        folder.requests += 1;
+        let at = PathBuf::from(&dir);
+        let listing = cx.background_spawn(async move { list(&*fs, &at) });
+        let landed = dir.clone();
+        let handle = self.window;
+        let listing = cx.spawn(async move |sheet, cx| {
+            let listing = listing.await;
+            (cx.update_window(handle, |_, window, cx| {
+                sheet.update(cx, |sheet, cx| sheet.listed(landed, listing, window, cx))
+            }))
+            .ok();
+        });
+        let waited = dir.clone();
+        let slow = cx.spawn(async move |sheet, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            (sheet.update(cx, |sheet, cx| {
+                if let Step::Folder(folder) = &mut sheet.step
+                    && let Some(out) = folder.out.get_mut(&waited)
+                {
+                    out.slow = true;
+                    cx.notify();
+                }
+            }))
+            .ok();
+        });
+        let out = Out {
+            slow: false,
+            _listing: listing,
+            _slow: slow,
+        };
+        folder.out.insert(dir, out);
+        cx.notify();
+    }
+
+    /// `dir`'s listing landed: the rows follow, and the field completes as
+    /// was asked while it was out, if it's still on `dir`.
+    fn listed(
+        &mut self,
+        dir: String,
+        listing: Listing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = self.path_value(cx);
+        let Step::Folder(folder) = &mut self.step else {
+            return;
+        };
+        folder.out.remove(&dir);
+        folder.listed.insert(dir.clone(), listing);
+        let how = (folder.when_listed.take_if(|(on, _)| *on == dir)).map(|(_, how)| how);
+        self.filter_folder(cx);
+        if let (Some(how), Some((on, _))) = (how, split(&value))
+            && on == dir
+        {
+            self.apply_completion(how, window, cx);
+        }
+    }
+
+    /// Completes the field as `how` says, once its folder is listed:
+    /// listing it first if it hasn't been.
+    fn complete(&mut self, how: Complete, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.path_value(cx);
+        let Some((dir, _)) = split(&value) else {
+            return;
+        };
+        let dir = dir.to_owned();
+        let Step::Folder(folder) = &mut self.step else {
+            return;
+        };
+        if matches!(folder.listed.get(&dir), Some(Ok(_))) {
+            self.apply_completion(how, window, cx);
+        } else {
+            let how = match folder.when_listed.take() {
+                Some((on, asked)) if on == dir => how.max(asked),
+                _ => how,
+            };
+            folder.when_listed = Some((dir.clone(), how));
+            self.request_listing(dir, cx);
+        }
+    }
+
+    /// Completes the field's segment from its folder's listing: see
+    /// [`Complete`].
+    fn apply_completion(&mut self, how: Complete, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.path_value(cx);
+        let typed = self.typed(cx);
+        let at_end = self.path.read(cx).selected_range().end == value.len();
+        let selected = self.selected_folder(cx);
+        let Step::Folder(folder) = &self.step else {
+            return;
+        };
+        if how == Complete::Take
+            && let Some(ix) = selected
+        {
+            return self.enter_row(ix, window, cx);
+        }
+        let Some((dir, segment)) = split(&typed) else {
+            return;
+        };
+        let Some(Ok(entries)) = folder.listed.get(dir) else {
+            return;
+        };
+        if how == Complete::List || !at_end || segment.is_empty() {
+            return;
+        }
+        let names: Vec<&str> = (entries.iter())
+            .filter(|entry| entry.folder && shows(&entry.name, segment))
+            .map(|entry| entry.name.as_str())
+            .collect();
+        // Tab on a segment naming the one folder it starts enters it.
+        if let (Complete::Take, [name]) = (how, names.as_slice())
+            && *name == segment
+        {
+            let (dir, name) = (dir.to_owned(), (*name).to_owned());
+            return self.enter(&dir, &name, window, cx);
+        }
+        let start = common_start(&names);
+        if start.len() <= segment.len() {
+            // Tab over an inline completion keeps it, the caret after it.
+            if how == Complete::Take && typed.len() < value.len() {
+                self.set_path(value, None, window, cx);
+            }
+            return;
+        }
+        let completed = format!("{dir}{start}");
+        let from = (how == Complete::Inline).then_some(typed.len());
+        self.set_path(completed, from, window, cx);
+    }
+
+    /// Enters `dir`'s folder `name`, and lists it.
+    fn enter(&mut self, dir: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_path(format!("{dir}{name}/"), None, window, cx);
+        self.list_field_folder(cx);
+    }
+
+    /// Enters row `ix`'s folder.
+    fn enter_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.step, Step::Folder(_)) {
+            return;
+        }
+        let rows = self.entries.read(cx).delegate();
+        let Some(entry) = rows.entries.get(ix).filter(|entry| entry.folder) else {
+            return;
+        };
+        let (dir, name) = (rows.dir.clone(), entry.name.clone());
+        self.enter(&dir, &name, window, cx);
+    }
+
+    /// →: enters the selected row's folder, or else, the caret at the end,
+    /// the folder the segment names (an inline completion's, say). False
+    /// if there's none, the key going to the field.
+    fn enter_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(ix) = self.selected_folder(cx) {
+            self.enter_row(ix, window, cx);
+            return true;
+        }
+        let Step::Folder(folder) = &self.step else {
+            return false;
+        };
+        let value = self.path_value(cx);
+        if self.path.read(cx).selected_range().end != value.len() {
+            return false;
+        }
+        let Some((dir, segment)) = split(&value) else {
+            return false;
+        };
+        let named = matches!(
+            folder.listed.get(dir),
+            Some(Ok(entries)) if entries.iter().any(|entry| entry.folder && entry.name == segment)
+        );
+        if named && !segment.is_empty() {
+            let (dir, name) = (dir.to_owned(), segment.to_owned());
+            self.enter(&dir, &name, window, cx);
+        }
+        named
+    }
+
+    /// ← or Backspace with nothing after the last `/`, the caret there:
+    /// goes up a folder, and lists it. False otherwise, the key going to
+    /// the field.
+    fn up_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let value = self.path_value(cx);
+        let selected = self.path.read(cx).selected_range();
+        if !selected.is_empty() || selected.end != value.len() {
+            return false;
+        }
+        let Some(parent) = split(&value)
+            .filter(|(_, segment)| segment.is_empty())
+            .and_then(|(dir, _)| parent_of(dir))
+        else {
+            return false;
+        };
+        self.set_path(parent.to_owned(), None, window, cx);
+        self.list_field_folder(cx);
+        true
+    }
+
+    /// Whether focus is in the Folder step's field.
+    fn in_path(&self, window: &Window, cx: &App) -> bool {
+        matches!(self.step, Step::Folder(_)) && self.path.focus_handle(cx).is_focused(window)
+    }
+
+    fn capture_right(
+        &mut self,
+        _: &text_field::Right,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_path(window, cx) && self.enter_by_key(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn capture_left(&mut self, _: &text_field::Left, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_path(window, cx) && self.up_by_key(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn capture_backspace(
+        &mut self,
+        _: &text_field::Backspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.in_path(window, cx) {
+            return;
+        }
+        match self.up_by_key(window, cx) {
+            true => cx.stop_propagation(),
+            false => self.deleting(window, cx),
+        }
+    }
+
+    /// A deleting key in the path field: [`Self::deleting`].
+    fn capture_deleting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_path(window, cx) {
+            self.deleting(window, cx);
+        }
+    }
+
+    /// A deleting key, or undo or redo, before the field takes it: the
+    /// change it makes isn't typing, so its pause lists and doesn't
+    /// complete what was just deleted or undone again. One that deletes nothing (Delete at the end, Cut with
+    /// nothing selected) makes no change, so the mark goes once the key is
+    /// done, and doesn't fall on the typing after.
+    fn deleting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Step::Folder(folder) = &mut self.step else {
+            return;
+        };
+        folder.deleting = true;
+        let before = self.path_value(cx);
+        cx.defer_in(window, move |sheet, _, cx| {
+            let unchanged = sheet.path_value(cx) == before;
+            if let Step::Folder(folder) = &mut sheet.step
+                && unchanged
+            {
+                folder.deleting = false;
+            }
+        });
+    }
+
+    /// ↑ ↓, Home, End, Page Up and Page Down move the selection among the
+    /// rows' folders. False for a key they don't take.
+    fn navigate_folder(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.step, Step::Folder(_)) {
+            return false;
+        }
+        let list = self.entries.read(cx);
+        let count = list.delegate().folders();
+        let Some(NavKey::To(ix)) = nav_key(event, list.selected(), count, FOLDER_ROWS) else {
+            return false;
+        };
+        self.entries
+            .update(cx, |list, cx| list.set_selected(Some(ix), cx));
+        true
+    }
+
+    /// Enter in the path field: enters the selected row's folder, or else
+    /// opens the field's.
+    fn path_submitted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.step, Step::Folder(_))
+            && let Some(ix) = self.selected_folder(cx)
+        {
+            return self.enter_row(ix, window, cx);
+        }
+        self.open(window, cx);
+    }
+
+    /// The folder Open opens: the field's, absolute, its trailing `/`s
+    /// aside and its other bytes as they are (a name may end in a space).
+    fn open_target(&self, cx: &App) -> Option<RemotePath> {
+        if !matches!(self.step, Step::Folder(_)) {
+            return None;
+        }
+        let value = self.path.read(cx).value();
+        if !value.starts_with('/') {
+            return None;
+        }
+        let path = match value.trim_end_matches('/') {
+            "" => "/",
+            path => path,
+        };
+        RemotePath::new(path.as_bytes())
+    }
+
+    /// Whether Open is on: the field holds an absolute path.
+    pub(crate) fn can_open(&self, cx: &App) -> bool {
+        self.open_target(cx).is_some()
+    }
+
+    /// Open: opens the field's folder on the link, in this window if it's
+    /// empty, else in a new one ([`remote_window::open_from_sheet`]), and
+    /// the sheet goes. The link stays for the window.
+    pub(crate) fn open(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.open_target(cx) else {
+            return;
+        };
+        let Step::Folder(folder) = std::mem::replace(&mut self.step, Step::Host) else {
+            return;
+        };
+        let link = folder.on.link.clone();
+        drop(folder);
+        let host = link.read(cx).host().clone();
+        let location = fe_host::ProjectLocation::Remote { host, path };
+        let empty =
+            (self.workbench.upgrade()).is_some_and(|workbench| workbench.read(cx).is_empty(cx));
+        let window = self.window;
+        self.closed = true;
+        // With no link in the step, it leaves only the window's sheets.
+        self.leave(false, cx);
+        cx.emit(DismissEvent);
+        cx.defer(move |cx| remote_window::open_from_sheet(location, &link, window, empty, cx));
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.modifiers.modified() {
             return;
         }
         let host = matches!(self.step, Step::Host);
+        let folder = matches!(self.step, Step::Folder(_));
         match keystroke.key.as_str() {
             "escape" => self.close(window, cx),
             "enter" if self.default_action().is_some() => {
@@ -954,6 +1909,8 @@ impl ConnectSheet {
             }
             _ if host && self.navigate(event, cx) => {}
             "tab" if host && self.list_shows() => self.take(self.selected.unwrap_or(0), cx),
+            _ if folder && self.navigate_folder(event, cx) => {}
+            "tab" if folder => self.complete(Complete::Take, window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -962,7 +1919,7 @@ impl ConnectSheet {
     /// The status line's state, while connecting.
     pub(crate) fn status(&self, cx: &App) -> Option<Status> {
         match &self.step {
-            Step::Host => None,
+            Step::Host | Step::Folder(_) => None,
             Step::Connecting(connecting) if connecting.failure.is_some() => None,
             Step::Connecting(connecting) => Some(Status::of(connecting.link.read(cx))),
         }
@@ -971,7 +1928,7 @@ impl ConnectSheet {
     /// Whether the footnote shows: on a first connect to the host.
     fn footnote(&self, cx: &App) -> bool {
         match &self.step {
-            Step::Host => false,
+            Step::Host | Step::Folder(_) => false,
             Step::Connecting(connecting) => {
                 connecting.failure.is_none() && connecting.link.read(cx).installs()
             }
@@ -1128,6 +2085,89 @@ impl ConnectSheet {
             .into_any_element()
     }
 
+    /// The Folder step's rows: a folder's glyph in its tint and its name in
+    /// ink, choosable; a file's glyph and name in muted, not.
+    fn render_folder(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let code = code_family(cx);
+        let typed = self.typed(cx);
+        let Step::Folder(folder) = &self.step else {
+            return div().into_any_element();
+        };
+        let dir = split(&typed).map(|(dir, _)| dir.to_owned());
+        let slow = (dir.as_deref())
+            .and_then(|dir| folder.out.get(dir))
+            .is_some_and(|out| out.slow);
+        let failed = (dir.as_deref()).and_then(|dir| match folder.listed.get(dir) {
+            Some(Err(error)) => Some((dir.to_owned(), error.clone())),
+            _ => None,
+        });
+        let field = div()
+            .relative()
+            .font_family(code)
+            .child(self.path.clone())
+            .when(slow, |field| {
+                field.child(
+                    div()
+                        .debug_selector(|| verbatim!("remote-connect-row-spinner").to_owned())
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(6.))
+                        .flex()
+                        .items_center()
+                        .child(Spinner::new(SPINNER, colors.text.muted)),
+                )
+            });
+        let contents =
+            match failed {
+                Some((dir, error)) => div()
+                    .debug_selector(|| verbatim!("remote-connect-list-error").to_owned())
+                    .h(height::ROW * FOLDER_ROWS as f32)
+                    .p_2()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(div().flex_none().child(
+                        IconRef::Bundled(Icon::CircleX).element(SPINNER, colors.status.error),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(UI_BODY.size)
+                            .line_height(UI_BODY.line_height)
+                            .text_color(colors.text.primary)
+                            .child(tr!(
+                                "workbench-remote-connect-list-failed",
+                                path = dir.as_str(),
+                                error = error.as_str()
+                            )),
+                    )
+                    .into_any_element(),
+                None => div()
+                    .w_full()
+                    .h(height::ROW * FOLDER_ROWS as f32)
+                    .child(self.entries.clone())
+                    .into_any_element(),
+            };
+        let list = div()
+            .debug_selector(|| verbatim!("remote-connect-entries").to_owned())
+            .mt_2()
+            .py_1()
+            .rounded(radius::MENU)
+            .border_1()
+            .border_color(colors.border.default)
+            .bg(colors.surface.raised)
+            .child(contents);
+        div()
+            .flex()
+            .flex_col()
+            .child(field)
+            .child(list)
+            .into_any_element()
+    }
+
     /// The error step's message, in the status line's place.
     fn render_error(&self, failure: &Failure, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
@@ -1183,7 +2223,7 @@ impl ConnectSheet {
         let colors = cx.theme().colors;
         let host = match &self.step {
             Step::Connecting(connecting) => connecting.host.clone(),
-            Step::Host => String::new(),
+            Step::Host | Step::Folder(_) => String::new(),
         };
         let status = self.status(cx).unwrap_or(Status::Connecting);
         let fraction = status.fraction();
@@ -1290,6 +2330,32 @@ impl ConnectSheet {
                     .collect();
                 (left, right)
             }
+            Step::Folder(_) => (
+                vec![
+                    Button::new(
+                        verbatim!("remote-connect-back"),
+                        text!("workbench-remote-connect-back"),
+                    )
+                    .on_click(cx.listener(|sheet, _, window, cx| sheet.back(window, cx)))
+                    .into_any_element(),
+                ],
+                vec![
+                    Button::new(
+                        verbatim!("remote-connect-cancel"),
+                        text!("workbench-remote-connect-cancel"),
+                    )
+                    .on_click(cx.listener(|sheet, _, window, cx| sheet.close(window, cx)))
+                    .into_any_element(),
+                    Button::new(
+                        verbatim!("remote-connect-open"),
+                        text!("workbench-remote-connect-open"),
+                    )
+                    .primary()
+                    .disabled(!self.can_open(cx))
+                    .on_click(cx.listener(|sheet, _, window, cx| sheet.open(window, cx)))
+                    .into_any_element(),
+                ],
+            ),
             Step::Connecting(_) => (
                 vec![
                     Button::new(
@@ -1344,50 +2410,85 @@ impl Render for ConnectSheet {
                 ),
                 Some(connecting.host.clone()),
             ),
+            Step::Folder(folder) => (
+                tr!(
+                    "workbench-remote-connect-title-folder",
+                    host = folder.on.host.as_str()
+                ),
+                None,
+            ),
         };
         let body = match self.step {
             Step::Host => self.render_host(window, cx),
             Step::Connecting(_) => self.render_connecting(cx),
+            Step::Folder(_) => self.render_folder(cx),
         };
         let footnote = (host.as_deref())
             .filter(|_| self.footnote(cx))
             .map(|host| self.render_footnote(host, cx));
         let buttons = self.render_buttons(cx);
-        let sheet = node(
-            div().id("remote-connect-sheet"),
-            window,
-            cx,
-            Role::Dialog,
-            heading.clone(),
-        )
-        .debug_selector(|| verbatim!("remote-connect-sheet").to_owned())
-        .track_focus(&self.focus)
-        .on_key_down(cx.listener(Self::on_key_down))
-        // Clicks stay in the sheet.
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .w(SHEET_WIDTH)
-        .max_w_full()
-        .mt(px(64.))
-        .p(px(16.))
-        .flex()
-        .flex_col()
-        .gap_3()
-        .bg(look.fill)
-        .rounded(look.radius)
-        .shadow(vec![look.shadow])
-        .border_1()
-        .border_color(colors.border.default)
-        .text_color(colors.text.primary)
-        .child(
-            div()
-                .text_size(UI_HEADING.size)
-                .line_height(UI_HEADING.line_height)
-                .font_weight(gpui::FontWeight(f32::from(UI_HEADING.weight)))
-                .child(heading),
-        )
-        .child(body)
-        .children(footnote)
-        .child(buttons);
+        let sheet =
+            node(
+                div().id("remote-connect-sheet"),
+                window,
+                cx,
+                Role::Dialog,
+                heading.clone(),
+            )
+            .debug_selector(|| verbatim!("remote-connect-sheet").to_owned())
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            // The path field's arrows and deletions, before it takes them.
+            .capture_action(cx.listener(Self::capture_right))
+            .capture_action(cx.listener(Self::capture_left))
+            .capture_action(cx.listener(Self::capture_backspace))
+            .capture_action(cx.listener(|sheet, _: &text_field::Delete, window, cx| {
+                sheet.capture_deleting(window, cx)
+            }))
+            .capture_action(
+                cx.listener(|sheet, _: &text_field::DeleteWordLeft, window, cx| {
+                    sheet.capture_deleting(window, cx)
+                }),
+            )
+            .capture_action(
+                cx.listener(|sheet, _: &text_field::DeleteWordRight, window, cx| {
+                    sheet.capture_deleting(window, cx)
+                }),
+            )
+            .capture_action(cx.listener(|sheet, _: &text_field::Undo, window, cx| {
+                sheet.capture_deleting(window, cx)
+            }))
+            .capture_action(cx.listener(|sheet, _: &text_field::Redo, window, cx| {
+                sheet.capture_deleting(window, cx)
+            }))
+            .capture_action(cx.listener(|sheet, _: &text_field::Cut, window, cx| {
+                sheet.capture_deleting(window, cx)
+            }))
+            // Clicks stay in the sheet.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .w(SHEET_WIDTH)
+            .max_w_full()
+            .mt(px(64.))
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .bg(look.fill)
+            .rounded(look.radius)
+            .shadow(vec![look.shadow])
+            .border_1()
+            .border_color(colors.border.default)
+            .text_color(colors.text.primary)
+            .child(
+                div()
+                    .text_size(UI_HEADING.size)
+                    .line_height(UI_HEADING.line_height)
+                    .font_weight(gpui::FontWeight(f32::from(UI_HEADING.weight)))
+                    .child(heading),
+            )
+            .child(body)
+            .children(footnote)
+            .child(buttons);
         // The scrim takes the clicks outside the sheet, so they don't reach
         // the window under it.
         div()
@@ -1449,11 +2550,6 @@ impl ConnectSheet {
         Some(kiln_l10n::strip_isolates(&line).into_owned())
     }
 
-    /// The bar's fraction, if it shows.
-    pub(crate) fn bar(&self, cx: &App) -> Option<f32> {
-        self.status(cx)?.fraction()
-    }
-
     /// The footnote as drawn, without its isolation marks, if it shows.
     pub(crate) fn footnote_text(&self, cx: &App) -> Option<String> {
         let Step::Connecting(connecting) = &self.step else {
@@ -1504,5 +2600,49 @@ impl ConnectSheet {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// Whether it's on the Folder step.
+    pub(crate) fn is_on_folder(&self) -> bool {
+        matches!(self.step, Step::Folder(_))
+    }
+
+    /// What the path field holds, and the part of it selected: an inline
+    /// completion's.
+    pub(crate) fn path_shown(&self, cx: &App) -> (String, String) {
+        let path = self.path.read(cx);
+        let value = path.value().to_owned();
+        let selected = value[path.selected_range()].to_owned();
+        (value, selected)
+    }
+
+    /// The Folder step's rows as drawn: each name, and whether it's a
+    /// folder (choosable) or a file (dimmed).
+    pub(crate) fn folder_rows(&self, cx: &App) -> Vec<(String, bool)> {
+        if !matches!(self.step, Step::Folder(_)) {
+            return Vec::new();
+        }
+        (self.entries.read(cx).delegate().entries.iter())
+            .map(|entry| (entry.name.clone(), entry.folder))
+            .collect()
+    }
+
+    /// The selected row's name.
+    pub(crate) fn selected_row(&self, cx: &App) -> Option<String> {
+        let ix = self.selected_folder(cx)?;
+        self.folder_rows(cx).get(ix).map(|(name, _)| name.clone())
+    }
+
+    /// How many listings the Folder step has asked the host for.
+    pub(crate) fn listings(&self) -> usize {
+        match &self.step {
+            Step::Folder(folder) => folder.requests,
+            _ => 0,
+        }
+    }
+
+    /// The link the step follows.
+    pub(crate) fn link(&self) -> Option<Entity<RemoteLink>> {
+        self.step.on().map(|on| on.link.clone())
     }
 }

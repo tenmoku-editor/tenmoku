@@ -88,6 +88,10 @@ title_key = "keymap-menu-open-folder"
 command = "workbench.open_folder"
 
 [[menus.items]]
+title_key = "keymap-menu-open-remote"
+command = "remote.open"
+
+[[menus.items]]
 title_key = "keymap-menu-open-file"
 command = "workbench.open_file"
 

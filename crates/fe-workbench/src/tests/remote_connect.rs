@@ -79,13 +79,18 @@ fn typed_file(dir: &Path) -> std::path::PathBuf {
 
 /// Another local window with no folder, beside `cx`'s.
 fn another_window(cx: &mut VisualTestContext) -> (Entity<Workbench>, VisualTestContext) {
-    let window = cx.update(|_, cx| {
+    local_window(None, &mut cx.cx)
+}
+
+/// A local window, with no tabs, on `root` or on no folder.
+pub(super) fn local_window(
+    root: Option<std::path::PathBuf>,
+    cx: &mut TestAppContext,
+) -> (Entity<Workbench>, VisualTestContext) {
+    let window = cx.update(|cx| {
         cx.open_window(gpui::WindowOptions::default(), |window, cx| {
             let theme = EditorTheme::default_dark(cx);
-            let launch = Launch {
-                root: None,
-                file: None,
-            };
+            let launch = Launch { root, file: None };
             let (hosts, settings) = (crate::local_hosts(), EditorSettings::default());
             cx.new(|cx| Workbench::with_hosts(launch, hosts, theme, settings, window, cx))
         })
@@ -122,7 +127,7 @@ fn neon_link(cx: &mut VisualTestContext) -> Option<Entity<crate::remote_window::
 
 /// Waits, the executor parked until another thread sends, for what
 /// `received` gets next; then draws.
-fn wait<T>(received: &async_channel::Receiver<T>, cx: &mut VisualTestContext) -> T {
+pub(super) fn wait<T>(received: &async_channel::Receiver<T>, cx: &mut VisualTestContext) -> T {
     let got = (cx.foreground_executor().clone())
         .block_test(received.recv())
         .expect("the sender is still there");
@@ -131,7 +136,7 @@ fn wait<T>(received: &async_channel::Receiver<T>, cx: &mut VisualTestContext) ->
 }
 
 /// Waits for `entity` to be `done`, as it tells its observers; then draws.
-fn when<T: 'static>(
+pub(super) fn when<T: 'static>(
     entity: &Entity<T>,
     done: impl Fn(&T, &App) -> bool + 'static,
     cx: &mut VisualTestContext,
@@ -195,15 +200,15 @@ fn bar_fill(cx: &mut VisualTestContext) -> Option<f32> {
 
 /// What a dial was given: a session to resume, and a sign-in to ask in.
 #[derive(Debug, PartialEq, Eq)]
-struct Given {
-    resume: bool,
-    sign_in: bool,
+pub(super) struct Given {
+    pub(super) resume: bool,
+    pub(super) sign_in: bool,
 }
 
 /// A dial that, on its own thread, waits for its cancel; it tells `started`
 /// what it was given once it waits, after asking for a sign-in first if
 /// `ask`, and `ended` whether it was cancelled.
-fn cancel_waiting(
+pub(super) fn cancel_waiting(
     ask: bool,
     cx: &mut VisualTestContext,
 ) -> (
@@ -471,17 +476,6 @@ fn connecting_lines(cx: &mut TestAppContext) {
         Some("Starting tenmoku-server…")
     );
     assert_eq!(bar_fill(cx), None);
-    go_on();
-
-    // Connected, the sheet waits for the Folder step.
-    let link = neon_link(cx).expect("the link");
-    when(
-        &link,
-        |link, _| matches!(link.pill_state(), PillState::Connected { .. }),
-        cx,
-    );
-    assert_eq!(modal(&workbench, cx), Some(REMOTE_CONNECT));
-    assert_eq!(status(&sheet, cx).as_deref(), Some("Connected to neon"));
     let footnote = sheet.read_with(cx, |sheet, cx| sheet.footnote_text(cx));
     assert_eq!(
         footnote.as_deref(),
@@ -490,6 +484,18 @@ fn connecting_lines(cx: &mut TestAppContext) {
              you're connected."
         )
     );
+    go_on();
+
+    // Connected, the sheet goes on to the Folder step.
+    let link = neon_link(cx).expect("the link");
+    when(
+        &link,
+        |link, _| matches!(link.pill_state(), PillState::Connected { .. }),
+        cx,
+    );
+    assert_eq!(modal(&workbench, cx), Some(REMOTE_CONNECT));
+    assert!(sheet.read_with(cx, |sheet, _| sheet.is_on_folder()));
+    assert_eq!(status(&sheet, cx), None);
     // The connect went through the link's dial, once.
     assert_eq!(served.dials.lock().unwrap().len(), 1);
 }
@@ -677,9 +683,9 @@ fn two_sheets_share_a_link(cx: &mut TestAppContext) {
     let second = sheet(&other, &mut other_cx);
     type_text("neon", &mut other_cx);
     press("enter", &mut other_cx);
-    assert_eq!(
-        status(&second, &mut other_cx).as_deref(),
-        Some("Connected to neon")
+    assert!(
+        second.read_with(&other_cx, |sheet, _| sheet.is_on_folder()),
+        "the link is connected: on to Folder"
     );
     assert_eq!(served.dials.lock().unwrap().len(), 1, "one connection");
 

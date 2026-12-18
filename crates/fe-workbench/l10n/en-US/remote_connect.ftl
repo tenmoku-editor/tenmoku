@@ -8,6 +8,8 @@
 workbench-remote-connect-title = Open Remote
 # The heading while connecting. $host is the host as typed.
 workbench-remote-connect-title-connecting = Connecting to { $host }
+# The heading on the Folder step, once connected.
+workbench-remote-connect-title-folder = Open Folder on { $host }
 # The buttons. Connect is the Host step's default; Back returns a step.
 workbench-remote-connect-connect = Connect
 workbench-remote-connect-cancel = Cancel
@@ -15,6 +17,8 @@ workbench-remote-connect-back = Back
 workbench-remote-connect-show-log = Show Log
 workbench-remote-connect-retry = Retry
 workbench-remote-connect-open-settings = Open Settings
+# The Folder step's default: opens the folder in the field.
+workbench-remote-connect-open = Open
 
 ## The Host step
 
@@ -55,8 +59,18 @@ workbench-remote-connect-installing-percent = Installing on { $host }… { $perc
 workbench-remote-connect-reinstalling = tenmoku-server on { $host } is a different build ({ $theirs }). Reinstalling…
 # The server is starting, until its handshake.
 workbench-remote-connect-starting = Starting tenmoku-server…
-# Connected: the sheet waits for the Folder step.
+# Connected: the sheet goes on to the Folder step.
 workbench-remote-connect-connected = Connected to { $host }
+
+## The Folder step
+
+# The path field's name to a screen reader.
+workbench-remote-connect-folder = Folder
+# The list of the folder's entries, to a screen reader.
+workbench-remote-connect-entries = Folder contents
+# In the list's place when the host couldn't list the folder. $path is the
+# folder, $error why.
+workbench-remote-connect-list-failed = Couldn't list { $path }: { $error }
 
 ## The footnote, on a first connect to a host
 

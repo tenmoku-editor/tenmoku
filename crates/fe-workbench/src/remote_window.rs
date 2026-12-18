@@ -51,7 +51,9 @@
 //!   host's link before any window is on it ([`connect_for_sheet`]), ssh's
 //!   prompts in the sheet's window, and following the connect's finer
 //!   steps ([`ConnectStep`]); a link the sheet leaves that no window uses
-//!   goes ([`leave_from_sheet`]).
+//!   goes ([`leave_from_sheet`]). Its Open opens the folder on that link
+//!   ([`open_from_sheet`]): a window opens on it through the app's opener,
+//!   and the sheet's window, if it was empty, closes in its favour.
 //! - **A remote terminal's `tenmoku file.rs`** (phase 7, [`opens`]) is a
 //!   request from the host over the connection, which the link takes: the
 //!   files open in the window the terminal is in, which each window's ptys
@@ -455,6 +457,11 @@ impl RemoteLink {
     /// The host as typed: what the pill and its words name.
     pub(crate) fn host_label(&self) -> String {
         self.host.destination()
+    }
+
+    /// The host it's the connection to.
+    pub(crate) fn host(&self) -> &HostId {
+        &self.host
     }
 
     /// The pill's state, with the heartbeat's latest round trip while
@@ -1330,7 +1337,7 @@ impl RemoteLink {
 
     /// The host's files, once connected.
     #[cfg(unix)]
-    fn ready_host(&self) -> Option<fe_remote_client::RemoteHost> {
+    pub(crate) fn ready_host(&self) -> Option<fe_remote_client::RemoteHost> {
         self.is_connected()
             .then(|| self.pending.ready_host())
             .flatten()
@@ -1428,6 +1435,35 @@ pub(crate) fn leave_from_sheet(
         if links.0.get(&host) == Some(link) {
             links.0.remove(&host);
         }
+    }
+}
+
+/// Opens the remote folder `location` from the Open Remote sheet in
+/// `window`, on `link`, the sheet's, connected: the window on it comes up
+/// if there's one, else a window opens on it through the app's opener,
+/// joining the link with no second connect. The sheet then leaves the
+/// link, which the window now holds. With `empty` (`window` has no folder
+/// and no tabs), `window` closes once the remote window has opened or come
+/// up, which takes its place: a window's hosts are fixed when it opens
+/// ([`Workbench::is_remote`]), so an empty local window can't become the
+/// remote one itself.
+pub(crate) fn open_from_sheet(
+    location: ProjectLocation,
+    link: &Entity<RemoteLink>,
+    window: AnyWindowHandle,
+    empty: bool,
+    cx: &mut App,
+) {
+    let opened = match window_on(&location, cx) {
+        Some(on) => {
+            (on.update(cx, |_, window, _| window.activate_window())).ok();
+            Some(on)
+        }
+        None => open_window(location, cx),
+    };
+    leave_from_sheet(link, window, false, cx);
+    if empty && opened.is_some_and(|opened| AnyWindowHandle::from(opened) != window) {
+        (window.update(cx, |_, window, _| window.remove_window())).ok();
     }
 }
 
