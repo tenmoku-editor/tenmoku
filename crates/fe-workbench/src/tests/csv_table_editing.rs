@@ -206,12 +206,12 @@ fn editing_a_cell_writes_its_field(cx: &mut TestAppContext) {
     );
 
     // Undone and redone from the table.
-    cx.simulate_keystrokes("secondary-z");
+    cx.simulate_keystrokes("cmd-z");
     draw(cx);
     assert_eq!(text(&shown.editor, cx), PEOPLE, "the exact bytes");
     assert!(!dirty(&shown.pane, cx));
     assert!(is_focused(&grid, cx));
-    cx.simulate_keystrokes("secondary-shift-z");
+    cx.simulate_keystrokes("cmd-shift-z");
     draw(cx);
     assert_eq!(text(&shown.editor, cx), edited);
     settle(cx);
@@ -222,7 +222,7 @@ fn editing_a_cell_writes_its_field(cx: &mut TestAppContext) {
     );
 
     // Saved.
-    cx.simulate_keystrokes("secondary-s");
+    cx.simulate_keystrokes("cmd-s");
     draw(cx);
     let saved = fs::read_to_string(dir.path().join("people.csv")).unwrap();
     assert_eq!(saved, edited);
@@ -262,7 +262,7 @@ fn a_cell_past_a_short_record_adds_its_separators(cx: &mut TestAppContext) {
     let shown = open_file(&workbench, "crlf.csv", "a,b\r\n1\r\n", cx);
     edit(&shown, (0, 1), "y", cx);
     assert_eq!(text(&shown.editor, cx), "a,b\n1,y\n");
-    cx.simulate_keystrokes("secondary-s");
+    cx.simulate_keystrokes("cmd-s");
     draw(cx);
     let saved = fs::read_to_string(dir.path().join("crlf.csv")).unwrap();
     assert_eq!(saved, "a,b\r\n1,y\r\n", "its line endings kept");
@@ -517,7 +517,7 @@ fn a_read_only_source_is_not_edited(cx: &mut TestAppContext) {
     draw(cx);
     // A commit anyway, as one sent before the source turned read-only.
     send_edit(&shown, (1, 0), "Zoë", cx);
-    cx.simulate_keystrokes("secondary-z");
+    cx.simulate_keystrokes("cmd-z");
     draw(cx);
     assert_eq!(text(&shown.editor, cx), PEOPLE);
     assert!(!dirty(&shown.pane, cx));
