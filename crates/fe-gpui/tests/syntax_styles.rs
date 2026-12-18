@@ -14,6 +14,7 @@ fn the_editor_theme_resolves_a_capture_to_colour_and_style(cx: &mut TestAppConte
             "comment".into(),
             FontStyle {
                 italic: true,
+                cursive: false,
                 bold: false,
                 strikethrough: false,
             },
@@ -22,6 +23,7 @@ fn the_editor_theme_resolves_a_capture_to_colour_and_style(cx: &mut TestAppConte
             "function".into(),
             FontStyle {
                 italic: false,
+                cursive: false,
                 bold: true,
                 strikethrough: false,
             },
@@ -36,6 +38,7 @@ fn the_editor_theme_resolves_a_capture_to_colour_and_style(cx: &mut TestAppConte
         style,
         Some(FontStyle {
             italic: true,
+            cursive: false,
             bold: false,
             strikethrough: false,
         })
@@ -48,6 +51,7 @@ fn the_editor_theme_resolves_a_capture_to_colour_and_style(cx: &mut TestAppConte
         style,
         Some(FontStyle {
             italic: false,
+            cursive: false,
             bold: true,
             strikethrough: false,
         })

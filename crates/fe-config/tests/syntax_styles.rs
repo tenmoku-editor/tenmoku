@@ -46,6 +46,7 @@ fn longest_prefix_wins_for_styles() {
         palette.style_for("keyword.return"),
         Some(FontStyle {
             italic: true,
+            cursive: false,
             bold: true,
             strikethrough: false,
         })
@@ -73,6 +74,7 @@ fn a_theme_can_set_the_markup_styles_otherwise() {
         palette.style_for("markup.quote"),
         Some(FontStyle {
             italic: true,
+            cursive: false,
             bold: false,
             strikethrough: true,
         })
@@ -126,8 +128,8 @@ fn a_bad_style_is_a_warning() {
     assert_eq!(
         warnings,
         [
-            "syntax_style.comment: expected a font style (italic, bold, strikethrough), found integer",
-            "syntax_style.keyword: expected a font style (italic, bold, strikethrough), found wavy"
+            "syntax_style.comment: expected a font style (italic, cursive, bold, strikethrough), found integer",
+            "syntax_style.keyword: expected a font style (italic, cursive, bold, strikethrough), found wavy"
         ]
     );
 }

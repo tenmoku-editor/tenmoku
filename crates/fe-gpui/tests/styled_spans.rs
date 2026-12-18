@@ -367,6 +367,7 @@ fn the_editor_draws_comments_in_the_italic_face() {
         let mut palette = EditorPalette::fastedit_dark().clone();
         let italic = FontStyle {
             italic: true,
+            cursive: false,
             bold: false,
             strikethrough: false,
         };

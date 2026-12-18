@@ -13,7 +13,7 @@ fn template_is_all_defaults() {
 
     let defaults = toml::Table::try_from(Settings::default()).unwrap();
     // These are unset by default, so they aren't serialized.
-    commented_out_with_defaults(&defaults, "editor", &["font_family"]);
+    commented_out_with_defaults(&defaults, "editor", &["font_family", "cursive_font_family"]);
     commented_out_with_defaults(&defaults, "editor.minimap", &[]);
     commented_out_with_defaults(&defaults, "terminal", &["font_family", "font_size"]);
 }

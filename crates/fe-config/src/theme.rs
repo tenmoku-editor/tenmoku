@@ -361,12 +361,20 @@ pub struct EditorPalette {
     pub terminal: TerminalColors,
 }
 
-/// A capture's font style: `"italic"`, `"bold"`, `"strikethrough"` or
-/// several of them (`"bold italic"`) in a theme's `[syntax_style]` table.
-/// Strikethrough is a line drawn through the text, not a face.
+/// A capture's font style: `"italic"`, `"cursive"`, `"bold"`,
+/// `"strikethrough"` or several of them (`"bold italic"`) in a theme's
+/// `[syntax_style]` table. Strikethrough is a line drawn through the text,
+/// not a face. Cursive is its own style, apart from italic: it is drawn in
+/// `editor.cursive_font_family` with `editor.cursive_font_features`, scaled to
+/// the editor font's advance; drawn as italic when that family is unset or not
+/// installed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FontStyle {
     pub italic: bool,
+    /// Drawn in `editor.cursive_font_family` with
+    /// `editor.cursive_font_features`, scaled to the editor font's advance;
+    /// drawn as italic when that family is unset or not installed.
+    pub cursive: bool,
     pub bold: bool,
     pub strikethrough: bool,
 }
@@ -374,16 +382,25 @@ pub struct FontStyle {
 impl FontStyle {
     pub const ITALIC: FontStyle = FontStyle {
         italic: true,
+        cursive: false,
+        bold: false,
+        strikethrough: false,
+    };
+    pub const CURSIVE: FontStyle = FontStyle {
+        italic: false,
+        cursive: true,
         bold: false,
         strikethrough: false,
     };
     pub const BOLD: FontStyle = FontStyle {
         italic: false,
+        cursive: false,
         bold: true,
         strikethrough: false,
     };
     pub const STRIKETHROUGH: FontStyle = FontStyle {
         italic: false,
+        cursive: false,
         bold: false,
         strikethrough: true,
     };
@@ -394,6 +411,7 @@ impl FontStyle {
     pub fn union(self, other: FontStyle) -> FontStyle {
         FontStyle {
             italic: self.italic || other.italic,
+            cursive: self.cursive || other.cursive,
             bold: self.bold || other.bold,
             strikethrough: self.strikethrough || other.strikethrough,
         }
@@ -439,13 +457,14 @@ fn markup_styles() -> Vec<(String, FontStyle)> {
 impl std::str::FromStr for FontStyle {
     type Err = String;
 
-    /// Words separated by spaces, each `italic`, `bold` or
+    /// Words separated by spaces, each `italic`, `cursive`, `bold` or
     /// `strikethrough`; `normal` alone is no style.
     fn from_str(text: &str) -> Result<Self, String> {
         let mut style = FontStyle::default();
         for word in text.split_whitespace() {
             match word {
                 "italic" => style.italic = true,
+                "cursive" => style.cursive = true,
                 "bold" => style.bold = true,
                 "strikethrough" => style.strikethrough = true,
                 "normal" => {}

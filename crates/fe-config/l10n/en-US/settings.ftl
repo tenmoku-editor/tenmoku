@@ -261,6 +261,17 @@ settings-editor-completion-words =
     .current_buffer = This file's words only.
     .off = No words.
 
+settings-editor-cursive_font_family =
+    The family that captures a theme styles `cursive` are drawn in, such as
+    "Victor Mono", "Operator Mono", "Cascadia Code" (with `ss01`) or
+    "MonoLisa" (with `ss02`). Its italic face is scaled so its advance
+    matches the editor font's. Unset, or not installed, `cursive` draws as
+    italic.
+
+settings-editor-cursive_font_features =
+    OpenType feature tags turned on in the cursive font, such as `["ss01"]`.
+    They apply only to the cursive font, not to the editor font.
+
 settings-editor-cursor_line =
     Fill the caret's row with the theme's active-line colour, as VS
     Code's `editor.renderLineHighlight` and vim's 'cursorline'. nvim's

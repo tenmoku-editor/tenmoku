@@ -424,6 +424,20 @@ Draw a small square in the colour before each colour in the text (CSS, SCSS, Tai
 - Type: boolean
 - Default: `true`
 
+### `editor.cursive_font_family`
+
+The family that captures a theme styles `cursive` are drawn in, such as "Victor Mono", "Operator Mono", "Cascadia Code" (with `ss01`) or "MonoLisa" (with `ss02`). Its italic face is scaled so its advance matches the editor font's. Unset, or not installed, `cursive` draws as italic.
+
+- Type: string, at least 1 character
+- Default: unset (the schema gives no default)
+
+### `editor.cursive_font_features`
+
+OpenType feature tags turned on in the cursive font, such as `["ss01"]`. They apply only to the cursive font, not to the editor font.
+
+- Type: array of string, at least 4 characters
+- Default: `[]`
+
 ### `editor.cursor_line`
 
 Fill the caret's row with the theme's active-line colour, as VS Code's `editor.renderLineHighlight` and vim's 'cursorline'. nvim's default is off and VS Code's on; Tenmoku keeps the editor default. `:set cursorline` changes one editor's.

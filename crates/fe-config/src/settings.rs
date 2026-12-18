@@ -1475,6 +1475,18 @@ pub struct EditorSettings {
     /// Draw the font's ligatures, such as `=>` as ⇒ and `->` as →. Off, as in
     /// VS Code's `editor.fontLigatures`.
     pub font_ligatures: bool,
+    /// The family that captures a theme styles `cursive` are drawn in, such as
+    /// "Victor Mono", "Operator Mono", "Cascadia Code" (with `ss01`) or
+    /// "MonoLisa" (with `ss02`). Its italic face is scaled so its advance
+    /// matches the editor font's. Unset, or not installed, `cursive` draws as
+    /// italic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub cursive_font_family: Option<String>,
+    /// OpenType feature tags turned on in the cursive font, such as `["ss01"]`.
+    /// They apply only to the cursive font, not to the editor font.
+    #[schemars(inner(length(min = 4, max = 4)))]
+    pub cursive_font_features: Vec<String>,
     /// Which spaces and tabs show a mark, a dot or an arrow, in the theme's
     /// `whitespace` colour, as VS Code's `editor.renderWhitespace`.
     pub render_whitespace: RenderWhitespace,
@@ -1896,6 +1908,8 @@ impl Default for EditorSettings {
             sticky_scroll: StickyScrollSettings::default(),
             completion: CompletionSettings::default(),
             font_ligatures: false,
+            cursive_font_family: None,
+            cursive_font_features: Vec::new(),
             render_whitespace: RenderWhitespace::default(),
             rulers: Vec::new(),
             line_numbers: LineNumbersSetting::default(),

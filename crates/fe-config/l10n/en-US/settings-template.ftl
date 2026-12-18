@@ -20,6 +20,14 @@ settings-template-editor-font_family =
 
 settings-template-editor-font_ligatures = Draw the font's ligatures, such as `=>` as ⇒ and `->` as →.
 
+settings-template-editor-cursive_font_family =
+    The family that captures a theme styles cursive are drawn in, such as
+    "Victor Mono", "Operator Mono", "Cascadia Code" (with ss01) or "MonoLisa"
+    (with ss02). Its italic face is scaled to the editor font's advance. Unset,
+    or not installed, cursive draws as italic.
+
+settings-template-editor-cursive_font_features = OpenType feature tags turned on in the cursive font only, such as ["ss01"].
+
 settings-template-editor-font_size = The font size, in points (6 to 72).
 
 settings-template-editor-line_height =

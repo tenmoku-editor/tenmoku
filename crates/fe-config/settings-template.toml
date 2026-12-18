@@ -12,6 +12,15 @@
 # Draw the font's ligatures, such as `=>` as ⇒ and `->` as →.
 # font_ligatures = false
 
+# The family that captures a theme styles cursive are drawn in, such as
+# "Victor Mono", "Operator Mono", "Cascadia Code" (with ss01) or "MonoLisa"
+# (with ss02). Its italic face is scaled to the editor font's advance. Unset,
+# or not installed, cursive draws as italic.
+# cursive_font_family = "Victor Mono"
+
+# OpenType feature tags turned on in the cursive font only, such as ["ss01"].
+# cursive_font_features = []
+
 # The font size, in points (6 to 72).
 # font_size = 13.0
 

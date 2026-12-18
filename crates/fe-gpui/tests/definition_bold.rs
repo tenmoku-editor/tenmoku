@@ -12,6 +12,7 @@ fn bold_definitions() -> EditorPalette {
     let mut palette = EditorPalette::fastedit_dark().clone();
     let bold = FontStyle {
         italic: false,
+        cursive: false,
         bold: true,
         strikethrough: false,
     };

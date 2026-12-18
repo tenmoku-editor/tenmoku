@@ -699,6 +699,24 @@
           },
           "description": "The completion menu as you type, and the words of open files it\noffers, VS Code's `editor.quickSuggestions`,\n`editor.acceptSuggestionOnEnter` and `editor.wordBasedSuggestions`."
         },
+        "cursive_font_family": {
+          "description": "The family that captures a theme styles `cursive` are drawn in, such as\n\"Victor Mono\", \"Operator Mono\", \"Cascadia Code\" (with `ss01`) or\n\"MonoLisa\" (with `ss02`). Its italic face is scaled so its advance\nmatches the editor font's. Unset, or not installed, `cursive` draws as\nitalic.",
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cursive_font_features": {
+          "default": [],
+          "description": "OpenType feature tags turned on in the cursive font, such as `[\"ss01\"]`.\nThey apply only to the cursive font, not to the editor font.",
+          "items": {
+            "maxLength": 4,
+            "minLength": 4,
+            "type": "string"
+          },
+          "type": "array"
+        },
         "cursor_line": {
           "default": true,
           "description": "Fill the caret's row with the theme's active-line colour, as VS\nCode's `editor.renderLineHighlight` and vim's 'cursorline'. nvim's\ndefault is off and VS Code's on; Tenmoku keeps the editor default.\n`:set cursorline` changes one editor's.",
@@ -2625,6 +2643,7 @@
           "min_word_chars": 1,
           "words": "open_buffers"
         },
+        "cursive_font_features": [],
         "cursor_line": true,
         "cursor_surrounding_lines": 3,
         "default_color_decorators": "auto",
