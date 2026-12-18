@@ -535,8 +535,19 @@ mod wiring {
         panel(&workbench, cx).update(cx, |panel, _| panel.stop_polling_repository());
         let host = fe_host::HostId::ssh("neon").unwrap();
         let link = cx.update(|_, cx| link_of(&host, cx)).unwrap();
-        let declared = Some(vec![(outside, local), (inside, inside_local)]);
-        assert_eq!(forwards(&link, cx), declared);
+        // Another test may take a declared local port between `free_port`
+        // and the forward's bind, and the forward moves up to the next free
+        // one: pin the host ports, and read where each listens here.
+        let declared = vec![outside, inside];
+        let hosts = |link: &Entity<RemoteLink>, cx: &mut VisualTestContext| {
+            forwards(link, cx).map(|all| all.iter().map(|(host, _)| *host).collect::<Vec<_>>())
+        };
+        let local_of = |link: &Entity<RemoteLink>, cx: &mut VisualTestContext| {
+            let all = forwards(link, cx).expect("forwarding");
+            all.iter().find(|(host, _)| *host == outside).unwrap().1
+        };
+        assert_eq!(hosts(&link, cx).as_ref(), Some(&declared));
+        let local = local_of(&link, cx);
         assert!(echoes(([127, 0, 0, 1], local).into()));
 
         // A port `remote.ports` forwards isn't offered; another is.
@@ -547,21 +558,23 @@ mod wiring {
 
         // A lost link: the next connection does both.
         drop_and_resume(&daemon, &link, cx);
-        assert_eq!(forwards(&link, cx), declared);
+        assert_eq!(hosts(&link, cx).as_ref(), Some(&declared));
+        let local = local_of(&link, cx);
         assert!(echoes(([127, 0, 0, 1], local).into()));
         let (mut third, port) = listen(&workbench, 0, cx);
         offered(&workbench, port, cx);
 
         // Disconnected, both go; Reconnect makes them again.
         choose(&workbench, PillAction::Disconnect, cx);
-        assert_eq!(forwards(&link, cx), None);
+        assert_eq!(hosts(&link, cx), None);
         assert!(
             TcpStream::connect(("127.0.0.1", local)).is_err(),
             "assertion: nothing listens once disconnected"
         );
         choose(&workbench, PillAction::Reconnect, cx);
         assert!(connected(&link, cx));
-        assert_eq!(forwards(&link, cx), declared);
+        assert_eq!(hosts(&link, cx).as_ref(), Some(&declared));
+        let local = local_of(&link, cx);
         assert!(echoes(([127, 0, 0, 1], local).into()));
         let (mut fourth, port) = listen(&workbench, 0, cx);
         offered(&workbench, port, cx);
