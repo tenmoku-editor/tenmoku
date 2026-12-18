@@ -638,6 +638,10 @@ fn is_import(language: &str, node: Node<'_>, text: &str) -> bool {
             "import_statement" | "import_from_statement" | "future_import_statement"
         ),
         (_, "import_statement") => true,
+        // `require('m');`, for what loading it does.
+        (_, "expression_statement") => {
+            (node.named_child(0)).is_some_and(|call| is_require(call, text))
+        }
         // `const x = require('m')`.
         (_, "lexical_declaration" | "variable_declaration") => {
             let mut cursor = node.walk();
@@ -645,13 +649,18 @@ fn is_import(language: &str, node: Node<'_>, text: &str) -> bool {
             !declarators.is_empty()
                 && declarators.into_iter().all(|declarator| {
                     (declarator.child_by_field_name("value"))
-                        .filter(|value| value.kind() == "call_expression")
-                        .and_then(|call| call.child_by_field_name("function"))
-                        .is_some_and(|function| text_of(function, text) == "require")
+                        .is_some_and(|value| is_require(value, text))
                 })
         }
         _ => false,
     }
+}
+
+/// Whether `node` is a call of `require`.
+fn is_require(node: Node<'_>, text: &str) -> bool {
+    node.kind() == "call_expression"
+        && (node.child_by_field_name("function"))
+            .is_some_and(|function| text_of(function, text) == "require")
 }
 
 /// The file's first run of imports, on rows one after another with
@@ -733,24 +742,27 @@ struct Reading {
     /// Whether the caret has moved since reading began: one that hasn't
     /// shows no comment's source.
     moved: bool,
-    /// Where to keep the view's top, in buffer rows, as frames lay out and
-    /// measure a large file's newly rendered comments, and for how many
-    /// more of them at most.
-    keep_top: Option<(f32, u32)>,
+    /// Where to keep the view's top as frames lay out and measure a large
+    /// file's newly rendered comments, and for how many more of them at
+    /// most.
+    keep_top: Option<(Top, u32)>,
     /// The heading a link was followed to, until it's scrolled to.
     heading: Option<Goal>,
     /// The scroll as of the last frame, or as reading mode set it since:
     /// another is the user's or the host's.
     scroll_seen: f32,
+    /// The scroll the last frame was laid out at: once it's another, that
+    /// frame's blocks aren't where they'd be now.
+    framed: f32,
     /// Whether vim said `E21` as of the last change.
     refused: bool,
     /// Whether the file is large, so renders only the doc comments in view.
     large: bool,
-    /// The view, as its top row, its height and how many folds the user
-    /// has, the doc comments rendered were last reconciled with, and how
-    /// many builds that took: a few at most, in case rendering them moves
-    /// those in view back and forth.
-    reconciled: ((u32, u32, usize), u32),
+    /// The layout the doc comments rendered were last reconciled with, and
+    /// how many builds in a row that has taken since they last agreed with
+    /// those in view: a few at most, in case rendering them moves those in
+    /// view back and forth.
+    reconciled: (LayoutSeen, u32),
     /// The analysis last made.
     analysed: Option<Analysed>,
     /// The wait for edits to settle and the build after it.
@@ -758,6 +770,56 @@ struct Reading {
     /// Whether the note that typed keys do nothing has shown.
     noted_keys: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A view's top: its buffer line, and how many rows of the block above
+/// that line's row show before it.
+#[derive(Clone, Copy)]
+struct Top {
+    line: f32,
+    block: f32,
+}
+
+impl Top {
+    /// The top of `view`, last laid out at scroll `framed`: scrolled since,
+    /// it's taken to show none of a block.
+    fn of(view: &EditorView, framed: f32) -> Option<Self> {
+        let line = view.top_buffer_line()?;
+        let block = (view.reserved_blocks().iter())
+            .filter(|block| doc_index(block.id).is_some() && line.fract() == 0.)
+            .filter(|_| view.scroll_top() == framed)
+            .find_map(|block| {
+                let host = view.blocks().iter().find(|host| host.id == block.id)?;
+                let into = block.clip.top() - block.bounds.top();
+                let left = block.bounds.bottom() - block.clip.top();
+                (host.above == line as u32 && into > px(-0.5) && left > px(0.5))
+                    .then(|| left / (block.bounds.size.height / host.rows as f32))
+            })
+            .unwrap_or(0.);
+        Some(Self { line, block })
+    }
+
+    fn is(self, other: Self) -> bool {
+        (self.line - other.line).abs() < 0.01 && (self.block - other.block).abs() < 0.01
+    }
+
+    /// Scrolls `view` back to it.
+    fn scroll(self, view: &mut EditorView, cx: &mut Context<EditorView>) {
+        view.scroll_to_buffer_line(self.line, cx);
+        if self.block > 0. {
+            view.set_scroll_top(view.scroll_top() - self.block, cx);
+        }
+    }
+}
+
+/// What of a frame changes which doc comments are in view: its top row, its
+/// height in rows, how many folds the user has and its width.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct LayoutSeen {
+    top: u32,
+    shown: u32,
+    folds: usize,
+    width: u32,
 }
 
 /// A heading to scroll to: see [`go_to_heading`].
@@ -1098,10 +1160,11 @@ fn enter(
         keep_top: None,
         heading: None,
         scroll_seen: scroll_top,
+        framed: scroll_top,
         refused,
         caret: editor.read(cx).model().primary_selection().range,
         large: false,
-        reconciled: ((0, 0, 0), 0),
+        reconciled: (LayoutSeen::default(), 0),
         analysed: None,
         build: Task::ready(()),
         noted_keys: false,
@@ -1313,9 +1376,13 @@ fn scroll_own(
 /// `editor`'s view in the frame just laid out: a large file's doc comments
 /// in it are rendered, once it shows rows past those they were for, however
 /// it was scrolled. `settled` is whether its blocks are the size they should
-/// be.
-fn view_moved(editor: &Entity<EditorView>, settled: bool, cx: &mut App) {
+/// be, and `width` how wide it was laid out.
+fn view_moved(editor: &Entity<EditorView>, settled: bool, width: Pixels, cx: &mut App) {
     let id = editor.entity_id();
+    let framed = editor.read(cx).scroll_top();
+    if let Some(reading) = reading_mut(cx, id) {
+        reading.framed = framed;
+    }
     let view = editor.read(cx);
     let version = view.model().buffer().version();
     let Some((top, shown)) = view.viewport_rows() else {
@@ -1337,7 +1404,7 @@ fn view_moved(editor: &Entity<EditorView>, settled: bool, cx: &mut App) {
             })
         })
         .unwrap_or(false);
-    let line = view.top_buffer_line();
+    let at = Top::of(view, framed);
     let scroll = view.scroll_top();
     let Some(mut reading) = reading_mut(cx, id) else {
         return;
@@ -1347,14 +1414,14 @@ fn view_moved(editor: &Entity<EditorView>, settled: bool, cx: &mut App) {
     // The comments newly rendered move the text, and again as they're
     // measured: back to where it was.
     if let Some((keep, frames)) = reading.keep_top.take() {
-        let there = line.is_some_and(|line| (line - keep).abs() < 0.01);
+        let there = at.is_some_and(|at| at.is(keep));
         let again = frames > 1 && !(there && settled);
         if again {
             reading.keep_top = Some((keep, frames - 1));
         }
         scroll_own(editor, cx, |view, cx| {
             if !there {
-                view.scroll_to_buffer_line(keep, cx);
+                keep.scroll(view, cx);
             }
             // Over in the next frames, not at the user's next scroll; a
             // view put back is checked against the comments in the next.
@@ -1372,8 +1439,14 @@ fn view_moved(editor: &Entity<EditorView>, settled: bool, cx: &mut App) {
         reading = settled;
     }
     // Reading mode's own folds don't count: they change as it renders.
-    let seen = (top, shown, folds.saturating_sub(reading.folds.len()));
-    if reading.reconciled.0 != seen {
+    let seen = LayoutSeen {
+        top,
+        shown,
+        folds: folds.saturating_sub(reading.folds.len()),
+        width: f32::from(width).to_bits(),
+    };
+    // Another layout, or comments that agree with it, end the run of builds.
+    if reading.reconciled.0 != seen || (!stale && settled) {
         reading.reconciled = (seen, 0);
     }
     if stale && reading.reconciled.1 < RECONCILE_BUILDS {
@@ -1417,7 +1490,8 @@ fn schedule(editor: &Entity<EditorView>, delay: Duration, cx: &mut App) {
 /// out, so a comment inside one the user made isn't in view. Before the
 /// first frame, or with one that shows none of the view's rows (scrolled
 /// since), those on the rows a view's height from its top that no fold
-/// hides.
+/// hides. A frame filled by one comment's block has no rows: just that one is
+/// in view.
 fn docs_in_view(editor: &EditorView, reading: &Reading, docs: &[DocComment]) -> Vec<usize> {
     let view = editor.viewport_rows().unwrap_or((0, 50));
     let rows = rows_about(editor, view, 0, 1);
@@ -1436,6 +1510,11 @@ fn docs_in_view(editor: &EditorView, reading: &Reading, docs: &[DocComment]) -> 
         .filter_map(|block| reading.docs.get(doc_index(block.id)?))
         .map(|doc| text.offset_to_point(snapshot.resolve(&doc.start)).row)
         .collect();
+    if !current && editor.scroll_top() == reading.framed && filled_by_block(editor, view.0) {
+        return (0..docs.len())
+            .filter(|ix| blocks.contains(docs[*ix].rows.start()))
+            .collect();
+    }
     let first = docs.partition_point(|doc| *doc.rows.end() < rows.start);
     (first..docs.len())
         .take_while(|ix| *docs[*ix].rows.start() < rows.end)
@@ -1445,6 +1524,18 @@ fn docs_in_view(editor: &EditorView, reading: &Reading, docs: &[DocComment]) -> 
             on.into_iter().any(in_view) || (current && blocks.contains(doc.rows.start()))
         })
         .collect()
+}
+
+/// Whether the last frame was all one doc comment's block, the one above
+/// buffer row `top`, still first in view: a vim scroll since starts at
+/// another row. A host's scroll since is the caller's to check.
+fn filled_by_block(editor: &EditorView, top: u32) -> bool {
+    (editor.reserved_blocks().iter())
+        .filter(|block| doc_index(block.id).is_some())
+        .filter(|block| {
+            block.bounds.top() <= block.clip.top() && block.bounds.bottom() >= block.clip.bottom()
+        })
+        .any(|block| (editor.blocks().iter()).any(|host| host.id == block.id && host.above == top))
 }
 
 /// The first rows of the doc comments `reading` renders.
@@ -1604,7 +1695,7 @@ fn apply(
     reading.keep_top = None;
     if large && same_text {
         // Only the rows rendered change: the view stays on its text.
-        reading.keep_top = (editor.read(cx).top_buffer_line()).map(|top| (top, KEEP_FRAMES));
+        reading.keep_top = Top::of(editor.read(cx), reading.framed).map(|top| (top, KEEP_FRAMES));
         // The scroll as it is, the host's: the next frame's clamp of it
         // isn't taken for the user's scroll.
         editor.update(cx, |view, cx| view.set_scroll_top(view.scroll_top(), cx));
@@ -2144,6 +2235,7 @@ struct Links {
 fn prepaint(
     editor: &Entity<EditorView>,
     links: &Links,
+    width: Pixels,
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<(AnyElement, Bounds<Pixels>)> {
@@ -2154,7 +2246,7 @@ fn prepaint(
         if !settled {
             refit(&editor, changes, cx);
         }
-        view_moved(&editor, settled, cx);
+        view_moved(&editor, settled, width, cx);
     });
     drawn
 }
@@ -2355,7 +2447,7 @@ pub(crate) fn layer(pane: &Pane, cx: &Context<Pane>) -> Option<impl IntoElement 
         root: reading.root.clone(),
     };
     let layer = canvas(
-        move |_, window, cx| prepaint(&editor, &links, window, cx),
+        move |bounds, window, cx| prepaint(&editor, &links, bounds.size.width, window, cx),
         |_, drawn, window, cx| {
             for (mut element, mask) in drawn {
                 window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
@@ -2410,7 +2502,7 @@ pub(crate) mod test_support {
     /// been rendered.
     pub(crate) fn hold(editor: &Entity<EditorView>, line: f32, cx: &mut App) {
         if let Some(reading) = reading_mut(cx, editor.entity_id()) {
-            reading.keep_top = Some((line, KEEP_FRAMES));
+            reading.keep_top = Some((Top { line, block: 0. }, KEEP_FRAMES));
         }
     }
 

@@ -668,6 +668,21 @@ fn boilerplate_folds(cx: &mut TestAppContext) {
     ] {
         assert_eq!(analysed(language, text).imports, None, "{language}");
     }
+    // A `require` for its effect is an import too, alone or among others.
+    for language in ["javascript", "typescript"] {
+        for text in [
+            "require('a');\nrequire('b');\nrequire('c');\n\nimport d from 'd';\nimport e from 'e';\nimport f from 'f';\n",
+            "const a = require('a');\nrequire('b');\nimport c from 'c';\n",
+        ] {
+            assert_eq!(
+                analysed(language, text).imports,
+                Some(0..=2),
+                "{language} {text}"
+            );
+        }
+        let calls = "start('a');\nstart('b');\nrequire('c').run();\n";
+        assert_eq!(analysed(language, calls).imports, None, "{language}");
+    }
     // A comment beside an import is part of its run.
     let beside = "import b  # Beside.\nimport c\nimport d\n";
     assert_eq!(analysed("python", beside).imports, Some(0..=2));
@@ -800,6 +815,11 @@ fn changed_on_disk(s: &mut Reader, path: &Path, text: &str) {
 /// The doc comments of `many.rs`, four rows each, in view: with a row laid
 /// out, or rendered with their block on screen.
 fn in_view(s: &mut Reader) -> Vec<String> {
+    in_view_of(s, |n| format!("Doc {n}.\nMore.\nRows."))
+}
+
+/// [`in_view`], for doc comments that read `markdown` of their number.
+fn in_view_of(s: &mut Reader, markdown: impl Fn(u32) -> String) -> Vec<String> {
     let rendered = s.rendered();
     s.editor.read_with(s.cx, |editor, _| {
         let blocks: Vec<&String> = (editor.reserved_blocks().iter())
@@ -807,7 +827,7 @@ fn in_view(s: &mut Reader) -> Vec<String> {
             .filter_map(|block| rendered.get((block.id & u64::from(u32::MAX)) as usize))
             .collect();
         (0..=LARGE_DOCS as u32)
-            .map(|n| (n, format!("Doc {n}.\nMore.\nRows.")))
+            .map(|n| (n, markdown(n)))
             .filter(|(n, doc)| {
                 (4 * n..4 * n + 3).any(|row| editor.shows_buffer_row(row) == Some(true))
                     || blocks.contains(&doc)
@@ -1027,6 +1047,120 @@ fn rebuilds_on_external_edit_and_caps_large_files(cx: &mut TestAppContext) {
     s.toggle();
     assert!(!s.reading() && !s.read_only());
     assert_eq!(s.status_text(READING_ITEM), None);
+}
+
+/// How many rows of the one reserved block on screen are above the view's
+/// top and below its bottom, if it fills the view.
+fn around_view(s: &mut Reader) -> Option<(f32, f32)> {
+    s.editor.read_with(s.cx, |editor, _| {
+        let block =
+            (editor.reserved_blocks().iter()).find(|block| block.bounds.intersects(&block.clip))?;
+        let above = block.clip.top() - block.bounds.top();
+        let below = block.bounds.bottom() - block.clip.bottom();
+        let line = block.clip.size.height / editor.viewport_rows()?.1 as f32;
+        (above >= gpui::px(0.) && below >= gpui::px(0.)).then_some((above / line, below / line))
+    })
+}
+
+#[gpui::test]
+fn a_block_filling_the_view_is_all_that_is_in_it(cx: &mut TestAppContext) {
+    let short = |n: usize| format!("/// Doc {n}.\n/// More.\n/// Rows.\nfn f{n}() {{}}\n");
+    let lines: String = (0..60).map(|n| format!("/// Line {n}.\n///\n")).collect();
+    let before: String = (0..20).map(short).collect();
+    let after: String = (20..=LARGE_DOCS).map(short).collect();
+    let text = format!("{before}{lines}fn long() {{}}\n{after}");
+    let mut s = reader(cx, &[("many.rs", &text)]);
+    // Short, so the expanded comment is several views tall.
+    s.cx.simulate_resize(gpui::size(gpui::px(800.), gpui::px(300.)));
+    s.toggle();
+    let settle = |s: &mut Reader| {
+        for _ in 0..8 {
+            draw(s.cx);
+        }
+    };
+    // Just above the long comment's first row, its block's end in view.
+    let row = before.matches('\n').count();
+    s.editor.update(s.cx, |editor, cx| {
+        editor.scroll_to_buffer_line(row as f32, cx)
+    });
+    settle(&mut s);
+    s.editor.update(s.cx, |editor, cx| {
+        editor.set_scroll_top(editor.scroll_top() - 3., cx)
+    });
+    settle(&mut s);
+    let ix = (s.rendered().iter())
+        .position(|doc| doc.starts_with("Line 0."))
+        .unwrap();
+    let selector: &'static str = format!("reading-more-{ix}").leak();
+    click(&mut s, selector, 1);
+    settle(&mut s);
+    // Into the middle of the expanded block, taller than the view.
+    s.editor.update(s.cx, |editor, cx| {
+        editor.set_scroll_top(editor.scroll_top() + 40., cx)
+    });
+    settle(&mut s);
+    let around = around_view(&mut s).expect("the block fills the view");
+    let shown = s.rendered();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].starts_with("Line 0."), "{shown:?}");
+    assert_eq!(s.blocks().len(), 1);
+    // Still expanded, and the view where it was in it, through a rebuild
+    // that drops the comments above.
+    assert!(s.blocks()[0].1 > reading_mode::MAX_ROWS);
+    s.cx.update(|_, cx| rebuild(&s.editor, cx));
+    settle(&mut s);
+    assert_eq!(s.rendered(), shown);
+    let now = around_view(&mut s).expect("still in the block");
+    assert!(
+        (now.0 - around.0).abs() < 0.01 && (now.1 - around.1).abs() < 0.01,
+        "{around:?} {now:?}"
+    );
+    // Scrolled below the block and rebuilt before a frame shows it: the
+    // block, where the last frame had it, isn't taken for the view.
+    let row = row as f32;
+    s.cx.update(|_, cx| {
+        s.editor
+            .update(cx, |editor, cx| editor.scroll_to_buffer_line(row, cx));
+        rebuild(&s.editor, cx);
+        let shown = rendered(&s.editor, cx);
+        assert!(shown.len() > 1, "{shown:?}");
+    });
+    settle(&mut s);
+    assert_eq!(around_view(&mut s), None);
+    let top = s
+        .editor
+        .update(s.cx, |editor, _| editor.top_buffer_line().unwrap());
+    assert!((top - row).abs() < 0.01, "{row} {top}");
+}
+
+#[gpui::test]
+fn every_width_change_reconciles_the_comments_in_view(cx: &mut TestAppContext) {
+    let words = "Words that wrap differently as the text gets narrower or wider. ".repeat(3);
+    let words = words.trim_end();
+    let many: String = (0..=LARGE_DOCS)
+        .map(|n| format!("/// Doc {n}. {words}\n/// More.\n/// Rows.\nfn f{n}() {{}}\n"))
+        .collect();
+    let mut s = reader(cx, &[("many.rs", &many)]);
+    s.toggle();
+    let mut counts = Vec::new();
+    // More changes than the builds allowed in a row, at the same top and
+    // height.
+    for width in [1600., 400.].into_iter().cycle().take(14) {
+        s.cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(600.)));
+        for _ in 0..8 {
+            draw(s.cx);
+        }
+        let shown = s.rendered();
+        let wanted = in_view_of(&mut s, |n| format!("Doc {n}. {words}\nMore.\nRows."));
+        assert_eq!(shown, wanted, "at {width}, after {counts:?}");
+        counts.push(shown.len());
+    }
+    // The widths do show different comments.
+    assert_ne!(
+        counts[counts.len() - 2],
+        counts[counts.len() - 1],
+        "{counts:?}"
+    );
 }
 
 #[gpui::test]
