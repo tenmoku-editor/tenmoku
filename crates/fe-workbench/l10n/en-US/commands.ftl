@@ -212,6 +212,8 @@ command-location-previous = Location List: Previous Item
 command-location-show = Location List: Show List
 command-location-toggle = Location List: Toggle List
 
+command-log-toggle_log_mode = Log: Toggle Log Mode
+
 command-lsp-code_actions = Code Actions…
 command-lsp-fix_all = Fix All
 command-lsp-format_document = Format Document

@@ -3035,6 +3035,7 @@ dependencies = [
  "fe-gpui",
  "fe-host",
  "fe-keymap",
+ "fe-logstyle",
  "fe-lsp",
  "fe-markdown",
  "fe-markdown-view",

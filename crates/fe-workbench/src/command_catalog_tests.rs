@@ -141,7 +141,8 @@ fn the_palette_list_holds_no_typed_command() {
     }
 }
 
-fn opened(
+/// A workbench on a temporary folder with `a.txt` open and focused.
+pub(crate) fn opened(
     cx: &mut TestAppContext,
 ) -> (tempfile::TempDir, Entity<Workbench>, &mut VisualTestContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -163,14 +164,14 @@ fn opened(
     (dir, workbench, cx)
 }
 
-fn draw(cx: &mut VisualTestContext) {
+pub(crate) fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
 /// The command IDs the palette lists, opened where focus is now, then
 /// closed.
-fn listed(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<String> {
+pub(crate) fn listed(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<String> {
     cx.simulate_keystrokes("cmd-shift-p");
     draw(cx);
     let picker: Entity<Picker<CommandPalette>> = workbench.read_with(cx, |workbench, cx| {

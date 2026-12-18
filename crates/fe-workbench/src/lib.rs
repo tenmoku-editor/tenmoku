@@ -115,6 +115,7 @@ mod line_ending_picker;
 mod line_marks;
 mod live_index;
 pub mod loader;
+mod log_mode;
 mod lsp;
 mod lsp_code_actions;
 mod lsp_consent;
@@ -491,6 +492,7 @@ pub fn init(cx: &mut App) {
     reassigned_underline::init(cx);
     csv_table::init(cx);
     csv_table_view::init(cx);
+    log_mode::init(cx);
     rainbow_variables::init(cx);
     debug_breakpoints::init(cx);
     bookmarks::init(cx);

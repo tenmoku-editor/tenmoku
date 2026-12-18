@@ -1472,6 +1472,15 @@ impl Workbench {
         self.in_editor(cx, |this, _, cx| this.toggle_csv_table_mode(cx));
     }
 
+    /// Log: Toggle Log Mode
+    ///
+    /// Turns the active editor's log mode off, or on, whatever its file
+    /// (`log_mode.rs`).
+    #[command(id = "log.toggle_log_mode", context = "editor")]
+    fn log_toggle_log_mode(&mut self, cx: &mut Cx<Self>) {
+        self.in_editor(cx, |this, _, cx| this.toggle_log_mode(cx));
+    }
+
     /// Notebook: Run Cell
     ///
     /// The cell holding the caret, or with args `row`, as its header's Run

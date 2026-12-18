@@ -537,6 +537,12 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `location.show` | Location List: Show List | — | — |
 | `location.toggle` | Location List: Toggle List | — | — |
 
+## `log`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `log.toggle_log_mode` | Log: Toggle Log Mode | — | — |
+
 ## `lsp`
 
 | ID | Title | macOS | Linux and Windows |

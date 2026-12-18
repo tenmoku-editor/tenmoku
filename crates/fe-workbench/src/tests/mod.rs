@@ -226,6 +226,7 @@ mod launch_defs;
 mod lens_a11y;
 mod line_marks;
 mod location_title;
+mod log_mode;
 pub(crate) mod lsp;
 mod lsp_add_ons;
 mod lsp_aliases;

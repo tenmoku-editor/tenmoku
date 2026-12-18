@@ -769,6 +769,7 @@ const MOVED: &[(&str, &str, &str)] = &[
         "CSV: Open Table View to the Side",
         "editor && csv",
     ),
+    ("log.toggle_log_mode", "Log: Toggle Log Mode", "editor"),
     (
         "github.set_token",
         "GitHub: Set Token…",

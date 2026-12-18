@@ -35,6 +35,8 @@ fe-editor.workspace = true
 fe-emmet.workspace = true
 # Files too large to read open in a read-only view.
 fe-fileview.workspace = true
+# Log mode's styling and detection (log_mode.rs).
+fe-logstyle.workspace = true
 fe-host.workspace = true
 # Remote windows (remote_window.rs): the connect, over ssh or a test's
 # link, and the RemoteHost a window on a host works through; the
