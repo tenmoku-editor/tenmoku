@@ -131,4 +131,43 @@ mod remote_link {
         );
         assert_eq!(repo.commit_web_url("c1"), None);
     }
+
+    #[test]
+    fn remote_url_by_name() {
+        let (d, repo) = repo_with(&[
+            ("origin", "git@github.com:fork/r.git"),
+            ("upstream", "https://github.com/up/r"),
+        ]);
+        assert_eq!(
+            repo.remote_url("upstream").as_deref(),
+            Some("https://github.com/up/r")
+        );
+        assert_eq!(
+            repo.remote_url("origin").as_deref(),
+            Some("git@github.com:fork/r.git")
+        );
+        assert_eq!(repo.remote_url("missing"), None);
+        // Read as the config is now, not as it was at discovery.
+        git(
+            d.path(),
+            &[
+                "remote",
+                "set-url",
+                "upstream",
+                "https://github.com/moved/r",
+            ],
+        );
+        git(
+            d.path(),
+            &["remote", "add", "late", "https://github.com/l/r"],
+        );
+        assert_eq!(
+            repo.remote_url("upstream").as_deref(),
+            Some("https://github.com/moved/r")
+        );
+        assert_eq!(
+            repo.remote_url("late").as_deref(),
+            Some("https://github.com/l/r")
+        );
+    }
 }

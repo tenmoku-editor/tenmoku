@@ -33,9 +33,11 @@
 //! Quickfix List panel by `:copen` and its commands ([`Dock::set_quickfix`],
 //! [`quickfix_panel`]), the Lean Goals panel by `lean.show_goals`
 //! ([`Dock::set_lean_goals`]), the Databases panel by `database.show`
-//! and its other commands ([`Dock::set_databases`]), and the Undo Tree
-//! panel by `undo_tree.show` and `undo_tree.toggle`
-//! ([`Dock::set_undo_tree`]). With vim on,
+//! and its other commands ([`Dock::set_databases`]), the Undo Tree panel
+//! by `undo_tree.show` and `undo_tree.toggle` ([`Dock::set_undo_tree`]),
+//! and the Pull Requests panel by `pr.show_panel`
+//! ([`Dock::set_pull_requests`], [`crate::pull_requests_panel`]). With vim
+//! on,
 //! `<C-w>h`/`l`/`j` past the panes' edge focus what the dock shows
 //! ([`Dock::focus_active`], `dock_focus.rs`).
 //!
@@ -74,6 +76,7 @@ use crate::{
     outline_panel::CaretSymbol,
     plugin_panel::PluginPanel,
     ports_panel::{self, PortsPanel},
+    pull_requests_panel::PullRequestsPanel,
     runs_panel::{self, RunsPanel},
     search_panel::{self, SearchPanel},
     undo_tree_panel::UndoTreePanel,
@@ -117,6 +120,7 @@ impl DockPanel {
     pub const LeanGoals: DockPanel = crate::lean_goals_panel::SIDEBAR.panel;
     pub const Databases: DockPanel = crate::databases_panel::SIDEBAR.panel;
     pub const UndoTree: DockPanel = crate::undo_tree_panel::SIDEBAR.panel;
+    pub const PullRequests: DockPanel = crate::pull_requests_panel::SIDEBAR.panel;
 }
 
 impl DockPanel {
@@ -198,6 +202,7 @@ const PANELS: &[&SidebarPanel] = &[
     &crate::lean_goals_panel::SIDEBAR,
     &crate::databases_panel::SIDEBAR,
     &crate::undo_tree_panel::SIDEBAR,
+    &crate::pull_requests_panel::SIDEBAR,
 ];
 
 const _: () = {
@@ -213,56 +218,64 @@ const _: () = {
     // ([`Dock::set_ai_changes`]), Call Hierarchy ([`Dock::set_hierarchy`]),
     // Quickfix List ([`Dock::set_quickfix`]), Lean Goals
     // ([`Dock::set_lean_goals`]), Databases ([`Dock::set_databases`]) and
-    // Undo Tree ([`Dock::set_undo_tree`]), the panels registered after the
-    // dock is made, are added at the rail's end, in that order: their
-    // places.
+    // Undo Tree ([`Dock::set_undo_tree`]) and Pull Requests
+    // ([`Dock::set_pull_requests`]), the panels registered after the dock
+    // is made, are added at the rail's end, in that order: their places.
     assert!(
-        PANELS[PANELS.len() - 7].order
+        PANELS[PANELS.len() - 8].order
             == crate::workbench::git_commands::git_history::SIDEBAR.order,
-        "History, registered seventh from last, is seventh from last on the rail"
+        "History, registered eighth from last, is eighth from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 6].order == crate::ai_changes_panel::SIDEBAR.order,
-        "AI Changes, registered sixth from last, is sixth from last on the rail"
+        PANELS[PANELS.len() - 7].order == crate::ai_changes_panel::SIDEBAR.order,
+        "AI Changes, registered seventh from last, is seventh from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 5].order == crate::hierarchy_panel::SIDEBAR.order,
-        "Call Hierarchy, registered fifth from last, is fifth from last on the rail"
+        PANELS[PANELS.len() - 6].order == crate::hierarchy_panel::SIDEBAR.order,
+        "Call Hierarchy, registered sixth from last, is sixth from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 4].order == quickfix_panel::SIDEBAR.order,
-        "Quickfix List, registered fourth from last, is fourth from last on the rail"
+        PANELS[PANELS.len() - 5].order == quickfix_panel::SIDEBAR.order,
+        "Quickfix List, registered fifth from last, is fifth from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 3].order == crate::lean_goals_panel::SIDEBAR.order,
-        "Lean Goals, registered third from last, is third from last on the rail"
+        PANELS[PANELS.len() - 4].order == crate::lean_goals_panel::SIDEBAR.order,
+        "Lean Goals, registered fourth from last, is fourth from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 2].order == crate::databases_panel::SIDEBAR.order,
-        "Databases, registered last but one, is last but one on the rail"
+        PANELS[PANELS.len() - 3].order == crate::databases_panel::SIDEBAR.order,
+        "Databases, registered third from last, is third from last on the rail"
     );
     assert!(
-        PANELS[PANELS.len() - 1].order == crate::undo_tree_panel::SIDEBAR.order,
-        "Undo Tree, registered last, is last on the rail"
+        PANELS[PANELS.len() - 2].order == crate::undo_tree_panel::SIDEBAR.order,
+        "Undo Tree, registered last but one, is last but one on the rail"
+    );
+    assert!(
+        PANELS[PANELS.len() - 1].order == crate::pull_requests_panel::SIDEBAR.order,
+        "Pull Requests, registered last, is last on the rail"
     );
 };
 
 /// The panels of [`PANELS`] a remote window doesn't offer (D § 10,
 /// docs/decisions/j8wvgszah0-remote-development.md): the AI's, whose tools
-/// read, write and run on this machine, not the window's host, and
-/// Databases, whose connections are this machine's files.
-const LOCAL_ONLY: [DockPanel; 4] = [
+/// read, write and run on this machine, not the window's host;
+/// Databases, whose connections are this machine's files; and Pull
+/// Requests, whose GitHub token is this machine's (the keychain, `gh`).
+const LOCAL_ONLY: [DockPanel; 5] = [
     DockPanel::Agents,
     DockPanel::Chat,
     DockPanel::AiChanges,
     DockPanel::Databases,
+    DockPanel::PullRequests,
 ];
 
 /// What a remote window says of a show op of a panel of [`LOCAL_ONLY`]:
-/// that databases, or else AI chat and agents, aren't available there yet.
+/// that databases or pull requests, or else AI chat and agents, aren't
+/// available there yet.
 pub(crate) fn remote_notice(op: DockOp) -> SharedString {
     match shown_by(op).and_then(DockPanel::of) {
         Some(DockPanel::Databases) => tr!("workbench-databases-remote"),
+        Some(DockPanel::PullRequests) => tr!("workbench-pr-remote"),
         _ => tr!("workbench-dock-remote-no-ai"),
     }
 }
@@ -737,6 +750,15 @@ dock_item!(
     UndoTreePanel::title
 );
 
+// Its header carries Refresh.
+dock_item!(
+    PullRequestsPanel,
+    crate::pull_requests_panel::SIDEBAR,
+    |_: &PullRequestsPanel, _: &App| tr!("workbench-dock-pull-requests-title"),
+    true,
+    |panel: &PullRequestsPanel, _: &App| panel.pane_actions()
+);
+
 /// A rail button was clicked: a panel's, for which the workbench runs
 /// [`Dock::rail_op`], or a bottom tool window's action, or a bottom tool
 /// window's button moved into the sidebar, by its id and command, which
@@ -790,6 +812,8 @@ pub struct Dock {
     databases: Option<Entity<DatabasesPanel>>,
     /// Made the first time it's asked for.
     undo_tree: Option<Entity<UndoTreePanel>>,
+    /// Made the first time it's asked for, in a local window.
+    pull_requests: Option<Entity<PullRequestsPanel>>,
     /// The bottom dock's, kept here for the workbench's git code.
     git_log: Option<Entity<GitLogPanel>>,
     /// Made with the dock in a local window; none in a remote one.
@@ -846,7 +870,7 @@ pub(crate) struct PendingGroups {
 }
 
 /// The tool windows made on first use.
-pub(crate) const LAZY_TOOLS: [DockPanel; 7] = [
+pub(crate) const LAZY_TOOLS: [DockPanel; 8] = [
     DockPanel::History,
     DockPanel::CallHierarchy,
     DockPanel::Quickfix,
@@ -854,6 +878,7 @@ pub(crate) const LAZY_TOOLS: [DockPanel; 7] = [
     DockPanel::LeanGoals,
     DockPanel::Databases,
     DockPanel::UndoTree,
+    DockPanel::PullRequests,
 ];
 
 /// The Explorer's Bookmarks view, and its header's actions.
@@ -1047,6 +1072,7 @@ impl Dock {
             lean_goals: None,
             databases: None,
             undo_tree: None,
+            pull_requests: None,
             git_log: Some(git_log),
             chat,
             ai_changes: None,
@@ -1403,6 +1429,10 @@ impl Dock {
                 Some(panel) => DockItem::title(panel.read(cx), cx),
                 None => tr!("workbench-dock-ai-changes-title"),
             },
+            DockPanel::PullRequests => match self.pull_requests.as_ref() {
+                Some(panel) => DockItem::title(panel.read(cx), cx),
+                None => tr!("workbench-dock-pull-requests-title"),
+            },
             _ => return None,
         })
     }
@@ -1507,6 +1537,25 @@ impl Dock {
         }
         self.state.add_panel(panel.clone(), cx);
         self.databases = Some(panel);
+    }
+
+    pub(crate) fn pull_requests(&self) -> Option<&Entity<PullRequestsPanel>> {
+        self.pull_requests.as_ref()
+    }
+
+    /// Registers `panel`, the Pull Requests panel made on first use, as
+    /// [`Dock::set_history`] does the History panel; not in a remote
+    /// window, which doesn't offer it ([`SidebarPanel::offered`]).
+    pub(crate) fn set_pull_requests(
+        &mut self,
+        panel: Entity<PullRequestsPanel>,
+        cx: &mut Context<Self>,
+    ) {
+        if !DockPanel::PullRequests.offered(self.remote) {
+            return;
+        }
+        self.state.add_panel(panel.clone(), cx);
+        self.pull_requests = Some(panel);
         self.sync_foot(cx);
         cx.notify();
     }
@@ -1908,6 +1957,9 @@ impl Dock {
             DockPanel::UndoTree => {
                 return self.undo_tree.as_ref().map(|panel| panel.focus_handle(cx));
             }
+            DockPanel::PullRequests => {
+                return (self.pull_requests.as_ref()).map(|panel| panel.focus_handle(cx));
+            }
             _ => return None,
         };
         let stack = container.read(cx).stack().read(cx);
@@ -2082,6 +2134,8 @@ pub(crate) enum DockOp {
     ShowAgents,
     /// `ai.show_changes`, and a changeset set: shows the AI Changes panel.
     ShowAiChanges,
+    /// `pr.show_panel`, once it has made the panel; its rail button.
+    ShowPullRequests,
     /// `git.refresh`: reads the git status again, shown or not.
     RefreshChanges,
     Toggle,

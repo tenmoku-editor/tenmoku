@@ -271,10 +271,6 @@ impl Global for Tokens {}
 
 /// Window `window`'s token: the one resolved for it, or being resolved,
 /// else one resolved now on the background executor.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the Pull Requests panel and fe-forge ask for it")
-)]
 pub(crate) fn token(window: WindowId, cx: &mut App) -> Resolving {
     if let Some(entry) = cx.default_global::<Tokens>().by_window.get(&window) {
         return entry.resolving.clone();
@@ -285,7 +281,6 @@ pub(crate) fn token(window: WindowId, cx: &mut App) -> Resolving {
 /// Window `window`'s token of generation `refused` was refused (a 401):
 /// it's resolved again, as [`token`] then gives. Only once: a refusal of a
 /// generation already replaced (by this, or by Set or Clear) does nothing.
-#[cfg_attr(not(test), allow(dead_code, reason = "fe-forge calls it on a 401"))]
 pub(crate) fn invalidate(window: WindowId, refused: u64, cx: &mut App) {
     let tokens = cx.default_global::<Tokens>();
     if (tokens.by_window.get(&window)).is_some_and(|entry| entry.generation == refused) {
@@ -320,10 +315,21 @@ fn start(window: WindowId, cx: &mut App) -> Resolving {
 }
 
 /// The keychain changed: every window resolves its token again when next
-/// asked.
+/// asked, and [`TokenChanged`]'s observers are told.
 pub(crate) fn forget_all(cx: &mut App) {
     cx.default_global::<Tokens>().by_window.clear();
+    let changes = cx
+        .try_global::<TokenChanged>()
+        .map_or(0, |changed| changed.0);
+    cx.set_global(TokenChanged(changes + 1));
 }
+
+/// How many times the keychain's token has been set or cleared
+/// ([`forget_all`]): what `cx.observe_global` watches to read again with
+/// the token as it is now, as the Pull Requests panel does.
+pub(crate) struct TokenChanged(u64);
+
+impl Global for TokenChanged {}
 
 /// The commands' declarations: see [`init`].
 #[allow(dead_code)]

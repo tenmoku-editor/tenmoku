@@ -474,6 +474,12 @@ pub(crate) fn run_shell_command(install: bool, cx: &mut App) {
 }
 
 impl Workbench {
+    /// The root's git state's id: a new root replaces it, so work for a
+    /// root tells by it whether that's still the root.
+    pub(crate) fn git_id(&self) -> EntityId {
+        self.git.entity_id()
+    }
+
     /// Sets what the Install and Uninstall 'tenmoku' Command in PATH
     /// commands run: `handler(install, cx)`.
     pub fn set_shell_command_handler(cx: &mut App, handler: fn(bool, &mut App)) {
@@ -1376,6 +1382,7 @@ impl Render for Workbench {
         self.follow_lean_goals(cx);
         self.follow_undo_tree(cx);
         self.follow_sql(cx);
+        self.follow_pull_requests(cx);
         self.land_problem(window, cx);
         // Once the frame says what's in view.
         if self.spelling.is_active() {

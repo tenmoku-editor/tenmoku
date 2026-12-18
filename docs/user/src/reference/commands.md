@@ -682,6 +682,13 @@ Every command by ID, the name a keymap, a menu or a plugin runs it by, with its 
 | `picker.select_next` | Select Next | <kbd>↓</kbd>, <kbd>⌃N</kbd> | <kbd>Down</kbd> |
 | `picker.select_prev` | Select Previous | <kbd>↑</kbd>, <kbd>⌃P</kbd> | <kbd>Up</kbd> |
 
+## `pr`
+
+| ID | Title | macOS | Linux and Windows |
+|---|---|---|---|
+| `pr.refresh` | Pull Requests: Refresh | — | — |
+| `pr.show_panel` | Pull Requests: Show | — | — |
+
 ## `problems`
 
 | ID | Title | macOS | Linux and Windows |

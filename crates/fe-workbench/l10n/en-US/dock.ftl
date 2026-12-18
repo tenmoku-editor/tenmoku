@@ -35,6 +35,7 @@ workbench-dock-references-title = References
 workbench-dock-search-title = Search
 workbench-dock-chat-title = Chat
 workbench-dock-ai-changes-title = AI Changes
+workbench-dock-pull-requests-title = Pull Requests
 workbench-dock-agents-title = Agents
 # The toast a command or key for the Agents, Chat or AI Changes panel shows in
 # a remote window, which doesn't offer them yet (remote development, D § 10).

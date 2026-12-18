@@ -270,6 +270,8 @@ icons! {
         ShieldCheck => "shield-check",
         // Restricted Mode: an untrusted folder's title bar and status pill.
         ShieldAlert => "shield-alert",
+        // The Pull Requests panel's rail button.
+        GitPullRequest => "git-pull-request",
         Globe => "globe",
         Calculator => "calculator",
     }

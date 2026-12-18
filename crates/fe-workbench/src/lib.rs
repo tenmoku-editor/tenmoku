@@ -160,6 +160,7 @@ mod pre_commit_checks;
 mod preserve_case;
 mod process_picker;
 mod project_panel;
+mod pull_requests_panel;
 mod query_results_view;
 mod quick_open;
 mod quickfix;
@@ -488,6 +489,7 @@ pub fn init(cx: &mut App) {
     test_lens::init(cx);
     lane_diff::init(cx);
     github_auth::init(cx);
+    pull_requests_panel::init(cx);
     lane_marks::init(cx);
     reassigned_underline::init(cx);
     csv_table::init(cx);

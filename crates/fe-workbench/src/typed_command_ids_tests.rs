@@ -900,6 +900,16 @@ const MOVED: &[(&str, &str, &str)] = &[
         "Clipboard: Remove Entry",
         "picker && clipboard_history",
     ),
+    (
+        "pr.show_panel",
+        "Pull Requests: Show",
+        "workbench && !remote",
+    ),
+    (
+        "pr.refresh",
+        "Pull Requests: Refresh",
+        "workbench && !remote",
+    ),
 ];
 
 #[gpui::test]

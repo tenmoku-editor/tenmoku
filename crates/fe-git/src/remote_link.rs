@@ -102,10 +102,7 @@ impl Repo {
     /// remote when there is no `origin`. `None` with several remotes and no
     /// `origin`, with no remote, or when no provider knows the host.
     pub fn commit_web_url(&self, id: &str) -> Option<String> {
-        // Reopen: the held repository keeps the config it was discovered with,
-        // and remotes change under it.
-        self.workdir.check().ok()?;
-        let repo = gix::open(self.repo.git_dir()).ok()?;
+        let repo = self.reopened()?;
         let names: Vec<String> = repo
             .remote_names()
             .iter()
@@ -118,8 +115,26 @@ impl Repo {
         } else {
             return None;
         };
-        let remote = repo.find_remote(name).ok()?;
-        let url = remote.url(Direction::Fetch)?.to_bstring();
-        commit_url(&url.to_string(), id)
+        commit_url(&fetch_url(&repo, name)?, id)
     }
+
+    /// Remote `name`'s fetch URL, from the config as it is now: a remote
+    /// added, renamed or given a new URL since discovery is seen. `None`
+    /// when there's no such remote or it has no URL.
+    pub fn remote_url(&self, name: &str) -> Option<String> {
+        fetch_url(&self.reopened()?, name)
+    }
+
+    /// The repository opened again: the held one keeps the config it was
+    /// discovered with, and remotes change under it.
+    fn reopened(&self) -> Option<gix::Repository> {
+        self.workdir.check().ok()?;
+        gix::open(self.repo.git_dir()).ok()
+    }
+}
+
+/// Remote `name`'s fetch URL in `repo`.
+fn fetch_url(repo: &gix::Repository, name: &str) -> Option<String> {
+    let remote = repo.find_remote(name).ok()?;
+    Some(remote.url(Direction::Fetch)?.to_bstring().to_string())
 }

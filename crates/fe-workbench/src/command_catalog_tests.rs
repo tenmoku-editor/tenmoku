@@ -385,6 +385,8 @@ const LISTED_ANYWHERE: &[&str] = &[
     "pane.shrink_width",
     "pane.split_down",
     "pane.split_right",
+    "pr.refresh",
+    "pr.show_panel",
     "problems.show",
     "project_panel.reveal_active",
     "quick_open.toggle",
