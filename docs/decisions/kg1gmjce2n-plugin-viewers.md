@@ -10,9 +10,9 @@ and their steer after the research: "the PDF viewer is big enough and niche
 enough that it makes more sense to package as a plugin rather than as part of
 the core and make it more bloated."
 
-**Status: proposed.** Approver: **the user (Daryl Robbins)**. Nothing here is
-built, and **no implementation card is filed by this card**. The cards in §10
-are drafted for the user to approve, and are filed only after that.
+**Status: approved.** Approver: **the user (Daryl Robbins)**. Approved by the
+user on 2026-12-18. Card A has landed (T1955), and **the cards are now filed in
+§10's order**, V0 and V1 first.
 
 It extends the approved stage-3 record
 [dqsjfernkt-plugins-stage-3.md](dqsjfernkt-plugins-stage-3.md) (T1652): its
@@ -799,9 +799,9 @@ go in a **sibling `plugins.json` and `plugins.json.sig`**, published beside
 - verified, cached and refused when unsigned, tampered or rolled back, by
   T1484's client code, applied to a second file.
 
-Old apps never fetch it. This is a recommendation to T1709, which hasn't
-started. If T1709 settles another shape first, V8 adds the `viewers` field to
-whatever entry T1709 defines (Q1).
+Old apps never fetch it. The user decided this
+shape (Q1), so T1709 builds on it, and V8 adds the `viewers` field to its
+entries.
 
 **The claim fields in the entry** mirror §2's manifest: `id`, `title`,
 `extensions`, `magic`, `within`/`offset` and `priority`. The publisher (V10)
@@ -930,8 +930,8 @@ of what it finds:
   failure.
 
 V0 is Linux-OK, needs no other card, and is the **one** card to run before the
-plugin card. If hayro fails a threshold, V0's record says which, and a PDFium
-spike is drafted for the user. V9 waits for whichever passes.
+plugin card. If hayro fails a threshold, V0's record says which, and the lead
+brings the numbers to the user (Q4). V9 waits until that is settled.
 
 **Decision:** hayro is recommended, subject to V0's thresholds, with PDFium as
 the fallback candidate. MuPDF is ruled out on licence and pdf.js on being
@@ -1018,8 +1018,8 @@ says so of itself (§7). The session is where that is contained:
   environment, no arguments and no clocks beyond the monotonic one**. Its only
   input is the `document` handle: ranged reads of the one opened file, plus its
   bare name. It can't list a directory, open a sibling, or learn the path.
-- **No output channel but its answers.** A viewer plugin without `net` can't
-  send a byte anywhere. Its answers are pixels, text and boxes, all checked
+- **No output channel but its answers.** A viewer session can't send a byte
+  anywhere, and a viewer plugin is refused `net`. Its answers are pixels, text and boxes, all checked
   (§3). Link URIs are checked against `lsp_links.rs`'s scheme rule and opened
   only when the user clicks.
 - **Bounded.** A hostile file can, at worst:
@@ -1046,11 +1046,11 @@ says so of itself (§7). The session is where that is contained:
 | `clipboard` | **New (V1)** | Text it returned may be put on the clipboard when **the user** copies a selection in its view. The plugin itself can never write the clipboard. | "Copy text you select in its views" |
 | `commands` | existing | Optional: its own commands in the viewer's context menu | as today |
 
-The first-party PDF plugin asks for `viewers` and `clipboard` only. A viewer
-plugin that also asks for `net:*` or `process.spawn:*` gets the existing
-extreme warnings. The grant prompt adds "and it can read the files it opens",
-because the combination of reading files and network access is how a viewer
-could leak a document. `kiln_plugin::warnings` gains that combination (V1).
+The first-party PDF plugin asks for `viewers` and `clipboard` only. A plugin
+that claims file types (`viewers`) and also asks for `net:*` is **refused** at
+manifest validation, because reading files and reaching the network together is
+how a viewer could leak a document (V1). One that asks for `process.spawn:*`
+gets the existing extreme warnings.
 
 **Limits, all in one place:** these are §3's session table, plus the 256 MiB
 tile cache, the 32 MiB text cache per document, and the validation of §2
@@ -1058,11 +1058,9 @@ tile cache, the 32 MiB text cache per document, and the validation of §2
 (`[extensions.plugin_limits."<id>"]`) apply to the session's memory, as
 `background_memory`.
 
-**Open question Q2:** should a viewer plugin be allowed `net` at all? It could
-be useful for a viewer that fetches remote fonts. This record allows it behind
-the combined warning, and the first-party plugin doesn't ask for it. The
-alternative is to refuse `net` to any plugin with `viewers`, which is simpler
-to explain and loses little.
+**Q2, `net` for viewers:** `net` is **refused** to any plugin that claims file
+types (`viewers`), not allowed behind a warning. A viewer that wanted remote
+fonts would have to ship them. The rule is simpler to explain and loses little.
 
 ## 10. Proposed card breakdown
 
@@ -1095,15 +1093,15 @@ a gate step needs the Mac (a Metal screenshot golden).
 
 | # | Id | Size | What | Scope (globs) | Depends on | Host | Must wait for T1705? |
 |---|---|---|---|---|---|---|---|
-| 1 | **A** | s | **The native PDF notice, the fallback** (§8): `Opened::Pdf` through `claim_matches` and the built-in PDF claim (`.pdf` in any case, **or** `%PDF-` within 1024 bytes, so `paper.bin` and an extensionless PDF count; `pdf` on core's document-extension list, so an all-ASCII `.pdf` with a damaged header reaches the notice, tested), `PdfNotice` with Open in Default App and Open as Hex and an empty slot, kind `fastedit.pdf_notice` restored, and `workbench.open_in_default_app` in the editor, image, hex and notice contexts. | `crates/fe-workbench/src/loader.rs`, `crates/fe-workbench/src/pane.rs`, `crates/fe-workbench/src/workbench.rs`, `crates/fe-workbench/src/workbench_commands.rs`, `crates/fe-workbench/src/command_catalog_tests.rs`, `crates/fe-workbench/src/tests/mod.rs`, `crates/fe-workbench/src/tests/pdf_notice.rs`, `crates/fe-workbench/l10n/en-US/commands.ftl`, `crates/fe-gpui/src/pdf_notice.rs`, `crates/fe-gpui/src/pdf_notice/**`, `crates/fe-gpui/src/lib.rs`, `crates/fe-gpui/l10n/en-US/pdf.ftl`, `crates/fastedit/src/main.rs` | — | Linux-OK | No |
+| 1 | **A** | s | **Landed (T1955).** **The native PDF notice, the fallback** (§8): `Opened::Pdf` through `claim_matches` and the built-in PDF claim (`.pdf` in any case, **or** `%PDF-` within 1024 bytes, so `paper.bin` and an extensionless PDF count; `pdf` on core's document-extension list, so an all-ASCII `.pdf` with a damaged header reaches the notice, tested), `PdfNotice` with Open in Default App and Open as Hex and an empty slot, kind `fastedit.pdf_notice` restored, and `workbench.open_in_default_app` in the editor, image, hex and notice contexts. | `crates/fe-workbench/src/loader.rs`, `crates/fe-workbench/src/pane.rs`, `crates/fe-workbench/src/workbench.rs`, `crates/fe-workbench/src/workbench_commands.rs`, `crates/fe-workbench/src/command_catalog_tests.rs`, `crates/fe-workbench/src/tests/mod.rs`, `crates/fe-workbench/src/tests/pdf_notice.rs`, `crates/fe-workbench/l10n/en-US/commands.ftl`, `crates/fe-gpui/src/pdf_notice.rs`, `crates/fe-gpui/src/pdf_notice/**`, `crates/fe-gpui/src/lib.rs`, `crates/fe-gpui/l10n/en-US/pdf.ftl`, `crates/fastedit/src/main.rs` | — | Linux-OK | No |
 | 2 | **V0** | s | **The spike**: hayro as a WASI viewer component, measured as §7 lists, in a decision record. The harness is not committed. | `docs/decisions/*-pdf-renderer-spike.md` | — | Linux-OK | No |
-| 3 | V1 | s | Capabilities `viewers` and `clipboard` in kiln-command's `Capability` (parse, display, serde, `Grants::allows`, escalation), their prompt wording, and the read-plus-net warning. | `kiln/crates/kiln-command/src/capability.rs`, `kiln/crates/kiln-command/tests/capability_viewers.rs`, `kiln/crates/kiln-plugin/src/warnings.rs`, `kiln/crates/kiln-plugin/src/grants.rs`, `crates/fe-workbench/src/plugin_prompt.rs`, `crates/fe-workbench/src/plugin_prompt_tests.rs`, `crates/fe-workbench/l10n/en-US/extensions.ftl` | — | Linux-OK | No |
+| 3 | V1 | s | Capabilities `viewers` and `clipboard` in kiln-command's `Capability` (parse, display, serde, `Grants::allows`, escalation), their prompt wording, and refusing the `net` + `viewers` combination at manifest validation. | `kiln/crates/kiln-command/src/capability.rs`, `kiln/crates/kiln-command/tests/capability_viewers.rs`, `kiln/crates/kiln-plugin/src/warnings.rs`, `kiln/crates/kiln-plugin/src/grants.rs`, `crates/fe-workbench/src/plugin_prompt.rs`, `crates/fe-workbench/src/plugin_prompt_tests.rs`, `crates/fe-workbench/l10n/en-US/extensions.ftl` | — | Linux-OK | No |
 | 4 | V2 | m | The viewer model: `viewer-document`, `viewer-session` and `viewer-handler` WIT (§3, §4), `[[contributes.plugin.viewers]]` parsed and validated (§2, image extensions refused), and a headless checker for results (tile sizes, boxes, links, caps). | `crates/fe-plugin/wit/viewers.wit`, `crates/fe-plugin/wit/world.wit`, `crates/fe-plugin/src/viewers.rs`, `crates/fe-plugin/src/lib.rs`, `crates/fe-plugin/tests/viewers.rs`, `kiln/crates/kiln-plugin/src/manifest.rs`, `kiln/crates/kiln-plugin/tests/manifest.rs` | V1 | Linux-OK | No (shares `world.wit`, `lib.rs` and `manifest.rs` with T1705: scope order only) |
 | 5 | V3 | m | Viewer sessions in kiln-plugin (§3): a long-lived worker store per document with no preopens, the `document` resource over ranged reads, the absolute per-call deadline (10 s, 30 s for `open`) set once at dispatch with no resetting call hook, the 1 s cancellation grace and forced interrupt, one call in flight with a host queue, `cancelled()` and the source and session generations on every request, 4 per plugin and 8 in all, and the session pool (min(1 GiB, ⅛ of RAM), apart from the jobs total) with admission by evicting idle sessions in arrival order. Hostile-guest tests: a guest looping on `cancelled()` is interrupted at the deadline, one ignoring a cancel is interrupted after the grace, a third session on a full pool is admitted once the others' calls end, and a waiter is admitted within the 11 s bound while the resident sessions keep their queues continuously full (victims marked at the request boundary, their queued calls dropped, a just-admitted session not a victim before its first call ends). | `kiln/crates/kiln-plugin/src/session.rs`, `kiln/crates/kiln-plugin/src/lib.rs`, `kiln/crates/kiln-plugin/src/runner.rs`, `kiln/crates/kiln-plugin/src/limits.rs`, `kiln/crates/kiln-plugin/tests/session.rs`, `kiln/crates/kiln-plugin/tests/guests/viewer/**` | V2, T1700 | Linux-OK | No |
 | 6 | V4 | m | Resolution and the tab (§2): the resolver order with installed claims matched by Card A's `claim_matches` (tests: an extensionless PDF, `paper.bin`, `PAPER.PDF` and an all-ASCII `.pdf` with a damaged header open in an installed viewer; a text file is taken by magic only; image extensions never), Open With's matching and Other Viewers… lists, `files.viewers` in settings, `workbench.open_with`, kind `fastedit.plugin_viewer` restored (falling back to the notice), sessions wired through fe-workbench's worker-store path, and uninstall, disable and crash swapping to the notice (§6, §8). | `crates/fe-workbench/src/loader.rs`, `crates/fe-workbench/src/viewer_resolve.rs`, `crates/fe-workbench/src/viewer_resolve_tests.rs`, `crates/fe-workbench/src/plugin_viewer.rs`, `crates/fe-workbench/src/plugin_viewer_tests.rs`, `crates/fe-workbench/src/pane.rs`, `crates/fe-workbench/src/workbench_commands.rs`, `crates/fe-workbench/src/command_catalog_tests.rs`, `crates/fe-workbench/src/plugin_manage.rs`, `crates/fe-config/src/settings.rs`, `crates/fe-config/settings.schema.json`, `crates/fe-config/settings-template.toml`, `crates/fe-config/tests/viewers_setting.rs` | A, V3, T1704 | Linux-OK | No |
 | 7 | V5 | l | The page surface in fe-gpui (§3): page layout, 512-pixel tiles, request order with low-resolution pages and prefetch, the 256 MiB cache and eviction keyed by source (file, document generation, renderer = viewer, version, component SHA-256), the source transaction (last-good display kept while a pending source opens, superseded results rejected, the old source retired only after the new `open` succeeds; tests: a failed reload of a half-written file keeps the last-good tiles, selection and Find, and a second change while one is pending wins), results accepted only for the current or pending source and session generation, settle-then-rerender zoom and pinch, HiDPI and display moves, result checks, AccessKit pages, `viewers.invert_in_dark`, a screenshot golden, and the release binary's size before and after. | `crates/fe-gpui/src/plugin_viewer.rs`, `crates/fe-gpui/src/plugin_viewer/**`, `crates/fe-gpui/src/lib.rs`, `crates/fe-gpui/l10n/en-US/viewer.ftl`, `crates/fe-gpui/tests/plugin_viewer.rs`, `crates/fe-workbench/tests/screenshots/plugin_viewer*` | V4 | **Mac-only** (Metal screenshot golden; the rest is tested on Linux) | No |
 | 8 | V6 | m | Input, selection, copy, links and Find (§4): host keys and Go to Page, selection over `layout` boxes, Copy under `clipboard`, external links by `lsp_links.rs`'s rule, internal jumps on the jump list, and Find over lazily fetched page text with its 32 MiB cache. | `crates/fe-gpui/src/plugin_viewer/**`, `crates/fe-gpui/tests/plugin_viewer_select.rs`, `crates/fe-workbench/src/plugin_viewer.rs`, `crates/fe-workbench/src/plugin_viewer_tests.rs`, `crates/fe-keymap/keymaps/fastedit.toml` | V5, V1 | Linux-OK | No |
-| 9 | V8 | s | Viewer claims in the plugin index (§6): the sibling signed `plugins.json` (or T1709's entry if it settled otherwise, Q1), the claim fields, the publisher generating them from the manifest, and install checking them against the downloaded manifest. | `crates/fe-registry/src/plugins.rs`, `crates/fe-registry/src/lib.rs`, `crates/fe-registry/tests/plugin_viewers.rs`, `crates/fastedit/src/grammar_registry.rs`, `crates/fe-workbench/src/extension_install.rs` | T1709 | Linux-OK | No |
+| 9 | V8 | s | Viewer claims in the plugin index (§6): the sibling signed `plugins.json` (Q1), the claim fields, the publisher generating them from the manifest, and install checking them against the downloaded manifest. | `crates/fe-registry/src/plugins.rs`, `crates/fe-registry/src/lib.rs`, `crates/fe-registry/tests/plugin_viewers.rs`, `crates/fastedit/src/grammar_registry.rs`, `crates/fe-workbench/src/extension_install.rs` | T1709 | Linux-OK | No |
 | 10 | V7 | m | Install on open (§5): `offer_prompt.rs` factored out of `grammar_prompt.rs` with its tests unchanged, `viewer_prompt.rs` with the notice's offer row for the built-in PDF claim and a toast offer over the hex or editor tab for any other signed-index claim that `claim_matches` (which keeps opening as today), the grant prompt before any download, `viewer_prompt.json`, progress and Cancel, failures with Retry, Don't ask keyed by extension or, for a magic-only claim, by claim identity (`never_claims`, with a restart test), the revalidated in-place swap (same path and kind, still matching, not chosen by hand, not dirty), and tests: editing a magic-matched text file while the plugin downloads leaves the dirty editor and its edits intact with an Open in *Plugin* that refuses until saved, and the no-network-before-both-answers test. | `crates/fe-workbench/src/offer_prompt.rs`, `crates/fe-workbench/src/grammar_prompt.rs`, `crates/fe-workbench/src/viewer_prompt.rs`, `crates/fe-workbench/src/viewer_prompt_tests.rs`, `crates/fe-workbench/src/lib.rs`, `crates/fe-gpui/src/pdf_notice/**`, `crates/fastedit/src/main.rs`, `crates/fastedit/src/plugin_install.rs` | A, V4, V8 | Linux-OK | No |
 | 11 | V9 | l | **`tenmoku.pdf`** (§7): hayro (or V0's pick) behind `viewer-session`, `layout` from the renderer's glyphs, outline, passwords, its prebuilt component and `build.zsh`, `deny.toml` bans on the renderers, and an end-to-end test over fixtures (text page, image page, encrypted, links, hostile files) checking pixel hashes, text, copy and fallbacks. | `extensions/plugins/pdf/**`, `crates/fe-workbench/tests/first_party_pdf.rs`, `crates/fe-workbench/tests/fixtures/pdf/**`, `deny.toml` | V0, V2, V3, V6 | Linux-OK | No |
 | 12 | V10 | s | Publish `tenmoku.pdf` to the registry: the release step that builds the archive, its entry and claims in `plugins.json`, and the docs page. Filed only once stage 3's Q4 (registry review) is answered and the counsel review of the accepted record §6 is done. | `.github/workflows/plugins.yml`, `scripts/build-plugin-index.sh`, `scripts/publish-plugin-index.sh`, `docs/release/plugin-registry.md` | V8, V9 | Linux-OK | No |
@@ -1129,22 +1127,17 @@ thumbnails, it would depend on T1702 then.
 
 **Decision:** thirteen cards: six s, five m and two l (V5 and V9). Card A,
 the native PDF notice, is the first card and the permanent fallback. Only V5
-is Mac-only. None needs T1705 first except the optional V11. Nothing is filed
-until the user approves.
+is Mac-only. None needs T1705 first except the optional V11. Cards are filed
+in the order above, V0 and V1 first.
 
-## Open questions for the user
+## Decisions
 
-1. **Q1, the index shape** (§6): plugin entries in a sibling signed
-   `plugins.json`, so apps already shipped keep reading `index.json`, as
-   recommended to T1709? Or a schema-2 `index.json` with a transition release
-   that reads both?
-2. **Q2, `net` for viewers** (§9): allowed behind the combined warning, as
-   proposed, or refused for any plugin claiming file types?
-3. **Q3, beyond viewing** (§1, §4): is view-only the permanent scope, or
-   should form filling and annotations be a later design (pointer events to
-   the plugin, writes back to the file under `fs.write`)?
-4. **Q4, after V0** (§7): if hayro misses a threshold, do we spike PDFium for
-   WASI (a C++ port), or relax the threshold it missed?
+The user approved this design on 2026-12-18, with these answers:
 
-**Decision:** this record is **proposed**. The user rules on it and on Q1–Q4.
-Card A and V0 can be filed first on approval. The rest follow the order of §10.
+- **Q1, the index shape** (§6): plugin entries go in a sibling signed `plugins.json`; apps already shipped keep reading `index.json`.
+- **Q2, `net` for viewers** (§9): `net` is **refused** to any plugin that claims file types (`viewers`), not allowed behind a warning.
+- **Q3, beyond viewing** (§1, §4): view-only is the scope; form filling and annotations would be a separate later design.
+- **Q4, after V0** (§7): decided after V0 reports: if hayro misses a threshold, the lead brings the numbers to the user with the PDFium-for-WASI option and the option of relaxing the threshold.
+
+**Decision:** this record is **approved**. Cards are filed in §10's order, V0
+and V1 first.
