@@ -48,3 +48,18 @@ workbench-pr-open = Open on GitHub
 workbench-pr-copy-link = Copy Link
 # Shown when Pull Requests: Show is run in a remote window, which doesn't offer the panel.
 workbench-pr-remote = Pull requests aren't available in remote windows yet
+
+# A pull request's files changed, opened from the panel (`pull_request.rs`):
+# its tab.
+
+# The tab's title before its files are counted: the number, then the
+# title. Once counted, the count follows it as a commit's does.
+workbench-pr-diff-title = #{ $number } { $title }
+# Shown in the tab while the pull request is read and its commits fetched.
+workbench-pr-fetching = Fetching #{ $number }…
+# The line under the tab's toolbar when the pull request's head moved on
+# since GitHub was asked, with Refresh (workbench-pr-refresh) after it.
+workbench-pr-changed = This pull request changed
+# Shown in the tab when the remote the pull request was listed from points
+# elsewhere by the time it's fetched.
+workbench-pr-remote-changed = The remote { $remote } no longer points where it did when the pull requests were read; refresh them and open it again

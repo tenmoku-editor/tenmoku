@@ -195,6 +195,7 @@ mod emmet_expand;
 mod emmet_tab;
 mod emmet_wrap;
 mod extension_replace_grants;
+mod fake_github;
 mod file_associations_redetect;
 mod file_icon_set_surfaces;
 pub(crate) mod find_bar;
@@ -298,6 +299,7 @@ mod project_os_commands;
 mod project_panel;
 #[cfg(target_os = "macos")]
 mod project_undo;
+mod pull_request_diff;
 mod pull_requests_panel;
 mod query_results_export;
 mod query_results_view;

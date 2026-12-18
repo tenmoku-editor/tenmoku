@@ -1,103 +1,31 @@
 //! The Pull Requests panel (`pull_requests_panel.rs`) on a temporary
 //! repository whose origin is `https://github.com/octo/hello.git`, GitHub
 //! played by a fake transport answering with fe-forge's recorded replies
-//! (`crates/fe-forge/tests/fixtures/github/`), the token from a
-//! `TokenSource` of the test's own: nothing reaches the network or the
-//! developer's keychain.
+//! ([`fake_github`]), the token from a `TokenSource` of the test's own:
+//! nothing reaches the network or the developer's keychain.
+//!
+//! [`fake_github`]: super::fake_github
 
-use std::{
-    collections::VecDeque,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
-use fe_config::recent::ProjectLocation;
-use fe_forge::{PullFilter, Reply, Transport};
+use fe_forge::{PullFilter, RepoId};
 use fe_gpui::{EditorSettings, EditorTheme};
 use fe_ui::RowState;
-use futures::{FutureExt as _, future::BoxFuture};
+use futures::FutureExt as _;
 use gpui::{Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext, point, px};
-use kiln::core::secrets::MemoryStore;
-use serde_json::Value;
 
-use super::{draw, git, open_root, open_trusted_root, rail, run_command};
+use super::{
+    draw,
+    fake_github::{FakeGitHub, TOKEN, fixture, serve, source},
+    git, open_root, open_trusted_root, rail, run_command, ssh,
+};
 use crate::{
     DockPanel, Launch, Workbench,
     dock::DockOp,
-    github_auth::{SET_TOKEN, TokenSource, token},
-    pull_requests_panel::{
-        ForgeTransport, MenuItem, PullRequestsPanel, ROW_HEIGHT, SIDEBAR, Shown,
-    },
+    github_auth::{SET_TOKEN, token},
+    pull_requests_panel::{MenuItem, PullRequestsPanel, ROW_HEIGHT, SIDEBAR, Shown},
     workbench::git_commands::{commit_rows, git_untrusted},
 };
-
-/// The token the tests' source gives.
-const TOKEN: &str = "ghp_test0123456789";
-
-/// One of fe-forge's recorded replies.
-fn fixture(name: &str) -> Vec<u8> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fe-forge/tests/fixtures/github");
-    std::fs::read(dir.join(name)).unwrap()
-}
-
-/// GitHub, as far as the panel can tell: queued replies, given in order,
-/// and each request's body and `authorization` header, recorded.
-#[derive(Default)]
-struct FakeGitHub {
-    replies: Mutex<VecDeque<Reply>>,
-    sent: Mutex<Vec<(Value, Option<String>)>>,
-}
-
-impl FakeGitHub {
-    /// Queues a 200 with fixture `name`.
-    fn ok(&self, name: &str) -> &Self {
-        self.reply(200, &[], fixture(name))
-    }
-
-    fn reply(&self, status: u16, headers: &[(&str, &str)], body: Vec<u8>) -> &Self {
-        let headers = (headers.iter())
-            .map(|(name, value)| (name.to_string(), value.to_string()))
-            .collect();
-        let reply = Reply {
-            status,
-            headers,
-            body,
-        };
-        self.replies.lock().unwrap().push_back(reply);
-        self
-    }
-
-    /// The search each request sent, in order.
-    fn searches(&self) -> Vec<String> {
-        (self.sent.lock().unwrap().iter())
-            .map(|(body, _)| body["variables"]["query"].as_str().unwrap().to_owned())
-            .collect()
-    }
-
-    /// The `authorization` header each request sent.
-    fn authorizations(&self) -> Vec<Option<String>> {
-        (self.sent.lock().unwrap().iter())
-            .map(|(_, authorization)| authorization.clone())
-            .collect()
-    }
-}
-
-impl Transport for FakeGitHub {
-    fn post(
-        &self,
-        _: &str,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-    ) -> BoxFuture<'static, Result<Reply, String>> {
-        let authorization = (headers.iter())
-            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-            .map(|(_, value)| value.clone());
-        let body = serde_json::from_slice(&body).unwrap();
-        self.sent.lock().unwrap().push((body, authorization));
-        let reply = self.replies.lock().unwrap().pop_front();
-        Box::pin(async move { reply.ok_or_else(|| "no reply queued".to_owned()) })
-    }
-}
 
 /// A repository of one commit whose `origin` is `url`.
 fn repo(url: &str) -> tempfile::TempDir {
@@ -109,30 +37,6 @@ fn repo(url: &str) -> tempfile::TempDir {
     git(root, &["commit", "-q", "-m", "init"]);
     git(root, &["remote", "add", "origin", url]);
     dir
-}
-
-/// The tests' token source: `GH_TOKEN` set to [`TOKEN`] if `signed_in`,
-/// else nothing anywhere.
-fn source(signed_in: bool) -> TokenSource {
-    let env = match signed_in {
-        true => vec![("GH_TOKEN".to_owned(), TOKEN.to_owned())],
-        false => Vec::new(),
-    };
-    TokenSource {
-        env,
-        store: Arc::new(MemoryStore::new()),
-        gh: None,
-    }
-}
-
-/// Has the window read the token from `source` and GitHub be `github`.
-fn serve(source: TokenSource, github: &Arc<FakeGitHub>, cx: &mut VisualTestContext) {
-    let transport = ForgeTransport(github.clone());
-    cx.update(|window, cx| {
-        cx.set_global(source);
-        cx.set_global(transport);
-        window.activate_window();
-    });
 }
 
 /// A trusted workbench on a repository whose origin is GitHub's
@@ -250,18 +154,6 @@ fn show_panel_shows_it_and_it_joins_the_rail(cx: &mut TestAppContext) {
         texts(&workbench, cx),
         ("No open pull requests".to_owned(), None)
     );
-}
-
-/// `root` on the ssh host `neon`.
-fn ssh(root: &Path) -> ProjectLocation {
-    // The path part is POSIX: on Windows `/C:/Users/...`, not `C:\Users\...`.
-    let root = root.to_string_lossy().replace('\\', "/");
-    let root = if root.starts_with('/') {
-        root
-    } else {
-        format!("/{root}")
-    };
-    ProjectLocation::parse(&format!("ssh://neon{root}")).unwrap()
 }
 
 #[gpui::test]
@@ -391,8 +283,16 @@ fn a_row_shows_number_title_badges_author_refs_and_ago(cx: &mut TestAppContext) 
     assert_eq!(rows[5].2, ["Fork"]);
 }
 
+/// Whether pull request `number` of `octo/hello` has its changes' tab open.
+fn diff_open(workbench: &Entity<Workbench>, number: u64, cx: &mut VisualTestContext) -> bool {
+    let repo = RepoId::new("octo", "hello");
+    workbench.read_with(cx, |workbench, cx| {
+        (workbench.pull_request_diff_tab(&repo, number, cx)).is_some()
+    })
+}
+
 #[gpui::test]
-fn one_click_on_a_row_opens_it(cx: &mut TestAppContext) {
+fn one_click_on_a_row_opens_its_changes(cx: &mut TestAppContext) {
     let github = Arc::new(FakeGitHub::default());
     (github.ok("search_empty.json").ok("search_page1.json")).ok("search_page2.json");
     let (workbench, cx, _dir) = opened(cx, true, &github);
@@ -413,15 +313,16 @@ fn one_click_on_a_row_opens_it(cx: &mut TestAppContext) {
         .debug_bounds(RowState::ACTIVE_DESCENDANT)
         .expect("the selected row is drawn");
     let at = point(selected.center().x, selected.center().y + ROW_HEIGHT * 2.);
-    assert_eq!(cx.opened_url(), None);
+    assert!(!diff_open(&workbench, pulls[2].number, cx));
     cx.simulate_click(at, Modifiers::none());
     draw(cx);
     assert_eq!(list.read_with(cx, |list, _| list.selected()), Some(2));
-    assert_eq!(cx.opened_url().as_deref(), Some(pulls[2].url.as_str()));
+    assert!(diff_open(&workbench, pulls[2].number, cx));
+    assert_eq!(cx.opened_url(), None, "not on GitHub");
 }
 
 #[gpui::test]
-fn enter_on_a_row_opens_it_and_its_menu_copies_its_link(cx: &mut TestAppContext) {
+fn enter_on_a_row_opens_its_changes_and_its_menu_copies_its_link(cx: &mut TestAppContext) {
     let github = Arc::new(FakeGitHub::default());
     (github.ok("search_empty.json").ok("search_page1.json")).ok("search_page2.json");
     let (workbench, cx, _dir) = opened(cx, true, &github);
@@ -435,13 +336,11 @@ fn enter_on_a_row_opens_it_and_its_menu_copies_its_link(cx: &mut TestAppContext)
     draw(cx);
     let list = panel.read_with(cx, |panel, _| panel.list().clone());
     assert_eq!(list.read_with(cx, |list, _| list.selected()), Some(1));
-    assert_eq!(cx.opened_url(), None);
+    assert!(!diff_open(&workbench, 15294, cx));
     cx.simulate_keystrokes("enter");
     draw(cx);
-    assert_eq!(
-        cx.opened_url().as_deref(),
-        Some("https://github.com/cli/cli/pull/15294")
-    );
+    assert!(diff_open(&workbench, 15294, cx));
+    assert_eq!(cx.opened_url(), None, "not on GitHub");
 
     // A right click's menu: Copy Link, then Open on GitHub.
     panel.update_in(cx, |panel, window, cx| {

@@ -60,6 +60,15 @@
 //! click on a section's header there offers Open Changes, which opens that
 //! pair of files as a two-file compare ([`Workbench::open_compare`]), its
 //! right side editable; a file in one folder only has it disabled.
+//!
+//! A pull request's Files changed show the same way too
+//! ([`Workbench::open_pull_request_diff`]), the merge base of its base and
+//! head on the left and its head on the right, titled `#123 Title (N
+//! files)`, over the model its [`OpenPullRequest`] fetches: `Fetching
+//! #123…` until it has, or why it couldn't. A head that moved on since
+//! GitHub answered has a line under the toolbar saying the pull request
+//! changed, with Refresh, which reads and fetches it again. Asking again
+//! for the same pull request shows the tab open.
 
 #[cfg(test)]
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
@@ -70,10 +79,12 @@ use std::{
     sync::Arc,
 };
 
+use fe_forge::RepoId;
 use fe_git::{ChangeKind, LogCommit, Repo};
 use fe_gpui::{EditorTheme, commands::RunCommand};
 use fe_ui::{
-    Icon, IconButton, IconRef, MenuEntry, MenuInput, PopupMenu, ROW_HEIGHT, Role, file_icon_ref,
+    Button, Icon, IconButton, IconRef, MenuEntry, MenuInput, PopupMenu, ROW_HEIGHT, Role,
+    file_icon_ref,
 };
 use gpui::{
     Anchor as Corner, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity,
@@ -83,7 +94,7 @@ use gpui::{
     StyledText, Subscription, UniformListScrollHandle, WeakEntity, Window, anchored, deferred, div,
     font, pattern_slash, prelude::FluentBuilder as _, px, svg, uniform_list,
 };
-use kiln_l10n::{tr, verbatim};
+use kiln_l10n::{text, tr, verbatim};
 use kiln_shell::{PaneItem, PaneView as _};
 
 use super::{
@@ -92,9 +103,15 @@ use super::{
     muted,
 };
 use crate::{Pane, Workbench};
+use pull_request::{OpenPullRequest, PullOrigin};
 
 /// The key context the view's element sets.
 const KEY_CONTEXT: &str = verbatim!("CommitDiffView");
+
+/// The line saying a pull request changed, and its Refresh: their
+/// selectors, which the tests find them by.
+const PULL_CHANGED: &str = verbatim!("commit-diff-pull-changed");
+const PULL_REFRESH: &str = verbatim!("commit-diff-pull-refresh");
 
 /// The columns a tab takes in a row.
 const TAB_WIDTH: usize = 4;
@@ -250,6 +267,8 @@ pub(crate) struct CommitDiffView {
     diff: Entity<CommitDiff>,
     /// Two folders' names in the title, left then right.
     names: Option<[String; 2]>,
+    /// The pull request it shows, and what has it redrawn as it changes.
+    pull: Option<(Entity<OpenPullRequest>, Subscription)>,
     rows: Vec<ViewRow>,
     /// The model row each row starts at.
     model_rows: Vec<usize>,
@@ -298,6 +317,7 @@ impl CommitDiffView {
             workbench,
             diff,
             names: None,
+            pull: None,
             rows: Vec::new(),
             model_rows: Vec::new(),
             headers: Vec::new(),
@@ -326,6 +346,31 @@ impl CommitDiffView {
     fn named(mut self, names: [String; 2]) -> Self {
         self.names = Some(names);
         self
+    }
+
+    /// A pull request's view, of `pull`'s diff.
+    fn of_pull_request(mut self, pull: Entity<OpenPullRequest>, cx: &mut Context<Self>) -> Self {
+        let observed = cx.observe(&pull, |_, _, cx| cx.notify());
+        self.pull = Some((pull, observed));
+        self
+    }
+
+    /// Whether it's of pull request `number` of `repo` fetched into the
+    /// repository of `root`.
+    pub(crate) fn is_of_pull_request(
+        &self,
+        repo: &RepoId,
+        number: u64,
+        root: &Path,
+        cx: &App,
+    ) -> bool {
+        (self.pull.as_ref()).is_some_and(|(pull, _)| pull.read(cx).is(repo, number, root))
+    }
+
+    /// The pull request it shows, if it's one's.
+    #[cfg_attr(not(test), allow(dead_code, reason = "the tests read it"))]
+    pub(crate) fn pull_request(&self) -> Option<&Entity<OpenPullRequest>> {
+        self.pull.as_ref().map(|(pull, _)| pull)
     }
 
     /// Whether it's of commit `id` read from the repository whose working
@@ -921,17 +966,19 @@ impl CommitDiffView {
         found.map(|(_, font, _)| font.clone())
     }
 
-    /// The tab's title: `<short> - <summary> (N files)`, or two folders'
-    /// `left ↔ right (N files)`, the count once the files are read.
+    /// The tab's title: `<short> - <summary> (N files)`, two folders'
+    /// `left ↔ right (N files)` or a pull request's `#123 Title (N
+    /// files)`, the count once the files are read.
     fn title(&self, cx: &App) -> String {
         let diff = self.diff.read(cx);
-        let head = match (diff.of_commit(), &self.names) {
-            (Some((commit, _)), _) => tr!(
+        let head = match (diff.of_commit(), diff.range_title(), &self.names) {
+            (Some((commit, _)), ..) => tr!(
                 "workbench-diff-title",
                 short = commit.commit.short.as_str(),
                 summary = commit.commit.summary.as_str()
             ),
-            (None, names) => {
+            (None, Some(title), _) => SharedString::from(title.to_owned()),
+            (None, None, names) => {
                 let [left, right] = names.clone().unwrap_or_default();
                 tr!("workbench-diff-folders-title", left = left, right = right)
             }
@@ -953,14 +1000,17 @@ impl CommitDiffView {
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let ui = fe_ui::ui_theme(cx);
-        // A commit's short id and summary; two folders' names.
+        // A commit's short id and summary; a pull request's title; two
+        // folders' names.
+        let diff = self.diff.read(cx);
         let (short, summary): (Option<SharedString>, SharedString) =
-            match (self.diff.read(cx).of_commit(), &self.names) {
-                (Some((commit, _)), _) => (
+            match (diff.of_commit(), diff.range_title(), &self.names) {
+                (Some((commit, _)), ..) => (
                     Some(commit.commit.short.clone().into()),
                     commit.commit.summary.clone().into(),
                 ),
-                (None, names) => {
+                (None, Some(title), _) => (None, title.to_owned().into()),
+                (None, None, names) => {
                     let [left, right] = names.clone().unwrap_or_default();
                     let names = tr!("workbench-diff-folders-title", left = left, right = right);
                     (None, names)
@@ -1666,6 +1716,7 @@ impl Render for CommitDiffView {
                 .text_ellipsis()
                 .child(summary)
         });
+        let changed = self.pull_changed(cx);
         let body = match self.diff.read(cx).message() {
             Some(message) => (div().flex_1().p_4().text_color(ui.muted_text))
                 .child(message)
@@ -1692,8 +1743,43 @@ impl Render for CommitDiffView {
             .text_color(ui.text)
             .child(toolbar)
             .children(summary)
+            .children(changed)
             .child(body)
             .children(self.render_menu(window, cx))
+    }
+}
+
+impl CommitDiffView {
+    /// A pull request's line under the toolbar while its head, fetched
+    /// twice, isn't the one GitHub gave: that it changed, and Refresh.
+    fn pull_changed(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (pull, _) = self.pull.as_ref()?;
+        if !pull.read(cx).changed() {
+            return None;
+        }
+        let ui = fe_ui::ui_theme(cx);
+        let pull = pull.clone();
+        let refresh = Button::new(PULL_REFRESH, text!("workbench-pr-refresh"))
+            .on_click(move |_, _, cx| pull.update(cx, |pull, cx| pull.refresh(cx)));
+        let line = (div()
+            .flex_none()
+            .h(ROW_HEIGHT)
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2())
+        .debug_selector(|| PULL_CHANGED.into())
+        .border_b_1()
+        .border_color(ui.border)
+        .text_color(ui.muted_text)
+        .whitespace_nowrap()
+        .child(
+            (div().flex_1().min_w_0().overflow_hidden())
+                .text_ellipsis()
+                .child(tr!("workbench-pr-changed")),
+        )
+        .child(div().debug_selector(|| PULL_REFRESH.into()).child(refresh));
+        Some(line.into_any_element())
     }
 }
 
@@ -1851,6 +1937,63 @@ impl Workbench {
         view
     }
 
+    /// This window's view of pull request `number` of `repo`, fetched into
+    /// the repository of its root, if one is open: it, its pane and its
+    /// tab's index there.
+    pub(crate) fn pull_request_diff_tab(
+        &self,
+        repo: &RepoId,
+        number: u64,
+        cx: &App,
+    ) -> Option<(Entity<CommitDiffView>, Entity<Pane>, usize)> {
+        let root = self.root()?;
+        self.find_commit_diff_tab(
+            |view, cx| view.is_of_pull_request(repo, number, root, cx),
+            cx,
+        )
+    }
+
+    /// Opens pull request `number` of `origin` (listed as `title`, if it
+    /// was) as its files changed, fetched into the repository of the root
+    /// ([`OpenPullRequest`]), in a tab of the active pane, focused, or
+    /// shows the one open. None without a root, nor in a remote window,
+    /// the token being this machine's.
+    pub(crate) fn open_pull_request_diff(
+        &mut self,
+        origin: PullOrigin,
+        number: u64,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<CommitDiffView>> {
+        if self.is_remote(cx) {
+            return None;
+        }
+        let root = self.root()?.to_owned();
+        if let Some((view, pane, ix)) = self.pull_request_diff_tab(&origin.repo, number, cx) {
+            self.show_commit_diff_tab(pane, ix, window, cx);
+            return Some(view);
+        }
+        let trust = self.git_trust(cx).filter(|_| self.root_trusted());
+        let (workbench, handle) = (cx.weak_entity(), window.window_handle());
+        let pull = cx.new(|cx| {
+            OpenPullRequest::new(
+                origin,
+                number,
+                title,
+                root,
+                trust,
+                workbench.clone(),
+                handle,
+                cx,
+            )
+        });
+        let diff = pull.read(cx).diff().clone();
+        let view = cx.new(|cx| CommitDiffView::new(workbench, diff, cx).of_pull_request(pull, cx));
+        self.push_commit_diff_tab(view.clone(), window, cx);
+        Some(view)
+    }
+
     /// Puts `view` in a tab of the active pane, shown and focused.
     fn push_commit_diff_tab(
         &mut self,
@@ -1935,6 +2078,9 @@ impl CommitDiffView {
         self.scroll.0.borrow().base_handle.bounds()
     }
 }
+
+#[path = "pull_request.rs"]
+pub(crate) mod pull_request;
 
 #[cfg(test)]
 #[path = "commit_diff_view_tests.rs"]

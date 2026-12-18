@@ -21,7 +21,8 @@
 //!   Draft badge and, for one from another repository, a Fork badge; under
 //!   them its author, `head → base` and when it was updated
 //!   ([`commit_rows::ago`]). Up, Down, Enter and a click, as a [`List`]'s;
-//!   Enter or a click opens it on GitHub; a right click offers Open on
+//!   Enter or a click opens its changes in a tab
+//!   ([`Workbench::open_pull_request_diff`]); a right click offers Open on
 //!   GitHub and Copy Link. Or a spinner while reading, "No open pull
 //!   requests", signed out (no token, or one GitHub refused after a fresh
 //!   one was tried once: [`github_auth::invalidate`]) with **Set GitHub
@@ -68,7 +69,9 @@ use crate::{
     dock::{DockOp, SidebarPanel},
     git::GitTrust,
     github_auth,
-    workbench::git_commands::{commit_rows, git_untrusted},
+    workbench::git_commands::{
+        commit_rows, git_log::commit_diff_view::pull_request::PullOrigin, git_untrusted,
+    },
 };
 
 /// The panel in the sidebar: on the rail once it has shown, after the
@@ -116,7 +119,7 @@ pub(crate) struct ForgeTransport(pub(crate) Arc<dyn Transport>);
 impl Global for ForgeTransport {}
 
 impl ForgeTransport {
-    fn of(cx: &App) -> Arc<dyn Transport> {
+    pub(crate) fn of(cx: &App) -> Arc<dyn Transport> {
         if let Some(transport) = cx.try_global::<ForgeTransport>() {
             return transport.0.clone();
         }
@@ -377,8 +380,9 @@ struct RowMenu {
 pub(crate) struct PullRequestsPanel {
     filter: PullFilter,
     shown: Shown,
-    /// The repository last read, for the header.
-    repo: Option<RepoId>,
+    /// The repository last read and the remote it was found by: for the
+    /// header, and to fetch its pull requests from.
+    repo: Option<PullOrigin>,
     list: Entity<List<PullRows>>,
     menu: Option<RowMenu>,
     /// Whether it showed when last followed.
@@ -414,9 +418,9 @@ impl PullRequestsPanel {
             on_menu,
         };
         let list = cx.new(|cx| List::new(rows, cx));
-        let confirmed = cx.subscribe(&list, |panel, _, event, cx| {
+        let confirmed = cx.subscribe_in(&list, window, |panel, _, event, window, cx| {
             if let ListEvent::Confirmed(ix) = *event {
-                panel.open(ix, cx);
+                panel.open(ix, window, cx);
             }
         });
         let token = cx.observe_global::<github_auth::TokenChanged>(Self::token_changed);
@@ -526,7 +530,7 @@ impl PullRequestsPanel {
             let shown = match repo {
                 _ if named.is_err() => return,
                 Err(shown) => shown,
-                Ok(repo) => list(&repo, filter, transport, window, cx).await,
+                Ok(origin) => list(&origin.repo, filter, transport, window, cx).await,
             };
             (panel.update(cx, |panel, cx| {
                 if panel.generation == generation {
@@ -567,11 +571,23 @@ impl PullRequestsPanel {
         });
     }
 
-    /// Opens row `ix`'s pull request on GitHub.
-    fn open(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(pull) = self.list.read(cx).delegate().pulls.get(ix) {
-            cx.open_url(&pull.url);
-        }
+    /// Opens row `ix`'s pull request's changes in a tab
+    /// ([`Workbench::open_pull_request_diff`]), once this update is over.
+    fn open(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pull) = self.list.read(cx).delegate().pulls.get(ix) else {
+            return;
+        };
+        let Some(origin) = self.repo.clone() else {
+            return;
+        };
+        let (number, title) = (pull.number, pull.title.clone());
+        let workbench = self.workbench.clone();
+        window.defer(cx, move |window, cx| {
+            (workbench.update(cx, |workbench, cx| {
+                workbench.open_pull_request_diff(origin, number, Some(title), window, cx);
+            }))
+            .ok();
+        });
     }
 
     /// A right click on row `ix` at `position`: selects it and opens its
@@ -732,10 +748,11 @@ impl PullRequestsPanel {
     }
 }
 
-/// `root`'s repository on GitHub, or what to show in its place: the remote
-/// [`Repo::fetch_remote`] picks (HEAD's upstream's, else `origin`), its URL
-/// through fe-git's GitHub remote-link provider.
-fn repo_of(root: &std::path::Path, grant: &GitTrust) -> Result<RepoId, Shown> {
+/// `root`'s repository on GitHub and the remote it's found by, or what to
+/// show in its place: the remote [`Repo::fetch_remote`] picks (HEAD's
+/// upstream's, else `origin`), its URL through fe-git's GitHub remote-link
+/// provider.
+fn repo_of(root: &std::path::Path, grant: &GitTrust) -> Result<PullOrigin, Shown> {
     let repo = match Repo::discover_with(root, grant) {
         Ok(Some(repo)) => repo,
         Ok(None) => return Err(Shown::NoRepository),
@@ -745,7 +762,8 @@ fn repo_of(root: &std::path::Path, grant: &GitTrust) -> Result<RepoId, Shown> {
         .map_err(|error| Shown::Failed(error.to_string()))?
         .ok_or(Shown::NotGitHub)?;
     let url = repo.remote_url(&remote).ok_or(Shown::NotGitHub)?;
-    github_repo(&url).ok_or(Shown::NotGitHub)
+    let repo = github_repo(&url).ok_or(Shown::NotGitHub)?;
+    Ok(PullOrigin { repo, remote, url })
 }
 
 /// The repository remote `url` names, if GitHub's remote-link provider
@@ -758,8 +776,7 @@ fn github_repo(url: &str) -> Option<RepoId> {
 }
 
 /// `repo`'s pull requests `filter` picks, read with window `window`'s
-/// token: a 401 has the token resolved again ([`github_auth::invalidate`])
-/// and the read made once more with it.
+/// token ([`read_github`]).
 async fn list(
     repo: &RepoId,
     filter: PullFilter,
@@ -767,24 +784,55 @@ async fn list(
     window: WindowId,
     cx: &mut AsyncApp,
 ) -> Shown {
+    let repo = repo.clone();
+    let read = read_github(transport, window, cx, move |github| {
+        let repo = repo.clone();
+        Box::pin(async move { github.pulls(&repo, filter).await })
+    });
+    match read.await {
+        Ok(pulls) => Shown::Pulls(pulls),
+        Err(GitHubRead::SignedOut { refused }) => Shown::SignedOut { refused },
+        Err(GitHubRead::Failed(ForgeError::RateLimited { reset })) => Shown::RateLimited { reset },
+        Err(GitHubRead::Failed(error)) => Shown::Failed(error.to_string()),
+    }
+}
+
+/// Why [`read_github`] read nothing.
+#[derive(Debug)]
+pub(crate) enum GitHubRead {
+    /// No token; `refused`, GitHub refused the one there was, and a fresh
+    /// one too.
+    SignedOut {
+        refused: bool,
+    },
+    Failed(ForgeError),
+}
+
+/// What `read` reads from GitHub through `transport` with window
+/// `window`'s token, on the background executor: a 401 has the token
+/// resolved again ([`github_auth::invalidate`]) and the read made once
+/// more with it.
+pub(crate) async fn read_github<T: Send + 'static>(
+    transport: Arc<dyn Transport>,
+    window: WindowId,
+    cx: &mut AsyncApp,
+    read: impl Fn(GitHub) -> BoxFuture<'static, Result<T, ForgeError>>,
+) -> Result<T, GitHubRead> {
     let mut retried = false;
     loop {
         let token = cx.update(|cx| github_auth::token(window, cx)).await;
         let Some(token) = token else {
-            return Shown::SignedOut { refused: retried };
+            return Err(GitHubRead::SignedOut { refused: retried });
         };
         let github = GitHub::new(transport.clone(), token.secret.clone());
-        let repo = repo.clone();
-        let read = cx.background_spawn(async move { github.pulls(&repo, filter).await });
-        match read.await {
-            Ok(pulls) => return Shown::Pulls(pulls),
+        match cx.background_spawn(read(github)).await {
+            Ok(value) => return Ok(value),
             Err(ForgeError::Unauthorized) if !retried => {
                 retried = true;
                 cx.update(|cx| github_auth::invalidate(window, token.generation, cx));
             }
-            Err(ForgeError::Unauthorized) => return Shown::SignedOut { refused: true },
-            Err(ForgeError::RateLimited { reset }) => return Shown::RateLimited { reset },
-            Err(error) => return Shown::Failed(error.to_string()),
+            Err(ForgeError::Unauthorized) => return Err(GitHubRead::SignedOut { refused: true }),
+            Err(error) => return Err(GitHubRead::Failed(error)),
         }
     }
 }
@@ -825,7 +873,10 @@ impl Render for PullRequestsPanel {
                     panel.choose(filter, cx);
                 }
             }));
-        let repo = (self.repo.as_ref()).map(|repo| format!("{}/{}", repo.owner, repo.name));
+        let repo = (self.repo.as_ref()).map(|origin| {
+            let repo = &origin.repo;
+            format!("{}/{}", repo.owner, repo.name)
+        });
         let state = self.render_state(cx);
         let menu = self.render_menu(cx);
         div()
@@ -1019,7 +1070,7 @@ impl PullRequestsPanel {
 
     /// The repository its header names.
     pub(crate) fn repo_shown(&self) -> Option<String> {
-        (self.repo.as_ref()).map(|repo| format!("{}/{}", repo.owner, repo.name))
+        (self.repo.as_ref()).map(|origin| format!("{}/{}", origin.repo.owner, origin.repo.name))
     }
 
     /// Each row's texts: `#123`, title, badges and the line under them.

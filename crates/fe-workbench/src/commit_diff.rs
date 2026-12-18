@@ -40,6 +40,16 @@
 //! disk, each section's lines added and removed counted from its diff once
 //! read. The listing also counts the identical files ([`CommitDiff::summary`]).
 //!
+//! Or it may be a range ([`CommitDiff::range`]): a pull request's, the
+//! merge base of its base and head against its head, as GitHub shows its
+//! files changed. Its sections are [`Repo::range_files`]' with
+//! [`Repo::range_stats`]' counts, the left text read at the base and the
+//! right at the head. Until its owner ([`OpenPullRequest`]) has fetched
+//! the two ([`CommitDiff::set_range`]) it has no sections and says what
+//! it's waiting for, or why it failed ([`CommitDiff::set_waiting`],
+//! [`CommitDiff::set_failed`]).
+//!
+//! [`OpenPullRequest`]: super::commit_diff_view::pull_request::OpenPullRequest
 //! [`compare_folders`]: crate::folder_compare::compare_folders
 //! [`MAX_FILES`]: crate::folder_compare::MAX_FILES
 //!
@@ -422,6 +432,8 @@ pub(crate) enum Row {
 /// Where the commit's files are.
 #[derive(Debug, PartialEq, Eq)]
 enum Listing {
+    /// A range's commits aren't known yet: what it's waiting for.
+    Waiting(String),
     /// Being read by the request numbered so.
     Loading(u64),
     Failed(String),
@@ -444,6 +456,14 @@ enum Source {
         commit: LogCommit,
         trust: Option<GitTrust>,
     },
+    /// A range, read from `repo` while `trust` holds as a commit is:
+    /// its two commits, left (the base) then right (the head), once known,
+    /// and its title.
+    Range {
+        range: Option<(Arc<Repo>, [String; 2])>,
+        title: String,
+        trust: Option<GitTrust>,
+    },
     /// Two folders, left then right, as asked for, read from disk.
     Folders {
         folders: [PathBuf; 2],
@@ -454,6 +474,36 @@ enum Source {
         /// Set to stop the listing under way.
         cancel: Arc<AtomicBool>,
     },
+}
+
+/// The two commits a git source's files and texts are read between.
+#[derive(Clone)]
+enum Revs {
+    /// A commit, against its first parent, if it has one.
+    Commit { id: String, parent: Option<String> },
+    /// Two commits as they are, left then right.
+    Range { left: String, right: String },
+}
+
+impl Revs {
+    /// Their files, and their counts if they can be read. Blocks on git.
+    fn files(&self, repo: &Repo) -> (Result<Vec<CommitFile>, String>, Option<CommitStats>) {
+        let (files, stats) = match self {
+            Revs::Commit { id, .. } => (repo.commit_files(id), repo.commit_stats(id)),
+            Revs::Range { left, right } => {
+                (repo.range_files(left, right), repo.range_stats(left, right))
+            }
+        };
+        (files.map_err(|error| error.to_string()), stats.ok())
+    }
+
+    /// The left commit, if any, then the right.
+    fn sides(&self) -> (Option<&str>, &str) {
+        match self {
+            Revs::Commit { id, parent } => (parent.as_deref(), id),
+            Revs::Range { left, right } => (Some(left), right),
+        }
+    }
 }
 
 /// Two folders' differing files by kind, and their identical files.
@@ -509,6 +559,72 @@ impl CommitDiff {
         Self::of(source, cx)
     }
 
+    /// A range's diff, titled `title`, read while `trust` holds: no
+    /// sections, saying `waiting`, until its commits are set
+    /// ([`CommitDiff::set_range`]).
+    pub(crate) fn range(
+        title: String,
+        waiting: String,
+        trust: Option<GitTrust>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let source = Source::Range {
+            range: None,
+            title,
+            trust,
+        };
+        let mut diff = Self::of(source, cx);
+        diff.listing = Listing::Waiting(waiting);
+        diff
+    }
+
+    /// A range's: reads the files between `left` and `right` in `repo`,
+    /// the sections collapsed staying so. Not for another source.
+    pub(crate) fn set_range(
+        &mut self,
+        repo: Arc<Repo>,
+        [left, right]: [String; 2],
+        cx: &mut Context<Self>,
+    ) {
+        let Source::Range { range, .. } = &mut self.source else {
+            return;
+        };
+        *range = Some((repo, [left, right]));
+        self.load(cx);
+    }
+
+    /// A range's: drops its sections, saying `waiting` until it's set
+    /// again. Not for another source.
+    pub(crate) fn set_waiting(&mut self, waiting: String, cx: &mut Context<Self>) {
+        self.set_unlisted(Listing::Waiting(waiting), cx);
+    }
+
+    /// A range's: drops its sections, saying `error`. Not for another
+    /// source.
+    pub(crate) fn set_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.set_unlisted(Listing::Failed(error), cx);
+    }
+
+    fn set_unlisted(&mut self, listing: Listing, cx: &mut Context<Self>) {
+        let Source::Range { range, .. } = &mut self.source else {
+            return;
+        };
+        *range = None;
+        // A listing under way no longer lands, nor do texts being read.
+        self.listing = listing;
+        self.sections.clear();
+        self.relayout();
+        cx.notify();
+    }
+
+    /// A range's: titles it `title`.
+    pub(crate) fn set_title(&mut self, title: String, cx: &mut Context<Self>) {
+        if let Source::Range { title: shown, .. } = &mut self.source {
+            *shown = title;
+            cx.notify();
+        }
+    }
+
     /// The diff of folder `left` with folder `right`, read from disk.
     pub(crate) fn folders(left: PathBuf, right: PathBuf, cx: &mut Context<Self>) -> Self {
         let source = Source::Folders {
@@ -542,7 +658,9 @@ impl CommitDiff {
     /// trust holds, git being the folder's own program.
     fn trusted_now(&self) -> bool {
         match &self.source {
-            Source::Commit { trust, .. } => trust.as_ref().is_some_and(GitTrust::is_live),
+            Source::Commit { trust, .. } | Source::Range { trust, .. } => {
+                trust.as_ref().is_some_and(GitTrust::is_live)
+            }
             Source::Folders { .. } => true,
         }
     }
@@ -567,18 +685,17 @@ impl CommitDiff {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        // A range not yet known says why.
+        if let Source::Range { range: None, .. } = &self.source {
+            return cx.notify();
+        }
         self.requests += 1;
         let request = self.requests;
         self.listing = Listing::Loading(request);
         self.sections.clear();
         self.relayout();
-        let (repo, id, trust) = match &self.source {
-            Source::Commit {
-                repo,
-                commit,
-                trust,
-            } => (repo.clone(), commit.commit.id.clone(), trust.clone()),
-            Source::Folders { .. } => return self.load_folders(request, cx),
+        let Some((repo, revs, trust)) = self.git_source() else {
+            return self.load_folders(request, cx);
         };
         if !self.trusted_now() {
             self.listing = Listing::Failed(git_untrusted());
@@ -592,8 +709,7 @@ impl CommitDiff {
             if !trust.as_ref().is_some_and(GitTrust::is_live) {
                 return (Err(git_untrusted()), None);
             }
-            let files = (repo.commit_files(&id)).map_err(|error| error.to_string());
-            (files, repo.commit_stats(&id).ok())
+            revs.files(&repo)
         });
         cx.spawn(async move |diff, cx| {
             let (files, stats) = read.await;
@@ -601,6 +717,36 @@ impl CommitDiff {
         })
         .detach();
         cx.notify();
+    }
+
+    /// A commit's or a known range's repository, commits and trust: `None`
+    /// for two folders', or a range not yet known.
+    fn git_source(&self) -> Option<(Arc<Repo>, Revs, Option<GitTrust>)> {
+        match &self.source {
+            Source::Commit {
+                repo,
+                commit,
+                trust,
+            } => {
+                let revs = Revs::Commit {
+                    id: commit.commit.id.clone(),
+                    parent: commit.parents.first().cloned(),
+                };
+                Some((repo.clone(), revs, trust.clone()))
+            }
+            Source::Range {
+                range: Some((repo, [left, right])),
+                trust,
+                ..
+            } => {
+                let revs = Revs::Range {
+                    left: left.clone(),
+                    right: right.clone(),
+                };
+                Some((repo.clone(), revs, trust.clone()))
+            }
+            Source::Range { range: None, .. } | Source::Folders { .. } => None,
+        }
     }
 
     /// Walks the two folders for request `request` on the background
@@ -766,16 +912,8 @@ impl CommitDiff {
             from: section.from.clone(),
             kind: section.kind,
         };
-        let read = match &self.source {
-            Source::Commit {
-                repo,
-                commit,
-                trust,
-            } => {
-                let repo = repo.clone();
-                let id = commit.commit.id.clone();
-                let parent = commit.parents.first().cloned();
-                let trust = trust.clone();
+        let read = match (self.git_source(), &self.source) {
+            (Some((repo, revs, trust)), _) => {
                 #[cfg(test)]
                 let gate = crate::workbench::git_stage::test_gate(cx);
                 cx.background_spawn(async move {
@@ -784,14 +922,17 @@ impl CommitDiff {
                     if !trust.as_ref().is_some_and(GitTrust::is_live) {
                         return Err(git_untrusted());
                     }
-                    read(&repo, &id, parent.as_deref(), &file)
+                    let (left, right) = revs.sides();
+                    read(&repo, right, left, &file)
                 })
             }
-            Source::Folders { roots, .. } => {
+            (None, Source::Folders { roots, .. }) => {
                 // Listed, so walked.
                 let roots = roots.clone().expect("the folders are walked");
                 cx.background_spawn(async move { read_folders(&roots, &file) })
             }
+            // A range not yet known has no sections to read.
+            (None, _) => return,
         };
         cx.spawn(async move |diff, cx| {
             let read = read.await;
@@ -900,7 +1041,15 @@ impl CommitDiff {
     pub(crate) fn of_commit(&self) -> Option<(&LogCommit, &Path)> {
         match &self.source {
             Source::Commit { repo, commit, .. } => Some((commit, repo.workdir())),
-            Source::Folders { .. } => None,
+            Source::Range { .. } | Source::Folders { .. } => None,
+        }
+    }
+
+    /// A range's title: `None` for another source.
+    pub(crate) fn range_title(&self) -> Option<&str> {
+        match &self.source {
+            Source::Range { title, .. } => Some(title),
+            Source::Commit { .. } | Source::Folders { .. } => None,
         }
     }
 
@@ -909,7 +1058,7 @@ impl CommitDiff {
     pub(crate) fn folders_of(&self) -> Option<&[PathBuf; 2]> {
         match &self.source {
             Source::Folders { folders, .. } => Some(folders),
-            Source::Commit { .. } => None,
+            Source::Commit { .. } | Source::Range { .. } => None,
         }
     }
 
@@ -959,6 +1108,7 @@ impl CommitDiff {
     /// read, or why they couldn't be.
     pub(crate) fn message(&self) -> Option<SharedString> {
         match &self.listing {
+            Listing::Waiting(waiting) => Some(waiting.clone().into()),
             Listing::Loading(_) => Some(loading()),
             Listing::Failed(error) => Some(error.clone().into()),
             Listing::Read => None,
@@ -969,8 +1119,12 @@ impl CommitDiff {
     /// relative to both.
     pub(crate) fn display_path(&self, path: &Path) -> String {
         let relative = match &self.source {
-            Source::Commit { repo, .. } => path.strip_prefix(repo.workdir()).unwrap_or(path),
-            Source::Folders { .. } => path,
+            Source::Commit { repo, .. }
+            | Source::Range {
+                range: Some((repo, _)),
+                ..
+            } => path.strip_prefix(repo.workdir()).unwrap_or(path),
+            Source::Range { range: None, .. } | Source::Folders { .. } => path,
         };
         relative.display().to_string()
     }
@@ -1074,8 +1228,9 @@ fn read_folders(roots: &[PathBuf; 2], file: &CommitFile) -> Result<Read, String>
     }
 }
 
-/// `file`'s texts at `commit` and its first parent `parent`, and their
-/// diff, or why they aren't shown. Runs on the background executor.
+/// `file`'s texts at `commit` and at `parent` (its first parent, or a
+/// range's left commit), and their diff, or why they aren't shown. Runs on
+/// the background executor.
 fn read(
     repo: &Repo,
     commit: &str,
