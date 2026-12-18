@@ -170,6 +170,12 @@ pub struct EditorTheme {
     pub font_family: SharedString,
     /// Whether the font's ligatures are shaped (`calt` on) or not.
     pub font_features: gpui::FontFeatures,
+    /// What spans a theme styles `cursive` are drawn in: the italic of
+    /// `editor.cursive_font_family` with `editor.cursive_font_features` on
+    /// (and `calt` as `font_features` has it), scaled to the editor font's
+    /// advance. `None` when that family is unset or not installed: they're
+    /// drawn italic.
+    pub cursive_font: Option<gpui::Font>,
     pub font_size: Pixels,
     /// Line height as a multiple of the font size.
     pub line_height: f32,
@@ -348,6 +354,7 @@ impl EditorTheme {
         } else {
             gpui::FontFeatures::disable_ligatures()
         };
+        self.cursive_font = cursive_font(settings, cx);
         self.font_size = px(settings.font_size as f32);
         self.line_height = settings.line_height as f32;
         self.indent_guides = settings.indent_guides;
@@ -403,6 +410,27 @@ fn font_family(settings: &EditorSettings, cx: &App) -> SharedString {
     kiln_platform::fonts::mono_family(cx)
 }
 
+/// The font `settings.cursive_font_family` names, if it's installed: its
+/// italic, where these families keep their script glyphs, with each of
+/// `cursive_font_features` on, and `calt` off unless `font_ligatures` is on,
+/// as the editor font has it.
+fn cursive_font(settings: &EditorSettings, cx: &App) -> Option<gpui::Font> {
+    let family = settings.cursive_font_family.as_deref()?;
+    let family = kiln_platform::fonts::first_installed(&[family], cx)?;
+    let mut features: Vec<(String, u32)> = (settings.cursive_font_features.iter())
+        .map(|tag| (tag.clone(), 1))
+        .collect();
+    if !settings.font_ligatures {
+        features.retain(|(tag, _)| tag != "calt");
+        features.push(("calt".into(), 0));
+    }
+    Some(gpui::Font {
+        style: gpui::FontStyle::Italic,
+        features: gpui::FontFeatures(std::sync::Arc::new(features)),
+        ..gpui::font(SharedString::from(family.to_owned()))
+    })
+}
+
 /// The family the editor's popovers (hover, completion, signature help)
 /// set their prose in: the host's UI family ([`fe_ui::FontFamilies`]), or
 /// the platform's UI font when it set none.
@@ -415,6 +443,12 @@ pub fn ui_font_family(cx: &App) -> SharedString {
 
 #[cfg(test)]
 mod command_tests;
+// An app that shapes text as Tenmoku does, for the in-crate font tests.
+#[cfg(test)]
+#[path = "../tests/support/core_text.rs"]
+mod core_text;
+#[cfg(test)]
+mod cursive_font_tests;
 #[cfg(test)]
 mod cursor_line_tests;
 #[cfg(test)]

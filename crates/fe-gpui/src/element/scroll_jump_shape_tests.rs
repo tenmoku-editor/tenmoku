@@ -9,8 +9,7 @@ use gpui::{FontRun, NoopTextSystem, PlatformTextSystem as _, TestAppContext, hsl
 use super::*;
 
 #[cfg(target_os = "macos")]
-#[path = "../../tests/support/core_text.rs"]
-mod core_text;
+use crate::core_text;
 
 /// The glyph [`noop`] gives `byte`, a different one for each digit.
 fn glyph_of(byte: u8) -> GlyphId {

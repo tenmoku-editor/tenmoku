@@ -13,7 +13,8 @@ use fe_vim::{
     search::{FindQuery, Pattern},
 };
 use gpui::{
-    AnyWindowHandle, AppContext as _, Focusable as _, Pixels, Size, VisualTestAppContext, px, size,
+    AnyWindowHandle, App, AppContext as _, Focusable as _, Pixels, Size, VisualTestAppContext, px,
+    size,
 };
 use kiln_platform::screenshots::{Goldens, Result, RgbaImage, Settle, exit_code, render_args};
 
@@ -52,6 +53,9 @@ struct Scene {
 }
 
 type Setup = fn(&mut VisualTestAppContext, AnyWindowHandle);
+
+/// Changes the theme a scene's editor opens with.
+type Restyle = fn(EditorTheme, &App) -> EditorTheme;
 
 type Annotations = &'static [(Range<u32>, &'static str, Option<f32>)];
 
@@ -571,6 +575,7 @@ fn capture(
     font_family: &'static str,
     gutter: bool,
     setup: Option<Setup>,
+    restyle: Option<Restyle>,
 ) -> Result<(RgbaImage, usize)> {
     let window = cx.open_offscreen_window(size, |_, cx| {
         let theme = EditorTheme {
@@ -580,6 +585,10 @@ fn capture(
                 ..Default::default()
             },
             ..EditorTheme::default_dark(cx)
+        };
+        let theme = match restyle {
+            Some(restyle) => restyle(theme, cx),
+            None => theme,
         };
         let shown = (!annotations.is_empty()).then(|| gutter_annotations(&model, annotations));
         cx.new(|cx| {
@@ -676,6 +685,7 @@ fn check_scenes(cx: &mut VisualTestAppContext) -> Result<bool> {
             FONT_FAMILY,
             true,
             scene.setup,
+            None,
         )?;
         if scene.setup.is_some() {
             reset(cx);
@@ -701,9 +711,64 @@ fn check_scenes(cx: &mut VisualTestAppContext) -> Result<bool> {
         OVERHANG_FONT,
         false,
         None,
+        None,
     )?;
     passed &= goldens.check("inline_diagnostics_overhang", &image)?;
+    passed &= check_cursive_spans(cx, &goldens)?;
     Ok(passed)
+}
+
+/// The cursive family of the `cursive_spans` scene: its italic ships with
+/// every Mac, and its advance isn't the code font's, so the scene shows the
+/// scaling to fit.
+const CURSIVE_FONT: &str = "Courier New";
+
+/// The Rust sample with its keywords drawn cursive, in [`CURSIVE_FONT`]
+/// scaled to the code font's advance: the columns after them line up with
+/// the rows around them. Skipped where the font isn't installed.
+fn check_cursive_spans(cx: &mut VisualTestAppContext, goldens: &Goldens) -> Result<bool> {
+    let installed = cx.update(|cx| kiln_platform::fonts::first_installed(&[CURSIVE_FONT], cx));
+    if installed.is_none() {
+        println!("skipped: cursive_spans needs {CURSIVE_FONT}");
+        return Ok(true);
+    }
+    let (text, selections) = parse(RUST);
+    let mut model = EditorModel::new(Buffer::new(&text), Some("scene.rs".into()));
+    model.set_selections(selections);
+    let (image, _) = capture(
+        cx,
+        model,
+        &[],
+        None,
+        None,
+        false,
+        None,
+        SCENE_SIZE,
+        FONT_FAMILY,
+        true,
+        None,
+        Some(cursive_keywords),
+    )?;
+    goldens.check("cursive_spans", &image)
+}
+
+/// `theme` with `keyword` captures cursive, in [`CURSIVE_FONT`]. No bundled
+/// theme styles anything cursive.
+fn cursive_keywords(theme: EditorTheme, cx: &App) -> EditorTheme {
+    let mut palette = fe_config::EditorPalette::fastedit_dark().clone();
+    palette.styles.retain(|(capture, _)| capture != "keyword");
+    palette
+        .styles
+        .push(("keyword".into(), fe_config::FontStyle::CURSIVE));
+    let settings = fe_config::EditorSettings {
+        cursive_font_family: Some(CURSIVE_FONT.into()),
+        ..Default::default()
+    };
+    EditorTheme {
+        font_family: theme.font_family.clone(),
+        sticky_scroll: theme.sticky_scroll.clone(),
+        ..EditorTheme::from_palette(&palette, &settings, cx)
+    }
 }
 
 /// `render <out.png> <file> [--size WxH]`
@@ -722,6 +787,7 @@ fn render(cx: &mut VisualTestAppContext, args: &[String]) -> Result<()> {
         size,
         FONT_FAMILY,
         true,
+        None,
         None,
     )?
     .0

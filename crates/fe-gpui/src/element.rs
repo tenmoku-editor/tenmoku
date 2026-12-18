@@ -516,6 +516,30 @@ pub(crate) struct Line {
     /// places, which carets and hit-testing go by instead of GPUI's maths
     /// ([`bidi`]).
     bidi: Option<Arc<bidi::Bidi>>,
+    /// What it draws in a cursive face over `layout`.
+    cursive: Option<Arc<CursiveOverlay>>,
+}
+
+/// The spans of a row drawn in a cursive face ([`Faces::with_cursive`]),
+/// each shaped alone at the cursive face's size and drawn over the row's
+/// layout where that puts it, in place of the layout's own glyphs for it.
+struct CursiveOverlay {
+    /// The row's decoration runs with the glyphs of its cursive spans
+    /// see-through, which its layout is painted with: rather than leave the
+    /// glyphs out, so that lines through struck cursive text are drawn as
+    /// through any other, from where the glyphs are.
+    hidden: Vec<DecorationRun>,
+    spans: Vec<CursiveSpan>,
+}
+
+/// A span of a row shaped in a cursive face.
+struct CursiveSpan {
+    /// Where it's drawn, from the row's start: where the row's layout puts
+    /// its first byte.
+    x: Pixels,
+    layout: Arc<LineLayout>,
+    /// Its colours, with no lines: the row's layout draws those.
+    decorations: Vec<DecorationRun>,
 }
 
 impl Line {
@@ -541,6 +565,42 @@ impl Line {
             bidi: bidi::Bidi::with_advances(text, &layout, advance).map(Arc::new),
             layout,
             decorations,
+            cursive: None,
+        }
+    }
+
+    /// This line, of `text` over `runs`, with each of the `cursive` spans
+    /// (its bytes, face and size) shaped alone by `text_system` and drawn
+    /// over it.
+    fn with_cursive(
+        self,
+        text: &str,
+        runs: &[StyleRun<SpanStyle>],
+        cursive: Vec<(Range<usize>, Font, Pixels)>,
+        text_system: &WindowTextSystem,
+    ) -> Self {
+        let ranges: Vec<Range<usize>> = cursive.iter().map(|(range, ..)| range.clone()).collect();
+        let spans = (cursive.into_iter())
+            .filter_map(|(range, font, size)| {
+                let part = text.get(range.clone())?;
+                let whole = [whole_run(&font, part.len())];
+                let mut decorations = colour_runs(&runs_within(runs, &range));
+                for run in &mut decorations {
+                    run.strikethrough = None;
+                }
+                Some(CursiveSpan {
+                    x: px(self.x_for_index(range.start)),
+                    layout: text_system.layout_line(part, size, &whole, None),
+                    decorations,
+                })
+            })
+            .collect();
+        Self {
+            cursive: Some(Arc::new(CursiveOverlay {
+                hidden: see_through(&self.decorations, &ranges),
+                spans,
+            })),
+            ..self
         }
     }
 
@@ -560,18 +620,101 @@ impl Line {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let decorations = match &self.cursive {
+            Some(cursive) => &cursive.hidden,
+            None => &self.decorations,
+        };
         self.layout
             .paint(
                 origin,
                 line_height,
                 TextAlign::Left,
                 None,
-                &self.decorations,
+                decorations,
                 window,
                 cx,
             )
             .ok();
+        let Some(cursive) = &self.cursive else {
+            return;
+        };
+        // Where a layout's baseline is, below the middle of its row.
+        let baseline = |layout: &LineLayout| (layout.ascent - layout.descent) / 2.;
+        for span in &cursive.spans {
+            let below = baseline(&self.layout) - baseline(&span.layout);
+            let origin = point(origin.x + span.x, origin.y + below);
+            (span.layout)
+                .paint(
+                    origin,
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    &span.decorations,
+                    window,
+                    cx,
+                )
+                .ok();
+        }
     }
+
+    /// The spans drawn in a cursive face over the row: the x each starts
+    /// at, from the row's start, and its shaping.
+    pub(crate) fn cursive_spans(&self) -> Vec<(Pixels, Arc<LineLayout>)> {
+        (self.cursive.iter())
+            .flat_map(|cursive| &cursive.spans)
+            .map(|span| (span.x, span.layout.clone()))
+            .collect()
+    }
+}
+
+/// `runs` cut to the bytes of `range`.
+fn runs_within<S: Copy>(runs: &[StyleRun<S>], range: &Range<usize>) -> Vec<StyleRun<S>> {
+    let mut start = 0;
+    let mut out = Vec::new();
+    for run in runs {
+        let end = start + run.len;
+        let (from, to) = (start.max(range.start), end.min(range.end));
+        if from < to {
+            out.push(StyleRun {
+                len: to - from,
+                style: run.style,
+            });
+        }
+        start = end;
+    }
+    out
+}
+
+/// `runs` with the glyphs of the bytes in `ranges` (in order, apart)
+/// see-through, and nothing else changed.
+fn see_through(runs: &[DecorationRun], ranges: &[Range<usize>]) -> Vec<DecorationRun> {
+    let mut out = Vec::with_capacity(runs.len() + 2 * ranges.len());
+    let mut start = 0;
+    for run in runs {
+        let end = start + run.len as usize;
+        let mut at = start;
+        while at < end {
+            let inside = ranges.iter().find(|range| range.contains(&at));
+            let next = match inside {
+                Some(range) => range.end,
+                None => (ranges.iter().map(|range| range.start))
+                    .find(|&from| from > at)
+                    .unwrap_or(end),
+            };
+            let next = next.min(end);
+            out.push(DecorationRun {
+                len: (next - at) as u32,
+                color: match inside {
+                    Some(_) => gpui::transparent_black(),
+                    None => run.color,
+                },
+                ..run.clone()
+            });
+            at = next;
+        }
+        start = end;
+    }
+    out
 }
 
 impl Line {
@@ -604,10 +747,12 @@ impl Line {
             runs,
             len: layout.len,
         });
+        // Its glyphs, cursive spans' too, are the layout's own: drawn italic.
         Self {
             bidi: (self.bidi.as_ref()).map(|bidi| Arc::new(bidi.placed(&layout))),
             layout,
             decorations: self.decorations.clone(),
+            cursive: None,
         }
     }
 
@@ -723,13 +868,15 @@ fn colour_runs<S: HighlightStyle>(runs: &[StyleRun<S>]) -> Vec<DecorationRun> {
 const STRIKETHROUGH_THICKNESS: f32 = 1.;
 
 /// How a span of the text area's text is drawn: its colour, whether its
-/// face is italic or bold, and whether a line is drawn through it, as the
-/// theme's `[syntax_style]` gives a capture. The line is a decoration, not a
-/// face: struck text is shaped as it would be without it.
+/// face is italic, cursive or bold, and whether a line is drawn through it,
+/// as the theme's `[syntax_style]` gives a capture. The line is a
+/// decoration, not a face: struck text is shaped as it would be without it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpanStyle {
     pub color: Hsla,
     pub italic: bool,
+    /// In the cursive font ([`Faces::with_cursive`]), else as `italic`.
+    pub cursive: bool,
     pub bold: bool,
     pub strikethrough: bool,
 }
@@ -740,6 +887,7 @@ impl SpanStyle {
         Self {
             color,
             italic: false,
+            cursive: false,
             bold: false,
             strikethrough: false,
         }
@@ -751,6 +899,7 @@ impl SpanStyle {
         Self {
             color,
             italic: style.italic,
+            cursive: style.cursive,
             bold: style.bold,
             strikethrough: style.strikethrough,
         }
@@ -758,7 +907,7 @@ impl SpanStyle {
 
     /// Whether it's drawn in another face than the plain one.
     pub fn changes_face(&self) -> bool {
-        self.italic || self.bold
+        self.italic || self.cursive || self.bold
     }
 }
 
@@ -865,6 +1014,7 @@ impl HighlightStyle for SpanStyle {
     fn with_face(self, face: fe_config::FontStyle) -> Self {
         Self {
             italic: self.italic || face.italic,
+            cursive: self.cursive || face.cursive,
             bold: self.bold || face.bold,
             strikethrough: self.strikethrough || face.strikethrough,
             ..self
@@ -885,11 +1035,79 @@ const BOLD_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
 /// its italic, bold and bold italic. A face drawn at another advance than
 /// the font's own (a family whose italic is wider, say) would put a row's
 /// columns out of line with the rest, so the font's own face draws it
-/// instead.
+/// instead. Cursive spans are drawn in the italic, or over the row in a
+/// cursive family scaled to the font's advance ([`Faces::with_cursive`]).
 #[derive(Clone, Debug)]
 pub struct Faces {
     /// By [`Faces::index`].
     fonts: [Font; 4],
+    /// Where [`Faces::with_cursive`] fitted a cursive family.
+    cursive: Option<CursiveFaces>,
+}
+
+/// A cursive family's faces, fitted to a code font's advance.
+#[derive(Clone, Debug)]
+struct CursiveFaces {
+    /// The cursive face and its bold, by `bold`: the cursive face again
+    /// where the bold's advance isn't the same.
+    fonts: [Font; 2],
+    /// The italic and bold italic slots' fonts that a cursive run is shaped
+    /// in, in the row's layout, by `bold`, each marked by a feature no font
+    /// has ([`CURSIVE_MARK`]) as a font of its own: its run then stays a
+    /// run of its own beside an italic one, or a plain one where the italic
+    /// fell back to the plain face, and [`Faces::keep_ligatures`] sees its
+    /// edges.
+    marked: [Font; 2],
+    /// The size the cursive faces are drawn at, where their `m` is as wide
+    /// as the code font's.
+    size: Pixels,
+}
+
+/// The OpenType feature tag that marks the fonts cursive runs are shaped
+/// in, in a row's layout: an uppercase tag, which is for private use, so no
+/// font has the feature and setting it changes no glyph.
+const CURSIVE_MARK: &str = "CRSV";
+
+impl CursiveFaces {
+    /// `cursive`'s faces drawn at the size where its `m` is as wide as the
+    /// plain face of `fonts` at `font_size`, `None` if either can't be
+    /// measured.
+    fn fit(
+        text_system: &TextSystem,
+        fonts: &[Font; 4],
+        cursive: &Font,
+        font_size: Pixels,
+    ) -> Option<Self> {
+        let advance = |font: &Font, size: Pixels| {
+            let id = text_system.resolve_font(font);
+            let width = f32::from(text_system.advance(id, size, 'm').ok()?.width);
+            (width > 0. && width.is_finite()).then_some(width)
+        };
+        let own = advance(&fonts[0], font_size)?;
+        let size = px(f32::from(font_size) * own / advance(cursive, font_size)?);
+        let fitted = advance(cursive, size)?;
+        let bold = Font {
+            weight: BOLD_WEIGHT,
+            ..cursive.clone()
+        };
+        let bold = match advance(&bold, size) == Some(fitted) {
+            true => bold,
+            false => cursive.clone(),
+        };
+        let mark = |font: &Font, bold: bool| {
+            let mut features = font.features.tag_value_list().to_vec();
+            features.push((CURSIVE_MARK.into(), u32::from(bold)));
+            Font {
+                features: gpui::FontFeatures(Arc::new(features)),
+                ..font.clone()
+            }
+        };
+        Some(Self {
+            fonts: [cursive.clone(), bold],
+            marked: [mark(&fonts[1], false), mark(&fonts[3], true)],
+            size,
+        })
+    }
 }
 
 impl Faces {
@@ -922,16 +1140,79 @@ impl Faces {
                 face(false, true),
                 face(true, true),
             ],
+            cursive: None,
         }
     }
 
-    /// The font `style` is drawn in.
+    /// These faces with `cursive`'s, as `text_system` resolves them, for
+    /// cursive spans: its face and its bold (`BOLD_WEIGHT`, where its
+    /// advance is the same as the face's), drawn at the size where its `m`
+    /// is as wide as the plain face's at `font_size`. Where either advance
+    /// can't be measured, cursive spans are drawn italic, as they are
+    /// without this.
+    pub fn with_cursive(self, text_system: &TextSystem, cursive: &Font, font_size: Pixels) -> Self {
+        Self {
+            cursive: CursiveFaces::fit(text_system, &self.fonts, cursive, font_size),
+            ..self
+        }
+    }
+
+    /// The font `style` is drawn in, in a row's layout: a cursive span's
+    /// is the italic's, which the cursive face is drawn over.
     pub fn font(&self, style: &SpanStyle) -> &Font {
         &self.fonts[Self::index(style)]
     }
 
+    /// The cursive face `style` is drawn in over a row, and the size it's
+    /// drawn at, where it's cursive and a cursive family was fitted.
+    pub fn cursive_font(&self, style: &SpanStyle) -> Option<(&Font, Pixels)> {
+        let cursive = self.cursive.as_ref().filter(|_| style.cursive)?;
+        Some((&cursive.fonts[usize::from(style.bold)], cursive.size))
+    }
+
+    /// The slot of `style`'s face: cursive is italic.
     fn index(style: &SpanStyle) -> usize {
-        usize::from(style.italic) | (usize::from(style.bold) << 1)
+        usize::from(style.italic || style.cursive) | (usize::from(style.bold) << 1)
+    }
+
+    /// Which face `style` is shaped in, in a row's layout: [`Self::index`],
+    /// or past the four slots where it's cursive and a cursive family was
+    /// fitted, so that a cursive run is a run of its own ([`Self::shaped`]).
+    fn face(&self, style: &SpanStyle) -> usize {
+        match style.cursive && self.cursive.is_some() {
+            true => 4 + usize::from(style.bold),
+            false => Self::index(style),
+        }
+    }
+
+    /// The font a [`Self::face`] is shaped in, in a row's layout.
+    fn shaped(&self, face: usize) -> &Font {
+        match (face.checked_sub(4), &self.cursive) {
+            (Some(bold), Some(cursive)) => &cursive.marked[bold.min(1)],
+            _ => &self.fonts[face & 3],
+        }
+    }
+
+    /// The bytes of a row that `runs` (as [`text_runs`] made them, after
+    /// [`Self::keep_ligatures`]) shape in a cursive face, which is drawn
+    /// over them: each with that face and the size it's drawn at.
+    pub fn cursive_runs(&self, runs: &[TextRun]) -> Vec<(Range<usize>, Font, Pixels)> {
+        let Some(cursive) = &self.cursive else {
+            return Vec::new();
+        };
+        let mut out: Vec<(Range<usize>, Font, Pixels)> = Vec::new();
+        let mut start = 0;
+        for run in runs {
+            let end = start + run.len;
+            let face = (cursive.marked.iter()).position(|marked| *marked == run.font);
+            if let Some(bold) = face
+                && end > start
+            {
+                out.push((start..end, cursive.fonts[bold].clone(), cursive.size));
+            }
+            start = end;
+        }
+        out
     }
     /// `runs` over `text` with each face change that falls inside a
     /// ligature of `plain`, the text shaped in the plain face alone, moved to
@@ -1038,7 +1319,7 @@ pub fn text_runs(text: &str, runs: &[StyleRun<SpanStyle>], faces: &Faces, out: &
         // with it, drawn in the face its run gives it.
         let spaces = (text.get(start..end)).is_some_and(|run| run.bytes().all(|byte| byte == b' '))
             && cluster_end(text, end) == end;
-        let face = Faces::index(&run.style);
+        let face = faces.face(&run.style);
         match ends.last_mut() {
             Some((last, at)) if *last == face || spaces => *at = end,
             // Leading spaces: the next face starts at the row's start.
@@ -1064,7 +1345,7 @@ pub fn text_runs(text: &str, runs: &[StyleRun<SpanStyle>], faces: &Faces, out: &
         }
         match out.last_mut() {
             Some(last) if last_face == Some(face) => last.len += end - start,
-            _ => out.push(run(end - start, &faces.fonts[face])),
+            _ => out.push(run(end - start, faces.shaped(face))),
         }
         last_face = Some(face);
         start = end;
@@ -1089,14 +1370,39 @@ fn cluster_end(text: &str, at: usize) -> usize {
 
 /// Shapes text in its spans' faces ([`text_runs`]), resolving the faces
 /// once a row first draws one, so rows in the plain face alone cost what
-/// they did before there were faces.
+/// they did before there were faces, and the cursive faces once a row first
+/// draws a cursive span.
 #[derive(Default)]
 pub(crate) struct FaceShaping {
     faces: Option<Faces>,
+    /// The font cursive spans are drawn in ([`Faces::with_cursive`]), and
+    /// whether `faces` has been fitted to it.
+    cursive: Option<Font>,
+    cursive_fitted: bool,
+    /// The text runs of the last row laid out in its spans' faces; empty
+    /// after one laid out in the plain face alone.
     runs: Vec<TextRun>,
 }
 
 impl FaceShaping {
+    /// Draws cursive spans in `cursive`, where it's set, else italic.
+    pub(crate) fn with_cursive(cursive: Option<Font>) -> Self {
+        Self {
+            cursive,
+            ..Self::default()
+        }
+    }
+
+    /// The bytes of the last row laid out that are drawn in a cursive face
+    /// over its layout, with that face and its size
+    /// ([`Faces::cursive_runs`]).
+    pub(crate) fn cursive_runs(&self) -> Vec<(Range<usize>, Font, Pixels)> {
+        match &self.faces {
+            Some(faces) => faces.cursive_runs(&self.runs),
+            None => Vec::new(),
+        }
+    }
+
     /// `text` over `runs`, shaped by `text_system` in the faces of `font`.
     pub(crate) fn layout(
         &mut self,
@@ -1112,10 +1418,17 @@ impl FaceShaping {
         {
             true => (self.faces).get_or_insert_with(|| Faces::new(text_system, font, font_size)),
             false => {
+                self.runs.clear();
                 let whole = [whole_run(font, text.len())];
                 return text_system.layout_line(text, font_size, &whole, None);
             }
         };
+        if !self.cursive_fitted && runs.iter().any(|run| run.len > 0 && run.style.cursive) {
+            self.cursive_fitted = true;
+            if let Some(cursive) = &self.cursive {
+                faces.cursive = CursiveFaces::fit(text_system, &faces.fonts, cursive, font_size);
+            }
+        }
         text_runs(text, runs, faces, &mut self.runs);
         if ligature_risk(text, &self.runs) {
             let whole = [whole_run(font, text.len())];
@@ -1172,6 +1485,15 @@ impl StyledShaper {
         }
     }
 
+    /// Draws cursive spans in `cursive`, where it's set
+    /// ([`EditorTheme::cursive_font`]), else italic.
+    pub(crate) fn with_cursive(self, cursive: Option<Font>) -> Self {
+        Self {
+            faces: FaceShaping::with_cursive(cursive),
+            ..self
+        }
+    }
+
     /// The shaper of colour runs alone, in the plain face.
     pub(crate) fn plain(&mut self) -> &mut Shaper {
         &mut self.shaper
@@ -1189,7 +1511,12 @@ impl TextMeasure for StyledShaper {
             font_size,
         } = &self.shaper;
         let layout = (self.faces).layout(text_system, font, *font_size, text, runs);
-        self.shaper.line(text, layout, colour_runs(runs))
+        let line = self.shaper.line(text, layout, colour_runs(runs));
+        let cursive = self.faces.cursive_runs();
+        match cursive.is_empty() {
+            true => line,
+            false => line.with_cursive(text, runs, cursive, text_system),
+        }
     }
 
     /// Placed from the plain face's digits where they're tabular
@@ -2000,7 +2327,7 @@ impl Element for EditorElement {
         };
         let columns = gutter_columns(font_size.into(), view.gutter_digits);
         // The text in its spans' faces; the rest below is in the plain one.
-        let mut styled = StyledShaper::new(shaper.clone());
+        let mut styled = StyledShaper::new(shaper.clone()).with_cursive(theme.cursive_font.clone());
         let mut lay_out = |input: &FrameInput<SpanStyle>| match gutter {
             true => layout::layout_frame_with_gutter_and_hints(
                 input,
@@ -6256,6 +6583,42 @@ impl EditorView {
         (row.line.layout.runs.iter())
             .find(|run| run.glyphs.iter().any(|glyph| glyph.index == index))
             .map(|run| run.font_id)
+    }
+
+    /// The glyphs the last frame laid out on the row of buffer `offset`:
+    /// each one's byte of the row and x from the row's start. A cursive
+    /// span's are there too, see-through under its cursive face.
+    #[doc(hidden)]
+    pub fn drawn_glyph_xs(&self, offset: usize) -> Vec<(usize, f32)> {
+        let Some(row) = self.drawn_row(offset) else {
+            return Vec::new();
+        };
+        (row.line.layout.runs.iter())
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| (glyph.index, f32::from(glyph.position.x)))
+            .collect()
+    }
+
+    /// The spans the last frame drew in a cursive face over the row of
+    /// buffer `offset`: each one's x from the row's start, the size it was
+    /// shaped at, and the fonts of its glyphs.
+    #[doc(hidden)]
+    pub fn drawn_cursive(&self, offset: usize) -> Vec<(f32, Pixels, Vec<FontId>)> {
+        let Some(row) = self.drawn_row(offset) else {
+            return Vec::new();
+        };
+        (row.line.cursive_spans().into_iter())
+            .map(|(x, layout)| {
+                let fonts = (layout.runs.iter()).map(|run| run.font_id).collect();
+                (f32::from(x), layout.font_size, fonts)
+            })
+            .collect()
+    }
+
+    /// The row of the last frame that shows buffer `offset`.
+    fn drawn_row(&self, offset: usize) -> Option<&layout::RowLayout<Line>> {
+        let frame = &self.layout.as_ref()?.frame;
+        (frame.rows.iter()).find(|row| row.shown().contains(&offset))
     }
 
     /// The lines the last frame drew through struck text, a box each in

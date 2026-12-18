@@ -36,12 +36,14 @@ impl EditorTheme {
     pub fn set_colors(&mut self, palette: &EditorPalette) {
         let font_family = std::mem::take(&mut self.font_family);
         let font_features = self.font_features.clone();
+        let cursive_font = self.cursive_font.take();
         let (indent_guides, bracket_pair_colors) = (self.indent_guides, self.bracket_pair_colors);
         let sticky_scroll = self.sticky_scroll.clone();
         let (render_whitespace, rulers) = (self.render_whitespace, mem::take(&mut self.rulers));
         let inline_diagnostics = self.inline_diagnostics;
         *self = Self::colored(palette, font_family, self.font_size, self.line_height);
         self.font_features = font_features;
+        self.cursive_font = cursive_font;
         self.indent_guides = indent_guides;
         self.bracket_pair_colors = bracket_pair_colors;
         self.sticky_scroll = sticky_scroll;
@@ -67,6 +69,7 @@ impl EditorTheme {
         Self {
             font_family,
             font_features: gpui::FontFeatures::default(),
+            cursive_font: None,
             font_size,
             line_height,
             background: hsla(editor.background),

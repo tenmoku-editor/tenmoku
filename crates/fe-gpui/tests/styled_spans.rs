@@ -89,6 +89,7 @@ fn run(len: usize, color: Hsla, italic: bool, bold: bool) -> StyleRun<SpanStyle>
         style: SpanStyle {
             color,
             italic,
+            cursive: false,
             bold,
             strikethrough: false,
         },
@@ -202,6 +203,7 @@ fn a_styled_row_has_one_run_per_style_change() {
                 let style = SpanStyle {
                     color: RED,
                     italic,
+                    cursive: false,
                     bold,
                     strikethrough: false,
                 };
@@ -236,6 +238,7 @@ fn every_face_has_the_same_advance() {
                     let style = SpanStyle {
                         color: RED,
                         italic,
+                        cursive: false,
                         bold,
                         strikethrough: false,
                     };
