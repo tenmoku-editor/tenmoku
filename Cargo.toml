@@ -48,6 +48,7 @@ fe-nav = { path = "crates/fe-nav" }
 fe-vim = { path = "crates/fe-vim" }
 fe-lsp = { path = "crates/fe-lsp" }
 fe-fileview = { path = "crates/fe-fileview" }
+fe-logstyle = { path = "crates/fe-logstyle" }
 fe-terminal = { path = "crates/fe-terminal" }
 fe-terminal-view = { path = "crates/fe-terminal-view" }
 fe-git = { path = "crates/fe-git" }

@@ -13,9 +13,10 @@ the user's question:
 and the user's steer: the format catalogue is **lnav's format definitions**
 (https://github.com/tstack/lnav, `src/formats/*.json`), if the licence allows.
 
-**Status: proposed.** Approver: **the user (Daryl Robbins)**. Nothing here is
-built, and **no implementation card is filed by this card**. The cards in §9
-are drafted for the user to approve, and are filed only after that.
+**Status: approved (12-17).** Approver: **the user (Daryl Robbins)**, who
+approved it as proposed, with the proposed answers to Q1–Q4 (see Open
+questions). This card filed no implementation card; the cards in §9 are
+filed from the approval, L1 (T2553) first.
 
 Short answers, argued below:
 
@@ -241,6 +242,7 @@ edits and no change to the colour audit:
 | `log.key` | `property` | JSON and logfmt keys, format field names |
 | `log.string` | `string` | quoted strings |
 | `log.number` | `number` | numbers |
+| `log.literal` | `constant.builtin` | JSON's `true`, `false` and `null` (added by L1; the six themes without `constant.builtin` draw it in `constant`'s colour) |
 | `log.id` | `constant` | UUIDs, hex, `opid`, `trace_id`, `span_id`, thread ids |
 | `log.address` | `markup.link.url` | URLs, IPv4 and IPv6, paths |
 | `log.source` | `module` | logger, class, `caller`, source file and line |
@@ -1098,5 +1100,16 @@ decorations. L1 and L5 can be filed first on approval.
    directory enter log mode by name (proposed), or only the listed extensions
    and names?
 
-**Decision:** this record is **proposed**. The user rules on it and on Q1–Q4.
-L1 and L5 can be filed first on approval, and the rest follow §9's order.
+**Decision:** this record is **approved (12-17)**, as proposed. L1 and L5 are
+filed first, and the rest follow §9's order.
+
+### The user's answers (12-17)
+
+1. **Q1:** the `log.*` names are aliases of existing theme colours, as
+   proposed. L1 adds them to fe-syntax's `ALIASES`.
+2. **Q2:** v1 has no folds in the read-only viewer, as §4 says. Viewer
+   folding is undecided and has no card.
+3. **Q3:** lnav-installed formats (`~/.lnav/formats/installed/`) are read by
+   default, as proposed (L10).
+4. **Q4:** Plain Text files under a `log` or `logs` directory enter log mode
+   by name, as proposed (L3).

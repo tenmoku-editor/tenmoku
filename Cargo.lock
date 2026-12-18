@@ -2652,6 +2652,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fe-logstyle"
+version = "0.4.0-preview.9"
+dependencies = [
+ "regex",
+ "regex-automata",
+ "serde_json",
+]
+
+[[package]]
 name = "fe-lsp"
 version = "0.4.0-preview.9"
 dependencies = [

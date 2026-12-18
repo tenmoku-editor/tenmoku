@@ -17,6 +17,7 @@ cargo bench -p fe-project --bench finder          # Cmd-P walk and queries over 
 cargo bench -p fe-project --bench search          # project search over 10k files, 40 MB (~1 min)
 cargo bench -p fe-gpui --bench keystroke          # keystroke to presented frame, by stage (~20 s)
 cargo bench -p fe-gpui --bench minimap            # scroll and typing frames, minimap off and on (~5 min)
+cargo run --release -p fe-logstyle --example line_cost  # log styling per line and per frame (~5 s)
 cargo build --release -p fastedit
 target/release/tenmoku --perf path/to/file       # open, scroll, memory, idle; then quits
 target/release/tenmoku --perf path/to/file --budgets perf-budgets.toml --json perf.json
@@ -1265,9 +1266,9 @@ sample (time over iterations) per case, the lowest of several runs:
 **`10k-rust 50 edits` misses its 50 ms target under this load**: the first
 run, at a load average of about 7, had a mean of 49.9 ms (interval 49.7 to
 50.2 ms), but no run at the load above got a fastest sample under 53 ms.
-Two parses and lowerings of 10,000 rows are about half of it. A follow-up
-should look at lowering and the pre-pass hash; the budget below is set from
-the number here, not the target. Re-measure on a quiet Mac.
+Two parses and lowerings of 10,000 rows are about half of it. T2563
+re-measures it on a quiet Mac and looks at lowering and the pre-pass hash;
+the budget below is set from the number here, not the target.
 
 **Limits defaults.** `max_bytes` stays 256 KiB: parse is 22 ms for a side,
 so the cap alone costs under 50 ms. `max_vertices` is 500,000, down from
@@ -1840,6 +1841,92 @@ calls, as the range over three runs.
   1 MiB is 0.4 to 0.7 ms of scanning, and the rest of the 1 MiB figure is the
   start. It is off the UI thread either way: the design's budget for an
   append is the UI thread's frame, not this.
+
+## Log styling (`cargo run --release -p fe-logstyle --example line_cost`)
+
+The log viewer styles only the rows a frame shows, line by line, with a
+budget of 2 ms of styling a frame (docs/decisions/ywp7wcc7qq-log-viewer.md
+§2). The target is a 64 KiB line in under 2 ms. The example times each
+layer on generated lines: a typical line of about 200 bytes, and 64 KiB
+lines that are token-dense (timestamps, levels, addresses, strings, numbers
+and paths back to back), the densest shape (`1 1 1 …`, a number every two
+bytes), URLs each cut by an unmatched `)`, one 64 KiB URL scheme with no URL
+after it (`a.a.a.…:// `), scheme bytes with numbers (`a.1.a.1.…`), escaped
+quotes (`\" 1 \" 1 …`), English prose, and Cyrillic and Chinese text. A
+line over 8 KiB gets the generic pass only, and a row drawn in slices is
+styled over its slice plus 256 bytes either side, so the structured rows are
+measured at the cap. Three runs at `ccaf79fec` on 2026-12-18, on the 14-core
+M3 Max with a load average of about 19 from other lanes; the fastest of 50
+per run, the range over the runs:
+
+| Pass | Bytes | Time | Spans |
+|---|---|---|---|
+| Generic, typical line | 200 | 0.62 to 1.29 µs | 10 |
+| Generic, token-dense | 64 KiB | 315 to 408 µs | 8,340 |
+| Generic, densest | 64 KiB | 749 to 878 µs | 32,768 |
+| Generic, URLs cut by closers | 64 KiB | 236 to 239 µs | 7,281 |
+| Generic, one long scheme with no URL | 64 KiB | 23 to 45 µs | 0 |
+| Generic, scheme bytes and numbers | 64 KiB | 531 to 616 µs | 16,384 |
+| Generic, escaped quotes | 64 KiB | 140 to 162 µs | 1 |
+| Generic, prose | 64 KiB | 96 to 122 µs | 0 |
+| Generic, non-ASCII text | 64 KiB | 36 to 79 µs | 520 |
+| Generic, a 4 KiB slice of a token-dense row, with margins | 4,608 | 22 to 50 µs | 590 |
+| Generic, an 8 KiB slice of a token-dense row, with margins | 8,704 | 42 to 94 µs | 1,110 |
+| JSON lines, typical line | 190 | 0.21 to 0.50 µs | 17 |
+| JSON lines, at the cap | 8,164 | 12 to 27 µs | 1,186 |
+| logfmt, typical line | 201 | 0.58 to 1.21 µs | 20 |
+| logfmt, at the cap | 8,157 | 32 to 38 µs | 1,244 |
+
+Every 64 KiB shape is under 2 ms, the densest by the least. Styling is
+linear in the line: `generic.rs`'s tests check that eighteen hostile shapes
+(URLs cut by closers, bodyless schemes ending at a space, the line's end or
+a closer, scheme bytes with numbers, escaped double and single quotes,
+unterminated quotes, runs of backslashes, colons and slashes) each style a
+64 KiB line, a middle 8 KiB slice and the last one under 2 ms in release,
+and that 64 KiB costs under ten times 16 KiB in any build. Four earlier
+versions were quadratic, each found in review:
+
+- a URL matched greedily to the next space and trimmed back: 800 ms on the
+  cut-URL line;
+- a rejected scheme retried from its next byte: 3.7 s on the long scheme;
+- an unbounded scheme: 0.31 s on scheme bytes with numbers, every search
+  held open to the run's end for a scheme that might start before its match;
+- a string that had to close: 0.98 s on escaped quotes, each quote tried to
+  the line's end.
+
+A URL is now a scheme of at most 16 bytes, matched, then one forward scan; a
+rejected scheme's text is styled once and skipped; and a string runs to its
+closing quote or, with none, to the end of the bytes (in a whole line, a
+slice and a row's start alike, so long-row facts agree with the whole row).
+
+The generic pass is one regex-automata multi-pattern regex over bytes with
+Unicode off: a match says which pattern matched, so no capture groups are
+resolved. The same patterns as one alternation with a group per kind, which
+the record's table measured, cost more, and Unicode classes far more (same
+runs, the fastest of 20):
+
+| Not used | Bytes | Time |
+|---|---|---|
+| `regex::bytes`, capture groups, ASCII, token-dense | 64 KiB | 1.79 to 2.55 ms |
+| `regex::bytes`, capture groups, ASCII, non-ASCII text | 64 KiB | 211 to 490 µs |
+| `regex::Regex`, capture groups, Unicode, non-ASCII text | 64 KiB | 23.4 to 27.9 ms |
+| `serde_json::Value`, typical JSON line | 190 | 0.62 to 1.33 µs |
+
+**Cold.** The first use in a process: `Styler::prepare`, which compiles the
+generic pass, took 0.92 to 1.87 ms. `detect` calls it, so it runs off the
+UI thread. The first line styled after it took 240 to 533 µs, against about
+0.6 to 1.3 µs warm: the lazy DFA's cache starts empty, and it is per thread,
+so warming it off the UI thread wouldn't help the UI thread's. That one-off
+fits in a frame's budget.
+
+**A frame of long rows.** 60 token-dense 64 KiB rows, each drawn over an
+8 KiB slice, styled through `StyleCache` with `Budget::frame()` until all
+are styled: 3.43 to 6.19 ms of styling in all, over 2 to 4 frames. A frame
+stops once 2 ms is spent and finishes the row it is on, so the most styling
+in one frame was 2.04 to 2.10 ms. Earlier runs at a load average of 21 to 35
+took up to 5 frames, and in one a frame reached 79 ms when a single row's
+styling was descheduled at a load of 35. Detecting JSON lines over a
+1000-line sample took 193 to 195 µs.
 
 ## Config reload (M5) (`cargo test --release -p fastedit --test config_reload_latency -- --ignored --nocapture --test-threads=1`)
 

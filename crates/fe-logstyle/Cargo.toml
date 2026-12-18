@@ -1,0 +1,20 @@
+[package]
+name = "fe-logstyle"
+description = "Line-local log styling: the generic pass, JSON-lines and logfmt lexers, detection, a per-row cache and a frame budget. Must not depend on GPUI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# regex's own engine, for a multi-pattern regex whose matches say which
+# pattern matched (fe-vim depends on it the same way).
+regex-automata = "0.4"
+
+[dev-dependencies]
+regex.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
