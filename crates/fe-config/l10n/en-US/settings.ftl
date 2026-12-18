@@ -436,7 +436,7 @@ settings-editor-semantic_highlighting =
 settings-editor-shade_embedded =
     Shade code in another language than the text around it (a Markdown
     fence, an HTML `<style>` or `<script>`, a template's islands) with a
-    faint ground. Off by default.
+    faint ground. On by default.
 
 settings-editor-smooth_caret =
     Glide a lone caret to where it moves, over 80 ms, when it moves up

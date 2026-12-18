@@ -1450,7 +1450,7 @@ pub struct EditorSettings {
     pub underline_reassigned: bool,
     /// Shade code in another language than the text around it (a Markdown
     /// fence, an HTML `<style>` or `<script>`, a template's islands) with a
-    /// faint ground. Off by default.
+    /// faint ground. On by default.
     pub shade_embedded: bool,
     /// Colour each local variable and parameter by a hash of its name, so the
     /// same name is the same colour everywhere (JetBrains' semantic
@@ -1888,7 +1888,7 @@ impl Default for EditorSettings {
             inline_blame: false,
             bracket_pair_colors: true,
             underline_reassigned: true,
-            shade_embedded: false,
+            shade_embedded: true,
             rainbow_variables: false,
             open_csv_as_table: true,
             diff_mode: DiffMode::default(),

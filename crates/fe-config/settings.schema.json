@@ -859,8 +859,8 @@
           "type": "boolean"
         },
         "shade_embedded": {
-          "default": false,
-          "description": "Shade code in another language than the text around it (a Markdown\nfence, an HTML `<style>` or `<script>`, a template's islands) with a\nfaint ground. Off by default.",
+          "default": true,
+          "description": "Shade code in another language than the text around it (a Markdown\nfence, an HTML `<style>` or `<script>`, a template's islands) with a\nfaint ground. On by default.",
           "type": "boolean"
         },
         "smooth_caret": {
@@ -2659,7 +2659,7 @@
         "render_whitespace": "selection",
         "rulers": [],
         "semantic_highlighting": true,
-        "shade_embedded": false,
+        "shade_embedded": true,
         "smooth_caret": true,
         "soft_wrap": false,
         "spell_check": true,

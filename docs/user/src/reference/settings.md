@@ -631,10 +631,10 @@ Colour code with language servers' semantic tokens over the syntax colours.
 
 ### `editor.shade_embedded`
 
-Shade code in another language than the text around it (a Markdown fence, an HTML `<style>` or `<script>`, a template's islands) with a faint ground. Off by default.
+Shade code in another language than the text around it (a Markdown fence, an HTML `<style>` or `<script>`, a template's islands) with a faint ground. On by default.
 
 - Type: boolean
-- Default: `false`
+- Default: `true`
 
 ### `editor.smooth_caret`
 

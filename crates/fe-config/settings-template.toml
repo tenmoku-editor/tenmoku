@@ -126,7 +126,7 @@
 # underline_reassigned = true
 
 # Shade code in another language than the text around it with a faint ground.
-# shade_embedded = false
+# shade_embedded = true
 
 # Colour each local variable and parameter by a hash of its name.
 # rainbow_variables = false
