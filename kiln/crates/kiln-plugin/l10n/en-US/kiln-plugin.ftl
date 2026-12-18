@@ -27,6 +27,8 @@ kiln-plugin-capability-jobs = run background jobs
 kiln-plugin-capability-language = add completions, hovers and other language features
 kiln-plugin-capability-panels = show panels
 kiln-plugin-capability-panels-realtime = run a timer and read keys while its panel is focused
+kiln-plugin-capability-viewers = show views of the file types it claims
+kiln-plugin-capability-clipboard = copy text you select in its views
 kiln-plugin-capability-tasks = add tasks, and run them
 # `$server` is a language server's name, as in `lsp:rust-analyzer`.
 kiln-plugin-capability-lsp = send requests to the language server { $server }
@@ -97,6 +99,8 @@ kiln-plugin-background-memory-clamped = { $id }: background memory of { $declare
 # `$declared` and `$ceiling` are whole minutes.
 kiln-plugin-background-wall-clamped = { $id }: background wall time of { $declared } min is past what this computer allows, so jobs get { $ceiling } min
 kiln-plugin-manifest-capability = { $id }: { $reason }
+# `$net` is the first `net:` capability as written.
+kiln-plugin-manifest-viewers-with-net = { $id }: a plugin with `viewers` can't also have { $net }: a plugin that shows your files can't reach the network
 # `$reason` is one of the kiln-plugin-panel-* messages below.
 kiln-plugin-manifest-panel = { $id }: [[contributes.plugin.panels]]: { $reason }
 kiln-plugin-panel-not-a-table = each entry must be a table

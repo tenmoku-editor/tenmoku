@@ -61,6 +61,14 @@ pub enum Capability {
     /// focused. Separate from [`Self::Panels`] because it costs the user
     /// something `panels` does not: a repeating call and their keystrokes.
     PanelsRealtime,
+    /// `viewers`: the plugin's `[[contributes.plugin.viewers]]` claim file
+    /// types, and it gets a `document` handle to the file the user opened,
+    /// only. No `fs` grant is implied.
+    Viewers,
+    /// `clipboard`: text the plugin returned may go on the clipboard when the
+    /// user copies a selection in its view. The plugin never writes the
+    /// clipboard itself.
+    Clipboard,
     /// `tasks`: contribute and run tasks.
     Tasks,
     /// `lsp:<server>`: send requests and notifications to the named language
@@ -114,9 +122,11 @@ impl Capability {
             ("panels", None) => Ok(Self::Panels),
             ("panels.realtime", None) => Ok(Self::PanelsRealtime),
             ("tasks", None) => Ok(Self::Tasks),
+            ("viewers", None) => Ok(Self::Viewers),
+            ("clipboard", None) => Ok(Self::Clipboard),
             (
                 "buffer.read" | "buffer.write" | "commands" | "decorations" | "status" | "jobs"
-                | "language" | "panels" | "panels.realtime" | "tasks",
+                | "language" | "panels" | "panels.realtime" | "tasks" | "viewers" | "clipboard",
                 Some(_),
             ) => Err(invalid("this capability takes no argument")),
             ("fs.read", Some(scope)) => Ok(Self::FsRead(parse_scope(scope).map_err(invalid)?)),
@@ -268,6 +278,8 @@ impl fmt::Display for Capability {
             Self::Panels => f.write_str("panels"),
             Self::PanelsRealtime => f.write_str("panels.realtime"),
             Self::Tasks => f.write_str("tasks"),
+            Self::Viewers => f.write_str("viewers"),
+            Self::Clipboard => f.write_str("clipboard"),
             Self::Lsp(server) => write!(f, "lsp:{server}"),
         }
     }

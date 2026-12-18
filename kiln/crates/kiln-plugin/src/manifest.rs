@@ -92,6 +92,13 @@ pub enum PluginManifestError {
         key: &'static str,
         reason: BackgroundError,
     },
+    /// The manifest asks for `viewers` and a `net:` capability: a plugin that
+    /// shows the user's files may not reach the network. `net` is the first
+    /// `net:` capability as written.
+    ViewersWithNet {
+        id: String,
+        net: String,
+    },
     Capability {
         id: String,
         #[source]
@@ -148,6 +155,9 @@ impl std::fmt::Display for PluginManifestError {
                 key = *key,
                 reason = reason.to_string()
             ),
+            Self::ViewersWithNet { id, net } => {
+                tr!("kiln-plugin-manifest-viewers-with-net", id = id, net = net)
+            }
             Self::Capability { id, source } => tr!(
                 "kiln-plugin-manifest-capability",
                 id = id,
@@ -664,6 +674,8 @@ impl PluginManifest {
         })?;
         let mut capabilities = Grants::new();
         let mut warnings = Vec::new();
+        // The first `net:` capability in the order the manifest wrote them.
+        let mut first_net = None;
         match entry.get("capabilities") {
             None => {}
             Some(Value::Array(items)) => {
@@ -678,12 +690,23 @@ impl PluginManifest {
                         }
                     })?;
                     warnings.extend(capability.warning());
+                    if first_net.is_none() && matches!(capability, Capability::Net(_)) {
+                        first_net = Some(capability.to_string());
+                    }
                     capabilities.insert(capability);
                 }
             }
             Some(_) => {
                 return Err(PluginManifestError::CapabilitiesNotStrings { id: id.clone() });
             }
+        }
+        if capabilities.allows(&Capability::Viewers)
+            && let Some(net) = first_net
+        {
+            return Err(PluginManifestError::ViewersWithNet {
+                id: id.clone(),
+                net,
+            });
         }
         let signature = match entry.get("signature") {
             None => None,

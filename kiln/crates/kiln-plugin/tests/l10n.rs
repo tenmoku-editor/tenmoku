@@ -599,6 +599,8 @@ fn en_us_errors_and_prompt_text_are_unchanged() {
                 "run a timer and read keys while its panel is focused".into()
             }
             Capability::Tasks => "add tasks, and run them".into(),
+            Capability::Viewers => "show views of the file types it claims".into(),
+            Capability::Clipboard => "copy text you select in its views".into(),
             Capability::Lsp(server) => format!("send requests to the language server {server}"),
         }
     }
@@ -623,6 +625,8 @@ fn en_us_errors_and_prompt_text_are_unchanged() {
         Capability::Panels,
         Capability::PanelsRealtime,
         Capability::Tasks,
+        Capability::Viewers,
+        Capability::Clipboard,
         Capability::Lsp("rust-analyzer".into()),
     ];
     let mut seen: Vec<String> = Vec::new();
@@ -641,7 +645,7 @@ fn en_us_errors_and_prompt_text_are_unchanged() {
     }
     assert_eq!(
         seen.len(),
-        17,
+        19,
         "every arm of pinned_english must be exercised"
     );
     let warnings = [
