@@ -1,8 +1,9 @@
-.text                        ; This file opens with a directive, not a comment:
-.globl _start                ; tree-sitter-asm allows a newline only between
-.align 4                     ; items, so a blank or comment first line parses
-                             ; as an ERROR. Most real assembly opens that way,
-                             ; which this sample therefore cannot do.
+; A file header, as hand-written assembly has: a comment block, then a
+; blank line, before the first directive.
+
+.text
+.globl _start
+.align 4
 
 /*
  * Block comments are C style, and may span lines.
@@ -78,3 +79,5 @@ aarch64_narrow:
     add w1, w1, w2
     fadd v0.4s, v1.4s, v2.4s
     mov x0, xzr
+    mov w30, wzr
+    mov w31, x00             ; no such registers: symbols

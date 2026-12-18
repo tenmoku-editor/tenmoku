@@ -26,7 +26,7 @@
 ; general-purpose, instruction pointer, segment, vector, mask, x87, control and
 ; debug registers; ARM's, AArch64's and RISC-V's.
 ((reg) @type.builtin
-  (#match? @type.builtin "(?i)^(%.+|[a-d][lhx]|[re]([a-d]x|si|di|bp|sp|ip)|si|di|bp|(si|di|bp|sp)l|r([0-9]|1[0-5])|r([89]|1[0-5])[bwd]|[c-gs]s|[xyz]mm([12]?[0-9]|3[01])|k[0-7]|st[0-7]|[cd]r([0-9]|1[0-5])|sp|lr|pc|fp|ip|cpsr|[xwvbhsdq]([12]?[0-9]|3[01])|[wx]zr|zero|ra|gp|tp|t[0-6]|s([0-9]|1[01])|a[0-7]|f([12]?[0-9]|3[01]))$"))
+  (#match? @type.builtin "(?i)^(%.+|[a-d][lhx]|[re]([a-d]x|si|di|bp|sp|ip)|si|di|bp|(si|di|bp|sp)l|r([0-9]|1[0-5])|r([89]|1[0-5])[bwd]|[c-gs]s|[xyz]mm([12]?[0-9]|3[01])|k[0-7]|st[0-7]|[cd]r([0-9]|1[0-5])|sp|lr|pc|fp|ip|cpsr|[xvbhsdq]([12]?[0-9]|3[01])|w([12]?[0-9]|30)|[wx]zr|zero|ra|gp|tp|t[0-6]|s([0-9]|1[01])|a[0-7]|f([12]?[0-9]|3[01]))$"))
 
 ; An AArch64 vector register with its arrangement (`v0.4s`) is no `(reg)`.
 ((ident) @type.builtin

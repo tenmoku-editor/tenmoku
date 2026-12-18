@@ -5,3 +5,6 @@ rev = "839741fef4dab5128952334624905c82b40c7133"
 src = "src"
 # The export tree_sitter_asm.
 grammar = "asm"
+# tree-sitter-asm allows a newline only between items, so a blank or comment
+# first line parses as an ERROR. Drop this once `rev` has the fix.
+patches = ["leading-newlines.patch"]
