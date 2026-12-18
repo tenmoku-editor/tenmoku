@@ -19,7 +19,9 @@
 //! returns a step: from Connecting, it cancels the connect and goes back to
 //! Host with the field as it was. A link no window uses closes with the
 //! sheet's leaving it ([`remote_window::leave_from_sheet`]). A connect that
-//! fails goes back to Host too; its notice says why (errors are part 4's).
+//! fails shows the error step in the status line's place ([`Failure`]): the
+//! cause's icon and message, and its actions, the first the default (Enter),
+//! Show Log on the left. Retry dials again, Back returns to Host.
 //!
 //! The sheet shows in the window's modal layer, which shows one modal at a
 //! time: a sign-in prompt for the connect takes the layer, and the sheet
@@ -38,7 +40,7 @@
 use std::{collections::HashMap, ops::Range, path::PathBuf};
 
 use fe_host::{HostId, RemotePath};
-use fe_remote_client::{Fetching, State};
+use fe_remote_client::{ConnectError, FetchError, Fetching, State};
 use fe_ui::{
     ActiveTheme as _, Button, CODE_SMALL, FamilySlot, FontFamilies, Icon, IconRef, ListRow, NavKey,
     Role, RowState, Spinner, TextField, TextFieldEvent, UI_BODY, UI_HEADING, UI_SMALL, height,
@@ -187,9 +189,186 @@ enum Step {
     Connecting(Connecting),
 }
 
+/// What a failed connect's error step has an action for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ErrorAction {
+    Retry,
+    Back,
+    ShowLog,
+    OpenSettings,
+}
+
+impl ErrorAction {
+    fn label(self) -> SharedString {
+        match self {
+            ErrorAction::Retry => tr!("workbench-remote-connect-retry"),
+            ErrorAction::Back => tr!("workbench-remote-connect-back"),
+            ErrorAction::ShowLog => tr!("workbench-remote-connect-show-log"),
+            ErrorAction::OpenSettings => tr!("workbench-remote-connect-open-settings"),
+        }
+    }
+
+    fn text(self) -> kiln_l10n::Text {
+        match self {
+            ErrorAction::Retry => text!("workbench-remote-connect-retry"),
+            ErrorAction::Back => text!("workbench-remote-connect-back"),
+            ErrorAction::ShowLog => text!("workbench-remote-connect-show-log"),
+            ErrorAction::OpenSettings => text!("workbench-remote-connect-open-settings"),
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            ErrorAction::Retry => verbatim!("remote-connect-retry"),
+            ErrorAction::Back => verbatim!("remote-connect-back"),
+            ErrorAction::ShowLog => verbatim!("remote-connect-show-log"),
+            ErrorAction::OpenSettings => verbatim!("remote-connect-open-settings"),
+        }
+    }
+}
+
+/// A failed connect as the error step shows it (design-system.md, the Open
+/// Remote sheet's Errors).
+#[derive(Clone, Debug)]
+struct Failure {
+    /// A changed host key: `shield-alert`, not `circle-x`.
+    host_key: bool,
+    /// The message, up to ssh's own words.
+    lead: SharedString,
+    /// ssh's own words, in small code.
+    code: Option<String>,
+    /// The actions, the first the default; Show Log shows on the left.
+    actions: Vec<ErrorAction>,
+}
+
+impl Failure {
+    /// How `error` shows; none for a cancelled connect, which isn't one.
+    fn of(error: &ConnectError) -> Option<Failure> {
+        use ErrorAction::{Back, OpenSettings, Retry, ShowLog};
+        let (lead, code, actions): (SharedString, Option<String>, &[ErrorAction]) = match error {
+            ConnectError::Cancelled { .. } => return None,
+            ConnectError::Ssh { host, line } => (
+                tr!("workbench-remote-error-ssh", host = host.as_str()),
+                Some(line.clone()),
+                &[Retry, Back, ShowLog],
+            ),
+            ConnectError::SignIn { host } => (
+                tr!("workbench-remote-error-sign-in", host = host.as_str()),
+                None,
+                &[Retry, Back, ShowLog],
+            ),
+            ConnectError::HostKeyChanged { host } => (
+                tr!("workbench-remote-error-host-key", host = host.as_str()),
+                None,
+                &[Back, ShowLog],
+            ),
+            ConnectError::Unsupported { os, arch } => (
+                tr!(
+                    "workbench-remote-error-unsupported",
+                    os = os.as_str(),
+                    arch = arch.as_str()
+                ),
+                None,
+                &[Back],
+            ),
+            ConnectError::NoRelease { asset } => (
+                tr!("workbench-remote-error-no-release", asset = asset.name()),
+                None,
+                &[OpenSettings, Back],
+            ),
+            ConnectError::Archive { .. } => match FetchError::of(error) {
+                Some(FetchError::Download { version, error }) => (
+                    tr!(
+                        "workbench-remote-error-download",
+                        version = version.as_str(),
+                        error = error.to_string()
+                    ),
+                    None,
+                    &[Retry, OpenSettings, Back],
+                ),
+                Some(FetchError::Verify(_)) => (
+                    tr!("workbench-remote-error-verify"),
+                    None,
+                    &[Retry, Back, ShowLog],
+                ),
+                Some(FetchError::Cache {
+                    version,
+                    dir,
+                    error,
+                    ..
+                }) => (
+                    tr!(
+                        "workbench-remote-error-cache",
+                        version = version.as_str(),
+                        dir = dir.display().to_string(),
+                        error = error.to_string()
+                    ),
+                    None,
+                    &[Retry, Back, ShowLog],
+                ),
+                _ => (
+                    tr!("workbench-remote-error-other", message = error.to_string()),
+                    None,
+                    &[Retry, Back, ShowLog],
+                ),
+            },
+            ConnectError::Install { host, message } => (
+                tr!("workbench-remote-error-install", host = host.as_str()),
+                Some(message.clone()),
+                &[Back, ShowLog],
+            ),
+            ConnectError::DevServerBuild { theirs, ours } => (
+                tr!(
+                    "workbench-remote-error-dev-server-build",
+                    theirs = theirs.as_str(),
+                    ours = ours.as_str()
+                ),
+                None,
+                &[OpenSettings, Back, ShowLog],
+            ),
+            ConnectError::DevServer { path, error } => (
+                tr!(
+                    "workbench-remote-error-dev-server",
+                    path = path.display().to_string(),
+                    error = error.to_string()
+                ),
+                None,
+                &[OpenSettings, Back, ShowLog],
+            ),
+            ConnectError::StillRefused { host, .. } => (
+                tr!("workbench-remote-error-still-refused", host = host.as_str()),
+                None,
+                &[Back, ShowLog],
+            ),
+            ConnectError::Handshake { .. } => (
+                tr!("workbench-remote-error-other", message = error.to_string()),
+                None,
+                &[Retry, Back, ShowLog],
+            ),
+            ConnectError::Spawn { .. }
+            | ConnectError::Build { .. }
+            | ConnectError::Bootstrap { .. } => (
+                tr!("workbench-remote-error-other", message = error.to_string()),
+                None,
+                &[Back, ShowLog],
+            ),
+        };
+        Some(Failure {
+            host_key: matches!(error, ConnectError::HostKeyChanged { .. }),
+            lead,
+            code,
+            actions: actions.to_vec(),
+        })
+    }
+}
+
 /// A connect the sheet follows.
 struct Connecting {
     link: Entity<RemoteLink>,
+    /// What it dials, for Retry.
+    target: Box<(HostId, RemotePath)>,
+    /// Why it failed, once it has: the error step replaces the status.
+    failure: Option<Failure>,
     /// The host as typed, as the lines name it.
     host: String,
     _changed: Subscription,
@@ -584,6 +763,8 @@ impl ConnectSheet {
         let changed = cx.observe(&link, |sheet, link, cx| sheet.link_changed(&link, cx));
         self.step = Step::Connecting(Connecting {
             link,
+            target: Box::new((host, path)),
+            failure: None,
             host: label,
             _changed: changed,
         });
@@ -621,6 +802,13 @@ impl ConnectSheet {
         if cancelled {
             self.close_sheet(cx);
         } else if failed {
+            let shown = link.read(cx).failure().and_then(Failure::of);
+            if let (Some(failure), Step::Connecting(connecting)) = (shown, &mut self.step) {
+                connecting.failure = Some(failure);
+                self.focus_body(cx);
+                cx.notify();
+                return;
+            }
             self.return_to_host(false, cx);
             let field = self.field.focus_handle(cx);
             (self
@@ -629,6 +817,58 @@ impl ConnectSheet {
             .ok();
         }
         cx.notify();
+    }
+
+    /// Focus to the Connecting step's body.
+    fn focus_body(&self, cx: &mut Context<Self>) {
+        let body = self.body.clone();
+        (self
+            .window
+            .update(cx, |_, window, cx| window.focus(&body, cx)))
+        .ok();
+    }
+
+    /// The error step's action.
+    fn run_error_action(
+        &mut self,
+        action: ErrorAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ErrorAction::Back => self.back(window, cx),
+            ErrorAction::ShowLog => self.show_log(window, cx),
+            ErrorAction::Retry => {
+                let Step::Connecting(connecting) = &mut self.step else {
+                    return;
+                };
+                connecting.failure = None;
+                let (host, path) = (*connecting.target).clone();
+                remote_window::connect_for_sheet(
+                    &host,
+                    &path,
+                    self.workbench.clone(),
+                    self.window,
+                    cx,
+                );
+                window.focus(&self.body, cx);
+                cx.notify();
+            }
+            ErrorAction::OpenSettings => {
+                self.close_sheet(cx);
+                if let Some(workbench) = self.workbench.upgrade() {
+                    workbench.update(cx, |workbench, cx| workbench.open_settings_ui(window, cx));
+                }
+            }
+        }
+    }
+
+    /// The error step's default action.
+    fn default_action(&self) -> Option<ErrorAction> {
+        match &self.step {
+            Step::Connecting(connecting) => connecting.failure.as_ref()?.actions.first().copied(),
+            Step::Host => None,
+        }
     }
 
     /// Back to the Host step, leaving the link, the field as it was. With
@@ -708,6 +948,10 @@ impl ConnectSheet {
         let host = matches!(self.step, Step::Host);
         match keystroke.key.as_str() {
             "escape" => self.close(window, cx),
+            "enter" if self.default_action().is_some() => {
+                let action = self.default_action().expect("checked");
+                self.run_error_action(action, window, cx)
+            }
             _ if host && self.navigate(event, cx) => {}
             "tab" if host && self.list_shows() => self.take(self.selected.unwrap_or(0), cx),
             _ => return,
@@ -719,6 +963,7 @@ impl ConnectSheet {
     pub(crate) fn status(&self, cx: &App) -> Option<Status> {
         match &self.step {
             Step::Host => None,
+            Step::Connecting(connecting) if connecting.failure.is_some() => None,
             Step::Connecting(connecting) => Some(Status::of(connecting.link.read(cx))),
         }
     }
@@ -727,7 +972,9 @@ impl ConnectSheet {
     fn footnote(&self, cx: &App) -> bool {
         match &self.step {
             Step::Host => false,
-            Step::Connecting(connecting) => connecting.link.read(cx).installs(),
+            Step::Connecting(connecting) => {
+                connecting.failure.is_none() && connecting.link.read(cx).installs()
+            }
         }
     }
 
@@ -881,7 +1128,58 @@ impl ConnectSheet {
             .into_any_element()
     }
 
+    /// The error step's message, in the status line's place.
+    fn render_error(&self, failure: &Failure, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let (icon, selector) = match failure.host_key {
+            true => (
+                Icon::ShieldAlert,
+                verbatim!("remote-connect-error-shield-alert"),
+            ),
+            false => (Icon::CircleX, verbatim!("remote-connect-error-circle-x")),
+        };
+        let code = code_family(cx);
+        div()
+            .track_focus(&self.body)
+            .debug_selector(|| verbatim!("remote-connect-error").to_owned())
+            .flex()
+            .items_start()
+            .gap_2()
+            .child(
+                div()
+                    .debug_selector(|| selector.to_owned())
+                    .flex_none()
+                    .child(IconRef::Bundled(icon).element(SPINNER, colors.status.error)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(UI_BODY.size)
+                    .line_height(UI_BODY.line_height)
+                    .text_color(colors.text.primary)
+                    .child(failure.lead.clone())
+                    .when_some(failure.code.clone(), |message, line| {
+                        message.child(" ").child(
+                            div()
+                                .font_family(code)
+                                .text_size(CODE_SMALL.size)
+                                .child(line),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_connecting(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if let Step::Connecting(Connecting {
+            failure: Some(failure),
+            ..
+        }) = &self.step
+        {
+            let failure = failure.clone();
+            return self.render_error(&failure, cx);
+        }
         let colors = cx.theme().colors;
         let host = match &self.step {
             Step::Connecting(connecting) => connecting.host.clone(),
@@ -967,6 +1265,31 @@ impl ConnectSheet {
                     .into_any_element(),
                 ],
             ),
+            Step::Connecting(Connecting {
+                failure: Some(failure),
+                ..
+            }) => {
+                let button = |action: ErrorAction, cx: &mut Context<Self>| {
+                    let button = Button::new(action.id(), action.text()).on_click(cx.listener(
+                        move |sheet, _, window, cx| sheet.run_error_action(action, window, cx),
+                    ));
+                    match failure.actions.first() == Some(&action) {
+                        true => button.primary(),
+                        false => button,
+                    }
+                    .into_any_element()
+                };
+                let left = (failure.actions.iter())
+                    .filter(|action| **action == ErrorAction::ShowLog)
+                    .map(|action| button(*action, cx))
+                    .collect();
+                // The default sits last, as Connect does.
+                let right = (failure.actions.iter().rev())
+                    .filter(|action| **action != ErrorAction::ShowLog)
+                    .map(|action| button(*action, cx))
+                    .collect();
+                (left, right)
+            }
             Step::Connecting(_) => (
                 vec![
                     Button::new(
@@ -1143,9 +1466,35 @@ impl ConnectSheet {
         })
     }
 
-    /// Whether it's on the Connecting step.
+    /// Whether it's on the Connecting step, not showing an error.
     pub(crate) fn is_connecting(&self) -> bool {
-        matches!(self.step, Step::Connecting(_))
+        matches!(&self.step, Step::Connecting(connecting) if connecting.failure.is_none())
+    }
+
+    /// The error step as drawn, without isolation marks: whether it's the
+    /// changed host key's, the message, and the actions' labels, the default
+    /// first.
+    pub(crate) fn error_shown(&self) -> Option<(bool, String, Vec<String>)> {
+        let Step::Connecting(Connecting {
+            failure: Some(failure),
+            ..
+        }) = &self.step
+        else {
+            return None;
+        };
+        let mut message = failure.lead.to_string();
+        if let Some(code) = &failure.code {
+            message.push(' ');
+            message.push_str(code);
+        }
+        let labels = (failure.actions.iter())
+            .map(|action| kiln_l10n::strip_isolates(&action.label()).into_owned())
+            .collect();
+        Some((
+            failure.host_key,
+            kiln_l10n::strip_isolates(&message).into_owned(),
+            labels,
+        ))
     }
 
     /// The footnote's Learn more, for a test to focus.

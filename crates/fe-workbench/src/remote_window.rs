@@ -380,6 +380,8 @@ pub(crate) struct RemoteLink {
     sheets: Vec<(AnyWindowHandle, WeakEntity<Workbench>)>,
     /// The user cancelled a sign-in prompt of the connect in progress.
     sign_in_cancelled: bool,
+    /// Why the last connect failed, until the next starts.
+    failure: Option<fe_remote_client::ConnectError>,
     /// The connect's latest finer step, for the sheet's status line; none
     /// before the connect tells one.
     connect_step: Option<ConnectStep>,
@@ -437,6 +439,7 @@ impl RemoteLink {
             prompting: None,
             sheets: Vec::new(),
             sign_in_cancelled: false,
+            failure: None,
             connect_step: None,
             installs: false,
             on_connected: Vec::new(),
@@ -539,6 +542,11 @@ impl RemoteLink {
         self.dialing
     }
 
+    /// Why the last connect failed, until the next starts.
+    pub(crate) fn failure(&self) -> Option<&fe_remote_client::ConnectError> {
+        self.failure.as_ref()
+    }
+
     /// Whether the user cancelled a sign-in prompt of the connect in
     /// progress, or the last.
     pub(crate) fn sign_in_cancelled(&self) -> bool {
@@ -605,6 +613,7 @@ impl RemoteLink {
         self.reconnecting = None;
         self.fresh = false;
         self.prompting = prompting;
+        self.failure = None;
         self.state = PillState::Connecting;
         self.log.clear();
         #[cfg(unix)]
@@ -829,6 +838,7 @@ impl RemoteLink {
                 self.log = failed.log;
                 self.note(&error);
                 log::warn!("can't connect to {}: {error}", self.host);
+                self.failure = Some(failed.error);
                 self.disconnected(cx);
                 let title = tr!("workbench-remote-cant-connect", host = self.host_label());
                 Workbench::notify(cx, log::Level::Error, title.to_string(), Some(error));

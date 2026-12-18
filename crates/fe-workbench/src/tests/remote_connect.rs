@@ -697,8 +697,8 @@ fn two_sheets_share_a_link(cx: &mut TestAppContext) {
     );
 }
 
-/// A connect that fails goes back to Host with the field focused, so the
-/// keyboard can change it and connect again.
+/// A connect that fails shows its error; Back returns to Host with the field
+/// focused, so the keyboard can change it and connect again.
 #[gpui::test]
 fn a_failed_connect_returns_to_the_focused_field(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -725,6 +725,13 @@ fn a_failed_connect_returns_to_the_focused_field(cx: &mut TestAppContext) {
     press("enter", cx);
     assert!(!sheet.read_with(cx, |sheet, _| sheet.is_connecting()));
     assert_eq!(modal(&workbench, cx), Some(REMOTE_CONNECT));
+    assert!(
+        sheet
+            .read_with(cx, |sheet, _| sheet.error_shown())
+            .is_some()
+    );
+    sheet.update_in(cx, |sheet, window, cx| sheet.back(window, cx));
+    draw(cx);
     type_text("2", cx);
     assert_eq!(
         sheet.read_with(cx, |sheet, cx| sheet.host_text(cx)),

@@ -314,6 +314,7 @@ mod references_landing;
 mod references_panel;
 mod remote_connect;
 mod remote_connect_cancel;
+mod remote_connect_errors;
 mod remote_connect_hosts;
 #[cfg(unix)]
 mod remote_debug_discovery;

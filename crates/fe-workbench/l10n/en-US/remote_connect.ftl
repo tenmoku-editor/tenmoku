@@ -13,6 +13,8 @@ workbench-remote-connect-connect = Connect
 workbench-remote-connect-cancel = Cancel
 workbench-remote-connect-back = Back
 workbench-remote-connect-show-log = Show Log
+workbench-remote-connect-retry = Retry
+workbench-remote-connect-open-settings = Open Settings
 
 ## The Host step
 
@@ -61,3 +63,25 @@ workbench-remote-connect-connected = Connected to { $host }
 workbench-remote-connect-footnote = Tenmoku installs its server in ~/.cache/tenmoku-server on { $host }. It runs only while you're connected.
 # The link after the footnote, to the documentation.
 workbench-remote-connect-learn-more = Learn more
+
+## The error step: one message for each cause of a failed connect
+
+# ssh's last stderr line follows, in code.
+workbench-remote-error-ssh = Couldn't connect to { $host }:
+workbench-remote-error-sign-in = { $host } didn't accept the sign-in.
+workbench-remote-error-host-key = The host key for { $host } has changed. This could mean someone is intercepting the connection. Tenmoku won't connect until the key in ~/.ssh/known_hosts is fixed.
+# $os and $arch are what uname says of the host.
+workbench-remote-error-unsupported = tenmoku-server isn't built for { $os } { $arch }.
+# $asset is the platform build (linux-x86_64).
+workbench-remote-error-no-release = This development build has no matching tenmoku-server release. Set remote.dev_server to a server built for { $asset }.
+workbench-remote-error-download = Couldn't download tenmoku-server { $version }: { $error }
+workbench-remote-error-verify = The downloaded tenmoku-server failed its signature check and was deleted.
+workbench-remote-error-cache = Couldn't keep tenmoku-server { $version } in { $dir }: { $error }
+# Why the install failed follows, in code.
+workbench-remote-error-install = Couldn't install on { $host }:
+workbench-remote-error-dev-server-build = remote.dev_server is build { $theirs }, this client is { $ours }. Build it from the same checkout.
+workbench-remote-error-dev-server = Couldn't read remote.dev_server { $path }: { $error }
+# The handshake was refused again, after the server was installed again.
+workbench-remote-error-still-refused = tenmoku-server on { $host } still refused the connection after reinstalling.
+# A cause with no words of its own: the library's message.
+workbench-remote-error-other = { $message }
