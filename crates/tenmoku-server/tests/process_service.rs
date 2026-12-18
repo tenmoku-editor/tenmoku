@@ -625,10 +625,19 @@ fn session_on_a_login_path() -> (tempfile::TempDir, Mux, String) {
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let shell = login_shell(&dir_path, &path);
+    // The shell runs at once, so one starved past fe-lsp's 2 s limit (which
+    // isn't what is tested) is tried again, with no deadline of this test's
+    // own: the runner's timeout stops one that can never give its PATH.
+    let login = loop {
+        let login = Arc::new(fe_lsp::LoginPath::new(&shell));
+        if login.path().is_some() {
+            break login;
+        }
+    };
     let hosts = Hosts {
-        process: Arc::new(LocalProcess::with_login_shell(Arc::new(HostShell::new(
-            shell,
-        )))),
+        process: Arc::new(LocalProcess::with_login_shell(Arc::new(
+            HostShell::from_login(login),
+        ))),
         ..Hosts::local()
     };
     (dir, session_with(hosts), path)

@@ -86,6 +86,12 @@ impl HostShell {
         HostShell(Some(Arc::new(LoginPath::new(shell))))
     }
 
+    /// A login shell already run: one whose `PATH` a test has checked it
+    /// gave, so load can't have starved it past fe-lsp's limit.
+    pub fn from_login(login: Arc<LoginPath>) -> HostShell {
+        HostShell(Some(login))
+    }
+
     fn login(&self) -> &LoginPath {
         self.0.as_deref().unwrap_or_else(|| LoginPath::system())
     }
