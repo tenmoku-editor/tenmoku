@@ -226,6 +226,52 @@ fn save_as_to_a_new_path_ends_the_wait_for_the_old_path(cx: &mut TestAppContext)
     assert_eq!(told(&mut client), CLOSED);
 }
 
+/// `--diff <dirA> <dirB> --wait` through [`serve`]: the wait holds while
+/// the folder compare's tab is open, and ends when it closes.
+#[gpui::test]
+fn a_folder_compare_wait_ends_when_its_tab_closes(cx: &mut TestAppContext) {
+    let (dir, a, _) = project();
+    let root = a.parent().unwrap().to_owned();
+    let (left, right) = (root.join("l"), root.join("r"));
+    for folder in [&left, &right] {
+        fs::create_dir(folder).unwrap();
+    }
+    fs::write(left.join("x.txt"), "one\n").unwrap();
+    fs::write(right.join("x.txt"), "two\n").unwrap();
+    init_app(cx);
+    let window = open_window(&root, cx);
+
+    let request = Request {
+        targets: Vec::new(),
+        new_window: false,
+        wait: true,
+        cwd: root.clone(),
+        diff: Some([left.clone(), right.clone()]),
+    };
+    let (handoff, mut client) = Handoff::pair(request);
+    client.set_nonblocking(true).unwrap();
+    let no_window = |_: Option<PathBuf>, _: &mut App| -> Option<WindowHandle<Workbench>> {
+        panic!("no new window: the window's root holds the right folder")
+    };
+    cx.update(|cx| serve(handoff, cx, no_window));
+    cx.run_until_parked();
+    let has = window
+        .read_with(cx, |workbench, cx| workbench.has_compare(&left, &right, cx))
+        .unwrap();
+    assert!(has, "the folder compare is open in the window");
+    let said = told(&mut client);
+    assert_eq!(
+        said, "{\"ok\":true,\"diff\":true}\n",
+        "taken as a diff, not closed"
+    );
+    cx.update(|cx| assert_eq!(pending(cx), 1));
+
+    run("workbench.close_tab", window, cx);
+    assert_eq!(told(&mut client), CLOSED);
+    cx.update(|cx| assert_eq!(pending(cx), 0));
+    drop(dir);
+}
+
 #[gpui::test]
 fn folders_and_no_targets_reply_at_once(cx: &mut TestAppContext) {
     let (_dir, a, _) = project();

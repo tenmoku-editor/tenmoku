@@ -59,7 +59,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fe_workbench::{DocumentRoute, Workbench, route_document};
+use fe_workbench::{DocumentRoute, Workbench, route_document, route_folder_compare};
 use gpui::{App, Task, WindowHandle};
 use serde::{Deserialize, Serialize};
 
@@ -469,6 +469,14 @@ impl Handoff {
         if wait {
             waiter.closed();
         }
+    }
+
+    /// A handoff of `request` and the client's end of its connection, for
+    /// tests that serve one without a listener.
+    #[cfg(all(test, unix))]
+    pub(crate) fn pair(request: Request) -> (Self, UnixStream) {
+        let (stream, client) = UnixStream::pair().unwrap();
+        (Self { request, stream }, client)
     }
 
     /// Tells the client the request is taken, keeping the connection to say
@@ -1084,7 +1092,9 @@ fn route_diff(
 ) -> Task<()> {
     let [left, right] = diff;
     let window = if new_window {
-        opener(right.parent().map(Path::to_owned), cx)
+        opener(diff_root(&right), cx)
+    } else if right.is_dir() {
+        folder_window(&right, opener, cx)
     } else {
         // Local files: a remote window on the same path is the host's
         // folder, not this one, and refuses a compare.
@@ -1104,15 +1114,33 @@ fn route_diff(
     }
 }
 
-/// The window [`route_document`] says `path` opens in, a new one if need be,
-/// and the file to open there, if any; among local windows only if
-/// `local_only`.
-fn document_window(
-    path: &Path,
-    local_only: bool,
+/// The root a launch of `--diff` opens on: the right one's parent, files
+/// and folders alike.
+fn diff_root(right: &Path) -> Option<PathBuf> {
+    right.parent().map(Path::to_owned)
+}
+
+/// The window a launch of `--diff` on the folder `right` opens in: the
+/// local window whose root holds it (the deepest), else a new one on its
+/// parent, as for a file; not one rooted at the folder itself, which
+/// [`route_document`] gives a folder ([`route_folder_compare`]).
+fn folder_window(
+    right: &Path,
     new_window: &impl Fn(Option<PathBuf>, &mut App) -> Option<WindowHandle<Workbench>>,
     cx: &mut App,
-) -> Option<(WindowHandle<Workbench>, Option<PathBuf>)> {
+) -> Option<WindowHandle<Workbench>> {
+    let (windows, roots) = local_windows(true, cx);
+    match route_folder_compare(right, &roots) {
+        Some(window) => Some(windows[window]),
+        None => new_window(diff_root(right).or(Some(right.to_owned())), cx),
+    }
+}
+
+/// The live windows, among local ones only if `local_only`, and their roots.
+fn local_windows(
+    local_only: bool,
+    cx: &mut App,
+) -> (Vec<WindowHandle<Workbench>>, Vec<Option<PathBuf>>) {
     let remote = |window: &WindowHandle<Workbench>, cx: &App| {
         let location = window.read_with(cx, |workbench, _| workbench.location().cloned());
         location
@@ -1132,6 +1160,19 @@ fn document_window(
                 .flatten()
         })
         .collect();
+    (windows, roots)
+}
+
+/// The window [`route_document`] says `path` opens in, a new one if need be,
+/// and the file to open there, if any; among local windows only if
+/// `local_only`.
+fn document_window(
+    path: &Path,
+    local_only: bool,
+    new_window: &impl Fn(Option<PathBuf>, &mut App) -> Option<WindowHandle<Workbench>>,
+    cx: &mut App,
+) -> Option<(WindowHandle<Workbench>, Option<PathBuf>)> {
+    let (windows, roots) = local_windows(local_only, cx);
     match route_document(path, &roots) {
         DocumentRoute::Window { window, file } => Some((windows[window], file)),
         DocumentRoute::NewWindow { root, file } => Some((new_window(Some(root), cx)?, file)),
@@ -1194,3 +1235,7 @@ mod tests;
 #[cfg(test)]
 #[path = "ipc_diff_tests.rs"]
 mod diff_tests;
+
+#[cfg(test)]
+#[path = "ipc_diff_folders_tests.rs"]
+mod diff_folders_tests;

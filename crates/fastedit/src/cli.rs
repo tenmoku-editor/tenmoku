@@ -4,9 +4,9 @@
 //! (docs/decisions/j8wvgszah0-remote-development.md § 6).
 //!
 //! `--diff <left> <right>` (`-d`), as VS Code's `code --diff`, compares two
-//! existing local files instead, `left` read-only
+//! existing local files, or two folders, instead, `left` read-only
 //! ([`fe_workbench::Workbench::open_compare`]): its paths take no position,
-//! and anything else, a folder included, is an error ([`DiffError`]).
+//! and anything else, a folder with a file included, is an error ([`DiffError`]).
 
 use fe_config::recent::{LocationError, ProjectLocation};
 use kiln_l10n::{tr, verbatim};
@@ -249,6 +249,7 @@ impl Cli {
     /// file would have it, and there's no file to open: the compare opens there.
     pub(crate) fn plan(self) -> Plan {
         if let Some([_, right]) = &self.diff {
+            // A file or a folder alike: the root is its parent.
             let root = right.parent().map(Path::to_owned);
             return Plan {
                 root,
@@ -424,24 +425,30 @@ fn parse_in(mut args: Vec<OsString>, cwd: &Path) -> Result<Cli, CliError> {
 }
 
 /// `--diff`'s `paths`, made absolute against `cwd`, if they're two existing
-/// local regular files, or links to them.
+/// local regular files or two folders, or links to them.
 fn diff_files(paths: &[&OsString], cwd: &Path) -> Result<[PathBuf; 2], DiffError> {
     let [left, right] = paths[..] else {
         return Err(DiffError::Count(paths.len()));
     };
-    let file = |arg: &OsString| {
+    let kind = |arg: &OsString| {
         if ProjectLocation::is_remote_text(arg) {
             return Err(DiffError::Remote(arg.to_string_lossy().into_owned()));
         }
         let path = absolute(arg, cwd);
         match path.metadata() {
-            Ok(meta) if meta.is_file() => Ok(path),
-            Ok(meta) if meta.is_dir() => Err(DiffError::Folder(path)),
+            Ok(meta) if meta.is_file() => Ok((path, false)),
+            Ok(meta) if meta.is_dir() => Ok((path, true)),
             Ok(_) => Err(DiffError::Special(path)),
             Err(_) => Err(DiffError::Missing(path)),
         }
     };
-    Ok([file(left)?, file(right)?])
+    let (left, left_dir) = kind(left)?;
+    let (right, right_dir) = kind(right)?;
+    // Two files or two folders; a folder with a file is neither.
+    if left_dir != right_dir {
+        return Err(DiffError::Folder(if left_dir { left } else { right }));
+    }
+    Ok([left, right])
 }
 
 /// Whether `keys` was given; each `contains` takes only one of a repeat.
@@ -513,3 +520,7 @@ mod tests;
 #[cfg(test)]
 #[path = "cli_diff_tests.rs"]
 mod diff_tests;
+
+#[cfg(test)]
+#[path = "cli_diff_folders_tests.rs"]
+mod diff_folders_tests;

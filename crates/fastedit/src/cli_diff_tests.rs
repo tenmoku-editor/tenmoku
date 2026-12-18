@@ -6,7 +6,7 @@ use std::fs;
 use super::{CliError, DiffError, Plan, tests::parse};
 
 /// A folder of `a.txt`, `b.txt` and a folder `d`.
-fn folder() -> tempfile::TempDir {
+pub(super) fn folder() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.txt"), "a\n").unwrap();
     fs::write(dir.path().join("b.txt"), "b\n").unwrap();

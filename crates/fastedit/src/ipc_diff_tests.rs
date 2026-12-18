@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use super::*;
 
-fn request(diff: Option<[PathBuf; 2]>) -> Request {
+pub(super) fn request(diff: Option<[PathBuf; 2]>) -> Request {
     Request {
         targets: Vec::new(),
         new_window: true,

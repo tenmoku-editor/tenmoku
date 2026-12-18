@@ -313,6 +313,26 @@ fn resolved(path: &Path) -> PathBuf {
     }
 }
 
+/// The live window whose (resolved) root holds `real`, the deepest when
+/// several do.
+fn holding_root(real: &Path, roots: &[Option<PathBuf>]) -> Option<usize> {
+    (roots.iter().enumerate())
+        .filter_map(|(i, root)| Some((i, root.as_ref()?)))
+        .filter(|(_, root)| real.starts_with(root))
+        .max_by_key(|(_, root)| root.components().count())
+        .map(|(i, _)| i)
+}
+
+/// The window a `--diff` of two folders opens in, given the `roots` of the
+/// live windows: the one whose root holds the right folder `path`, the
+/// deepest when several do, as for a file; `None` where a launch opens a new
+/// window on its parent. Decided by the roots alone, whatever `path` holds.
+pub fn route_folder_compare(path: &Path, roots: &[Option<PathBuf>]) -> Option<usize> {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let roots: Vec<_> = roots.iter().map(|r| r.as_deref().map(resolved)).collect();
+    holding_root(&resolved(&path), &roots)
+}
+
 /// Where `path` goes given the `roots` of the live windows: a folder to a
 /// window on it, else a new one; a file to the window whose root contains
 /// it (the deepest, when several do), else a new window on its parent.
@@ -329,12 +349,9 @@ pub fn route_document(path: &Path, roots: &[Option<PathBuf>]) -> DocumentRoute {
             },
         };
     }
-    let deepest = (roots.iter().enumerate())
-        .filter_map(|(i, root)| Some((i, root.as_ref()?)))
-        .filter(|(_, root)| real.starts_with(root))
-        .max_by_key(|(_, root)| root.components().count());
+    let deepest = holding_root(&real, &roots);
     match deepest {
-        Some((window, _)) => DocumentRoute::Window {
+        Some(window) => DocumentRoute::Window {
             window,
             file: Some(path),
         },
