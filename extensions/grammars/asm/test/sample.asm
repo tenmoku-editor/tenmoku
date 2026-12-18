@@ -65,3 +65,16 @@ aarch64:
     ldr x0, [x1]
     add x0, x0, x2
     ret
+
+masm:
+    MOV EAX, 1
+    movaps xmm0, XMM1
+
+riscv:
+    addi a0, a0, 1
+    call printf
+
+aarch64_narrow:
+    add w1, w1, w2
+    fadd v0.4s, v1.4s, v2.4s
+    mov x0, xzr
