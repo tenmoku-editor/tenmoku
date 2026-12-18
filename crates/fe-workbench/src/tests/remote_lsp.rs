@@ -22,7 +22,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fe_config::recent::ProjectLocation;
 use fe_gpui::{EditorSettings, EditorTheme};
 use fe_host::{Pipe, ProcSpec, ProcessHost, ProcessIo};
 use fe_lsp::{LaunchCancel, ServerIo, ServerLauncher, ServerSpec};
@@ -112,8 +111,7 @@ fn opened_with(
         set_server_launcher(cx, app.clone());
     });
     setup(cx);
-    let location =
-        remote.then(|| ProjectLocation::parse(&format!("ssh://neon{}", root.display())).unwrap());
+    let location = remote.then(|| super::ssh(&root));
     let launch = Launch {
         root: Some(root.clone()),
         file: None,

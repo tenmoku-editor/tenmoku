@@ -439,7 +439,7 @@ fn a_trusted_remote_root_reaches_no_local_buffer(cx: &mut TestAppContext) {
     // This machine's file of the remote root's path, in the local window.
     open(&workbench, remote.path().join("x.txt"), cx);
     let path = remote.path().to_owned();
-    let location = fe_host::ProjectLocation::parse(&format!("ssh://neon{}", path.display()));
+    let location = super::ssh(&path);
     let launch = crate::Launch {
         root: Some(path),
         file: None,
@@ -448,7 +448,7 @@ fn a_trusted_remote_root_reaches_no_local_buffer(cx: &mut TestAppContext) {
         let theme = fe_gpui::EditorTheme::default_dark(cx);
         let settings = fe_gpui::EditorSettings::default();
         let hosts = crate::local_hosts();
-        Workbench::with_location(launch, location.ok(), hosts, theme, settings, window, cx)
+        Workbench::with_location(launch, Some(location), hosts, theme, settings, window, cx)
     });
     far.update(far_cx, |far, cx| far.set_root_trust(true, cx));
     draw(far_cx);

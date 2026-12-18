@@ -12,7 +12,6 @@ use std::{
 };
 
 use fe_command::{ContextFrame, ContextStack, Invocation};
-use fe_config::recent::ProjectLocation;
 use fe_gpui::{EditorSettings, EditorTheme, commands::RunCommand};
 use fe_project::{FileMatches, SearchOptions};
 use gpui::{
@@ -175,7 +174,7 @@ fn edit_in(window: WindowHandle<Workbench>, path: &Path, text: &str, cx: &mut Vi
 /// A remote window on `root`: an ssh location over this machine's hosts,
 /// so a search reading this machine's files would find its files.
 fn remote_window(root: &Path, cx: &mut VisualTestContext) -> WindowHandle<Workbench> {
-    let location = ProjectLocation::parse(&format!("ssh://neon{}", root.display())).unwrap();
+    let location = crate::tests::ssh(root);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,

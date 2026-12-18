@@ -349,6 +349,7 @@ mod splits_followups;
 mod sql_history;
 mod sql_run;
 mod sql_safety;
+mod ssh_location;
 mod ssh_sign_in;
 mod status_bar;
 mod status_bar_b3;
@@ -418,6 +419,11 @@ impl crate::task_defs::ProjectFiles for Disk {
 
 /// `root` on the ssh host `neon`.
 pub(crate) fn ssh(root: &Path) -> ProjectLocation {
+    ssh_on("neon", root)
+}
+
+/// `root` on the ssh host `host`.
+pub(crate) fn ssh_on(host: &str, root: &Path) -> ProjectLocation {
     // The path part is POSIX: on Windows `/C:/Users/...`, not `C:\Users\...`.
     let root = root.to_string_lossy().replace('\\', "/");
     let root = if root.starts_with('/') {
@@ -425,7 +431,7 @@ pub(crate) fn ssh(root: &Path) -> ProjectLocation {
     } else {
         format!("/{root}")
     };
-    ProjectLocation::parse(&format!("ssh://neon{root}")).unwrap()
+    ProjectLocation::parse(&format!("ssh://{host}{root}")).unwrap()
 }
 
 /// A workbench for `launch` in a headless window, run until parked, and how
