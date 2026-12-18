@@ -51,6 +51,10 @@ pub(crate) fn check(cx: &mut VisualTestAppContext) -> Result<bool> {
     let palette = use_theme(cx, themes::DEFAULT_DARK)?;
     let location = ProjectLocation::parse(LOCATION)?;
     let mut matched = true;
+    // The Reconnecting pill's spinner turns with the wall clock; Reduce
+    // Motion holds it at angle 0, so every run draws the same frame.
+    let reduced = cx.update(|cx| cx.reduce_motion());
+    cx.update(|cx| cx.set_reduce_motion(true));
     for (scene, state) in scenes() {
         let at = location.clone();
         let build = move |theme, window: &mut gpui::Window, cx: &mut gpui::App| {
@@ -75,6 +79,7 @@ pub(crate) fn check(cx: &mut VisualTestAppContext) -> Result<bool> {
         let image = capture_built(cx, SCENE_SIZE, &palette, build, None, |_, _, _| {})?;
         matched &= goldens.check(scene, &title_bar(&image))?;
     }
+    cx.update(|cx| cx.set_reduce_motion(reduced));
     for (scene, rows) in ports_scenes() {
         let at = location.clone();
         let state = PillState::Connected {
