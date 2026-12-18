@@ -454,10 +454,25 @@ pub(crate) fn offers(cx: &mut App) -> [Rc<[Offer]>; 2] {
     [crate::user_snippets::user_offers(cx), extension_offers(cx)]
 }
 
+/// The editor of `workbench`'s showing `buffer` at `version` or a later one.
+pub(crate) fn editor_at(
+    cx: &App,
+    workbench: &Workbench,
+    buffer: BufferId,
+    version: Version,
+) -> Option<Entity<EditorView>> {
+    workbench.open_editors(cx).into_iter().find(|editor| {
+        let snapshot = editor.read(cx).model().snapshot();
+        snapshot.id() == buffer
+            && snapshot.version() >= version
+            && snapshot.oldest_version() <= version
+    })
+}
+
 /// The editor of `workbench`'s that a completion asked at byte `offset` of
-/// `buffer` at its `version` is answered from: one showing that version or a
-/// later one, the text before `offset` as it was then (an edit since that
-/// reached before it, as typing at the caret doesn't, leaves none).
+/// `buffer` at its `version` is answered from: [`editor_at`]'s, the text
+/// before `offset` as it was then (an edit since that reached before it, as
+/// typing at the caret doesn't, leaves none).
 pub(crate) fn editor_asked_in(
     cx: &App,
     workbench: &WeakEntity<Workbench>,
@@ -465,13 +480,8 @@ pub(crate) fn editor_asked_in(
     version: Version,
     offset: usize,
 ) -> Option<Entity<EditorView>> {
-    let editors = workbench.upgrade()?.read(cx).open_editors(cx);
-    let editor = editors.into_iter().find(|editor| {
-        let snapshot = editor.read(cx).model().snapshot();
-        snapshot.id() == buffer
-            && snapshot.version() >= version
-            && snapshot.oldest_version() <= version
-    })?;
+    let workbench = workbench.upgrade()?;
+    let editor = editor_at(cx, workbench.read(cx), buffer, version)?;
     // Then `offset`, and the text before it, are as they were.
     (editor.read(cx).model().snapshot())
         .edits_since(version)

@@ -51,6 +51,7 @@ use gpui::{App, AppContext as _, AsyncApp, Entity, Task, WeakEntity};
 
 use crate::{
     Workbench,
+    extension_snippets::{editor_asked_in, editor_at},
     ignore_diagnostics::{is_container_ignore, is_ignore_file},
 };
 use kiln_l10n::tr;
@@ -245,19 +246,17 @@ fn shown_buffer<'a>(
     version: Version,
     cx: &'a App,
 ) -> Option<ShownBuffer<'a>> {
-    workbench.open_editors(cx).into_iter().find_map(|editor| {
-        let view = editor.read(cx);
-        let model = view.model();
-        let snapshot = model.snapshot();
-        let shows = snapshot.id() == buffer
-            && snapshot.version() >= version
-            && snapshot.oldest_version() <= version;
-        shows.then_some(())?;
-        Some(ShownBuffer {
-            snapshot,
-            path: model.path()?,
-            stamp: model.buffer().disk_stamp(),
-        })
+    let editor = editor_at(cx, workbench, buffer, version)?;
+    shown_in(editor.read(cx))
+}
+
+/// What `view` shows, if its buffer is a file's.
+fn shown_in(view: &EditorView) -> Option<ShownBuffer<'_>> {
+    let model = view.model();
+    Some(ShownBuffer {
+        snapshot: model.snapshot(),
+        path: model.path()?,
+        stamp: model.buffer().disk_stamp(),
     })
 }
 
@@ -549,15 +548,9 @@ fn completion_request(
     offset: usize,
     cx: &App,
 ) -> Option<(PathBuf, TypedPath, usize, bool, bool, bool)> {
-    let workbench = workbench.upgrade()?;
-    let shown = shown_buffer(workbench.read(cx), buffer, version, cx)?;
+    let editor = editor_asked_in(cx, workbench, buffer, version, offset)?;
+    let shown = shown_in(editor.read(cx))?;
     let snapshot = shown.snapshot;
-    let untouched = (snapshot.edits_since(version))
-        .flat_map(|batch| batch.iter())
-        .all(|edit| edit.old.start >= offset);
-    if !untouched {
-        return None;
-    }
     let text = snapshot.text();
     let offset = text.clip_offset(offset, Bias::Left);
     let (start, line) = row_text(snapshot, text.offset_to_point(offset).row);

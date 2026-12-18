@@ -12,12 +12,14 @@
 //!   the statement names, or any table.
 //! - **The statement's columns** where an expression goes: those of each
 //!   table it names, a name two of them share qualified (`u.id`), then the
-//!   tables themselves, by alias where they have one.
+//!   tables themselves, by alias where they have one. Two of the same name
+//!   without one are qualified with their schemas (`aux.users.id`).
 //!
 //! It reads the schema the store keeps ([`crate::databases_store`]), never
 //! the database: with none read yet, it asks the store to read it and
 //! offers nothing this time, so typing on asks again. The store reads it
-//! again after a run changes the schema, and on Refresh in the panel.
+//! again after a run changes the schema, and on Refresh in the panel: what
+//! it offers meanwhile, from the schema read before, is marked incomplete.
 //!
 //! As with [`crate::ignore_assist`], a buffer is helped only if all of its
 //! open editors are SQL editors.
@@ -32,7 +34,11 @@ use gpui::{App, Entity, WeakEntity};
 use kiln_l10n::{tr, verbatim};
 use lsp_types::CompletionItemKind;
 
-use crate::{Workbench, databases_store};
+use crate::{
+    Workbench,
+    databases_store::{self, SchemaState},
+    extension_snippets::editor_asked_in,
+};
 
 #[cfg(test)]
 #[path = "sql_completion_tests.rs"]
@@ -94,22 +100,9 @@ pub(crate) fn sql_completions(
     version: Version,
     offset: usize,
 ) -> Option<CompletionList> {
+    let editor = editor_asked_in(cx, workbench, buffer, version, offset)?;
     let workbench = workbench.upgrade()?;
-    let editors = workbench.read(cx).open_editors(cx);
-    let editor = editors.into_iter().find(|editor| {
-        let snapshot = editor.read(cx).model().snapshot();
-        snapshot.id() == buffer
-            && snapshot.version() >= version
-            && snapshot.oldest_version() <= version
-    })?;
-    let text = {
-        let snapshot = editor.read(cx).model().snapshot();
-        // Then `offset`, and the text before it, are as they were.
-        let untouched = (snapshot.edits_since(version))
-            .flat_map(|batch| batch.iter())
-            .all(|edit| edit.old.start >= offset);
-        untouched.then(|| snapshot.text().to_string())?
-    };
+    let text = editor.read(cx).model().snapshot().text().to_string();
     let statement = fe_db::statement_at(&text, offset, Dialect::Sqlite)?;
     let start = statement.range.start;
     let statement = statement.text(&text);
@@ -129,7 +122,11 @@ pub(crate) fn sql_completions(
     match items {
         Some(items) => Some(CompletionList {
             items,
-            is_incomplete: false,
+            // Read again meanwhile: typing on asks for what's new.
+            is_incomplete: matches!(
+                store.read(cx).schema_state(&connection.id),
+                SchemaState::Loading(_)
+            ),
         }),
         None => {
             store.update(cx, |store, cx| store.load(&connection.id, cx));
@@ -167,7 +164,7 @@ fn items(schema: &Schema, statement: &str, context: CompletionContext) -> Vec<Co
                 return Vec::new();
             };
             (table.columns.iter())
-                .map(|column| column_item(column, None, prefix.clone()))
+                .map(|column| column_item(column, &[], prefix.clone()))
                 .collect()
         }
         CompletionContext::Columns { relations, prefix } => {
@@ -234,41 +231,62 @@ fn relation_item(table: &Table, view: bool, edit: (Range<usize>, String)) -> Com
 }
 
 /// The columns of each of `relations` in `schema`, a name two share
-/// qualified by each one's alias or name; then the relations, by those.
+/// qualified by each one's [`qualifier`]; then the relations, by those.
 fn column_items(
     schema: &Schema,
     relations: &[RelationRef],
     range: Range<usize>,
 ) -> Vec<CompletionItem> {
-    let found: Vec<(&RelationRef, &Table, bool)> = (relations.iter())
+    let found: Vec<(&RelationRef, &str, &Table, bool)> = (relations.iter())
         .filter_map(|relation| {
-            let (table, view) = find_kind(schema, relation)?;
-            Some((relation, table, view))
+            let (db, table, view) = find_kind(schema, relation)?;
+            Some((relation, db, table, view))
         })
         .collect();
     let shared = |name: &str| {
         (found.iter())
-            .filter(|(_, table, _)| {
+            .filter(|(_, _, table, _)| {
                 (table.columns.iter()).any(|column| column.name.eq_ignore_ascii_case(name))
             })
             .count()
             > 1
     };
+    // By the alias, else the name, with the schema where two relations
+    // without one are of the same name, which alone SQLite can't tell apart.
+    let qualifier = |relation: &RelationRef, db: &str| -> Vec<String> {
+        if let Some(alias) = &relation.alias {
+            return vec![alias.clone()];
+        }
+        let namesakes = (found.iter())
+            .filter(|(other, ..)| {
+                other.alias.is_none() && other.name.eq_ignore_ascii_case(&relation.name)
+            })
+            .count();
+        let schema = (namesakes > 1).then(|| relation.schema.as_deref().unwrap_or(db));
+        (schema.into_iter().chain([relation.name.as_str()]))
+            .map(str::to_owned)
+            .collect()
+    };
     let mut items = Vec::new();
-    for (relation, table, _) in &found {
-        let qualifier = relation.alias.as_deref().unwrap_or(&relation.name);
+    for (relation, db, table, _) in &found {
+        let qualifier = qualifier(relation, db);
         for column in &table.columns {
-            let qualify = shared(&column.name).then_some(qualifier);
-            items.push(column_item(column, qualify, range.clone()));
+            let qualifier = if shared(&column.name) {
+                qualifier.as_slice()
+            } else {
+                &[]
+            };
+            items.push(column_item(column, qualifier, range.clone()));
         }
     }
-    for (relation, table, view) in &found {
-        let qualifier = relation.alias.as_deref().unwrap_or(&relation.name);
-        let edit = (range.clone(), fe_db::identifier(qualifier).into_owned());
+    for (relation, db, table, view) in &found {
+        let qualifier = qualifier(relation, db);
+        let label = qualifier.join(".");
+        let edit = (range.clone(), quoted(&qualifier));
         let mut item = relation_item(table, *view, edit);
-        item.label = qualifier.to_owned();
         // After the columns, which come first by their sort text.
-        item.sort_text = Some(format!("1{qualifier}"));
+        item.sort_text = Some(format!("1{label}"));
+        item.label = label;
         if relation.alias.is_some() {
             item.label_detail = Some(format!(" {}", table.name));
         }
@@ -277,26 +295,17 @@ fn column_items(
     items
 }
 
-/// An item for `column`, qualified by `qualifier` if given.
-fn column_item(
-    column: &ColumnInfo,
-    qualifier: Option<&str>,
-    range: Range<usize>,
-) -> CompletionItem {
-    let (label, text) = match qualifier {
-        Some(qualifier) => (
-            format!("{qualifier}.{}", column.name),
-            format!(
-                "{}.{}",
-                fe_db::identifier(qualifier),
-                fe_db::identifier(&column.name)
-            ),
-        ),
-        None => (
-            column.name.clone(),
-            fe_db::identifier(&column.name).into_owned(),
-        ),
-    };
+/// The dotted name `parts` make, each quoted as it needs.
+fn quoted(parts: &[String]) -> String {
+    let parts: Vec<_> = parts.iter().map(|part| fe_db::identifier(part)).collect();
+    parts.join(".")
+}
+
+/// An item for `column`, qualified by `qualifier` unless that's empty.
+fn column_item(column: &ColumnInfo, qualifier: &[String], range: Range<usize>) -> CompletionItem {
+    let mut parts = qualifier.to_vec();
+    parts.push(column.name.clone());
+    let (label, text) = (parts.join("."), quoted(&parts));
     CompletionItem {
         sort_text: Some(format!("0{label}")),
         label,
@@ -332,13 +341,13 @@ fn documentation(columns: &[ColumnInfo]) -> Option<String> {
 
 /// The table or view `relation` names in `schema`.
 fn find<'a>(schema: &'a Schema, relation: &RelationRef) -> Option<&'a Table> {
-    find_kind(schema, relation).map(|(table, _)| table)
+    find_kind(schema, relation).map(|(_, table, _)| table)
 }
 
-/// The table or view `relation` names in `schema`, and whether it's a view:
-/// in its schema, or with none, as SQLite looks, `temp`, then `main`, then
+/// The table or view `relation` names in `schema`, the database it's in
+/// and whether it's a view: in its schema, or with none, as SQLite looks, `temp`, then `main`, then
 /// the attached ones. Names are compared ASCII case ignored, as SQLite does.
-fn find_kind<'a>(schema: &'a Schema, relation: &RelationRef) -> Option<(&'a Table, bool)> {
+fn find_kind<'a>(schema: &'a Schema, relation: &RelationRef) -> Option<(&'a str, &'a Table, bool)> {
     let rank = |name: &str| match name {
         "temp" => 0,
         MAIN => 1,
@@ -352,7 +361,56 @@ fn find_kind<'a>(schema: &'a Schema, relation: &RelationRef) -> Option<(&'a Tabl
     dbs.sort_by_key(|db| rank(&db.name));
     dbs.into_iter().find_map(|db| {
         let named = |table: &&Table| table.name.eq_ignore_ascii_case(&relation.name);
-        (db.tables.iter().find(named).map(|table| (table, false)))
-            .or_else(|| db.views.iter().find(named).map(|view| (view, true)))
+        let found = (db.tables.iter().find(named).map(|table| (table, false)))
+            .or_else(|| db.views.iter().find(named).map(|view| (view, true)));
+        found.map(|(table, view)| (db.name.as_str(), table, view))
     })
+}
+
+#[cfg(test)]
+mod qualifier_tests {
+    use super::*;
+
+    #[test]
+    fn same_named_tables_are_qualified_with_their_schemas() {
+        let db = |name: &str, column: &str| fe_db::SchemaDb {
+            name: name.to_owned(),
+            tables: vec![Table {
+                name: "users".to_owned(),
+                columns: ["id", column]
+                    .map(|name| ColumnInfo {
+                        name: name.to_owned(),
+                        ..ColumnInfo::default()
+                    })
+                    .into(),
+                ..Table::default()
+            }],
+            ..fe_db::SchemaDb::default()
+        };
+        let schema = Schema {
+            databases: vec![db("main", "name"), db("the aux", "email")],
+        };
+        let from = |statement: &str| -> Vec<String> {
+            let relations = fe_db::relations(statement, Dialect::Sqlite);
+            (column_items(&schema, &relations, 0..0).into_iter())
+                .map(|item| item.edit.1)
+                .collect()
+        };
+        assert_eq!(
+            from(r#"SELECT * FROM users, "the aux".users"#),
+            [
+                "main.users.id",
+                "name",
+                r#""the aux".users.id"#,
+                "email",
+                "main.users",
+                r#""the aux".users"#,
+            ]
+        );
+        // An alias tells them apart by itself.
+        assert_eq!(
+            from(r#"SELECT * FROM users u, "the aux".users"#),
+            ["u.id", "name", "users.id", "email", "u", "users"]
+        );
+    }
 }
