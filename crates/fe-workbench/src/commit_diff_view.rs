@@ -69,22 +69,35 @@
 //! GitHub answered has a line under the toolbar saying the pull request
 //! changed, with Refresh, which reads and fetches it again. Asking again
 //! for the same pull request shows the tab open.
+//!
+//! Its review threads show among the rows ([`CommitDiff::set_threads`]):
+//! under the row a thread is on, on its side, its header (the author in
+//! bold, how long ago, `Resolved` if it is, how many replies) then its
+//! comments a wrapped line a row, a further comment's under its author's
+//! smaller line, in the UI font on a neutral soft ground with a 2 px
+//! accent bar at its edge. The rows a thread on several lines spans are
+//! tinted faintly. A click on a resolved thread's header expands or
+//! collapses it; a click on the row under a section's header for its
+//! threads with no row (`2 outdated comments`) expands them, each with
+//! the line it was on. Each section header counts its comments in a
+//! badge beside its line counts. Comments wrap at a side's width. As the
+//! threads' rows come and go, the row at the top of the view stays there.
 
 #[cfg(test)]
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use fe_forge::RepoId;
+use fe_forge::{RepoId, Side as ThreadSide};
 use fe_git::{ChangeKind, LogCommit, Repo};
 use fe_gpui::{EditorTheme, commands::RunCommand};
 use fe_ui::{
-    Button, Icon, IconButton, IconRef, MenuEntry, MenuInput, PopupMenu, ROW_HEIGHT, Role,
-    file_icon_ref,
+    ActiveTheme as _, Badge, BadgeTone, Button, Icon, IconButton, IconRef, MenuEntry, MenuInput,
+    PopupMenu, ROW_HEIGHT, Role, file_icon_ref,
 };
 use gpui::{
     Anchor as Corner, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity,
@@ -99,7 +112,7 @@ use kiln_shell::{PaneItem, PaneView as _};
 
 use super::{
     FileColors, LETTER_WIDTH,
-    commit_diff::{CommitDiff, Diffed, Line, Row, Section, Summary, Texts},
+    commit_diff::{CommitDiff, Diffed, Line, Row, Section, Summary, Texts, ThreadHeader},
     muted,
 };
 use crate::{Pane, Workbench};
@@ -122,6 +135,12 @@ const CODE_SMALL: f32 = 12. / 13.;
 /// How wide a changed row's `+` or `−` is, after its line number, in
 /// characters.
 const GLYPH_EMS: f32 = 1.5;
+
+/// The width of a thread's accent bar, at its side's edge.
+const THREAD_BAR: Pixels = px(2.);
+
+/// A thread card's padding after its text.
+const THREAD_PAD: Pixels = px(8.);
 
 /// A folder compare's section header menu, while open.
 struct SectionMenu {
@@ -147,8 +166,14 @@ enum ViewRow {
         right: Option<u32>,
         changed: bool,
     },
-    /// Line `line` of a section's diff, a fold of unchanged rows.
-    Hidden { section: usize, line: usize },
+    /// Line `line` of a section's diff, a fold of unchanged rows, the
+    /// first of them `first` on the left: where it is, whichever line it
+    /// is as threads split folds.
+    Hidden {
+        section: usize,
+        line: usize,
+        first: u32,
+    },
     /// The header of a section's hunk `hunk`, above its rows: the symbols
     /// around it and its `changes`, the rows it removes and adds.
     Hunk {
@@ -156,15 +181,66 @@ enum ViewRow {
         hunk: usize,
         changes: usize,
     },
+    /// Section `0`'s row for its review threads with no row to sit under.
+    Outdated(usize),
+    /// A row of a review thread, the model's row at it ([`Row::ThreadHeader`],
+    /// [`Row::ThreadAuthor`] or [`Row::ThreadLine`]): on side `side` (0 the
+    /// left, 1 the right), or across both for one listed under its
+    /// section's header.
+    Thread { section: usize, side: Option<usize> },
 }
 
 impl ViewRow {
     fn section(self) -> usize {
         match self {
-            ViewRow::Header(section) | ViewRow::Note(section) => section,
+            ViewRow::Header(section) | ViewRow::Note(section) | ViewRow::Outdated(section) => {
+                section
+            }
             ViewRow::Pair { section, .. }
             | ViewRow::Hidden { section, .. }
-            | ViewRow::Hunk { section, .. } => section,
+            | ViewRow::Hunk { section, .. }
+            | ViewRow::Thread { section, .. } => section,
+        }
+    }
+
+    /// Whether it shows what `other`, an earlier layout's, showed: a fold by
+    /// where it starts (a thread splitting a fold moves its line), or
+    /// that row unfolded.
+    fn same_place(self, other: ViewRow) -> bool {
+        match (self, other) {
+            (
+                ViewRow::Hidden { section, first, .. },
+                ViewRow::Hidden {
+                    section: was,
+                    first: at,
+                    ..
+                },
+            ) => section == was && first == at,
+            (
+                ViewRow::Pair {
+                    section,
+                    left: Some(left),
+                    ..
+                },
+                ViewRow::Hidden {
+                    section: was,
+                    first,
+                    ..
+                },
+            ) => section == was && left == first,
+            _ => self == other,
+        }
+    }
+
+    /// The row of a thread, model row `row`, as the view lays it out.
+    fn thread(diff: &CommitDiff, row: Row) -> Self {
+        let side = (row.thread()).and_then(|thread| diff.thread_side(thread));
+        ViewRow::Thread {
+            section: row.section(),
+            side: side.map(|side| match side {
+                ThreadSide::Left => 0,
+                ThreadSide::Right => 1,
+            }),
         }
     }
 }
@@ -210,6 +286,8 @@ pub(crate) struct Seen {
     pub(crate) room: BTreeMap<(usize, usize), Pixels>,
     /// Two folders' line under the toolbar, as last drawn.
     pub(crate) summary: Option<String>,
+    /// The comment count each section header's badge shows, by section.
+    pub(crate) comments: BTreeMap<usize, usize>,
 }
 
 /// A row as last drawn.
@@ -222,6 +300,12 @@ pub(crate) enum Drawn {
     Hidden(String),
     /// A hunk's header.
     Hunk(String),
+    /// The row for a section's threads with no row: its text, and whether
+    /// they're expanded.
+    Outdated(String, bool),
+    /// A thread's row: its side (0 the left, 1 the right, `None` across
+    /// both) and its text.
+    Thread(Option<usize>, String),
 }
 
 /// A section header as drawn.
@@ -282,8 +366,9 @@ pub(crate) struct CommitDiffView {
     /// they are.
     pending: Option<(usize, bool)>,
     anchor: Option<Anchor>,
-    /// The folds shown, by section path and line.
-    revealed: HashSet<(PathBuf, usize)>,
+    /// The folds shown, by section path and their left rows: kept as
+    /// threads split them.
+    revealed: HashSet<(PathBuf, Range<u32>)>,
     /// Each section's horizontal scroll, by path.
     offsets: Vec<(PathBuf, Pixels)>,
     /// The rows last drawn.
@@ -295,6 +380,8 @@ pub(crate) struct CommitDiffView {
     /// Each section's widest row as drawn, by path, and the font family and
     /// size it was measured in.
     widths: Vec<(PathBuf, (SharedString, Pixels), Pixels)>,
+    /// The model's count of its threads' changes as last laid out.
+    threads_seen: u64,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     menu: Option<SectionMenu>,
@@ -331,6 +418,7 @@ impl CommitDiffView {
             em: px(8.),
             list_width: px(0.),
             widths: Vec::new(),
+            threads_seen: 0,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             menu: None,
@@ -400,9 +488,52 @@ impl CommitDiffView {
     /// Lays the model's rows out, goes on from a landing that waited for
     /// its texts and keeps the anchor in view.
     fn relayout(&mut self, cx: &mut Context<Self>) {
+        let threads = self.diff.read(cx).threads_changed();
+        let top = (threads != self.threads_seen)
+            .then(|| self.top_row())
+            .flatten();
+        self.threads_seen = threads;
         self.layout_rows(cx);
+        if let Some(top) = top {
+            self.keep_top(top);
+        }
         self.land_pending(cx);
         self.follow_anchor(cx);
+    }
+
+    /// The nearest row at or above the top of the view that isn't a
+    /// thread's, and how far above the top it is: `None` at the top.
+    fn top_row(&self) -> Option<(ViewRow, usize)> {
+        let top = self.viewport.start;
+        if top == 0 {
+            return None;
+        }
+        (0..=top.min(self.rows.len().checked_sub(1)?))
+            .rev()
+            .find_map(|ix| {
+                let row = self.rows[ix];
+                let thread = matches!(row, ViewRow::Thread { .. } | ViewRow::Outdated(_));
+                (!thread).then_some((row, top - ix))
+            })
+    }
+
+    /// Scrolls so that `row`, as [`CommitDiffView::top_row`] found it, is
+    /// as far above the top as it was: rows a thread's added or took away
+    /// above it don't move what's in view.
+    fn keep_top(&mut self, (row, above): (ViewRow, usize)) {
+        let Some(at) = self.rows.iter().position(|at| at.same_place(row)) else {
+            return;
+        };
+        let top = at + above;
+        let moved = top as f32 - self.viewport.start as f32;
+        if moved == 0. {
+            return;
+        }
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let mut offset = handle.offset();
+        offset.y -= ROW_HEIGHT * moved;
+        handle.set_offset(offset);
+        self.viewport = top..top + self.viewport.len();
     }
 
     /// Lays the model's rows out side by side, and where navigation stops.
@@ -448,6 +579,14 @@ impl CommitDiffView {
                     self.push(ViewRow::Note(section), start);
                     continue;
                 }
+                Row::Outdated(section) => {
+                    self.push(ViewRow::Outdated(section), start);
+                    continue;
+                }
+                Row::ThreadHeader(..) | Row::ThreadAuthor(..) | Row::ThreadLine(..) => {
+                    self.push(ViewRow::thread(diff, row), start);
+                    continue;
+                }
                 Row::Line(section, line) => (section, line),
             };
             let (section, line) = line;
@@ -465,8 +604,11 @@ impl CommitDiffView {
                     start,
                 ),
                 Line::Hidden { left, right } => {
-                    let path = sections[section].path.clone();
-                    if self.revealed.contains(&(path, line)) {
+                    let path = &sections[section].path;
+                    let shown = (self.revealed.iter()).any(|(at, rows)| {
+                        at == path && rows.start <= left.start && left.end <= rows.end
+                    });
+                    if shown {
                         for (left, right) in left.clone().zip(right.clone()) {
                             let pair = ViewRow::Pair {
                                 section,
@@ -477,19 +619,36 @@ impl CommitDiffView {
                             self.push(pair, start);
                         }
                     } else {
-                        self.push(ViewRow::Hidden { section, line }, start);
+                        let first = left.start;
+                        let hidden = ViewRow::Hidden {
+                            section,
+                            line,
+                            first,
+                        };
+                        self.push(hidden, start);
                     }
                 }
                 Line::Removed(_) | Line::Added(_) => {
-                    // The hunk: its removed rows then its added rows, paired.
+                    // The hunk: its removed rows then its added rows, paired,
+                    // each pair followed by the threads under its rows.
                     let (mut removed, mut added) = (Vec::new(), Vec::new());
-                    let mut at = start;
-                    while let Some(Row::Line(other, line)) = rows.get(at)
-                        && *other == section
+                    let mut under: HashMap<usize, Vec<usize>> = HashMap::new();
+                    let (mut at, mut last) = (start, start);
+                    while let Some(&next) = rows.get(at)
+                        && next.section() == section
                     {
-                        match diffed.lines[*line] {
-                            Line::Removed(row) => removed.push((row, at)),
-                            Line::Added(row) => added.push((row, at)),
+                        match next {
+                            Row::Line(_, line) => {
+                                match diffed.lines[line] {
+                                    Line::Removed(row) => removed.push((row, at)),
+                                    Line::Added(row) => added.push((row, at)),
+                                    _ => break,
+                                }
+                                last = at;
+                            }
+                            Row::ThreadHeader(..) | Row::ThreadAuthor(..) | Row::ThreadLine(..) => {
+                                under.entry(last).or_default().push(at)
+                            }
                             _ => break,
                         }
                         at += 1;
@@ -518,6 +677,11 @@ impl CommitDiffView {
                             changed: true,
                         };
                         self.push(row, model_row);
+                        let threads = [left, right].into_iter().flatten();
+                        let threads = threads.flat_map(|(_, at)| under.get(at)).flatten();
+                        for &at in threads {
+                            self.push(ViewRow::thread(diff, rows[at]), at);
+                        }
                     }
                 }
             }
@@ -844,16 +1008,61 @@ impl CommitDiffView {
         cx.notify();
     }
 
+    /// Expands resolved thread `thread`, or collapses it.
+    fn toggle_thread(&mut self, thread: usize, cx: &mut Context<Self>) {
+        self.let_go();
+        (self.diff).update(cx, |diff, cx| diff.toggle_thread(thread, cx));
+        self.relayout(cx);
+        cx.notify();
+    }
+
+    /// Expands section `section`'s threads with no row, or collapses them.
+    fn toggle_outdated(&mut self, section: usize, cx: &mut Context<Self>) {
+        self.let_go();
+        (self.diff).update(cx, |diff, cx| diff.toggle_outdated(section, cx));
+        self.relayout(cx);
+        cx.notify();
+    }
+
+    /// The columns comments wrap at: those of the UI font's `W`, as wide
+    /// as its letters get, that fit a side's card, past the widest line numbers of the
+    /// sections with threads.
+    fn wrap_columns(&self, window: &Window, cx: &App) -> usize {
+        let diff = self.diff.read(cx);
+        let gutter = (diff.sections().iter().enumerate())
+            .filter(|&(ix, _)| diff.comment_count(ix) > 0)
+            .filter_map(|(_, section)| match &section.texts {
+                Texts::Read(diffed) => Some(self.gutter(diffed)),
+                _ => None,
+            })
+            .fold(px(0.), Pixels::max);
+        let style = window.text_style();
+        let size = style.font_size.to_pixels(window.rem_size());
+        let text_system = window.text_system();
+        let font = text_system.resolve_font(&style.font());
+        let em = (text_system.advance(font, size, 'W'))
+            .map(|advance| advance.width)
+            .or_else(|_| text_system.em_advance(font, size))
+            .unwrap_or(size);
+        // Its border on the other side, its bar and its padding.
+        let card = self.list_width / 2. - px(1.) - THREAD_BAR - gutter - THREAD_PAD;
+        ((card / em).floor().max(1.)) as usize
+    }
+
     /// Shows the rows the fold at line `line` of section `section` hides.
     fn unfold(&mut self, section: usize, line: usize, cx: &mut Context<Self>) {
-        let Some(path) = self
-            .section(section, cx)
-            .map(|section| section.path.clone())
-        else {
+        let Some(section) = self.section(section, cx) else {
             return;
         };
+        let Texts::Read(diffed) = &section.texts else {
+            return;
+        };
+        let Some(Line::Hidden { left, .. }) = diffed.lines.get(line) else {
+            return;
+        };
+        let fold = (section.path.clone(), left.clone());
         self.let_go();
-        self.revealed.insert((path, line));
+        self.revealed.insert(fold);
         self.relayout(cx);
         cx.notify();
     }
@@ -1098,6 +1307,17 @@ impl CommitDiffView {
             .resolve_font(&font(theme.font_family.clone()));
         self.em = (window.text_system().em_advance(font_id, theme.font_size)).unwrap_or(px(8.));
         self.list_width = self.scroll.0.borrow().base_handle.bounds().size.width;
+        // Comments wrap at the width of a side's card past its line
+        // numbers, in the UI font they're drawn in.
+        if self.list_width > px(0.) && !self.diff.read(cx).threads().is_empty() {
+            let columns = self.wrap_columns(window, cx);
+            (self.diff).update(cx, |diff, cx| diff.set_wrap_columns(columns, cx));
+        }
+        let tokens = cx.theme().colors;
+        // A thread's ground, and the faint tint of the rows a thread on
+        // several lines spans.
+        let ground = theme.background.blend(tokens.state.hover);
+        let span_tint = tokens.accent.subtle.opacity(0.5);
         #[cfg(test)]
         let seen = self.seen.clone();
         let diff = self.diff.clone();
@@ -1122,9 +1342,13 @@ impl CommitDiffView {
                 ViewRow::Header(at) => {
                     let header = header_parts(diff, at, section);
                     #[cfg(test)]
-                    seen.borrow_mut()
-                        .rows
-                        .insert(ix, Drawn::Header(header.seen(&colors)));
+                    {
+                        let mut seen = seen.borrow_mut();
+                        seen.rows.insert(ix, Drawn::Header(header.seen(&colors)));
+                        if header.comments > 0 {
+                            seen.comments.insert(at, header.comments);
+                        }
+                    }
                     let header = header.render(at, &ui, &colors);
                     (base.px_2().gap_2())
                         .debug_selector(move || format!("commit-diff-header:{at}"))
@@ -1158,7 +1382,9 @@ impl CommitDiffView {
                     seen.borrow_mut().rows.insert(ix, Drawn::Note(text.clone()));
                     (base.px_4().text_color(color).child(text)).into_any_element()
                 }
-                ViewRow::Hidden { section: at, line } => {
+                ViewRow::Hidden {
+                    section: at, line, ..
+                } => {
                     let Texts::Read(diffed) = &section.texts else {
                         continue;
                     };
@@ -1184,6 +1410,168 @@ impl CommitDiffView {
                                 .text_color(theme.gutter_foreground),
                         )
                         .child(text)
+                        .into_any_element()
+                }
+                ViewRow::Outdated(at) => {
+                    let open = diff.outdated_open(at);
+                    let text = diff.outdated_text(at);
+                    #[cfg(test)]
+                    seen.borrow_mut()
+                        .rows
+                        .insert(ix, Drawn::Outdated(text.clone(), open));
+                    let chevron = match open {
+                        true => Icon::ChevronDown,
+                        false => Icon::ChevronRight,
+                    };
+                    (base.px_4().gap_2())
+                        .debug_selector(move || {
+                            format!("{}{at}", verbatim!("commit-diff-outdated:"))
+                        })
+                        .cursor_pointer()
+                        .bg(ground)
+                        .text_color(ui.muted_text)
+                        .hover(move |row| row.text_color(ui.text))
+                        .on_click(cx.listener(move |view, _, _, cx| view.toggle_outdated(at, cx)))
+                        .child(
+                            svg()
+                                .path(chevron.path())
+                                .size(px(14.))
+                                .flex_none()
+                                .text_color(ui.chevron),
+                        )
+                        .child(text)
+                        .into_any_element()
+                }
+                ViewRow::Thread { section: at, side } => {
+                    let model = self.model_rows[ix];
+                    let Some(&row) = diff.rows().get(model) else {
+                        continue;
+                    };
+                    #[cfg(test)]
+                    seen.borrow_mut().rows.insert(
+                        ix,
+                        Drawn::Thread(side, diff.row_text(model).unwrap_or_default()),
+                    );
+                    let dot = || {
+                        div()
+                            .flex_none()
+                            .text_color(ui.muted_text)
+                            .child(verbatim!("·"))
+                    };
+                    let muted =
+                        |text: String| div().flex_none().text_color(ui.muted_text).child(text);
+                    let mut toggles = None;
+                    let content = match row {
+                        Row::ThreadHeader(_, thread) => {
+                            toggles = diff.threads()[thread].resolved.then_some(thread);
+                            match diff.thread_header(thread) {
+                                Some(ThreadHeader::Collapsed(line)) => {
+                                    div().text_color(ui.muted_text).child(line)
+                                }
+                                Some(ThreadHeader::Open {
+                                    author,
+                                    ago,
+                                    resolved,
+                                    rest,
+                                }) => {
+                                    let resolved = resolved.then(|| {
+                                        (div().flex_none())
+                                            .text_color(tokens.status.success)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(tr!("workbench-pr-thread-resolved"))
+                                    });
+                                    let rest = rest.into_iter().flat_map(|part| {
+                                        [dot().into_any_element(), muted(part).into_any_element()]
+                                    });
+                                    (div().flex().items_center().gap_1())
+                                        .child(
+                                            (div().flex_none())
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(author),
+                                        )
+                                        .child(dot())
+                                        .child(muted(ago))
+                                        .children(
+                                            resolved
+                                                .map(|resolved| {
+                                                    [
+                                                        dot().into_any_element(),
+                                                        resolved.into_any_element(),
+                                                    ]
+                                                })
+                                                .into_iter()
+                                                .flatten(),
+                                        )
+                                        .children(rest)
+                                }
+                                None => div(),
+                            }
+                        }
+                        Row::ThreadAuthor(_, thread, comment) => {
+                            let (author, ago) =
+                                diff.comment_author(thread, comment).unwrap_or_default();
+                            (div().flex().items_center().gap_1())
+                                .text_size(theme.font_size * CODE_SMALL)
+                                .child(
+                                    (div().flex_none())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(author),
+                                )
+                                .child(dot())
+                                .child(muted(ago))
+                        }
+                        Row::ThreadLine(_, thread, comment, line) => div().child(
+                            (diff.comment_line(thread, comment, line))
+                                .unwrap_or_default()
+                                .to_owned(),
+                        ),
+                        _ => div(),
+                    };
+                    // Inline, its text where the code's starts.
+                    let indent = match (side, &section.texts) {
+                        (Some(_), Texts::Read(diffed)) => self.gutter(diffed),
+                        _ => px(8.),
+                    };
+                    let card = (div().flex_1().min_w_0().h_full().flex().items_center())
+                        .overflow_hidden()
+                        .bg(ground)
+                        .border_l(THREAD_BAR)
+                        .border_color(tokens.accent.base)
+                        .pl(indent)
+                        .pr(THREAD_PAD)
+                        .text_color(ui.text);
+                    #[cfg(test)]
+                    let card = {
+                        // Where the card's text may reach, then the text:
+                        // the room left after it.
+                        let (seen, side) = (seen.clone(), side.unwrap_or(0));
+                        card.relative()
+                            .child(div().absolute().left_0().top_0().h_0().w_full())
+                            .on_children_prepainted(move |drawn, _, _| {
+                                let [end, text] = [drawn[0], drawn[1]];
+                                let room = end.right() - THREAD_PAD - text.right();
+                                seen.borrow_mut().room.insert((ix, side), room);
+                            })
+                    };
+                    let card = card.child(content);
+                    let empty = || div().flex_1().min_w_0().h_full();
+                    let row = match side {
+                        Some(0) => base
+                            .child(card.border_r_1())
+                            .child(empty().border_l_1().border_color(theme.popover_border)),
+                        Some(_) => base
+                            .child(empty().border_r_1().border_color(theme.popover_border))
+                            .child(card),
+                        None => base.pl_4().child(card),
+                    };
+                    let _ = at;
+                    row.bg(theme.background)
+                        .debug_selector(move || format!("{}{ix}", verbatim!("commit-diff-thread:")))
+                        .when_some(toggles, |row, thread| {
+                            row.cursor_pointer().on_click(
+                                cx.listener(move |view, _, _, cx| view.toggle_thread(thread, cx)),
+                            )
+                        })
                         .into_any_element()
                 }
                 ViewRow::Hunk {
@@ -1230,6 +1618,7 @@ impl CommitDiffView {
                     }
                     let gutter = self.gutter(diffed);
                     let paired = left.is_some() && right.is_some();
+                    let sides = [ThreadSide::Left, ThreadSide::Right];
                     let cell = |side: usize, row: Option<u32>| Cell {
                         side,
                         row,
@@ -1238,6 +1627,8 @@ impl CommitDiffView {
                         offset,
                         gutter,
                         em: self.em,
+                        span: (row.is_some_and(|row| diff.spanned(at, sides[side], row)))
+                            .then_some(span_tint),
                     };
                     let cells = [cell(0, left), cell(1, right)];
                     #[cfg(test)]
@@ -1332,6 +1723,8 @@ struct Cell {
     gutter: Pixels,
     /// A character's width.
     em: Pixels,
+    /// The faint tint of a row a review thread on several lines spans.
+    span: Option<Hsla>,
 }
 
 impl Cell {
@@ -1394,7 +1787,13 @@ impl Cell {
             0 => theme.change_deleted,
             _ => theme.change_added,
         };
-        cell.when_some(tints, |cell, (row, _)| cell.bg(row))
+        let ground = match (tints, self.span) {
+            (Some((row, _)), Some(span)) => Some(row.blend(span)),
+            (Some((row, _)), None) => Some(row),
+            (None, Some(span)) => Some(theme.background.blend(span)),
+            (None, None) => None,
+        };
+        cell.when_some(ground, |cell, ground| cell.bg(ground))
             .child(
                 (div()
                     .flex_none()
@@ -1447,6 +1846,8 @@ struct HeaderParts {
     dir: String,
     note: Option<SharedString>,
     counts: Option<(u32, u32)>,
+    /// How many review comments its threads have.
+    comments: usize,
     letter: char,
 }
 
@@ -1487,6 +1888,7 @@ fn header_parts(diff: &CommitDiff, ix: usize, section: &Section) -> HeaderParts 
             _ => None,
         },
         counts: section.counts,
+        comments: diff.comment_count(ix),
         letter,
     }
 }
@@ -1559,6 +1961,18 @@ impl HeaderParts {
         ];
         parts.extend(note.map(IntoElement::into_any_element));
         parts.extend(counts.map(IntoElement::into_any_element));
+        if self.comments > 0 {
+            let name = tr!("workbench-pr-file-comment-count", count = self.comments);
+            let id = ElementId::NamedInteger("commit-diff-comments".into(), ix as u64);
+            let badge = (Badge::count(self.comments).tone(BadgeTone::Neutral))
+                .surface(ui.panel_background)
+                .name(id, name);
+            // The badge sits on its box's corner, reaching past it.
+            let badge = (div().relative().flex_none().size(px(14.)).mr(px(4.)))
+                .debug_selector(move || format!("{}{ix}", verbatim!("commit-diff-comments:")))
+                .child(badge);
+            parts.push(badge.into_any_element());
+        }
         parts.push(letter.into_any_element());
         parts
     }
@@ -1614,7 +2028,9 @@ impl CommitDiffView {
         };
         let section = self.rows[row].section();
         let hidden = |(ix, at): (usize, &ViewRow)| match *at {
-            ViewRow::Hidden { section: of, line } if of == section => Some((ix, line)),
+            ViewRow::Hidden {
+                section: of, line, ..
+            } if of == section => Some((ix, line)),
             _ => None,
         };
         let below = self.rows.iter().enumerate().skip(row).find_map(hidden);
@@ -1695,6 +2111,7 @@ impl Render for CommitDiffView {
             let mut seen = self.seen.borrow_mut();
             seen.rows.clear();
             seen.room.clear();
+            seen.comments.clear();
         }
         let ui = fe_ui::ui_theme(cx);
         let theme = self.theme(cx);

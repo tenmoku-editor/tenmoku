@@ -300,6 +300,7 @@ mod project_panel;
 #[cfg(target_os = "macos")]
 mod project_undo;
 mod pull_request_diff;
+mod pull_request_threads;
 mod pull_requests_panel;
 mod query_results_export;
 mod query_results_view;

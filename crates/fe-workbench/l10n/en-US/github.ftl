@@ -63,3 +63,39 @@ workbench-pr-changed = This pull request changed
 # Shown in the tab when the remote the pull request was listed from points
 # elsewhere by the time it's fetched.
 workbench-pr-remote-changed = The remote { $remote } no longer points where it did when the pull requests were read; refresh them and open it again
+
+# A pull request's review threads, among its diff's rows (`commit_diff.rs`).
+
+# A part of a thread's header after the one before it: `octocat · 2 days ago`.
+workbench-pr-thread-joined = { $head } · { $part }
+# The badge on a resolved thread's header.
+workbench-pr-thread-resolved = Resolved
+# A resolved thread, collapsed: its first comment's author and first line.
+workbench-pr-thread-resolved-line = Resolved · { $author }: { $text }…
+# How many replies a thread has, after its first comment.
+workbench-pr-thread-replies =
+    { $count ->
+        [one] 1 reply
+       *[other] { $count } replies
+    }
+# An outdated thread's line in the diff it was left on.
+workbench-pr-thread-was-line = was line { $line }
+# The row under a file's header for its threads with no line to sit under:
+# their comments, outdated ones and those on the whole file.
+workbench-pr-outdated-comments =
+    { $count ->
+        [one] 1 outdated comment
+       *[other] { $count } outdated comments
+    }
+workbench-pr-file-comments =
+    { $count ->
+        [one] 1 comment on this file
+       *[other] { $count } comments on this file
+    }
+# The comment count beside a file's header's line counts, as a screen
+# reader hears it.
+workbench-pr-file-comment-count =
+    { $count ->
+        [one] 1 comment
+       *[other] { $count } comments
+    }

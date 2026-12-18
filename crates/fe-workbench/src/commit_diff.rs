@@ -49,6 +49,22 @@
 //! it's waiting for, or why it failed ([`CommitDiff::set_waiting`],
 //! [`CommitDiff::set_failed`]).
 //!
+//! A range's review threads ([`CommitDiff::set_threads`], a pull
+//! request's) lay out among its rows: each under the row of its `line` on
+//! its side ([`Row::ThreadHeader`] then a row a wrapped line of each
+//! comment's text, [`Row::ThreadLine`], a further comment's after its
+//! author's [`Row::ThreadAuthor`]), a thread on several lines under its
+//! last. A thread on a row folded away unfolds the rows around it: a
+//! comment is never hidden. A resolved thread is its header alone until
+//! it's expanded ([`CommitDiff::toggle_thread`]). The threads with no row
+//! to sit under (outdated ones, those on the whole file, and any whose
+//! row the diff doesn't have) are one [`Row::Outdated`] under the
+//! section's header, which expands to them ([`CommitDiff::toggle_outdated`]).
+//! Comments wrap at the columns the view gives
+//! ([`CommitDiff::set_wrap_columns`]). Which threads and sections are
+//! expanded is kept by thread id and path, through [`CommitDiff::reload`],
+//! [`CommitDiff::show`] and the threads read again.
+//!
 //! [`OpenPullRequest`]: super::commit_diff_view::pull_request::OpenPullRequest
 //! [`compare_folders`]: crate::folder_compare::compare_folders
 //! [`MAX_FILES`]: crate::folder_compare::MAX_FILES
@@ -72,15 +88,17 @@ use fe_buffer::Text;
 use fe_syntax::Outline;
 
 use fe_editor::text_diff::{HunkKind, MAX_DIFF_BYTES, Side, TextDiff};
+use fe_forge::{ReviewThread, Side as ThreadSide, Subject};
 use fe_git::{ChangeKind, CommitFile, CommitStats, LogCommit, Repo};
 use fe_gpui::diff_view::{CONTEXT_ROWS, crumb};
 use gpui::{AppContext as _, Context, SharedString};
 use kiln_l10n::tr;
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::{
     folder_compare::{self, CompareError, Comparison},
     git::GitTrust,
-    workbench::git_commands::git_untrusted,
+    workbench::git_commands::{commit_rows, git_untrusted},
 };
 
 /// The sections' texts read at once.
@@ -120,7 +138,7 @@ impl NotShown {
 
 /// One text of a section, split into rows as [`TextDiff`] splits it, less
 /// the empty row after a last line break.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct SideText {
     text: String,
     /// Each row's bytes, its line break left out.
@@ -188,7 +206,7 @@ pub(crate) enum Line {
 }
 
 /// A section's texts and the rows of their diff.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Diffed {
     pub(crate) left: SideText,
     pub(crate) right: SideText,
@@ -390,6 +408,129 @@ fn unchanged(lines: &mut Vec<Line>, (left, right): (u32, u32), len: u32, hunks: 
     lines.extend(same(left + len - foot..left + len));
 }
 
+/// `lines` with the rows of each `(side, row)` of `keep` that a fold hides
+/// shown, [`CONTEXT_ROWS`] around each with it, the rest of the fold still
+/// folded: `None` if no fold hides one.
+fn unfolded(lines: &[Line], keep: &[(ThreadSide, u32)]) -> Option<Vec<Line>> {
+    let context = CONTEXT_ROWS as usize;
+    let mut out = Vec::with_capacity(lines.len());
+    let mut changed = false;
+    for line in lines {
+        let Line::Hidden { left, right } = line else {
+            out.push(line.clone());
+            continue;
+        };
+        let len = left.len();
+        let mut shown = vec![false; len];
+        for &(side, row) in keep {
+            let rows = match side {
+                ThreadSide::Left => left,
+                ThreadSide::Right => right,
+            };
+            if rows.contains(&row) {
+                let at = (row - rows.start) as usize;
+                shown[at.saturating_sub(context)..(at + context + 1).min(len)].fill(true);
+            }
+        }
+        if !shown.contains(&true) {
+            out.push(line.clone());
+            continue;
+        }
+        changed = true;
+        let mut at = 0;
+        while at < len {
+            let run = shown[at];
+            let end = (at..len).find(|&ix| shown[ix] != run).unwrap_or(len);
+            let (l, r, n) = (
+                left.start + at as u32,
+                right.start + at as u32,
+                (end - at) as u32,
+            );
+            match run {
+                true => out.extend((0..n).map(|ix| Line::Same {
+                    left: l + ix,
+                    right: r + ix,
+                })),
+                false => out.push(Line::Hidden {
+                    left: l..l + n,
+                    right: r..r + n,
+                }),
+            }
+            at = end;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// How many columns a tab in a comment takes.
+const COMMENT_TAB: usize = 4;
+
+/// `text` wrapped at `columns`: a row a line of it, each wrapped at a run
+/// of spaces (which the break drops), a word wider than `columns` broken
+/// where it reaches them. Spaces elsewhere stay as written, so indented
+/// code keeps its shape; a tab is [`COMMENT_TAB`] spaces. Its blank lines
+/// at either end aren't rows, nor are spaces at a line's end.
+pub(crate) fn wrap(text: &str, columns: usize) -> Vec<String> {
+    let columns = columns.max(1);
+    let lines: Vec<&str> = text.lines().collect();
+    let blank = |line: &&str| line.trim().is_empty();
+    let (Some(first), Some(last)) = (
+        lines.iter().position(|line| !blank(line)),
+        lines.iter().rposition(|line| !blank(line)),
+    ) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for line in &lines[first..=last] {
+        let line = line.trim_end().replace('\t', &" ".repeat(COMMENT_TAB));
+        wrap_line(&line, columns, &mut rows);
+    }
+    rows
+}
+
+/// `line`, tabs as spaces, wrapped at `columns` into `rows`: see [`wrap`].
+fn wrap_line(line: &str, columns: usize, rows: &mut Vec<String>) {
+    let (mut row, mut width, mut words) = (String::new(), 0, false);
+    let mut rest = line;
+    while !rest.is_empty() {
+        // The next run of spaces, then the word after it.
+        let after = rest.trim_start_matches(' ');
+        let gap = &rest[..rest.len() - after.len()];
+        let (word, next) = after.split_at(after.find(' ').unwrap_or(after.len()));
+        rest = next;
+        let wide = word.width();
+        if words && width + gap.len() + wide > columns {
+            rows.push(std::mem::take(&mut row));
+            width = 0;
+        } else {
+            row.push_str(gap);
+            width += gap.len();
+        }
+        words = true;
+        if width + wide <= columns {
+            row.push_str(word);
+            width += wide;
+            continue;
+        }
+        for ch in word.chars() {
+            let ch_width = ch.width().unwrap_or(0);
+            if width > 0 && width + ch_width > columns {
+                rows.push(std::mem::take(&mut row));
+                width = 0;
+            }
+            row.push(ch);
+            width += ch_width;
+        }
+    }
+    rows.push(row);
+}
+
+/// Threads under rows, by the row's side and index.
+type ThreadsByRow = HashMap<(ThreadSide, u32), Vec<usize>>;
+
+/// The columns comments wrap at until the view says.
+const WRAP_COLUMNS: usize = 80;
+
 /// What a section's texts are.
 #[derive(Debug)]
 pub(crate) enum Texts {
@@ -427,6 +568,58 @@ pub(crate) enum Row {
     Failed(usize),
     /// Line `1` of section `0`'s [`Diffed::lines`].
     Line(usize, usize),
+    /// Section `0`'s threads with no row to sit under: how many comments,
+    /// a click expanding them.
+    Outdated(usize),
+    /// The header of thread `1` ([`CommitDiff::threads`]) of section `0`.
+    ThreadHeader(usize, usize),
+    /// The author's line of comment `2` of thread `1` of section `0`, a
+    /// comment after the first.
+    ThreadAuthor(usize, usize, usize),
+    /// Wrapped line `3` of comment `2` of thread `1` of section `0`.
+    ThreadLine(usize, usize, usize, usize),
+}
+
+impl Row {
+    /// The section it's in.
+    pub(crate) fn section(self) -> usize {
+        match self {
+            Row::Header(ix)
+            | Row::Loading(ix)
+            | Row::Failed(ix)
+            | Row::Line(ix, _)
+            | Row::Outdated(ix)
+            | Row::ThreadHeader(ix, _)
+            | Row::ThreadAuthor(ix, ..)
+            | Row::ThreadLine(ix, ..) => ix,
+        }
+    }
+
+    /// The thread it's a row of, if it's one's.
+    pub(crate) fn thread(self) -> Option<usize> {
+        match self {
+            Row::ThreadHeader(_, thread)
+            | Row::ThreadAuthor(_, thread, _)
+            | Row::ThreadLine(_, thread, ..) => Some(thread),
+            _ => None,
+        }
+    }
+}
+
+/// A thread header's parts, as [`CommitDiff::thread_header`] gives them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadHeader {
+    /// A resolved thread, collapsed: `Resolved · author: first line…`.
+    Collapsed(String),
+    /// Its first comment's author, then the rest, muted: how long ago,
+    /// `Resolved` if it is, how many replies, an outdated one's `was line
+    /// 41`.
+    Open {
+        author: String,
+        ago: String,
+        resolved: bool,
+        rest: Vec<String>,
+    },
 }
 
 /// Where the commit's files are.
@@ -532,6 +725,22 @@ pub(crate) struct CommitDiff {
     reading: usize,
     /// The last read's number: only the one a `Loading` names lands.
     requests: u64,
+    /// A range's review threads, in the forge's order.
+    threads: Vec<ReviewThread>,
+    /// Each thread's comments' texts, wrapped, by thread then comment.
+    wrapped: Vec<Vec<Vec<String>>>,
+    /// The columns comments wrap at.
+    wrap_columns: usize,
+    /// The side each thread laid out under a row is on, by thread; the
+    /// threads listed under their section's header have none.
+    sides: HashMap<usize, ThreadSide>,
+    /// The resolved threads expanded, by id.
+    expanded: HashSet<String>,
+    /// The sections whose threads with no row are expanded, by path.
+    outdated_open: HashSet<PathBuf>,
+    /// Counts each change of the threads, for the view to keep its top
+    /// row where it was as their rows come and go.
+    threads_changed: u64,
     /// The sections whose reads were started, in order.
     #[cfg(test)]
     started: Vec<usize>,
@@ -647,6 +856,13 @@ impl CommitDiff {
             viewport: 0..0,
             reading: 0,
             requests: 0,
+            threads: Vec::new(),
+            wrapped: Vec::new(),
+            wrap_columns: WRAP_COLUMNS,
+            sides: HashMap::new(),
+            expanded: HashSet::new(),
+            outdated_open: HashSet::new(),
+            threads_changed: 0,
             #[cfg(test)]
             started: Vec::new(),
         };
@@ -964,8 +1180,15 @@ impl CommitDiff {
             // A folder has no stats: its counts are its diff's.
             section.counts = Some(diffed.counts());
         }
+        let keep = self.kept_rows(ix);
+        let section = &mut self.sections[ix];
         section.texts = match read {
-            Ok(Read::Texts(diffed)) => Texts::Read(Arc::from(diffed)),
+            Ok(Read::Texts(mut diffed)) => {
+                if let Some(lines) = unfolded(&diffed.lines, &keep) {
+                    diffed.lines = lines;
+                }
+                Texts::Read(Arc::from(diffed))
+            }
             Ok(Read::NotShown(why)) => Texts::NotShown(why),
             Err(error) => Texts::Failed(error),
         };
@@ -976,23 +1199,384 @@ impl CommitDiff {
 
     /// Lays the sections out as rows: see the module docs.
     fn relayout(&mut self) {
-        self.rows.clear();
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.clear();
         self.spans.clear();
+        self.sides.clear();
+        let threads = self.threads_by_section();
         for (ix, section) in self.sections.iter().enumerate() {
-            let start = self.rows.len();
-            self.rows.push(Row::Header(ix));
+            let start = rows.len();
+            rows.push(Row::Header(ix));
             if !self.collapsed.contains(&section.path) {
+                let mine = threads.get(&ix).map_or(&[][..], Vec::as_slice);
+                let (inline, listed) = self.place(section, mine);
+                if !listed.is_empty() {
+                    rows.push(Row::Outdated(ix));
+                    if self.outdated_open.contains(&section.path) {
+                        for &thread in &listed {
+                            self.thread_rows(&mut rows, ix, thread);
+                        }
+                    }
+                }
                 match &section.texts {
-                    Texts::Unread | Texts::Loading(_) => self.rows.push(Row::Loading(ix)),
-                    Texts::Failed(_) => self.rows.push(Row::Failed(ix)),
+                    Texts::Unread | Texts::Loading(_) => rows.push(Row::Loading(ix)),
+                    Texts::Failed(_) => rows.push(Row::Failed(ix)),
                     Texts::NotShown(_) => {}
                     Texts::Read(diffed) => {
-                        (self.rows).extend((0..diffed.lines.len()).map(|line| Row::Line(ix, line)))
+                        for (at, line) in diffed.lines.iter().enumerate() {
+                            rows.push(Row::Line(ix, at));
+                            let under = match *line {
+                                Line::Same { left, right } => [
+                                    Some((ThreadSide::Left, left)),
+                                    Some((ThreadSide::Right, right)),
+                                ],
+                                Line::Removed(left) => [Some((ThreadSide::Left, left)), None],
+                                Line::Added(right) => [Some((ThreadSide::Right, right)), None],
+                                Line::Hidden { .. } => [None, None],
+                            };
+                            for key in under.into_iter().flatten() {
+                                for &thread in inline.get(&key).into_iter().flatten() {
+                                    self.sides.insert(thread, key.0);
+                                    self.thread_rows(&mut rows, ix, thread);
+                                }
+                            }
+                        }
                     }
                 }
             }
-            self.spans.push(start..self.rows.len());
+            self.spans.push(start..rows.len());
         }
+        self.rows = rows;
+    }
+
+    /// The threads of each section, by section, in the forge's order.
+    fn threads_by_section(&self) -> HashMap<usize, Vec<usize>> {
+        let mut by_section: HashMap<usize, Vec<usize>> = HashMap::new();
+        if self.threads.is_empty() {
+            return by_section;
+        }
+        let paths: HashMap<&Path, usize> = (self.sections.iter().enumerate())
+            .map(|(ix, section)| (section.path.as_path(), ix))
+            .collect();
+        for (thread, of) in self.threads.iter().enumerate() {
+            let path = self.thread_path(of);
+            if let Some(&ix) = paths.get(path.as_path()) {
+                by_section.entry(ix).or_default().push(thread);
+            }
+        }
+        by_section
+    }
+
+    /// Thread `thread`'s file's path as a section has it.
+    fn thread_path(&self, thread: &ReviewThread) -> PathBuf {
+        match &self.source {
+            Source::Range {
+                range: Some((repo, _)),
+                ..
+            } => repo.workdir().join(&thread.path),
+            _ => PathBuf::from(&thread.path),
+        }
+    }
+
+    /// Where `section`'s threads `threads` go: those under a row, by the
+    /// row's side and index, and those listed under its header. Until its
+    /// texts are read, a thread on a line is neither.
+    fn place(&self, section: &Section, threads: &[usize]) -> (ThreadsByRow, Vec<usize>) {
+        let (mut inline, mut listed) = (HashMap::<_, Vec<usize>>::new(), Vec::new());
+        if threads.is_empty() {
+            return (inline, listed);
+        }
+        let shown: Option<HashSet<(ThreadSide, u32)>> = match &section.texts {
+            Texts::Read(diffed) => Some(
+                (diffed.lines.iter())
+                    .flat_map(|line| match *line {
+                        Line::Same { left, right } => [
+                            Some((ThreadSide::Left, left)),
+                            Some((ThreadSide::Right, right)),
+                        ],
+                        Line::Removed(left) => [Some((ThreadSide::Left, left)), None],
+                        Line::Added(right) => [Some((ThreadSide::Right, right)), None],
+                        Line::Hidden { .. } => [None, None],
+                    })
+                    .flatten()
+                    .collect(),
+            ),
+            Texts::Unread | Texts::Loading(_) => None,
+            Texts::Failed(_) | Texts::NotShown(_) => Some(HashSet::new()),
+        };
+        for &thread in threads {
+            match (thread_row(&self.threads[thread]), &shown) {
+                (Some(key), Some(shown)) if shown.contains(&key) => {
+                    inline.entry(key).or_default().push(thread)
+                }
+                // Not read yet: under its row once it is.
+                (Some(_), None) => {}
+                _ => listed.push(thread),
+            }
+        }
+        (inline, listed)
+    }
+
+    /// Adds thread `thread`'s rows, of section `ix`, to `rows`: its
+    /// header, then, unless it's resolved and collapsed, its comments.
+    fn thread_rows(&self, rows: &mut Vec<Row>, ix: usize, thread: usize) {
+        rows.push(Row::ThreadHeader(ix, thread));
+        if !self.thread_open(thread) {
+            return;
+        }
+        let wrapped = self.wrapped.get(thread).map_or(&[][..], Vec::as_slice);
+        for (comment, lines) in wrapped.iter().enumerate() {
+            if comment > 0 {
+                rows.push(Row::ThreadAuthor(ix, thread, comment));
+            }
+            rows.extend((0..lines.len()).map(|line| Row::ThreadLine(ix, thread, comment, line)));
+        }
+    }
+
+    /// A range's: shows `threads`, its pull request's review threads,
+    /// among its rows; the threads expanded staying so.
+    pub(crate) fn set_threads(&mut self, threads: Vec<ReviewThread>, cx: &mut Context<Self>) {
+        if !matches!(self.source, Source::Range { .. })
+            || (threads.is_empty() && self.threads.is_empty())
+        {
+            return;
+        }
+        self.threads = threads;
+        self.rewrap();
+        // A thread on a row folded away unfolds it.
+        for ix in 0..self.sections.len() {
+            let keep = self.kept_rows(ix);
+            if let Texts::Read(diffed) = &mut self.sections[ix].texts
+                && let Some(lines) = unfolded(&diffed.lines, &keep)
+            {
+                Arc::make_mut(diffed).lines = lines;
+            }
+        }
+        self.threads_changed += 1;
+        self.relayout();
+        cx.notify();
+    }
+
+    /// The rows of section `ix`'s threads, by side, that a fold mustn't
+    /// hide.
+    fn kept_rows(&self, ix: usize) -> Vec<(ThreadSide, u32)> {
+        let Some(section) = self.sections.get(ix) else {
+            return Vec::new();
+        };
+        (self.threads.iter())
+            .filter(|thread| self.thread_path(thread) == section.path)
+            .filter_map(thread_row)
+            .collect()
+    }
+
+    /// Wraps every comment's text at the columns set.
+    fn rewrap(&mut self) {
+        let columns = self.wrap_columns;
+        self.wrapped = (self.threads.iter())
+            .map(|thread| {
+                (thread.comments.iter())
+                    .map(|comment| wrap(&comment.body, columns))
+                    .collect()
+            })
+            .collect();
+    }
+
+    /// Wraps comments at `columns`, the width the view gives a side.
+    pub(crate) fn set_wrap_columns(&mut self, columns: usize, cx: &mut Context<Self>) {
+        let columns = columns.max(1);
+        if columns == self.wrap_columns {
+            return;
+        }
+        self.wrap_columns = columns;
+        if self.threads.is_empty() {
+            return;
+        }
+        self.rewrap();
+        self.threads_changed += 1;
+        self.relayout();
+        cx.notify();
+    }
+
+    /// The threads, in the forge's order: [`Row`]'s thread indexes.
+    pub(crate) fn threads(&self) -> &[ReviewThread] {
+        &self.threads
+    }
+
+    /// The side thread `thread` is under a row on, as last laid out:
+    /// `None` for one listed under its section's header, or not laid out.
+    pub(crate) fn thread_side(&self, thread: usize) -> Option<ThreadSide> {
+        self.sides.get(&thread).copied()
+    }
+
+    /// Counts each change of the threads' rows.
+    pub(crate) fn threads_changed(&self) -> u64 {
+        self.threads_changed
+    }
+
+    /// Whether thread `thread` shows its comments: not if it's resolved
+    /// and not expanded.
+    pub(crate) fn thread_open(&self, thread: usize) -> bool {
+        (self.threads.get(thread))
+            .is_some_and(|thread| !thread.resolved || self.expanded.contains(&thread.id))
+    }
+
+    /// Expands resolved thread `thread`, or collapses it.
+    pub(crate) fn toggle_thread(&mut self, thread: usize, cx: &mut Context<Self>) {
+        let Some(thread) = self.threads.get(thread) else {
+            return;
+        };
+        if !thread.resolved {
+            return;
+        }
+        if !self.expanded.remove(&thread.id) {
+            self.expanded.insert(thread.id.clone());
+        }
+        self.threads_changed += 1;
+        self.relayout();
+        cx.notify();
+    }
+
+    /// Whether section `ix`'s threads with no row are expanded.
+    pub(crate) fn outdated_open(&self, ix: usize) -> bool {
+        (self.sections.get(ix)).is_some_and(|section| self.outdated_open.contains(&section.path))
+    }
+
+    /// Expands section `ix`'s threads with no row, or collapses them.
+    pub(crate) fn toggle_outdated(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(section) = self.sections.get(ix) else {
+            return;
+        };
+        if !self.outdated_open.remove(&section.path) {
+            self.outdated_open.insert(section.path.clone());
+        }
+        self.threads_changed += 1;
+        self.relayout();
+        cx.notify();
+    }
+
+    /// How many comments section `ix`'s threads have.
+    pub(crate) fn comment_count(&self, ix: usize) -> usize {
+        let Some(section) = self.sections.get(ix) else {
+            return 0;
+        };
+        (self.threads.iter())
+            .filter(|thread| self.thread_path(thread) == section.path)
+            .map(|thread| thread.comments.len())
+            .sum()
+    }
+
+    /// The rows of section `side`'s text that a thread on several lines
+    /// spans, its last included: they're tinted.
+    pub(crate) fn spanned(&self, ix: usize, side: ThreadSide, row: u32) -> bool {
+        let Some(section) = self.sections.get(ix) else {
+            return false;
+        };
+        (self.threads.iter()).any(|thread| {
+            let (Some(start), Some(line)) = (thread.start_line, thread.line) else {
+                return false;
+            };
+            thread.side == side
+                && thread.subject == Subject::Line
+                && !thread.outdated
+                && start < line
+                && (start..=line).contains(&(row + 1))
+                && self.thread_path(thread) == section.path
+        })
+    }
+
+    /// Section `ix`'s threads with no row: how many comments they have,
+    /// outdated (or on rows the diff hasn't) and on the whole file.
+    fn listed_counts(&self, ix: usize) -> (usize, usize) {
+        let Some(section) = self.sections.get(ix) else {
+            return (0, 0);
+        };
+        let mine: Vec<usize> = (self.threads.iter().enumerate())
+            .filter(|(_, thread)| self.thread_path(thread) == section.path)
+            .map(|(at, _)| at)
+            .collect();
+        let (_, listed) = self.place(section, &mine);
+        let (mut outdated, mut file) = (0, 0);
+        for thread in listed {
+            let thread = &self.threads[thread];
+            match thread.subject {
+                Subject::File => file += thread.comments.len(),
+                Subject::Line => outdated += thread.comments.len(),
+            }
+        }
+        (outdated, file)
+    }
+
+    /// Section `ix`'s [`Row::Outdated`]'s text: `2 outdated comments`, `1
+    /// comment on this file`, or both, `·` between.
+    pub(crate) fn outdated_text(&self, ix: usize) -> String {
+        let (outdated, file) = self.listed_counts(ix);
+        let parts = [
+            (outdated > 0).then(|| tr!("workbench-pr-outdated-comments", count = outdated)),
+            (file > 0).then(|| tr!("workbench-pr-file-comments", count = file)),
+        ];
+        let mut parts = parts.into_iter().flatten().map(|part| part.to_string());
+        let first = parts.next().unwrap_or_default();
+        parts.fold(first, |head, part| {
+            tr!("workbench-pr-thread-joined", head = head, part = part).to_string()
+        })
+    }
+
+    /// Thread `thread`'s header: see [`ThreadHeader`].
+    pub(crate) fn thread_header(&self, thread: usize) -> Option<ThreadHeader> {
+        let of = self.threads.get(thread)?;
+        let first = of.comments.first();
+        let author = first
+            .map(|comment| comment.author.clone())
+            .unwrap_or_default();
+        if !self.thread_open(thread) {
+            let text = (self.wrapped.get(thread))
+                .and_then(|comments| comments.first()?.first().cloned())
+                .unwrap_or_default();
+            let line = tr!(
+                "workbench-pr-thread-resolved-line",
+                author = author,
+                text = text
+            );
+            return Some(ThreadHeader::Collapsed(line.to_string()));
+        }
+        let ago = first.map_or_else(String::new, |comment| {
+            commit_rows::ago(commit_rows::now() - comment.created_at)
+        });
+        let replies = of.comments.len().saturating_sub(1);
+        let was = match (
+            self.sides.contains_key(&thread),
+            of.subject,
+            of.original_line,
+        ) {
+            (false, Subject::Line, Some(line)) => {
+                Some(tr!("workbench-pr-thread-was-line", line = line).to_string())
+            }
+            _ => None,
+        };
+        let rest = [
+            (replies > 0).then(|| tr!("workbench-pr-thread-replies", count = replies).to_string()),
+            was,
+        ];
+        Some(ThreadHeader::Open {
+            author,
+            ago,
+            resolved: of.resolved,
+            rest: rest.into_iter().flatten().collect(),
+        })
+    }
+
+    /// Comment `comment` of thread `thread`'s author's line: its author
+    /// and how long ago.
+    pub(crate) fn comment_author(&self, thread: usize, comment: usize) -> Option<(String, String)> {
+        let comment = self.threads.get(thread)?.comments.get(comment)?;
+        let ago = commit_rows::ago(commit_rows::now() - comment.created_at);
+        Some((comment.author.clone(), ago))
+    }
+
+    /// Wrapped line `line` of comment `comment` of thread `thread`.
+    pub(crate) fn comment_line(&self, thread: usize, comment: usize, line: usize) -> Option<&str> {
+        let lines = self.wrapped.get(thread)?.get(comment)?;
+        lines.get(line).map(String::as_str)
     }
 
     /// Collapses section `ix`, or expands it.
@@ -1157,6 +1741,30 @@ impl CommitDiff {
                 Texts::Read(diffed) => Some(diffed.line_text(&diffed.lines[line])),
                 _ => None,
             },
+            Row::Outdated(ix) => Some(self.outdated_text(ix)),
+            Row::ThreadHeader(_, thread) => Some(match self.thread_header(thread)? {
+                ThreadHeader::Collapsed(line) => line,
+                ThreadHeader::Open {
+                    author,
+                    ago,
+                    resolved,
+                    rest,
+                } => {
+                    let resolved =
+                        resolved.then(|| tr!("workbench-pr-thread-resolved").to_string());
+                    let parts = [Some(ago), resolved].into_iter().flatten().chain(rest);
+                    parts.fold(author, |head, part| {
+                        tr!("workbench-pr-thread-joined", head = head, part = part).to_string()
+                    })
+                }
+            }),
+            Row::ThreadAuthor(_, thread, comment) => {
+                let (author, ago) = self.comment_author(thread, comment)?;
+                Some(tr!("workbench-pr-thread-joined", head = author, part = ago).to_string())
+            }
+            Row::ThreadLine(_, thread, comment, line) => {
+                self.comment_line(thread, comment, line).map(str::to_owned)
+            }
         }
     }
 
@@ -1173,6 +1781,17 @@ impl Drop for CommitDiff {
         if let Source::Folders { cancel, .. } = &self.source {
             cancel.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+/// The row thread `thread` sits under, by its side and index: `None` for
+/// one with no line, on the whole file, or outdated (even with a line).
+fn thread_row(thread: &ReviewThread) -> Option<(ThreadSide, u32)> {
+    match (thread.subject, thread.line) {
+        // The code under it changed since: its line may be another's now.
+        _ if thread.outdated => None,
+        (Subject::Line, Some(line)) if line > 0 => Some((thread.side, line - 1)),
+        _ => None,
     }
 }
 

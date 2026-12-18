@@ -101,6 +101,10 @@ fn layout(diff: &Entity<CommitDiff>, cx: &mut TestAppContext) -> Vec<String> {
                 Row::Header(_) => "#",
                 Row::Loading(_) => "~",
                 Row::Failed(_) => "!",
+                Row::Outdated(_)
+                | Row::ThreadHeader(..)
+                | Row::ThreadAuthor(..)
+                | Row::ThreadLine(..) => ">",
                 Row::Line(section, line) => match &diff.sections()[section].texts {
                     Texts::Read(diffed) => match diffed.lines[line] {
                         Line::Same { .. } => " ",

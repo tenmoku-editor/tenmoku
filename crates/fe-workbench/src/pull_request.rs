@@ -249,10 +249,7 @@ impl OpenPullRequest {
     }
 
     /// Its detail and review threads, once read.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the review threads' card draws them")
-    )]
+    #[cfg_attr(not(test), allow(dead_code, reason = "the tests read it"))]
     pub(crate) fn pull(&self) -> Option<&PullRequest> {
         self.pull.as_ref()
     }
@@ -375,12 +372,16 @@ impl OpenPullRequest {
         fetched
     }
 
-    /// Notes its detail, read.
+    /// Notes its detail, read, its diff showing its review threads.
     fn land_pull(&mut self, pull: PullRequest, cx: &mut Context<Self>) {
         self.title = Some(pull.title.clone());
         self.pull = Some(pull);
         let title = diff_title(self.number, self.title.as_deref());
-        self.diff.update(cx, |diff, cx| diff.set_title(title, cx));
+        let threads = self.pull.as_ref().map(|pull| pull.threads.clone());
+        self.diff.update(cx, |diff, cx| {
+            diff.set_title(title, cx);
+            diff.set_threads(threads.unwrap_or_default(), cx);
+        });
         cx.emit(PullRequestEvent::Read);
         cx.notify();
     }
