@@ -1009,6 +1009,19 @@
       },
       "type": "object"
     },
+    "ExperimentalSettings": {
+      "description": "`[experimental]`: features still being proved out. A project file can't\nset any of it.",
+      "properties": {
+        "ai": {
+          "description": "Offer the AI features. Unset, they're on in development builds and\noff in releases. Applies at the next launch. A project file can't set\nit.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ExtensionsSettings": {
       "description": "Settings for the installed extensions (extensions record §10). They're\nthe user's, not a folder's, so a project file may not set them.",
       "properties": {
@@ -2727,6 +2740,11 @@
         "tab": true
       },
       "description": "Emmet: abbreviations such as `ul>li*3` and `m10` expanded to markup\nand CSS."
+    },
+    "experimental": {
+      "$ref": "#/$defs/ExperimentalSettings",
+      "default": {},
+      "description": "Features still being proved out. A project file can't set them."
     },
     "extensions": {
       "$ref": "#/$defs/ExtensionsSettings",

@@ -86,6 +86,7 @@ workbench-settings-label-chat-fallbacks = Fallbacks
 workbench-settings-label-chat-max_tokens = Max Tokens
 workbench-settings-label-chat-model = Model
 workbench-settings-label-chat-show_thinking = Show Thinking
+workbench-settings-label-experimental-ai = AI
 workbench-settings-label-clipboard-history = History
 workbench-settings-label-clipboard-history_max_entries = History Max Entries
 workbench-settings-label-clipboard-history_max_entry_kb = History Max Entry KB

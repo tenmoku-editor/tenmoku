@@ -596,6 +596,11 @@ settings-template-clipboard-history_persist =
     Keep the history between launches, on disk. Not in effect yet: a coming
     release reads it.
 
+settings-template-experimental-ai =
+    Offer the AI features. Unset, they're on in development builds and off in
+    releases. Applies at the next launch. A project file can't set any
+    {"["}experimental] key.
+
 settings-template-emmet-enabled =
     Expand Emmet abbreviations, as ul>li*3 and m10. Off turns off Emmet
     everywhere.

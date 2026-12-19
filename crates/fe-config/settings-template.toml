@@ -592,6 +592,12 @@
 # release reads it.
 # history_persist = false
 
+[experimental]
+# Offer the AI features. Unset, they're on in development builds and off in
+# releases. Applies at the next launch. A project file can't set any
+# [experimental] key.
+# ai = true
+
 [emmet]
 # Expand Emmet abbreviations, as ul>li*3 and m10. Off turns off Emmet
 # everywhere.

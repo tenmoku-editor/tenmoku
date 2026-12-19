@@ -94,3 +94,8 @@ reason = "PROJECT_UPDATE, the en-US text of config-project-update-ignored"
 file = "src/settings.rs"
 text = "clipboard settings in project files are ignored: a folder can't choose what your clipboard history keeps"
 reason = "PROJECT_CLIPBOARD, the en-US text of config-project-clipboard-ignored"
+
+[[literal]]
+file = "src/settings.rs"
+text = "experimental settings in project files are ignored: a folder can't choose which features you try"
+reason = "PROJECT_EXPERIMENTAL, the en-US text of config-project-experimental-ignored"

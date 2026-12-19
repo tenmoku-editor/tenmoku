@@ -16,6 +16,7 @@ settings-group-completion = Completion
 settings-group-minimap = Minimap
 settings-group-sticky_scroll = Sticky Scroll
 settings-group-emmet = Emmet
+settings-group-experimental = Experimental
 settings-group-extensions = Extensions
 settings-group-files = Files
 settings-group-git = Git
@@ -538,6 +539,13 @@ settings-emmet-tab =
     Tab after an abbreviation expands it; where there's nothing to
     expand, Tab does what it otherwise does. Not in effect yet: a coming
     release reads it.
+
+settings-experimental = Features still being proved out. A project file can't set them.
+
+settings-experimental-ai =
+    Offer the AI features. Unset, they're on in development builds and
+    off in releases. Applies at the next launch. A project file can't set
+    it.
 
 settings-extensions = Installed extensions. A project file can't set them.
 

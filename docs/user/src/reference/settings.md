@@ -916,6 +916,17 @@ Tab after an abbreviation expands it; where there's nothing to expand, Tab does 
 - Type: boolean
 - Default: `true`
 
+## `experimental`
+
+Features still being proved out. A project file can't set them.
+
+### `experimental.ai`
+
+Offer the AI features. Unset, they're on in development builds and off in releases. Applies at the next launch. A project file can't set it.
+
+- Type: boolean
+- Default: unset (the schema gives no default)
+
 ## `extensions`
 
 Installed extensions. A project file can't set them.

@@ -268,6 +268,7 @@ impl SettingsModel {
             key.as_slice(),
             ["chat", ..]
                 | ["clipboard", ..]
+                | ["experimental", ..]
                 | ["theme", ..]
                 | [
                     "terminal",
@@ -432,6 +433,7 @@ fn applied_project(project: &Table) -> Table {
     }
     table.remove("chat");
     table.remove("clipboard");
+    table.remove("experimental");
     table.remove("theme");
     // Of `debug`, only what `narrow_debug` keeps.
     if let Some(toml::Value::Table(debug)) = table.remove("debug")

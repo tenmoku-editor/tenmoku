@@ -82,6 +82,9 @@ pub struct Settings {
     /// project file can't set it.
     #[serde(default)]
     pub clipboard: ClipboardSettings,
+    /// Features still being proved out. A project file can't set them.
+    #[serde(default)]
+    pub experimental: ExperimentalSettings,
     /// Emmet: abbreviations such as `ul>li*3` and `m10` expanded to markup
     /// and CSS.
     #[serde(default)]
@@ -932,6 +935,31 @@ impl Default for ClipboardSettings {
             history_terminal: false,
             history_persist: false,
         }
+    }
+}
+
+/// `[experimental]`: features still being proved out. A project file can't
+/// set any of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ExperimentalSettings {
+    /// Offer the AI features. Unset, they're on in development builds and
+    /// off in releases. Applies at the next launch. A project file can't set
+    /// it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai: Option<bool>,
+}
+
+impl ExperimentalSettings {
+    /// Whether the AI features are offered, for a debug build or a release
+    /// one: `ai` if set, else `debug_build`.
+    pub fn ai_enabled_in(&self, debug_build: bool) -> bool {
+        self.ai.unwrap_or(debug_build)
+    }
+
+    /// Whether the AI features are offered in this build.
+    pub fn ai_enabled(&self) -> bool {
+        self.ai_enabled_in(cfg!(debug_assertions))
     }
 }
 
@@ -2516,6 +2544,7 @@ fn options_for(schemas: Schemas) -> SettingsOptions {
         .project_filter(ProjectFilter::new("remote", drop_remote))
         .project_filter(ProjectFilter::new("update", drop_update))
         .project_filter(ProjectFilter::new("clipboard", drop_clipboard))
+        .project_filter(ProjectFilter::new("experimental", drop_experimental))
 }
 
 /// [`SCHEMA`], with each server `table` names under `lsp.servers` listed
@@ -2779,6 +2808,7 @@ pub(crate) fn project_warning(en_us: &str) -> String {
         PROJECT_UPDATE_CHANNEL => tr!("config-project-update-channel-ignored"),
         PROJECT_UPDATE => tr!("config-project-update-ignored"),
         PROJECT_CLIPBOARD => tr!("config-project-clipboard-ignored"),
+        PROJECT_EXPERIMENTAL => tr!("config-project-experimental-ignored"),
         _ => return en_us.to_owned(),
     }
     .to_string()
@@ -3482,6 +3512,15 @@ pub const PROJECT_CLIPBOARD: &str = "clipboard settings in project files are ign
 /// warning at each key it set (at `clipboard` itself if it isn't a table).
 fn drop_clipboard(layer: &mut Layer) {
     drop_table(layer, "clipboard", PROJECT_CLIPBOARD);
+}
+
+/// The warning for each `experimental` key a project file sets, in en-US.
+pub const PROJECT_EXPERIMENTAL: &str = "experimental settings in project files are ignored: a folder can't choose which features you try";
+
+/// Drops a project layer's `experimental` table, with a
+/// [`PROJECT_EXPERIMENTAL`] warning at each key it set.
+fn drop_experimental(layer: &mut Layer) {
+    drop_table(layer, "experimental", PROJECT_EXPERIMENTAL);
 }
 
 /// The warning for a `workbench.locale` a project file sets.
