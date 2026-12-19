@@ -1190,10 +1190,10 @@ impl HighlightStyle for SpanStyle {
     }
 }
 
-/// The weight bold spans are drawn at: the bundled code family's heaviest,
-/// SemiBold, which a family with a Bold and no SemiBold matches with its
-/// Bold, as CSS font matching goes up from 600.
-const BOLD_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+/// The weight bold spans are drawn at, Bold, which the bundled code family
+/// has. A family with a SemiBold and no Bold matches it with that, its
+/// heaviest face, by the usual font matching.
+const BOLD_WEIGHT: FontWeight = FontWeight::BOLD;
 
 /// The faces of a code font that spans are drawn in: the font itself, and
 /// its italic, bold and bold italic. A face drawn at another advance than

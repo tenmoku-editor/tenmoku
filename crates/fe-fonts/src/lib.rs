@@ -28,7 +28,7 @@ pub struct Face {
     pub file: &'static str,
     /// Its family: [`UI`], [`CODE`] or [`TITLE`].
     pub family: &'static str,
-    /// Its CSS weight: 400, 500 or 600.
+    /// Its CSS weight: 400, 500, 600 or 700.
     pub weight: u16,
     pub italic: bool,
     pub bytes: &'static [u8],
@@ -74,6 +74,7 @@ pub const FACES: &[Face] = &[
         600,
         false
     ),
+    face!("spline-sans-mono/SplineSansMono-Bold.ttf", CODE, 700, false),
     face!(
         "spline-sans-mono/SplineSansMono-Italic.ttf",
         CODE,
@@ -84,6 +85,12 @@ pub const FACES: &[Face] = &[
         "spline-sans-mono/SplineSansMono-SemiBoldItalic.ttf",
         CODE,
         600,
+        true
+    ),
+    face!(
+        "spline-sans-mono/SplineSansMono-BoldItalic.ttf",
+        CODE,
+        700,
         true
     ),
     face!(

@@ -149,12 +149,12 @@ fn a_styled_row_has_one_run_per_style_change() {
         ];
         let mut out = Vec::new();
         text_runs(text, &runs, &faces, &mut out);
-        let semibold = FontWeight::SEMIBOLD;
+        let bold = FontWeight::BOLD;
         assert_eq!(
             summary(&out),
             [
                 (3, FontWeight::NORMAL, false),
-                (1, semibold, false),
+                (1, bold, false),
                 (5, FontWeight::NORMAL, false),
                 (8, FontWeight::NORMAL, true),
             ]
@@ -188,10 +188,7 @@ fn a_styled_row_has_one_run_per_style_change() {
         text_runs(text, &runs, &faces, &mut out);
         assert_eq!(
             summary(&out),
-            [
-                (2, semibold, true),
-                (text.len() - 2, FontWeight::NORMAL, true)
-            ]
+            [(2, bold, true), (text.len() - 2, FontWeight::NORMAL, true)]
         );
 
         // Shaped, each glyph is in its run's face's font: one font run per
@@ -250,14 +247,14 @@ fn every_face_has_the_same_advance() {
             let asked: Vec<(FontWeight, bool)> = (fonts.iter())
                 .map(|font| (font.weight, font.style == gpui::FontStyle::Italic))
                 .collect();
-            let semibold = FontWeight::SEMIBOLD;
+            let bold = FontWeight::BOLD;
             assert_eq!(
                 asked,
                 [
                     (FontWeight::NORMAL, false),
                     (FontWeight::NORMAL, true),
-                    (semibold, false),
-                    (semibold, true),
+                    (bold, false),
+                    (bold, true),
                 ]
             );
             let ids: Vec<_> = fonts
@@ -306,12 +303,12 @@ fn a_boundary_inside_a_grapheme_cluster_does_not_split_it() {
         let mut out = Vec::new();
         text_runs(text, &runs, &faces, &mut out);
         // The cluster each run ends in is drawn in that run's face, whole.
-        let semibold = FontWeight::SEMIBOLD;
+        let bold = FontWeight::BOLD;
         assert_eq!(
             summary(&out),
             [
                 (b, FontWeight::NORMAL, true),
-                (c - b, semibold, false),
+                (c - b, bold, false),
                 (text.len() - c, FontWeight::NORMAL, false),
             ]
         );

@@ -503,6 +503,10 @@ one-cell width every other glyph of the family has, so italic text keeps the
 editor's columns; their outlines and every other table are unchanged. The
 fontTools step that does it is in `crates/fe-fonts/fonts/README.md`.
 
+The Spline Sans Mono row's directory also holds `SplineSansMono-Bold.ttf` and
+`SplineSansMono-BoldItalic.ttf`, static instances (wght=700) of the same two
+variable fonts at the same commit, under the same `OFL.txt`.
+
 ## Shipped MPL-2.0 dependencies (unmodified)
 
 MPL-2.0 requires telling recipients where to get the source of these crates.

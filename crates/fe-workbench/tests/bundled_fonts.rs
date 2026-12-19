@@ -147,6 +147,37 @@ fn bundled_faces_have_distinct_probe_glyphs() {
     }
 }
 
+/// Bold and Bold Italic are faces of their own at 700, not the variable
+/// file's default instance, and keep the Regular face's columns.
+#[test]
+fn bold_faces_are_their_own_and_keep_the_regular_advance() {
+    let platform = TEXT_SYSTEM.get().expect("built before main");
+    platform.add_fonts(fe_fonts::all()).expect("fonts register");
+    let advances = |id: FontId| -> Vec<i32> {
+        resolved(&**platform, id)
+            .iter()
+            .map(|glyph| glyph.advance)
+            .collect()
+    };
+    let id = |weight, italic| {
+        platform
+            .font_id(&styled(CODE, weight, italic))
+            .unwrap_or_else(|e| panic!("{CODE} {weight}, italic {italic}: {e:#}"))
+    };
+    let regular = id(400, false);
+    for (italic, file) in [
+        (false, "spline-sans-mono/SplineSansMono-Bold.ttf"),
+        (true, "spline-sans-mono/SplineSansMono-BoldItalic.ttf"),
+    ] {
+        let bold = id(700, italic);
+        assert_eq!(which(&**platform, bold), Some(file));
+        for other in [regular, id(400, italic), id(600, italic)] {
+            assert_ne!(bold, other, "{file} isn't a face of its own");
+        }
+        assert_eq!(advances(bold), advances(regular), "{file}");
+    }
+}
+
 #[test]
 fn bundled_families_resolve_at_each_weight() {
     let platform = TEXT_SYSTEM.get().expect("built before main").clone();
@@ -162,7 +193,7 @@ fn bundled_families_resolve_at_each_weight() {
 
     let wanted: [(&str, &[u16]); 3] = [
         (UI, &[400, 500, 600]),
-        (CODE, &[400, 500, 600]),
+        (CODE, &[400, 500, 600, 700]),
         (TITLE, &[400]),
     ];
     let mut failures = Vec::new();
@@ -184,8 +215,8 @@ fn bundled_families_resolve_at_each_weight() {
             }
         }
     }
-    // Spline Sans Mono's italics too, at 400 and 600.
-    for weight in [400, 600] {
+    // Spline Sans Mono's italics too, at 400, 600 and 700.
+    for weight in [400, 600, 700] {
         let italic = FACES
             .iter()
             .find(|f| f.family == CODE && f.weight == weight && f.italic)
