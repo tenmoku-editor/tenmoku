@@ -46,6 +46,16 @@ pub(crate) fn shipped(settings: SettingsStore) -> Config {
     // Kiln registers the commands before it installs the settings: the
     // launch value is read here, and a change applies at the next launch.
     let ai = settings.settings().experimental.ai_enabled();
+    // The AI state is fixed for the run: without it the tables leave out
+    // the keys and menu items that lead to it.
+    let (keymap, menus) = if ai {
+        (fe_keymap::DEFAULT.to_owned(), fe_keymap::MENUS.to_owned())
+    } else {
+        (
+            fe_keymap::ai::without_ai_bindings(fe_keymap::DEFAULT),
+            fe_keymap::ai::without_ai_items(fe_keymap::MENUS),
+        )
+    };
     Config::new(app.reverse_dns, app.display)
         .log_target("fastedit")
         .commands(move |cx| {
@@ -53,9 +63,9 @@ pub(crate) fn shipped(settings: SettingsStore) -> Config {
             register_commands(cx);
         })
         .catalog(fe_workbench::shared_command_catalog())
-        .keymap(fe_keymap::DEFAULT_KEYMAP_PATH, fe_keymap::DEFAULT)
+        .keymap(fe_keymap::DEFAULT_KEYMAP_PATH, keymap)
         .on_keymap_reload(log_keymap_report)
-        .menus(fe_keymap::menu::DEFAULT_MENUS_PATH, fe_keymap::MENUS)
+        .menus(fe_keymap::menu::DEFAULT_MENUS_PATH, menus)
         .menu_shortcut_context(fe_keymap::MENU_SHORTCUT_CONTEXT)
         .settings_store(settings.into_inner())
         .theme_mode(mode)

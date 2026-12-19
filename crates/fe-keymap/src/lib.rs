@@ -20,6 +20,7 @@ pub use kiln_core::{
 
 pub use fe_command::{CommandId, ContextPredicate};
 
+pub mod ai;
 mod keymap_edit;
 pub mod l10n;
 mod shortcuts_model;
