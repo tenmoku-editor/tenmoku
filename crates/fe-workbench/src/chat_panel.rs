@@ -534,8 +534,10 @@ impl ChatPanel {
     /// Shows the AI chat in the sidebar, focused, making it the first time.
     // The workbench's to do: from inside the panel, it goes on to `init`'s
     // listener as it does from anywhere else.
-    // Not offered in a remote window (D § 10): hidden from its palette.
-    #[command(id = "chat.open", context = "workbench && !remote")]
+    // Offered only in a local window with the AI features on (the `ai`
+    // flag): hidden from a remote window's palette (D § 10) and an AI-off
+    // one's.
+    #[command(id = "chat.open", context = "workbench && ai")]
     fn open_chat(&mut self, cx: &mut Cx<Self>) {
         cx.propagate();
     }
@@ -544,7 +546,7 @@ impl ChatPanel {
     ///
     /// Asks for the chat's Anthropic API key, to keep in the system keychain.
     // As `chat.open`, the workbench's to do.
-    #[command(id = "chat.set_api_key", context = "workbench")]
+    #[command(id = "chat.set_api_key", context = "workbench && ai")]
     fn set_api_key(&mut self, cx: &mut Cx<Self>) {
         cx.propagate();
     }
@@ -552,7 +554,7 @@ impl ChatPanel {
     /// Chat: Clear API Key
     ///
     /// Deletes the chat's Anthropic API key from the system keychain.
-    #[command(id = "chat.clear_api_key", context = "workbench")]
+    #[command(id = "chat.clear_api_key", context = "workbench && ai")]
     fn clear_api_key(&mut self, cx: &mut Cx<Self>) {
         cx.propagate();
     }
@@ -563,7 +565,7 @@ impl ChatPanel {
     /// current row if nothing is selected, and focuses the composer. Works in
     /// an untrusted folder: the selection is the user's own.
     // As `chat.open`, the workbench's to do.
-    #[command(id = "chat.ask_about_selection", context = "editor && !remote")]
+    #[command(id = "chat.ask_about_selection", context = "editor && ai")]
     fn ask_about_selection(&mut self, cx: &mut Cx<Self>) {
         cx.propagate();
     }
@@ -580,7 +582,7 @@ impl ChatPanel {
     /// New Chat
     ///
     /// Starts a chat with the chat settings as they are now.
-    #[command(id = "chat.new", context = "chat && !remote")]
+    #[command(id = "chat.new", context = "chat && ai")]
     fn new_chat(&mut self, cx: &mut Cx<Self>) {
         self.start_chat(cx.window, cx.cx);
         let focus = self.focus_handle(cx.cx);
@@ -3780,8 +3782,9 @@ pub(crate) fn provider(
 /// Runs `chat.open`, `chat.set_api_key` and `chat.clear_api_key` in the
 /// window they were invoked in, wherever focus is: the workbench's root
 /// doesn't attach the panel's commands. After the dispatch, which has the
-/// window out. `chat.new` outside a chat panel, as in a remote window, which
-/// has none, shows the remote notice there ([`Workbench::refuse_remote`]).
+/// window out. `chat.new` outside a chat panel, as in a remote window or one
+/// with the AI features off, which have none, shows the remote notice or
+/// the AI-off one there ([`Workbench::refuse_remote`]).
 pub(crate) fn init(cx: &mut App) {
     // The worker's view of each folder's trust follows the app's decisions,
     // not a window's: an unresolved window is no revocation, and a folder
@@ -3803,7 +3806,8 @@ pub(crate) fn init(cx: &mut App) {
         on_workbench(cx, Workbench::ask_about_selection);
     });
     // The panel runs `chat.new`; with none to, in a remote window, a key
-    // for it shows the notice (D § 10), and in a local one does nothing.
+    // for it shows the notice (D § 10), with the AI features off the
+    // AI-off one, and in a local one with them on does nothing.
     cx.on_action(|_: &NewChat, cx| {
         on_workbench(cx, |workbench, _, cx| {
             let notice = crate::dock::remote_notice(DockOp::ShowChat);

@@ -31,6 +31,7 @@ mod agent_tools;
 mod agents_panel;
 mod ai_changes_buffers;
 mod ai_changes_panel;
+mod ai_features;
 mod ask_picker;
 mod auto_save;
 pub mod bookmarks;
@@ -241,6 +242,7 @@ use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+pub use ai_features::set_ai_features;
 pub use crash_notice::{CrashNotice, MAX_URL, OFFERED_FOR, offer_crash_report};
 pub use debug_consent::{
     DEBUG_ADAPTERS_KIND, DEBUG_CONSENT_FILE, DebugConsent, ExtensionAdapter, PendingAdapterConsent,
@@ -468,6 +470,12 @@ pub const KEY_CONTEXT: &str = "workbench";
 /// commands, which a remote window doesn't offer, apply only without it.
 pub(crate) const REMOTE_CONTEXT: &str = "remote";
 
+/// The flag the root element of a local window with the AI features on
+/// ([`ai_features`]) adds to [`KEY_CONTEXT`]: the AI's panels' commands
+/// apply only with it, so a remote window's palette and an AI-off one's
+/// list none of them.
+pub(crate) const AI_CONTEXT: &str = "ai";
+
 // The crate's typed commands (`#[kiln::command]`), which `init` registers.
 kiln::module!(pub(crate) fn module);
 
@@ -550,6 +558,8 @@ pub fn init(cx: &mut App) {
     // The clipboard history the editor's copies, cuts and vim's register
     // writes go to, at the user's `[clipboard]` limits.
     Workbench::install_clipboard_log(cx);
+    // A change to `[experimental] ai` says it applies after a restart.
+    ai_features::init(cx);
     // Each window's claim on its root's lanes, and their record.
     lane_record::init(cx);
     // One buffer per file for every lane, and the editors taking it.

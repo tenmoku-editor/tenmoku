@@ -541,8 +541,9 @@ impl Render for AgentsPanel {
 #[allow(dead_code)]
 struct AgentsCommands;
 
-// Not offered in a remote window (D § 10): hidden from its palette.
-#[kiln::command(context = "workbench && !remote")]
+// Offered only in a local window with the AI features on (the `ai` flag):
+// hidden from a remote window's palette (D § 10) and an AI-off one's.
+#[kiln::command(context = "workbench && ai")]
 #[allow(dead_code)]
 impl AgentsCommands {
     /// Show Agents

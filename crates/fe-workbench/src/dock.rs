@@ -269,6 +269,11 @@ const LOCAL_ONLY: [DockPanel; 5] = [
     DockPanel::PullRequests,
 ];
 
+/// The panels of [`PANELS`] a window opened with the AI features off
+/// doesn't offer ([`crate::ai_features`]): the chat and the Agents panel.
+/// AI Changes stays: an LSP refactor's preview shows its edits there.
+const AI_ONLY: [DockPanel; 2] = [DockPanel::Agents, DockPanel::Chat];
+
 /// What a remote window says of a show op of a panel of [`LOCAL_ONLY`]:
 /// that databases or pull requests, or else AI chat and agents, aren't
 /// available there yet.
@@ -281,27 +286,30 @@ pub(crate) fn remote_notice(op: DockOp) -> SharedString {
 }
 
 impl SidebarPanel {
-    /// Whether a window offers it: a local window every panel of
+    /// Whether a window offers it: a local window with `ai` every panel of
     /// [`PANELS`], a remote one all but the AI's and Databases
-    /// ([`LOCAL_ONLY`]), which
-    /// its rail then never has.
-    pub(crate) fn offered(&self, remote: bool) -> bool {
-        !remote || !LOCAL_ONLY.contains(&self.panel)
+    /// ([`LOCAL_ONLY`]), and a local one without `ai` all but the chat and
+    /// Agents ([`AI_ONLY`]), which its rail then never has.
+    pub(crate) fn offered(&self, remote: bool, ai: bool) -> bool {
+        let local_only = remote && LOCAL_ONLY.contains(&self.panel);
+        let ai_only = !ai && AI_ONLY.contains(&self.panel);
+        !local_only && !ai_only
     }
 }
 
 impl DockPanel {
-    /// Whether a window, remote or not, offers it
-    /// ([`SidebarPanel::offered`]); a bottom tool window always.
-    pub(crate) fn offered(self, remote: bool) -> bool {
+    /// Whether a window, remote or not, with the AI features or not,
+    /// offers it ([`SidebarPanel::offered`]); a bottom tool window always.
+    pub(crate) fn offered(self, remote: bool, ai: bool) -> bool {
         (PANELS.iter())
             .find(|sidebar| sidebar.panel == self)
-            .is_none_or(|sidebar| sidebar.offered(remote))
+            .is_none_or(|sidebar| sidebar.offered(remote, ai))
     }
 }
 
 /// The AI's panels a local window's dock is built with: the Agents panel
-/// and the chat. A remote window's has neither ([`LOCAL_ONLY`]).
+/// and the chat. A remote window's has neither ([`LOCAL_ONLY`]), nor has
+/// one opened with the AI features off ([`AI_ONLY`]).
 pub(crate) struct AiPanels {
     pub(crate) agents: Entity<AgentsPanel>,
     pub(crate) chat: Entity<ChatPanel>,
@@ -823,6 +831,9 @@ pub struct Dock {
     /// Whether the window is on a remote location, which leaves the AI's
     /// panels off its rail ([`SidebarPanel::offered`]).
     remote: bool,
+    /// Whether the dock was built with the AI's panels: a local window's
+    /// with the AI features on ([`SidebarPanel::offered`]).
+    ai: bool,
     /// The plugins' panels, in the order they were added, the sidebar's and
     /// the bottom panel's, and where each is: where its manifest says.
     plugin_panels: Vec<Entity<PluginPanel>>,
@@ -1005,8 +1016,9 @@ fn folders(project: &Entity<ProjectPanel>) -> ViewSpec {
 impl Dock {
     /// Shows the Explorer, of `project` and `outline`, first; Source
     /// Control, of `changes`, follows search on the rail, `ai`'s agents it
-    /// and its chat that. With no `ai`, a remote window's dock, the rail has
-    /// neither, nor the AI Changes panel ([`Dock::set_ai_changes`]).
+    /// and its chat that. With no `ai`, a remote window's dock or one with
+    /// the AI features off, the rail has neither; nor, if `remote`, the AI
+    /// Changes panel ([`Dock::set_ai_changes`]).
     /// At `position`, the rail's side. `git_log` and `problems` are the
     /// bottom dock's, which the workbench registers them in; the dock keeps
     /// them for the workbench's code that reaches them through it.
@@ -1018,6 +1030,7 @@ impl Dock {
         outline: Entity<OutlinePanel>,
         changes: Entity<GitPanel>,
         ai: Option<AiPanels>,
+        remote: bool,
         git_log: Entity<GitLogPanel>,
         references: Entity<ReferencesPanel>,
         problems: Entity<ProblemsPanel>,
@@ -1031,7 +1044,7 @@ impl Dock {
         state.set_menu(dock_menu(position));
         let caret_symbol = cx.new(|cx| CaretSymbol::new(&outline, cx));
         // A remote window's files aren't bookmarked.
-        let bookmarks = ai.is_some().then(|| Bookmarks::new(cx));
+        let bookmarks = (!remote).then(|| Bookmarks::new(cx));
         let explorer = explorer(&project, &outline, &caret_symbol, bookmarks.as_ref(), cx);
         let explorer_changed = cx.observe(&explorer, |_, _, cx| cx.notify());
         state.add_panel(explorer.clone(), cx);
@@ -1039,7 +1052,7 @@ impl Dock {
         let source_control = source_control::container(&changes, cx);
         let source_control_changed = cx.observe(&source_control, |_, _, cx| cx.notify());
         state.add_panel(source_control.clone(), cx);
-        let remote = ai.is_none();
+        let has_ai = ai.is_some();
         let (agents, chat) = ai.map(|ai| (ai.agents, ai.chat)).unzip();
         if let Some(agents) = &agents {
             state.add_panel(agents.clone(), cx);
@@ -1077,6 +1090,7 @@ impl Dock {
             chat,
             ai_changes: None,
             remote,
+            ai: has_ai,
             plugin_panels: Vec::new(),
             plugin_places: HashMap::new(),
             ports_focus: None,
@@ -1225,6 +1239,12 @@ impl Dock {
         self.remote
     }
 
+    /// Whether it was built with the AI's panels: a local window's with the
+    /// AI features on ([`crate::ai_features`]).
+    pub(crate) fn has_ai(&self) -> bool {
+        self.ai
+    }
+
     /// Badges Agents' rail button with the lanes Working or with hunks
     /// pending, in silver-blue ([`AgentsPanel::rail_badge`]); none at
     /// none. Run as the panel redraws, its lanes having changed.
@@ -1335,7 +1355,7 @@ impl Dock {
             .filter(|id| self.place_of(PanelId(id)) == Place::Bottom)
             .filter_map(tool_action);
         let moved = (PANELS.iter())
-            .filter(|sidebar| sidebar.offered(self.remote))
+            .filter(|sidebar| sidebar.offered(self.remote, self.ai))
             .filter(|sidebar| self.place_of(sidebar.panel.id()) == Place::Bottom)
             .filter_map(|sidebar| {
                 Some(RailAction {
@@ -1532,7 +1552,7 @@ impl Dock {
     /// [`Dock::set_lean_goals`] does the Lean Goals panel; nothing in a
     /// remote window, which doesn't offer it.
     pub(crate) fn set_databases(&mut self, panel: Entity<DatabasesPanel>, cx: &mut Context<Self>) {
-        if !DockPanel::Databases.offered(self.remote) {
+        if !DockPanel::Databases.offered(self.remote, self.ai) {
             return;
         }
         self.state.add_panel(panel.clone(), cx);
@@ -1584,7 +1604,7 @@ impl Dock {
     /// Registers `panel`, the AI Changes panel made on first use; not in a
     /// remote window, which doesn't offer it ([`SidebarPanel::offered`]).
     pub(crate) fn set_ai_changes(&mut self, panel: Entity<AiChangesPanel>, cx: &mut Context<Self>) {
-        if !DockPanel::AiChanges.offered(self.remote) {
+        if !DockPanel::AiChanges.offered(self.remote, self.ai) {
             return;
         }
         self.state.add_panel(panel.clone(), cx);
@@ -1741,7 +1761,7 @@ impl Dock {
         // have been made.
         if let Some(sidebar) = PANELS.iter().find(|sidebar| sidebar.show_op == op) {
             // Nor one a remote window doesn't offer.
-            if !sidebar.offered(self.remote) {
+            if !sidebar.offered(self.remote, self.ai) {
                 return false;
             }
             self.show(sidebar.panel, window, cx);

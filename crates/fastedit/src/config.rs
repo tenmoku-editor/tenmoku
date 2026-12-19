@@ -27,7 +27,9 @@ pub(crate) fn register_commands(cx: &mut App) {
 
 /// What the app owns of its [`Config`], without the user's files:
 ///
-/// - [`register_commands`];
+/// - whether this run offers the AI features, `settings`'
+///   `experimental.ai` ([`fe_workbench::set_ai_features`]), then
+///   [`register_commands`];
 /// - the built-in keymap and menus, checked against those commands
 ///   ([`fe_workbench::shared_command_catalog`]), the menus' shortcuts resolved
 ///   with an editor focused in the workbench;
@@ -41,9 +43,15 @@ pub(crate) fn shipped(settings: SettingsStore) -> Config {
     let app = fe_config::paths::app_id();
     let mode = theme::mode(settings.settings().theme.mode);
     let locale = Locale::new(settings.user_path().map(Path::to_owned));
+    // Kiln registers the commands before it installs the settings: the
+    // launch value is read here, and a change applies at the next launch.
+    let ai = settings.settings().experimental.ai_enabled();
     Config::new(app.reverse_dns, app.display)
         .log_target("fastedit")
-        .commands(register_commands)
+        .commands(move |cx| {
+            fe_workbench::set_ai_features(cx, ai);
+            register_commands(cx);
+        })
         .catalog(fe_workbench::shared_command_catalog())
         .keymap(fe_keymap::DEFAULT_KEYMAP_PATH, fe_keymap::DEFAULT)
         .on_keymap_reload(log_keymap_report)

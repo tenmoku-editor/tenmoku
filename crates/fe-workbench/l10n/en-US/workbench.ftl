@@ -290,3 +290,11 @@ workbench-memory-restart = Restart
 workbench-memory-no-answer = no answer within 10 seconds
 # A Restart lens on a report older than the server's last restart.
 workbench-memory-server-gone = { $name } has restarted since this report: show memory usage again
+
+## `[experimental] ai` changed while the app runs (ai_features.rs): it
+## applies at the next launch.
+
+# The setting now turns the AI features (chat, agents) on.
+workbench-ai-restart-on = AI features turn on when you restart Tenmoku
+# The setting now turns them off.
+workbench-ai-restart-off = AI features turn off when you restart Tenmoku

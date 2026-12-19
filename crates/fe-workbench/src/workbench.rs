@@ -536,8 +536,10 @@ impl Workbench {
     /// window offers no AI chat or agents (D § 10,
     /// docs/decisions/j8wvgszah0-remote-development.md): its dock has no
     /// Agents, Chat or AI Changes panel, their commands are hidden from the
-    /// palette (the `remote` flag of its key context), and running one
-    /// shows a notice ([`Self::refuse_remote`]).
+    /// palette (its key context has no `ai` flag), and running one
+    /// shows a notice ([`Self::refuse_remote`]). A local window opened with
+    /// the AI features off ([`crate::set_ai_features`]) has no Agents or
+    /// Chat panel either, and the same for their commands.
     pub fn with_location(
         launch: Launch,
         location: Option<ProjectLocation>,
@@ -664,8 +666,9 @@ impl Workbench {
         let sidebar = crate::dock::rail_position(rail);
         // Made before anything else reads them; the Agents panel lists them.
         let lanes = cx.new(|_| crate::lanes::LaneStore::new());
-        // A local window's: the AI isn't offered in a remote one.
-        let ai = (!remote).then(|| {
+        // A local window's with the AI features on: the AI isn't offered in
+        // a remote one, nor with them off.
+        let ai = (!remote && crate::ai_features::enabled(cx)).then(|| {
             let workbench = cx.weak_entity();
             crate::dock::AiPanels {
                 agents: cx.new(|cx| crate::agents_panel::AgentsPanel::new(&lanes, workbench, cx)),
@@ -683,6 +686,7 @@ impl Workbench {
                 outline.clone(),
                 changes.clone(),
                 ai,
+                remote,
                 git_log,
                 references,
                 problems,
@@ -1440,11 +1444,12 @@ impl Render for Workbench {
             .map(|debugger| debugger.read(cx).key_flags())
             .unwrap_or_default();
         let plugins = crate::plugin_host::key_context(cx);
-        // And `remote` in a remote window, which the AI's commands' contexts
-        // rule out (D § 10).
+        // And `remote` in a remote window (D § 10), and `ai` in a local one
+        // with the AI features on, which the AI's commands' contexts need.
         let remote = self.is_remote(cx);
+        let ai = self.dock.read(cx).has_ai();
         let root = match (plugins, self.setup.is_none()) {
-            (plugins, true) if plugins.is_some() || !debug_flags.is_empty() || remote => {
+            (plugins, true) if plugins.is_some() || !debug_flags.is_empty() || remote || ai => {
                 let mut context = plugins.unwrap_or_else(|| {
                     let mut context = gpui::KeyContext::default();
                     context.add(KEY_CONTEXT);
@@ -1453,6 +1458,9 @@ impl Render for Workbench {
                 debug_flags.iter().for_each(|flag| context.add(*flag));
                 if remote {
                     context.add(crate::REMOTE_CONTEXT);
+                }
+                if ai {
+                    context.add(crate::AI_CONTEXT);
                 }
                 root.key_context(context)
             }

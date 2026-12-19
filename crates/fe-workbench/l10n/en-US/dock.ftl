@@ -40,6 +40,9 @@ workbench-dock-agents-title = Agents
 # The toast a command or key for the Agents, Chat or AI Changes panel shows in
 # a remote window, which doesn't offer them yet (remote development, D § 10).
 workbench-dock-remote-no-ai = AI chat and agents aren't available in remote windows yet
+# The toast a command or key for the Agents or Chat panel shows in a window
+# opened with the AI features off (`[experimental] ai`, ai_features.rs).
+workbench-dock-ai-off = AI features are off: turn on experimental.ai in Settings, then restart Tenmoku
 
 ## The Agents panel (agents_panel.rs): the window's lanes, one row each
 

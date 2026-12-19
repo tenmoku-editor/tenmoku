@@ -75,10 +75,15 @@ impl Workbench {
 
     /// Sets or removes the `agents` status item to follow the lanes
     /// Working: only where the platform draws the title bar, as the
-    /// unified one has the chip.
+    /// unified one has the chip, and the AI features are on.
     pub(crate) fn sync_agents_status(&mut self, cx: &mut Context<Self>) {
         let working = self.lanes.read(cx).counts().working;
-        let shown = if self.own_title_bar { 0 } else { working };
+        let ai = crate::ai_features::enabled(cx);
+        let shown = if self.own_title_bar || !ai {
+            0
+        } else {
+            working
+        };
         self.status_bar()
             .clone()
             .update(cx, |bar, cx| bar.set_agents(shown, cx));
@@ -931,21 +936,31 @@ impl Workbench {
         self.dock.read(cx).is_remote()
     }
 
-    /// In a remote window, a show op of a panel it doesn't offer (the
-    /// Agents, Chat, AI Changes or Databases panel), from a key, a command or
-    /// the panel's own code: shows `notice`, such as "AI chat and agents
-    /// aren't available in remote windows yet" ([`crate::dock::remote_notice`]),
-    /// and is true, the op not to be done. False otherwise.
+    /// A show op of a panel the window doesn't offer, from a key, a command
+    /// or the panel's own code: in a remote window (the Agents, Chat, AI
+    /// Changes or Databases panel), shows `notice`, such as "AI chat and
+    /// agents aren't available in remote windows yet"
+    /// ([`crate::dock::remote_notice`]); in a local one opened with the AI
+    /// features off (the Agents or Chat panel), that they're off. Then it's
+    /// true, the op not to be done. False otherwise.
     pub(crate) fn refuse_remote(
         &mut self,
         op: DockOp,
         notice: gpui::SharedString,
         cx: &mut Context<Self>,
     ) -> bool {
+        let (remote, ai) = {
+            let dock = self.dock.read(cx);
+            (dock.is_remote(), dock.has_ai())
+        };
         let refused = (crate::dock::shown_by(op))
             .and_then(crate::DockPanel::of)
-            .is_some_and(|panel| !panel.offered(self.is_remote(cx)));
+            .is_some_and(|panel| !panel.offered(remote, ai));
         if refused {
+            let notice = match remote {
+                true => notice,
+                false => kiln_l10n::tr!("workbench-dock-ai-off"),
+            };
             let notice = toast::Toast::info(notice);
             self.toasts.update(cx, |layer, cx| layer.push(notice, cx));
         }
