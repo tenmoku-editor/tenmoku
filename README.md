@@ -11,30 +11,34 @@ pre-1.0: expect rough edges, and settings and the plugin API may change.
 ## Install
 
 Releases are built for four platforms: macOS on Apple Silicon, Windows x64,
-Windows ARM64 and Linux x86_64. See
-[docs/release/platforms.md](docs/release/platforms.md) for each download.
+Windows ARM64 and Linux x86_64. macOS is the supported platform; Windows and
+Linux are less tested. Download from the
+[Releases page](https://github.com/tenmoku-editor/tenmoku/releases);
+[docs/release/platforms.md](docs/release/platforms.md) lists each download and
+has the full steps.
 
-1. On macOS, download `Tenmoku-<version>-macos-arm64.zip` from the
-   [Releases page](https://github.com/tenmoku-editor/tenmoku/releases).
-2. Unzip it and move `Tenmoku.app` to `/Applications`.
-3. A release is ad-hoc signed and not notarized unless its notes say
-   otherwise, so macOS Gatekeeper blocks the first launch. Right-click the app
-   and choose Open, or try to open it once and then choose Open Anyway in System
-   Settings > Privacy & Security, or clear the quarantine flag:
+**macOS.** The app is signed with a Developer ID and notarized by Apple.
+Download `Tenmoku-<version>-macos-arm64.zip`, unzip it and move `Tenmoku.app`
+to `/Applications`. The executable inside the bundle is
+`Tenmoku.app/Contents/MacOS/tenmoku`.
 
-   ```zsh
-   xattr -dr com.apple.quarantine /Applications/Tenmoku.app
-   ```
+**Windows.** Run `Tenmoku-<version>-windows-x64-Setup.exe` (or `-arm64-` on an
+ARM PC). The installer has no publisher certificate, so SmartScreen shows
+"Windows protected your PC": click **More info** > **Run anyway**. Your browser
+may first say the file "isn't commonly downloaded": choose **Keep**.
 
-The executable inside the bundle is `Tenmoku.app/Contents/MacOS/tenmoku`.
+**Linux.** Download `Tenmoku-<version>-linux-x86_64.AppImage`, then
+`chmod +x` it and run it.
 
-**Check for Updates…** is the manual way to look for a newer release; it asks
-GitHub. A bundle that carries Sparkle and the update feed keys uses Sparkle
-instead once Sparkle has loaded and started, and then `update.automatic_checks`
-turns its daily background check on or off. If it doesn't start, or the build
-has no Sparkle, only the manual check exists. When that check finds a newer release, its
-Download button opens the release page. See
-[docs/release/macos-signing.md](docs/release/macos-signing.md) for how
+**Updates.** macOS updates through Sparkle: it checks daily unless
+`update.automatic_checks` is off, and **Check for Updates…** checks now. On
+Windows (Setup.exe install) and Linux (AppImage), **Check for Updates…** updates
+in place through Velopack when the release's feed is signed with Tenmoku's
+update key. Otherwise, including the portable zip and tar.gz, it asks GitHub for
+the latest stable release and its Download button opens the release page. All
+platforms are on the Stable channel by default; see
+[docs/release/channels.md](docs/release/channels.md) for Preview, and
+[docs/release/macos-signing.md](docs/release/macos-signing.md) for how macOS
 releases are signed.
 
 ## Build from source
@@ -56,11 +60,13 @@ run without bundling, use `cargo run --release -p fastedit -- path/to/project`.
 
 ## Platform support
 
-- **macOS on Apple Silicon**: the supported platform, and the only one with a
-  release download.
-- **Linux and Windows**: built and tested in CI (`.github/workflows/ci.yml`)
-  but unsupported, with no release. For Windows build notes, see
-  [CONTRIBUTING.md](CONTRIBUTING.md).
+- **macOS on Apple Silicon**: the supported platform. Releases are Developer ID
+  signed and notarized, and update through Sparkle.
+- **Windows (x64 and ARM64) and Linux (x86_64)**: released on Stable with the
+  same version, built and tested in CI (`.github/workflows/ci.yml`) but less
+  tested than macOS. Windows builds have no publisher certificate, so
+  SmartScreen warns. They update through Velopack (see [Install](#install)).
+  For Windows build notes, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Features
 

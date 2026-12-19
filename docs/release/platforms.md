@@ -20,9 +20,12 @@ on Windows and Linux. Its update feeds are release files too: `releases.<os>-<ar
 rights. Every build job runs what it built before uploading it: `--version` on each binary, a silent install, run and uninstall of each Setup.exe,
 and a 5 s launch under Xvfb of the Linux binary and of the AppImage.
 
-**These builds are not signed with a publisher certificate yet** (no Authenticode certificate,
-and the macOS app is ad-hoc signed until the Developer ID secrets exist). The OS warns the first
-time; the steps below get past that once.
+**macOS on Apple Silicon is the supported platform.** Its app is signed with a Developer ID and
+notarized by Apple ([macos-signing.md](macos-signing.md)). Windows and Linux ship the same
+version on Stable but are less tested. **The Windows builds have no publisher certificate** (no
+Authenticode certificate), so SmartScreen warns; the steps below get past that.
+
+**Updates on macOS** come through Sparkle, from the release's `appcast.xml`.
 
 **Updates on Windows and Linux** come through Velopack only when the release's feed is signed
 with Tenmoku's update key (a `releases.<...>.json.sig` beside the feed) and the app was built
@@ -53,18 +56,12 @@ the zip's) with the first word of its `.sha256` file (case does not matter).
 
 ## macOS
 
-Unzip, and drag `Tenmoku.app` to Applications. **Gatekeeper:** an app without a Developer ID
-signature is refused with "Apple could not verify ...". Open it once, close the dialog, then
-System Settings > Privacy & Security > **Open Anyway** (on macOS 14 and older, right-click the
-app > Open also works). Or, from a terminal:
+Unzip, and drag `Tenmoku.app` to Applications. It is Developer ID signed and notarized, so
+Gatekeeper accepts it.
 
-```sh
-xattr -dr com.apple.quarantine /Applications/Tenmoku.app
-```
-
-**Update:** through Sparkle (Tenmoku > Check for Updates…) when the release has an `appcast.xml`;
-otherwise Check for Updates… offers the GitHub download page. **Uninstall:** drag
-`Tenmoku.app` to the Bin; settings stay in `~/.config/tenmoku`.
+**Update:** through Sparkle (Tenmoku > Check for Updates…, or its daily check while
+`update.automatic_checks` is on). **Uninstall:** drag `Tenmoku.app` to the Bin; settings stay in
+`~/.config/tenmoku`.
 
 ## Windows
 
