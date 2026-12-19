@@ -13,8 +13,8 @@ use fe_gpui::{EditorPalette, EditorSettings, EditorTheme};
 use fe_ui::{Theme, ThemeData};
 use fe_workbench::{Launch, Workbench};
 use gpui::{
-    App, AppContext as _, Context, Focusable as _, Pixels, Size, VisualTestAppContext, Window,
-    WindowHandle, px, size,
+    AnyWindowHandle, App, AppContext as _, Context, Focusable as _, Pixels, Size,
+    VisualTestAppContext, Window, WindowHandle, px, size,
 };
 use kiln_platform::{
     config::{ConfigService, batch_channel},
@@ -155,6 +155,28 @@ pub(crate) fn capture_built(
     demo: Option<&Path>,
     before: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>),
 ) -> Result<RgbaImage> {
+    capture_driven(cx, size, palette, build, demo, |cx, window, workbench| {
+        cx.update_window(window, |_, window, cx| {
+            workbench.update(cx, |workbench, cx| before(workbench, window, cx));
+        })?;
+        Ok(())
+    })
+}
+
+/// [`capture_built`], with `drive` run on the open window before the first
+/// frame is waited for: to type in it and press keys.
+pub(crate) fn capture_driven(
+    cx: &mut VisualTestAppContext,
+    size: Size<Pixels>,
+    palette: &EditorPalette,
+    build: impl FnOnce(EditorTheme, &mut Window, &mut App) -> gpui::Entity<Workbench>,
+    demo: Option<&Path>,
+    drive: impl FnOnce(
+        &mut VisualTestAppContext,
+        AnyWindowHandle,
+        &gpui::Entity<Workbench>,
+    ) -> Result<()>,
+) -> Result<RgbaImage> {
     let window = cx.open_offscreen_window(size, |window, cx| {
         let theme = EditorTheme {
             font_family: FONT_FAMILY.into(),
@@ -172,9 +194,7 @@ pub(crate) fn capture_built(
     if let Some(root) = demo {
         open_files(cx, window, &workbench, root)?;
     }
-    cx.update_window(window.into(), |_, window, cx| {
-        workbench.update(cx, |workbench, cx| before(workbench, window, cx));
-    })?;
+    drive(cx, window.into(), &workbench)?;
     // Views notify themselves when background work lands. Draw until a frame
     // and everything it started leave the workbench, its panel and its
     // editors quiet: that frame shows the result.

@@ -124,9 +124,9 @@ struct HostFiles {
 impl Global for HostFiles {}
 
 /// Has the sheet read its ssh config from `ssh_config` and keep its typed
-/// history in `typed`.
-#[cfg(test)]
-pub(crate) fn set_host_files(cx: &mut App, ssh_config: PathBuf, typed: PathBuf) {
+/// history in `typed`: a test's, and the screenshots'.
+#[doc(hidden)]
+pub fn set_host_files(cx: &mut App, ssh_config: PathBuf, typed: PathBuf) {
     cx.set_global(HostFiles {
         ssh_config: Some(ssh_config),
         typed: Some(typed),
@@ -188,6 +188,29 @@ pub(crate) fn open_connect_sheet(
     };
     show(&sheet, window, cx);
     sheet
+}
+
+/// The screenshots' hook: opens the sheet over `workbench`'s window.
+#[doc(hidden)]
+pub fn show_connect_sheet(workbench: &Entity<Workbench>, window: &mut Window, cx: &mut App) {
+    open_connect_sheet(workbench, window, cx);
+}
+
+/// The screenshots' hook: has the window's sheet draw a failed connect as
+/// still under way, at the last step its link was told. Their dialer runs
+/// on the thread that draws them, so it can't be held at a step.
+#[doc(hidden)]
+pub fn show_connect_under_way(window: &mut Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let Some(sheet) = cx.default_global::<Sheets>().0.get(&id).cloned() else {
+        return;
+    };
+    sheet.update(cx, |sheet, cx| {
+        if let Step::Connecting(connecting) = &mut sheet.step {
+            connecting.failure = None;
+            cx.notify();
+        }
+    });
 }
 
 /// Shows `sheet` in its window's modal layer, with focus in its step.

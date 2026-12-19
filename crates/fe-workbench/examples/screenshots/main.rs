@@ -27,7 +27,8 @@
 //! theme's tones.
 //!
 //! Then a remote window's title bar, its pill Connected and Reconnecting
-//! (`remote_scene`), cropped to the bar.
+//! (`remote_scene`), cropped to the bar; then its Ports tab, and the Open
+//! Remote sheet over the demo workbench.
 //!
 //! Then the setup wizard's sheet over the same workbench, dark and light
 //! (`setup_scene`), against goldens of their own. They load settings, so

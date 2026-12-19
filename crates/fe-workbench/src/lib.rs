@@ -291,6 +291,8 @@ pub use ports_panel::{PortRow, PortSource};
 pub use project_panel::{PANEL_WIDTH, PanelEvent, ProjectPanel};
 pub use quick_open::QuickOpen;
 pub use references_panel::ReferencesPanel;
+#[doc(hidden)]
+pub use remote_connect::{set_host_files, show_connect_sheet, show_connect_under_way};
 pub use remote_pill::{Pill, PillAction, PillState};
 pub use remote_window::{
     ConnectStep, Dial, Dialer, attach_remote, open_remote, pill_state_of, remote_hosts,
