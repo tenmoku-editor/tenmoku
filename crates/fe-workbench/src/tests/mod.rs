@@ -320,6 +320,7 @@ mod remote_connect_cancel;
 mod remote_connect_errors;
 mod remote_connect_folder;
 mod remote_connect_hosts;
+mod remote_connect_prompt;
 #[cfg(unix)]
 mod remote_debug_discovery;
 mod remote_debug_gap;

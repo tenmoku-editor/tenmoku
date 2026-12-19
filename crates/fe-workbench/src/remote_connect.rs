@@ -40,9 +40,9 @@
 //! Show Log on the left. Retry dials again, Back returns to Host.
 //!
 //! The sheet shows in the window's modal layer, which shows one modal at a
-//! time: a sign-in prompt for the connect takes the layer, and the sheet
-//! comes back once it goes. Any other modal replacing it closes it, as Esc
-//! would. The window going inactive leaves it up.
+//! time, but for a sign-in prompt for the connect, which it stays drawn
+//! under, active again once it goes. Any other modal replacing it closes it,
+//! as Esc would. The window going inactive leaves it up.
 //!
 //! The completion list's rows are drawn as kiln-ui's [`ListRow`]s in a
 //! `uniform_list` of the sheet's own, not a [`fe_ui::List`]: focus stays in
@@ -78,7 +78,7 @@ use gpui::{
     WeakEntity, Window, WindowId, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use kiln_l10n::{text, tr, verbatim};
-use kiln_shell::{ModalEvent, ModalId};
+use kiln_shell::ModalId;
 
 use crate::{
     PillState, Workbench,
@@ -162,8 +162,8 @@ pub(crate) fn record_typed_host(path: &std::path::Path, host: &str) -> std::io::
     typed.save(path)
 }
 
-/// The sheet open in each window, shown or hidden behind a sign-in
-/// prompt: it holds the sheet while the modal layer doesn't.
+/// The sheet open in each window: it holds the sheet while the modal layer
+/// doesn't.
 #[derive(Default)]
 struct Sheets(HashMap<WindowId, Entity<ConnectSheet>>);
 
@@ -882,7 +882,7 @@ pub(crate) struct ConnectSheet {
     /// Connect found the field not an ssh host, until it changes.
     not_host: bool,
     step: Step,
-    /// Hidden by a sign-in prompt, until it goes.
+    /// Out of the modal layer, to show again as the window's active.
     hidden: bool,
     closed: bool,
     _subscriptions: Vec<Subscription>,
@@ -898,17 +898,16 @@ impl Focusable for ConnectSheet {
 }
 
 impl kiln_shell::ModalView for ConnectSheet {
-    /// Another modal took the layer: a sign-in prompt hides the sheet until
-    /// it goes, and anything else closes it, as Esc would.
+    /// A sign-in prompt shows over the sheet, which waits under it.
+    fn stays_under(&self, over: ModalId) -> bool {
+        over == GIT_ASKPASS
+    }
+
+    /// Another modal took the layer: it closes the sheet, as Esc would.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sheet = cx.entity();
-        let layer = self.layer(cx);
         window.defer(cx, move |window, cx| {
-            let prompt = layer.is_some_and(|layer| layer.read(cx).modal() == Some(GIT_ASKPASS));
-            sheet.update(cx, |sheet, cx| match prompt {
-                true => sheet.hidden = true,
-                false => sheet.close(window, cx),
-            });
+            sheet.update(cx, |sheet, cx| sheet.close(window, cx));
         });
     }
 }
@@ -928,7 +927,7 @@ impl ConnectSheet {
         };
         let entries = cx.new(|cx| List::new(rows, cx));
         let entries_focus = entries.focus_handle(cx);
-        let mut subscriptions = vec![
+        let subscriptions = vec![
             cx.subscribe_in(&field, window, |sheet, _, event, window, cx| match event {
                 TextFieldEvent::Changed => sheet.field_changed(cx),
                 TextFieldEvent::Submitted => sheet.submitted(window, cx),
@@ -961,14 +960,6 @@ impl ConnectSheet {
                 sheet.leave(false, cx);
             }),
         ];
-        let layer = workbench.read(cx).shell().read(cx).modals().clone();
-        subscriptions.push(
-            cx.subscribe_in(&layer, window, |sheet, _, event, window, cx| {
-                if *event == ModalEvent::Dismissed(GIT_ASKPASS) && window.is_window_active() {
-                    sheet.show_again(window, cx);
-                }
-            }),
-        );
         let load = Self::load(cx);
         Self {
             workbench: workbench.downgrade(),
@@ -1030,8 +1021,7 @@ impl ConnectSheet {
         }
     }
 
-    /// Shows the sheet again once nothing else is in the layer: after a
-    /// sign-in prompt has gone.
+    /// Shows a hidden sheet again once nothing else is in the layer.
     fn show_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.hidden || self.closed {
             return;
