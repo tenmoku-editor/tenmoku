@@ -142,7 +142,7 @@ fn yohen_and_hakuji_set_italic_comments_and_bold_function_definitions() {
     ] {
         assert_eq!(palette.syntax_style("comment"), Some(ITALIC));
         assert_eq!(palette.syntax_style("function.definition"), Some(BOLD));
-        assert_eq!(palette.styles.len(), markup().len() + 2);
+        assert_eq!(palette.styles.len(), markup().len() + 7);
     }
 }
 

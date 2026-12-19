@@ -18,8 +18,11 @@
 # the editor's and VS Code's defaults (see below), as every bundled theme's
 # are, not the theme's translucent minimap.* and minimapGutter.* values.
 #
-# Scopes with no highlight name are left out: font styles (italic
-# functions, types, comments and parameters), the diff scopes, the regexp scopes, headings 2 to 6
+# Of upstream's font styles, italic comments and parameters (its defaults)
+# are kept.
+#
+# Scopes with no highlight name are left out: the other font styles (italic
+# functions and types), the diff scopes, the regexp scopes, headings 2 to 6
 # (heading 1's colour is markup.heading's) and the CSS-only and
 # language-specific scope variants. Of the semanticTokenColors only
 # enumMember is used (`constant.enum_member`): boolean, number, selfKeyword
@@ -263,3 +266,7 @@ minimap_gutter_deleted = "#D20F39"
 "variable.rainbow.3" = "#146F79"
 "variable.rainbow.4" = "#49477F"
 "variable.rainbow.5" = "#934569"
+
+[syntax_style]
+"comment" = "italic"
+"variable.parameter" = "italic"

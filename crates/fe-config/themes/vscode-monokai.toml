@@ -14,9 +14,12 @@
 # (variable.other.property, meta.object-literal.key, support.type.property-name
 # are all absent at that commit), so a property takes the `variable` rule.
 #
-# Left out: font styles (italic storage.type, parameters and support.type,
-# underlined class names), `invalid`, the markdown-only (`*.markdown`) and
-# find-in-files scopes and the token.*-token semantic rules. Chosen from the palette, as
+# Of upstream's font styles, italic parameters and support.type
+# (`variable.parameter`, `type.builtin`) are kept.
+#
+# Left out: the other font styles (italic storage.type, underlined class
+# names), `invalid`, the markdown-only (`*.markdown`) and find-in-files scopes
+# and the token.*-token semantic rules. Chosen from the palette, as
 # upstream sets none: the diagnostics (error pink, warning yellow, info blue,
 # hint cyan), the change bar, the brackets, the jump labels, the vim mode
 # segments, quick scope and the yank highlight. Every highlight name is set,
@@ -265,3 +268,7 @@ minimap_gutter_deleted = "#F92672"
 "variable.rainbow.3" = "#73B875"
 "variable.rainbow.4" = "#3FBADE"
 "variable.rainbow.5" = "#B79DED"
+
+[syntax_style]
+"type.builtin" = "italic"
+"variable.parameter" = "italic"
