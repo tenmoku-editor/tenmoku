@@ -500,7 +500,7 @@ impl ShortcutsEditor {
     /// text: none if the store or the defaults can't make it refuse.
     fn reset_guard(&self, row: &ShortcutRow, cx: &App) -> Option<ResetGuard> {
         let store = config::keymap_store(cx)?;
-        if store.platform_defaults().is_some() {
+        if store.platform_defaults(cx).is_some() {
             return None;
         }
         let elsewhere = (store.defaults().iter())
@@ -1488,7 +1488,7 @@ fn default_keymaps(cx: &App) -> Vec<(PathBuf, String)> {
         true => DEFAULT.to_owned(),
         false => layer_text(entries),
     };
-    let Some(platforms) = store.platform_defaults() else {
+    let Some(platforms) = store.platform_defaults(cx) else {
         return (store.defaults().iter())
             .map(|layer| {
                 let mut entries = layer.entries.iter().map(|entry| (entry, None));

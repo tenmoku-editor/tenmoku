@@ -461,6 +461,35 @@ runs what's queued, the first window's work and the frames of the windows
 already open included. A probe in a debug build showed the frame, not the 1 s
 fallback, starts them.
 
+### Keymap at launch
+
+`kiln::init` no longer reads the other platforms' default keymap layers (two
+full keymap resolutions, for the Keyboard Shortcuts editor alone): they're
+read the first time the editor asks (T2594,
+`SharedKeymap::platform_defaults`). The keymap report (`log_keymap_report`,
+quadratic in the bindings) is worked out on the background executor and
+logged when it's done. File launch (`crates/fastedit/src/main.rs`, 101 KB),
+release builds, M3 Max, 2026-12-19. Two sets of five warm launches of each
+build after one warm-up, before and after interleaved, median and range in
+ms. *Before* is the base commit. Both builds had the same temporary timing
+lines, printed to stderr when `open_window` built the view: with the screen
+locked no frame is presented, so `--perf` never prints its `open:` lines. The
+app callback to *window and renderer created* is the phase `--perf` reports
+under that name.
+
+**The screen was locked and the load average was 16–19** (other lanes), so
+read these as a before/after comparison, not as startup times.
+
+| Milestone | Before, set 1 | After, set 1 | Before, set 2 | After, set 2 |
+|---|---|---|---|---|
+| app callback to window and renderer created | 432 (426–584) | **364 (319–473)** | 450 (402–550) | **392 (312–490)** |
+| `kiln::init` | 180 (124–240) | **141 (87–175)** | 219 (177–373) | **153 (129–165)** |
+| `log_keymap_report` (on the main thread) | 0.7 (0.7–1.3) | **0.01** | 1.5 (1.0–1.5) | **0.01** |
+
+The phase is 58–68 ms shorter at the median, most of it in `kiln::init`. The
+report's main-thread cost was only about 1 ms for the shipped keymap; it now
+takes a snapshot and spawns, and the report runs on another core.
+
 ### `runtime_shaders`
 
 The Metal toolchain isn't installed here (`xcrun -sdk macosx metal -v`

@@ -833,7 +833,9 @@ impl Global for Contributions {}
 
 /// What re-resolving needs from `init`.
 struct Resolver {
-    config: Config,
+    /// Shared with the other platforms' keymap resolver
+    /// ([`keep_platform_layers`]).
+    config: Rc<Config>,
     os: Os,
     keymap: SharedKeymap,
     /// The menus' diagnostics last logged.
@@ -1509,25 +1511,35 @@ fn shipped_layers(
 }
 
 /// Keeps with `keymap` the layers its defaults are, `os`'s, as shipped
-/// on every platform ([`SharedKeymap::set_platform_defaults`]): for an
+/// on every platform ([`SharedKeymap::set_platform_resolver`]): for an
 /// edit of the user's keymap to tell what an entry for another platform
 /// does to kiln's, a contributed command's or an extension's defaults,
 /// which the store holds only as read on this one. Their diagnostics are
 /// this platform's: every platform's keys are checked on each.
+///
+/// The other platforms' are read when they're first asked for, not now:
+/// each is the app's keymap read and checked again, which only the
+/// Keyboard Shortcuts editor needs, and rarely. They're read from `config`
+/// and `catalog` as they are now, and from the contributions and the
+/// extensions' files as they are then, which a change to resolves the
+/// keymap again, and keeps a resolver of its own. Only the extensions'
+/// keymaps are read on each platform now, which keeps each platform's
+/// last good version of a file ([`extensions::keymap_layers`]) as if its
+/// layers were: a file saved with an error there before they're asked for
+/// still has the version that read.
 fn keep_platform_layers(
-    config: &Config,
+    config: &Rc<Config>,
     os: Os,
     keymap: &SharedKeymap,
-    catalog: &dyn CommandCatalog,
+    catalog: &Rc<dyn CommandCatalog>,
     cx: &App,
 ) {
-    let layers = (Os::ALL.into_iter())
-        .map(|on| match on == os {
-            true => (on, keymap.defaults()),
-            false => (on, shipped_layers(config, on, catalog, cx).0),
-        })
-        .collect();
-    keymap.set_platform_defaults(os, layers);
+    for on in Os::ALL.into_iter().filter(|on| *on != os) {
+        extensions::keymap_layers(cx, on, &**catalog);
+    }
+    let (config, catalog) = (config.clone(), catalog.clone());
+    let resolve = move |on: Os, cx: &App| shipped_layers(&config, on, &*catalog, cx).0;
+    keymap.set_platform_resolver(os, Rc::new(resolve));
 }
 
 /// Has additions re-resolve from now on: called by `init` once it has
@@ -1539,8 +1551,9 @@ pub(crate) fn start(
     keymap: SharedKeymap,
     menu_diagnostics: Vec<Diagnostic>,
 ) {
+    let config = Rc::new(config);
     let catalog = shipped_catalog(&config, cx);
-    keep_platform_layers(&config, os, &keymap, &*catalog, cx);
+    keep_platform_layers(&config, os, &keymap, &catalog, cx);
     let this = cx.default_global::<Contributions>();
     this.resolver = Some(Resolver {
         config,
@@ -1703,7 +1716,7 @@ fn resolve(cx: &mut App) {
         &resolver.config,
         resolver.os,
         &resolver.keymap,
-        &*catalog,
+        &catalog,
         cx,
     );
     menus::install(cx, menu_bar);
@@ -2273,7 +2286,7 @@ mod tests {
     fn platform_keys(path: &str, command: &str, cx: &App) -> Vec<(Os, Vec<String>)> {
         let store = kiln_platform::config::keymap_store(cx).unwrap();
         let platforms = store
-            .platform_defaults()
+            .platform_defaults(cx)
             .expect("kept with the store's defaults");
         (platforms.into_iter())
             .map(|(os, layers)| {
@@ -2312,7 +2325,7 @@ mod tests {
             );
             // This platform's are the store's.
             let store = kiln_platform::config::keymap_store(cx).unwrap();
-            let platforms = store.platform_defaults().unwrap();
+            let platforms = store.platform_defaults(cx).unwrap();
             let here = platforms.iter().find(|(os, _)| *os == Os::current());
             assert_eq!(here.map(|(_, layers)| layers), Some(&store.defaults()));
         });
@@ -2344,7 +2357,7 @@ mod tests {
         cx.update(|cx| {
             let store = kiln_platform::config::keymap_store(cx).unwrap();
             store.update(cx, |store| store.set_defaults(Vec::new(), Vec::new(), None));
-            assert!(store.platform_defaults().is_none());
+            assert!(store.platform_defaults(cx).is_none());
         });
     }
 

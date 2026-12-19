@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use fe_config::settings::LspServerSettings;
 use fe_config::{Settings, SettingsStore};
 use fe_gpui::fe_keymap;
-use gpui::{App, AppContext as _};
+use gpui::{App, AppContext as _, Global, Task};
 use kiln::{Config, GlobalSettings, core::ApiVersion};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -45,7 +45,7 @@ pub(crate) fn shipped(settings: SettingsStore) -> Config {
         .commands(register_commands)
         .catalog(fe_workbench::command_catalog())
         .keymap(fe_keymap::DEFAULT_KEYMAP_PATH, fe_keymap::DEFAULT)
-        .on_keymap_reload(|cx| log_keymap_report(cx))
+        .on_keymap_reload(log_keymap_report)
         .menus(fe_keymap::menu::DEFAULT_MENUS_PATH, fe_keymap::MENUS)
         .menu_shortcut_context(fe_keymap::MENU_SHORTCUT_CONTEXT)
         .settings_store(settings.into_inner())
@@ -850,12 +850,30 @@ fn package_entries_limited(dir: &Path, max: usize) -> (Vec<PathBuf>, Vec<PathBuf
     (files, dirs)
 }
 
-/// Logs what [`fe_gpui::keymap_report`] finds in the keymap in use.
-pub(crate) fn log_keymap_report(cx: &App) {
-    for issue in fe_gpui::keymap_report(cx) {
-        log::info!("keymap: {issue}");
-    }
+/// Logs what [`fe_gpui::keymap_report`] finds in the keymap in use, once
+/// it's worked out on the background executor
+/// ([`fe_gpui::keymap::keymap_report_task`]): not before this returns. A
+/// report still running is dropped, so only the newest keymap's is
+/// logged.
+pub(crate) fn log_keymap_report(cx: &mut App) {
+    let report = fe_gpui::keymap::keymap_report_task(cx);
+    let task = cx.spawn(async move |_| {
+        for issue in report.await {
+            log::info!("keymap: {issue}");
+        }
+    });
+    cx.set_global(KeymapReport(task));
 }
+
+/// The keymap report [`log_keymap_report`] last started, until it's
+/// logged.
+struct KeymapReport(#[allow(dead_code, reason = "held, not read")] Task<()>);
+
+impl Global for KeymapReport {}
+
+#[cfg(test)]
+#[path = "keymap_report_tests.rs"]
+mod keymap_report_tests;
 
 #[cfg(test)]
 mod tests {

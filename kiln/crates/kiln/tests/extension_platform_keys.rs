@@ -69,7 +69,7 @@ impl Setup {
 fn tidy_keys(cx: &mut TestAppContext) -> Vec<(Os, Vec<String>)> {
     cx.update(|cx| {
         let store = keymap_store(cx).expect("the app's keymap store");
-        let platforms = store.platform_defaults().expect("kept with its defaults");
+        let platforms = store.platform_defaults(cx).expect("kept with its defaults");
         (platforms.into_iter())
             .map(|(os, layers)| {
                 let keys = (layers.iter())

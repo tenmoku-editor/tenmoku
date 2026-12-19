@@ -321,15 +321,30 @@ impl Global for KeymapPending {}
 pub struct SharedKeymap {
     store: Rc<RefCell<KeymapStore>>,
     /// The default layers as read on each platform, as
-    /// [`SharedKeymap::set_platform_defaults`] last gave them.
+    /// [`SharedKeymap::set_platform_defaults`] last gave them, or as
+    /// [`SharedKeymap::set_platform_resolver`]'s resolver has read them
+    /// so far.
     platforms: Rc<RefCell<Option<PlatformDefaults>>>,
 }
 
-/// Every platform's default layers, and the platform the store's are
-/// read on.
+/// What reads a platform's default layers when they're first asked for
+/// ([`SharedKeymap::set_platform_resolver`]): those the store's would be
+/// on that platform.
+pub type PlatformResolver = Rc<dyn Fn(Os, &App) -> Vec<KeymapLayer>>;
+
+/// Every platform's default layers read so far, and the platform the
+/// store's are read on.
 struct PlatformDefaults {
     here: Os,
+    /// In [`Os::ALL`]'s order, `here`'s among them.
     layers: Vec<(Os, Vec<KeymapLayer>)>,
+    /// Reads the platforms not in `layers` yet, if they weren't all given.
+    resolve: Option<PlatformResolver>,
+}
+
+/// Puts `layers` in [`Os::ALL`]'s order.
+fn sort_by_os(layers: &mut [(Os, Vec<KeymapLayer>)]) {
+    layers.sort_by_key(|(os, _)| Os::ALL.iter().position(|each| each == os));
 }
 
 impl SharedKeymap {
@@ -355,22 +370,84 @@ impl SharedKeymap {
     /// order, each list as [`SharedKeymap::defaults`] would be there: for
     /// an app that edits the user's file to tell what an entry for
     /// another platform does to them. `None` unless they were given
-    /// ([`SharedKeymap::set_platform_defaults`]) with the store's defaults
+    /// ([`SharedKeymap::set_platform_defaults`],
+    /// [`SharedKeymap::set_platform_resolver`]) with the store's defaults
     /// as they are now: given before a change to them, they're stale.
-    pub fn platform_defaults(&self) -> Option<Vec<(Os, Vec<KeymapLayer>)>> {
+    ///
+    /// A platform's that were left to a resolver are read now, the first
+    /// time they're asked for, and kept as long as the defaults are.
+    pub fn platform_defaults(&self, cx: &App) -> Option<Vec<(Os, Vec<KeymapLayer>)>> {
+        let resolve = {
+            let platforms = self.platforms.borrow();
+            let platforms = platforms.as_ref()?;
+            let store = self.store.borrow();
+            let (_, here) = (platforms.layers.iter()).find(|(os, _)| *os == platforms.here)?;
+            if here.as_slice() != store.defaults() {
+                return None;
+            }
+            if platforms.layers.len() == Os::ALL.len() {
+                return Some(platforms.layers.clone());
+            }
+            platforms.resolve.clone()?
+        };
+        // Neither borrowed while the resolver runs, which may reach the
+        // store; nor a platform read twice, should it give them meanwhile.
+        for os in Os::ALL {
+            let held = self.held_platforms().contains(&os);
+            if held {
+                continue;
+            }
+            let layers = resolve(os, cx);
+            let mut platforms = self.platforms.borrow_mut();
+            let platforms = platforms.as_mut()?;
+            if !platforms.layers.iter().any(|(each, _)| *each == os) {
+                platforms.layers.push((os, layers));
+                sort_by_os(&mut platforms.layers);
+            }
+        }
+        // As read: unless they went stale meanwhile, as above.
+        self.platform_defaults(cx)
+    }
+
+    /// The platforms whose default layers are held now, given or read
+    /// ([`SharedKeymap::platform_defaults`]), in [`Os::ALL`]'s order,
+    /// stale or not: for a test to tell that those left to a resolver
+    /// aren't read before they're asked for.
+    pub fn held_platforms(&self) -> Vec<Os> {
         let platforms = self.platforms.borrow();
-        let platforms = platforms.as_ref()?;
-        let store = self.store.borrow();
-        let (_, here) = (platforms.layers.iter()).find(|(os, _)| *os == platforms.here)?;
-        (here.as_slice() == store.defaults()).then(|| platforms.layers.clone())
+        let layers = platforms
+            .as_ref()
+            .map(|platforms| platforms.layers.as_slice());
+        (layers.unwrap_or_default().iter())
+            .map(|(os, _)| *os)
+            .collect()
     }
 
     /// Keeps `layers`, the default layers as read on each platform, the
     /// store's own as read on `here` among them, for
     /// [`SharedKeymap::platform_defaults`]. The store is left as it is.
     pub fn set_platform_defaults(&self, here: Os, mut layers: Vec<(Os, Vec<KeymapLayer>)>) {
-        layers.sort_by_key(|(os, _)| Os::ALL.iter().position(|each| each == os));
-        *self.platforms.borrow_mut() = Some(PlatformDefaults { here, layers });
+        sort_by_os(&mut layers);
+        *self.platforms.borrow_mut() = Some(PlatformDefaults {
+            here,
+            layers,
+            resolve: None,
+        });
+    }
+
+    /// Keeps the store's default layers as they are now as `here`'s, and
+    /// `resolve` to read every other platform's when
+    /// [`SharedKeymap::platform_defaults`] first asks for them, rather
+    /// than now: an app's keymap read again for each platform it isn't
+    /// running on, which only an edit of the user's file needs. The store
+    /// is left as it is.
+    pub fn set_platform_resolver(&self, here: Os, resolve: PlatformResolver) {
+        let layers = vec![(here, self.defaults())];
+        *self.platforms.borrow_mut() = Some(PlatformDefaults {
+            here,
+            layers,
+            resolve: Some(resolve),
+        });
     }
 
     /// The store's diagnostics now.

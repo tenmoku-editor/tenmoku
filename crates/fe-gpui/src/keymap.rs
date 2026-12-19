@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use fe_command::{ContextStack, Invocation};
 use fe_keymap::{Keymap, KeymapIssue};
-use gpui::{App, KeyContext, Window};
+use gpui::{App, KeyContext, Task, Window};
 use kiln_platform::keys::{self, KeyOwner};
 
 pub use kiln_platform::keys::{CHORD_TIMEOUT, modifiers};
@@ -97,7 +97,21 @@ pub(crate) fn current(cx: &App) -> Arc<Keymap> {
 /// The keymap's issues ([`Keymap::report_with`]) in the one context there
 /// is so far, `[editor]`.
 pub fn keymap_report(cx: &App) -> Vec<KeymapIssue> {
-    current(cx).report_with(&[fe_editor::commands::context()])
+    current(cx).report_with(&report_contexts())
+}
+
+/// [`keymap_report`] on the background executor: the keymap in use and
+/// the contexts are taken now, and the report, which is quadratic in
+/// the bindings, is worked out off the main thread. Dropped, it's
+/// cancelled.
+pub fn keymap_report_task(cx: &App) -> Task<Vec<KeymapIssue>> {
+    let (keymap, contexts) = (current(cx), report_contexts());
+    (cx.background_executor()).spawn(async move { keymap.report_with(&contexts) })
+}
+
+/// The contexts [`keymap_report`] reports in.
+fn report_contexts() -> [ContextStack; 1] {
+    [fe_editor::commands::context()]
 }
 
 /// Whether a chord is pending, in the adapter or the matcher.
