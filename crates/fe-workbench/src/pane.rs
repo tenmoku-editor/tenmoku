@@ -48,7 +48,7 @@ use crate::{
     csv_table_view::{
         CSV_TABLE_CONTEXT, CsvTableView, SHOW_TABLE_TO_SIDE, TOGGLE_TABLE, new_table,
     },
-    find_bar::{FindBar, FindOp},
+    find_bar::{self, FindBar, FindOp},
     in_place::{self, InPlaceKind, InPlaceView},
     loader::{self, Opened},
     nav::Place,
@@ -3180,6 +3180,7 @@ impl Render for Pane {
         self.window = Some(window.window_handle());
         self.open_tables(window, cx);
         crate::peek::sync(self, cx);
+        self.sync_find_flag(cx);
         crate::notebook::sync(self, self.settings.notebook_cells, cx);
         self.state.end_hover(cx);
         let tab_bar = self.state.tab_bar(cx);
@@ -3342,6 +3343,20 @@ impl Pane {
             window.focus(&self.focus_target(cx), cx);
         }
         cx.notify();
+    }
+
+    /// Puts [`find_bar::OPEN_FLAG`] on the active editor's keys while the bar
+    /// is open, and takes it off the other tabs', so Escape in the editor
+    /// can close the bar.
+    fn sync_find_flag(&self, cx: &mut Context<Self>) {
+        let open = self.find.as_ref().is_some_and(FindBar::is_shown);
+        let active = self.active_editor().map(Entity::entity_id);
+        for editor in self.tabs.iter().filter_map(Tab::editor) {
+            let on = open && Some(editor.entity_id()) == active;
+            editor.update(cx, |editor, cx| {
+                editor.set_key_context_flag(find_bar::OPEN_FLAG, on, cx)
+            });
+        }
     }
 
     /// Changes the find bar, if there is one, given the active editor.

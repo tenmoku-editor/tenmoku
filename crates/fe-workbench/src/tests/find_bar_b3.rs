@@ -305,11 +305,11 @@ fn vim_equivalent_matches_the_query(cx: &mut TestAppContext) {
     draw(cx);
     assert_eq!(vim_command(&pane, cx).as_deref(), Some("/dirty"));
     let shown = bounds("find-vim-command", cx);
-    let bar = bounds("pane-find-bar", cx);
+    let close = bounds("find-close", cx);
     assert!(shown.left() > bounds("find-in-selection", cx).right());
     assert!(
-        bar.right() - shown.right() < gpui::px(16.),
-        "{shown:?} at {bar:?}'s end"
+        close.left() - shown.right() < gpui::px(16.),
+        "{shown:?} at {close:?}'s start"
     );
 
     // Vim's `/` and `n` land on the matches the bar steps through.

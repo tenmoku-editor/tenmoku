@@ -13,7 +13,7 @@ use kiln_shell::{
 
 use crate::{Launch, Pane, Workbench};
 
-const TABLE: [(&str, &str, &str); 15] = [
+const TABLE: [(&str, &str, &str); 16] = [
     ("cmd-f", "find.show", "editor"),
     ("cmd-g", "find.next", "editor || find_bar"),
     ("cmd-shift-g", "find.previous", "editor || find_bar"),
@@ -32,6 +32,11 @@ const TABLE: [(&str, &str, &str); 15] = [
         "enter",
         "find.replace_next",
         "find_bar && replace_input && text_input",
+    ),
+    (
+        "escape",
+        "find.close",
+        "editor && find_open && !completion && !ghost_text && !peek_shown && !multi_cursor && (!vim.enabled || vim.mode == normal && !vim.pending)",
     ),
 ];
 

@@ -201,6 +201,7 @@ mod file_associations_redetect;
 mod file_icon_set_surfaces;
 pub(crate) mod find_bar;
 mod find_bar_b3;
+mod find_bar_dismiss;
 mod find_keys;
 mod find_regex_help;
 mod find_rename;

@@ -50,7 +50,7 @@ impl Pane {
     }
 
     /// Close Find
-    #[command(id = "find.close", context = "find_bar")]
+    #[command(id = "find.close", context = "find_bar || find_open")]
     pub(crate) fn close_find(&mut self, cx: &mut Cx<Self>) {
         self.find_command(FindOp::Close, cx);
     }

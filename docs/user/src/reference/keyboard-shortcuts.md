@@ -227,6 +227,7 @@ The default key bindings, by command, with the keys on each platform and the con
 
 | Command | Title | macOS | Linux and Windows | Context |
 |---|---|---|---|---|
+| `find.close` | Close Find | <kbd>⎋</kbd> | <kbd>Esc</kbd> | `editor && find_open && !completion && !ghost_text && !peek_shown && !multi_cursor && (!vim.enabled \|\| vim.mode == normal && !vim.pending)` |
 | `find.close` | Close Find | <kbd>⎋</kbd> | <kbd>Esc</kbd> | `find_bar` |
 | `find.next` | Find Next | <kbd>⌘G</kbd> | <kbd>F3</kbd> | `editor \|\| find_bar` |
 | `find.next` | Find Next | <kbd>↩</kbd> | <kbd>Enter</kbd> | `find_bar && text_input` |

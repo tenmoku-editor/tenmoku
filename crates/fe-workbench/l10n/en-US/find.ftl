@@ -14,6 +14,9 @@ workbench-find-regex = Use Regular Expression
 workbench-find-in-selection = Find in Selection
 workbench-find-previous = Previous Match
 workbench-find-next = Next Match
+# The X at the bar's right end: its accessible name and its tooltip.
+workbench-find-close = Close
+workbench-find-close-tooltip = Close (Escape)
 # The chevron at the bar's left that shows and hides the replace row.
 workbench-find-toggle-replace = Toggle Replace
 # The `AB` toggle in the replace field: each replacement takes the case of

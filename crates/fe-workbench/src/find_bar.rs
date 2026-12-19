@@ -93,6 +93,10 @@ use crate::{
 /// The key context the find bar's element sets.
 pub(crate) const KEY_CONTEXT: &str = "find_bar";
 
+/// The flag on the editor's keys while the pane's bar is open, so that
+/// Escape in the editor can close it and `find.close` runs from there.
+pub(crate) const OPEN_FLAG: &str = "find_open";
+
 /// The key context the replace input's element adds, inside the bar's.
 pub(crate) const REPLACE_KEY_CONTEXT: &str = "replace_input";
 
@@ -276,6 +280,11 @@ impl FindBar {
             window: None,
             _input: changed,
         }
+    }
+
+    /// Whether the bar is shown.
+    pub(crate) fn is_shown(&self) -> bool {
+        self.open
     }
 
     #[cfg(test)]
@@ -1124,6 +1133,13 @@ impl FindBar {
                     pane.run_find(FindOp::ToggleReplace, window, cx)
                 })),
             );
+        let close = div().debug_selector(|| "find-close".into()).child(
+            IconButton::new("find-close", Icon::X, tr!("workbench-find-close"), ui)
+                .tooltip(fe_ui::tooltip_text(tr!("workbench-find-close-tooltip")))
+                .on_click(
+                    cx.listener(|pane, _, window, cx| pane.run_find(FindOp::Close, window, cx)),
+                ),
+        );
         let vim_command = (fe_gpui::vim_enabled(cx))
             .then(|| self.vim_command(cx))
             .flatten()
@@ -1163,7 +1179,8 @@ impl FindBar {
                     .child(in_selection),
             )
             .child(div().flex_1())
-            .children(vim_command);
+            .children(vim_command)
+            .child(close);
         let replace_row = self.replacing.then(|| {
             let preserve_case = div().debug_selector(|| "find-preserve-case".into()).child(
                 ToggleButton::new(

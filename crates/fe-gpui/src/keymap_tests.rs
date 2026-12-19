@@ -411,6 +411,7 @@ fn default_keymap_matches_the_old_table(cx: &mut TestAppContext) {
                         | "find_bar"
                         | "find_bar && text_input"
                         | "editor || find_bar"
+                        | "editor && find_open && !completion && !ghost_text && !peek_shown && !multi_cursor && (!vim.enabled || vim.mode == normal && !vim.pending)"
                         | "vim_line"
                         | "vim_line && text_input"
                         | "inline_edit"

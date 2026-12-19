@@ -2862,6 +2862,15 @@ keys = "escape"
 command = "peek.close"
 context = "editor && peek_shown && !completion && vim.mode != insert && vim.mode != replace"
 
+# Escape in the editor closes an open find bar (`find_open`, on the editor
+# showing the bar's matches) when nothing nearer wants it: not a completion
+# menu, ghost text, a peek, several carets, vim's insert or visual mode or a
+# pending vim command. Last, so it wins over the editor's own escape.
+[[bindings]]
+keys = "escape"
+command = "find.close"
+context = "editor && find_open && !completion && !ghost_text && !peek_shown && !multi_cursor && (!vim.enabled || vim.mode == normal && !vim.pending)"
+
 # Keyboard column (box) selection, as VS Code binds it on macOS; elsewhere
 # its ctrl-shift-alt-arrow keys collide with Duplicate Rows, so none.
 

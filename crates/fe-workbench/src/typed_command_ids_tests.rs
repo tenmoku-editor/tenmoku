@@ -496,7 +496,7 @@ const MOVED: &[(&str, &str, &str)] = &[
     ("find.show_replace", "Replace…", "workbench"),
     ("find.next", "Find Next", "editor || find_bar"),
     ("find.previous", "Find Previous", "editor || find_bar"),
-    ("find.close", "Close Find", "find_bar"),
+    ("find.close", "Close Find", "find_bar || find_open"),
     ("find.toggle_case", "Match Case", "find_bar"),
     ("find.toggle_whole_word", "Match Whole Word", "find_bar"),
     ("find.toggle_regex", "Use Regular Expression", "find_bar"),
@@ -1078,8 +1078,8 @@ fn find_commands_run_only_where_their_context_holds(cx: &mut TestAppContext) {
 
 /// The pane's root attaches its commands without putting the pane in the
 /// find bar's key context: with the bar open and the editor focused, the
-/// editor's keys aren't the bar's, so `escape` collapses the editor's
-/// selections and leaves the bar open.
+/// editor's keys aren't the bar's: `escape` there closes the bar through
+/// the editor's own `find_open` binding.
 #[gpui::test]
 fn the_find_bar_keys_stay_in_the_find_bar(cx: &mut TestAppContext) {
     use crate::tests::find_bar::{draw, editor, focus, open, opened, pane, run};
@@ -1096,7 +1096,7 @@ fn the_find_bar_keys_stay_in_the_find_bar(cx: &mut TestAppContext) {
     assert!(!in_find_bar);
     cx.simulate_keystrokes("escape");
     draw(cx);
-    assert!(open(&pane, cx));
+    assert!(!open(&pane, cx));
 }
 
 /// The terminal's vi mode command runs only where the terminal's context

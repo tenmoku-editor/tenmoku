@@ -81,6 +81,7 @@ fn table_is_the_only_binding_source(cx: &mut TestAppContext) {
                         | "find_bar"
                         | "find_bar && text_input"
                         | "editor || find_bar"
+                        | "editor && find_open && !completion && !ghost_text && !peek_shown && !multi_cursor && (!vim.enabled || vim.mode == normal && !vim.pending)"
                         | "vim_line"
                         | "vim_line && text_input"
                         | "inline_edit"

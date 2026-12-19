@@ -2310,6 +2310,10 @@ impl Render for EditorView {
         for &flag in &self.key_flags {
             key_context.add(flag);
         }
+        // More than one caret: Escape goes back to one first.
+        if self.model.selections().len() > 1 {
+            key_context.add("multi_cursor");
+        }
         if self.completion_subscriptions.is_empty() {
             Self::close_completion_on_escape_and_blur(self, window, cx);
         }
