@@ -62,8 +62,9 @@ pub struct BuildMessage {
     pub package: String,
     /// The index in [`BuildTimeline::spans`] of the very crate it came from:
     /// the one its package id names, or the registry or git one whose
-    /// downloaded source has its file. None when neither tells, as for a
-    /// path package's diagnostic read from stderr.
+    /// downloaded source has its file. None when neither tells, or more
+    /// than one crate could, as for a path package's diagnostic read from
+    /// stderr.
     pub span: Option<usize>,
     /// `warning`, `error`, …, as rustc says.
     pub level: String,
@@ -109,9 +110,22 @@ struct Entry {
     /// For an unbound entry from a `Compiling` line: the path in its
     /// parentheses, which a path package id is matched on.
     path: Option<String>,
+    /// The package's folder as [`components`], from the `manifest_path` of
+    /// its JSON records: the one its `Cargo.toml` is in.
+    root: Option<Vec<String>>,
 }
 
 impl Entry {
+    /// Keeps the package's folder, if `message` has its `manifest_path`.
+    fn locate(&mut self, message: &serde_json::Map<String, Value>) {
+        let Some(manifest) = message.get("manifest_path").and_then(Value::as_str) else {
+            return;
+        };
+        let mut folder = components(manifest);
+        folder.pop();
+        self.root = Some(folder.into_iter().map(str::to_owned).collect());
+    }
+
     /// Its span as the build's end leaves it: a crate that never got an
     /// artifact failed, or was cut short, so it wasn't fresh; summed
     /// `timing-info` durations give the end when there are some; a fresh
@@ -166,6 +180,7 @@ impl CargoParser {
                 };
                 let index = self.entry(id, at);
                 let entry = &mut self.entries[index];
+                entry.locate(&message);
                 entry.span.end = entry.span.end.max(at);
                 if reason == "compiler-artifact" {
                     let fresh = message.get("fresh").and_then(Value::as_bool) == Some(true);
@@ -262,6 +277,7 @@ impl CargoParser {
                 id: None,
                 compiling: true,
                 path,
+                root: None,
             });
             return;
         }
@@ -358,46 +374,78 @@ impl CargoParser {
         }
     }
 
-    /// The only entry whose source cargo downloaded `file` is in:
-    /// `…/registry/src/<index>/<name>-<version>/…`, or
-    /// `…/git/checkouts/<repository>-<hash>/<revision>/…`, where of a
-    /// repository's packages it's the one a folder of the file is named for.
+    /// The only entry whose source cargo downloaded `file` is in: the
+    /// registry or git one whose folder, as cargo named it, holds the file.
+    ///
+    /// A crate that failed may have no record naming its folder. It's then
+    /// found by its `Compiling` line: a registry one by the
+    /// `…/registry/src/<index>/<name>-<version>/…` in the path, a git one by
+    /// `…/git/checkouts/<repository>-<hash>/<revision>/…`, if it's the only
+    /// such crate that could be in that checkout.
     fn downloaded(&self, file: &str) -> Option<usize> {
-        let parts: Vec<&str> = file.split(['/', '\\']).collect();
+        let parts = components(file);
         let after = |first: &str, second: &str| {
             (parts.windows(2))
                 .rposition(|pair| pair == [first, second])
-                .map(|at| &parts[at + 2..])
+                .map(|at| at + 2)
         };
         let only = |mut found: Vec<usize>| (found.len() == 1).then(|| found.remove(0));
         let entries = || self.entries.iter().enumerate();
-        if let Some([_index, folder, ..]) = after("registry", "src") {
-            let found = entries().filter(|(_, entry)| {
+        // The deepest folder holding the file is its package's.
+        let holding: Vec<(usize, usize)> = entries()
+            .filter(|(_, entry)| !entry.span.local)
+            .filter_map(|(ix, entry)| Some((ix, entry.root.as_deref()?)))
+            .filter(|(_, root)| is_inside(&parts, root))
+            .map(|(ix, root)| (ix, root.len()))
+            .collect();
+        let deepest = holding.iter().map(|&(_, depth)| depth).max();
+        let rooted: Vec<usize> = (holding.iter())
+            .filter(|&&(_, depth)| Some(depth) == deepest)
+            .map(|&(ix, _)| ix)
+            .collect();
+        let unrooted = || entries().filter(|(_, entry)| entry.root.is_none());
+
+        let Some(at) = after("git", "checkouts") else {
+            if !rooted.is_empty() {
+                return only(rooted);
+            }
+            let folder = *parts.get(after("registry", "src")? + 1)?;
+            let found = unrooted().filter(|(_, entry)| {
                 let registry = match &entry.id {
                     Some(id) => source_matches(None, id),
                     None => entry.path.is_none(),
                 };
-                registry && *folder == format!("{}-{}", entry.span.name, entry.span.version)
+                registry && folder == format!("{}-{}", entry.span.name, entry.span.version)
             });
             return only(found.map(|(ix, _)| ix).collect());
-        }
-        let Some([checkout, revision, rest @ ..]) = after("git", "checkouts") else {
+        };
+        let [checkout, revision, ..] = parts[at..] else {
             return None;
         };
         let (repository, _hash) = checkout.rsplit_once('-')?;
-        let found: Vec<usize> = entries()
+        // The repositories known to be checked out in the file's
+        // `<repository>-<hash>`: another one of the same name isn't there.
+        let there: Vec<&str> = (self.entries.iter())
+            .filter(|entry| {
+                (entry.root.as_deref()).is_some_and(|root| is_inside(root, &parts[..=at]))
+            })
+            .filter_map(|entry| entry.id.as_deref().map(git_url))
+            .collect();
+        let unknown: Vec<usize> = unrooted()
             .filter(|(_, entry)| {
-                // Only a compiled crate has errors, and its `Compiling`
-                // line's url ends in the revision.
-                (entry.path.as_deref()).is_some_and(|url| is_checkout_of(url, repository, revision))
+                (entry.path.as_deref()).is_some_and(|url| {
+                    is_checkout_of(url, repository, revision)
+                        && there.iter().all(|&known| known == git_url(url))
+                })
             })
             .map(|(ix, _)| ix)
             .collect();
-        let folders = &rest[..rest.len().saturating_sub(1)];
-        let named = folders.iter().rev().find_map(|folder| {
-            (found.iter().copied()).find(|&ix| self.entries[ix].span.name == *folder)
-        });
-        named.or_else(|| only(found))
+        match rooted.is_empty() {
+            true => only(unknown),
+            // One of unknown folder may be nested in the one that holds it.
+            false if unknown.is_empty() => only(rooted),
+            false => None,
+        }
     }
 
     /// The entry of package `id`: the one already bound to it, else the
@@ -433,6 +481,7 @@ impl CargoParser {
                 id: None,
                 compiling: false,
                 path: None,
+                root: None,
             });
             self.entries.len() - 1
         });
@@ -464,7 +513,11 @@ impl CargoParser {
         // Also so the crate starts no later than its first message: cargo
         // replays a cached crate's warnings, so a message says nothing
         // about freshness (its artifact does).
-        let span = package_id(message).map(|id| self.entry(id, at));
+        let span = package_id(message).map(|id| {
+            let index = self.entry(id, at);
+            self.entries[index].locate(message);
+            index
+        });
         if primary.is_none() && is_summary(field("message").unwrap_or_default()) {
             return;
         }
@@ -508,13 +561,32 @@ fn is_build_script(message: &serde_json::Map<String, Value>) -> bool {
         .is_some_and(|kinds| kinds.iter().any(|kind| kind == "custom-build"))
 }
 
+/// A path's parts, on either platform.
+fn components(path: &str) -> Vec<&str> {
+    path.split(['/', '\\']).collect()
+}
+
+/// Whether the path of `parts` is inside the folder of `folder`'s.
+fn is_inside(parts: &[impl AsRef<str>], folder: &[impl AsRef<str>]) -> bool {
+    parts.len() > folder.len()
+        && (parts.iter().zip(folder)).all(|(part, name)| part.as_ref() == name.as_ref())
+}
+
+/// The repository's url in a git package id or `Compiling` line, without the
+/// branch or commit.
+fn git_url(source: &str) -> &str {
+    let url = source.strip_prefix("git+").unwrap_or(source);
+    let url = url.split(['?', '#']).next().unwrap_or(url);
+    url.trim_end_matches('/')
+}
+
 /// Whether a git `Compiling` line's url, `…/repo.git?branch=x#1a2b3c4d`, is
 /// what cargo checked out as `<repository>-<hash>/<revision>`.
 fn is_checkout_of(url: &str, repository: &str, revision: &str) -> bool {
     let Some((url, commit)) = url.rsplit_once('#') else {
         return false;
     };
-    let url = url.split('?').next().unwrap_or(url).trim_end_matches('/');
+    let url = git_url(url);
     let name = url.rsplit('/').next().unwrap_or(url);
     let name = name.strip_suffix(".git").unwrap_or(name);
     url.contains("://")

@@ -6,17 +6,16 @@
 //! records, in cargo's shape, before each rebuilt crate's artifact: stable
 //! cargo can't emit them.
 
+mod support;
+
 use std::{path::PathBuf, time::Duration};
 
 use fe_runlog::{BuildTimeline, CargoParser, CrateSpan};
+use support::{artifact, ms, spans_of};
 
 const BUILD: &str = include_str!("fixtures/cargo_build.jsonl");
 const STDERR: &str = include_str!("fixtures/cargo_build.stderr");
 const TIMING: &str = include_str!("fixtures/cargo_timing.jsonl");
-
-fn ms(n: u64) -> Duration {
-    Duration::from_millis(n)
-}
 
 fn parse(stdout: &str, stderr: &str) -> BuildTimeline {
     let mut parser = CargoParser::new();
@@ -147,10 +146,6 @@ fn malformed_lines_are_skipped() {
 
 const REG: &str = "registry+https://github.com/rust-lang/crates.io-index#dup@1.0.0";
 const GIT: &str = "git+https://example.com/dup#dup@1.0.0";
-
-fn artifact(id: &str, fresh: bool) -> String {
-    format!(r#"{{"reason":"compiler-artifact","package_id":"{id}","fresh":{fresh}}}"#)
-}
 
 #[test]
 fn a_cached_warning_does_not_make_a_fresh_crate_rebuilt() {
@@ -433,7 +428,7 @@ fn stderr_diagnostics_find_their_downloaded_crate() {
             .to_owned(),
         "/home/u/.cargo/git/checkouts/dup-0123456789abcdef/1a2b3c4/src/lib.rs".to_owned(),
         "/home/u/.cargo/git/checkouts/many-0123456789abcdef/9988776/two/src/lib.rs".to_owned(),
-        // Of neither of the repository's packages by name, another
+        // Of neither of the repository's packages' folders, another
         // revision, another version, and the user's own.
         "/home/u/.cargo/git/checkouts/many-0123456789abcdef/9988776/src/lib.rs".to_owned(),
         "/home/u/.cargo/git/checkouts/dup-0123456789abcdef/fffffff/src/lib.rs".to_owned(),
@@ -449,17 +444,16 @@ fn stderr_diagnostics_find_their_downloaded_crate() {
         Some(0),
         Some(1),
         Some(2),
-        Some(4),
+        // A folder named like one of the repository's packages doesn't say
+        // it's that package's: nothing here says where either one is.
+        None,
         None,
         None,
         None,
         None,
     ];
-    let spans = |timeline: BuildTimeline| -> Vec<Option<usize>> {
-        timeline.messages.iter().map(|m| m.span).collect()
-    };
-    assert_eq!(spans(parser.snapshot()), expected);
-    assert_eq!(spans(parser.finish()), expected);
+    assert_eq!(spans_of(&parser.snapshot()), expected);
+    assert_eq!(spans_of(&parser.finish()), expected);
 }
 
 #[test]
