@@ -32,6 +32,7 @@ use gpui::{
     TextSystem, UnderlineStyle, WeakEntity, Window, WindowId, WindowTextSystem, fill, outline,
     point, px, relative, rgb, size,
 };
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::{
     EditorTheme, EditorView, FrameTiming,
@@ -524,18 +525,16 @@ pub(crate) struct Line {
 /// each shaped alone at the cursive face's size and drawn over the row's
 /// layout where that puts it, in place of the layout's own glyphs for it.
 struct CursiveOverlay {
-    /// The row's decoration runs with the glyphs of its cursive spans
-    /// see-through, which its layout is painted with: rather than leave the
-    /// glyphs out, so that lines through struck cursive text are drawn as
-    /// through any other, from where the glyphs are.
-    hidden: Vec<DecorationRun>,
+    /// The row's layout with the glyphs of its cursive spans blank
+    /// ([`blanked`]), which is painted in its place.
+    blanked: Arc<LineLayout>,
     spans: Vec<CursiveSpan>,
 }
 
 /// A span of a row shaped in a cursive face.
 struct CursiveSpan {
-    /// Where it's drawn, from the row's start: where the row's layout puts
-    /// its first byte.
+    /// Where it's drawn, from the row's start: the left edge of where the
+    /// row's layout puts its bytes.
     x: Pixels,
     layout: Arc<LineLayout>,
     /// Its colours, with no lines: the row's layout draws those.
@@ -580,8 +579,19 @@ impl Line {
         text_system: &WindowTextSystem,
     ) -> Self {
         let ranges: Vec<Range<usize>> = cursive.iter().map(|(range, ..)| range.clone()).collect();
+        // The space of the first cursive face, which draws nothing.
+        let blank = cursive.first().and_then(|(_, font, size)| {
+            let space = text_system.layout_line(" ", *size, &[whole_run(font, 1)], None);
+            let run = space.runs.first()?;
+            Some((run.font_id, run.glyphs.first()?.id))
+        });
         let spans = (cursive.into_iter())
-            .filter_map(|(range, font, size)| {
+            .flat_map(|(range, font, size)| {
+                self.visual_parts(text, range)
+                    .into_iter()
+                    .map(move |(range, x)| (range, x, font.clone(), size))
+            })
+            .filter_map(|(range, x, font, size)| {
                 let part = text.get(range.clone())?;
                 let whole = [whole_run(&font, part.len())];
                 let mut decorations = colour_runs(&runs_within(runs, &range));
@@ -589,19 +599,40 @@ impl Line {
                     run.strikethrough = None;
                 }
                 Some(CursiveSpan {
-                    x: px(self.x_for_index(range.start)),
+                    x: px(x),
                     layout: text_system.layout_line(part, size, &whole, None),
                     decorations,
                 })
             })
             .collect();
         Self {
-            cursive: Some(Arc::new(CursiveOverlay {
-                hidden: see_through(&self.decorations, &ranges),
-                spans,
-            })),
+            cursive: blank.map(|blank| {
+                Arc::new(CursiveOverlay {
+                    blanked: Arc::new(blanked(&self.layout, &ranges, blank)),
+                    spans,
+                })
+            }),
             ..self
         }
+    }
+
+    /// The parts of `range` of `text` to shape and draw apart, each with the
+    /// x of its left edge: the whole of it, or, in a row with right-to-left
+    /// text, one per run of graphemes painted side by side one way.
+    fn visual_parts(&self, text: &str, range: Range<usize>) -> Vec<(Range<usize>, f32)> {
+        let Some(bidi) = &self.bidi else {
+            let x = self.x_for_index(range.start);
+            return vec![(range, x)];
+        };
+        let Some(part) = text.get(range.clone()) else {
+            return Vec::new();
+        };
+        side_by_side(part.grapheme_indices(true).map(|(at, grapheme)| {
+            let bytes = range.start + at..range.start + at + grapheme.len();
+            let painted = bidi.visual_ranges(bytes.clone());
+            let painted = painted.first().cloned().unwrap_or(0.0..0.0);
+            (bytes, painted)
+        }))
     }
 
     /// The colour of the byte at `index` of the shaped text.
@@ -620,17 +651,17 @@ impl Line {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let decorations = match &self.cursive {
-            Some(cursive) => &cursive.hidden,
-            None => &self.decorations,
+        let layout = match &self.cursive {
+            Some(cursive) => &cursive.blanked,
+            None => &self.layout,
         };
-        self.layout
+        layout
             .paint(
                 origin,
                 line_height,
                 TextAlign::Left,
                 None,
-                decorations,
+                &self.decorations,
                 window,
                 cx,
             )
@@ -685,36 +716,169 @@ fn runs_within<S: Copy>(runs: &[StyleRun<S>], range: &Range<usize>) -> Vec<Style
     out
 }
 
-/// `runs` with the glyphs of the bytes in `ranges` (in order, apart)
-/// see-through, and nothing else changed.
-fn see_through(runs: &[DecorationRun], ranges: &[Range<usize>]) -> Vec<DecorationRun> {
-    let mut out = Vec::with_capacity(runs.len() + 2 * ranges.len());
-    let mut start = 0;
-    for run in runs {
-        let end = start + run.len as usize;
-        let mut at = start;
-        while at < end {
-            let inside = ranges.iter().find(|range| range.contains(&at));
-            let next = match inside {
-                Some(range) => range.end,
-                None => (ranges.iter().map(|range| range.start))
-                    .find(|&from| from > at)
-                    .unwrap_or(end),
-            };
-            let next = next.min(end);
-            out.push(DecorationRun {
-                len: (next - at) as u32,
-                color: match inside {
-                    Some(_) => gpui::transparent_black(),
-                    None => run.color,
-                },
-                ..run.clone()
-            });
-            at = next;
+/// `layout` with each glyph of the bytes in `ranges` turned into the `blank`
+/// font's glyph, where and at the index it was: it draws nothing, whatever
+/// the glyph was (an emoji takes no colour), and lines through struck text
+/// are drawn as before, from where the glyphs are.
+fn blanked(
+    layout: &LineLayout,
+    ranges: &[Range<usize>],
+    (blank_font, blank): (FontId, GlyphId),
+) -> LineLayout {
+    let mut runs: Vec<ShapedRun> = Vec::with_capacity(layout.runs.len());
+    for run in &layout.runs {
+        // Its glyphs, a new run wherever they turn blank or back.
+        let mut last = None;
+        for glyph in &run.glyphs {
+            let hide = ranges.iter().any(|range| range.contains(&glyph.index));
+            let mut glyph = glyph.clone();
+            if hide {
+                glyph.id = blank;
+                glyph.is_emoji = false;
+            }
+            if last != Some(hide) {
+                last = Some(hide);
+                runs.push(ShapedRun {
+                    font_id: if hide { blank_font } else { run.font_id },
+                    glyphs: Vec::new(),
+                });
+            }
+            if let Some(run) = runs.last_mut() {
+                run.glyphs.push(glyph);
+            }
         }
-        start = end;
+    }
+    LineLayout {
+        font_size: layout.font_size,
+        width: layout.width,
+        ascent: layout.ascent,
+        descent: layout.descent,
+        runs,
+        len: layout.len,
+    }
+}
+
+/// Groups `graphemes`, in byte order with where each is painted, into the
+/// runs painted side by side in one direction: each run's bytes and left x.
+/// One with no width of its own joins the run it's in.
+fn side_by_side(
+    graphemes: impl IntoIterator<Item = (Range<usize>, Range<f32>)>,
+) -> Vec<(Range<usize>, f32)> {
+    let touch = |a: f32, b: f32| (a - b).abs() < 0.01;
+    let mut out: Vec<(Range<usize>, f32)> = Vec::new();
+    // Where the last run's last grapheme is painted, and whether the run
+    // goes leftwards, once it has two.
+    let mut last: Option<(Range<f32>, Option<bool>)> = None;
+    for (bytes, painted) in graphemes {
+        if painted.is_empty()
+            && let Some((run, _)) = out.last_mut()
+        {
+            run.end = bytes.end;
+            continue;
+        }
+        let joins = last.as_ref().and_then(|(before, leftwards)| {
+            let left = touch(painted.end, before.start);
+            let right = touch(painted.start, before.end);
+            match leftwards {
+                Some(true) => left.then_some(true),
+                Some(false) => right.then_some(false),
+                None => (left || right).then_some(left),
+            }
+        });
+        match (joins, out.last_mut()) {
+            (Some(_), Some((run, x))) => {
+                run.end = bytes.end;
+                *x = x.min(painted.start);
+            }
+            _ => out.push((bytes, painted.start)),
+        }
+        last = Some((painted, joins));
     }
     out
+}
+
+#[cfg(test)]
+mod cursive_tests {
+    use super::*;
+
+    fn layout(glyphs: &[(usize, u32, bool)]) -> LineLayout {
+        LineLayout {
+            font_size: px(13.),
+            width: px(48.),
+            ascent: px(10.),
+            descent: px(3.),
+            runs: vec![ShapedRun {
+                font_id: FontId(1),
+                glyphs: (glyphs.iter())
+                    .map(|&(index, id, is_emoji)| gpui::ShapedGlyph {
+                        id: GlyphId(id),
+                        position: point(px(index as f32 * 8.), px(0.)),
+                        index,
+                        is_emoji,
+                    })
+                    .collect(),
+            }],
+            len: 6,
+        }
+    }
+
+    fn glyphs(layout: &LineLayout) -> Vec<(FontId, usize, GlyphId, bool)> {
+        (layout.runs.iter())
+            .flat_map(|run| {
+                (run.glyphs.iter())
+                    .map(|glyph| (run.font_id, glyph.index, glyph.id, glyph.is_emoji))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn blanking_goes_by_byte_index_whatever_the_order_and_the_glyph() {
+        // Right to left, indices falling, the last an emoji.
+        let row = layout(&[(4, 40, false), (2, 20, false), (0, 7, true)]);
+        let blank = (FontId(9), GlyphId(3));
+        let (text, emoji) = (FontId(1), FontId(9));
+        let expected = |hidden: usize| -> Vec<_> {
+            (glyphs(&row).into_iter())
+                .map(|glyph| match glyph.1 == hidden {
+                    true => (emoji, glyph.1, GlyphId(3), false),
+                    false => (text, glyph.1, glyph.2, glyph.3),
+                })
+                .collect()
+        };
+        for (range, hidden) in [(4..6, 4), (0..2, 0)] {
+            let blanked = blanked(&row, &[range], blank);
+            assert_eq!(glyphs(&blanked), expected(hidden));
+        }
+    }
+
+    #[test]
+    fn a_span_is_split_where_it_is_painted_apart_or_turns() {
+        // Left to right, side by side: one part.
+        assert_eq!(
+            side_by_side([(0..1, 0.0..8.), (1..2, 8.0..16.)]),
+            [(0..2, 0.)]
+        );
+        // Wholly right to left: one part, from its leftmost edge.
+        assert_eq!(
+            side_by_side([(0..2, 16.0..24.), (2..4, 8.0..16.), (4..6, 0.0..8.)]),
+            [(0..6, 0.)]
+        );
+        // Across a direction boundary: each visual region apart.
+        assert_eq!(
+            side_by_side([
+                (0..1, 0.0..8.),
+                (1..2, 8.0..16.),
+                (2..4, 32.0..40.),
+                (4..6, 24.0..32.),
+            ]),
+            [(0..2, 0.), (2..6, 24.)]
+        );
+        // A grapheme with no width stays in its run.
+        assert_eq!(
+            side_by_side([(0..1, 0.0..8.), (1..4, 8.0..8.), (4..5, 8.0..16.)]),
+            [(0..5, 0.)]
+        );
+    }
 }
 
 impl Line {
@@ -2355,15 +2519,12 @@ impl Element for EditorElement {
         };
         // A frame laid out, and again with the colours of the `Foreground`
         // decorations over its rows where they change the spans. The
-        // providers are asked once for the rows' range, as the painted
-        // decorations then are.
+        // providers are asked once for the rows' shown slices, as the
+        // painted decorations then are.
         let mut settle = |input: &FrameInput<SpanStyle>| {
             let mut frame = lay_out(input);
             for _ in 0..2 {
-                let (Some(first), Some(last)) = (frame.rows.first(), frame.rows.last()) else {
-                    break;
-                };
-                let decorations = queried.get(view, first.start..last.end);
+                let decorations = queried.get(view, decorations::shown_runs(&frame.rows));
                 let found = styled_foreground_spans(&decorations, theme);
                 let found_struck = merged_ranges(struck_ranges(&decorations), &deprecated);
                 if found == *foreground.borrow() && found_struck == *struck.borrow() {

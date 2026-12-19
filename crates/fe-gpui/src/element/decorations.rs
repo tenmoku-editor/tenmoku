@@ -10,7 +10,9 @@ use fe_display::{
     CharWidth as _,
     layout::{MeasuredLine as _, Rect, RowLayout},
 };
-use fe_editor::decorations::{CoverageMark, Decoration, DecorationKind, GutterMark, Tint};
+use fe_editor::decorations::{
+    CoverageMark, Decoration, DecorationKind, GutterMark, Tint, overlaps,
+};
 use gpui::{App, Bounds, DecorationRun, Hsla, Pixels, TextRun, UnderlineStyle, Window, fill, px};
 
 use super::{FrameLayout, Line};
@@ -49,20 +51,99 @@ const UNDERLINE: f32 = 1.;
 /// The gap between a partly covered row's two dashes, in strip widths.
 const COVERAGE_DASH_GAP: f32 = 1.;
 
-/// The providers' decorations already asked for in a frame, by the range
+/// The most hidden rows, and bytes of them, one run of [`shown_runs`] reaches
+/// across: a small fold is asked for with the rows around it, in one query.
+const BRIDGED_ROWS: u32 = 256;
+const BRIDGED_BYTES: usize = 64 * 1024;
+
+/// The ranges to ask the providers for over `rows`: one per run of shown
+/// slices, split at a large fold and at a long row's unshaped parts, so
+/// neither is asked for. A long row shaped from past its start also asks for
+/// an empty range there, where its gutter marks and row backgrounds are
+/// anchored.
+pub(crate) fn shown_runs<L>(rows: &[RowLayout<L>]) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    // The row before, and the hidden rows and bytes its run reaches across.
+    let mut before: Option<&RowLayout<L>> = None;
+    let (mut hidden_rows, mut hidden_bytes) = (0, 0);
+    for row in rows {
+        let shown = row.shown();
+        let joins = before.is_some_and(|above| {
+            if above.shown().end != above.end || shown.start != row.start {
+                return false;
+            }
+            let skipped = row.buffer_row.saturating_sub(above.buffer_row + 1);
+            if skipped == 0 {
+                return true;
+            }
+            hidden_rows += skipped;
+            hidden_bytes += row.start.saturating_sub(above.end);
+            hidden_rows <= BRIDGED_ROWS && hidden_bytes <= BRIDGED_BYTES
+        });
+        match runs.last_mut() {
+            Some(run) if joins => run.end = shown.end,
+            _ => {
+                (hidden_rows, hidden_bytes) = (0, 0);
+                if row.slice.is_some() && shown.start > row.start {
+                    runs.push(row.start..row.start);
+                }
+                runs.push(shown);
+            }
+        }
+        before = Some(row);
+    }
+    runs
+}
+
+/// The decorations of each of `runs`, as `ask` gives them, as one list: each
+/// run's paint order kept, and a decoration over several runs listed once.
+fn across_runs(
+    runs: &[Range<usize>],
+    mut ask: impl FnMut(Range<usize>) -> Vec<Decoration>,
+) -> Vec<Decoration> {
+    let mut all: Vec<Decoration> = Vec::new();
+    for (at, run) in runs.iter().enumerate() {
+        // Where the next of this run's goes, after those it shares with
+        // the runs before, and those of its own not yet placed.
+        let mut cursor = 0;
+        let mut own = Vec::new();
+        for item in ask(run.clone()) {
+            let shared = (runs[..at].iter())
+                .any(|earlier| overlaps(&item.range, earlier))
+                .then(|| all[cursor..].iter().position(|listed| *listed == item))
+                .flatten();
+            match shared {
+                Some(found) => {
+                    let found = cursor + found;
+                    cursor = found + 1 + own.len();
+                    all.splice(found..found, own.drain(..));
+                }
+                None => own.push(item),
+            }
+        }
+        all.append(&mut own);
+    }
+    all
+}
+
+/// One query of the providers: the runs asked for, and what they gave.
+type Query = (Vec<Range<usize>>, Vec<Decoration>);
+
+/// The providers' decorations already asked for in a frame, by the ranges
 /// asked for, so the highlight spans and the painted decorations share a query.
 #[derive(Default)]
-pub(crate) struct Queried(RefCell<Vec<(Range<usize>, Vec<Decoration>)>>);
+pub(crate) struct Queried(RefCell<Vec<Query>>);
 
 impl Queried {
-    /// The decorations in `range`, asked of the providers the first time.
-    pub(crate) fn get(&self, view: &EditorView, range: Range<usize>) -> Vec<Decoration> {
+    /// The decorations over `runs` ([`shown_runs`]), asked of the providers
+    /// the first time.
+    pub(crate) fn get(&self, view: &EditorView, runs: Vec<Range<usize>>) -> Vec<Decoration> {
         let found = (self.0.borrow().iter())
-            .find(|(asked, _)| *asked == range)
+            .find(|(asked, _)| *asked == runs)
             .map(|(_, decorations)| decorations.clone());
         found.unwrap_or_else(|| {
-            let decorations = view.model.decorations(range.clone());
-            self.0.borrow_mut().push((range, decorations.clone()));
+            let decorations = across_runs(&runs, |run| view.model.decorations(run));
+            self.0.borrow_mut().push((runs, decorations.clone()));
             decorations
         })
     }
@@ -191,8 +272,8 @@ pub(crate) struct Decorations {
 }
 
 impl Decorations {
-    /// The decorations `view`'s model has for the frame's shown range, from
-    /// one query, on the frame's display rows: folded and scrolled-off rows
+    /// The decorations `view`'s model has for the frame's shown slices
+    /// ([`shown_runs`]), on the frame's display rows: folded and scrolled-off rows
     /// get nothing, every soft-wrapped piece of a covered row does. `em` is
     /// the editor font's, which after-line text is spaced by.
     pub(super) fn layout(
@@ -214,10 +295,7 @@ impl Decorations {
             dotted: Vec::new(),
             line_height: px(line_height),
         };
-        let (Some(first), Some(last)) = (frame.rows.first(), frame.rows.last()) else {
-            return out;
-        };
-        let decorations = queried.get(view, first.start..last.end);
+        let decorations = queried.get(view, shown_runs(&frame.rows));
         if decorations.is_empty() {
             return out;
         }
@@ -704,6 +782,10 @@ pub(super) fn note(stage: &'static str) {
 #[cfg(test)]
 #[path = "decorations_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "decorations_shown_tests.rs"]
+mod shown_tests;
 
 #[cfg(test)]
 #[path = "syntax_underline_tests.rs"]

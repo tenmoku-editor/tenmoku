@@ -18,9 +18,10 @@
 //!   been quiet for [`REST`] (csv_table's), a newer version's rest dropping
 //!   an older search. Between results the styler found last keeps styling.
 //! - **Styling.** Only the rows a frame asks for, each cached by the
-//!   buffer's version, within [`fe_logstyle::FRAME_BUDGET`] a call: rows
-//!   past it are drawn plain and the editor is asked to draw again, which
-//!   styles them. A row over [`fe_logstyle::CAP`] bytes is styled over the
+//!   buffer's version, within [`fe_logstyle::FRAME_BUDGET`] a frame, shared
+//!   by the calls for its runs of shown text ([`Pass`]): rows past it are
+//!   drawn plain and the editor is asked to draw again, which styles
+//!   them. A row over [`fe_logstyle::CAP`] bytes is styled over the
 //!   part asked for only, with the generic pass.
 //! - **Entry colours.** A row at warning, error or fatal level is drawn
 //!   whole in its level's colour but for its timestamps; other rows get
@@ -36,6 +37,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use fe_buffer::{BufferSnapshot, Version};
@@ -50,6 +52,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, EntityId, Global, Subscription, Task, WeakEntity,
 };
 use kiln_l10n::verbatim;
+use kiln_shell::PaneItem as _;
 
 use crate::{Workbench, csv_table::REST};
 
@@ -72,6 +75,9 @@ const MAX_CALL_ROWS: usize = StyleCache::MAX_ROWS / 4;
 /// The most bytes of a row over [`CAP`] one call styles: the part a frame
 /// shows is a slice of a few KiB.
 const MAX_LONG_WINDOW: usize = 8 * CAP;
+
+/// The longest pause between two calls of one [`Pass`].
+const PASS_GAP: Duration = Duration::from_millis(1);
 
 /// Whether a file at `path` enters log mode by its name, if its language is
 /// Plain Text: `*.log`, `*.log.<anything>`, `*.out`, `syslog`, `messages`,
@@ -153,6 +159,19 @@ struct Rows {
     generation: u64,
     /// Bytes of the row being styled, kept between rows.
     bytes: Vec<u8>,
+    pass: Option<Pass>,
+}
+
+/// One frame's calls, which share its budget. A provider isn't told of
+/// frames, but one asks for its runs of shown text in order and back to back:
+/// a call goes on with the pass if it's further on in the same version and
+/// comes within [`PASS_GAP`] of the one before.
+struct Pass {
+    budget: Budget,
+    version: u64,
+    /// Where the last call's range ended, and when it returned.
+    end: usize,
+    at: Instant,
 }
 
 impl Rows {
@@ -246,13 +265,32 @@ impl DecorationProvider for LogStyles {
         let Some(styler) = &self.styler else {
             return;
         };
+        // Nothing drawn in a colour: the frame asks for a sliced row's
+        // start for the marks anchored there.
+        if range.is_empty() {
+            return;
+        }
         let text = snapshot.text();
         let mut rows = self.rows.borrow_mut();
         let generation = rows.generation(snapshot.version());
-        let Rows { cache, bytes, .. } = &mut *rows;
+        let Rows {
+            cache, bytes, pass, ..
+        } = &mut *rows;
         let first = text.offset_to_point(range.start).row;
         let last = text.offset_to_point(range.end).row;
-        let mut budget = Budget::frame();
+        let mut pass_now = (pass.take())
+            .filter(|pass| {
+                pass.version == generation
+                    && range.start >= pass.end
+                    && pass.at.elapsed() < PASS_GAP
+            })
+            .unwrap_or_else(|| Pass {
+                budget: Budget::frame(),
+                version: generation,
+                end: 0,
+                at: Instant::now(),
+            });
+        let budget = &mut pass_now.budget;
         #[cfg(test)]
         let mut styled_rows = 0;
         for row in (first..=last).take(MAX_CALL_ROWS) {
@@ -277,7 +315,7 @@ impl DecorationProvider for LogStyles {
                 row: u64::from(row),
                 slice: window.start as u64..window.end as u64,
             };
-            let styled = cache.style(key, &mut budget, |spans| {
+            let styled = cache.style(key, budget, |spans| {
                 #[cfg(test)]
                 {
                     styled_rows += 1;
@@ -298,6 +336,9 @@ impl DecorationProvider for LogStyles {
         if budget.deferred() {
             self.again.try_send(()).ok();
         }
+        pass_now.end = range.end;
+        pass_now.at = Instant::now();
+        *pass = Some(pass_now);
     }
 }
 
@@ -470,7 +511,8 @@ pub(crate) fn init(cx: &mut App) {
 /// has none: every editor tab's, and both sides of every diff view, which
 /// `Workbench::active_editor` can give the toggle and whose working side's
 /// model is split from its tab's, providers and all. A side without a path
-/// (the saved text, a revision) is named by the other side's.
+/// (the saved text, a revision) is named by the other side's, or, neither
+/// having one, by the diff tab's.
 fn followed_editors(workbench: &Workbench, cx: &App) -> Vec<(Entity<EditorView>, Option<PathBuf>)> {
     let mut editors: Vec<_> = (workbench.open_editors(cx).into_iter())
         .map(|editor| (editor, None))
@@ -482,8 +524,9 @@ fn followed_editors(workbench: &Workbench, cx: &App) -> Vec<(Entity<EditorView>,
                 let [left, right] = [diff.left(), diff.right()];
                 let path =
                     |side: &Entity<EditorView>| side.read(cx).language_path().map(Path::to_owned);
-                editors.push((left.clone(), path(right)));
-                editors.push((right.clone(), path(left)));
+                let compared = || diff.tab_path(cx).map(Path::to_owned);
+                editors.push((left.clone(), path(right).or_else(compared)));
+                editors.push((right.clone(), path(left).or_else(compared)));
             }
         }
     }
