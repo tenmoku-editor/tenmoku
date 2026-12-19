@@ -30,6 +30,7 @@ mod plugin_registry_install;
 #[cfg(test)]
 mod plugin_registry_install_tests;
 mod reopen;
+mod restore_windows;
 #[cfg(unix)]
 mod shell_command;
 mod sparkle;
@@ -1531,49 +1532,49 @@ fn main() {
             (None, None) if waits_by_itself => wait::add_own(quit, waited_on, landed, cx),
             (None, _) => landed.detach(),
         }
-        // The other windows restored, each on its root.
-        for (root, layout, entry) in windows {
-            let theme = theme.clone();
-            let mut options = window_options(
-                &WindowSpec::main(fe_config::APP_NAME).app_id(app_id().reverse_dns),
-                &capabilities,
-                cx,
-            );
-            if let Some(bounds) = entry.as_ref().and_then(saved_bounds) {
-                options.window_bounds = Some(bounds);
-            }
-            let opened = cx.open_window(options, |window, cx| {
-                new_workbench_at(root, &settings, theme, layout, entry, window, cx)
-            });
-            match opened {
-                Ok(window) => watch_window(window, settings.clone(), cx),
-                Err(error) => log::error!(target: "fastedit", "can't open a saved window: {error}"),
-            }
-        }
-        // The launch's other remote folders, each in a window on its host.
-        for location in remote_targets {
-            fe_workbench::open_remote(location, cx);
-        }
-        // The rest of what was handed at launch, and what comes later.
-        open_documents(&handed, cx);
+        // The other windows restored, each on its root, once this one is on
+        // screen.
+        let restored = restore_windows::open_after_first_frame(
+            window,
+            windows,
+            settings.clone(),
+            theme.clone(),
+            capabilities,
+            cx,
+        );
+        // What may go to a restored window waits for it, so no second window
+        // opens on its root.
         cx.spawn(async move |cx| {
-            while let Ok(paths) = opened_rx.recv().await {
-                cx.update(|cx| {
-                    open_documents(&paths, cx);
-                    cx.activate(true);
-                });
-            }
+            restored.await;
+            cx.update(|cx| {
+                // The launch's other remote folders, each in a window on its
+                // host.
+                for location in remote_targets {
+                    fe_workbench::open_remote(location, cx);
+                }
+                // The rest of what was handed at launch, and what comes later.
+                open_documents(&handed, cx);
+                cx.spawn(async move |cx| {
+                    while let Ok(paths) = opened_rx.recv().await {
+                        cx.update(|cx| {
+                            open_documents(&paths, cx);
+                            cx.activate(true);
+                        });
+                    }
+                })
+                .detach();
+                // What later launches hand over.
+                if let Some(handoffs) = handoffs {
+                    cx.spawn(async move |cx| {
+                        while let Ok(handoff) = handoffs.recv().await {
+                            cx.update(|cx| wait::serve(handoff, cx, open_window_at));
+                        }
+                    })
+                    .detach();
+                }
+            });
         })
         .detach();
-        // What later launches hand over.
-        if let Some(handoffs) = handoffs {
-            cx.spawn(async move |cx| {
-                while let Ok(handoff) = handoffs.recv().await {
-                    cx.update(|cx| wait::serve(handoff, cx, open_window_at));
-                }
-            })
-            .detach();
-        }
         cx.activate(true);
     });
 }
@@ -1748,7 +1749,10 @@ mod tests {
     }
 
     /// Runs `cx` until `done` says so, the files' reads being real ones.
-    fn wait_for(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    pub(super) fn wait_for(
+        cx: &mut TestAppContext,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             cx.run_until_parked();
@@ -1761,7 +1765,7 @@ mod tests {
     }
 
     /// Each pane's files, in `window`.
-    fn window_files(
+    pub(super) fn window_files(
         window: gpui::WindowHandle<Workbench>,
         cx: &mut TestAppContext,
     ) -> Vec<Vec<std::path::PathBuf>> {

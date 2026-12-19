@@ -433,6 +433,34 @@ unchanged binary pays it too). After that the phases cost about what they
 cost warm. Shader compilation isn't part of it while Metal's compiler cache
 has GPUI's shaders, see below.
 
+### Restored windows
+
+A launch that restores saved windows opens all but the first after the first
+window's first frame is presented, one per main-thread turn (T2593,
+`crates/fastedit/src/restore_windows.rs`). Four saved windows on one folder,
+one tab each (the first and three restored), release builds, M3 Max,
+2026-12-18. Five warm launches of each kind after one warm-up, before and
+after interleaved, median and range in ms from process start. *Before* is the
+base commit; both builds had the same temporary timing lines, and *first frame
+presented* is timed as above.
+
+**The screen was locked and the load average was 20–31** (other builds), so
+read these as a before/after comparison, not as startup times. Window creation
+and presentation with a locked screen may differ from an unlocked one.
+
+| Launch, milestone | Before | After |
+|---|---|---|
+| folder: first frame presented | 1216 (965–2425) | **898 (830–1243)** |
+| folder: restored windows opened | 958 (804–2123) | 2245 (2198–2932) |
+| no argument: first frame presented | 1310 (742–2176) | **966 (796–1138)** |
+| no argument: restored windows opened | 1101 (615–1959) | 2614 (2247–3053) |
+
+The first frame is about 320–340 ms sooner at the median. The restored windows
+are all open later, by 1.3–1.5 s here: between one and the next the main thread
+runs what's queued, the first window's work and the frames of the windows
+already open included. A probe in a debug build showed the frame, not the 1 s
+fallback, starts them.
+
 ### `runtime_shaders`
 
 The Metal toolchain isn't installed here (`xcrun -sdk macosx metal -v`
