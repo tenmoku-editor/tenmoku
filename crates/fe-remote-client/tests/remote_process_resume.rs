@@ -151,10 +151,13 @@ fn output_cut_inside_a_frame_arrives_once_and_in_order() {
         };
         let link = cut(Latency::one_way(Duration::ZERO), cut_at).unwrap();
         let (client, served) = server.client(link);
-        let script = "seq 1 60000; seq 1 2000 >&2; read x; echo \"got $x\"; exit 7";
+        // The output waits for `start`, so the cut can't fall before the
+        // spawn has returned and the pipes are watched.
+        let script = "read x; seq 1 60000; seq 1 2000 >&2; read x; echo \"got $x\"; exit 7";
         let mut io = spawn(&client, sh(&server, script, BOTH_WAYS));
         let stdout = Reading::new(io.stdout.take().unwrap(), io.stdout_link.take());
         let stderr = Reading::new(io.stderr.take().unwrap(), io.stderr_link.take());
+        io.stdin.as_mut().unwrap().write_all(b"start\n").unwrap();
 
         let _served = server.reconnect(&client, served);
         stdout.until(|got| got.bytes.ends_with(b"60000\n"));
