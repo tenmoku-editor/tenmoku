@@ -23,7 +23,7 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tenmoku_server::clock::{Clock, ManualClock};
 use tenmoku_server::{Daemon, Paths, socket_link};
@@ -97,6 +97,16 @@ impl InProcess {
         let (link, serving) = self.links.lock().unwrap().pop().unwrap();
         // It may be hung up already.
         let _ = link.shutdown(Shutdown::Both);
+        // A daemon that misses the cut fails the test in seconds, not at
+        // the runner's timeout.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !serving.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the daemon's serve_link did not see its link cut within 20 s"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         serving.join().unwrap();
     }
 }
