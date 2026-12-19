@@ -237,7 +237,9 @@ use fe_command::{
 use fe_keymap::{CatalogError, CommandCatalog};
 use futures::future::{FutureExt as _, Shared};
 use gpui::{App, Context, Entity, EntityId, Task, WeakEntity, Window};
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 pub use crash_notice::{CrashNotice, MAX_URL, OFFERED_FOR, offer_crash_report};
 pub use debug_consent::{
@@ -519,11 +521,11 @@ pub fn init(cx: &mut App) {
     // The Keyboard Shortcuts tab lists them too.
     let listed = command_list();
     cx.set_global(ListedCommands(listed.clone()));
-    kiln_shell::command_palette::add_commands(cx, listed);
+    kiln_shell::command_palette::add_commands(cx, listed.clone());
     // A vim map's `fe:` command of any of them isn't E492.
-    fe_gpui::set_host_catalog(command_catalog());
+    fe_gpui::set_host_catalog(Box::new(shared_command_catalog()));
     // And its which-key popup shows them by title.
-    fe_gpui::set_host_commands(command_list());
+    fe_gpui::set_host_commands(listed);
     // Saved layouts restore their editors, and their viewers of files too
     // large to edit.
     kiln_shell::layout::register_item::<fe_gpui::EditorView>(cx);
@@ -614,6 +616,8 @@ pub const RECORDED_COMMAND_CRATES: [&str; 2] = ["fe_workbench", "fe_chat_view"];
 /// The workbench's, the editor's and the app's commands, to check keymap
 /// bindings against: pass it to [`fe_keymap::KeymapStore::load`].
 pub fn command_catalog() -> Box<dyn CommandCatalog> {
+    #[cfg(test)]
+    CATALOGS_BUILT.set(CATALOGS_BUILT.get() + 1);
     // The typed commands, with no app to have registered them, ahead of
     // the registries: the one a registry still names
     // (`project_panel.reveal_active`) is checked as typed.
@@ -622,6 +626,24 @@ pub fn command_catalog() -> Box<dyn CommandCatalog> {
         .collect();
     catalogs.extend(registry_catalogs());
     Box::new(Catalog(catalogs))
+}
+
+/// [`command_catalog`], built on the first call on this thread and shared:
+/// the one [`init`] hands fe-gpui, for the app's keymap to be checked
+/// against too.
+pub fn shared_command_catalog() -> Rc<dyn CommandCatalog> {
+    thread_local! {
+        static SHARED: OnceCell<Rc<dyn CommandCatalog>> = const { OnceCell::new() };
+    }
+    SHARED.with(|shared| shared.get_or_init(|| Rc::from(command_catalog())).clone())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How often [`command_catalog`] and [`command_list`] have built theirs
+    /// on this thread.
+    pub(crate) static CATALOGS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LISTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Every command [`command_catalog`] knows but the typed ones of
@@ -697,6 +719,8 @@ fn registry_parts() -> Vec<CatalogPart> {
 /// workbench's registries' and the editor's. It lists each where its
 /// context holds.
 pub fn command_list() -> Vec<CommandMeta> {
+    #[cfg(test)]
+    LISTS_BUILT.set(LISTS_BUILT.get() + 1);
     let typed = kiln::recorded_catalog("fe_workbench");
     let mut list: Vec<CommandMeta> = (search_panel::registry().commands())
         .chain(commit_box_registry().commands())

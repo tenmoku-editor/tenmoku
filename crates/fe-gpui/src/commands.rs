@@ -53,6 +53,13 @@ thread_local! {
     /// What plugins' invocations of the editor's commands are checked
     /// against ([`set_plugin_policy`]).
     static PLUGIN_POLICY: RefCell<Option<Arc<dyn PluginPolicy>>> = const { RefCell::new(None) };
+    // `catalog`'s registries, with the locale generation their titles were
+    // resolved in. Plain comments: the literal lint reads doc comments in a
+    // macro as text.
+    static CATALOG: RefCell<Option<(u64, Rc<Catalog>)>> = const { RefCell::new(None) };
+    // How often `catalog` has built its registries on this thread.
+    #[cfg(test)]
+    static CATALOG_BUILDS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Checks plugins' invocations of the editor's commands against `policy`,
@@ -182,6 +189,7 @@ pub fn command_catalog() -> Box<dyn CommandCatalog> {
 /// with: for a reference to list them, which a catalog can't.
 pub fn catalog_commands() -> Vec<CommandMeta> {
     // Every registry, so one added to the catalog can't be left out.
+    let catalog = catalog();
     let Catalog {
         editor,
         vim,
@@ -190,7 +198,7 @@ pub fn catalog_commands() -> Vec<CommandMeta> {
         image,
         hex,
         app,
-    } = catalog();
+    } = &*catalog;
     let mut seen = std::collections::HashSet::new();
     (editor.commands())
         .chain(vim.commands())
@@ -204,16 +212,29 @@ pub fn catalog_commands() -> Vec<CommandMeta> {
         .collect()
 }
 
-fn catalog() -> Catalog {
-    Catalog {
-        editor: EDITOR_COMMANDS.with(Rc::clone),
-        vim: vim::registry(),
-        proposal: crate::view::proposal_registry(),
-        diff: crate::diff_view::registry(),
-        image: crate::image_viewer::registry(),
-        hex: crate::hex_viewer::registry(),
-        app: app_registry(),
-    }
+/// Every registry, built once per thread and locale: a locale switch
+/// builds them again, for their titles.
+fn catalog() -> Rc<Catalog> {
+    let generation = kiln_l10n::generation();
+    let cached = CATALOG.with_borrow(|cached| match cached {
+        Some((built, catalog)) if *built == generation => Some(catalog.clone()),
+        _ => None,
+    });
+    cached.unwrap_or_else(|| {
+        #[cfg(test)]
+        CATALOG_BUILDS.set(CATALOG_BUILDS.get() + 1);
+        let catalog = Rc::new(Catalog {
+            editor: EDITOR_COMMANDS.with(Rc::clone),
+            vim: vim::registry(),
+            proposal: crate::view::proposal_registry(),
+            diff: crate::diff_view::registry(),
+            image: crate::image_viewer::registry(),
+            hex: crate::hex_viewer::registry(),
+            app: app_registry(),
+        });
+        CATALOG.set(Some((generation, catalog.clone())));
+        catalog
+    })
 }
 
 struct Catalog {
@@ -251,11 +272,15 @@ impl CommandCatalog for Catalog {
 /// The editor's, vim's and the diff view's commands, for the command
 /// palette to list: it lists each where its context holds.
 pub fn command_list() -> Vec<CommandMeta> {
-    let editor = EDITOR_COMMANDS.with(Rc::clone);
-    let vim = vim::registry();
-    let diff = crate::diff_view::registry();
-    let image = crate::image_viewer::registry();
-    let hex = crate::hex_viewer::registry();
+    let catalog = catalog();
+    let Catalog {
+        editor,
+        vim,
+        diff,
+        image,
+        hex,
+        ..
+    } = &*catalog;
     (editor.commands().cloned())
         .chain(vim.commands().cloned())
         .chain(diff.commands().cloned())
@@ -1052,6 +1077,9 @@ impl EditorView {
 #[cfg(test)]
 #[path = "auto_indent_host_tests.rs"]
 mod auto_indent_host_tests;
+#[cfg(test)]
+#[path = "commands_cache_tests.rs"]
+mod cache_tests;
 #[cfg(test)]
 #[path = "comment_host_tests.rs"]
 mod comment_host_tests;

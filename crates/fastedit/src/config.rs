@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use fe_config::settings::LspServerSettings;
 use fe_config::{Settings, SettingsStore};
 use fe_gpui::fe_keymap;
 use gpui::{App, AppContext as _, Global, Task};
+use kiln::platform::keys::current_keymap;
 use kiln::{Config, GlobalSettings, core::ApiVersion};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -28,7 +29,7 @@ pub(crate) fn register_commands(cx: &mut App) {
 ///
 /// - [`register_commands`];
 /// - the built-in keymap and menus, checked against those commands
-///   ([`fe_workbench::command_catalog`]), the menus' shortcuts resolved
+///   ([`fe_workbench::shared_command_catalog`]), the menus' shortcuts resolved
 ///   with an editor focused in the workbench;
 /// - `settings`, and the keymap's issues logged after a reload;
 /// - kiln's dark and light themes in the settings' `theme.mode`, with
@@ -43,7 +44,7 @@ pub(crate) fn shipped(settings: SettingsStore) -> Config {
     Config::new(app.reverse_dns, app.display)
         .log_target("fastedit")
         .commands(register_commands)
-        .catalog(fe_workbench::command_catalog())
+        .catalog(fe_workbench::shared_command_catalog())
         .keymap(fe_keymap::DEFAULT_KEYMAP_PATH, fe_keymap::DEFAULT)
         .on_keymap_reload(log_keymap_report)
         .menus(fe_keymap::menu::DEFAULT_MENUS_PATH, fe_keymap::MENUS)
@@ -854,15 +855,34 @@ fn package_entries_limited(dir: &Path, max: usize) -> (Vec<PathBuf>, Vec<PathBuf
 /// it's worked out on the background executor
 /// ([`fe_gpui::keymap::keymap_report_task`]): not before this returns. A
 /// report still running is dropped, so only the newest keymap's is
-/// logged.
+/// logged. A keymap swapped without the reload hook (by an extension or a
+/// host's bindings) while a report runs is reported instead of the old one.
 pub(crate) fn log_keymap_report(cx: &mut App) {
-    let report = fe_gpui::keymap::keymap_report_task(cx);
-    let task = cx.spawn(async move |_| {
-        for issue in report.await {
-            log::info!("keymap: {issue}");
+    let mut keymap = current_keymap(cx);
+    let mut report = fe_gpui::keymap::keymap_report_task(cx);
+    let task = cx.spawn(async move |cx| {
+        loop {
+            let issues = report.await;
+            let newer = cx.update(|cx| {
+                let current = current_keymap(cx);
+                (!Arc::ptr_eq(&keymap, &current))
+                    .then(|| (current, fe_gpui::keymap::keymap_report_task(cx)))
+            });
+            match newer {
+                Some(newer) => (keymap, report) = newer,
+                None => break log_issues(&issues),
+            }
         }
     });
     cx.set_global(KeymapReport(task));
+}
+
+fn log_issues(issues: &[fe_keymap::KeymapIssue]) {
+    for issue in issues {
+        log::info!("keymap: {issue}");
+        #[cfg(test)]
+        tests::LOGGED.with_borrow_mut(|logged| logged.push(issue.clone()));
+    }
 }
 
 /// The keymap report [`log_keymap_report`] last started, until it's
@@ -878,6 +898,34 @@ mod keymap_report_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        /// The issues [`log_issues`] has logged on this thread.
+        pub(super) static LOGGED: std::cell::RefCell<Vec<fe_keymap::KeymapIssue>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// An extension's or a host's bindings swap the keymap without the
+    /// reload hook: a report still running logs the new keymap's issues,
+    /// not the old one's.
+    #[gpui::test]
+    fn a_swap_mid_report_without_a_reload_reports_the_new_keymap(cx: &mut gpui::TestAppContext) {
+        let keymap = |keys: &str| {
+            let source = format!(
+                "[[bindings]]\nkeys = \"{keys}\"\ncommand = \"editor.cut\"\n\n\
+                 [[bindings]]\nkeys = \"{keys} {keys}\"\ncommand = \"editor.undo\"\n"
+            );
+            fe_keymap::load_keymap(&source, None).0
+        };
+        cx.update(|cx| fe_gpui::init_with_keymap(cx, keymap("ctrl-k")));
+        let older = cx.update(|cx| fe_gpui::keymap_report(cx));
+        cx.update(log_keymap_report);
+        cx.update(|cx| fe_gpui::set_user_keymap(cx, keymap("ctrl-j")));
+        let newer = cx.update(|cx| fe_gpui::keymap_report(cx));
+        assert!(!newer.is_empty() && newer != older, "{older:?} {newer:?}");
+        cx.run_until_parked();
+        assert_eq!(LOGGED.take(), newer);
+    }
 
     /// An extension's `indents` key reaches the grammar's spec, and an
     /// indents query that doesn't compile, or has a capture or predicate

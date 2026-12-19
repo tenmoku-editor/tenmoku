@@ -142,6 +142,7 @@ mod close_folder;
 mod closing_brace_hints;
 mod code_search;
 mod coloured_icon_surfaces;
+mod command_catalog_once;
 mod commit_diff_b3;
 mod compare_files;
 mod compare_folders;

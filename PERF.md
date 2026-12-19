@@ -490,6 +490,39 @@ The phase is 58–68 ms shorter at the median, most of it in `kiln::init`. The
 report's main-thread cost was only about 1 ms for the shipped keymap; it now
 takes a snapshot and spawns, and the report runs on another core.
 
+### Command catalogs at launch
+
+fe-gpui builds its catalog's registries once per locale, and
+`fe_workbench::init` builds the command list and the full catalog once, which
+the app's keymap is checked against too (T2595). File launch
+(`crates/fastedit/src/main.rs`), release builds, M3 Max, 2026-12-19. *Before*
+is the base commit. Both builds had the same temporary lines, printed to
+stderr: one per registry build, and the app callback to *window and renderer
+created* phase. Each launch had empty config and state directories but for
+`setup.toml`.
+
+| Registry builds in one launch | Before | After |
+|---|---|---|
+| diff view (with the image and hex viewers', built beside it) | 8 | 1 |
+| app commands (`app_registry`) | 4 | 1 |
+| picker | 6 | 5 |
+| search panel (with the commit box, project panel and status bar) | 5 | 3 |
+
+**The screen was locked and the load average was 13–36** (other lanes), so
+read the times as a before/after comparison, not as startup times.
+
+| App callback to window and renderer created, ms | Before | After |
+|---|---|---|
+| five warm launches, interleaved: median (range) | 344 (337–422) | 406 (236–443) |
+| 24 launches each, random order: median | 249 | 254 |
+| 24 launches each, random order: mean of the fastest five | 166 | 168 |
+
+**No change in the phase can be measured here.** In the random-order run the
+median paired difference was +5 ms, against −1 ms between two copies of the
+*before* build. An earlier run of 30 pairs that swapped the order each pair
+put *after* 24 ms higher at the median; it didn't reproduce. The work removed
+is small beside this spread.
+
 ### `runtime_shaders`
 
 The Metal toolchain isn't installed here (`xcrun -sdk macosx metal -v`
