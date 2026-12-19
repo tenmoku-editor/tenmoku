@@ -404,19 +404,16 @@ fn discard_confirms(cx: &mut TestAppContext) {
         )
     );
 
-    // Untracked: deleted, if you're sure.
+    // Untracked: moved to the Trash, if you're sure.
     click_button(&panel, Some(3), Group::Changes, Action::Discard, cx);
     let (question, detail) = cx.pending_prompt().expect("a question");
-    assert_eq!(question, "Are you sure you want to DELETE d.rs?");
-    assert_eq!(
-        detail,
-        "This is IRREVERSIBLE! This file will be FOREVER LOST if you proceed."
-    );
+    assert_eq!(question, "Move d.rs to the Trash?");
+    assert_eq!(detail, "");
     cx.simulate_prompt_answer("Cancel");
     draw(cx);
     assert!(root.join("d.rs").exists());
     click_button(&panel, Some(3), Group::Changes, Action::Discard, cx);
-    cx.simulate_prompt_answer("Delete File");
+    cx.simulate_prompt_answer("Move to Trash");
     draw(cx);
     assert!(!root.join("d.rs").exists());
     assert_eq!(
@@ -652,8 +649,8 @@ fn symlinks_are_staged_and_discarded_as_links(cx: &mut TestAppContext) {
     let ix = row("link.rs", cx);
     click_button(&panel, Some(ix), Group::Changes, Action::Discard, cx);
     let (question, _) = cx.pending_prompt().expect("a question");
-    assert_eq!(question, "Are you sure you want to DELETE link.rs?");
-    cx.simulate_prompt_answer("Delete File");
+    assert_eq!(question, "Move link.rs to the Trash?");
+    cx.simulate_prompt_answer("Move to Trash");
     draw(cx);
     assert!(root.join("link.rs").symlink_metadata().is_err());
     assert_eq!(fs::read_to_string(&target).unwrap(), "outside\n");
@@ -661,7 +658,7 @@ fn symlinks_are_staged_and_discarded_as_links(cx: &mut TestAppContext) {
     // A dangling one too.
     let ix = row("dangling.rs", cx);
     click_button(&panel, Some(ix), Group::Changes, Action::Discard, cx);
-    cx.simulate_prompt_answer("Delete File");
+    cx.simulate_prompt_answer("Move to Trash");
     draw(cx);
     assert!(root.join("dangling.rs").symlink_metadata().is_err());
 }
@@ -679,17 +676,14 @@ fn discard_reads_what_the_file_is_before_asking(cx: &mut TestAppContext) {
     set_vim_enabled_in(cx);
 
     // Untracked, outside the root, the panel never listed it, opened
-    // through `..`: still deleted only once you're sure you want to.
+    // through `..`: still trashed only once you're sure you want to.
     write(root, "top.rs", "top\n");
     let editor = open_file(&workbench, &sub, "../top.rs", cx);
     run_command("git.discard_file", cx);
     let (question, detail) = cx.pending_prompt().expect("a question");
-    assert_eq!(question, "Are you sure you want to DELETE top.rs?");
-    assert_eq!(
-        detail,
-        "This is IRREVERSIBLE! This file will be FOREVER LOST if you proceed."
-    );
-    cx.simulate_prompt_answer("Delete File");
+    assert_eq!(question, "Move top.rs to the Trash?");
+    assert_eq!(detail, "");
+    cx.simulate_prompt_answer("Move to Trash");
     draw(cx);
     assert!(!root.join("top.rs").exists());
     drop(editor);

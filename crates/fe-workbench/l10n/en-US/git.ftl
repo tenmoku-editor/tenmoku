@@ -278,6 +278,19 @@ workbench-git-stage-confirm-discard = Are you sure you want to discard changes i
 workbench-git-stage-discard-file = Discard File
 workbench-git-stage-confirm-delete = Are you sure you want to DELETE { $name }?
 workbench-git-stage-delete-file = Delete File
+workbench-git-stage-confirm-trash = Move { $name } to the Trash?
+workbench-git-stage-confirm-trash-many =
+    Move { $count ->
+        [one] 1 file
+       *[other] { $count } files
+    } to the Trash?
+workbench-git-stage-confirm-discard-trash-many =
+    Discard changes in { $count ->
+        [one] 1 file
+       *[other] { $count } files
+    }, moving untracked ones to the Trash?
+workbench-git-stage-move-to-trash = Move to Trash
+workbench-git-stage-trash-failed = Can't move to the Trash: { $error }
 workbench-git-stage-confirm-discard-many =
     Are you sure you want to discard changes in { $count ->
         [one] 1 file

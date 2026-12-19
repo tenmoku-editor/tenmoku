@@ -53,12 +53,15 @@
 //! Discarding reads the files' status first, so it knows which are
 //! untracked whatever the panel last listed; files with nothing to discard
 //! are left out. Then it asks, in VS Code's words: "Are you sure you want
-//! to discard changes in a.rs?" (Discard File), for an untracked file "Are
-//! you sure you want to DELETE a.rs?" (Delete File) and that it's
-//! irreversible, and for several "Are you sure you want to discard changes
-//! in N files?". Once you're sure, it reads the status again and discards
-//! only the files still as you were asked about them: a tracked file goes
-//! back to its text in the index, an untracked one is deleted. Open
+//! to discard changes in a.rs?" (Discard File), for an untracked file "Move
+//! a.rs to the Trash?" (Move to Trash), and for several "Are you sure you
+//! want to discard changes in N files?", saying so if the untracked ones
+//! among them go to the Trash. Once you're sure, it reads the status again
+//! and discards only the files still as you were asked about them: a
+//! tracked file goes back to its text in the index, an untracked one is
+//! moved to the Trash (`fs_ops::trash`), and stays, with an error toast, if
+//! it can't be. A remote window has no local Trash: there an untracked file
+//! is deleted, and asked about as irreversible. Open
 //! editors take the file as it is on disk as any change on disk reloads
 //! them.
 //!
@@ -83,6 +86,7 @@ use fe_editor::text_diff::{Hunk, TextDiff};
 use fe_git::{ChangeKind, GitError, Repo};
 use fe_gpui::EditorView;
 use fe_host::ProcessHost;
+use fe_project::fs_ops;
 use gpui::{
     App, AppContext as _, Context, Entity, Global, PromptButton, PromptLevel, SharedString, Task,
     WeakEntity, Window,
@@ -147,6 +151,8 @@ enum Failed {
     Answer(String),
     /// What git said as it failed.
     Git(String),
+    /// Why untracked files couldn't be moved to the Trash.
+    Trash(String),
 }
 
 /// What discarding a file does.
@@ -154,7 +160,9 @@ enum Failed {
 enum Discard {
     /// Takes it back to its text in the index.
     Restore,
-    /// Deletes it: it's untracked.
+    /// Moves it to the Trash: it's untracked.
+    Trash,
+    /// Deletes it: it's untracked, in a remote window.
     Delete,
 }
 
@@ -649,10 +657,14 @@ impl Workbench {
             return self.report(Failed::Answer(git_untrusted()), op.as_ref(), cx);
         };
         let reading = grant.clone();
+        let untracked = match self.is_remote(cx) {
+            true => Discard::Delete,
+            false => Discard::Trash,
+        };
         let read = cx.background_spawn(async move {
             let real: Vec<PathBuf> = paths.iter().map(|path| git_diff::link_path(path)).collect();
             let repo = git_diff::repo_of(&real[0], &reading).map_err(Failed::Answer)?;
-            classify(&repo, &real)
+            classify(&repo, &real, untracked)
         });
         cx.spawn_in(window, async move |workbench, cx| {
             let read = read.await;
@@ -690,11 +702,30 @@ impl Workbench {
                 None,
                 tr!("workbench-git-stage-discard-file"),
             ),
+            [(path, Discard::Trash)] => (
+                tr!("workbench-git-stage-confirm-trash", name = file_name(path)),
+                None,
+                tr!("workbench-git-stage-move-to-trash"),
+            ),
             [(path, Discard::Delete)] => (
                 tr!("workbench-git-stage-confirm-delete", name = file_name(path)),
                 Some(irreversible()),
                 tr!("workbench-git-stage-delete-file"),
             ),
+            files if files.iter().any(|(_, discard)| *discard == Discard::Trash) => {
+                let all = files.iter().all(|(_, discard)| *discard == Discard::Trash);
+                let question = match all {
+                    true => tr!(
+                        "workbench-git-stage-confirm-trash-many",
+                        count = files.len()
+                    ),
+                    false => tr!(
+                        "workbench-git-stage-confirm-discard-trash-many",
+                        count = files.len()
+                    ),
+                };
+                (question, None, tr!("workbench-git-stage-move-to-trash"))
+            }
             files => (
                 tr!(
                     "workbench-git-stage-confirm-discard-many",
@@ -807,6 +838,10 @@ impl Workbench {
     fn report(&self, failed: Failed, op: Option<&GitOp>, cx: &mut App) {
         match (failed, op) {
             (Failed::Git(error), _) => toast::show(cx, failure(&error)),
+            (Failed::Trash(error), _) => {
+                let message = tr!("workbench-git-stage-trash-failed", error = error);
+                toast::show(cx, Toast::error(message))
+            }
             (Failed::Answer(answer), Some(op)) => self.fail_git_op(op, answer, cx),
             (Failed::Answer(answer), None) => toast::show(cx, Toast::warning(answer)),
         }
@@ -1172,14 +1207,19 @@ fn still_for(
 }
 
 /// What discarding each of `real` does, as `repo`'s status says now: those
-/// with nothing to discard left out. Runs on the background executor.
-fn classify(repo: &Repo, real: &[PathBuf]) -> Result<Vec<(PathBuf, Discard)>, Failed> {
+/// with nothing to discard left out, and `untracked` for an untracked one.
+/// Runs on the background executor.
+fn classify(
+    repo: &Repo,
+    real: &[PathBuf],
+    untracked: Discard,
+) -> Result<Vec<(PathBuf, Discard)>, Failed> {
     let unstaged: HashMap<PathBuf, ChangeKind> = (repo.status_split().map_err(git_failed)?)
         .into_iter()
         .filter_map(|status| Some((status.path, status.unstaged?)))
         .collect();
     let discard = |path: &PathBuf| match unstaged.get(path)? {
-        ChangeKind::Untracked => Some(Discard::Delete),
+        ChangeKind::Untracked => Some(untracked),
         _ => Some(Discard::Restore),
     };
     Ok((real.iter())
@@ -1191,12 +1231,23 @@ fn classify(repo: &Repo, real: &[PathBuf]) -> Result<Vec<(PathBuf, Discard)>, Fa
 /// says; those that changed meanwhile are the answer. Runs on the
 /// background executor.
 fn discard_as_asked(repo: &Repo, paths: &[PathBuf], asked: &[Discard]) -> Result<(), Failed> {
-    let now: HashMap<PathBuf, Discard> = classify(repo, paths)?.into_iter().collect();
+    let untracked = match asked.contains(&Discard::Delete) {
+        true => Discard::Delete,
+        false => Discard::Trash,
+    };
+    let now: HashMap<PathBuf, Discard> = classify(repo, paths, untracked)?.into_iter().collect();
     let (same, changed): (Vec<_>, Vec<_>) =
         (paths.iter().zip(asked)).partition(|(path, asked)| now.get(*path) == Some(*asked));
+    let (trash, same): (Vec<_>, Vec<_>) =
+        (same.into_iter()).partition(|(_, asked)| **asked == Discard::Trash);
     let same: Vec<PathBuf> = same.into_iter().map(|(path, _)| path.clone()).collect();
     if !same.is_empty() {
         repo.discard(&same).map_err(git_failed)?;
+    }
+    if !trash.is_empty() {
+        repo.check_grant().map_err(git_failed)?;
+        let trash: Vec<&PathBuf> = trash.into_iter().map(|(path, _)| path).collect();
+        fs_ops::trash(repo.workdir(), &trash).map_err(|error| Failed::Trash(error.to_string()))?;
     }
     match changed.as_slice() {
         [] => Ok(()),
@@ -1334,3 +1385,7 @@ pub(super) fn test_gate(cx: &mut App) -> impl std::future::Future<Output = ()> +
 #[cfg(test)]
 #[path = "git_stage_hunk_tests.rs"]
 mod git_stage_hunk_tests;
+
+#[cfg(test)]
+#[path = "git_stage_trash_tests.rs"]
+mod git_stage_trash_tests;
