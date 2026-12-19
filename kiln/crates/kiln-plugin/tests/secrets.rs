@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wasmtime::component::Instance;
 use wasmtime::component::{Component, Lift, Linker};
@@ -307,6 +307,9 @@ impl Guest {
     }
 }
 
+/// The longest the race test waits for the other thread.
+const WAIT: Duration = Duration::from_secs(5);
+
 /// A store whose `set` waits to be released, and which records the order of its calls.
 struct Gated {
     inner: MemoryStore,
@@ -322,7 +325,11 @@ impl SecretStore for Gated {
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), SecretError> {
         self.events.lock().unwrap().push("set-start");
         self.entered.send(()).unwrap();
-        self.release.lock().unwrap().recv().unwrap();
+        self.release
+            .lock()
+            .unwrap()
+            .recv_timeout(WAIT)
+            .expect("set was never released");
         self.inner.set(service, account, secret)?;
         self.events.lock().unwrap().push("set-end");
         Ok(())
@@ -348,7 +355,17 @@ fn a_delete_waits_for_a_set_in_flight() {
         let setter = PluginSecrets::new(store.clone(), SERVICE, "a", &index);
         let deleter = setter.clone();
         let set = thread::spawn(move || setter.set("k", VALUE));
-        entered.recv().unwrap();
+        // `set` can fail before it reaches the store. The store keeps the sender alive, so only
+        // the timeout ends this wait.
+        if let Err(error) = entered.recv_timeout(WAIT) {
+            drop(release);
+            let deadline = Instant::now() + WAIT;
+            while !set.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(set.is_finished(), "set is stuck before the store: {error}");
+            panic!("set never reached the store ({error}): {:?}", set.join());
+        }
         let delete = thread::spawn(move || {
             if all {
                 deleter.delete_all()
