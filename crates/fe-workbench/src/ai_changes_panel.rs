@@ -66,6 +66,10 @@ use crate::{
 };
 use fe_editor::Changeset;
 
+#[cfg(test)]
+#[path = "refactor_preview_view.rs"]
+pub(crate) mod refactor_preview_view;
+#[cfg(not(test))]
 #[path = "refactor_preview_view.rs"]
 mod refactor_preview_view;
 pub(crate) use refactor_preview_view::OnApplied;

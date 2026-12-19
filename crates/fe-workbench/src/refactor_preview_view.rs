@@ -816,4 +816,4 @@ impl Workbench {
 
 #[cfg(test)]
 #[path = "refactor_preview_view_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -462,6 +462,13 @@ pub(crate) struct AcpHost {
 impl EventEmitter<AcpHostEvent> for AcpHost {}
 
 impl AcpHost {
+    /// Whether any workbench has a host made.
+    #[cfg(test)]
+    pub(crate) fn any_made(cx: &App) -> bool {
+        cx.try_global::<AcpHosts>()
+            .is_some_and(|hosts| !hosts.0.is_empty())
+    }
+
     /// `workbench`'s host, made the first time.
     pub(crate) fn of(workbench: &Entity<Workbench>, cx: &mut App) -> Entity<AcpHost> {
         let id = workbench.entity_id();

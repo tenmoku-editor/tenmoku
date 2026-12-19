@@ -72,7 +72,7 @@ fn reply(s: &Lsp, method: &str, result: Value) {
 
 /// The project with `lib.rs` and then `main.rs` open, `main.rs` shown with
 /// its caret in the call.
-fn setup(cx: &mut TestAppContext) -> (Lsp, Entity<EditorView>) {
+pub(crate) fn setup(cx: &mut TestAppContext) -> (Lsp, Entity<EditorView>) {
     let mut s = Lsp::with_scripts(cx, server(), Script::default());
     s.set_trust(true);
     for (name, text) in [
@@ -115,7 +115,7 @@ fn run(s: &mut Lsp, command: &str) {
 
 /// Renames `foo` to `bar`, with the server's `changes`, and waits for the
 /// picker to close.
-fn rename(s: &mut Lsp, changes: Value) {
+pub(crate) fn rename(s: &mut Lsp, changes: Value) {
     reply(s, Rename::METHOD, json!({ "changes": changes }));
     run(s, "lsp.rename");
     s.until("the picker", |s| {
@@ -138,7 +138,7 @@ fn panel(s: &mut Lsp) -> Entity<AiChangesPanel> {
 
 /// Whether the panel shows a preview titled `title`: false before the
 /// server's answer has made the panel, so a wait can poll it.
-fn previewing(s: &mut Lsp, title: &str) -> bool {
+pub(crate) fn previewing(s: &mut Lsp, title: &str) -> bool {
     let panel = s.workbench.read_with(&s.cx, |workbench, cx| {
         workbench.dock().read(cx).ai_changes().cloned()
     });
@@ -149,7 +149,7 @@ fn previewing(s: &mut Lsp, title: &str) -> bool {
     })
 }
 
-fn header(s: &mut Lsp) -> String {
+pub(crate) fn header(s: &mut Lsp) -> String {
     let panel = panel(s);
     panel.read_with(&s.cx, |panel, _| panel.header_text())
 }
@@ -203,7 +203,7 @@ fn native_id(selector: &'static str) -> &'static str {
 }
 
 /// Clicks the element `selector` names.
-fn click(s: &mut Lsp, selector: &'static str) {
+pub(crate) fn click(s: &mut Lsp, selector: &'static str) {
     let selector = native_id(selector);
     s.draw();
     let bounds = (s.cx.debug_bounds(selector)).unwrap_or_else(|| panic!("{selector} wasn't drawn"));
@@ -222,11 +222,11 @@ fn click_row(s: &mut Lsp, selector: &'static str) {
     s.draw();
 }
 
-fn text(s: &mut Lsp, editor: &Entity<EditorView>) -> String {
+pub(crate) fn text(s: &mut Lsp, editor: &Entity<EditorView>) -> String {
     editor.read_with(&s.cx, |view, _| view.model().text().to_string())
 }
 
-fn disk(s: &Lsp, name: &str) -> String {
+pub(crate) fn disk(s: &Lsp, name: &str) -> String {
     fs::read_to_string(s.path(name)).unwrap()
 }
 
@@ -288,7 +288,7 @@ fn asked(s: &Lsp, method: &str) -> usize {
 }
 
 /// `main.rs` and `other.rs`'s renames: three edits in two files.
-fn two_files(s: &Lsp) -> Value {
+pub(crate) fn two_files(s: &Lsp) -> Value {
     json!({
         s.uri("src/main.rs").as_str(): [
             { "range": foo(0, 3), "newText": "bar" },

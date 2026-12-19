@@ -123,6 +123,7 @@ mod after_frame;
 #[cfg(unix)]
 mod agent_command_env;
 mod agent_command_tree;
+mod ai_off_background;
 mod ai_off_window;
 mod ai_restart_notice;
 mod ask_picker;

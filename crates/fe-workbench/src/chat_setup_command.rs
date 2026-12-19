@@ -14,7 +14,7 @@ use crate::{Workbench, chat_onboarding::ChatOnboarding};
 /// The command's owner.
 struct ChatSetupCommands;
 
-#[kiln::command(context = "workbench")]
+#[kiln::command(context = "workbench && ai")]
 #[allow(dead_code)]
 impl ChatSetupCommands {
     /// Chat: Set Up AI Chat…

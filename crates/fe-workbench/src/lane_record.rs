@@ -1209,6 +1209,11 @@ fn take_and_read(shared: &Shared, token: &RecordToken, read: bool) -> Result<Tak
 /// and follows the folders' trust.
 pub(crate) fn init(cx: &mut App) {
     cx.observe_new(|workbench: &mut Workbench, window, cx| {
+        // With the AI features off nothing claims a lane: no lock, no
+        // record, no observer. The store stays, empty.
+        if !crate::ai_features::enabled(cx) {
+            return;
+        }
         let handle = window.map(|window| window.window_handle());
         workbench
             .lanes
