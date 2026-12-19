@@ -194,13 +194,14 @@ ansi_13 = "#ff40ff"
 ansi_14 = "#40ffff"
 ansi_15 = "#ffffff"
 
-# Font styles for captures: comments, and code that is a different kind from
-# the text around it (self and this, parameters, generics, attributes and
-# labels), italic.
+# Font styles for captures: comments and parameters italic; the short names
+# that are a different kind from the text around them (self and this,
+# generics, attributes and labels) cursive, drawn as italic without a cursive
+# font.
 [syntax_style]
 "comment" = "italic"
-"variable.builtin" = "italic"
+"variable.builtin" = "cursive"
 "variable.parameter" = "italic"
-"type.parameter" = "italic"
-"attribute" = "italic"
-"label" = "italic"
+"type.parameter" = "cursive"
+"attribute" = "cursive"
+"label" = "cursive"

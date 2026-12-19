@@ -752,11 +752,16 @@ fn check_cursive_spans(cx: &mut VisualTestAppContext, goldens: &Goldens) -> Resu
     goldens.check("cursive_spans", &image)
 }
 
-/// `theme` with `keyword` captures cursive, in [`CURSIVE_FONT`]. No bundled
-/// theme styles anything cursive.
+/// `theme` with `keyword` captures alone cursive, in [`CURSIVE_FONT`].
 fn cursive_keywords(theme: EditorTheme, cx: &App) -> EditorTheme {
     let mut palette = fe_config::EditorPalette::fastedit_dark().clone();
     palette.styles.retain(|(capture, _)| capture != "keyword");
+    // Only keywords are cursive here: the theme's own cursive names stay italic.
+    for (_, style) in &mut palette.styles {
+        if style.cursive {
+            *style = fe_config::FontStyle::ITALIC;
+        }
+    }
     palette
         .styles
         .push(("keyword".into(), fe_config::FontStyle::CURSIVE));

@@ -1,39 +1,33 @@
-//! Which captures each bundled theme draws italic in its own
+//! Which captures each bundled theme draws italic or cursive in its own
 //! `[syntax_style]` table.
 
 use fe_config::{FontStyle, themes::bundled_themes};
 
-/// Code that is a different kind from the text around it.
-const OTHER_KIND: [&str; 5] = [
-    "variable.builtin",
-    "variable.parameter",
-    "type.parameter",
-    "attribute",
-    "label",
-];
+/// The short names the house themes draw cursive.
+const CURSIVE: [&str; 4] = ["attribute", "label", "type.parameter", "variable.builtin"];
 
-/// The names `id`'s table sets italic, sorted.
-fn expected(id: &str) -> Vec<&'static str> {
-    let mut names = match id {
+/// The names `id`'s table sets italic and cursive, each sorted.
+fn expected(id: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+    let (mut italic, cursive) = match id {
         "tenmoku-dark" | "tenmoku-light" | "tenmoku-ember" | "yohen" | "hakuji" | "kohiki" => {
-            [&["comment"], &OTHER_KIND[..]].concat()
+            (vec!["comment", "variable.parameter"], CURSIVE.to_vec())
         }
-        "vscode-monokai" => vec!["type.builtin", "variable.parameter"],
+        "vscode-monokai" => (vec!["type.builtin", "variable.parameter"], Vec::new()),
         "catppuccin-mocha" | "catppuccin-macchiato" | "catppuccin-frappe" | "catppuccin-latte" => {
-            vec!["comment", "variable.parameter"]
+            (vec!["comment", "variable.parameter"], Vec::new())
         }
-        "vscode-dark-modern" | "vscode-2026-dark" | "vscode-2026-light" => Vec::new(),
+        "vscode-dark-modern" | "vscode-2026-dark" | "vscode-2026-light" => Default::default(),
         _ => panic!("no italics listed for the bundled theme {id}"),
     };
-    names.sort_unstable();
-    names
+    italic.sort_unstable();
+    (italic, cursive)
 }
 
 #[test]
 fn each_bundled_theme_sets_its_italics() {
     for theme in bundled_themes() {
         let file = theme.file();
-        let mut italic = Vec::new();
+        let (mut italic, mut cursive) = (Vec::new(), Vec::new());
         for (name, value) in file.extensions.get("syntax_style").into_iter().flatten() {
             let style: FontStyle = (value.as_str())
                 .and_then(|text| text.parse().ok())
@@ -41,8 +35,12 @@ fn each_bundled_theme_sets_its_italics() {
             if style.italic {
                 italic.push(name.as_str());
             }
+            if style.cursive {
+                cursive.push(name.as_str());
+            }
         }
         italic.sort_unstable();
-        assert_eq!(italic, expected(theme.id), "{}", theme.id);
+        cursive.sort_unstable();
+        assert_eq!((italic, cursive), expected(theme.id), "{}", theme.id);
     }
 }

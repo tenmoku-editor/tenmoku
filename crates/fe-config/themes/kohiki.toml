@@ -359,16 +359,17 @@ ansi_15 = "#5c554b"  # ink, one step lighter
 "variable.rainbow.4" = "#406b86"
 "variable.rainbow.5" = "#824479"
 
-# Font styles for captures (docs/design/design-system.md#syntax): comments
-# italic, function definitions bold, and code that is a different kind from
-# the text around it (self and this, parameters, generics, attributes and
-# labels) italic. Markup's styles (strong bold, emphasis italic, headings
-# bold, struck text struck through) are every theme's.
+# Font styles for captures (docs/design/design-system.md#syntax): comments and
+# parameters italic, function definitions bold, and the short names that are a
+# different kind from the text around them (self and this, generics,
+# attributes and labels) cursive, drawn as italic without a cursive font.
+# Markup's styles (strong bold, emphasis italic, headings bold, struck text
+# struck through) are every theme's.
 [syntax_style]
 "comment" = "italic"
 "function.definition" = "bold"
-"variable.builtin" = "italic"
+"variable.builtin" = "cursive"
 "variable.parameter" = "italic"
-"type.parameter" = "italic"
-"attribute" = "italic"
-"label" = "italic"
+"type.parameter" = "cursive"
+"attribute" = "cursive"
+"label" = "cursive"
