@@ -108,6 +108,10 @@ pub struct EditorView {
     /// syntax matches the text scrolls to, under its parent's band
     /// ([`EditorView::reveal_sticky_header`]).
     pub(crate) sticky_reveal: Option<fe_buffer::Anchor>,
+    /// A navigation jump's target, the caret, goes near the top on the next
+    /// frame whose syntax matches the text, unless it shows already
+    /// ([`EditorView::select_and_reveal_near_top`]).
+    pub(crate) reveal_near_top: bool,
     /// The scopes sticky scroll's band was last found from
     /// ([`crate::element::sticky_scroll::scopes`]).
     pub(crate) sticky_scopes: Option<crate::element::sticky_scroll::Scopes>,
@@ -663,6 +667,7 @@ impl EditorView {
             minimap_cache: Default::default(),
             highlight_epoch: 0,
             sticky_reveal: None,
+            reveal_near_top: false,
             sticky_scopes: None,
             annotations: None,
             breakpoints: Default::default(),
@@ -1164,6 +1169,7 @@ impl EditorView {
         self.band_spares_caret = false;
         self.clear_band = true;
         self.sticky_reveal = None;
+        self.reveal_near_top = false;
         self.blurred_ghost_text = None;
         // An edit stops the find count running and starts another now, not
         // at the next frame.
@@ -1195,6 +1201,18 @@ impl EditorView {
         }]);
         self.changed(cx);
         self.glide_scroll();
+    }
+
+    /// [`EditorView::select_and_reveal`] for a navigation jump (go to
+    /// definition, a reference, an outline item): the next frame leaves the
+    /// view where it is if the range's head shows there already, below
+    /// sticky scroll's band and above the bottom margin; else it puts the
+    /// head's row near the top, the scroll margin ('scrolloff') below the
+    /// band its scopes form, short of scrolling past where the last row
+    /// would be revealed, and glides there.
+    pub fn select_and_reveal_near_top(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.select_and_reveal(range, cx);
+        self.reveal_near_top = true;
     }
 
     /// Edits the text as the user would, with a host's replacements: `plan`
@@ -1297,6 +1315,7 @@ impl EditorView {
         self.scrolled_top = Some(top_row);
         self.scrolled_display_top = Some(display_row);
         self.autoscroll = false;
+        self.reveal_near_top = false;
         self.band_spares_caret = true;
         self.clear_band = false;
     }
@@ -1307,6 +1326,7 @@ impl EditorView {
     pub(crate) fn pin_top_row(&mut self, scrolled: bool) {
         self.scrolled_top = self.top_buffer_row();
         self.autoscroll = false;
+        self.reveal_near_top = false;
         self.band_spares_caret = scrolled;
         self.clear_band &= !scrolled;
     }
@@ -2121,6 +2141,7 @@ impl EditorView {
         self.band_spares_caret = false;
         self.clear_band = false;
         self.sticky_reveal = None;
+        self.reveal_near_top = false;
         cx.notify();
     }
 
@@ -2679,6 +2700,9 @@ mod window_tests;
 
 #[cfg(test)]
 mod reveal_tests;
+
+#[cfg(test)]
+mod near_top_reveal;
 
 #[cfg(test)]
 mod click_prefix_tests;

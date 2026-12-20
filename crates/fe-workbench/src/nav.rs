@@ -497,14 +497,15 @@ impl Workbench {
     }
 
     /// Opens `location` in the active pane, where it is now
-    /// ([`Workbench::target_of`]).
+    /// ([`Workbench::target_of`]), its target near the top: a navigation
+    /// jump's ([`crate::pane::Placement::NearTop`]).
     fn open_location(&mut self, location: &Location, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, reveal)) = self.target_of(location, cx) else {
             return;
         };
-        self.pane()
-            .clone()
-            .update(cx, |pane, cx| pane.open_at(path, Some(reveal), window, cx));
+        self.pane().clone().update(cx, |pane, cx| {
+            pane.open_at_near_top(path, reveal, window, cx)
+        });
     }
 
     /// The file to open for `location`, and what to select in it.

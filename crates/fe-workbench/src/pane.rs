@@ -170,7 +170,7 @@ pub struct Pane {
     /// active tab's place until another tab is shown.
     error: Option<(PathBuf, Text)>,
     /// What to select in the file opened last once its editor exists.
-    reveal: Option<(PathBuf, Reveal)>,
+    reveal: Option<(PathBuf, Placed)>,
     /// Bumped by every [`Pane::open_at`], so the open last made can be told
     /// from the ones it superseded.
     open_serial: u64,
@@ -668,7 +668,7 @@ impl Pane {
         let path = self.opening.as_ref()?;
         let offset = match self.reveal.as_ref().filter(|(at, _)| at == path) {
             None => 0,
-            Some((_, reveal)) if reveal.row == 0 => reveal.columns.end,
+            Some((_, placed)) if placed.reveal.row == 0 => placed.reveal.columns.end,
             Some(_) => return None,
         };
         Some(Place {
@@ -1514,7 +1514,13 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_tab(path, reveal, true, window, cx);
+        self.open_tab(
+            path,
+            Placed::new(reveal, Placement::Minimal),
+            true,
+            window,
+            cx,
+        );
     }
 
     /// [`Pane::open`], then selects `reveal` in the file's editor, or puts a
@@ -1530,7 +1536,27 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_tab(path, reveal, false, window, cx);
+        self.open_tab(
+            path,
+            Placed::new(reveal, Placement::Minimal),
+            false,
+            window,
+            cx,
+        );
+    }
+
+    /// [`Pane::open_at`] for a navigation jump (go to definition, a
+    /// reference): the editor puts `reveal` near the top unless it shows
+    /// already ([`Placement::NearTop`]).
+    pub(crate) fn open_at_near_top(
+        &mut self,
+        path: PathBuf,
+        reveal: Reveal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placed = Placed::new(Some(reveal), Placement::NearTop);
+        self.open_tab(path, placed, false, window, cx);
     }
 
     /// [`Pane::open_at`] for a panel that keeps focus: a file still to be
@@ -1547,21 +1573,26 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_at_keeping_focus_while(path, reveal, focus, |_| true, window, cx);
+        let placement = Placement::Minimal;
+        self.open_at_keeping_focus_while(path, reveal, placement, focus, |_| true, window, cx);
     }
 
     /// [`Pane::open_at_keeping_focus`], also only while `current` says the
-    /// panel's request is still the one asked last.
+    /// panel's request is still the one asked last, with `reveal` placed as
+    /// `placement` says.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_at_keeping_focus_while(
         &mut self,
         path: PathBuf,
         reveal: Option<Reveal>,
+        placement: Placement,
         focus: FocusHandle,
         current: impl Fn(&App) -> bool + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_tab(path.clone(), reveal, false, window, cx);
+        let placed = Placed::new(reveal, placement);
+        self.open_tab(path.clone(), placed, false, window, cx);
         if self.opening.as_ref() == Some(&path) {
             self.keep_focus = Some(KeepFocus {
                 handle: focus,
@@ -1601,7 +1632,7 @@ impl Pane {
     fn open_tab(
         &mut self,
         path: PathBuf,
-        reveal: Option<Reveal>,
+        reveal: Option<Placed>,
         preview: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1615,7 +1646,7 @@ impl Pane {
     fn land_open(
         &mut self,
         path: PathBuf,
-        reveal: Option<Reveal>,
+        reveal: Option<Placed>,
         preview: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1727,7 +1758,7 @@ impl Pane {
     fn open_once_saved(
         &mut self,
         path: PathBuf,
-        reveal: Option<Reveal>,
+        reveal: Option<Placed>,
         over: async_channel::Receiver<()>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1901,9 +1932,10 @@ impl Pane {
         cx.notify();
     }
 
-    /// Selects `reveal` in tab `ix`'s editor, for the open last made; in a
-    /// viewer, puts the caret at its start.
-    fn apply(&mut self, reveal: &Reveal, ix: usize, window: &mut Window, cx: &mut App) {
+    /// Selects `placed`'s reveal in tab `ix`'s editor, placed as it says,
+    /// for the open last made; in a viewer, puts the caret at its start.
+    fn apply(&mut self, placed: &Placed, ix: usize, window: &mut Window, cx: &mut App) {
+        let reveal = &placed.reveal;
         let tab = &self.tabs[ix];
         if tab.viewer().is_some() {
             // The viewer puts it at the place as its index reaches it:
@@ -1928,7 +1960,7 @@ impl Pane {
             }
             cx.notify(self.this.entity_id());
         }
-        reveal.select(&editor, cx);
+        reveal.select(placed.placement, &editor, cx);
         self.revealed = Some(Revealed {
             serial: self.open_serial,
             editor: editor.entity_id(),
@@ -2971,12 +3003,42 @@ impl Reveal {
     }
 
     /// Selects the range ([`Reveal::range`]) against the editor's text as
-    /// it is now, and scrolls to it; `select_and_reveal` clamps a stale one.
-    fn select(&self, editor: &Entity<EditorView>, cx: &mut App) {
+    /// it is now, and scrolls to it as `placement` says;
+    /// `select_and_reveal` clamps a stale one.
+    fn select(&self, placement: Placement, editor: &Entity<EditorView>, cx: &mut App) {
         editor.update(cx, |editor, cx| {
             let range = self.range(editor.model().text());
-            editor.select_and_reveal(range, cx);
+            match placement {
+                Placement::Minimal => editor.select_and_reveal(range, cx),
+                Placement::NearTop => editor.select_and_reveal_near_top(range, cx),
+            }
         });
+    }
+}
+
+/// Where a reveal puts its target in the editor's view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// Scrolled the least that shows it, as the caret's moves are: back
+    /// and forward, search results, diagnostics, a file's row.
+    #[default]
+    Minimal,
+    /// Near the top, 'scrolloff' rows below sticky scroll's band, unless it
+    /// shows already: a navigation jump's (go to definition, a reference,
+    /// a call hierarchy item).
+    NearTop,
+}
+
+/// A reveal as an open carries it to the editor, with its placement.
+#[derive(Clone, Debug)]
+struct Placed {
+    reveal: Reveal,
+    placement: Placement,
+}
+
+impl Placed {
+    fn new(reveal: Option<Reveal>, placement: Placement) -> Option<Self> {
+        reveal.map(|reveal| Self { reveal, placement })
     }
 }
 

@@ -950,6 +950,7 @@ impl Workbench {
                 pane.open_at_keeping_focus_while(
                     item.path.clone(),
                     Some(Reveal::bytes(bytes)),
+                    crate::pane::Placement::NearTop,
                     keep.clone(),
                     {
                         let panel = still.clone();

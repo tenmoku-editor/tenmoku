@@ -72,6 +72,9 @@ This card adds no command or key binding. It's a host API.
 
 ## Decided (lead defaults; the user may revisit)
 
-- The jump scrolls the way caret movement does (the minimum to show the row), not centred. Centring
-  can be a flag later if jumps feel disorienting.
+- Navigation jumps (go to definition and its kin, references, Outline clicks, call hierarchy) land
+  near the top: the target row 'scrolloff' rows below sticky scroll's band, unless it shows already
+  (`EditorView::select_and_reveal_near_top`, T2587). Every other reveal (back/forward, find, search
+  results, diagnostics, bookmarks, a file's row…) still scrolls the way caret movement does, the
+  minimum to show the row.
 - A clamped offset lands on the char boundary to its left.

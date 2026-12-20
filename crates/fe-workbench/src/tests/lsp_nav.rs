@@ -378,3 +378,189 @@ fn goto_declaration_without_a_server_says_none_found(cx: &mut gpui::TestAppConte
     });
     assert_eq!(tabs(&mut s), before);
 }
+
+/// `helper`'s definition row in [`far`].
+const FAR_HELPER: u32 = 123;
+
+/// `main` calling `helper` on row 1, and `helper` defined on row
+/// [`FAR_HELPER`], 120 rows of comments between and after: well below a
+/// window showing the call.
+fn far() -> String {
+    let filler = |from: u32| -> String {
+        (from..from + 120)
+            .map(|n| format!("// filler {n}\n"))
+            .collect()
+    };
+    let text = format!(
+        "fn main() {{\n    helper();\n}}\n{}fn helper() {{}}\n{}",
+        filler(0),
+        filler(120)
+    );
+    assert_eq!(
+        text.lines().position(|line| line == "fn helper() {}"),
+        Some(FAR_HELPER as usize)
+    );
+    text
+}
+
+/// `helper`'s name in [`far`]'s definition.
+fn far_helper(text: &str) -> Range<usize> {
+    let start = text.find("fn helper").unwrap() + 3;
+    start..start + "helper".len()
+}
+
+/// The first buffer row the active editor shows, the rows it shows, and
+/// its 'scrolloff'.
+fn view_rows(s: &mut Lsp) -> (u32, u32, u32) {
+    let editor = editor(s);
+    editor.read_with(&s.cx, |editor, _| {
+        let (top, rows) = editor.viewport_rows().expect("drawn");
+        (top, rows, editor.model().scroll_off())
+    })
+}
+
+/// Asserts the active editor shows `row` 'scrolloff' rows from its top.
+fn assert_near_the_top(s: &mut Lsp, row: u32) {
+    // A frame or two more: the placement waits for the parse to land.
+    s.draw();
+    let (top, rows, off) = view_rows(s);
+    assert!(rows > 3 * off, "{rows} rows");
+    assert_eq!(row.checked_sub(top), Some(off), "the top row {top}");
+}
+
+/// rust-analyzer says it's ready.
+fn ready(s: &mut Lsp) {
+    let mut status = LSPObject::new();
+    status.insert("health".into(), "ok".into());
+    status.insert("quiescent".into(), true.into());
+    s.fake
+        .notify::<ServerStatusNotification>(LSPAny::Object(status));
+    s.wait_item(None);
+}
+
+/// A language server's [`far`] open, ready, with the editor at the top.
+fn far_ready(s: &mut Lsp) -> (Url, PathBuf, String) {
+    let text = far();
+    fs::write(s.path("src/main.rs"), &text).unwrap();
+    s.open("src/main.rs");
+    let (uri, path) = (s.uri("src/main.rs"), s.path("src/main.rs"));
+    s.fake.wait_for_document(&uri, "didOpen", |r| r.is_some());
+    ready(s);
+    assert_eq!(view_rows(s).0, 0);
+    (uri, path, text)
+}
+
+#[gpui::test]
+fn goto_definition_to_an_offscreen_target_lands_near_the_top(cx: &mut gpui::TestAppContext) {
+    let mut s = Lsp::new(cx);
+    let (uri, path, text) = far_ready(&mut s);
+    s.fake.set_reply(
+        "textDocument/definition",
+        Scripted::now(Reply::Result(LSPAny::Array(vec![location(
+            &uri,
+            FAR_HELPER,
+            3..9,
+        )]))),
+    );
+    caret_on_call(&mut s);
+    s.cx.simulate_keystrokes("f12");
+    let name = far_helper(&text);
+    s.until("the jump", |s| at(s) == (path.clone(), name.clone()));
+    assert_near_the_top(&mut s, FAR_HELPER);
+}
+
+#[gpui::test]
+fn a_references_jump_lands_near_the_top(cx: &mut gpui::TestAppContext) {
+    let mut s = Lsp::new(cx);
+    let (uri, path, text) = far_ready(&mut s);
+    s.fake.set_reply(
+        "textDocument/references",
+        Scripted::now(Reply::Result(LSPAny::Array(vec![
+            location(&uri, 1, 4..10),
+            location(&uri, FAR_HELPER, 3..9),
+        ]))),
+    );
+    caret_on_call(&mut s);
+    s.cx.simulate_keystrokes("shift-alt-f12");
+    let panel = s
+        .workbench
+        .read_with(&s.cx, |w, cx| w.dock().read(cx).references().clone());
+    s.until("the server's references", |s| {
+        panel.read_with(&s.cx, |panel, _| panel.locations().len()) == 2
+    });
+    // The definition, listed last.
+    s.cx.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.select_end(true, cx);
+            panel.open_selected(window, cx);
+        })
+    });
+    let name = far_helper(&text);
+    s.until("the reference's jump", |s| {
+        at(s) == (path.clone(), name.clone())
+    });
+    assert_near_the_top(&mut s, FAR_HELPER);
+}
+
+#[gpui::test]
+fn an_outline_click_lands_near_the_top(cx: &mut gpui::TestAppContext) {
+    let mut s = Lsp::new(cx);
+    let (_, path, text) = far_ready(&mut s);
+    s.run("outline.show");
+    let outline = s
+        .workbench
+        .read_with(&s.cx, |w, cx| w.dock().read(cx).outline().clone());
+    let name = far_helper(&text);
+    let helper = |s: &mut Lsp| {
+        outline.read_with(&s.cx, |outline, _| {
+            let items = &outline.outline()?.items;
+            items.iter().position(|item| item.name_range == name)
+        })
+    };
+    s.until("the outline", |s| helper(s).is_some());
+    let ix = helper(&mut s).unwrap();
+    let bounds = outline.read_with(&s.cx, |outline, _| outline.row_bounds(ix).expect("drawn"));
+    s.cx.simulate_click(
+        bounds.origin + gpui::point(gpui::px(30.), bounds.size.height / 2.),
+        gpui::Modifiers::none(),
+    );
+    s.until("the outline's jump", |s| {
+        at(s) == (path.clone(), name.start..name.start)
+    });
+    assert_near_the_top(&mut s, FAR_HELPER);
+}
+
+/// The find bar's reveals aren't navigation jumps: Find Next to a match
+/// below the window scrolls only as far as shows it, above the bottom
+/// margin.
+#[gpui::test]
+fn find_next_still_scrolls_the_minimum(cx: &mut gpui::TestAppContext) {
+    use crate::tests::find_bar::run;
+
+    let mut s = Lsp::new(cx);
+    let text = far();
+    fs::write(s.path("src/main.rs"), &text).unwrap();
+    s.open("src/main.rs");
+    let path = s.path("src/main.rs");
+    let editor = editor(&mut s);
+    s.cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+    run("find.show", &mut s.cx);
+    run("text_input.clear", &mut s.cx);
+    s.cx.simulate_input("helper");
+    s.draw();
+    // The call's, in view.
+    let call = bytes_of(&text, "helper");
+    s.until("the first match", |s| at(s) == (path.clone(), call.clone()));
+    assert_eq!(view_rows(&mut s).0, 0);
+
+    run("find.next", &mut s.cx);
+    let name = far_helper(&text);
+    s.until("the next match", |s| at(s) == (path.clone(), name.clone()));
+    s.draw();
+    let (top, rows, off) = view_rows(&mut s);
+    // In view, near the bottom, not near the top.
+    assert!((top..top + rows).contains(&FAR_HELPER), "{top}, {rows}");
+    let below = top + rows - 1 - FAR_HELPER;
+    assert!(below <= off, "{below} rows below, {rows} rows");
+    assert!(FAR_HELPER - top > rows / 2, "{top}, {rows}");
+}

@@ -2308,6 +2308,7 @@ impl Element for EditorElement {
             let asked = view.glide_from.is_some()
                 || view.autoscroll
                 || view.sticky_reveal.is_some()
+                || view.reveal_near_top
                 || view.reveal_hunk.is_some();
             let host_placed = view.host_top_holds();
             // A scroll asked for since supersedes a reveal kept while rows
@@ -2438,12 +2439,37 @@ impl Element for EditorElement {
             let cache = &mut sticky_cache;
             sticky_scroll::reveal_top(view, cache, &blocks, row, line_height_f32)
         });
+        // A navigation jump puts its target near the top, the scroll margin
+        // below the band its scopes form, unless it shows already: found
+        // once the syntax has parsed the text, as the header's above.
+        let revealed = revealed.or_else(|| {
+            let cache = &mut sticky_cache;
+            let (head, scroll_y) = (input.primary_head, input.scroll.y);
+            let height = input.height;
+            (view.reveal_near_top && !host_top).then(|| {
+                sticky_scroll::near_top(
+                    view,
+                    cache,
+                    &blocks,
+                    head,
+                    scroll_y,
+                    line_height_f32,
+                    height,
+                )
+            })?
+        });
+        // Until then the view stays where it is.
+        let near_top_waits = view.reveal_near_top && !host_top && revealed.is_none();
         let mut input = match revealed {
             Some(top) => FrameInput {
                 scroll: Vec2 {
                     x: input.scroll.x,
                     y: top,
                 },
+                autoscroll: false,
+                ..input
+            },
+            None if near_top_waits => FrameInput {
                 autoscroll: false,
                 ..input
             },
@@ -2600,7 +2626,8 @@ impl Element for EditorElement {
         let wants_clear = (input.autoscroll || view.clear_band)
             && !view.band_spares_caret
             && reveal.is_none()
-            && revealed.is_none();
+            && revealed.is_none()
+            && !near_top_waits;
         let clear = wants_clear.then(|| {
             let (blocks, scroll_y) = (&frame.block_map, frame.scroll.y);
             let caret = caret_top(&frame);
@@ -2843,10 +2870,12 @@ impl Element for EditorElement {
             view.autoscroll = false;
             view.clear_band = clear_later;
             view.band_spares_caret = spares;
+            view.reveal_near_top = near_top_waits;
             if revealed.is_some() {
                 view.sticky_reveal = None;
-            } else if view.sticky_reveal.is_some() {
-                // The header's reveal waits for a parse, and glides then.
+            } else if view.sticky_reveal.is_some() || near_top_waits {
+                // The header's reveal, or a jump's, waits for a parse, and
+                // glides then.
                 view.glide_from = glide_from.map(px);
             }
             view.reveal_hunk = None;

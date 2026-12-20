@@ -333,8 +333,9 @@ impl OutlinePanel {
     }
 
     /// Selects item `ix`'s name start, if it's still `generation`'s, in the
-    /// editor followed, and focuses it. `select_and_reveal` clamps an offset
-    /// the buffer has moved past since.
+    /// editor followed, near the top unless it shows already, and focuses
+    /// it. `select_and_reveal` clamps an offset the buffer has moved past
+    /// since.
     fn jump(&mut self, generation: u64, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if generation != self.generation {
             return;
@@ -346,7 +347,9 @@ impl OutlinePanel {
             return;
         };
         self.selection.row = Some(ix);
-        editor.update(cx, |editor, cx| editor.select_and_reveal(start..start, cx));
+        editor.update(cx, |editor, cx| {
+            editor.select_and_reveal_near_top(start..start, cx)
+        });
         window.focus(&editor.focus_handle(cx), cx);
     }
 

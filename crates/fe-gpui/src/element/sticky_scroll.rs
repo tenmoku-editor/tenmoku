@@ -536,15 +536,66 @@ pub(crate) fn reveal_top(
 ) -> Option<f32> {
     let display_row = view.model.display().row_for_buffer_row(buffer_row);
     let header = blocks.screen_row(display_row) as f32 * line_height;
-    let mut top = header;
+    top_under_band(view, cache, blocks, header, 0., line_height)
+}
+
+/// Where the view's top goes so the row whose top is `row_top` is `gap`
+/// below the band its enclosing scopes then form: [`reveal_top`]'s, and a
+/// navigation jump's with the scroll margin as the gap ([`near_top`]).
+/// `None` while the band can't be known yet ([`scopes`]).
+fn top_under_band(
+    view: &EditorView,
+    cache: &mut Option<Scopes>,
+    blocks: &BlockMap,
+    row_top: f32,
+    gap: f32,
+    line_height: f32,
+) -> Option<f32> {
+    let start = row_top - gap;
+    let mut top = start.max(0.);
     for above in 0..=max_rows(view) {
-        top = (header - above as f32 * line_height).max(0.);
+        top = (start - above as f32 * line_height).max(0.);
         let rows = band_at(view, cache, blocks, top, line_height)?;
-        if top == 0. || bottom(&rows, line_height) <= header - top {
+        if top == 0. || bottom(&rows, line_height) + gap <= row_top - top {
             break;
         }
     }
     Some(top)
+}
+
+/// Where a navigation jump ([`EditorView::select_and_reveal_near_top`])
+/// puts the top of a view `height` tall, scrolled to `scroll_y`, for the
+/// caret at `head`: `scroll_y` where its row already shows whole, below
+/// the band and above the bottom margin autoscroll keeps; else its row the
+/// scroll margin below the band its scopes form, as zt puts it under no
+/// band. Not past where autoscroll shows the last row, so a row near the
+/// end of the text clamps, nor so far that the row passes the bottom
+/// margin in a view too short for both. `None` while the band can't be
+/// known yet ([`scopes`]).
+pub(crate) fn near_top(
+    view: &EditorView,
+    cache: &mut Option<Scopes>,
+    blocks: &BlockMap,
+    head: usize,
+    scroll_y: f32,
+    line_height: f32,
+    height: f32,
+) -> Option<f32> {
+    let margin = fe_display::scroll_margin(view.model.scroll_off(), line_height, height);
+    let row_top = caret_top(view, blocks, head, line_height);
+    let band = bottom(
+        &band_at(view, cache, blocks, scroll_y, line_height)?,
+        line_height,
+    );
+    let shown = row_top >= scroll_y + band && row_top + line_height <= scroll_y + height - margin;
+    if shown {
+        return Some(scroll_y);
+    }
+    let top = top_under_band(view, cache, blocks, row_top, margin, line_height)?;
+    let screen_rows = view.model.display().row_count() + blocks.block_rows();
+    let end = screen_rows as f32 * line_height - height + margin;
+    let lowest = row_top + line_height - height + margin;
+    Some(top.min(end).max(lowest).max(0.))
 }
 
 /// With the view placed by a vim scroll, or too short to clear the band
