@@ -6,10 +6,16 @@
 //! third claimant of `m`, is affected. The JSON fixture stands in for both
 //! grammars, as the real MATLAB one comes later (T2135).
 
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::path::Path;
 
-use fe_syntax::{GrammarSpec, detect_language, register_language, unregister_language};
+use fe_syntax::detect_language;
+use support::{lock, registered};
+
+#[allow(dead_code, reason = "not every helper is used here")]
+mod support;
+
+/// The languages a test here may have registered.
+const WITHDRAWN: &[&str] = &["objc", "matlab", "mercury"];
 
 const OBJC: &[&str] = &[
     "#import <Foundation/Foundation.h>\n\n@interface Foo : NSObject\n@end\n",
@@ -107,32 +113,6 @@ const UNSURE: &[&str] = &[
     "int n; /* note */ %d\n",
 ];
 
-/// One test at a time: they register and withdraw the same names.
-fn lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Registers stand-ins for `languages`, each with its extensions, in order,
-/// after withdrawing any registered by an earlier test.
-fn registered(languages: &[(&str, &[&str])]) {
-    for name in ["objc", "matlab", "mercury"] {
-        unregister_language(name);
-    }
-    // Read at run time: a path compiled in can name a deleted snapshot.
-    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo");
-    let wasm = PathBuf::from(manifest).join("tests/fixtures/tree-sitter-json.wasm");
-    for (language, extensions) in languages {
-        register_language(&GrammarSpec {
-            language: (*language).into(),
-            wasm: wasm.clone(),
-            extensions: extensions.iter().map(|&e| e.into()).collect(),
-            ..GrammarSpec::default()
-        })
-        .unwrap();
-    }
-}
-
 fn detect(path: &str, text: &str) -> Option<&'static str> {
     detect_language(Some(Path::new(path)), text, "")
 }
@@ -148,7 +128,7 @@ fn the_content_picks_objc_or_matlab_and_objc_when_unsure() {
     let _lock = lock();
     // Whichever registered first, so whichever the path alone gives.
     for order in [["objc", "matlab"], ["matlab", "objc"]] {
-        registered(&[(order[0], &["m"]), (order[1], &["m"])]);
+        registered(WITHDRAWN, &[(order[0], &["m"]), (order[1], &["m"])]);
         for path in ["a.m", "src/Foo.M"] {
             assert_all(path, OBJC, "objc");
             assert_all(path, MATLAB, "matlab");
@@ -160,7 +140,7 @@ fn the_content_picks_objc_or_matlab_and_objc_when_unsure() {
 #[test]
 fn only_the_first_few_hundred_bytes_are_read() {
     let _lock = lock();
-    registered(&[("objc", &["m"]), ("matlab", &["m"])]);
+    registered(WITHDRAWN, &[("objc", &["m"]), ("matlab", &["m"])]);
     let late = format!("{}% MATLAB\n", "x = 1;\n".repeat(100));
     assert_eq!(detect("a.m", &late), Some("objc"));
     let late = format!("% MATLAB\n{}#import \"Foo.h\"\n", "x = 1;\n".repeat(100));
@@ -170,7 +150,7 @@ fn only_the_first_few_hundred_bytes_are_read() {
 #[test]
 fn a_modeline_beats_the_sniff() {
     let _lock = lock();
-    registered(&[("objc", &["m"]), ("matlab", &["m"])]);
+    registered(WITHDRAWN, &[("objc", &["m"]), ("matlab", &["m"])]);
     let text = "#import \"Foo.h\"\n// vim: set ft=matlab:\n";
     assert_eq!(detect("a.m", text), Some("matlab"));
     let text = "function y = f(x)\n% vim: set ft=objc:\n";
@@ -185,7 +165,7 @@ fn a_modeline_beats_the_sniff() {
 #[test]
 fn the_sniff_keeps_the_paths_language_when_its_pick_isnt_loaded() {
     let _lock = lock();
-    registered(&[("objc", &["m"])]);
+    registered(WITHDRAWN, &[("objc", &["m"])]);
     for text in MATLAB {
         assert_eq!(
             detect("a.m", text),
@@ -195,7 +175,7 @@ fn the_sniff_keeps_the_paths_language_when_its_pick_isnt_loaded() {
     }
     assert_all("a.m", OBJC, "objc");
     assert_all("a.m", UNSURE, "objc");
-    registered(&[("matlab", &["m"])]);
+    registered(WITHDRAWN, &[("matlab", &["m"])]);
     for text in OBJC {
         // One is objc only as content that could be either is.
         let want = text.starts_with("int r = a % b;").then_some("matlab");
@@ -207,28 +187,34 @@ fn the_sniff_keeps_the_paths_language_when_its_pick_isnt_loaded() {
     }
     assert_all("a.m", UNSURE, "matlab");
     assert_all("a.m", MATLAB, "matlab");
-    registered(&[]);
+    registered(WITHDRAWN, &[]);
     assert_eq!(detect("a.m", MATLAB[0]), None);
     // Without a path, nothing is sniffed.
-    registered(&[("objc", &["m"]), ("matlab", &["m"])]);
+    registered(WITHDRAWN, &[("objc", &["m"]), ("matlab", &["m"])]);
     assert_eq!(detect_language(None, MATLAB[0], ""), None);
 }
 
 #[test]
 fn no_other_extension_is_sniffed() {
     let _lock = lock();
-    registered(&[("objc", &["m", "mm"]), ("matlab", &["m", "mat", "mlx"])]);
+    registered(
+        WITHDRAWN,
+        &[("objc", &["m", "mm"]), ("matlab", &["m", "mat", "mlx"])],
+    );
     assert_all("a.mm", MATLAB, "objc");
     assert_all("a.mat", OBJC, "matlab");
     assert_all("a.mlx", OBJC, "matlab");
     assert_all("a.MM", MATLAB, "objc");
     // A compound extension ending in `.m` keeps its owner, sniffed or not.
-    registered(&[("objc", &["m"]), ("matlab", &["special.m"])]);
+    registered(WITHDRAWN, &[("objc", &["m"]), ("matlab", &["special.m"])]);
     assert_all("a.special.m", OBJC, "matlab");
     assert_all("a.special.m", UNSURE, "matlab");
-    registered(&[("objc", &["special.m"]), ("matlab", &["m"])]);
+    registered(WITHDRAWN, &[("objc", &["special.m"]), ("matlab", &["m"])]);
     assert_all("a.special.m", MATLAB, "objc");
-    registered(&[("objc", &["m", "special.m"]), ("matlab", &["m"])]);
+    registered(
+        WITHDRAWN,
+        &[("objc", &["m", "special.m"]), ("matlab", &["m"])],
+    );
     assert_all("a.special.M", MATLAB, "objc");
     assert_all("a.m", MATLAB, "matlab");
     // A file called `m`, or `.m`, has no extension `m`.
@@ -239,16 +225,19 @@ fn no_other_extension_is_sniffed() {
 fn a_third_claimant_of_m_is_left_alone() {
     let _lock = lock();
     // Registered first, it has the file, whatever its content.
-    registered(&[("mercury", &["m"]), ("objc", &["m"]), ("matlab", &["m"])]);
+    registered(
+        WITHDRAWN,
+        &[("mercury", &["m"]), ("objc", &["m"]), ("matlab", &["m"])],
+    );
     assert_all("a.m", OBJC, "mercury");
     assert_all("a.m", MATLAB, "mercury");
     assert_all("a.m", UNSURE, "mercury");
     // Registered after objc, the sniff never gives it the file.
-    registered(&[("objc", &["m"]), ("mercury", &["m"])]);
+    registered(WITHDRAWN, &[("objc", &["m"]), ("mercury", &["m"])]);
     for text in MATLAB {
         assert_eq!(detect("a.m", text), None, "{text:?}");
     }
-    registered(&[("matlab", &["m"]), ("mercury", &["m"])]);
+    registered(WITHDRAWN, &[("matlab", &["m"]), ("mercury", &["m"])]);
     for text in OBJC {
         let want = text.starts_with("int r = a % b;").then_some("matlab");
         assert_eq!(detect("a.m", text), want, "{text:?}");

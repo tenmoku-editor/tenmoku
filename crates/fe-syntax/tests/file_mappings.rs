@@ -5,39 +5,15 @@
 
 #![cfg(all(feature = "json", feature = "yaml", feature = "gitconfig"))]
 
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::path::Path;
 
 use fe_buffer::Buffer;
 use fe_syntax::{
-    GrammarSpec, Syntax, fence_language, language_by_name, language_name_for_path,
-    register_language, unregister_language,
+    Syntax, fence_language, language_by_name, language_name_for_path, unregister_language,
 };
+use support::{grammar_file, lock, registered};
 
-fn lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn crate_dir() -> PathBuf {
-    // Read at run time: a path compiled in can name a deleted snapshot.
-    PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo"))
-}
-
-/// Registers stand-ins for `languages`, each with its extensions.
-fn registered(languages: &[(&str, &[&str])]) {
-    let wasm = crate_dir().join("tests/fixtures/tree-sitter-json.wasm");
-    for (language, extensions) in languages {
-        unregister_language(language);
-        register_language(&GrammarSpec {
-            language: (*language).into(),
-            wasm: wasm.clone(),
-            extensions: extensions.iter().map(|&e| e.into()).collect(),
-            ..GrammarSpec::default()
-        })
-        .unwrap();
-    }
-}
+mod support;
 
 fn language(path: &str) -> Option<&'static str> {
     language_name_for_path(Path::new(path))
@@ -66,15 +42,12 @@ fn json_lines_files_are_json() {
 /// The extensions `extensions/grammars/<dir>/extension.toml` claims: its
 /// one-line `extensions = [...]`.
 fn manifest_extensions(dir: &str) -> Vec<String> {
-    let manifest = crate_dir()
-        .join("../../extensions/grammars")
-        .join(dir)
-        .join("extension.toml");
-    let text = std::fs::read_to_string(&manifest).unwrap();
+    let manifest = format!("{dir}/extension.toml");
+    let text = grammar_file(&manifest);
     let line = text
         .lines()
         .find_map(|line| line.strip_prefix("extensions = "))
-        .unwrap_or_else(|| panic!("{} claims no extensions", manifest.display()));
+        .unwrap_or_else(|| panic!("{manifest} claims no extensions"));
     line.trim_matches(['[', ']'])
         .split(',')
         .map(|item| item.trim().trim_matches('"').to_owned())
@@ -90,7 +63,7 @@ fn mm_files_are_objc_once_registered() {
     let extensions = manifest_extensions("objc");
     let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
     assert!(extensions.contains(&"mm"), "objc claims {extensions:?}");
-    registered(&[("objc", &extensions)]);
+    registered(&["objc"], &[("objc", &extensions)]);
     assert_eq!(language("Sources/View.mm"), Some("objc"));
     assert_eq!(language("x.MM"), Some("objc"));
     assert_eq!(language("x.m"), Some("objc"));
@@ -100,7 +73,10 @@ fn mm_files_are_objc_once_registered() {
 #[test]
 fn path_rules_reach_registered_languages() {
     let _lock = lock();
-    registered(&[("helm", &[]), ("ssh_config", &[])]);
+    registered(
+        &["helm", "ssh_config"],
+        &[("helm", &[]), ("ssh_config", &[])],
+    );
     for (path, want) in [
         ("chart/templates/deploy.yaml", Some("helm")),
         ("chart/templates/svc.yml", Some("helm")),

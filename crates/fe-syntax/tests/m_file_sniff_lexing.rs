@@ -4,10 +4,13 @@
 //! a double-quoted string opens no char array, and a C character literal in
 //! `fprintf`'s arguments is not a MATLAB format (T2136 follow-ups).
 
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::path::Path;
 
-use fe_syntax::{GrammarSpec, detect_language, register_language, unregister_language};
+use fe_syntax::detect_language;
+use support::{lock, registered};
+
+#[allow(dead_code, reason = "not every helper is used here")]
+mod support;
 
 /// Picks `matlab`.
 const MATLAB: &[&str] = &[
@@ -76,28 +79,6 @@ const OBJC: &[&str] = &[
     "clear = 3;\n",
 ];
 
-fn lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn registered(languages: &[&str]) {
-    for name in ["objc", "matlab"] {
-        unregister_language(name);
-    }
-    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo");
-    let wasm = PathBuf::from(manifest).join("tests/fixtures/tree-sitter-json.wasm");
-    for language in languages {
-        register_language(&GrammarSpec {
-            language: (*language).into(),
-            wasm: wasm.clone(),
-            extensions: vec!["m".into()],
-            ..GrammarSpec::default()
-        })
-        .unwrap();
-    }
-}
-
 fn assert_all(texts: &[&str], want: &str) {
     for text in texts {
         let got = detect_language(Some(Path::new("a.m")), text, "");
@@ -109,7 +90,10 @@ fn assert_all(texts: &[&str], want: &str) {
 fn the_lexing_picks_the_language() {
     let _lock = lock();
     for order in [["objc", "matlab"], ["matlab", "objc"]] {
-        registered(&order);
+        registered(
+            &["objc", "matlab"],
+            &[(order[0], &["m"]), (order[1], &["m"])],
+        );
         assert_all(MATLAB, "matlab");
         assert_all(OBJC, "objc");
     }
