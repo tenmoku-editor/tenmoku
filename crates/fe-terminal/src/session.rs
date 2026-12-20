@@ -590,6 +590,7 @@ struct Link {
     /// down, and the notices in step with the output, which may be long
     /// behind, only where a gap falls and that the pty ended. A host that
     /// says nothing at once has them say both.
+    #[cfg(unix)]
     told_at_once: Arc<AtomicBool>,
     /// Set once the link has been lost, for good.
     was_down: Arc<AtomicBool>,

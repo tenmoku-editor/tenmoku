@@ -1159,6 +1159,7 @@ impl ShellState {
     /// screen past its limit, which goes back a row for each that output
     /// scrolls into it. Where even that has no room for the whole screen (gaps one
     /// after another), its last rows are blanked first, and so left out.
+    #[cfg(unix)]
     pub(crate) fn keeping_history<T>(
         &mut self,
         term: &mut Term<T>,
