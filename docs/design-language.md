@@ -289,8 +289,10 @@ markup's styles (`crates/fe-config/src/theme.rs:MARKUP_STYLES`): `markup.heading
 doc comment's emphasis in the comment's style with that face added; a theme's table sets
 any of them otherwise by its exact name. Markup nested in markup takes the faces of both,
 in the inner one's colour (`crates/fe-gpui/src/element.rs:nested_faces`): a heading's
-emphasis is bold italic. Yohen and Hakuji also set `comment = "italic"` and
-`"function.definition" = "bold"`; no other bundled theme sets more.
+emphasis is bold italic. Yohen and Hakuji also set `comment = "italic"`,
+`keyword = "bold"` and `"function.definition" = "bold"`; no other bundled theme sets more.
+Their keywords are bold because their rainbow variables are quieter tints, held below the
+keyword's chroma on purpose, so keywords still stand out with `editor.rainbow_variables` on.
 
 ### How the two tables relate
 

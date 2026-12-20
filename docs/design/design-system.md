@@ -72,7 +72,7 @@ for everyone.
 
 | Token | Yohen | Hakuji | Glaze | Style |
 | --- | --- | --- | --- | --- |
-| Keyword | `#c7a5e6` | `#7b36a8` | Jun splash | |
+| Keyword | `#c7a5e6` | `#7b36a8` | Jun splash | Bold |
 | Function | `#f2c77a` | `#925a00` | Ame | Bold at its definition |
 | Type | `#7fc9be` | `#0d6e66` | Seiji | |
 | Tag | `#7fc9be` | `#0d6e66` | Seiji | HTML/XML/JSX element names |
@@ -85,6 +85,17 @@ for everyone.
 | Punctuation | `#a89a8c` | `#596069` | Iron | |
 | Operator | `#a89a8c` | `#596069` | Iron | |
 | Comment | `#9e9b97` | `#69727c` | Wood ash | Italic |
+
+The rainbow variables are quieter than the keywords on purpose. With
+`editor.rainbow_variables` on, every local variable and parameter takes one of
+five tints, chosen by a hash of its name. Drawn as vivid as the keywords, they
+would bury them, so the five are soft tints (OKLCH hues 40, 95, 150, 215 and
+350; Yohen L 0.77 C 0.09, Hakuji L 0.42 C 0.10) held below the keyword's chroma,
+and the keywords are bold. Yohen's are `#e6a189` `#c6b470` `#8ac596` `#6bc3d8`
+`#e19dbc`, Hakuji's `#79371e` `#5e4b00` `#195c2e` `#00596f` `#743355`. The tints stay told apart from each other (OKLab
+ΔE ≥ 5) and clear the contrast floor on the cursor line
+(`crates/fe-config/tests/rainbow_palette.rs`). The code font's bold face has the
+regular advance, so bold keywords keep the grid.
 
 A name that labels a value is Property: member access, field declarations,
 named arguments and the keys written in object, struct and table literals.

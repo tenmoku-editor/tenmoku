@@ -4,6 +4,10 @@
 //! and readable on the editor and its cursor line, as the theme is and
 //! under Increase Contrast. Contrast is WCAG 2's ([`contrast_ratio`]);
 //! distance is OKLab's, on the hundred scale.
+//!
+//! Yohen and Hakuji draw the five as quieter tints (TEN-5): told apart from
+//! each other by less, and held below the keyword's chroma instead of a
+//! distance from the code around them, so keywords stand out.
 
 use fe_config::{Color, EditorPalette, themes::bundled_themes};
 use kiln_core::theme::{Contrast, ThemeData, contrast_ratio, over};
@@ -27,6 +31,16 @@ const APART: f64 = 10.;
 /// The least OKLab distance from a keyword, string, type or function
 /// colour.
 const APART_FROM_OTHERS: f64 = 6.;
+
+/// The least OKLab distance between two of the quiet themes' tints: still
+/// past a just-noticeable difference.
+const QUIET_APART: f64 = 5.;
+
+/// Whether `id` draws its rainbow as quiet tints, below its keyword's
+/// chroma.
+fn quiet(id: &str) -> bool {
+    matches!(id, "yohen" | "hakuji")
+}
 
 /// The code contrast floor: WCAG AA's, and Yohen's own 6:1
 /// (yohen_hakuji_contrast.rs).
@@ -61,6 +75,12 @@ fn oklab(color: Color) -> [f64; 3] {
         1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s,
         0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s,
     ]
+}
+
+/// OKLCH chroma: the length of OKLab's a and b.
+fn chroma(color: Color) -> f64 {
+    let [_, a, b] = oklab(color);
+    a.hypot(b)
 }
 
 /// OKLab ΔE, times 100.
@@ -101,15 +121,27 @@ fn the_five_are_told_apart_from_each_other_and_the_code_around_them() {
         let id = theme.id;
         let (palette, _) = EditorPalette::for_theme(&ThemeData::from_file(&theme.file()));
         let colors = rainbow(id, &palette);
+        let least = if quiet(id) { QUIET_APART } else { APART };
         for (i, &a) in colors.iter().enumerate() {
             for (j, &b) in colors.iter().enumerate().skip(i + 1) {
                 let apart = delta_e(a, b);
                 assert!(
-                    apart >= APART,
+                    apart >= least,
                     "{id}: {} {a} and {} {b} are {apart:.1} apart",
                     RAINBOW[i],
                     RAINBOW[j]
                 );
+            }
+            if quiet(id) {
+                let keyword = (palette.syntax_color("keyword")).expect("keyword");
+                assert!(
+                    chroma(a) < chroma(keyword),
+                    "{id}: {} {a} is as vivid as the keyword {keyword}: chroma {:.3} against {:.3}",
+                    RAINBOW[i],
+                    chroma(a),
+                    chroma(keyword)
+                );
+                continue;
             }
             for other in OTHERS {
                 let color =

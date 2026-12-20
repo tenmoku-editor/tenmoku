@@ -341,21 +341,26 @@ ansi_15 = "#f8f2e8"  # ink, one step lighter
 "variable.builtin" = "#ede4d6"
 "variable.parameter" = "#ede4d6"
 # Rainbow variables: a local variable or parameter is drawn in one of these
-# five, chosen by a hash of its name.
-"variable.rainbow.1" = "#eb9a78"
-"variable.rainbow.2" = "#95b568"
-"variable.rainbow.3" = "#46b6c9"
-"variable.rainbow.4" = "#8e9fed"
-"variable.rainbow.5" = "#d487be"
+# five, chosen by a hash of its name. They are tints held below the keyword's
+# chroma on purpose: quieter than the keywords, which are bold too, so the
+# keywords still stand out with rainbow variables on (TEN-5).
+"variable.rainbow.1" = "#e6a189"
+"variable.rainbow.2" = "#c6b470"
+"variable.rainbow.3" = "#8ac596"
+"variable.rainbow.4" = "#6bc3d8"
+"variable.rainbow.5" = "#e19dbc"
 
 # Font styles for captures (docs/design/design-system.md#syntax): comments and
-# parameters italic, function definitions bold, and the short names that are a
-# different kind from the text around them (self and this, generics,
-# attributes and labels) cursive, drawn as italic without a cursive font.
+# parameters italic, keywords and function definitions bold (keywords so they
+# stand out from the quieter rainbow variables; every keyword.* capture takes
+# it by prefix), and the short names that are a different kind from the text
+# around them (self and this, generics, attributes and labels) cursive, drawn
+# as italic without a cursive font.
 # Markup's styles (strong bold, emphasis italic, headings bold, struck text
 # struck through) are every theme's.
 [syntax_style]
 "comment" = "italic"
+"keyword" = "bold"
 "function.definition" = "bold"
 "variable.builtin" = "cursive"
 "variable.parameter" = "italic"
