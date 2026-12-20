@@ -158,8 +158,8 @@ fn show_panel_shows_it_and_it_joins_the_rail(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_remote_window_doesnt_offer_it(cx: &mut TestAppContext) {
-    assert!(SIDEBAR.offered(false));
-    assert!(!SIDEBAR.offered(true));
+    assert!(SIDEBAR.offered(false, true));
+    assert!(!SIDEBAR.offered(true, true));
     let dir = repo("https://github.com/octo/hello.git");
     let root = dunce::canonicalize(dir.path()).unwrap();
     cx.update(|cx| {

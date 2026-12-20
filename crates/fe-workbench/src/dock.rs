@@ -1571,7 +1571,7 @@ impl Dock {
         panel: Entity<PullRequestsPanel>,
         cx: &mut Context<Self>,
     ) {
-        if !DockPanel::PullRequests.offered(self.remote) {
+        if !DockPanel::PullRequests.offered(self.remote, self.ai) {
             return;
         }
         self.state.add_panel(panel.clone(), cx);
