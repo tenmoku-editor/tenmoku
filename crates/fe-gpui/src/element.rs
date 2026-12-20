@@ -3939,6 +3939,37 @@ pub(crate) fn pointer_still(
     );
 }
 
+/// The display column the character at `offset`, which `row` shows, starts
+/// at: past any hint or inlay inserted before it.
+fn start_column(row: &layout::RowLayout<Line>, offset: usize) -> usize {
+    let column = row
+        .expanded
+        .to_display_after_hints(offset - row.shown().start);
+    match row.expanded.inlay_range() {
+        Some(inlay) if inlay.start == column => inlay.end,
+        _ => column,
+    }
+}
+
+/// Where what's drawn under or behind the text from `offset` starts on `row`:
+/// [`layout::RowLayout::x_for_offset`], which is before anything inserted there, or
+/// past it, at the character's [`start_column`].
+fn start_x(
+    row: &layout::RowLayout<Line>,
+    offset: usize,
+    long_rows: &mut LongRows,
+    glyph_widths: &mut GlyphWidths,
+) -> f64 {
+    let shown = row.shown();
+    if shown.contains(&offset) {
+        let column = start_column(row, offset);
+        if column != row.expanded.to_display(offset - shown.start) {
+            return row.start_x() + f64::from(row.line.x_for_index(column));
+        }
+    }
+    row.x_for_offset(offset, long_rows, glyph_widths)
+}
+
 /// A 1 px underline under each piece of `range` on the frame's rows, just
 /// below the baseline, in the colour of the text it starts under, else
 /// `color`.
@@ -3959,7 +3990,7 @@ fn underlines(
         if start >= end {
             continue;
         }
-        let left = frame.view_x(row.x_for_offset(start, long_rows, glyph_widths));
+        let left = frame.view_x(start_x(row, start, long_rows, glyph_widths));
         let right = frame.view_x(row.x_for_offset(end, long_rows, glyph_widths));
         let line = &row.line.layout;
         let (ascent, descent): (f32, f32) = (line.ascent.into(), line.descent.into());
@@ -3968,10 +3999,7 @@ fn underlines(
         let shown = row.shown();
         let color = (shown.start..shown.end)
             .contains(&start)
-            .then(|| {
-                row.line
-                    .color_at(row.expanded.to_display(start - shown.start))
-            })
+            .then(|| row.line.color_at(start_column(row, start)))
             .flatten()
             .unwrap_or(color);
         let rect = Rect {
@@ -4060,7 +4088,7 @@ fn diagnostic_marks(
             if !on_row {
                 continue;
             }
-            let left = frame.view_x(row.x_for_offset(start, long_rows, glyph_widths));
+            let left = frame.view_x(start_x(row, start, long_rows, glyph_widths));
             let right = match start < end {
                 true => frame.view_x(row.x_for_offset(end, long_rows, glyph_widths)),
                 false => left + glyph_widths.char_width(' '),
