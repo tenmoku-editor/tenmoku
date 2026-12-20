@@ -2660,11 +2660,15 @@ impl Workbench {
     #[command(id = "remote.open")]
     fn open_remote_command(&mut self, cx: &mut Cx<Self>) {
         self.ran(cx);
-        let workbench = cx.cx.entity();
-        // The sheet reads the workbench, which this update holds.
-        cx.window.defer(cx.cx, move |window, cx| {
-            crate::remote_connect::open_connect_sheet(&workbench, window, cx);
-        });
+        // Open Remote is unix-only; elsewhere the command does nothing.
+        #[cfg(any(unix, test))]
+        {
+            let workbench = cx.cx.entity();
+            // The sheet reads the workbench, which this update holds.
+            cx.window.defer(cx.cx, move |window, cx| {
+                crate::remote_connect::open_connect_sheet(&workbench, window, cx);
+            });
+        }
     }
 
     /// Close Folder
