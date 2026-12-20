@@ -189,11 +189,11 @@ const MOVED: &[(&str, &str, &str)] = &[
     ),
     ("references_panel.open", "Open Reference", "ReferencesPanel"),
     ("problems.show", "Show Problems", "workbench"),
-    ("ai.show_changes", "Show AI Changes", "workbench"),
+    ("ai.show_changes", "Show AI Changes", "workbench && ai"),
     (
         "chat.review_latest_changes",
         "Review Latest Chat Changes",
-        "workbench",
+        "workbench && ai",
     ),
     (
         "ai.changes_accept_all",
@@ -205,7 +205,7 @@ const MOVED: &[(&str, &str, &str)] = &[
         "Reject All AI Changes",
         "workbench",
     ),
-    ("ai.changes_revert", "Revert AI Turn", "workbench"),
+    ("ai.changes_revert", "Revert AI Turn", "workbench && ai"),
     (
         "ai.changes_next_file",
         "Select Next AI Changed File",
@@ -320,7 +320,7 @@ const MOVED: &[(&str, &str, &str)] = &[
     ("lsp.show_log", "Language Server Log", "workbench"),
     ("memory.show", "Show Memory Usage", "workbench"),
     ("lsp.rename", "Rename Symbol…", "editor"),
-    ("ai.inline_edit", "Inline Edit with AI", "editor"),
+    ("ai.inline_edit", "Inline Edit with AI", "editor && ai"),
     ("inline_edit.submit", "Send Inline Edit", "inline_edit"),
     ("inline_edit.cancel", "Cancel Inline Edit", "inline_edit"),
     ("lsp.code_actions", "Code Actions…", "editor"),
@@ -529,7 +529,7 @@ const MOVED: &[(&str, &str, &str)] = &[
     (
         "terminal.send_block_to_agent",
         "Terminal: Send Command to Agent",
-        "terminal",
+        "terminal && ai",
     ),
     ("terminal.vi_mode", "Terminal: Vi Copy Mode", "terminal"),
     ("git.diff_index", "Git: Compare with Index", "workbench"),

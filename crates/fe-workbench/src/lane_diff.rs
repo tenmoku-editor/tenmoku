@@ -36,7 +36,7 @@ struct LaneDiffCommands;
 #[allow(dead_code)]
 impl LaneDiffCommands {
     /// Show Lane Changes to Active File
-    #[command(id = "agent.diff_lane_file")]
+    #[command(id = "agent.diff_lane_file", context = "workbench && ai")]
     fn diff_lane_file(&mut self, _: &mut Cx<Self>) {}
 }
 

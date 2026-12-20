@@ -2663,7 +2663,7 @@ impl GitPanel {
                                         .ok();
                                     }),
                             )
-                            .child(draft),
+                            .children(draft),
                     )
                     // The button and its split part, "and push".
                     .child(
@@ -2698,8 +2698,11 @@ impl GitPanel {
 impl GitPanel {
     /// Draft from diff's button: disabled while the workbench says why it
     /// can't run, its tooltip saying so, or while a commit runs; and
-    /// "Drafting…" while it's asked for.
-    fn render_draft_button(&self, commit: &CommitBox, cx: &mut Context<Self>) -> Button {
+    /// "Drafting…" while it's asked for. None with the AI features off.
+    fn render_draft_button(&self, commit: &CommitBox, cx: &mut Context<Self>) -> Option<Button> {
+        if !crate::ai_features::enabled(cx) {
+            return None;
+        }
         let staged = self.staged_in_repository();
         let reason = (self.workbench(cx))
             .and_then(|workbench| workbench.read(cx).draft_unavailable(staged, cx));
@@ -2717,7 +2720,7 @@ impl GitPanel {
         }));
         let panel = cx.weak_entity();
         // An element id, not text.
-        Button::new(verbatim!("commit-draft"), label)
+        let button = Button::new(verbatim!("commit-draft"), label)
             .debug_selector(|| "commit-draft".into())
             .ghost()
             .small()
@@ -2727,7 +2730,8 @@ impl GitPanel {
             })
             .on_click(move |_, window, cx| {
                 (panel.update(cx, |panel, cx| panel.draft(window, cx))).ok();
-            })
+            });
+        Some(button)
     }
 }
 

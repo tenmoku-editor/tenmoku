@@ -105,8 +105,11 @@ pub(crate) struct InlineEdit {
 
 impl Workbench {
     /// Opens the input under the active editor's selection, or focuses the
-    /// one it has.
+    /// one it has; with the AI features off, a toast says they're off.
     pub(crate) fn inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::ai_features::enabled(cx) {
+            return toast::show(cx, Toast::info(tr!("workbench-dock-ai-off").to_string()));
+        }
         let Some(editor) = self.active_editor(cx).cloned() else {
             return;
         };

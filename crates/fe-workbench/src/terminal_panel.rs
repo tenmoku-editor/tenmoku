@@ -148,7 +148,7 @@ struct TerminalCommands;
 #[allow(dead_code)]
 impl TerminalCommands {
     /// Terminal: Send Command to Agent
-    #[command(id = "terminal.send_block_to_agent")]
+    #[command(id = "terminal.send_block_to_agent", context = "terminal && ai")]
     fn send_block_to_agent(&mut self, _: &mut kiln::Cx<Self>) {}
 }
 
@@ -159,11 +159,14 @@ impl Workbench {
     /// `agent.new_terminal`: opens a terminal lane, makes its worktree, and
     /// starts a shell there in a writable terminal of the lane's, shown and
     /// focused. A refusal or a worktree that can't be made is a toast; a
-    /// remote window has no agents.
+    /// remote window has no agents, nor a window with the AI features off.
     pub(crate) fn new_agent_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_remote(cx) {
             let notice = Toast::info(tr!("workbench-dock-remote-no-ai"));
             return toast::show(cx, notice);
+        }
+        if !crate::ai_features::enabled(cx) {
+            return toast::show(cx, Toast::info(tr!("workbench-dock-ai-off")));
         }
         let name = tr!("workbench-terminal-lane-name").to_string();
         let opened = self.open_worktree_lane(
@@ -1607,9 +1610,9 @@ impl TerminalPanel {
     }
 
     /// The *Send to an agent* controls at the end of the failed blocks'
-    /// prompt lines.
+    /// prompt lines: none with the AI features off.
     fn block_controls(&self, window: &Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        let Some(view) = self.view() else {
+        let Some(view) = self.view().filter(|_| crate::ai_features::enabled(cx)) else {
             return Vec::new();
         };
         let cell = fe_terminal_view::cell_size(view.read(cx).style(), window);

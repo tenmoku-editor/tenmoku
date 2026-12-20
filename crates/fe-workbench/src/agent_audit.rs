@@ -497,7 +497,7 @@ struct AgentAuditCommands;
 #[allow(dead_code)]
 impl AgentAuditCommands {
     /// Show Agent Audit Log
-    #[command(id = "agent.show_audit_log")]
+    #[command(id = "agent.show_audit_log", context = "workbench && ai")]
     fn show_audit_log(&mut self, _: &mut Cx<Self>) {}
 }
 

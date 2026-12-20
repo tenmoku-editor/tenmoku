@@ -124,6 +124,7 @@ mod after_frame;
 mod agent_command_env;
 mod agent_command_tree;
 mod ai_off_background;
+mod ai_off_surfaces;
 mod ai_off_window;
 mod ai_restart_notice;
 mod ask_picker;
@@ -671,6 +672,37 @@ pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "git {args:?} failed: {stderr}");
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Opens a terminal session writing `bytes`, whose last text is `ready`
+/// ([`crate::TerminalPanel::open_with_session`]), shows the terminal and
+/// waits, five seconds at most, for `ready` to show: the session's view.
+/// The test needs `allow_parking`. The session is a /bin/sh script.
+pub(crate) fn terminal_session(
+    workbench: &Entity<Workbench>,
+    bytes: &str,
+    ready: &str,
+    cx: &mut VisualTestContext,
+) -> Entity<fe_terminal_view::TerminalView> {
+    let panel = workbench.read_with(cx, |workbench, _| workbench.terminal().clone());
+    cx.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.open_with_session(bytes, window, cx))
+    });
+    run_command("terminal.toggle", cx);
+    let view = panel.read_with(cx, |panel, _| panel.view().unwrap().clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !view.read_with(cx, |view, _| {
+        (view.terminal()).is_some_and(|terminal| terminal.snapshot().text().contains(ready))
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for the session"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        draw(cx);
+    }
+    draw(cx);
+    view
 }
 
 /// A port nothing listens on, as far as can be known.

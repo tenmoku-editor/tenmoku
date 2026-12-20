@@ -569,7 +569,7 @@ impl Workbench {
     }
 
     /// Git: Draft Commit Message from Diff
-    #[command(id = "git.draft_commit_message")]
+    #[command(id = "git.draft_commit_message", context = "workbench && ai")]
     fn git_draft_commit_message(&mut self, cx: &mut Cx<Self>) {
         self.ran(cx);
         self.draft_commit_message(cx.window, cx.cx);
@@ -1155,7 +1155,7 @@ impl Workbench {
     }
 
     /// Show AI Changes
-    #[command(id = "ai.show_changes")]
+    #[command(id = "ai.show_changes", context = "workbench && ai")]
     fn show_ai_changes(&mut self, cx: &mut Cx<Self>) {
         self.in_context(crate::KEY_CONTEXT, cx, |this, window, cx| {
             this.ai_changes_panel(cx);
@@ -1167,7 +1167,7 @@ impl Workbench {
     ///
     /// Loads every file edit the open chat's latest reply proposes into the
     /// AI Changes panel, as the reply's Review Changes button does.
-    #[command(id = "chat.review_latest_changes")]
+    #[command(id = "chat.review_latest_changes", context = "workbench && ai")]
     fn review_latest_chat_changes(&mut self, cx: &mut Cx<Self>) {
         self.in_context(crate::KEY_CONTEXT, cx, |this, window, cx| {
             if let Some(chat) = this.dock().read(cx).chat().cloned() {
@@ -1192,7 +1192,7 @@ impl Workbench {
     }
 
     /// Revert AI Turn
-    #[command(id = "ai.changes_revert")]
+    #[command(id = "ai.changes_revert", context = "workbench && ai")]
     fn ai_changes_revert(&mut self, cx: &mut Cx<Self>) {
         self.ai_changes_command(AiChangesOp::Revert, crate::KEY_CONTEXT, cx);
     }
@@ -2452,7 +2452,7 @@ impl Workbench {
     }
 
     /// Inline Edit with AI
-    #[command(id = "ai.inline_edit", context = "editor")]
+    #[command(id = "ai.inline_edit", context = "editor && ai")]
     fn inline_edit_command(&mut self, cx: &mut Cx<Self>) {
         self.in_editor(cx, |this, window, cx| this.inline_edit(window, cx));
     }
@@ -2819,7 +2819,7 @@ impl Workbench {
     }
 
     /// New Agent Terminal
-    #[command(id = "agent.new_terminal")]
+    #[command(id = "agent.new_terminal", context = "workbench && ai")]
     fn new_agent_terminal_command(&mut self, cx: &mut Cx<Self>) {
         self.ran(cx);
         self.new_agent_terminal(cx.window, cx.cx);
@@ -2829,7 +2829,7 @@ impl Workbench {
     ///
     /// Of the lane its `lane` argument numbers, else the active terminal's,
     /// else the first worktree lane waiting for review, else working.
-    #[command(id = "agent.review_lane")]
+    #[command(id = "agent.review_lane", context = "workbench && ai")]
     fn review_agent_lane_command(&mut self, cx: &mut Cx<Self>) {
         self.ran(cx);
         self.review_lane_command(cx.window, cx.cx);
@@ -2839,7 +2839,7 @@ impl Workbench {
     ///
     /// Brings your saved files into the lane's worktree; the lane is chosen
     /// as Review Lane chooses it.
-    #[command(id = "agent.update_lane")]
+    #[command(id = "agent.update_lane", context = "workbench && ai")]
     fn update_agent_lane_command(&mut self, cx: &mut Cx<Self>) {
         self.ran(cx);
         self.update_lane_command(cx.cx);

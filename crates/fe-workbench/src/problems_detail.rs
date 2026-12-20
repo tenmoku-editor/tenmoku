@@ -167,7 +167,7 @@ impl ProblemsPanel {
     /// Opens the chat with the selected problem and its surrounding rows
     /// attached and a prompt asking how to fix it, for the user to add to
     /// and send.
-    #[command(id = "problems.ask_agent")]
+    #[command(id = "problems.ask_agent", context = "problems_panel && ai")]
     fn ask_agent_command(&mut self, cx: &mut Cx<Self>) {
         self.ask_agent(false, cx.window, cx.cx);
     }
@@ -176,7 +176,7 @@ impl ProblemsPanel {
     ///
     /// Asks the chat agent what the selected problem means and why it
     /// happens, with the problem and its surrounding rows attached.
-    #[command(id = "problems.explain")]
+    #[command(id = "problems.explain", context = "problems_panel && ai")]
     fn explain_command(&mut self, cx: &mut Cx<Self>) {
         self.ask_agent(true, cx.window, cx.cx);
     }
@@ -684,8 +684,8 @@ impl ProblemsPanel {
                 )
         });
 
-        // Ask an agent and Explain: always, disabled with the reason as
-        // their tooltip when the agent can't be asked.
+        // Ask an agent and Explain: with the AI features on, disabled with
+        // the reason as their tooltip when the agent can't be asked.
         let blocked = self.agent_blocked(cx);
         let agent_button = |id: &'static str, tip: &'static str, label, send: bool| {
             let button = Button::new(id, label)
@@ -706,24 +706,26 @@ impl ProblemsPanel {
                 None => wrapper.into_any_element(),
             }
         };
-        let agent_row = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_2()
-            .whitespace_nowrap()
-            .child(agent_button(
-                ASK_SELECTOR,
-                "problems-detail-ask-tip",
-                text!("workbench-problems-detail-ask-agent"),
-                false,
-            ))
-            .child(agent_button(
-                EXPLAIN_SELECTOR,
-                "problems-detail-explain-tip",
-                text!("workbench-problems-detail-explain"),
-                true,
-            ));
+        let agent_row = crate::ai_features::enabled(cx).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .whitespace_nowrap()
+                .child(agent_button(
+                    ASK_SELECTOR,
+                    "problems-detail-ask-tip",
+                    text!("workbench-problems-detail-ask-agent"),
+                    false,
+                ))
+                .child(agent_button(
+                    EXPLAIN_SELECTOR,
+                    "problems-detail-explain-tip",
+                    text!("workbench-problems-detail-explain"),
+                    true,
+                ))
+        });
 
         #[cfg(test)]
         {
@@ -775,7 +777,7 @@ impl ProblemsPanel {
             .children(snippet)
             .children(fix)
             .children(actions)
-            .child(agent_row);
+            .children(agent_row);
         Some(pane.into_any_element())
     }
 }

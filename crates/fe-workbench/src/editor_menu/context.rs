@@ -14,8 +14,8 @@
 //!   window's git repository, as its last status read found it.
 //! - **Ask Agent About Selection** (`chat.ask_about_selection`), or
 //!   **Ask Agent About This Line** with an empty selection, as the command
-//!   attaches the caret's row then. Always: it works in an untrusted folder
-//!   too.
+//!   attaches the caret's row then. With the AI features on: it works in
+//!   an untrusted folder too.
 
 use fe_command::ContextStack;
 use fe_gpui::{EditorMenuItem, EditorView};
@@ -58,10 +58,13 @@ impl Workbench {
                 false => Item::AnnotateBlame,
             });
         }
-        items.push(match view.model().primary_selection().range.is_empty() {
-            true => Item::AskAboutLine,
-            false => Item::AskAboutSelection,
-        });
+        // Ask an agent only with the AI features on.
+        if crate::ai_features::enabled(cx) {
+            items.push(match view.model().primary_selection().range.is_empty() {
+                true => Item::AskAboutLine,
+                false => Item::AskAboutSelection,
+            });
+        }
         (items.into_iter())
             .map(|item| item.entry(true, contexts, cx))
             .collect()

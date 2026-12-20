@@ -472,6 +472,10 @@ impl Workbench {
     /// why not, which a toast says. Untrusting the folder or changing the
     /// root drops the draft.
     pub(crate) fn draft_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // No AI, no draft: the button isn't drawn, a key says why.
+        if !crate::ai_features::enabled(cx) {
+            return toast::show(cx, Toast::info(tr!("workbench-dock-ai-off").to_string()));
+        }
         // A git command, answered as the others are in an untrusted root.
         if !self.root_trusted() {
             return toast::show(cx, Toast::info(git_untrusted()));

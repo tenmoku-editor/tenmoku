@@ -102,7 +102,7 @@ impl TestRunViewCommands {
     fn runs_rerun_failed(&mut self, _: &mut Cx<Self>) {}
 
     /// Runs: Ask an Agent About This Failure
-    #[command(id = "runs.ask_agent_about_failure")]
+    #[command(id = "runs.ask_agent_about_failure", context = "workbench && ai")]
     fn runs_ask_agent_about_failure(&mut self, _: &mut Cx<Self>) {}
 }
 
@@ -1290,7 +1290,8 @@ impl TestRunView {
                     .flex_none()
                     .flex()
                     .gap_2()
-                    .child(
+                    // Ask an agent only with the AI features on.
+                    .children(crate::ai_features::enabled(cx).then(|| {
                         div()
                             .flex_none()
                             .debug_selector(|| ASK_AGENT_SELECTOR.into())
@@ -1304,8 +1305,8 @@ impl TestRunView {
                                 .on_click(
                                     cx.listener(|view, _, window, cx| view.ask_agent(window, cx)),
                                 ),
-                            ),
-                    )
+                            )
+                    }))
                     .child(
                         div()
                             .flex_none()

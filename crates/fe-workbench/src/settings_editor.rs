@@ -157,6 +157,10 @@ pub(crate) const COMMON: [&str; 5] = [
     "vim.enabled",
 ];
 
+/// The top-level tables of the AI features' settings, which the page
+/// leaves out with the AI features off ([`crate::ai_features`]).
+const AI_SECTIONS: [&str; 2] = ["chat", "agents"];
+
 /// The top-level tables in the order the page lists them after the Common
 /// section, the most often changed first (the UI audit's SE1); any other
 /// after them, in the schema's order.
@@ -597,7 +601,11 @@ impl SettingsEditor {
         let selected = self.selected_setting();
         let cards = self.cards_selected();
         let (rows, common) = match &self.model {
-            Some(model) => rows(model, self.search.read(cx).text()),
+            Some(model) => rows(
+                model,
+                self.search.read(cx).text(),
+                crate::ai_features::enabled(cx),
+            ),
             None => (Vec::new(), 0),
         };
         if rows == self.rows {
@@ -1061,9 +1069,10 @@ fn read_settings(path: &Path) -> Option<String> {
 /// the top level's settings, then each group's under its heading, the
 /// top-level tables in [`SECTION_ORDER`], each with its nested groups in
 /// the schema's order, leaving out the groups it finds nothing in and the
-/// settings the Common section shows. With them, how many rows are the
-/// Common section's.
-pub(crate) fn rows(model: &SettingsModel, query: &str) -> (Vec<Row>, usize) {
+/// settings the Common section shows, and, without `ai` (the AI features
+/// off), the settings and groups under [`AI_SECTIONS`]. With them, how
+/// many rows are the Common section's.
+pub(crate) fn rows(model: &SettingsModel, query: &str, ai: bool) -> (Vec<Row>, usize) {
     let entries = model.entries();
     let common: Vec<usize> = match query.trim().is_empty() {
         true => (COMMON.iter())
@@ -1079,7 +1088,8 @@ pub(crate) fn rows(model: &SettingsModel, query: &str) -> (Vec<Row>, usize) {
             if hit {
                 found.next();
             }
-            hit
+            let top = entry.key.first().map(String::as_str);
+            hit && (ai || !top.is_some_and(|top| AI_SECTIONS.contains(&top)))
         })
         .collect();
     let in_group = |key: &[String]| -> Vec<Row> {
