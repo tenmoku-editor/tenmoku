@@ -693,10 +693,14 @@ fn a_call_is_checked_again_on_the_plugins_thread(cx: &mut TestAppContext) {
     assert!(checked_there.load(Ordering::SeqCst));
 }
 
+fn guest_path(path: &Path) -> String {
+    kiln_plugin::paths::to_guest(path.to_str().unwrap(), kiln_plugin::paths::Rules::HOST).unwrap()
+}
+
 /// A location in [`FILE`] under `root`, on row 0 from byte `start` to `end`.
 fn in_file(root: &Path, start: u32, end: u32) -> Location {
     Location {
-        path: root.join(FILE).to_str().expect("a UTF-8 path").into(),
+        path: guest_path(&root.join(FILE)),
         start: Position {
             line: 0,
             byte: start,
@@ -710,14 +714,7 @@ fn plugin_definitions_inside_the_open_root(cx: &mut TestAppContext) {
     use fe_nav::NavigationProvider as _;
     let f = setup(cx, true);
     let outside = Location {
-        path: f
-            .root
-            .parent()
-            .unwrap()
-            .join("other.rs")
-            .to_str()
-            .unwrap()
-            .into(),
+        path: guest_path(&f.root.parent().unwrap().join("other.rs")),
         ..in_file(&f.root, 0, 2)
     };
     // `main`, and a place outside the one root open, which is dropped.
@@ -848,7 +845,7 @@ fn plugin_locations_through_links_out_of_the_root_are_dropped(cx: &mut TestAppCo
     symlink(&outside.path().join("secret.rs"), &f.root.join("secret.rs"));
     symlink(outside.path(), &f.root.join("away"));
     let linked = |rel: &str| Location {
-        path: f.root.join(rel).to_str().expect("a UTF-8 path").into(),
+        path: guest_path(&f.root.join(rel)),
         ..in_file(&f.root, 3, 7)
     };
     lock(&f.plugin).locations = vec![
@@ -882,7 +879,7 @@ fn plugin_locations_read_in_open_buffers(cx: &mut TestAppContext) {
     };
     lock(&f.buffers.files).push((unsaved.clone(), open));
     lock(&f.plugin).locations = vec![Location {
-        path: unsaved.to_str().unwrap().into(),
+        path: guest_path(&unsaved),
         ..in_file(&f.root, 3, 5)
     }];
     assert_eq!(
@@ -1224,7 +1221,7 @@ fn plugin_locations_by_an_alias_are_read_in_open_buffers(cx: &mut TestAppContext
     };
     lock(&f.buffers.files).extend([(saved, open.clone()), (unsaved, open)]);
     let at = |rel: &str| Location {
-        path: f.root.join(rel).to_str().unwrap().into(),
+        path: guest_path(&f.root.join(rel)),
         ..in_file(&f.root, 3, 9)
     };
     lock(&f.plugin).locations = vec![at("alias.rs"), at("linked/new.rs")];
