@@ -200,7 +200,7 @@ jobs:
           tool: nextest
       # Formatting and the platform-independent scripts run on macOS only.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
       # Without the examples, which have no tests: four crates' `screenshots`
       # examples link to the same target/debug/examples/screenshots.exe, and
       # Windows' file locking turns that collision into a racy link failure.
