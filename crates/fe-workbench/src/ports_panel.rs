@@ -534,19 +534,19 @@ impl PortsPanel {
     }
 
     /// The field, while it's open.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn field(&self) -> Option<&Entity<TextField>> {
         self.field.as_ref().map(|(field, _)| field)
     }
 
     /// Why the field's text wasn't forwarded.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn error(&self) -> Option<&SharedString> {
         self.error.as_ref()
     }
 
     /// Whether row `ix` was last drawn dimmed.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn drawn_dim(&self, ix: usize, cx: &App) -> Option<bool> {
         self.list.read(cx).delegate().drawn_dim.get(&ix).copied()
     }
@@ -730,7 +730,7 @@ impl Workbench {
     }
 
     /// The Ports tab, in a remote window.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn ports_panel(&self) -> Option<&Entity<PortsPanel>> {
         self.ports_panel.as_ref().map(|(panel, _)| panel)
     }

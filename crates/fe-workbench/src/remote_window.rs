@@ -194,7 +194,7 @@ impl Global for DialOnAThread {}
 /// Has each connect's dialer run on a thread of its own, as a test's that
 /// holds at each step must: a test's background work runs on the test's
 /// thread, which a dialer waiting there would stall.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn dial_on_threads(cx: &mut App) {
     cx.set_global(DialOnThreads);
 }
@@ -230,7 +230,7 @@ fn dial_on_a_thread_set(_: &App) -> bool {
 
 /// The dialer remote windows connect through, for a test's dialer to
 /// wrap.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn current_dialer(cx: &App) -> Dialer {
     dialer(cx)
 }

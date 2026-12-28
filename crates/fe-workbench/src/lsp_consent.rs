@@ -1408,7 +1408,7 @@ impl ConsentGate {
     }
 
     /// Whether it gates launches on another host ([`ConsentGate::on_host`]).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn is_on_host(&self) -> bool {
         self.on_host
     }
