@@ -652,9 +652,8 @@ fn an_older_builds_crate_row_lists_its_problems(cx: &mut TestAppContext) {
 const WARNS: &str = r#"#!/bin/sh
 bin=$(dirname "$0")
 here=${FAKE_CARGO_PWD:-$(pwd)}
-echo "   Compiling app v0.1.0 ($here)" >&2
-echo "warning: early" >&2
-echo "  --> src/main.rs:2:9" >&2
+# Write the diagnostic in one batch, including its full host path.
+printf '   Compiling app v0.1.0 (%s)\nwarning: early\n  --> %s/src/main.rs:2:9\n' "$here" "$here" >&2
 while [ ! -e "$bin/go" ]; do sleep 0.01; done
 printf '%s\n' '{"reason":"compiler-artifact","package_id":"path+file://'"$here"'#app@0.1.0","fresh":false}'
 printf '%s\n' '{"reason":"build-finished","success":true}'
