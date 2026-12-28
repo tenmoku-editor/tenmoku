@@ -439,14 +439,17 @@ pub(crate) fn ssh(root: &Path) -> ProjectLocation {
 
 /// `root` on the ssh host `host`.
 pub(crate) fn ssh_on(host: &str, root: &Path) -> ProjectLocation {
+    ProjectLocation::parse(&format!("ssh://{host}{}", ssh_path(root))).unwrap()
+}
+
+pub(crate) fn ssh_path(root: &Path) -> String {
     // The path part is POSIX: on Windows `/C:/Users/...`, not `C:\Users\...`.
     let root = root.to_string_lossy().replace('\\', "/");
-    let root = if root.starts_with('/') {
+    if root.starts_with('/') {
         root
     } else {
         format!("/{root}")
-    };
-    ProjectLocation::parse(&format!("ssh://{host}{root}")).unwrap()
+    }
 }
 
 /// A workbench for `launch` in a headless window, run until parked, and how

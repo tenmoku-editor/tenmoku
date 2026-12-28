@@ -19,9 +19,7 @@ use std::{
 
 use fe_command::{ContextFrame, ContextStack, Invocation};
 use fe_gpui::{EditorSettings, EditorTheme, commands::RunCommand};
-use fe_host::{
-    DirEntry, DiskStamp, FsHost, HostSet, ProjectLocation, Stat, WriteError, WriteExpect,
-};
+use fe_host::{DirEntry, DiskStamp, FsHost, HostSet, Stat, WriteError, WriteExpect};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 use kiln::core::{
     layout::LocationKey,
@@ -31,8 +29,7 @@ use kiln::core::{
 use crate::{
     Launch, Workbench,
     notebook::NotebookOp,
-    tests::until,
-    tests::{draw, toasts},
+    tests::{draw, ssh_on, ssh_path, toasts, until},
     trust::{retry_delay, set_trust_file},
 };
 
@@ -82,7 +79,7 @@ impl Fixture {
 
     /// `ssh://<host><path>`.
     fn on(host: &str, path: &Path) -> LocationKey {
-        LocationKey::Remote(format!("ssh://{host}{}", path.display()))
+        LocationKey::Remote(ssh_on(host, path).to_string())
     }
 
     fn neon_app(&self) -> LocationKey {
@@ -106,7 +103,7 @@ fn remote_window_over(
     hosts: HostSet,
     cx: &mut TestAppContext,
 ) -> (Entity<Workbench>, VisualTestContext) {
-    let location = ProjectLocation::parse(&format!("ssh://{host}{}", root.display())).unwrap();
+    let location = ssh_on(host, root);
     let launch = Launch {
         root: Some(root.to_owned()),
         file: None,
@@ -148,10 +145,7 @@ fn a_remote_folders_first_open_asks_with_its_host_in_the_question(cx: &mut TestA
     let (question, detail) = cx.pending_prompt().expect("a prompt");
     assert_eq!(question, QUESTION);
     assert!(detail.contains("neon"), "{detail}");
-    assert!(
-        detail.contains(&fixture.app.display().to_string()),
-        "{detail}"
-    );
+    assert!(detail.contains(&ssh_path(&fixture.app)), "{detail}");
 }
 
 #[gpui::test]
@@ -517,10 +511,7 @@ fn a_retried_resolution_finds_a_links_target_outside_the_trusted_ancestor(cx: &m
     // Asked about as the folder it is, which no decision covers.
     let (question, detail) = cx.pending_prompt().expect("a prompt");
     assert_eq!(question, QUESTION);
-    assert!(
-        detail.contains(&fixture.app.display().to_string()),
-        "{detail}"
-    );
+    assert!(detail.contains(&ssh_path(&fixture.app)), "{detail}");
     assert!(!trusted(&workbench, &window));
 }
 
