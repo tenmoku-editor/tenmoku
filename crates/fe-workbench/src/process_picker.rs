@@ -234,14 +234,14 @@ impl ProcessPicker {
 
 /// A row as the tests read it: a process's id, name and command line, or
 /// the text of a row with none.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ShownProcess {
     Process(Process),
     Empty(String),
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl ProcessPicker {
     /// The rows matching the query.
     pub(crate) fn shown(&self) -> Vec<ShownProcess> {
@@ -403,7 +403,7 @@ impl Workbench {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Workbench {
     /// The process picker in the modal layer, if it's the modal showing.
     pub(crate) fn process_picker(&self, cx: &App) -> Option<Entity<Picker<ProcessPicker>>> {

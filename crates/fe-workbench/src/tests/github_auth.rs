@@ -3,25 +3,31 @@
 //! own; the window's cached token; and `github.set_token` and
 //! `github.clear_token` in a headless window.
 
+use std::sync::Arc;
+#[cfg(unix)]
 use std::{
     ffi::OsString,
     path::Path,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 use futures::FutureExt as _;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
-use kiln::core::secrets::{MemoryStore, Secret, SecretStore};
+#[cfg(unix)]
+use kiln::core::secrets::MemoryStore;
+use kiln::core::secrets::{Secret, SecretStore};
 
-use super::{CountingStore, draw, executable, run_command, toasts};
+use super::{CountingStore, draw, run_command, toasts};
 use crate::{
     Launch, Workbench,
     github_auth::{
-        GH_DEADLINE, GhCli, SET_TOKEN, TOKEN_ACCOUNT, Token, TokenOrigin, TokenPrompt, TokenSource,
-        WindowToken, forget_all, invalidate, resolve, token,
+        GhCli, SET_TOKEN, TOKEN_ACCOUNT, TokenOrigin, TokenPrompt, TokenSource, WindowToken,
+        invalidate, token,
     },
 };
+
+#[cfg(unix)]
+use crate::github_auth::{GH_DEADLINE, Token, forget_all, resolve};
 
 /// The keychain service, the app id, as the spec names it.
 fn service() -> String {
@@ -40,18 +46,20 @@ fn keep(store: &CountingStore, token: &str) {
 
 /// A `PATH` holding a fake `gh` that runs `script` (a `sh` script), unless
 /// it's `None`: then an empty one, with no `gh`.
+#[cfg(unix)]
 fn gh_on_path(dir: &Path, script: Option<&str>) -> OsString {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     if let Some(script) = script {
         let shell = super::posix_sh();
         let shell = shell.display();
-        executable(&bin.join("gh"), &format!("#!{shell}\n{script}\n"));
+        super::executable(&bin.join("gh"), &format!("#!{shell}\n{script}\n"));
     }
     bin.into_os_string()
 }
 
 /// A fake `gh` that prints `token`, padded, when asked as Tenmoku asks.
+#[cfg(unix)]
 fn printing(token: &str) -> String {
     format!(
         "[ \"$*\" = 'auth token --hostname github.com' ] || exit 2\n\
@@ -60,6 +68,7 @@ fn printing(token: &str) -> String {
 }
 
 /// gh on `path`, on this machine, within `deadline`.
+#[cfg(unix)]
 fn gh(path: OsString, deadline: Duration) -> GhCli {
     GhCli {
         host: crate::local_hosts().process,
@@ -78,6 +87,7 @@ fn source(env: &[(&str, &str)], store: Arc<dyn SecretStore>, gh: Option<GhCli>) 
     }
 }
 
+#[cfg(unix)]
 fn shown(token: Option<Token>) -> Option<(TokenOrigin, String)> {
     token.map(|(origin, secret)| (origin, secret.into_string()))
 }

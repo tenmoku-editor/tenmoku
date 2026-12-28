@@ -35,6 +35,7 @@ use gpui::{App, AppContext as _, Context, Subscription, Task, WeakEntity};
 use kiln_l10n::{tr, verbatim};
 
 use crate::Workbench;
+#[cfg(unix)]
 use crate::ports_panel::{PortRow, PortSource};
 use crate::workbench::toast::Toast;
 
@@ -127,6 +128,7 @@ impl Ledger {
     }
 
     /// `port` is forwarded already, and stays.
+    #[cfg(unix)]
     pub(crate) fn forwarded(&mut self, port: u16) {
         self.next += 1;
         self.wanted.insert(
@@ -149,6 +151,7 @@ impl Ledger {
 
     /// `port` is no longer wanted, whoever asked (Stop Forwarding). Whether
     /// a forward of it is in flight: that one is stopped as it lands.
+    #[cfg(unix)]
     pub(crate) fn unwant(&mut self, port: u16) -> bool {
         self.wanted.remove(&port);
         self.busy.contains(&port)
@@ -327,6 +330,7 @@ impl RemotePorts {
     }
 
     /// The name of the latest run under way that declares `port`.
+    #[cfg(unix)]
     fn declarer(&self, port: u16) -> Option<String> {
         let &(run, _) = self.declared.get(&port)?.last()?;
         self.runs.get(&run).cloned()
@@ -366,6 +370,7 @@ impl RemotePorts {
     /// Forwards host `port` at `local`, as the user asked (Forward a Port…,
     /// a row's Forward), then opens it in the browser if `open`. It outlasts
     /// any run that declares it.
+    #[cfg(unix)]
     pub(crate) fn add(&mut self, port: u16, local: u16, open: bool, cx: &mut Context<Self>) {
         self.added.insert(port);
         self.offered.insert(port);
@@ -376,6 +381,7 @@ impl RemotePorts {
 
     /// Stops forwarding host `port` (a row's Stop Forwarding), whoever
     /// forwarded it. It isn't offered again while it listens.
+    #[cfg(unix)]
     pub(crate) fn stop_forwarding(&mut self, port: u16, cx: &mut Context<Self>) {
         self.added.remove(&port);
         self.offered.insert(port);
@@ -389,6 +395,7 @@ impl RemotePorts {
     /// listen (each its source Settings or Added), each with the process
     /// the host heard on its port and where it came from, then the ports
     /// heard of that aren't forwarded, dimmed; by port.
+    #[cfg(unix)]
     pub(crate) fn rows(&self, forwarded: Vec<PortRow>) -> Vec<PortRow> {
         let process = |port: u16| {
             let heard = self.heard.iter().find(|heard| heard.port == port);

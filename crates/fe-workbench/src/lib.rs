@@ -175,6 +175,7 @@ mod remote_connect;
 #[cfg(any(unix, test))]
 mod remote_connect_hosts;
 mod remote_pill;
+#[cfg(any(unix, test))]
 mod remote_ports;
 mod remote_window;
 mod run_consent;

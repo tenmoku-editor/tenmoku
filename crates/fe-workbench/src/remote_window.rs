@@ -460,6 +460,7 @@ impl RemoteLink {
     }
 
     /// The host it's the connection to.
+    #[cfg(any(unix, test))]
     pub(crate) fn host(&self) -> &HostId {
         &self.host
     }
@@ -534,28 +535,33 @@ impl RemoteLink {
 
     /// The connect's latest finer step ([`ConnectStep`]), if it has told
     /// one.
+    #[cfg(any(unix, test))]
     pub(crate) fn connect_step(&self) -> Option<&ConnectStep> {
         self.connect_step.as_ref()
     }
 
     /// Whether the connect, or the last, installs the server: a first
     /// connect to the host for this version.
+    #[cfg(any(unix, test))]
     pub(crate) fn installs(&self) -> bool {
         self.installs
     }
 
     /// Whether a connect is under way.
+    #[cfg(any(unix, test))]
     pub(crate) fn is_dialing(&self) -> bool {
         self.dialing
     }
 
     /// Why the last connect failed, until the next starts.
+    #[cfg(any(unix, test))]
     pub(crate) fn failure(&self) -> Option<&fe_remote_client::ConnectError> {
         self.failure.as_ref()
     }
 
     /// Whether the user cancelled a sign-in prompt of the connect in
     /// progress, or the last.
+    #[cfg(any(unix, test))]
     pub(crate) fn sign_in_cancelled(&self) -> bool {
         self.sign_in_cancelled
     }
@@ -1108,6 +1114,7 @@ impl RemoteLink {
     /// its open files against the host, as on focus (D § 7, "On resume"),
     /// and, on a fresh session, whose watches the old one's were, lists
     /// its tree again.
+    #[cfg(unix)]
     fn back(&self, fresh: bool, cx: &mut Context<Self>) {
         for (window, workbench) in self.windows.clone() {
             cx.defer(move |cx| {
@@ -1132,6 +1139,7 @@ impl RemoteLink {
     /// on the backoff's schedule, resuming the session, until its grace
     /// ends (D § 7). Calls wait for the next connection meanwhile, and
     /// typing never does.
+    #[cfg(unix)]
     fn lost(&mut self, cx: &mut Context<Self>) {
         self._lost = None;
         self._opens = None;
@@ -1241,6 +1249,7 @@ impl RemoteLink {
 
     /// The grace ended, or the daemon had no such session: Disconnected,
     /// with Reconnect to start a fresh session.
+    #[cfg(unix)]
     fn gave_up(&mut self, cx: &mut Context<Self>) {
         self.attempt += 1;
         if let Some(cancel) = self.cancel.take() {
@@ -1254,6 +1263,7 @@ impl RemoteLink {
     /// Shows that the link was lost, in the active window if it's one on
     /// the host, else in the host's first: one toast for every window,
     /// kept in the inbox until the link is back or given up.
+    #[cfg(unix)]
     fn show_lost_toast(&mut self, cx: &mut Context<Self>) {
         self.resolve_lost_toast(cx);
         let active = cx.active_window();
@@ -1390,6 +1400,7 @@ pub(crate) fn link_of(host: &HostId, cx: &App) -> Option<Entity<RemoteLink>> {
 /// the link is made, naming `path` in the handshake, if no window is on
 /// the host. A link connected or connecting already goes on as it is; one
 /// waiting to reconnect tries now, resuming its session (D § 7).
+#[cfg(any(unix, test))]
 pub(crate) fn connect_for_sheet(
     host: &HostId,
     path: &RemotePath,
@@ -1415,6 +1426,7 @@ pub(crate) fn connect_for_sheet(
 /// else uses the link, which stays for them. With no window on the host
 /// and no other sheet using it, the connection is closed and the link
 /// goes.
+#[cfg(any(unix, test))]
 pub(crate) fn leave_from_sheet(
     link: &Entity<RemoteLink>,
     window: AnyWindowHandle,
@@ -1447,6 +1459,7 @@ pub(crate) fn leave_from_sheet(
 /// up, which takes its place: a window's hosts are fixed when it opens
 /// ([`Workbench::is_remote`]), so an empty local window can't become the
 /// remote one itself.
+#[cfg(any(unix, test))]
 pub(crate) fn open_from_sheet(
     location: ProjectLocation,
     link: &Entity<RemoteLink>,

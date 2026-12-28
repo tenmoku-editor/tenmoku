@@ -31,7 +31,7 @@ use kiln::core::{
 use crate::{
     Launch, Workbench,
     notebook::NotebookOp,
-    notebook_tests::until,
+    tests::until,
     tests::{draw, toasts},
     trust::{retry_delay, set_trust_file},
 };

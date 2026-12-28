@@ -1817,12 +1817,12 @@ impl Workbench {
         &self,
         host: &DebugHost,
         settings: &DebugSettings,
-        cx: &App,
+        _cx: &App,
     ) -> Arc<dyn AdapterLauncher> {
         #[cfg(unix)]
         if let Some(launcher) = (self.location.as_ref()).and_then(|location| {
             let connect = Duration::from_millis(settings.timeouts.connect.max(1));
-            crate::remote_window::adapter_launcher(location, connect, cx)
+            crate::remote_window::adapter_launcher(location, connect, _cx)
         }) {
             return launcher;
         }

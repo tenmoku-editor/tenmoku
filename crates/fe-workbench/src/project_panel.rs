@@ -655,6 +655,7 @@ impl ProjectPanel {
     /// and what changed meanwhile isn't known. Watches the root again and
     /// lists the folders shown again, keeping what's expanded and
     /// selected; a tree that never opened opens again.
+    #[cfg(unix)]
     pub(crate) fn relist(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else {
             return;
