@@ -22,14 +22,10 @@ use gpui::{
 /// A rootless workbench in an active window, motion on, and Reduce Motion
 /// as `reduced` says.
 fn opened(reduced: bool, cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext) {
-    // See palette_ghost_text.rs: no config directory, no watcher threads.
-    for var in ["FASTEDIT_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME"] {
-        // SAFETY: no other thread is running yet to read the environment.
-        unsafe { std::env::remove_var(var) };
-    }
     cx.update(|cx| {
         fe_gpui::init(cx);
         fe_workbench::init(cx);
+        cx.set_global(fe_workbench::ConfigDirOverride(None));
         set_motion(true, cx);
         cx.set_reduce_motion(reduced);
     });
