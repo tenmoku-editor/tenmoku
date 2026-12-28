@@ -327,7 +327,7 @@ fn parse_cli(args: &[&str], cwd: &Path) -> Result<(cli::Cli, PerfOptions), CliEr
 
 #[test]
 fn perf_takes_budgets_and_json_paths() {
-    let cwd = Path::new("/work");
+    let cwd = Path::new(if cfg!(windows) { "C:/work" } else { "/work" });
     let (cli, options) = parse_cli(
         &[
             "--perf",
@@ -353,7 +353,7 @@ fn perf_takes_budgets_and_json_paths() {
 
 #[test]
 fn without_either_flag_perf_parses_as_before() {
-    let cwd = Path::new("/work");
+    let cwd = Path::new(if cfg!(windows) { "C:/work" } else { "/work" });
     let (cli, options) = parse_cli(&["--perf", "a.txt"], cwd).unwrap();
     assert!(cli.perf);
     assert_eq!(options, PerfOptions::default());
@@ -366,7 +366,7 @@ fn without_either_flag_perf_parses_as_before() {
 
 #[test]
 fn perf_options_need_perf_and_a_path() {
-    let cwd = Path::new("/work");
+    let cwd = Path::new(if cfg!(windows) { "C:/work" } else { "/work" });
     let error = parse_cli(&["a.txt", "--json", "m.json"], cwd).unwrap_err();
     assert_eq!(error, CliError::PerfOnly("--json".into()));
     assert_eq!(error.exit_code(), 2);
