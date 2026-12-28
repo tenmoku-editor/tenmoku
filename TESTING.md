@@ -75,14 +75,14 @@ without GPUI, came to 8.4 GiB). `kiln-shell` and `fe-vim` build their
 integration tests as one, `tests/it.rs`: the crate's `build.rs`
 (`kiln/scripts/it_mods.rs`) lists `tests/*.rs` into a module each, so a new
 test is a new file in `tests/`, with no list to edit, and its ID is
-`<file>::<test>` (`cargo nextest run -p kiln-shell -E 'test(=close::a_tab_closes_as_its_item_answers)'`,
+`<file>::<test>` (`cd kiln && cargo nextest run -p kiln-shell -E 'test(=close::a_tab_closes_as_its_item_answers)'`,
 or fe-vim's recorder, `cargo nextest run -p fe-vim --run-ignored only -E 'test(=oracle::record_corpus_with_neovim)'`).
 `it_lists_every_test_file` fails if the binary was built before a file was
 added. Directories such as `tests/support/` aren't listed: `tests/it.rs`
 declares `support` once and files `use crate::support;`, since GPUI
 registers an action once per binary. Adding or editing a test file reruns
 the build script, and cargo then rebuilds the crate's library too.
-Under nextest each test still runs in its own process; `cargo test -p
+Under nextest each test still runs in its own process; `cd kiln && cargo test -p
 kiln-shell --test it` runs them in one, which they also pass. fe-vim's
 `tests/alone/pattern_build_memory.rs` is a binary of its own
 (`[[test]] pattern_build_memory`): its counting `#[global_allocator]` would
@@ -99,7 +99,6 @@ scripts/soak.sh                   # 50k cases per property, release (a few minut
 scripts/check-syntax-features.sh  # fe-syntax with no languages, then each alone (CI runs it)
 scripts/lsp-real.sh               # fe-lsp against real language servers; see Real language servers
 scripts/dap-real.sh               # fe-dap against debugpy and lldb-dap; see Real debug adapters
-scripts/check-framework-standalone.sh    # kiln/ builds and tests outside this repo; see Kiln on its own
 scripts/prune-build-cache.sh --dry-run   # stale incremental dirs of this lane; see Disk
 scripts/test-prune-build-cache.sh        # fixture test for the prune script
 scripts/prune-build-dirs.sh --dry-run    # orphaned external build-dirs; scripts/test-prune-build-dirs.sh tests it
@@ -248,43 +247,14 @@ on `ubuntu-latest` and `macos-latest`.
 
 ## Kiln on its own
 
-`scripts/check-no-gpui.sh` checks that kiln/ names nothing of fastedit's. It
-can't show that kiln builds without our root `Cargo.toml`, `Cargo.lock`,
-patches and `vendor/`, which it must before it is split out
-(docs/decisions/app-framework.md, card K6.2).
-`scripts/check-framework-standalone.sh` builds it the way it will be split out:
+Kiln has its own workspace, lockfile and test configuration. Run
+`git submodule update --init` after pulling, then run Kiln commands from
+`kiln/`. Kiln runs its own tests on macOS and Linux in its repository.
 
-```zsh
-scripts/check-framework-standalone.sh            # copy, build, test, then delete the copy
-scripts/check-framework-standalone.sh --keep     # keep the scratch workspace after a pass
-scripts/check-framework-standalone.sh --dir /tmp/kiln-ws --target-dir /tmp/kiln-target
-scripts/check-framework-standalone.sh --online   # let cargo fetch what the local cache lacks
+```sh
+(cd kiln && cargo test --locked --workspace)
+(cd kiln && python3 scripts/check_kiln_boundary.py)
 ```
-
-1. It copies kiln/'s tracked and new files (not ignored ones) into a new
-   directory under `$TMPDIR`, with `rust-toolchain.toml`. The repo has no
-   `.cargo/config.toml` for it to copy.
-2. `scripts/kiln_standalone.py` writes the scratch `Cargo.toml` from ours,
-   keeping only the `[workspace.package]` keys, `[workspace.dependencies]`
-   entries, lints, `[patch.crates-io]` entries and profile overrides that the
-   kiln crates use. A patch that points into `vendor/` is copied with it and
-   listed. kiln needs none today: `tree-sitter-yaml` is the only patch, and
-   it is fastedit's.
-3. It copies our `Cargo.lock` in and lets cargo drop the packages kiln
-   doesn't use. The helper then checks that every package left is at the
-   version and source our lock pins.
-4. It runs `cargo build --locked --offline --workspace --all-targets` and
-   `cargo test --locked --offline --workspace`, using the local registry
-   cache, in a target dir of its own (`$TMPDIR/kiln-standalone-target`,
-   reused between runs; our `CARGO_TARGET_DIR` is ignored).
-5. It prints what kiln still takes from this repo: the inherited manifest
-   entries, the toolchain pin, the nextest retries, `deny.toml`, the repo
-   paths its comments cite, and its `THIRD_PARTY.md` rows and missing
-   licence files.
-
-On a failure it names the step, keeps the scratch workspace and prints the
-command to rerun there. A cold run took 71 s with `CARGO_BUILD_JOBS=4` and left
-a 2.2 GiB target dir; a warm one takes a few seconds. It isn't in CI yet.
 
 ## Disk
 
@@ -345,9 +315,9 @@ cargo run -p fe-workbench --example screenshots                  # the workbench
 UPDATE_SCREENSHOTS=1 cargo run -p fe-workbench --example screenshots
 cargo run -p fe-workbench --example screenshots -- render out.png path/to/dir [--size 1000x600]
 
-cargo run -p kiln --example gallery-screenshots                  # kiln's gallery pages
-UPDATE_SCREENSHOTS=1 cargo run -p kiln --example gallery-screenshots
-cargo run -p kiln --example gallery-screenshots -- render out.png <page> [--size 1000x640]
+cargo run --manifest-path kiln/Cargo.toml -p kiln --example gallery-screenshots                  # kiln's gallery pages
+UPDATE_SCREENSHOTS=1 cargo run --manifest-path kiln/Cargo.toml -p kiln --example gallery-screenshots
+cargo run --manifest-path kiln/Cargo.toml -p kiln --example gallery-screenshots -- render out.png <page> [--size 1000x640]
 ```
 
 Both examples use kiln's harness, `kiln_platform::screenshots` (behind

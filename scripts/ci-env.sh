@@ -30,6 +30,10 @@
 # 8G; both can be set by the caller. RUSTC_WRAPPER= (empty) turns it off.
 PATH="$HOME/.cargo/bin:$PATH"
 export PATH
+# A new lane or verification worktree starts with an empty submodule.
+if [ -f .gitmodules ] && [ ! -f kiln/Cargo.toml ]; then
+    git submodule update --init -- kiln || exit 1
+fi
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
 if [ -z "${NEXTEST_TEST_THREADS:-}" ]; then
 	cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)

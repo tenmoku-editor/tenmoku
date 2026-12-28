@@ -5816,7 +5816,6 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "inventory",
- "kiln",
  "kiln-command",
  "kiln-core",
  "kiln-l10n",
@@ -5837,14 +5836,11 @@ name = "kiln-command"
 version = "0.4.0"
 dependencies = [
  "fluent-syntax",
- "kiln-command",
  "kiln-l10n",
- "log",
  "schemars 1.2.2",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "toml 1.1.6+spec-1.1.0",
 ]
 
 [[package]]
@@ -5858,13 +5854,10 @@ dependencies = [
  "libc",
  "log",
  "notify",
- "proptest",
- "schemars 1.2.2",
  "secret-service",
  "security-framework",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.21",
  "toml 1.1.6+spec-1.1.0",
  "toml_edit 0.25.15+spec-1.1.0",
@@ -5883,7 +5876,6 @@ dependencies = [
  "fluent-syntax",
  "gpui-pre-shared-string",
  "inventory",
- "kiln-l10n",
  "log",
  "proc-macro2",
  "quote",
@@ -5918,8 +5910,6 @@ dependencies = [
  "log",
  "objc2 0.6.4",
  "raw-window-handle",
- "schemars 1.2.2",
- "serde",
  "serde_json",
  "sys-locale",
 ]
@@ -5941,7 +5931,6 @@ dependencies = [
  "wasmparser 0.254.2",
  "wasmtime",
  "wasmtime-wasi",
- "wat",
 ]
 
 [[package]]
@@ -5949,8 +5938,6 @@ name = "kiln-shell"
 version = "0.4.0"
 dependencies = [
  "gpui-pre",
- "gpui-pre-platform",
- "inventory",
  "kiln-command",
  "kiln-core",
  "kiln-l10n",
@@ -5964,10 +5951,7 @@ dependencies = [
 name = "kiln-ui"
 version = "0.4.0"
 dependencies = [
- "accesskit_consumer",
  "gpui-pre",
- "image",
- "inventory",
  "kiln-command",
  "kiln-core",
  "kiln-l10n",

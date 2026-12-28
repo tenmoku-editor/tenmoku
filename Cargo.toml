@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "kiln/crates/*"]
-# Vendored crates build as dependencies only (see [patch.crates-io]).
-exclude = ["vendor"]
+members = ["crates/*"]
+# Kiln is a separate workspace. Vendored patches build as dependencies only.
+exclude = ["vendor", "kiln"]
 default-members = ["crates/fastedit"]
 
 [workspace.package]
@@ -22,7 +22,6 @@ fe-collab = { path = "crates/fe-collab" }
 kiln = { path = "kiln/crates/kiln" }
 kiln-command = { path = "kiln/crates/kiln-command" }
 kiln-core = { path = "kiln/crates/kiln-core" }
-kiln-macros = { path = "kiln/crates/kiln-macros" }
 kiln-platform = { path = "kiln/crates/kiln-platform" }
 kiln-shell = { path = "kiln/crates/kiln-shell" }
 kiln-ui = { path = "kiln/crates/kiln-ui" }
@@ -229,43 +228,12 @@ tempfile = "3"
 # The tenmoku command line; already in the tree through resvg.
 pico-args = "0.5"
 thiserror = "2"
-# kiln-macros, the proc-macro crate, and the records it submits (all already
-# in the lock through gpui).
-heck = "0.5"
-inventory = "0.3"
-proc-macro2 = "1"
-quote = "1"
-syn = { version = "2", features = ["full"] }
 icu_collator = "2"
 icu_properties = "2"
 unicode-segmentation = "1"
 unicode-width = "0.2"
-# The UI string catalogue (kiln-l10n; docs/decisions/xte5e7hqsw-i18n-design.md
-# § 2): Mozilla Fluent, Apache-2.0 OR MIT. unic-langid without its `macros`
-# feature. fluent-syntax is fluent-bundle's parser, for the catalogue lint.
-fluent-bundle = "0.16"
-fluent-syntax = "0.12"
 fluent-langneg = "0.13"
-unic-langid = { version = "0.9", default-features = false }
-# kiln-l10n's argument isolation (already in the lock through cosmic-text and usvg).
 unicode-bidi = "0.3"
-# GPUI's SharedString without GPUI (already in the lock through gpui).
-gpui-shared-string = { package = "gpui-pre-shared-string", version = "=0.3.9" }
-
-# The platform keychain behind kiln-core's KeychainStore (src/secrets.rs):
-# keyring-core and its per-platform stores, all MIT OR Apache-2.0. On Linux
-# and the BSDs the store is zbus-secret-service-keyring-store, pure-Rust
-# D-Bus on async-io (already in the lock) with RustCrypto, never
-# dbus-secret-service-keyring-store or a `vendored` feature (libdbus is
-# AFL-2.1 OR GPL-2.0). security-framework and secret-service are named too, to
-# read the platform's error behind a keyring-core error (the versions the
-# stores use).
-keyring-core = "1"
-apple-native-keyring-store = { version = "1", features = ["keychain"] }
-windows-native-keyring-store = { version = "1", default-features = false }
-zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
-security-framework = "3.7"
-secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
 
 # Test and bench tooling.
 proptest = "1"

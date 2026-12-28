@@ -33,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          submodules: true
           fetch-depth: 0
       - name: Check out base
         env:
@@ -40,6 +41,7 @@ jobs:
         run: |
           echo "BENCH=$RUNNER_TEMP/bench" >>"$GITHUB_ENV"
           git worktree add --detach "$RUNNER_TEMP/bench/base-src" "$BASE"
+          git -C "$RUNNER_TEMP/bench/base-src" submodule update --init
       - name: Install toolchains from rust-toolchain.toml
         run: |
           rustup toolchain install

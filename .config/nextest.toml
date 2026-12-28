@@ -87,10 +87,7 @@ path = "junit.xml"
 filter = '''
 (package(fe-config) and (test(=tests::watch::hot_reload_applies_valid_and_keeps_last_good)
   or test(=tests::watch::symlink_targets_are_watched)))
-or (package(kiln-core) and (test(=tests::watch::watcher_follows_links_changed_while_registering)
-  or test(=tests::watch_late::late_user_event_does_not_hide_project_edit)))
 or (package(fe-project) and test(=tests::watcher::watcher_batches_create_rename_delete))
-or (package(kiln-platform) and test(=the_watcher_reloads_settings_saved_on_disk))
 or (package(fe-workbench)
   and test(=lane_worktree::lane_terminal_tests::a_running_terminal_lane_is_reviewed_decided_and_written_again))
 or (package(tenmoku-server) and binary(=watch_service)
@@ -116,7 +113,7 @@ retries = 2
 # row), so a test waiting on delivery can't pass, and the FSEvents tests'
 # control can't tell that loss from a watcher failure. One test at a time in
 # this group keeps every flood apart from every delivery wait in a run: the
-# real-FSEvents tests of fe-project, fe-config, kiln-core and kiln-platform,
+# real-FSEvents tests of fe-project and fe-config,
 # the hosted watch test (fe-project's watch_search_host), the remote watch
 # tests (fe-remote-client's remote_watch_search), fe-workbench's
 # a_running_terminal_lane_is_reviewed_decided_and_written_again and
@@ -140,8 +137,6 @@ or (package(fe-workbench)
 or (package(tenmoku-server) and binary(=watch_service)
   and test(=a_watch_of_this_host_reports_a_file_made_once_it_is_on))
 or (package(fe-config) and test(/^tests::watch::/))
-or (package(kiln-core) and (test(/^tests::watch::/) or test(/^tests::watch_late::/)))
-or (package(kiln-platform) and test(=the_watcher_reloads_settings_saved_on_disk))
 or (package(fe-workbench) and (test(=tests::m3_signoff::a_100k_file_project_end_to_end)
   or test(=tests::project_panel::only_visible_rows_are_built)))
 '''

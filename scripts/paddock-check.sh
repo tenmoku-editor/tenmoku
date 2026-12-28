@@ -135,7 +135,7 @@ check_commit() {
   local tmp rc=0
   tmp="$(mktemp -d)/check"
   git worktree add --quiet --detach "$tmp" "$1"
-  (cd "$tmp" && cargo build --workspace --all-targets && cargo nextest run --workspace --profile ci) || rc=$?
+  (cd "$tmp" && git submodule update --init && cargo build --workspace --all-targets && cargo nextest run --workspace --profile ci) || rc=$?
   git worktree remove --force "$tmp"
   return "$rc"
 }

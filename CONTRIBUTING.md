@@ -15,6 +15,11 @@ Thanks for helping. Please read this first.
 
 ## Setup
 
+Run `git submodule update --init` in each checkout or worktree. Tenmoku
+uses [Kiln](https://github.com/tenmoku-editor/kiln) at the commit recorded
+in `kiln/`. Land framework changes upstream first, then check out that
+commit in the submodule and stage the update with `git add kiln`.
+
 Install [rustup](https://rustup.rs/); `rust-toolchain.toml` pins the Rust version
 and rustup installs it on the first build. macOS on Apple Silicon is the primary
 platform; see the platform notes in [README.md](README.md). You also need

@@ -48,11 +48,14 @@ You need macOS on Apple Silicon, the Xcode command line tools and
 the Rust version, and rustup installs it on the first build.
 
 ```zsh
-git clone https://github.com/tenmoku-editor/tenmoku.git
+git clone --recurse-submodules https://github.com/tenmoku-editor/tenmoku.git
 cd tenmoku
 cargo build --release -p fastedit      # produces target/release/tenmoku
 scripts/bundle-macos.sh                # produces target/bundle/Tenmoku.app
 ```
+
+For an existing checkout, run `git submodule update --init` after pulling
+to get the pinned Kiln framework.
 
 The Cargo package is still named `fastedit` and the crates `fe-*`; the binary is
 `tenmoku`. `scripts/bundle-macos.sh` does not run cargo; see its `--help`. To
@@ -132,7 +135,7 @@ Settings reload when you save the file.
 - [docs/plugins/authoring.md](docs/plugins/authoring.md): writing a plugin
 - [docs/release/language-pack.md](docs/release/language-pack.md): the offline language pack
 - [docs/release/macos-signing.md](docs/release/macos-signing.md): signing and releases
-- [kiln/README.md](kiln/README.md): the app framework in this repo
+- [Kiln](https://github.com/tenmoku-editor/kiln), the app framework pinned in `kiln/`
 
 ## License
 
