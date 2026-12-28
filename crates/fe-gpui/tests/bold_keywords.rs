@@ -34,6 +34,7 @@ struct Drawn {
     spans: Vec<(std::ops::Range<usize>, SpanStyle)>,
     xs: Vec<(usize, f32)>,
     advance: f32,
+    #[cfg(target_os = "macos")]
     bold_faces: [bool; 2],
 }
 
@@ -63,6 +64,9 @@ fn drawn(cx: &mut TestAppContext, palette: &EditorPalette) -> Drawn {
             fonts,
         )
     });
+    #[cfg(not(target_os = "macos"))]
+    assert!(fonts.iter().all(Option::is_some), "both keywords are drawn");
+    #[cfg(target_os = "macos")]
     let bold_faces = cx.update(|_, cx| {
         fonts.map(|id| {
             let id = id.expect("the keyword is drawn");
@@ -74,6 +78,7 @@ fn drawn(cx: &mut TestAppContext, palette: &EditorPalette) -> Drawn {
         spans,
         xs,
         advance,
+        #[cfg(target_os = "macos")]
         bold_faces,
     }
 }
@@ -110,8 +115,6 @@ fn keywords_are_bold_in_their_colour_and_keep_the_grid() {
         );
         #[cfg(target_os = "macos")]
         assert_eq!(bold.bold_faces, [true, true], "drawn in the bold face");
-        #[cfg(not(target_os = "macos"))]
-        let _ = bold.bold_faces;
 
         // Every character, the ones after `fn` and `return` too, at its
         // column times the regular advance.
