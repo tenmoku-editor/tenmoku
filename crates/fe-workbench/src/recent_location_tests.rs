@@ -164,9 +164,7 @@ fn choosing_a_remote_folder_in_the_picker_opens_a_window_on_its_host(cx: &mut Te
     let asked = remote_opener(cx);
     open_recent(cx);
     press("enter", cx);
-    assert_eq!(root(&workbench, cx), None, "the window keeps its root");
-    assert_eq!(*asked.borrow(), [location("ssh://neon/home/me/src/app")]);
-    assert_eq!(toasts(&workbench, cx), Vec::new(), "nothing to say");
+    check_remote_open(&workbench, &asked.borrow(), cx);
 }
 
 #[test]
@@ -227,7 +225,20 @@ fn choosing_a_remote_folder_on_the_start_page_opens_a_window_on_its_host(cx: &mu
         press("down", cx);
     }
     press("enter", cx);
-    assert_eq!(root(&workbench, cx), None, "the window keeps its root");
-    assert_eq!(*asked.borrow(), [location("ssh://neon/home/me/src/app")]);
-    assert_eq!(toasts(&workbench, cx), Vec::new(), "nothing to say");
+    check_remote_open(&workbench, &asked.borrow(), cx);
+}
+
+fn check_remote_open(
+    workbench: &Entity<Workbench>,
+    asked: &[ProjectLocation],
+    cx: &mut VisualTestContext,
+) {
+    assert_eq!(root(workbench, cx), None, "the window keeps its root");
+    if cfg!(unix) {
+        assert_eq!(asked, [location("ssh://neon/home/me/src/app")]);
+        assert_eq!(toasts(workbench, cx), Vec::new(), "nothing to say");
+    } else {
+        assert!(asked.is_empty());
+        assert!(toasts(workbench, cx).iter().any(|(_, detail)| detail.as_deref() == Some("Remote folders need macOS or Linux.")));
+    }
 }
