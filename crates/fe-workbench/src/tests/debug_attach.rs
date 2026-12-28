@@ -170,7 +170,7 @@ fn an_attach_configuration_starts_against_the_fake(cx: &mut gpui::TestAppContext
     assert_eq!(arguments["pid"], 4242);
     assert_eq!(arguments["name"], "by pid");
     let program = debug.root.join("target/debug/main");
-    assert_eq!(arguments["program"], program.to_string_lossy().as_ref());
+    assert_eq!(Path::new(arguments["program"].as_str().unwrap()), program);
     for key in ["args", "env", "cwd", "stopOnEntry"] {
         assert!(arguments.get(key).is_none(), "{key} in {arguments}");
     }
