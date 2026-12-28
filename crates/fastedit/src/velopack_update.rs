@@ -306,6 +306,7 @@ pub(crate) enum Refusal {
         "{file} is not in the last verified feed (by name, SHA-256 and size), so it was not downloaded"
     )]
     NotInVerifiedFeed { file: String },
+    #[cfg(unix)]
     #[error("the packages directory {dir} is {why}, so nothing was downloaded")]
     PackagesDirNotPrivate { dir: String, why: String },
     #[error(
