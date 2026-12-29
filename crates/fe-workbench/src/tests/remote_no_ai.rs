@@ -34,6 +34,10 @@ pub(super) fn opened(
     cx: &mut TestAppContext,
     remote: bool,
 ) -> (Entity<Workbench>, &mut VisualTestContext, tempfile::TempDir) {
+    if remote {
+        // Remote LSP path resolution wakes the executor from a host thread.
+        cx.executor().allow_parking();
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(dir.path()).unwrap();
     let path = root.join("a.rs");
