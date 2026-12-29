@@ -502,7 +502,13 @@ pub(crate) fn walk(path: &Path) -> io::Result<(PathBuf, Walked)> {
                 let Some(parent) = at.parent() else {
                     return Err(error);
                 };
-                rest.push(at.file_name().unwrap_or_default().to_owned());
+                // A missing suffix containing `..` cannot be resolved by
+                // appending names. Dropping that component could turn an
+                // outside path into one beneath the worktree.
+                let Some(name) = at.file_name() else {
+                    return Err(error);
+                };
+                rest.push(name.to_owned());
                 if let Ok(folder) = open_following(parent) {
                     if !folder.metadata()?.is_dir() {
                         return Err(io::Error::new(

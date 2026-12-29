@@ -313,22 +313,28 @@ fn a_gap_nobody_watches_for_fails_the_read() {
     assert_eq!(again.kind(), io::ErrorKind::InvalidData, "{again}");
 }
 
+/// Wait for output so the server has finished opening the process channel
+/// before the test cuts the link.
+fn ready_process(client: &Client, server: &Server, script: &str) -> ProcessIo {
+    let mut io = spawn(client, sh(server, &format!("echo ready; {script}"), OUT));
+    let mut ready = [0; 6];
+    io.stdout.as_mut().unwrap().read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"ready\n");
+    io
+}
+
 #[test]
 fn a_wait_and_a_kill_started_while_down_are_done_on_the_next_connection() {
     let _hung = watchdog();
     let server = Server::new();
     let (client, served) = server.client(Link::pipe().unwrap());
     let go = fifo(&server.cwd, "go");
-    let exits = sh(
+    let mut exits = ready_process(
+        &client,
         &server,
         &format!("read x < {}; exit 4", go.display()),
-        ProcStdio::default(),
     );
-    let mut exits = spawn(&client, exits);
-    let mut runs = spawn(
-        &client,
-        sh(&server, "exec sleep 1000", ProcStdio::default()),
-    );
+    let mut runs = ready_process(&client, &server, "exec sleep 1000");
     client.hang_up();
     while client.conn.current().unwrap().mux().lost().is_none() {
         thread::yield_now();
@@ -471,10 +477,7 @@ fn a_program_let_go_while_the_link_is_down_is_released_on_resume() {
     let _hung = watchdog();
     let server = Server::new();
     let (client, served) = server.client(Link::pipe().unwrap());
-    let io = spawn(
-        &client,
-        sh(&server, "exec sleep 1000", ProcStdio::default()),
-    );
+    let io = ready_process(&client, &server, "exec sleep 1000");
     let pid = io.pid;
     client.hang_up();
     while client.conn.current().unwrap().mux().lost().is_none() {

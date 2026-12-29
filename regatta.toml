@@ -91,8 +91,6 @@ needs = ["build"]
 [[pipeline.stages]]
 name = "no_gpui"
 run = "no_gpui"
-# No path filter (2026-10-14): it also refuses OS branches outside the platform modules, which any .rs
-# file can add (T667's cfg!(target_os) landed past a Cargo.toml-only filter). It takes about 8 s.
 
 [[pipeline.stages]]
 name = "syntax_features"
@@ -103,12 +101,12 @@ when = { paths = ["crates/fe-syntax/**", "Cargo.lock", "scripts/check-syntax-fea
 [[pipeline.stages]]
 name = "deny"
 run = "deny"
-when = { paths = ["**/Cargo.toml", "Cargo.lock", "deny.toml"] }
+when = { paths = ["**/Cargo.toml", "Cargo.lock", "deny.toml", "kiln"] }
 
 [[pipeline.stages]]
 name = "plugins"
 run = "plugins"
-when = { paths = ["extensions/plugins/**", "kiln/crates/kiln-plugin/wit/**", "crates/fe-plugin/wit/**", "rust-toolchain.toml", "scripts/build-plugin-registry.sh", "scripts/check-plugin-registry.sh"] }
+when = { paths = ["extensions/plugins/**", "kiln", "crates/fe-plugin/wit/**", "rust-toolchain.toml", "scripts/build-plugin-registry.sh", "scripts/check-plugin-registry.sh"] }
 
 [merge]
 strategy = "squash"
@@ -143,10 +141,9 @@ shared_append_only = [
   "Cargo.toml", "Cargo.lock", "crates/fastedit/Cargo.toml",
   "PERF.md", "THIRD_PARTY.md",
   "crates/*/src/lib.rs", "crates/fe-workbench/src/workbench_commands.rs",
-  "kiln/crates/*/src/lib.rs",
-  "crates/*/src/l10n.rs", "kiln/crates/*/src/l10n.rs",
-  "crates/*/l10n-allow.toml", "kiln/crates/*/l10n-allow.toml",
-  "crates/fe-workbench/src/tests/mod.rs", "kiln/crates/kiln-ui/src/tests/mod.rs",
+  "crates/*/src/l10n.rs",
+  "crates/*/l10n-allow.toml",
+  "crates/fe-workbench/src/tests/mod.rs",
   "crates/fe-workbench/examples/screenshots/audit/mod.rs",
 ]
 

@@ -17,17 +17,13 @@ use kiln_shell::DockView as _;
 fn opened(
     cx: &mut TestAppContext,
 ) -> (tempfile::TempDir, Entity<Workbench>, &mut VisualTestContext) {
-    // See palette_ghost_text.rs: no config directory, no watcher threads.
-    for var in ["FASTEDIT_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME"] {
-        // SAFETY: no other thread is running yet to read the environment.
-        unsafe { std::env::remove_var(var) };
-    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.txt");
     std::fs::write(&path, "alpha\nbeta\n").unwrap();
     cx.update(|cx| {
         fe_gpui::init(cx);
         fe_workbench::init(cx);
+        cx.set_global(fe_workbench::ConfigDirOverride(None));
     });
     let launch = Launch {
         root: Some(dir.path().to_path_buf()),

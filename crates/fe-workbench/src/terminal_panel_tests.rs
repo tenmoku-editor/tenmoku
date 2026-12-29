@@ -308,7 +308,7 @@ fn add_shell_in_starts_in_the_folder_given_or_nothing(cx: &mut TestAppContext) {
                 .as_ref()
                 .unwrap()
                 .0,
-            "/bin/sh"
+            if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }
         );
     });
 

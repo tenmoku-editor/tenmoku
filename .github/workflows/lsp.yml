@@ -17,6 +17,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       # Before the install, so the toolchain and its rust-analyzer component
       # come from the cache. rust-cache keeps ~/.cargo and target, not
       # ~/.rustup.

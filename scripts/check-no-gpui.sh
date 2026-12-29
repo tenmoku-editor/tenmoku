@@ -2,11 +2,10 @@
 # Fail if any core crate depends on GPUI, directly or transitively.
 # Core crates must stay headless so the AI backend and tests can use them.
 # Every workspace crate is core unless listed in UI_CRATES (fe-test-support, a
-# dev-dependency only, draws GPUI windows for UI crates' tests). Then checks
-# that kiln/, the app framework, stands alone (scripts/check_kiln_boundary.py).
+# dev-dependency only, draws GPUI windows for UI crates' tests).
 set -euo pipefail
 
-UI_CRATES=(fastedit fe-chat-view fe-gpui fe-markdown-view fe-terminal-view fe-test-support fe-workbench kiln kiln-platform kiln-shell kiln-ui)
+UI_CRATES=(fastedit fe-chat-view fe-gpui fe-markdown-view fe-terminal-view fe-test-support fe-workbench)
 
 cd "$(dirname "$0")/.."
 
@@ -29,7 +28,5 @@ for crate in $members; do
     echo "ok: $crate"
   fi
 done
-
-python3 scripts/check_kiln_boundary.py || failed=1
 
 exit "$failed"

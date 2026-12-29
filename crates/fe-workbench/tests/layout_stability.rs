@@ -302,6 +302,10 @@ fn the_language_server_starting_then_ready_then_failing_moves_no_other_item(
     let starting = others(drawn_items(cx), LSP);
     assert!(starting.contains_key(StatusItem::CURSOR), "{starting:?}");
 
+    // The status item can appear before the fake receives initialize.
+    until("the initialize delay to be armed", cx, |_| {
+        clock.sleeping().contains(&Duration::from_secs(60))
+    });
     clock.advance(Duration::from_secs(61));
     until("the server to be ready", cx, |cx| {
         !drawn_items(cx).contains_key(LSP)

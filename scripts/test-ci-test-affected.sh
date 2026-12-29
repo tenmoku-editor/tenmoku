@@ -27,6 +27,7 @@ echo 'pub fn a() {}' >crates/a/src/lib.rs
 echo 'pub fn b() {}' >crates/b/src/lib.rs
 printf '[package]\nname = "fastedit"\nversion = "0.1.0"\nedition = "2024"\n' >crates/fastedit/Cargo.toml
 echo 'pub fn f() {}' >crates/fastedit/src/lib.rs
+echo revision >kiln
 echo 'data' >crates/b/data.txt
 echo '# Notes' >docs/notes.md
 echo 'version = 2' >regatta.toml
@@ -58,6 +59,7 @@ check "a grammar's file selects its readers alone" "cargo nextest run --profile 
 	extensions/grammars/x/highlights.scm
 check "another extension is outside every package" "cargo nextest run --workspace --profile ci" \
 	extensions/other/extension.toml
+check "Kiln revision" "cargo nextest run --workspace --profile ci" kiln
 check "Cargo.lock" "cargo nextest run --workspace --profile ci" Cargo.lock
 check "regatta.toml" "cargo nextest run --workspace --profile ci" regatta.toml
 case_base=0000000000000000000000000000000000000000

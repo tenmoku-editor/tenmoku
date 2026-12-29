@@ -100,6 +100,7 @@ impl Workbench {
 
     /// Whether the window is empty: no root and no tabs. The Open Remote
     /// sheet's Open uses such a window for the remote folder.
+    #[cfg(any(unix, test))]
     pub(crate) fn is_empty(&self, cx: &App) -> bool {
         self.root.is_none() && (self.panes(cx).iter()).all(|pane| pane.read(cx).tabs().is_empty())
     }

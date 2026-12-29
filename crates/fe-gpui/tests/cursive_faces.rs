@@ -134,6 +134,14 @@ fn drawn<R>(
         ..EditorSettings::default()
     };
     let theme = cx.update(|cx| EditorTheme::from_palette(palette, &settings, cx));
+    // NoopTextSystem accepts font descriptors but has no installed families
+    // to discover. Supply the same face directly to exercise the overlay.
+    #[cfg(not(target_os = "macos"))]
+    let theme = {
+        let mut theme = theme;
+        theme.cursive_font = Some(cursive_font());
+        theme
+    };
     let (view, cx) = cx.add_window_view(move |_, cx| {
         let model = EditorModel::new(Buffer::new(text), Some("main.js".into()));
         EditorView::new(model, theme, cx)

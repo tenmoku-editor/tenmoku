@@ -88,6 +88,8 @@ jobs:
     environment: ${{ needs.version.outputs.sign == 'true' && 'release' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: true
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       # No build cache: this job's output is signed or published, and whatever can write a
@@ -213,6 +215,8 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: true
       - name: Install rustup if the image has none
         run: |
           if (Get-Command rustup -ErrorAction SilentlyContinue) { rustup --version; exit 0 }
@@ -352,6 +356,8 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: true
       - name: Install GPUI's libraries, and Xvfb and Mesa's Vulkan for the launch
         run: |
           sudo apt-get update
@@ -504,6 +510,8 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: true
       - name: Install toolchain from rust-toolchain.toml
         run: |
           rustup toolchain install

@@ -257,8 +257,16 @@ fn interrupts_leave_a_schema_read_alone() {
 
     let reading = AtomicBool::new(true);
     let (schema, later) = thread::scope(|s| {
+        // Hold the schema read until the queued run is cancelled. The
+        // worker can otherwise finish both before the new thread starts.
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
         let schema = db.schema();
         let later = db.run("SELECT 2".to_owned(), Dialect::Sqlite);
+        db.interrupt();
+        lock.execute_batch("ROLLBACK").unwrap();
+
+        // Keep interrupting while the worker reads the schema.
         s.spawn(|| {
             while reading.load(Ordering::Acquire) {
                 db.interrupt();

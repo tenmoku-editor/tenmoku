@@ -439,14 +439,17 @@ pub(crate) fn ssh(root: &Path) -> ProjectLocation {
 
 /// `root` on the ssh host `host`.
 pub(crate) fn ssh_on(host: &str, root: &Path) -> ProjectLocation {
+    ProjectLocation::parse(&format!("ssh://{host}{}", ssh_path(root))).unwrap()
+}
+
+pub(crate) fn ssh_path(root: &Path) -> String {
     // The path part is POSIX: on Windows `/C:/Users/...`, not `C:\Users\...`.
     let root = root.to_string_lossy().replace('\\', "/");
-    let root = if root.starts_with('/') {
+    if root.starts_with('/') {
         root
     } else {
         format!("/{root}")
-    };
-    ProjectLocation::parse(&format!("ssh://{host}{root}")).unwrap()
+    }
 }
 
 /// A workbench for `launch` in a headless window, run until parked, and how
@@ -606,6 +609,28 @@ pub(crate) fn trust_root(workbench: &Entity<Workbench>, cx: &mut gpui::App) {
 /// land too (the submodules' `super::draw`).
 pub(crate) use fe_test_support::draw;
 
+/// Draws until `done` holds; panics after 30 s, naming `what`. A kernel
+/// starts in well under a second, but a loaded CI runner can be slow.
+pub(crate) fn until(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        draw(cx);
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Runs workbench command `id` as the palette would, for what has the focus,
 /// then [`draw`]s.
 pub(crate) fn run_command(id: &str, cx: &mut VisualTestContext) {
@@ -706,6 +731,7 @@ pub(crate) fn terminal_session(
 }
 
 /// A port nothing listens on, as far as can be known.
+#[cfg(unix)]
 pub(crate) fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()

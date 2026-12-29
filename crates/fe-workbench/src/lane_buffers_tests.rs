@@ -755,6 +755,7 @@ fn detached_hunks_arriving_from_the_record_restore_onto_open_and_held_files(
     assert!(detached.is_empty(), "{detached:?}");
 }
 
+#[cfg(unix)]
 #[gpui::test]
 fn a_proposal_adopted_through_a_differently_named_symlink_comes_back(cx: &mut TestAppContext) {
     let dir = project();
@@ -859,6 +860,7 @@ fn an_editorless_buffer_is_checked_as_the_window_comes_back(cx: &mut TestAppCont
     assert_eq!(statuses(&workbench, &proposal, cx), [HunkStatus::Stale]);
 }
 
+#[cfg(unix)]
 #[gpui::test]
 fn a_batch_through_an_aliased_root_reaches_an_editorless_buffer(cx: &mut TestAppContext) {
     let dir = project();

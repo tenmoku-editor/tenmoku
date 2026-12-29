@@ -12,7 +12,7 @@ mod support;
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -321,10 +321,11 @@ fn report_opens_a_prefilled_issue(cx: &mut TestAppContext) {
     let message = STD_MESSAGES[0];
     // Text the hook never writes: an argument where an id goes, a field of
     // its own, and the home folder.
+    let notes = toml::Value::String(format!("document text {home}/notes.txt"));
     let fields = panic_fields(message).replace(
         "    \"pane.split_right\",\n",
         &format!(
-            "    \"pane.split_right\",\n    \"find secret words\",\n]\nnotes = \"document text {home}/notes.txt\"\nother = [\n"
+            "    \"pane.split_right\",\n    \"find secret words\",\n]\nnotes = {notes}\nother = [\n"
         ),
     );
     let path = folders.report("panic", HOUR, &fields);
@@ -347,7 +348,15 @@ fn report_opens_a_prefilled_issue(cx: &mut TestAppContext) {
         .to_str()
         .unwrap()
         .replace(".toml", ".seen.toml");
-    let full = format!("is in `~/.local/state/tenmoku/crashes/{seen}`. Attach it");
+    let relative = folders
+        .crashes
+        .strip_prefix(&folders.home)
+        .unwrap()
+        .join(seen);
+    let full = format!(
+        "is in `{}`. Attach it",
+        Path::new("~").join(relative).display()
+    );
     assert!(body.contains(&full), "{body}");
     for absent in [
         "secret",
@@ -632,8 +641,11 @@ fn the_newest_ips_since_the_report_is_named(cx: &mut TestAppContext) {
     folders.ips("Other-2026-12-01-110000.ips", HOUR / 4);
     folders.ips("Tenmoku-2026-12-01-110000.txt", HOUR / 4);
     let (_, body) = query(&reported(&folders, cx));
-    let named = "macOS also saved `~/Library/Logs/DiagnosticReports/Tenmoku-2026-12-01-103000.ips`";
-    assert!(body.contains(named), "{body}");
+    let ips = Path::new("~")
+        .join("Library/Logs/DiagnosticReports")
+        .join("Tenmoku-2026-12-01-103000.ips");
+    let named = format!("macOS also saved `{}`", ips.display());
+    assert!(body.contains(&named), "{body}");
     assert_eq!(body.matches(".ips").count(), 1, "{body}");
 }
 

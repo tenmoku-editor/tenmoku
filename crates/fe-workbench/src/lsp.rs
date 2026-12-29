@@ -3797,6 +3797,7 @@ impl Workbench {
     }
 
     /// The jdtls bundles last handed to the manager, if any were.
+    #[cfg(unix)]
     pub(crate) fn lsp_java_bundles(&self) -> Option<Vec<PathBuf>> {
         self.lsp.java_bundles.clone()
     }
@@ -3819,6 +3820,7 @@ impl Workbench {
 
     /// Whether there's a manager, and it was made with a [`RemoteLauncher`]
     /// on the window's host, under the [`ConsentGate`].
+    #[cfg(unix)]
     pub(crate) fn lsp_remote_launcher(&self) -> Option<bool> {
         let lsp = &self.lsp;
         let on_host = (lsp.gate.as_ref()).is_some_and(|gate| gate.is_on_host());

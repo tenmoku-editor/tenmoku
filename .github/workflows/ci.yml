@@ -14,6 +14,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - name: Release and registry workflows pin every action to a commit
         run: scripts/check-workflows.sh
       # The debug test build plus the screenshots examples fill the runner's
@@ -97,7 +99,9 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
-      # The workspace's debug test build plus kiln's stand-alone build overflow
+        with:
+          submodules: true
+      # The workspace's debug test build can fill
       # the runner's disk. Remove preinstalled SDKs this job never uses (several
       # GB each); df before and after shows the margin gained.
       - name: Free runner disk
@@ -161,22 +165,6 @@ jobs:
           df -h /
           scripts/ci-sshd.sh cargo nextest run -p fe-remote-client --test real_sshd \
             -E 'binary(real_sshd)' --profile ci --no-fail-fast
-      # The Test step downloads only Linux's crates; `cargo metadata` in the
-      # check below needs every platform's, and runs offline.
-      - name: Fetch every platform's crates
-        run: cargo fetch --locked
-      - name: Kiln builds and tests on its own
-        # Outside this workspace, from kiln/ plus only the entries of our root
-        # manifest it uses; offline, since the steps above filled the registry
-        # cache (scripts/check-framework-standalone.sh, TESTING.md).
-        # df around it, so the next disk shortfall shows in the log; the status
-        # is kept so the after-df prints on failure too.
-        run: |
-          df -h /
-          status=0
-          scripts/check-framework-standalone.sh || status=$?
-          df -h /
-          exit "$status"
       - name: The app launches and draws a frame
         # Under Xvfb, with Mesa's software Vulkan; see the run-fastedit-linux
         # skill. `start` fails if the window draws nothing within 30 s.
@@ -202,6 +190,8 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -210,7 +200,7 @@ jobs:
           tool: nextest
       # Formatting and the platform-independent scripts run on macOS only.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
       # Without the examples, which have no tests: four crates' `screenshots`
       # examples link to the same target/debug/examples/screenshots.exe, and
       # Windows' file locking turns that collision into a racy link failure.
@@ -226,6 +216,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check

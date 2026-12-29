@@ -8,7 +8,7 @@
 # merge-base is that base even after main moves. The change is `git diff <base> HEAD`, committed
 # state only. A file belongs to the package whose directory is its longest prefix; a root package
 # would own only src/, tests/, benches/, examples/ and build.rs. A .rs, .scm or .toml file under
-# crates/ or kiln/ also selects fastedit, whose provenance test reads them all. A file under
+# crates/ also selects fastedit, whose provenance test reads them all. A file under
 # extensions/grammars/ selects fe-syntax and fastedit, its only readers, without their reverse
 # dependencies: it is data their tests read and fastedit's build.rs compiles in.
 #
@@ -75,12 +75,12 @@ while IFS= read -r f; do
 	case $f in
 	# fastedit's tests/third_party.rs checks the headers of every such file, and fe-plugin and
 	# kiln-plugin, for two, are not among its dependencies.
-	crates/*.rs | crates/*.scm | crates/*.toml | kiln/*.rs | kiln/*.scm | kiln/*.toml)
+	crates/*.rs | crates/*.scm | crates/*.toml)
 		readers="fastedit"
 		;;
 	esac
 	case $f in
-	Cargo.toml | Cargo.lock | rust-toolchain* | .cargo/* | .config/* | scripts/* | regatta.toml | \
+	kiln | .gitmodules | Cargo.toml | Cargo.lock | rust-toolchain* | .cargo/* | .config/* | scripts/* | regatta.toml | \
 		deny.toml | clippy.toml | .clippy.toml | rustfmt.toml | .rustfmt.toml)
 		why="$f is workspace-wide"
 		whole "$@"
@@ -88,7 +88,7 @@ while IFS= read -r f; do
 	# fe-syntax's tests/indent.rs reads it. The other reads of a file outside the reading crate
 	# (fe-workbench of fe-markdown's fixtures, fe-gpui of fe-config's themes, fastedit of
 	# fe-syntax's fixtures) are covered: the reader depends on the owner. fastedit's reads of
-	# the root NOTICE, LICENSES/, deny.toml and kiln/'s files outside its crates are workspace-wide.
+	# the root NOTICE, LICENSES/, deny.toml and the Kiln submodule are workspace-wide.
 	THIRD_PARTY.md)
 		why="$f is read by fe-syntax's tests"
 		whole "$@"

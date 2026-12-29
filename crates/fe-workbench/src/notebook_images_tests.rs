@@ -8,7 +8,8 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 
 use crate::{
     notebook, notebook_images,
-    notebook_tests::{Fixture, dispatch, gated, open, output_lines, until},
+    notebook_tests::{Fixture, dispatch, gated, open, output_lines},
+    tests::until,
 };
 
 /// Cell source that defines `png(w, h)`, a valid solid PNG, and

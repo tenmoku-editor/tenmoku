@@ -23,7 +23,7 @@ use gpui::{
 
 use crate::{
     Workbench, notebook, set_server_launcher, set_trust_file,
-    tests::{draw, open_root, toasts},
+    tests::{draw, open_root, toasts, until},
 };
 
 /// Starts no language server: a trusted root with a `.py` file would start
@@ -88,24 +88,6 @@ pub(crate) fn open<'a>(
         workbench,
         editor,
         cx,
-    }
-}
-
-/// Draws until `done` holds; panics after 30 s, naming `what`. A kernel
-/// starts in well under a second, but a loaded CI runner can be slow.
-pub(crate) fn until(
-    cx: &mut VisualTestContext,
-    what: &str,
-    mut done: impl FnMut(&mut VisualTestContext) -> bool,
-) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        draw(cx);
-        if done(cx) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        thread::sleep(Duration::from_millis(10));
     }
 }
 

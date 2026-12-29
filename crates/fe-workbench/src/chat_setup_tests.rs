@@ -2,7 +2,7 @@
 //! preflight (`chat_onboarding`'s test helpers): its steps from what the
 //! preflight found, their buttons (clipboard, page, terminal), Retry, the
 //! composer's text kept through it, and the login step under the panel's
-//! Not logged in state. The terminal runs `/bin/sh`, reading what's typed.
+//! Not logged in state. The terminal logs input without executing it.
 //! The folders are temporary, with `.txt` files only, so no language server
 //! starts; no Claude Agent send reaches an adapter (a refusing launcher).
 
@@ -179,9 +179,7 @@ fn missing_adapter_offers_copy_and_open_terminal(cx: &mut TestAppContext) {
     let host = fake_preflight(cx);
     host.adapter.set(false);
     let (workbench, panel, cx) = open_chat(root.path(), true, cx);
-    terminal(&workbench, cx).update(cx, |terminal, _| {
-        terminal.set_shell("/bin/sh", &["-c", "read x"])
-    });
+    terminal(&workbench, cx).update(cx, |terminal, _| terminal.set_shell("/bin/sh", &[]));
     click("chat-setup-choose-claude-agent", cx);
 
     // Claude Code found; the adapter to install.
@@ -363,39 +361,35 @@ fn open_terminal_types_the_command_without_running_it(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let root = committed_repo(&[("a.txt", "one\n")]);
     let logs = tempfile::tempdir().unwrap();
-    let (dir_log, typed_log) = (logs.path().join("dir"), logs.path().join("typed"));
     let host = fake_preflight(cx);
     host.claude.set(false);
     let (workbench, _, cx) = open_chat(root.path(), true, cx);
-    // A shell that logs where it started, then, raw, every byte it's sent.
-    let script = format!(
-        "pwd -P > '{}'; stty raw -echo; cat > '{}'",
-        dir_log.display(),
-        typed_log.display()
-    );
+    let (program, args) = logging_shell(logs.path());
     terminal(&workbench, cx).update(cx, |terminal, _| {
-        terminal.set_shell("/bin/sh", &["-c", &script])
+        terminal.set_shell(
+            program,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
     });
     click("chat-setup-choose-claude-agent", cx);
 
     click_step("chat-setup-step-terminal-login", cx);
-    let read = |path: &Path| fs::read(path).unwrap_or_default();
     until(cx, "the command to be typed", |_| {
-        read(&typed_log) == LOG_IN.as_bytes()
+        read_logs(logs.path())
+            .first()
+            .is_some_and(|(_, typed)| typed == LOG_IN.as_bytes())
     });
 
     // In the home directory, never the folder.
     let home = std::env::home_dir().unwrap().canonicalize().unwrap();
-    let started = String::from_utf8(read(&dir_log)).unwrap();
-    assert_eq!(Path::new(started.trim_end()), home);
-    assert_ne!(
-        Path::new(started.trim_end()),
-        root.path().canonicalize().unwrap()
-    );
+    let logged = read_logs(logs.path());
+    assert_eq!(logged.len(), 1);
+    assert_eq!(Path::new(&logged[0].0), home);
+    assert_ne!(Path::new(&logged[0].0), root.path().canonicalize().unwrap());
     // The command, and no line break: nothing ran. A while later, still.
     thread::sleep(Duration::from_millis(200));
     draw(cx);
-    let typed = read(&typed_log);
+    let typed = read_logs(logs.path()).pop().unwrap().1;
     assert_eq!(typed, LOG_IN.as_bytes());
     assert!(!typed.contains(&b'\r') && !typed.contains(&b'\n'));
     // The terminal dock shows the session.
@@ -404,9 +398,23 @@ fn open_terminal_types_the_command_without_running_it(cx: &mut TestAppContext) {
 
 /// A script that logs where it started to `<logs>/dir.<pid>`, then, raw,
 /// every byte it's sent to `<logs>/typed.<pid>`.
-fn logging_shell(logs: &Path) -> String {
+fn logging_shell(logs: &Path) -> (&'static str, Vec<String>) {
     let logs = logs.display();
-    format!("pwd -P > '{logs}/dir.'$$; stty raw -echo; cat > '{logs}/typed.'$$")
+    if cfg!(windows) {
+        // ConPTY has no stty. Read keys without waiting for Enter or
+        // handing any of the setup commands to the shell for execution.
+        let script = format!(
+            r#"$dir = '{}'; [IO.File]::WriteAllText((Join-Path $dir ('dir.' + $PID)), [Environment]::CurrentDirectory); $file = Join-Path $dir ('typed.' + $PID); while ($true) {{ $key = [Console]::ReadKey($true); if ($key.KeyChar -ne [char]0) {{ [IO.File]::AppendAllText($file, [string]$key.KeyChar) }} }}"#,
+            logs.to_string().replace('\'', "''")
+        );
+        (
+            "powershell.exe",
+            vec!["-NoProfile".into(), "-Command".into(), script],
+        )
+    } else {
+        let script = format!("pwd -P > '{logs}/dir.'$$; stty raw -echo; cat > '{logs}/typed.'$$");
+        ("/bin/sh", vec!["-c".into(), script])
+    }
 }
 
 /// Each session's start directory and what it was sent so far, as their
@@ -418,7 +426,8 @@ fn read_logs(logs: &Path) -> Vec<(String, Vec<u8>)> {
             let pid = name.strip_prefix("dir.")?.to_owned();
             let dir = fs::read_to_string(logs.join(&name)).unwrap_or_default();
             let typed = fs::read(logs.join(format!("typed.{pid}"))).unwrap_or_default();
-            Some((dir.trim_end().to_owned(), typed))
+            let dir = Path::new(dir.trim_end()).canonicalize().ok()?;
+            Some((dir.display().to_string(), typed))
         })
         .collect();
     logged.sort_by(|a, b| a.1.cmp(&b.1));
@@ -435,13 +444,13 @@ fn a_profile_with_its_own_cwd_still_starts_in_home(cx: &mut TestAppContext) {
     let host = fake_preflight(cx);
     host.claude.set(false);
     let (workbench, _, cx) = open_chat(root.path(), true, cx);
-    let script = logging_shell(logs.path());
+    let (program, args) = logging_shell(logs.path());
     let settings = TerminalSettings {
         default_profile: "Dev".into(),
         profiles: vec![TerminalProfileSettings {
             name: "Dev".into(),
-            command: "/bin/sh".into(),
-            args: vec!["-c".into(), script],
+            command: program.into(),
+            args,
             cwd: Some(root.path().to_string_lossy().into_owned()),
             env: Default::default(),
             icon: None,
@@ -478,9 +487,12 @@ fn overlapping_open_terminal_requests_each_type_into_their_own_session(cx: &mut 
     let host = fake_preflight(cx);
     host.adapter.set(false);
     let (workbench, panel, cx) = open_chat(root.path(), true, cx);
-    let script = logging_shell(logs.path());
+    let (program, args) = logging_shell(logs.path());
     terminal(&workbench, cx).update(cx, |terminal, _| {
-        terminal.set_shell("/bin/sh", &["-c", &script])
+        terminal.set_shell(
+            program,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
     });
     click("chat-setup-choose-claude-agent", cx);
     assert!(steps_shown(cx));

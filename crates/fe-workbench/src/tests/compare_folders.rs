@@ -8,16 +8,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use kiln_shell::PaneItem as _;
 
 use super::{draw, open_file, open_root, run_command, toasts};
 use crate::{
     Workbench,
-    workbench::git_commands::git_log::{
-        commit_diff::Texts,
-        commit_diff_view::{CommitDiffView, Drawn, HeaderSeen},
-    },
+    workbench::git_commands::git_log::commit_diff_view::{CommitDiffView, Drawn, HeaderSeen},
 };
 
 pub(super) fn write(path: &Path, bytes: &[u8]) {
@@ -336,6 +333,8 @@ fn too_many_files_fails(cx: &mut TestAppContext) {
 #[cfg(unix)]
 #[gpui::test]
 fn a_folder_swapped_for_a_symlink_is_not_followed(cx: &mut TestAppContext) {
+    use crate::workbench::git_commands::git_log::commit_diff::Texts;
+    use gpui::AppContext as _;
     for swap_above in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();

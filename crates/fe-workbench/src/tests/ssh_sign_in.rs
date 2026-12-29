@@ -25,8 +25,8 @@ use super::remote_window::{HOST_ROOT, app, choose, draw, neon, open_window};
 use crate::{
     Dial, PillAction, PillState, Workbench,
     git_askpass::{CredentialPrompt, GIT_ASKPASS, prompts},
-    notebook_tests::until,
     remote_window::{RemoteLink, dial_on_a_thread, link_of},
+    tests::until,
 };
 
 const PASSPHRASE: &str = "Enter passphrase for key '/Users/me/.ssh/id_ed25519': ";

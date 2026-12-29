@@ -429,6 +429,8 @@ fn a_link_retargeted_into_the_root_listed_before_the_poll_is_followed(cx: &mut T
 fn a_trusted_remote_root_reaches_no_local_buffer(cx: &mut TestAppContext) {
     // A remote window on `remote`'s path at the ssh host `neon`, trusted;
     // its root names a folder there, not this machine's folder of that path.
+    // Remote LSP path resolution wakes the executor from a host thread.
+    cx.executor().allow_parking();
     super::trust_remote_roots_for_test();
     let remote = folder("y.txt");
     fs::write(remote.path().join("x.txt"), "x\n").unwrap();

@@ -19,7 +19,7 @@ fn appimage_tree(mount: &Path, file: &Path) -> PathBuf {
     put(
         &bin.join("sq.version"),
         b"<?xml version=\"1.0\" encoding=\"utf-8\"?><package><metadata><id>TenmokuPrivate</id>\
-          <version>1.0.0</version><channel>linux-x86_64-stable</channel></metadata></package>",
+          <version>1.0.0</version><channel>linux-x86_64-stable</channel><mainExe>tenmoku</mainExe></metadata></package>",
     );
     put(file, b"an AppImage");
     exe

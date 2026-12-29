@@ -119,6 +119,12 @@ fn host_bytes(path: &Path) -> Vec<u8> {
         use std::os::unix::ffi::OsStrExt as _;
         path.as_os_str().as_bytes().to_vec()
     }
+    // Tests back simulated SSH hosts with local temporary directories.
+    // Use the same POSIX spelling as the fixture's SSH URI for drive paths.
+    #[cfg(all(test, windows))]
+    if path.is_absolute() {
+        return crate::tests::ssh_path(dunce::simplified(path)).into_bytes();
+    }
     #[cfg(not(unix))]
     path.to_string_lossy().into_owned().into_bytes()
 }

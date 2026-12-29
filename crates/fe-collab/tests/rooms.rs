@@ -27,7 +27,11 @@ use support::{change, changeset, raw_edits, string};
 const WAIT: Duration = Duration::from_secs(10);
 
 fn root() -> &'static Path {
-    Path::new("/work/project")
+    Path::new(if cfg!(windows) {
+        "C:/work/project"
+    } else {
+        "/work/project"
+    })
 }
 
 fn file(name: &str) -> PathBuf {
@@ -463,8 +467,8 @@ fn paths_outside_the_root_and_large_texts_are_dropped() {
     };
     let small = Text::new("x");
     for path in [
-        Path::new("/work/elsewhere/a.txt"),
-        Path::new("/work/project/../elsewhere/a.txt"),
+        &root().with_file_name("elsewhere").join("a.txt"),
+        &file("../elsewhere/a.txt"),
         root(),
         Path::new("project/a.txt"),
     ] {
@@ -849,8 +853,8 @@ fn a_full_room_refuses_joiners_until_a_colour_is_free() {
 #[test]
 fn a_joiner_over_the_queue_limit_is_ended_at_once() {
     let rooms = LocalRooms::new().with_queue_limit(1);
-    for root in ["/work/one", "/work/two", "/work/one"] {
-        let session = rooms.join(Path::new(root), "a").expect("join");
+    for name in ["one", "two", "one"] {
+        let session = rooms.join(&root().with_file_name(name), "a").expect("join");
         assert!(matches!(
             next(&session),
             RoomEvent::Ended(EndReason::FellBehind)

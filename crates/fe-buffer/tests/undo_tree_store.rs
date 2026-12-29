@@ -156,17 +156,22 @@ fn reopened(record: UndoRecord, text: &str) -> Buffer {
 }
 
 /// Where the fixture's history was written from by the base build.
+#[cfg(unix)]
 const FIXTURE_PATH: &str = "/fixture/undo_v1/main.rs";
 /// The fixture's text, and the texts `u` then `<C-r>` stepped through on
 /// the base build (see the README beside it).
+#[cfg(unix)]
 const FIXTURE_TEXT: &str = "fn main() {\n    let a = 1;\n}\n    bé;\n";
+#[cfg(unix)]
 const FIXTURE_BACK: [&str; 2] = ["fn main() {\n    let a = 1;\n}\n", "fn main() {}\n"];
+#[cfg(unix)]
 const FIXTURE_FORWARD: [&str; 4] = [
     "fn main() {\n    let a = 1;\n}\n",
     "fn main() {\n    let a = 1;\n}\n    bé;\n",
     "fn start() {\n    let a = 2;\n}\n    bé;\n",
     " start() {\n    let a = 2;\n}\n    bé;\n",
 ];
+#[cfg(unix)]
 const FIXTURE_TIMES: [u64; 4] = [
     1_767_225_600_000,
     1_767_225_601_000,
@@ -174,12 +179,14 @@ const FIXTURE_TIMES: [u64; 4] = [
     1_767_225_603_000,
 ];
 
+#[cfg(unix)]
 fn fixture_bytes() -> Vec<u8> {
     fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/undo_v1/main.rs.undo"))
         .unwrap()
 }
 
 /// The fixture's history, made as the base build made it.
+#[cfg(unix)]
 fn fixture_buffer() -> Buffer {
     let (mut buffer, now) = clocked("fn main() {}\n");
     now.store(FIXTURE_TIMES[0], Ordering::Relaxed);
