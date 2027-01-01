@@ -2608,6 +2608,8 @@ pub struct LspLayer {
     good: Table,
     /// The `theme` isn't the project's to set, so it can't reject its file.
     project: bool,
+    /// The last read's problems at `lsp` keys.
+    problems: Vec<Diagnostic>,
 }
 
 impl LspLayer {
@@ -2617,6 +2619,7 @@ impl LspLayer {
             path,
             good: Table::new(),
             project: false,
+            problems: Vec::new(),
         }
     }
 
@@ -2633,9 +2636,19 @@ impl LspLayer {
         &self.path
     }
 
+    /// The problems the last read found at the file's `lsp` keys. Of a
+    /// project's file, the settings store says nothing but that they need a
+    /// trusted folder ([`untrusted_lsp_folder`]), having dropped them before
+    /// it checks the file. A file that doesn't parse has none here: the
+    /// store says why.
+    pub fn problems(&self) -> &[Diagnostic] {
+        &self.problems
+    }
+
     /// Reads the file again, blocking, keeping the last good table if it
     /// has errors.
     pub fn read(&mut self) {
+        self.problems.clear();
         let mut layer = kiln_core::load_layer(&self.path);
         if layer.has_errors() {
             return;
@@ -2646,17 +2659,18 @@ impl LspLayer {
         // Only warnings to the store, so they can't reject the file here.
         drop_bad_spell_scopes(&mut layer);
         drop_bad_python_server(&mut layer);
+        let checked = layer.check_schema(&schema_for(&layer.table));
+        self.problems = (layer.diagnostics.iter().chain(&checked))
+            .filter(|problem| is_lsp_key(problem.key.as_deref()))
+            .cloned()
+            .collect();
         if toml::Value::Table(layer.table.clone())
             .try_into::<Settings>()
             .is_err()
         {
             return;
         }
-        if layer
-            .check_schema(&schema_for(&layer.table))
-            .iter()
-            .any(Diagnostic::is_error)
-        {
+        if checked.iter().any(Diagnostic::is_error) {
             return;
         }
         self.good = match layer.table.remove("lsp") {
@@ -2718,6 +2732,27 @@ fn schema_errors(table: &Table) -> String {
 /// en-US: the diagnostic is `config-project-lsp-untrusted` in the active
 /// locale.
 pub const UNTRUSTED_LSP: &str = "LSP settings in project files apply only in trusted folders";
+
+/// The folder whose project settings file `problem` is about, if it says an
+/// `lsp` key there applies only in a trusted folder: one [`narrow_lsp`]
+/// dropped. What it leaves, `enabled = false`, has no other problem, so
+/// every one the settings store has at such a file's `lsp` keys is that.
+///
+/// The store narrows the file whether or not the folder is trusted, as trust
+/// is each window's to know: a window asks this to leave out the warnings
+/// of a folder it trusts, whose keys do apply ([`LspLayer`]).
+pub fn untrusted_lsp_folder(problem: &Diagnostic) -> Option<&Path> {
+    if !is_lsp_key(problem.key.as_deref()) {
+        return None;
+    }
+    let folder = problem.file.parent()?.parent()?;
+    (crate::paths::project_settings_path(folder) == problem.file).then_some(folder)
+}
+
+/// Whether `key` is `lsp` or in it.
+fn is_lsp_key(key: Option<&str>) -> bool {
+    key.is_some_and(|key| key == "lsp" || key.starts_with("lsp."))
+}
 
 /// Drops every `lsp` key of a project layer's table except
 /// `lsp.enabled = false` and `lsp.servers.<name>.enabled = false`, with

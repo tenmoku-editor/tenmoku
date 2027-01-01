@@ -519,3 +519,92 @@ fn a_disabling_edit_masked_by_the_project_reaches_the_user_layer(cx: &mut TestAp
     s.set_trust(true);
     assert!(!handed(&mut s).enabled);
 }
+
+/// The config problems `s`'s window lists: each one's key and message.
+fn config_problems(s: &mut Lsp) -> Vec<(String, String)> {
+    s.draw();
+    let problems = (s.workbench).update(&mut s.cx, |w, cx| w.config_problems_now(cx));
+    let bar = (s.workbench).read_with(&s.cx, |w, _| w.status_bar().clone());
+    let shown = bar.read_with(&s.cx, |bar, _| {
+        (bar.drawn(crate::StatusSide::Left).iter()).any(|(id, _)| *id == "config.problems")
+    });
+    assert_eq!(shown, !problems.is_empty(), "the status item");
+    (problems.into_iter())
+        .map(|problem| (problem.key.unwrap_or_default(), problem.message))
+        .collect()
+}
+
+/// Publishes the problems of `s`'s files as the config service does, which
+/// doesn't know the root's trust.
+fn publish_problems(s: &mut Lsp) {
+    let project = fe_config::project_settings_path(&s.root);
+    let store = SettingsStore::load(Some(user_path(s)), Some(project));
+    let problems = kiln_platform::config::ConfigDiagnostics(store.diagnostics().to_vec());
+    s.cx.update(|_, cx| cx.set_global(problems));
+}
+
+const SERVER: &str = "lsp.servers.rust-analyzer";
+
+/// The warnings that `keys` of [`SERVER`] need a trusted folder.
+fn untrusted(keys: &[&str]) -> Vec<(String, String)> {
+    (keys.iter())
+        .map(|key| {
+            let message = fe_config::settings::UNTRUSTED_LSP.to_owned();
+            (format!("{SERVER}.{key}"), message)
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn untrusted_lsp_warnings_follow_the_roots_trust(cx: &mut TestAppContext) {
+    let mut s = Lsp::untrusted(cx);
+    let text = format!("[editor]\nno_such_key = 1\n\n{}", project(r#"["project"]"#));
+    write_project(&s.root, &text);
+    publish_problems(&mut s);
+
+    let mut all = config_problems(&mut s);
+    all.retain(|(key, _)| key != "editor.no_such_key");
+    assert_eq!(all, untrusted(&["command", "settings"]));
+
+    // Trusted, they apply; the file's other problem stays.
+    s.set_trust(true);
+    let keys: Vec<_> = config_problems(&mut s).into_iter().map(|p| p.0).collect();
+    assert_eq!(keys, ["editor.no_such_key"]);
+
+    s.set_trust(false);
+    assert_eq!(config_problems(&mut s).len(), 3);
+}
+
+#[gpui::test]
+fn a_trusted_roots_bad_lsp_values_are_problems(cx: &mut TestAppContext) {
+    let mut s = Lsp::untrusted(cx);
+    write_project(&s.root, &format!("[{SERVER}]\ncommand = 3\n"));
+    publish_problems(&mut s);
+    assert_eq!(config_problems(&mut s), untrusted(&["command"]));
+
+    s.set_trust(true);
+    let problems = config_problems(&mut s);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].0, format!("{SERVER}.command"));
+    assert_ne!(problems[0].1, fe_config::settings::UNTRUSTED_LSP);
+
+    // Put right: the trusted read says so, with no reload of the store.
+    write_project(&s.root, &project(r#"["project"]"#));
+    s.workbench.clone().update(&mut s.cx, |w, cx| {
+        let settings = w.lsp_handed().expect("a manager");
+        w.reload_lsp_settings(&settings, cx)
+    });
+    assert_eq!(config_problems(&mut s), []);
+}
+
+#[gpui::test]
+fn another_roots_window_lists_no_untrusted_lsp_warnings(cx: &mut TestAppContext) {
+    let mut s = Lsp::untrusted(cx);
+    write_project(&s.root, &project(r#"["project"]"#));
+    let other = tempfile::tempdir().unwrap();
+    let mut t = s.another_rooted(other.path());
+    publish_problems(&mut s);
+
+    assert_eq!(config_problems(&mut s), untrusted(&["command", "settings"]));
+    assert_eq!(config_problems(&mut t), []);
+}

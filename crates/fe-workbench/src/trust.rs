@@ -460,6 +460,8 @@ impl Workbench {
         bar.update(cx, |bar, cx| bar.set_restricted(folder, shown.clone(), cx));
         let panel = self.panel().clone();
         panel.update(cx, |panel, cx| panel.set_restricted(shown, cx));
+        // Whether the project file's `lsp` keys are config problems.
+        self.sync_config_problems_soon(cx);
         // The title bar's band and chip read it as the bar draws.
         cx.notify();
     }

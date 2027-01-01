@@ -564,6 +564,9 @@ pub(crate) struct Lsp {
     project: Option<Arc<Mutex<LspLayer>>>,
     /// The project settings file, for its watcher.
     project_path: Option<PathBuf>,
+    /// The problems at its `lsp` keys, while the root is trusted and they
+    /// apply: for the config problems ([`Workbench::config_problems_now`]).
+    project_problems: Vec<fe_config::Diagnostic>,
     /// The user's settings file's `lsp` table, as for `project`: the app's,
     /// shared by every window's reads.
     user: Option<Arc<Mutex<LspLayer>>>,
@@ -853,6 +856,7 @@ impl Lsp {
             settings: LspSettings::default(),
             project: None,
             project_path: None,
+            project_problems: Vec::new(),
             user: None,
             trusted_read: 0,
             project_decisions: 0,
@@ -1479,6 +1483,7 @@ impl Workbench {
         // Its pending servers stay listed: another window may have the
         // root. This one asks about none until its root is trusted.
         lsp.project_path = None;
+        lsp.project_problems.clear();
         lsp.gate_open = false;
         lsp._project_changes = None;
         lsp.user = settings_path(cx).map(|path| user_layer(cx, path));
@@ -1715,6 +1720,8 @@ impl Workbench {
     /// trusted.
     fn apply_trust(&mut self, trusted: bool, cx: &mut Context<Self>) {
         self.lsp.trusted_read += 1;
+        // The project file's `lsp` keys apply now, or don't.
+        self.sync_config_problems_soon(cx);
         if trusted {
             // Nothing starts until they're read.
             self.set_lsp_trust(cx);
@@ -1724,6 +1731,7 @@ impl Workbench {
         let lsp = &mut self.lsp;
         lsp.gate_open = false;
         lsp._project_changes = None;
+        lsp.project_problems.clear();
         if lsp.drop_file_diagnostics(None) {
             self.sync_problems(cx);
         }
@@ -1902,6 +1910,13 @@ impl Workbench {
         };
         let lsp = &mut self.lsp;
         lsp.project_decisions = project_consent::decisions(cx);
+        let problems = layers.project.problems();
+        let problems_changed = lsp.project_problems != problems;
+        if problems_changed {
+            lsp.project_problems = problems.to_vec();
+            // As the config service logs the rest.
+            kiln_platform::config::log_diagnostics_as("fastedit", problems);
+        }
         let mut manager = lock(&manager);
         if !lsp.gate_open {
             for &buffer in lsp.documents.keys() {
@@ -1920,6 +1935,15 @@ impl Workbench {
         lsp.gate_open = true;
         drop(manager);
         self.set_lsp_trust(cx);
+        if problems_changed {
+            self.sync_config_problems_soon(cx);
+        }
+    }
+
+    /// The folder the window's servers are for, resolved, and the problems
+    /// at its project file's `lsp` keys while it's trusted.
+    pub(crate) fn lsp_project_problems(&self) -> (Option<&Path>, &[fe_config::Diagnostic]) {
+        (self.lsp.root.as_deref(), &self.lsp.project_problems)
     }
 
     /// Passes reloaded `[lsp]` settings on: the manager applies what

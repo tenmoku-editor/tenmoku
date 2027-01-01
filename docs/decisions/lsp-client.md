@@ -1993,7 +1993,13 @@ would run its code once the workbench drives fe-lsp (T143).
   fastedit's decisions are kept; quitting waits for a write under way.
 - **Changed later** with File > Trust This Folder and Untrust This Folder
   (`workbench.trust_folder`, `workbench.untrust_folder`).
-- **Project-layer LSP settings stay filtered** even in trusted folders (§3.3).
+- **Project-layer LSP settings apply in trusted folders**, as §3.3's Trust
+  boundary has it. The app-wide settings store still filters them, and warns
+  of each, whatever the trust; a window leaves those warnings out of its
+  config problems while its root is trusted, and lists what's wrong with the
+  keys' own values instead (`Workbench::config_problems_now`). The store's
+  warnings are logged as it reads the file, before any folder's trust is
+  known, so the log has them either way.
 
 ## 10. Unanswered
 

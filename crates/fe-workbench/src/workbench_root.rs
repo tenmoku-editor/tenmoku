@@ -547,7 +547,7 @@ impl Workbench {
 
     /// Lists this window's config problems again once this update is
     /// over: [`Workbench::sync_config_problems`] wants its window.
-    fn sync_config_problems_soon(&self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_config_problems_soon(&self, cx: &mut Context<Self>) {
         let id = cx.entity_id();
         cx.defer(move |cx| {
             each_workbench(cx, |workbench, window, cx| {

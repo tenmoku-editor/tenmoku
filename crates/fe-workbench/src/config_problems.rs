@@ -99,15 +99,37 @@ impl Workbench {
         });
     }
 
-    /// Every config problem this window lists: kiln's service's, then
-    /// those of the `files.associations` that apply to it
+    /// Every config problem this window lists: kiln's service's, but for
+    /// what doesn't hold in this window ([`Self::lsp_keys_apply`]), then
+    /// those at the `lsp` keys a trusted root's project file sets, which
+    /// the service drops unchecked, and those of the `files.associations` that apply to it
     /// ([`association_problems`]).
     pub(crate) fn config_problems_now(&self, cx: &Context<Self>) -> Vec<Diagnostic> {
-        let mut problems = config::diagnostics(cx).to_vec();
+        let (_, lsp_problems) = self.lsp_project_problems();
+        let mut problems: Vec<Diagnostic> = (config::diagnostics(cx).iter())
+            .filter(|problem| !self.lsp_keys_apply(problem))
+            .chain(lsp_problems)
+            .cloned()
+            .collect();
         if let Some(files) = self.root_files(cx) {
             problems.extend(association_problems(&files, self.root.as_deref(), cx));
         }
         problems
+    }
+
+    /// Whether `problem` says a project file's `lsp` key needs a trusted
+    /// folder ([`fe_config::settings::untrusted_lsp_folder`]) and that isn't
+    /// so here: this window's root is trusted, so the key applies, or isn't
+    /// resolved yet, so that isn't known, or the file is another window's
+    /// root's. The config service warns of each such key whatever the trust,
+    /// which it doesn't know.
+    fn lsp_keys_apply(&self, problem: &Diagnostic) -> bool {
+        let Some(folder) = fe_config::settings::untrusted_lsp_folder(problem) else {
+            return false;
+        };
+        let (resolved, _) = self.lsp_project_problems();
+        let ours = self.root.as_deref() == Some(folder) || resolved == Some(folder);
+        !ours || self.root_trusted() || self.trust.folder().is_none()
     }
 
     /// The config problems list, shown by [`SHOW`].
