@@ -252,9 +252,24 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
 
 /// A link over a connected socket. The writer's drop is the hang-up the
 /// peer reads as EOF: the reader's copy of the socket would hold it open.
-/// It shuts both directions: on macOS a write-only shutdown can go unseen
-/// by a peer read already blocked, while this end's reader is parked too.
+/// It shuts both directions, so this end's reader goes too.
+///
+/// On macOS a read that is just blocking, at either end, can miss a
+/// shutdown and stay blocked until the socket is closed, which the reader's
+/// own copy prevents. So the reader there never blocks for longer than
+/// [`LOOK_AGAIN`]: a read begun after the shutdown always sees it.
 pub fn socket_link(stream: UnixStream) -> io::Result<Link> {
+    struct Reader(UnixStream);
+    impl io::Read for Reader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            // A read with a timeout (the handshake's) ends by itself.
+            #[cfg(target_os = "macos")]
+            if self.0.read_timeout()?.is_none() {
+                wait_readable(&self.0)?;
+            }
+            self.0.read(buf)
+        }
+    }
     struct Writer(UnixStream);
     impl io::Write for Writer {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -269,7 +284,31 @@ pub fn socket_link(stream: UnixStream) -> io::Result<Link> {
             let _ = self.0.shutdown(std::net::Shutdown::Both);
         }
     }
-    Ok(Link::new(stream.try_clone()?, Writer(stream)))
+    Ok(Link::new(Reader(stream.try_clone()?), Writer(stream)))
+}
+
+/// How long a link's reader waits before it looks at its socket again.
+#[cfg(target_os = "macos")]
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
+/// Waits until a read of `stream` wouldn't block: it has bytes, or its end
+/// or an error to tell.
+#[cfg(target_os = "macos")]
+fn wait_readable(stream: &UnixStream) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let mut poll = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: one valid pollfd, whose descriptor `stream` keeps open.
+        match unsafe { libc::poll(&mut poll, 1, LOOK_AGAIN.as_millis() as libc::c_int) } {
+            0 => {}
+            n if n > 0 => return Ok(()),
+            _ => return Err(io::Error::last_os_error()),
+        }
+    }
 }
 
 /// Binds `socket`, in place of a file left there, for this user alone.
