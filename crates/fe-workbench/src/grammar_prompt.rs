@@ -23,6 +23,9 @@
 //! - **One at a time.** A language being asked about or installed isn't offered
 //!   again, in any window. Each prompt belongs to the window that showed it and
 //!   stops with it, a download in progress too, until that download is done.
+//! - **A file nothing knows** is told to the app ([`set_unknown_file`]), which
+//!   may have a newer catalog fetched: a language released since the last one
+//!   is then offered for the file when [`set_grammar_offers`] brings it.
 //! - **Nothing waits for this.** Tabs open as usual; the file is read, and the
 //!   toast shown, off the back of that.
 //!
@@ -150,6 +153,10 @@ pub type FetchGrammar =
 pub type InstallGrammar =
     Rc<dyn Fn(&GrammarOffer, Vec<u8>, &mut App) -> Task<Result<(), GrammarInstallError>>>;
 
+/// Told that a file opened which has no language and which nothing in the
+/// catalog claims. It isn't told which file.
+pub type UnknownFile = Rc<dyn Fn(&mut App)>;
+
 /// What the app can install, and how.
 #[derive(Clone)]
 pub struct GrammarOffers {
@@ -182,6 +189,13 @@ pub fn set_grammar_offers(cx: &mut App, offers: GrammarOffers) {
     }
 }
 
+/// Has `unknown` told, from now on, each time a file opens that has no language
+/// and that no catalog entry claims, installed or not. A `.txt` file is no
+/// such file: plain text is all it is.
+pub fn set_unknown_file(cx: &mut App, unknown: UnknownFile) {
+    cx.default_global::<Prompts>().unknown = Some(unknown);
+}
+
 /// Whether the app's offers say `language` is installed ([`GrammarOffers::installed`]):
 /// registered, built in, or on its way, as an installed extension's grammar
 /// is while the loader registers it. Without offers, no.
@@ -195,6 +209,8 @@ pub(crate) fn language_on_its_way(language: &str, cx: &App) -> bool {
 #[derive(Default)]
 struct Prompts {
     offers: Option<Rc<GrammarOffers>>,
+    /// What's told of a file nothing knows.
+    unknown: Option<UnknownFile>,
     /// The languages being asked about or installed, each with what has it.
     busy: HashMap<String, Busy>,
     /// Each prompt's task, which stops with its window.
@@ -342,9 +358,11 @@ fn sweep(workbench: &Workbench, seen: &Seen, cx: &mut Context<Workbench>) {
         return;
     };
     let generation = prompts.generation;
-    let Some(offers) = (prompts.offers.clone()).filter(|offers| !offers.catalog.is_empty()) else {
+    let Some(offers) = prompts.offers.clone() else {
         return;
     };
+    let unknown = prompts.unknown.clone();
+    let mut any_unknown = false;
     let editors = workbench.file_editors(cx);
     let mut paths = seen.paths.borrow_mut();
     let open: HashSet<EntityId> = editors.iter().map(Entity::entity_id).collect();
@@ -377,8 +395,29 @@ fn sweep(workbench: &Workbench, seen: &Seen, cx: &mut Context<Workbench>) {
                 seen.window,
                 cx,
             );
+        } else if is_unknown(&path, first_line.as_deref(), &start, &offers) {
+            any_unknown = true;
         }
     }
+    drop(paths);
+    if any_unknown && let Some(unknown) = unknown {
+        unknown(cx);
+    }
+}
+
+/// Whether nothing knows the file at `path`, as [`set_unknown_file`] has it:
+/// it has no language by its path or content, and no entry claims it, one
+/// that's installed and still loading included.
+fn is_unknown(
+    path: &Path,
+    first_line: Option<&str>,
+    text_start: &str,
+    offers: &GrammarOffers,
+) -> bool {
+    let plain = (path.extension()).is_some_and(|extension| extension.eq_ignore_ascii_case("txt"));
+    !plain
+        && fe_syntax::detect_language_name(Some(path), text_start).is_none()
+        && catalog_claim(path, first_line, || offers.catalog.iter()).is_none()
 }
 
 /// The first line of `view`'s text, if it has any: what a shebang is in.

@@ -8,17 +8,20 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
     path::Path,
-    time::Duration,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fe_net::{GrammarFetchError, NetError};
 use fe_registry::grammars::{self, Engine, FileEntry, Index, Language, Pack};
 use futures::executor::block_on;
+use gpui::TestAppContext;
 
 use crate::grammar_registry::{
-    Cache, Catalog, EngineSupport, IndexError, MAX_AGE, Policy, RETRY_PAUSE, baked, refresh,
-    sig_url, verify_index,
+    Cache, Catalog, EngineSupport, IndexError, MAX_AGE, Policy, RECHECK_AGE, RETRY_PAUSE, Recheck,
+    Source, baked, refresh, sig_url, verify_index,
 };
 use crate::update_signature::{self, PrivateKey, PublicKey, SignatureError};
 
@@ -884,4 +887,170 @@ fn live_index_verifies() {
         catalog.index().packs.len()
     );
     assert!(!catalog.index().languages.is_empty());
+}
+
+/// An index's bytes and its signature file's.
+type Signed = (Vec<u8>, Vec<u8>);
+
+/// A [`Recheck`] of a temporary cache, against an index a test replaces.
+struct Rechecked {
+    _state: tempfile::TempDir,
+    cache: Cache,
+    public: PublicKey,
+    private: PrivateKey,
+    /// The index and signature served; none is no connection.
+    served: Arc<Mutex<Option<Signed>>>,
+    /// The URLs fetched.
+    fetched: Arc<Mutex<Vec<String>>>,
+    /// The serial of each catalog published, none for no catalog.
+    published: Rc<RefCell<Vec<Option<u64>>>>,
+    recheck: Rc<Recheck>,
+}
+
+impl Rechecked {
+    /// Launched with serial 1 cached `age` ago, and nothing served.
+    fn launched(age: Duration, cx: &mut TestAppContext) -> Rechecked {
+        let (public, private) = keys();
+        let (state, cache) = seeded(&simple(1), &private, &public);
+        let served = Arc::new(Mutex::new(None));
+        let fetched = Arc::new(Mutex::new(Vec::new()));
+        let published = Rc::new(RefCell::new(Vec::new()));
+        let source = Source {
+            cache: cache.clone(),
+            index_url: URL.to_owned(),
+            public_key: public.clone(),
+            fetch: {
+                let (served, fetched) = (served.clone(), fetched.clone());
+                Arc::new(move |url: String, _| {
+                    let pair: Option<Signed> = served.lock().unwrap().clone();
+                    let answer = match pair {
+                        Some((_, sig)) if url == sig_url(URL) => Ok(sig),
+                        Some((bytes, _)) => Ok(bytes),
+                        None => Err(NetError::Connect("refused".into()).into()),
+                    };
+                    fetched.lock().unwrap().push(url);
+                    Box::pin(std::future::ready(answer))
+                })
+            },
+        };
+        let recheck = Recheck::new(source, {
+            let published = published.clone();
+            move |catalog, _, _| {
+                let serial = catalog.map(|catalog| catalog.index().serial);
+                published.borrow_mut().push(serial);
+            }
+        });
+        let this = Rechecked {
+            _state: state,
+            cache,
+            public,
+            private,
+            served,
+            fetched,
+            published,
+            recheck,
+        };
+        this.age(age);
+        cx.update(|cx| this.recheck.launch(Policy::Refresh, cx));
+        cx.run_until_parked();
+        this
+    }
+
+    /// Makes the cached index `age` old.
+    fn age(&self, age: Duration) {
+        fs::File::options()
+            .write(true)
+            .open(self.cache.index_path())
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
+
+    fn serve(&self, serial: u64) {
+        *self.served.lock().unwrap() = Some(signed(&simple(serial), &self.private));
+    }
+
+    fn open_unknown(&self, policy: Policy, cx: &mut TestAppContext) {
+        cx.update(|cx| self.recheck.unknown_file(policy, cx));
+        cx.run_until_parked();
+    }
+
+    /// How many refreshes there have been that reached the index, and how
+    /// many that failed at the signature.
+    fn fetches(&self) -> (usize, usize) {
+        let fetched = self.fetched.lock().unwrap();
+        let indexes = fetched.iter().filter(|url| *url == URL).count();
+        (indexes, fetched.len() - 2 * indexes)
+    }
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+#[gpui::test]
+fn an_unknown_file_refreshes_an_index_an_hour_old(cx: &mut TestAppContext) {
+    assert_eq!(RECHECK_AGE, 60 * MINUTE);
+    let app = Rechecked::launched(RECHECK_AGE - MINUTE, cx);
+    app.serve(2);
+    app.open_unknown(Policy::Refresh, cx);
+    assert_eq!(app.fetches(), (0, 0), "not an hour old yet");
+
+    app.age(RECHECK_AGE + MINUTE);
+    app.open_unknown(Policy::Off, cx);
+    assert_eq!(app.fetches(), (0, 0), "automatic checks off");
+
+    // Two at once are one refresh.
+    cx.update(|cx| {
+        app.recheck.unknown_file(Policy::Refresh, cx);
+        app.recheck.unknown_file(Policy::Refresh, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(app.fetches(), (1, 0));
+    assert_eq!(*app.published.borrow(), [Some(1), Some(2)]);
+    assert_eq!(app.cache.load(&app.public).unwrap().serial, 2);
+
+    // Written just now, so it's left alone; an hour on, the same index is
+    // fetched again and not published again.
+    app.open_unknown(Policy::Refresh, cx);
+    assert_eq!(app.fetches(), (1, 0));
+    app.age(RECHECK_AGE + MINUTE);
+    app.open_unknown(Policy::Refresh, cx);
+    assert_eq!(app.fetches(), (2, 0));
+    assert_eq!(app.published.borrow().len(), 2);
+}
+
+#[gpui::test]
+fn a_failed_recheck_waits_an_hour(cx: &mut TestAppContext) {
+    let app = Rechecked::launched(RECHECK_AGE + MINUTE, cx);
+    app.open_unknown(Policy::Refresh, cx);
+    assert_eq!(app.fetches(), (0, 1));
+    app.serve(2);
+    cx.executor().advance_clock(RECHECK_AGE - MINUTE);
+    app.open_unknown(Policy::Refresh, cx);
+    assert_eq!(app.fetches(), (0, 1));
+    assert_eq!(*app.published.borrow(), [Some(1)]);
+
+    cx.executor().advance_clock(MINUTE);
+    app.open_unknown(Policy::Refresh, cx);
+    assert_eq!(app.fetches(), (1, 1));
+    assert_eq!(*app.published.borrow(), [Some(1), Some(2)]);
+}
+
+#[gpui::test]
+fn a_recheck_takes_a_newer_index_another_process_cached(cx: &mut TestAppContext) {
+    let app = Rechecked::launched(RECHECK_AGE + MINUTE, cx);
+    let (bytes, sig) = signed(&simple(2), &app.private);
+    app.cache.commit(&app.public, 2, &bytes, &sig).unwrap();
+    app.open_unknown(Policy::Refresh, cx);
+    assert_eq!(app.fetches(), (0, 0));
+    assert_eq!(*app.published.borrow(), [Some(1), Some(2)]);
+}
+
+#[gpui::test]
+fn a_launch_refreshes_a_day_old_index_and_counts_as_a_recheck(cx: &mut TestAppContext) {
+    // Not connected: the cached catalog stands, and it isn't tried again yet.
+    let app = Rechecked::launched(MAX_AGE, cx);
+    assert_eq!(app.fetches(), (0, 1));
+    assert_eq!(*app.published.borrow(), [Some(1)]);
+    app.open_unknown(Policy::Refresh, cx);
+    assert_eq!(app.fetches(), (0, 1));
 }

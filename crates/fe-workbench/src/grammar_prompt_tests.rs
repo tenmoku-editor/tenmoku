@@ -7,7 +7,7 @@
 //! grammar registered under it.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -24,7 +24,7 @@ use gpui::{App, AppContext as _, Entity, Focusable as _, Task, TestAppContext, V
 
 use super::{
     FetchGrammar, GrammarInstallError, GrammarOffer, GrammarOffers, InstallGrammar, Launch,
-    PROMPT_FILE, Workbench, set_grammar_offers,
+    PROMPT_FILE, Workbench, set_grammar_offers, set_unknown_file,
     workbench::toast::{Choices, Level},
 };
 
@@ -190,15 +190,14 @@ impl Setup {
         path
     }
 
-    fn give(
+    fn offers(
         &self,
         catalog: Vec<GrammarOffer>,
         installed: impl Fn(&str) -> bool + 'static,
         fake: Fake,
-        cx: &mut TestAppContext,
-    ) {
+    ) -> GrammarOffers {
         let (fetch, install) = installer(&self.calls, fake);
-        let offers = GrammarOffers {
+        GrammarOffers {
             catalog,
             packs: Vec::new(),
             detect: None,
@@ -206,7 +205,17 @@ impl Setup {
             fetch,
             install,
             never_file: Some(self.never_file()),
-        };
+        }
+    }
+
+    fn give(
+        &self,
+        catalog: Vec<GrammarOffer>,
+        installed: impl Fn(&str) -> bool + 'static,
+        fake: Fake,
+        cx: &mut TestAppContext,
+    ) {
+        let offers = self.offers(catalog, installed, fake);
         cx.update(|cx| {
             fe_gpui::init(cx);
             crate::init(cx);
@@ -1508,4 +1517,61 @@ fn another_window_highlights_too_and_is_not_asked(cx: &mut TestAppContext) {
         });
         assert_eq!(language, Some(FIXTURE_LANGUAGE));
     }
+}
+
+/// How many times the app was told of a file nothing knows. Its tests leave
+/// initialising the crate to [`workbench`]: twice, as [`Setup::give`] makes it,
+/// has each window tell of a file twice.
+fn count_unknown(cx: &mut TestAppContext) -> Rc<Cell<usize>> {
+    let told = Rc::new(Cell::new(0));
+    let count = told.clone();
+    cx.update(|cx| {
+        set_unknown_file(cx, Rc::new(move |_| count.set(count.get() + 1)));
+    });
+    told
+}
+
+#[gpui::test]
+fn a_file_nothing_knows_is_told_once_and_offered_from_a_newer_catalog(cx: &mut TestAppContext) {
+    let setup = setup();
+    // An empty catalog, as before the first index is fetched.
+    let offers = setup.offers(Vec::new(), nothing_installed, Fake::NeverRegisters);
+    cx.update(|cx| set_grammar_offers(cx, offers));
+    let told = count_unknown(cx);
+    let (workbench, cx) = workbench(cx);
+
+    open(
+        &workbench,
+        &setup.file(&format!("a.{FIXTURE_EXTENSION}")),
+        cx,
+    );
+    assert_eq!(told.get(), 1);
+    workbench.update(cx, |_, cx| cx.notify());
+    draw(cx);
+    assert_eq!(told.get(), 1, "a file already looked at");
+    assert_eq!(messages(&workbench, cx), Vec::<String>::new());
+
+    let offers = setup.offers(vec![fixture()], nothing_installed, Fake::NeverRegisters);
+    cx.update(|_, cx| set_grammar_offers(cx, offers));
+    draw(cx);
+    the_offer(&workbench, cx);
+    assert_eq!(told.get(), 1);
+}
+
+#[gpui::test]
+fn a_file_something_knows_is_not_told(cx: &mut TestAppContext) {
+    let setup = setup();
+    // Swift is installed, and may still be loading.
+    let installed = |language: &str| language == "swift";
+    let offers = setup.offers(vec![kotlin(), swift()], installed, Fake::NeverRegisters);
+    cx.update(|cx| set_grammar_offers(cx, offers));
+    let told = count_unknown(cx);
+    let (workbench, cx) = workbench(cx);
+
+    for name in ["offered.kt", "installed.swift", "built_in.rs", "plain.TXT"] {
+        open(&workbench, &setup.file(name), cx);
+        assert_eq!(told.get(), 0, "{name}");
+    }
+    open(&workbench, &setup.file("unknown.zzunknown"), cx);
+    assert_eq!(told.get(), 1);
 }

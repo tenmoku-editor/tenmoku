@@ -94,6 +94,25 @@ automatic_checks)`, the same shape as `sparkle::Policy`:
   miss. With it off, nothing is fetched until card 4's explicit install,
   which the user asks for.
 
+**And when a file opens that nothing knows** (2027-01-01). The launch check
+alone left a language released just after the cache was written unoffered for
+a day, through any number of restarts, as happened with Gherkin. So a file
+that has no language, and that no catalog entry claims, refreshes the index in
+the background too (`grammar_registry::Recheck`), and what's newer is offered
+for the files already open:
+
+- **Due after an hour**, not 24: the cache is `RECHECK_AGE` old or more. Its
+  modification time is what counts, so every window and process shares the
+  hour. A refresh that failed leaves that time alone, so the next waits an
+  hour from the failure, in that process. One runs at a time, the launch's
+  included.
+- **Under the same policy.** Off under `--perf`, `--wait` and test, and
+  while `update.automatic_checks` is off, read each time.
+- **Nothing about the file is sent.** The workbench doesn't tell the app which
+  file it was, and the request is the launch's.
+- A `.txt` file doesn't count, nor does one whose language is installed and
+  still loading.
+
 ## Compatibility
 
 `EngineSupport::running()` is the running app's:

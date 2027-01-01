@@ -261,7 +261,7 @@ pub use git_panel::{GitPanel, GitPanelEvent};
 pub use grammar_prompt::{DetectGrammar, GrammarPack};
 pub use grammar_prompt::{
     FetchGrammar, GrammarInstallError, GrammarInstalled, GrammarOffer, GrammarOffers,
-    InstallGrammar, PROMPT_FILE, set_grammar_offers,
+    InstallGrammar, PROMPT_FILE, UnknownFile, set_grammar_offers, set_unknown_file,
 };
 /// The plugins' grant records, for a host to read and write.
 pub use kiln_plugin::grants::GrantStore;

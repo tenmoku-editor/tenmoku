@@ -12,7 +12,9 @@
 //! - [`refresh`] fetches the signature and the index, retries once when they
 //!   don't match (the publisher uploads them one after the other), refuses an
 //!   index older than the cached one, and otherwise keeps the cache.
-//! - [`start`] runs it in the background at launch, as [`Policy`] decides.
+//! - [`start`] runs it in the background at launch, as [`Policy`] decides, and
+//!   again when a file opens that nothing knows and the cache is an hour old
+//!   ([`Recheck`]).
 //! - [`Catalog`] drops what this engine can't load ([`EngineSupport`]), and
 //!   finds a language for a file that nothing installed claims
 //!   ([`Catalog::language_for`]).
@@ -21,15 +23,18 @@
 //! (`crate::grammar_install::offers`); [`start`] hands it every catalog it has.
 
 use std::{
+    cell::Cell,
     fs, io,
     ops::RangeInclusive,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
 };
 
 use fe_net::{Client, GrammarFetchError};
 use fe_registry::grammars::{self, Engine, Index, Language, Registry};
-use gpui::App;
+use gpui::{App, BackgroundExecutor};
 use kiln::core::ApiVersion;
 
 use crate::update_signature::{PublicKey, SignatureError};
@@ -50,6 +55,10 @@ pub(crate) const RETRY_PAUSE: Duration = Duration::from_secs(5);
 
 /// How old the cache may be before a launch refreshes it.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How old the cache may be before a file nothing knows refreshes it, and how
+/// long after a refresh that failed the next such file tries again.
+pub(crate) const RECHECK_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// The cache's directory under the state directory.
 const CACHE_DIR: &str = "registry";
@@ -642,11 +651,179 @@ impl Policy {
     }
 }
 
+/// How the index's two files are fetched: a URL and the most bytes to read.
+pub(crate) type FetchIndex =
+    Arc<dyn Fn(String, u64) -> crate::grammar_install::FileDownload + Send + Sync>;
+
+/// The index's cache, and where it's refreshed from.
+#[derive(Clone)]
+pub(crate) struct Source {
+    pub(crate) cache: Cache,
+    pub(crate) index_url: String,
+    pub(crate) public_key: PublicKey,
+    pub(crate) fetch: FetchIndex,
+}
+
+impl Source {
+    /// [`refresh`], its pause on `executor`'s clock.
+    async fn refresh(&self, executor: &BackgroundExecutor) -> Result<Index, IndexError> {
+        refresh(
+            &self.cache,
+            &self.index_url,
+            &self.public_key,
+            |url, max_bytes| (self.fetch)(url, max_bytes),
+            |pause| executor.timer(pause),
+        )
+        .await
+    }
+}
+
+/// What's handed each catalog, on the main thread.
+type Publish = Rc<dyn Fn(Option<Catalog>, Policy, &mut App)>;
+
+/// Refreshes the index while the app runs, for a file nothing knows
+/// ([`fe_workbench::set_unknown_file`]): its language may have been released
+/// since the cache was written, which a launch leaves alone for [`MAX_AGE`].
+///
+/// At most one refresh runs at a time, the launch's included. One is due once
+/// the cache is [`RECHECK_AGE`] old, which every process sharing it goes by,
+/// and that long after one that failed, which leaves the cache's age alone.
+/// Only a catalog with a higher serial than the last is published, so files
+/// that are still unknown aren't looked at again for nothing.
+pub(crate) struct Recheck {
+    source: Source,
+    publish: Publish,
+    /// Whether a refresh, or a look at whether one's due, is under way.
+    busy: Cell<bool>,
+    /// When the last refresh failed, if it did.
+    failed: Cell<Option<Instant>>,
+    /// The serial of the catalog last published.
+    serial: Cell<Option<u64>>,
+}
+
+impl Recheck {
+    pub(crate) fn new(
+        source: Source,
+        publish: impl Fn(Option<Catalog>, Policy, &mut App) + 'static,
+    ) -> Rc<Recheck> {
+        Rc::new(Recheck {
+            source,
+            publish: Rc::new(publish),
+            busy: Cell::new(false),
+            failed: Cell::new(None),
+            serial: Cell::new(None),
+        })
+    }
+
+    /// Publishes `index`'s catalog, for what this app can load.
+    fn publish(&self, index: Option<Index>, policy: Policy, cx: &mut App) {
+        self.serial.set(index.as_ref().map(|index| index.serial));
+        let catalog = index.map(|index| Catalog::new(index, &EngineSupport::running()));
+        (self.publish)(catalog, policy, cx);
+    }
+
+    /// Notes how a refresh went: the index it fetched, if it did.
+    fn refreshed(&self, fetched: Result<Index, IndexError>, now: Instant) -> Option<Index> {
+        match fetched {
+            Ok(index) => {
+                self.failed.set(None);
+                log::info!(
+                    target: LOG,
+                    "grammar index {} cached: {} languages",
+                    index.serial,
+                    index.languages.len()
+                );
+                Some(index)
+            }
+            Err(error) => {
+                self.failed.set(Some(now));
+                log::warn!(target: LOG, "kept the cached grammar index: {error}");
+                None
+            }
+        }
+    }
+
+    /// The launch's: the cached catalog published, then a refreshed one if
+    /// `policy` says the cache is due it ([`start`]).
+    pub(crate) fn launch(self: &Rc<Self>, policy: Policy, cx: &mut App) {
+        let this = self.clone();
+        let executor = cx.background_executor().clone();
+        self.busy.set(true);
+        cx.spawn(async move |cx| {
+            let source = this.source.clone();
+            let (cached, due) = executor
+                .spawn(async move {
+                    let (cache, key) = (&source.cache, &source.public_key);
+                    // A cache that doesn't verify is as good as missing.
+                    let due = policy.due(cache.usable_age(key, SystemTime::now()));
+                    (cache.load(key), due)
+                })
+                .await;
+            // Before the catalog is published, as that has the files open
+            // already looked at.
+            this.busy.set(due);
+            cx.update(|cx| this.publish(cached, policy, cx));
+            if !due {
+                return;
+            }
+            let (source, timers) = (this.source.clone(), executor.clone());
+            let fetched = executor
+                .spawn(async move { source.refresh(&timers).await })
+                .await;
+            let fetched = this.refreshed(fetched, executor.now());
+            this.busy.set(false);
+            if fetched.is_some() {
+                cx.update(|cx| this.publish(fetched, policy, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// A file nothing knows has opened: refreshes the index in the background
+    /// if `policy` allows it and it's due, and publishes what's newer.
+    pub(crate) fn unknown_file(self: &Rc<Self>, policy: Policy, cx: &mut App) {
+        let executor = cx.background_executor().clone();
+        let lately =
+            |failed: Instant| executor.now().saturating_duration_since(failed) < RECHECK_AGE;
+        if policy == Policy::Off || self.busy.get() || self.failed.get().is_some_and(lately) {
+            return;
+        }
+        self.busy.set(true);
+        let this = self.clone();
+        cx.spawn(async move |cx| {
+            let (source, timers) = (this.source.clone(), executor.clone());
+            let fetched = executor
+                .spawn(async move {
+                    let (cache, key) = (&source.cache, &source.public_key);
+                    let age = cache.usable_age(key, SystemTime::now());
+                    if age.is_some_and(|age| age < RECHECK_AGE) {
+                        // Another process, or a plugin install, may have
+                        // refreshed it since this one read it.
+                        return Err(cache.load(key));
+                    }
+                    Ok(source.refresh(&timers).await)
+                })
+                .await;
+            let index = match fetched {
+                Ok(fetched) => this.refreshed(fetched, executor.now()),
+                Err(cached) => cached,
+            };
+            this.busy.set(false);
+            if let Some(index) = index.filter(|index| Some(index.serial) > this.serial.get()) {
+                cx.update(|cx| this.publish(Some(index), policy, cx));
+            }
+        })
+        .detach();
+    }
+}
+
 /// Hands `publish` the cached catalog, read and verified off the main
 /// thread (none without one), with the launch's [`Policy`], then, if [`Policy::decide`] says so and the
 /// cache is missing or older than [`MAX_AGE`], refreshes it in the background
 /// and hands `publish` the new one. Never blocks the launch; a failed refresh
-/// is logged and the cache kept.
+/// is logged and the cache kept. From then on a file nothing knows has it
+/// refreshed too ([`Recheck::unknown_file`]), while
+/// `update.automatic_checks`, read each time, is on.
 pub(crate) fn start(
     perf: bool,
     wait_launch: bool,
@@ -668,56 +845,32 @@ pub(crate) fn start(
             return;
         }
     };
-    let executor = cx.background_executor().clone();
-    cx.spawn(async move |cx| {
-        let (cached, due, baked, cache) = executor
-            .spawn(async move {
-                let cached = cache.load(&baked.public_key);
-                // A cache that doesn't verify is as good as missing.
-                let due = policy.due(cache.usable_age(&baked.public_key, SystemTime::now()));
-                (cached, due, baked, cache)
-            })
-            .await;
-        let engine = EngineSupport::running();
-        let cached = cached.map(|index| Catalog::new(index, &engine));
-        cx.update(|cx| publish(cached, policy, cx));
-        if !due {
-            return;
-        }
-        let timers = executor.clone();
-        let fetched = executor
-            .spawn(async move {
+    let source = Source {
+        cache,
+        index_url: baked.index_url,
+        public_key: baked.public_key,
+        fetch: Arc::new(|url, max_bytes| {
+            Box::pin(async move {
                 let client = Client::new(&crate::grammar_install::grants());
-                let client = &client;
-                refresh(
-                    &cache,
-                    &baked.index_url,
-                    &baked.public_key,
-                    |url, max_bytes| async move {
-                        fe_net::grammar_fetch::fetch_bounded(client, &url, max_bytes).await
-                    },
-                    |pause| timers.timer(pause),
-                )
-                .await
+                fe_net::grammar_fetch::fetch_bounded(&client, &url, max_bytes).await
             })
-            .await;
-        match fetched {
-            Ok(index) => {
-                let catalog = Catalog::new(index, &engine);
-                log::info!(
-                    target: LOG,
-                    "grammar index {} cached: {} languages this app can load",
-                    catalog.index().serial,
-                    catalog.index().languages.len()
-                );
-                cx.update(|cx| publish(Some(catalog), policy, cx));
-            }
-            Err(error) => {
-                log::warn!(target: LOG, "kept the cached grammar index: {error}");
-            }
+        }),
+    };
+    let recheck = Recheck::new(source, publish);
+    let unknown = {
+        let recheck = recheck.clone();
+        move |cx: &mut App| {
+            let automatic_checks = cx
+                .try_global::<kiln::GlobalSettings<fe_config::Settings>>()
+                .map_or(automatic_checks, |global| {
+                    global.settings().update.automatic_checks
+                });
+            let policy = Policy::decide(perf, wait_launch, under_test, automatic_checks);
+            recheck.unknown_file(policy, cx);
         }
-    })
-    .detach();
+    };
+    fe_workbench::set_unknown_file(cx, Rc::new(unknown));
+    recheck.launch(policy, cx);
 }
 
 /// What the running app can load: an index entry needing more isn't offered

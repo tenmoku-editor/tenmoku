@@ -20,7 +20,9 @@ after a refresh and put an older catalog back. The cache is read whatever the
 policy says: it's a local file, and an index fetched under an earlier consent
 is still a verified index.
 
-**No fetch on first open.** The spec allowed an index fetch when a file of an
+**No fetch on first open.** *Changed 2027-01-01: a file nothing knows now
+refreshes an index an hour old; see "When it runs" in
+`xdwbnpg9a4-grammar-registry-client.md`.* The spec allowed an index fetch when a file of an
 unknown kind opens, with `update.automatic_checks` on. This card doesn't: with
 automatic checks on, card 3's launch refresh already fetches a missing cache
 in the background at launch, and the refreshed catalog is published as soon as
