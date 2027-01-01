@@ -68,7 +68,7 @@ Feature: Checkout for 2 kinds of customer
     Background:
       Given a paid order
 
-    Example: With a receipt
+    Example: With a receipt < 90 days old
       Given issue #12 is fixed
       When I return the order
       Then I am refunded

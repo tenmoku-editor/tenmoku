@@ -13,4 +13,5 @@ src = "src"
 grammar = "gherkin"
 # The scanner reads past the end of two arrays
 # (docs/decisions/gherkin-scanner-bounds.md). Drop this once `rev` has the fix.
-patches = ["scanner-bounds.patch"]
+# And a title's <parameters> are nodes of their own, as a step's are.
+patches = ["scanner-bounds.patch", "title-params.patch"]

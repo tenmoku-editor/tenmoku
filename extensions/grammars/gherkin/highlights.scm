@@ -3,7 +3,7 @@
 ; queries/gherkin/highlights.scm, license MIT. Later patterns win here.
 ; Changes: every step keyword is @keyword, where upstream colours And and But
 ; by the Given, When or Then they follow; tags are @attribute; an Examples
-; table's header cells are @variable.parameter, as the <parameters> they name.
+; table's header cells are @constant, as the <parameters> they name are.
 ; Added: titles, descriptions, table cells, and "#" inside a line or doc string.
 
 ; "# language: fr"
@@ -50,14 +50,17 @@
 (description) @comment.documentation
 
 (tag) @attribute
-(step_param) @variable.parameter
+; A scenario outline's <parameters>, in steps and titles alike, and the Examples
+; header cells below that name them. Not @variable.parameter: rainbow variables
+; would draw "<tier>" and its column "tier" as two names, in pale colours.
+(step_param) @constant
 
 ; Tables
 "|" @punctuation.delimiter
 (table_cell) @string
 (table_head_row
   (table_col
-    (table_cell) @variable.parameter))
+    (table_cell) @constant))
 
 ; Doc strings
 (doc_string) @string
