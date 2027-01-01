@@ -4,8 +4,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -473,18 +473,21 @@ fn reads_during_grows_see_the_old_or_the_new_length() {
     let start = 5000;
     let (path, view, index) = open_indexed(dir.path(), "racing.log", &all[..start]);
     let done = Arc::new(AtomicBool::new(false));
+    // The appends start once every reader is running.
+    let racing = Arc::new(Barrier::new(4));
     let readers: Vec<_> = (0..3u64)
         .map(|seed| {
-            let (all, view, index, done) = (
+            let (all, view, index, done, racing) = (
                 Arc::clone(&all),
                 Arc::clone(&view),
                 Arc::clone(&index),
                 Arc::clone(&done),
+                Arc::clone(&racing),
             );
             thread::spawn(move || {
                 let mut rng = StdRng::seed_from_u64(seed);
-                let mut reads = 0;
-                while !done.load(Ordering::Relaxed) {
+                racing.wait();
+                loop {
                     let len = view.len();
                     let from = rng.random_range(0..=len);
                     let to = from + rng.random_range(0..2 * CHUNK_BYTES);
@@ -504,13 +507,17 @@ fn reads_during_grows_see_the_old_or_the_new_length() {
                         assert_eq!(text.row_to_string(row), line, "row {row}");
                     }
                     assert_eq!(text.error(), None);
-                    reads += 1;
+                    // Asked after a read: a reader that gets no turn until
+                    // the last append still reads.
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
                 }
-                reads
             })
         })
         .collect();
 
+    racing.wait();
     let mut rng = StdRng::seed_from_u64(9);
     let mut at = start;
     while at < all.len() {
@@ -524,7 +531,7 @@ fn reads_during_grows_see_the_old_or_the_new_length() {
     wait_until_done(&index);
     done.store(true, Ordering::Relaxed);
     for reader in readers {
-        assert!(reader.join().unwrap() > 0);
+        reader.join().unwrap();
     }
     assert_reads(&view, &index, &all, "after the race");
 }
