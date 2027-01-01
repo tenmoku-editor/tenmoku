@@ -136,8 +136,10 @@ wrap map up to date each frame.
 
 GPUI's own `profiler` feature (gpui-pre) adds window-level histograms (draw
 time, dirty-to-present, present interval, input latency) and a debug frame
-overlay. It isn't enabled. `--perf` measures the editor element directly,
-which is enough for these targets.
+overlay. `--perf` uses none of them: it measures the editor element directly,
+which is enough for these targets. The feature is on for its journal of
+main-thread work, from which the log says what held the main thread for 250 ms
+or more (`the main thread was held by: …`, kiln-platform's `crash_report.rs`).
 
 ## M2 large-file targets
 

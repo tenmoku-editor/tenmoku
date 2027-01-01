@@ -9,7 +9,9 @@
 //! offered in a toast in the launch's first window: "Tenmoku quit
 //! unexpectedly" for a panic, "Tenmoku stopped responding" for a hang, with
 //! Report on GitHub… and Dismiss. It's a question ([`Toast::choices`]), so
-//! focus stays where it is and the toast stays until it's answered.
+//! focus stays where it is and the toast stays until it's answered. A hang
+//! the app came back from within [`HANG_OFFERED_AFTER`] is a pause, not one
+//! to report: it's kept in the folder but never offered.
 //!
 //! Whatever the answer, or none (closed, Escape, Dismiss Notifications),
 //! that report and the older unseen ones it stands for are marked seen, so
@@ -47,6 +49,9 @@ use crate::{Workbench, workbench::toast::Toast};
 
 /// How long after it was written a report is offered.
 pub const OFFERED_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How long a hang the app came back from lasted to be offered.
+const HANG_OFFERED_AFTER: Duration = Duration::from_secs(5);
 
 /// The longest URL the new-issue page is opened with, in bytes: what
 /// GitHub and browsers take.
@@ -127,7 +132,7 @@ impl CrashNotice {
                 let text = report.text().ok()?;
                 let fields = Fields::read(&report, &text);
                 let age = now.duration_since(fields.time).unwrap_or_default();
-                (age <= OFFERED_FOR && self.existing.contains(&report.path))
+                (age <= OFFERED_FOR && !fields.brief() && self.existing.contains(&report.path))
                     .then_some((report, fields))
             })
             .collect();
@@ -191,11 +196,23 @@ struct Fields {
     message: Option<&'static str>,
     count: Option<i64>,
     duration_ms: Option<i64>,
+    /// Whether the app came back from the hang.
+    resumed: bool,
     /// Oldest first.
     commands: Vec<String>,
 }
 
 impl Fields {
+    /// Whether it's a hang the app came back from within
+    /// [`HANG_OFFERED_AFTER`].
+    fn brief(&self) -> bool {
+        self.kind == ReportKind::Hang
+            && self.resumed
+            && (self.duration_ms)
+                .and_then(|ms| u64::try_from(ms).ok())
+                .is_some_and(|ms| Duration::from_millis(ms) < HANG_OFFERED_AFTER)
+    }
+
     fn read(report: &Report, text: &str) -> Self {
         let table: toml::Table = toml::from_str(text).unwrap_or_default();
         let string = |key: &str| table.get(key).and_then(toml::Value::as_str);
@@ -244,6 +261,9 @@ impl Fields {
             message: (report.kind == ReportKind::Panic).then(|| message.unwrap_or(WITHHELD)),
             count: integer(verbatim!("count")),
             duration_ms: integer(verbatim!("duration_ms")),
+            resumed: (table.get(verbatim!("resumed")))
+                .and_then(toml::Value::as_bool)
+                .unwrap_or_default(),
             commands: commands.into_iter().skip(skip).collect(),
         }
     }

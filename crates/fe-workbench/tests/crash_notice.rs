@@ -274,7 +274,7 @@ fn a_hang_report_is_offered_and_report_marks_it_seen(cx: &mut TestAppContext) {
     folders.report(
         "hang",
         HOUR,
-        "thread = \"main\"\nstalled_after_ms = 500\nduration_ms = 4200\nresumed = true\n\
+        "thread = \"main\"\nstalled_after_ms = 500\nduration_ms = 5000\nresumed = true\n\
          commands = [\n    \"editor.save\",\n]\n",
     );
     let (window, vcx) = setup(cx);
@@ -282,11 +282,29 @@ fn a_hang_report_is_offered_and_report_marks_it_seen(cx: &mut TestAppContext) {
     click(REPORT, vcx);
     let url = vcx.opened_url().expect("a URL opened");
     let (title, body) = query(&url);
-    assert_eq!(title, "Hang: the main thread stopped for 4 seconds");
-    assert!(body.contains("- Stopped for 4 seconds"), "{body}");
+    assert_eq!(title, "Hang: the main thread stopped for 5 seconds");
+    assert!(body.contains("- Stopped for 5 seconds"), "{body}");
     assert!(body.contains("`editor.save`"), "{body}");
     assert!(folders.names()[0].ends_with("-hang.seen.toml"));
     assert!(offer(&folders, window, vcx).is_empty(), "not offered again");
+}
+
+/// A hang the app came back from within 5 seconds is no reason to say it
+/// stopped responding: it isn't offered, nor hides an older report that is.
+/// One it never came back from is offered, however short.
+#[gpui::test]
+fn a_brief_hang_is_not_offered(cx: &mut TestAppContext) {
+    let folders = Folders::new();
+    let _serial = support::serially(&folders.home.join("state"), None);
+    folders.report("hang", HOUR, "duration_ms = 4999\nresumed = true\n");
+    let (window, vcx) = setup(cx);
+    let toasts = offer(&folders, window, vcx);
+    assert!(toasts.is_empty(), "assertion: a brief hang gave {toasts:?}");
+    folders.report("panic", 2 * HOUR, &panic_fields(STD_MESSAGES[0]));
+    assert_eq!(offer(&folders, window, vcx), ["Tenmoku quit unexpectedly"]);
+    click(DISMISS, vcx);
+    folders.report("hang", HOUR / 2, "duration_ms = 600\nresumed = false\n");
+    assert_eq!(offer(&folders, window, vcx), ["Tenmoku stopped responding"]);
 }
 
 /// C1: with several unseen reports there's one toast, for the newest, and
