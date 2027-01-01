@@ -1,0 +1,17 @@
+id = "tenmoku.grammar_gherkin"
+name = "Gherkin syntax"
+version = "0.1.0"
+license = "MIT"
+
+[engine]
+tenmoku = "1.0"
+
+[[contributes.grammars]]
+language = "gherkin"
+wasm = "tree-sitter-gherkin.wasm"
+extensions = ["feature"]
+line_comment = "#"
+highlights = "highlights.scm"
+injections = "injections.scm"
+earlier_patterns_win = false
+packs = ["web"]

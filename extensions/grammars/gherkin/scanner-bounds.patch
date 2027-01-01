@@ -1,0 +1,45 @@
+Two reads past the end of an array in the external scanner. advance_text went
+on past its text's NUL at the end of the file, where the lookahead is 0 too.
+Name_get_i_p1, when a character sorts after every sibling in the trie, read
+the entry after the last sibling: another node's, which could match a keyword
+that isn't there, or memory past the array. See
+docs/decisions/gherkin-scanner-bounds.md.
+
+diff --git a/src/gherkin/array_trie.h b/src/gherkin/array_trie.h
+index 2970e40..91a8d89 100644
+--- a/src/gherkin/array_trie.h
++++ b/src/gherkin/array_trie.h
+@@ -55,6 +55,7 @@ extern "C" {
+       left = self->i_p1s[i_p1 - 1] - 1;                                        \
+       right = left + self->sizes[i_p1 - 1];                                    \
+     }                                                                          \
++    const S end = right;                                                       \
+     while (left < right) {                                                     \
+       S mid = (left + right) / 2;                                              \
+       if ((self->prefix_raw[self->prefix_indexes[mid]]) >= label)              \
+@@ -62,8 +63,10 @@ extern "C" {
+       else                                                                     \
+         left = mid + 1;                                                        \
+     }                                                                          \
+-    return self->prefix_raw[self->prefix_indexes[left]] == label ? left + 1    \
+-                                                                 : 0;          \
++    return left < end &&                                                       \
++                   self->prefix_raw[self->prefix_indexes[left]] == label       \
++               ? left + 1                                                      \
++               : 0;                                                            \
+   }
+ 
+ #define _IMPL_ARRAY_TRIE_STATE__ADVANCE(Name, T, S, V)                         \
+diff --git a/src/scanner.c b/src/scanner.c
+index d60ba87..2a6d2a8 100644
+--- a/src/scanner.c
++++ b/src/scanner.c
+@@ -93,7 +93,7 @@ static inline bool advance_char(TSLexer *lexer, char c) {
+ 
+ static inline bool advance_text(TSLexer *lexer, char *text) {
+   size_t i = 0;
+-  while (advance_char(lexer, text[i]))
++  while (text[i] != 0 && advance_char(lexer, text[i]))
+     i++;
+   return text[i] == 0;
+ }

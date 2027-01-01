@@ -1,0 +1,16 @@
+# Where this extension's WebAssembly grammar comes from: a commit of the
+# grammar's repository, whose tree has the generated parser.c, which
+# scripts/build-grammar-wasm.sh fetches and compiles. Of the Gherkin grammars
+# it's the one generated from Cucumber's own keyword list, so a file in any of
+# Gherkin's spoken languages ("# language: fr") parses.
+git = "https://github.com/binhtddev/tree-sitter-gherkin"
+# The full 40-hex commit: main's head, 2026-09-28.
+rev = "6bd665dd7d4159c63c0b7a9f69d784f3315328c1"
+# The directory holding parser.c and scanner.c.
+src = "src"
+# The export tree_sitter_<grammar>, which fixes the file name
+# tree-sitter-<grammar>.wasm (with - for _).
+grammar = "gherkin"
+# The scanner reads past the end of two arrays
+# (docs/decisions/gherkin-scanner-bounds.md). Drop this once `rev` has the fix.
+patches = ["scanner-bounds.patch"]
